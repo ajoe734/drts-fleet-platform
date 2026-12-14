@@ -352,6 +352,12 @@ describe.skipIf(!connectionString)(
     }
 
     type Session = Awaited<ReturnType<typeof seedSessionWithLocations>>;
+    function requiredRef(value: unknown) {
+      if (typeof value !== "string" || !value.trim()) {
+        throw new Error("Expected a non-empty tool reference");
+      }
+      return value;
+    }
     async function prepare(
       ports: VoiceDomainToolPorts,
       session: Session,
@@ -373,7 +379,7 @@ describe.skipIf(!connectionString)(
         await ctxFor(session.voiceSessionId, `prepare_${randomUUID()}`),
       );
       expect(result.outcome).toBe("ok");
-      return String(result.data.proposal_ref);
+      return requiredRef(result.data.proposal_ref);
     }
     async function confirm(
       ports: VoiceDomainToolPorts,
@@ -457,7 +463,8 @@ describe.skipIf(!connectionString)(
         await ctxFor(session.voiceSessionId, `change_${randomUUID()}`),
       );
       expect(prepared.outcome).toBe("ok");
-      return confirm(ports, session, String(prepared.data.proposal_ref));
+      expect(prepared.data.effect).toBe("change_booking");
+      return confirm(ports, session, requiredRef(prepared.data.proposal_ref));
     }
     it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
       const session = await normalSession();
@@ -623,17 +630,84 @@ describe.skipIf(!connectionString)(
       expect(immediate.bookingQualification?.timingMode).toBe("on_demand");
       expect(immediate.reservationWindowStart).toBeNull();
     });
-    it("wheelchair requirement is revalidated during change and does not mutate the order", async () => {
+    it("requires a replacement for a wheelchair and preserves the original booking when preflight fails", async () => {
       const session = await normalSession();
       const { ports } = makePorts();
       const id = await create(ports, session);
       const before = await owned.getOrderForRead(id);
-      await expect(
-        change(ports, session, id, { required_capabilities: ["wheelchair"] }),
-      ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
-      expect((await owned.getOrderForRead(id)).aggregateVersion).toBe(
-        before.aggregateVersion,
+      expect(before.bookingQualification?.serviceProductCode).toBe(
+        "taxi_realtime",
       );
+      expect(before.bookingRequirements?.passengerCount).toBe(1);
+      const baseline = await counts(session);
+      expect(baseline).toEqual({ orders: 1, proposals: 1, receipts: 1 });
+      const run = async (call: VoiceAgentToolCall) =>
+        ports.executeToolCall(
+          call,
+          await ctxFor(session.voiceSessionId, `rebook_${randomUUID()}`),
+        );
+      const change = await run({
+        name: "prepare_booking_change",
+        args: {
+          booking_ref: id,
+          changes: { required_capabilities: ["wheelchair"] },
+        },
+      });
+      expect(change).toMatchObject({
+        outcome: "ok",
+        suggested_next_actions: ["prepare_booking"],
+        data: {
+          requires_rebooking: true,
+          booking_ref: id,
+          order_version: before.aggregateVersion,
+        },
+      });
+      expect(change.data.proposal_ref).toBeUndefined();
+      expect(change.data.effect).toBeUndefined();
+      const taskRef = requiredRef(change.data.task_ref);
+      const cancel = (task?: string) =>
+        run({
+          name: "prepare_booking_cancellation",
+          args: { booking_ref: id, ...(task ? { task_ref: task } : {}) },
+        });
+      for (const task of [undefined, taskRef]) {
+        const blocked = await cancel(task);
+        expect(blocked).toMatchObject({
+          outcome: "unavailable",
+          error_code: "CAPABILITY_UNAVAILABLE",
+        });
+        expect(blocked.data.proposal_ref).toBeUndefined();
+      }
+      expect(await counts(session)).toEqual(baseline);
+      const preview = await run({
+        name: "prepare_booking",
+        args: {
+          task_ref: taskRef,
+          pickup_location_ref: session.pickupRef,
+          dropoff_location_ref: session.dropoffRef,
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+          required_capabilities: ["wheelchair"],
+          product_preference: "accessible_van",
+        },
+      });
+      expect(preview).toMatchObject({
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      expect(preview.data.proposal_ref).toBeUndefined();
+      const stale = await cancel(taskRef);
+      expect(stale).toMatchObject({
+        outcome: "rejected",
+        error_code: "ORDER_VERSION_CHANGED",
+      });
+      expect(stale.data.proposal_ref).toBeUndefined();
+      const after = await owned.getOrderForRead(id);
+      expect(after.status).toBe(before.status);
+      expect(after.aggregateVersion).toBe(before.aggregateVersion);
+      expect(after.bookingRequirements).toEqual(before.bookingRequirements);
+      expect(after.bookingQualification).toEqual(before.bookingQualification);
+      expect(await counts(session)).toEqual(baseline);
     });
     it("pickup_point_ref alone must belong to a live server pickup plan", async () => {
       const session = await normalSession();
