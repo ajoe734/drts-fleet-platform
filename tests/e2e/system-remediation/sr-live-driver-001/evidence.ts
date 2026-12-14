@@ -2601,7 +2601,7 @@ function findSosSubtitleSpans(
     // A middle dot can also be part of a displayed person's name. In that
     // case the usual three-segment split would misidentify the vehicle cell.
     const composite =
-      /^(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*(TEST·PERSON-[0-9A-Za-z-]+)\s*·\s*([^·\r\n]+)\s*·/i.exec(
+      /^(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*((?:TEST|DEMO|試驗)·(?:PERSON-[0-9A-Za-z-]+|姓名樣本))\s*·\s*([^·\r\n]+)\s*·/i.exec(
         text.slice(match.index),
       );
     if (composite) {
@@ -2665,6 +2665,9 @@ function findSosQueueTableSpans(
       continue;
     }
     for (let row = i + 10; row + 9 < cells.length; row += 10) {
+      // Additional rows must continue the rendered SOS table; do not treat
+      // arbitrary trailing prose as another ten-column recipient record.
+      if (row > i + 10 && !/^SOS-[A-Z0-9-]+$/i.test(cells[row]!.value)) break;
       for (const col of [3, 4, 6] as const) {
         const cell = cells[row + col]!;
         const allowed =
@@ -2675,9 +2678,6 @@ function findSosQueueTableSpans(
               : isEmptyOrDashLabel(cell.value);
         if (!allowed) spans.push({ start: cell.start, end: cell.end });
       }
-      // One rendered row is sufficient; a following unrelated line is not
-      // automatically another table row without its own header contract.
-      break;
     }
   }
   return spans;
@@ -9377,14 +9377,23 @@ function inspectStructuredPayloadObject(
     const wrapperDepth = options?.wrapperDepth ?? 0;
     if (wrapperCanonicalKeys.size === 1) {
       const onlyWrapperKey = Array.from(wrapperCanonicalKeys)[0]!;
-      if (
-        NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(onlyWrapperKey) &&
-        wrapperDepth < 3
-      ) {
+      if (PURE_ENTITY_WRAPPER_KEYS.has(onlyWrapperKey) && wrapperDepth < 3) {
+        const nested = nonBindingEntries[0]![1];
+        const envelope =
+          isRecord(nested) && "data" in nested
+            ? unwrapStructuredApiEnvelope(nested)
+            : null;
+        if (envelope && (!envelope.valid || envelope.envelopeError !== null)) {
+          return envelope.envelopeError ?? "invalid_api_envelope";
+        }
+        const nestedTimestamp =
+          isRecord(nested) && isRecord(nested.meta)
+            ? parseUtcTimestampUs(nested.meta.timestamp)
+            : null;
         return inspectStructuredPayloadObject(
-          nonBindingEntries[0]![1],
+          envelope ? envelope.payload : nested,
           ctx,
-          metaTsUs,
+          nestedTimestamp ?? metaTsUs,
           { ...options, wrapperDepth: wrapperDepth + 1 },
         );
       }
@@ -13202,10 +13211,11 @@ function validateStructuredEnvelopeLayers(
     obj: Record<string, unknown>;
     depth: number;
     ceilingUs: bigint | null;
-  }> = [{ obj: root, depth: 0, ceilingUs: readbackAtUs }];
+    entityPayload: boolean;
+  }> = [{ obj: root, depth: 0, ceilingUs: readbackAtUs, entityPayload: false }];
   const seen = new Set<Record<string, unknown>>();
   while (queue.length > 0) {
-    const { obj, depth, ceilingUs } = queue.shift()!;
+    const { obj, depth, ceilingUs, entityPayload } = queue.shift()!;
     if (seen.has(obj)) continue;
     seen.add(obj);
     if (findConflictingCanonicalAliasKey(obj) !== null)
@@ -13224,6 +13234,14 @@ function validateStructuredEnvelopeLayers(
     let effectiveCeilingUs = ceilingUs;
     if (isRecord(obj.meta)) {
       const meta = obj.meta;
+      if (
+        ("request_id" in meta &&
+          (typeof meta.request_id !== "string" ||
+            meta.request_id.trim() === "")) ||
+        ("requestId" in meta &&
+          (typeof meta.requestId !== "string" || meta.requestId.trim() === ""))
+      )
+        return "invalid_api_meta_request_id";
       const metaMismatch = findScenarioBindingMetadataMismatch(meta, expected);
       if (metaMismatch !== null) return `mismatched_metadata_${metaMismatch}`;
       const metaFlag =
@@ -13247,6 +13265,28 @@ function validateStructuredEnvelopeLayers(
           return "readback_before_meta_timestamp";
         effectiveCeilingUs = ts;
       }
+    }
+    if (
+      entityPayload &&
+      !("data" in obj) &&
+      !Object.entries(obj).some(
+        ([k, v]) =>
+          isRecord(v) &&
+          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)),
+      )
+    ) {
+      // A bare entity inside a known wrapper is still an observed server
+      // readback. Check its scenario semantics against the earliest receipt
+      // ceiling rather than treating it as incidental wrapper metadata.
+      const bareIssue = inspectStructuredPayloadObject(
+        obj,
+        ctx,
+        effectiveCeilingUs,
+        {
+          isAttachmentServerReadback: readbackAtUs !== null,
+        },
+      );
+      if (bareIssue !== null) return bareIssue;
     }
     if ("data" in obj) {
       const envelope = unwrapStructuredApiEnvelope(obj);
@@ -13280,7 +13320,12 @@ function validateStructuredEnvelopeLayers(
         (k === "data" ||
           PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)))
       ) {
-        queue.push({ obj: v, depth: depth + 1, ceilingUs: effectiveCeilingUs });
+        queue.push({
+          obj: v,
+          depth: depth + 1,
+          ceilingUs: effectiveCeilingUs,
+          entityPayload: k !== "data",
+        });
       }
     }
   }
@@ -14202,9 +14247,7 @@ function structuredCopyCandidates(
       if (
         isRecord(v) &&
         (k === "data" ||
-          NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
-            canonicalizeKeyForComparison(k),
-          ))
+          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)))
       ) {
         queue.push({
           obj: v,
@@ -14214,22 +14257,17 @@ function structuredCopyCandidates(
       }
     }
   }
-  // A wrapper without its own meta cannot be compared as a flat payload if it
-  // contains a signed/identified envelope: that would discard the inner
-  // request_id and timestamp and falsely equate two independent readbacks.
-  if (
-    candidates.some(
-      (candidate) =>
-        candidate !== obs &&
-        isRecord(candidate.root) &&
-        isRecord(candidate.root.meta),
-    )
-  ) {
-    return candidates.filter(
-      (candidate) => isRecord(candidate.root) && isRecord(candidate.root.meta),
-    );
-  }
-  return candidates;
+  // An outer wrapper is not an independent response when it contains an
+  // envelope. Bare sibling branches are independent candidates, though.
+  return candidates.filter(
+    (candidate) =>
+      candidate !== obs ||
+      isRecord(obs.root.meta) ||
+      !candidates.some(
+        (nested) =>
+          nested !== obs && isRecord(nested.root) && isRecord(nested.root.meta),
+      ),
+  );
 }
 
 function isSameStructuredClientServerCopyFlat(
@@ -14479,23 +14517,36 @@ function isSameStructuredClientServerContainerCopy(
         isRecord(candidate.root) &&
         isRecord(candidate.root.meta),
     );
-    if (nestedClientEnvelopes.length > 0) {
-      return nestedClientEnvelopes.some((candidate) =>
+    if (
+      nestedClientEnvelopes.some((candidate) =>
         isSameStructuredClientServerContainerCopy(
           candidate,
           container,
           wrapperKeys,
         ),
-      );
-    }
+      )
+    )
+      return true;
+    // Preserve bare siblings even when another branch carries an envelope.
+    if (
+      structuredCopyCandidates(clientObs).some(
+        (candidate) =>
+          candidate !== clientObs &&
+          !(isRecord(candidate.root) && isRecord(candidate.root.meta)) &&
+          isSameStructuredClientServerContainerCopy(
+            candidate,
+            container,
+            wrapperKeys,
+          ),
+      )
+    )
+      return true;
   }
   if (depth < 6) {
     for (const [k, v] of Object.entries(container)) {
       if (
         isRecord(v) &&
-        NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
-          canonicalizeKeyForComparison(k),
-        ) &&
+        PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
         isSameStructuredClientServerContainerCopy(
           clientObs,
           v,

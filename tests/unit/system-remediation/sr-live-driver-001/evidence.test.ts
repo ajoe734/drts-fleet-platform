@@ -31565,34 +31565,80 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
           const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
           const key = f.idx === 16 ? "receipt" : "task";
-          for (const placement of ["obs", "row_root", "att_root", "detail", "sr"] as const) {
+          for (const placement of [
+            "obs",
+            "row_root",
+            "att_root",
+            "detail",
+            "sr",
+          ] as const) {
             for (const server of [{ [key]: b }, b]) {
-              const copied = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings,
-                `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(b)}`, server);
-              expect(copied.errors.map(e => e.code), `${f.idx}/${placement}/${key}`).toContain("REUSED_SCENARIO_OBSERVATION");
+              const copied = placeServerContainerR37(
+                f.idx,
+                f.detailKey,
+                placement,
+                f.needsLoginBindings,
+                `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(b)}`,
+                server,
+              );
+              expect(
+                copied.errors.map((e) => e.code),
+                `${f.idx}/${placement}/${key}`,
+              ).toContain("REUSED_SCENARIO_OBSERVATION");
             }
-            const independent = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings,
-              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(c)}`, { [key]: b });
-            expect(independent.errors, `${f.idx}/${placement}/independent`).toEqual([]);
+            const independent = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              placement,
+              f.needsLoginBindings,
+              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(c)}`,
+              { [key]: b },
+            );
+            expect(
+              independent.errors,
+              `${f.idx}/${placement}/independent`,
+            ).toEqual([]);
           }
         }
         const f = makeFixturesR37()[2]!;
         const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
         const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
         (c.data as Record<string, unknown>).proof = {
-          ...(c.data as Record<string, any>).proof, notes: "driver verified receipt",
+          ...(c.data as Record<string, any>).proof,
+          notes: "driver verified receipt",
         };
-        for (const placement of ["obs", "row_root", "att_root", "detail", "sr"] as const) {
+        for (const placement of [
+          "obs",
+          "row_root",
+          "att_root",
+          "detail",
+          "sr",
+        ] as const) {
           for (const branches of [
             { payload: b.data, result: c },
             { result: c, payload: b.data },
           ]) {
-            const copied = placeServerContainerR37(f.idx, f.detailKey, placement, false,
-              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(branches)}`, b);
-            expect(copied.errors.map(e => e.code), `${placement}/sibling`).toContain("REUSED_SCENARIO_OBSERVATION");
+            const copied = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              placement,
+              false,
+              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(branches)}`,
+              b,
+            );
+            expect(
+              copied.errors.map((e) => e.code),
+              `${placement}/sibling`,
+            ).toContain("REUSED_SCENARIO_OBSERVATION");
           }
-          const distinct = placeServerContainerR37(f.idx, f.detailKey, placement, false,
-            `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify({ result: c })}`, b);
+          const distinct = placeServerContainerR37(
+            f.idx,
+            f.detailKey,
+            placement,
+            false,
+            `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify({ result: c })}`,
+            b,
+          );
           expect(distinct.errors, `${placement}/distinct`).toEqual([]);
         }
       }, 180_000);
@@ -31734,35 +31780,82 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         for (const f of makeFixturesR37()) {
           const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
           const data = envelope.data as Record<string, unknown>;
-          const key = f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
+          const key =
+            f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
           const mutations: Array<Record<string, unknown>> = [
-            { ...data, meta: { ...(envelope.meta as Record<string, unknown>), request_id: [] } },
+            {
+              ...data,
+              meta: {
+                ...(envelope.meta as Record<string, unknown>),
+                request_id: [],
+              },
+            },
           ];
-          if (f.idx === 2) mutations.push(
-            { ...data, issued_at: "2026-12-13T10:11:55Z" },
-            { ...data, status: "revoked" },
-          );
-          if (f.idx === 16) mutations.push({ ...data, delivery_status: "failed" });
-          if (f.idx === 18) mutations.push(
-            { ...data, event: { ...(data.event as Record<string, unknown>), status: "submitted" } },
-            { ...data, event: { ...(data.event as Record<string, unknown>), duty_acknowledgement: { acknowledged_at: null, acknowledged_by: null } } },
-          );
+          if (f.idx === 2)
+            mutations.push(
+              { ...data, issued_at: "2026-12-13T10:11:55Z" },
+              { ...data, status: "revoked" },
+            );
+          if (f.idx === 16)
+            mutations.push({ ...data, delivery_status: "failed" });
+          if (f.idx === 18)
+            mutations.push(
+              {
+                ...data,
+                event: {
+                  ...(data.event as Record<string, unknown>),
+                  status: "submitted",
+                },
+              },
+              {
+                ...data,
+                event: {
+                  ...(data.event as Record<string, unknown>),
+                  duty_acknowledgement: {
+                    acknowledged_at: null,
+                    acknowledged_by: null,
+                  },
+                },
+              },
+            );
           for (const mutated of mutations) {
-            const result = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
-              baseBundle.scenarios[f.idx]!.observed_client, { [key]: mutated });
-            expect(result.passed, `${f.idx}/${key}/${JSON.stringify(mutated).slice(0, 80)}`).toBe(false);
+            const result = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              "sr",
+              f.needsLoginBindings,
+              baseBundle.scenarios[f.idx]!.observed_client,
+              { [key]: mutated },
+            );
+            expect(
+              result.passed,
+              `${f.idx}/${key}/${JSON.stringify(mutated).slice(0, 80)}`,
+            ).toBe(false);
           }
-          const valid = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
-            baseBundle.scenarios[f.idx]!.observed_client, { [key]: data });
+          const valid = placeServerContainerR37(
+            f.idx,
+            f.detailKey,
+            "sr",
+            f.needsLoginBindings,
+            baseBundle.scenarios[f.idx]!.observed_client,
+            { [key]: data },
+          );
           expect(valid.errors, `${f.idx}/valid`).toEqual([]);
         }
         for (const idx of [2, 18] as const) {
-          const f = makeFixturesR37().find(item => item.idx === idx)!;
+          const f = makeFixturesR37().find((item) => item.idx === idx)!;
           const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
           const data = envelope.data as Record<string, unknown>;
-          const early = idx === 2 ? "2026-12-13T10:11:10Z" : "2026-12-13T10:19:10Z";
-          const result = placeServerContainerR37(idx, f.detailKey, "sr", f.needsLoginBindings,
-            baseBundle.scenarios[idx]!.observed_client, { observed_at_utc: early, [idx === 2 ? "payload" : "sos"]: data });
+          const early =
+            idx === 2 ? "2026-12-13T10:11:10Z" : "2026-12-13T10:19:10Z";
+          const result = placeServerContainerR37(
+            idx,
+            f.detailKey,
+            "sr",
+            f.needsLoginBindings,
+            baseBundle.scenarios[idx]!.observed_client,
+            { observed_at_utc: early, [idx === 2 ? "payload" : "sos"]: data },
+          );
           expect(result.passed, `${idx}/early`).toBe(false);
         }
       }, 180_000);
@@ -31984,6 +32077,111 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           expect(detectSensitiveDataLeaks(rendered)).toEqual([]);
         }
       });
+
+      it("Round-40: SOS queue masks every rendered row and middle-dot names", () => {
+        const headers = [
+          [
+            "Event number",
+            "Status",
+            "Wait",
+            "Driver",
+            "Plate",
+            "Trip",
+            "Location",
+            "Type",
+            "Severity",
+            "Owner",
+          ],
+          [
+            "事件編號",
+            "狀態",
+            "等待",
+            "駕駛",
+            "車牌",
+            "行程",
+            "位置",
+            "類型",
+            "嚴重程度",
+            "負責人",
+          ],
+        ];
+        const safe = [
+          "SOS-20261213101920-ABCDEF",
+          "Settled",
+          "2m",
+          "TEST-DRIVER-01",
+          "VEH-AND-01",
+          "—",
+          "—",
+          "Other",
+          "Major",
+          "DUTY-TEST-01",
+        ];
+        const unsafe = [...safe];
+        unsafe[3] = "TEST-PERSON-001";
+        unsafe[4] = "TEST-PLATE-001";
+        unsafe[6] = "TEST-ADDRESS-001";
+        for (const cols of headers) {
+          for (const delimiter of ["\t", "\n"]) {
+            const raw = [
+              cols.join(delimiter),
+              safe.join(delimiter),
+              unsafe.join(delimiter),
+            ].join("\n");
+            expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(
+              0,
+            );
+            const declared = runRound9Case((b) => {
+              b.unverifiedDeclarations = [
+                {
+                  gate: "background_offline_sos_evidence",
+                  code: "CUSTOM_CHECK",
+                  path: "$.scenarios[18]",
+                  message: raw,
+                  blocksLiveAcceptance: true,
+                },
+              ];
+            });
+            for (const diagnostic of [
+              redactDriverEvidenceText(raw),
+              JSON.stringify(redactDriverEvidenceObject({ note: raw })),
+              JSON.stringify(declared.errors),
+              JSON.stringify(declared.unverifiedItems),
+              formatEvaluationFailureSummary(declared),
+            ]) {
+              expect(diagnostic).not.toMatch(
+                /PERSON-001|PLATE-001|ADDRESS-001/,
+              );
+            }
+            const result = runRound9Case((b) => {
+              b.scenarios[18]!.observed_client += `\n${raw}`;
+            });
+            expect(result.errors.map((e) => e.code)).toContain(
+              "SENSITIVE_DATA_LEAK",
+            );
+            const masked = [
+              cols.join(delimiter),
+              safe.join(delimiter),
+              [
+                ...safe.slice(0, 3),
+                "[REDACTED]",
+                "[REDACTED]",
+                "—",
+                "[REDACTED]",
+                ...safe.slice(7),
+              ].join(delimiter),
+            ].join("\n");
+            expect(detectSensitiveDataLeaks(masked), masked).toEqual([]);
+          }
+        }
+        for (const name of ["DEMO·PERSON-001", "試驗·姓名樣本"]) {
+          const raw = `其他 · ${name} · TEST-PLATE-001 · —`;
+          expect(detectSensitiveDataLeaks(raw).length).toBeGreaterThan(0);
+          expect(redactDriverEvidenceText(raw)).not.toMatch(
+            /PLATE-001|PERSON-001|姓名樣本/,
+          );
+        }
+      }, 120_000);
 
       it("Round-38: SOS recipient summary labels and apostrophes redact completely", () => {
         const samples = [
