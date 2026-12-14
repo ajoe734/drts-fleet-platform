@@ -1,16 +1,17 @@
-import type {
-  AttendanceRecord,
-  DispatchJobRecord,
-  DriverRegistryRecord,
-  DriverStatementRecord,
-  DriverTaskRecord,
-  EmptyReason,
-  IncidentRecord,
-  MaintenanceRecord,
-  OwnedOrderRecord,
-  ReportJobRecord,
-  ShiftRecord,
-  VehicleRegistryRecord,
+import {
+  isIso8601InstantWithTimezone,
+  type AttendanceRecord,
+  type DispatchJobRecord,
+  type DriverRegistryRecord,
+  type DriverStatementRecord,
+  type DriverTaskRecord,
+  type EmptyReason,
+  type IncidentRecord,
+  type MaintenanceRecord,
+  type OwnedOrderRecord,
+  type ReportJobRecord,
+  type ShiftRecord,
+  type VehicleRegistryRecord,
 } from "@drts/contracts";
 
 type MoneyLike = {
@@ -408,6 +409,12 @@ export function buildRevenueInsights(
   const relevantTasks = uniqueCompletedTasks
     .map((task) => normalizeRevenueTask(task, ordersById))
     .filter((entry) => {
+      if (
+        !entry.completedAt ||
+        !isIso8601InstantWithTimezone(entry.completedAt)
+      ) {
+        return false;
+      }
       if (!matchesPeriod(entry.completedAt, filters.period, reference)) {
         return false;
       }
@@ -510,7 +517,10 @@ export function buildRevenueInsights(
   const uniqueStatements: DriverStatementRecord[] = [];
   const seenStatementIds = new Set<string>();
   for (const statement of statements) {
-    if (!statement?.statementId || seenStatementIds.has(statement.statementId)) {
+    if (
+      !statement?.statementId ||
+      seenStatementIds.has(statement.statementId)
+    ) {
       continue;
     }
     seenStatementIds.add(statement.statementId);
@@ -702,7 +712,7 @@ export function buildAttendanceHref(
 ): string {
   const nextView = overrides.view ?? filters.view;
   const nextDate =
-    "date" in overrides ? overrides.date ?? null : filters.date;
+    "date" in overrides ? (overrides.date ?? null) : filters.date;
   const nextDriverId = overrides.driverId ?? filters.driverId;
   const nextAnomaly = overrides.anomaly ?? filters.anomaly;
 
@@ -1111,8 +1121,7 @@ export function buildAttendanceCanonicalView(input: {
     rangeEnd,
     drivers: uniqueDrivers,
     driversById,
-    todayShifts:
-      filters.anomaly === "all" ? todayShifts : filteredShifts,
+    todayShifts: filters.anomaly === "all" ? todayShifts : filteredShifts,
     weekShifts,
     scopeShifts,
     scopeAttendance,
