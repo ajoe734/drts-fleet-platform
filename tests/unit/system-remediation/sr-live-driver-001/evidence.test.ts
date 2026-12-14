@@ -28462,6 +28462,1074 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
       }, 90_000);
     });
+
+    describe("Round-35 Codex review remediations", () => {
+      const snakeToCamelR35 = (key: string): string =>
+        key.replace(/_([a-z])/g, (_m, letter: string) => letter.toUpperCase());
+
+      const deepToCamelCaseR35 = (value: unknown): unknown => {
+        if (Array.isArray(value)) {
+          return value.map((item) => deepToCamelCaseR35(item));
+        }
+        if (value && typeof value === "object") {
+          return Object.fromEntries(
+            Object.entries(value).map(([key, nestedValue]) => [
+              snakeToCamelR35(key),
+              deepToCamelCaseR35(nestedValue),
+            ]),
+          );
+        }
+        return value;
+      };
+
+      const camelToSnakeR35 = (key: string): string =>
+        key
+          .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+          .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+          .toLowerCase();
+
+      const deepToSnakeCaseR35 = (value: unknown): unknown => {
+        if (Array.isArray(value)) {
+          return value.map((item) => deepToSnakeCaseR35(item));
+        }
+        if (value && typeof value === "object") {
+          return Object.fromEntries(
+            Object.entries(value).map(([key, nestedValue]) => [
+              camelToSnakeR35(key),
+              deepToSnakeCaseR35(nestedValue),
+            ]),
+          );
+        }
+        return value;
+      };
+
+      const attachLoginBindingsR35 = (b: DriverLiveEvidenceBundleInput) => {
+        b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            loginPayload,
+            "REQ-R35-AUTH-AND",
+            "2026-12-13T10:11:40Z",
+          ),
+        );
+        b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              ...loginPayload,
+              driverId: "TEST-DRIVER-02",
+              deviceId: "TEST-DEVICE-B",
+              bindingId: "TEST-BIND-IOS-01",
+              issuedAt: "2026-12-13T10:26:25Z",
+            },
+            "REQ-R35-AUTH-IOS",
+            "2026-12-13T10:26:40Z",
+          ),
+        );
+      };
+
+      const pushU_R35: Record<string, unknown> = {
+        pushEventId: "PUSH-ANDROID-001",
+        serverEventCorrelated: true,
+        deviceReceiptObserved: true,
+        driverId: loginPayload.driverId,
+        deviceId: loginPayload.deviceId,
+        bindingId: loginPayload.bindingId,
+        deliveryStatus: "delivered",
+        deliveredAt: "2026-12-13T10:18:05Z",
+        receivedAt: "2026-12-13T10:18:15Z",
+      };
+
+      const makeFixturesR35 = () =>
+        [
+          {
+            idx: 2,
+            detailKey: "auth_keyboard_detail" as const,
+            needsLoginBindings: false,
+            payload: loginPayload as Record<string, unknown>,
+            origUuid: "71111111-1111-4111-8111-111111111102",
+            newUuid: "82222222-2222-4222-8222-222222222202",
+            ts: "2026-12-13T10:11:40Z",
+            prevTs: "2026-12-13T10:11:39Z",
+          },
+          {
+            idx: 4,
+            detailKey: "navigation_detail" as const,
+            needsLoginBindings: false,
+            payload: taskEnvelopePayload as Record<string, unknown>,
+            origUuid: "71111111-1111-4111-8111-111111111104",
+            newUuid: "82222222-2222-4222-8222-222222222204",
+            ts: "2026-12-13T10:12:40Z",
+            prevTs: "2026-12-13T10:12:39Z",
+          },
+          {
+            idx: 6,
+            detailKey: "proof_detail" as const,
+            needsLoginBindings: false,
+            payload: makeRichOrderTask().task as Record<string, unknown>,
+            origUuid: "71111111-1111-4111-8111-111111111106",
+            newUuid: "82222222-2222-4222-8222-222222222206",
+            ts: "2026-12-13T10:13:40Z",
+            prevTs: "2026-12-13T10:13:39Z",
+          },
+          {
+            idx: 16,
+            detailKey: "push_detail" as const,
+            needsLoginBindings: true,
+            payload: pushU_R35,
+            origUuid: "71111111-1111-4111-8111-111111111116",
+            newUuid: "82222222-2222-4222-8222-222222222216",
+            ts: "2026-12-13T10:18:25Z",
+            prevTs: "2026-12-13T10:18:24Z",
+          },
+          {
+            idx: 18,
+            detailKey: "sos_detail" as const,
+            needsLoginBindings: false,
+            payload: makeReconciledOpsSos() as Record<string, unknown>,
+            origUuid: "71111111-1111-4111-8111-111111111118",
+            newUuid: "82222222-2222-4222-8222-222222222218",
+            ts: "2026-12-13T10:19:44Z",
+            prevTs: "2026-12-13T10:19:43Z",
+          },
+        ] as const;
+
+      const placeServerContainerR35 = (
+        idx: number,
+        detailKey:
+          | "auth_keyboard_detail"
+          | "navigation_detail"
+          | "proof_detail"
+          | "push_detail"
+          | "sos_detail",
+        placement: "obs" | "row_root" | "att_root" | "sr" | "detail",
+        needsLoginBindings: boolean,
+        clientText: string,
+        serverEnvelope: Record<string, unknown>,
+      ) =>
+        runRound9Case(
+          (b) => {
+            if (needsLoginBindings) {
+              attachLoginBindingsR35(b);
+            }
+            b.scenarios[idx]!.observed_client = clientText;
+            if (placement === "obs") {
+              b.scenarios[idx]!.observed_server_or_recipient =
+                JSON.stringify(serverEnvelope);
+            } else if (placement === "row_root") {
+              Object.assign(b.scenarios[idx]!, serverEnvelope);
+            } else if (placement === "detail") {
+              Object.assign(
+                b.scenarios[idx]![detailKey] as unknown as Record<
+                  string,
+                  unknown
+                >,
+                serverEnvelope,
+              );
+            }
+          },
+          (attIdx, attPayload) => {
+            if (attIdx !== idx) {
+              return false;
+            }
+            if (placement === "sr") {
+              Object.assign(
+                attPayload.server_readback as Record<string, unknown>,
+                serverEnvelope,
+              );
+              return true;
+            }
+            if (placement === "att_root") {
+              Object.assign(attPayload, serverEnvelope);
+              return true;
+            }
+            return false;
+          },
+        );
+
+      const makeSevenEntryDutyAlertSosR35 = (options?: {
+        renderedAt?: string;
+        receiptRecordedAt?: string;
+        fleetConfirmedAt?: string;
+        dutyOccurredAt?: string;
+        dutyRecordedAt?: string;
+        includeOpsAlertRendered?: boolean;
+        includeDutyAlertDispatched?: boolean;
+        dutyTimelineId?: string;
+      }) => {
+        const fleetConfirmedAt =
+          options?.fleetConfirmedAt ?? "2026-12-13T10:19:20.000Z";
+        const renderedAt = options?.renderedAt ?? "2026-12-13T10:19:25.000Z";
+        const receiptRecordedAt =
+          options?.receiptRecordedAt ?? "2026-12-13T10:19:25.250Z";
+        const dutyOccurredAt = options?.dutyOccurredAt ?? renderedAt;
+        const dutyRecordedAt = options?.dutyRecordedAt ?? receiptRecordedAt;
+        const latencyMs = Date.parse(renderedAt) - Date.parse(fleetConfirmedAt);
+
+        const base = makeReconciledOpsSos();
+        const event: Record<string, unknown> = {
+          ...base.event,
+        };
+        const incCreated = base.timeline[0]!;
+        const dutyAck = {
+          ...base.timeline[1]!,
+          occurredAt: "2026-12-13T10:19:30.000Z",
+          recordedAt: "2026-12-13T10:19:30.000Z",
+        };
+        const tail = base.timeline.slice(2);
+        const timeline: Array<Record<string, unknown>> = [incCreated];
+        if (options?.includeOpsAlertRendered !== false) {
+          timeline.push({
+            timelineId: "TL-AND-OPS-RENDER-R35",
+            sosEventId: "SOS-ANDROID-001",
+            eventType: "ops_alert_rendered",
+            actorType: "ops",
+            actorId: "DUTY-TEST-01",
+            occurredAt: renderedAt,
+            recordedAt: receiptRecordedAt,
+            payload: {
+              incidentId: "INC-AND-001",
+              fleetReportConfirmedAt: fleetConfirmedAt,
+              opsAlertRenderedAt: renderedAt,
+              opsAlertReceiptRecordedAt: receiptRecordedAt,
+              alertToOpsLatencyMs: latencyMs,
+            },
+          });
+        }
+        if (options?.includeDutyAlertDispatched !== false) {
+          timeline.push({
+            timelineId: options?.dutyTimelineId ?? "TL-AND-DUTY-DISP-R35",
+            sosEventId: "SOS-ANDROID-001",
+            eventType: "duty_alert_dispatched",
+            actorType: "system",
+            actorId: "system.driver-sos",
+            occurredAt: dutyOccurredAt,
+            recordedAt: dutyRecordedAt,
+            payload: {
+              incidentId: "INC-AND-001",
+              opsAlertRenderedAt: renderedAt,
+            },
+          });
+        }
+        timeline.push(dutyAck, ...tail);
+        return { event, timeline };
+      };
+
+      it("1. extracts prefixed/embedded JSON segments with per-segment meta into cross-readback checks and SOS 7-entry replay checks while preserving plain text and independent rereads", () => {
+        const fixtures = makeFixturesR35();
+        const fxByIdx = new Map(fixtures.map((f) => [f.idx, f] as const));
+
+        // Negatives A (9 mutations x 3 prefix modes = 27 cases)
+        const crossMutations: Array<{
+          idx: 2 | 4 | 6 | 16 | 18;
+          mutate: (q: Record<string, unknown>) => void;
+        }> = [
+          {
+            idx: 2,
+            mutate: (q) => {
+              q.bindingId = "TEST-BIND-AND-02";
+            },
+          },
+          {
+            idx: 4,
+            mutate: (q) => {
+              q.driverId = "TEST-DRIVER-02";
+            },
+          },
+          {
+            idx: 4,
+            mutate: (q) => {
+              q.taskId = "TASK-AND-002";
+            },
+          },
+          {
+            idx: 6,
+            mutate: (q) => {
+              ((q.proof as Record<string, unknown>).photos as string[])[0] =
+                "TEST-PHOTO-AND-04";
+            },
+          },
+          {
+            idx: 6,
+            mutate: (q) => {
+              (
+                (q.proof as Record<string, unknown>).expenseItems as Array<
+                  Record<string, unknown>
+                >
+              )[0]!.amountMinor = 3000;
+            },
+          },
+          {
+            idx: 16,
+            mutate: (q) => {
+              q.deliveredAt = "2026-12-13T10:18:04Z";
+            },
+          },
+          {
+            idx: 16,
+            mutate: (q) => {
+              q.receivedAt = "2026-12-13T10:18:14Z";
+            },
+          },
+          {
+            idx: 16,
+            mutate: (q) => {
+              q.bindingId = "TEST-BIND-AND-02";
+            },
+          },
+          {
+            idx: 18,
+            mutate: (q) => {
+              (q.timeline as Array<Record<string, unknown>>)[1]!.timelineId =
+                "TL-AND-NEW";
+            },
+          },
+        ];
+
+        for (const { idx, mutate } of crossMutations) {
+          const fx = fxByIdx.get(idx)!;
+          const serverEnv = toSnakeCaseApiEnvelope(
+            structuredClone(fx.payload),
+            fx.origUuid,
+            fx.ts,
+          );
+          const q = structuredClone(fx.payload);
+          mutate(q);
+          const clientEnv = deepToCamelCaseR35(
+            toSnakeCaseApiEnvelope(q, fx.newUuid, fx.prevTs),
+          );
+          const obsJson = JSON.stringify(serverEnv);
+          const clientJson = JSON.stringify(clientEnv);
+
+          for (const prefixMode of ["clientOnly", "obsOnly", "both"] as const) {
+            const res = runRound9Case((b) => {
+              if (fx.needsLoginBindings) {
+                attachLoginBindingsR35(b);
+              }
+              const defaultClient = b.scenarios[idx]!.observed_client;
+              const defaultObs = b.scenarios[idx]!.observed_server_or_recipient;
+              b.scenarios[idx]!.observed_client =
+                prefixMode === "clientOnly" || prefixMode === "both"
+                  ? `${defaultClient}\n${clientJson}`
+                  : clientJson;
+              b.scenarios[idx]!.observed_server_or_recipient =
+                prefixMode === "obsOnly" || prefixMode === "both"
+                  ? `${defaultObs}\n${obsJson}`
+                  : obsJson;
+            });
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.canAutoRecordAcceptance).toBe(false);
+            expect(res.errors.length).toBeGreaterThan(0);
+          }
+        }
+
+        // Negatives B (6 cases): 7-entry SOS replay with prefixed obs across normal (19:25/19:25.250) and skewed (19:41/19:24.800) clocks
+        for (const clock of [
+          {
+            renderedAt: "2026-12-13T10:19:25.000Z",
+            receiptRecordedAt: "2026-12-13T10:19:25.250Z",
+          },
+          {
+            renderedAt: "2026-12-13T10:19:41.000Z",
+            receiptRecordedAt: "2026-12-13T10:19:24.800Z",
+          },
+        ]) {
+          const x = makeSevenEntryDutyAlertSosR35(clock);
+          const yMutations = [
+            makeSevenEntryDutyAlertSosR35({
+              ...clock,
+              includeDutyAlertDispatched: false,
+            }),
+            makeSevenEntryDutyAlertSosR35({
+              ...clock,
+              includeOpsAlertRendered: false,
+              includeDutyAlertDispatched: false,
+            }),
+            makeSevenEntryDutyAlertSosR35({
+              ...clock,
+              dutyTimelineId: "TL-AND-DUTY-DISP-R35-CHANGED",
+            }),
+          ];
+          for (const y of yMutations) {
+            const negReplay = runRound9Case((b) => {
+              const defaultObs = b.scenarios[18]!.observed_server_or_recipient;
+              b.scenarios[18]!.observed_server_or_recipient = `${defaultObs}\n${JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  x,
+                  "REQ-R35-SOS-1",
+                  "2026-12-13T10:19:43Z",
+                ),
+              )}`;
+              Object.assign(
+                b.scenarios[18]!,
+                toSnakeCaseApiEnvelope(
+                  y,
+                  "REQ-R35-SOS-2",
+                  "2026-12-13T10:19:44Z",
+                ),
+              );
+            });
+            expect(negReplay.passed).toBe(false);
+            expect(negReplay.liveAcceptanceEligible).toBe(false);
+            expect(negReplay.canAutoRecordAcceptance).toBe(false);
+            expect(negReplay.errors.map((e) => e.code)).toContain(
+              "SOS_TIMELINE_REPLAY_CONFLICT",
+            );
+          }
+
+          // Negative C: two prefixed envelopes inside observed_server_or_recipient preserving per-segment meta.timestamp
+          const yDropDuty = makeSevenEntryDutyAlertSosR35({
+            ...clock,
+            includeDutyAlertDispatched: false,
+          });
+          const negMultiSeg = runRound9Case((b) => {
+            const defaultObs = b.scenarios[18]!.observed_server_or_recipient;
+            b.scenarios[18]!.observed_server_or_recipient = `${defaultObs}\n${JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                x,
+                "REQ-R35-SOS-SEG-1",
+                "2026-12-13T10:19:43Z",
+              ),
+            )}\n${JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                yDropDuty,
+                "REQ-R35-SOS-SEG-2",
+                "2026-12-13T10:19:44Z",
+              ),
+            )}`;
+          });
+          expect(negMultiSeg.passed).toBe(false);
+          expect(negMultiSeg.liveAcceptanceEligible).toBe(false);
+          expect(negMultiSeg.canAutoRecordAcceptance).toBe(false);
+          expect(negMultiSeg.errors.map((e) => e.code)).toContain(
+            "SOS_TIMELINE_REPLAY_CONFLICT",
+          );
+        }
+
+        // Positives: unmodified q with both client & obs prefixed (independent UUID + prevTs) passes for all 5 fixtures
+        for (const fx of fixtures) {
+          const serverEnv = toSnakeCaseApiEnvelope(
+            structuredClone(fx.payload),
+            fx.origUuid,
+            fx.ts,
+          );
+          const clientEnv = deepToCamelCaseR35(
+            toSnakeCaseApiEnvelope(
+              structuredClone(fx.payload),
+              fx.newUuid,
+              fx.prevTs,
+            ),
+          );
+          const posCase = runRound9Case((b) => {
+            if (fx.needsLoginBindings) {
+              attachLoginBindingsR35(b);
+            }
+            b.scenarios[fx.idx]!.observed_client =
+              `${b.scenarios[fx.idx]!.observed_client}\n${JSON.stringify(clientEnv)}`;
+            b.scenarios[fx.idx]!.observed_server_or_recipient =
+              `${b.scenarios[fx.idx]!.observed_server_or_recipient}\n${JSON.stringify(serverEnv)}`;
+          });
+          expect(posCase.errors).toEqual([]);
+          expect(posCase.unverifiedItems).toEqual([]);
+          expect(posCase.passed).toBe(true);
+          expect(posCase.canAutoRecordAcceptance).toBe(false);
+        }
+
+        // Positive: plain text without JSON and prefixed 7-entry SOS with consistent late readback both pass
+        const posPlain = runRound9Case((b) => {
+          b.scenarios[4]!.observed_client = `${b.scenarios[4]!.observed_client}\nVerified independent plain-text readback.`;
+        });
+        expect(posPlain.errors).toEqual([]);
+        expect(posPlain.passed).toBe(true);
+
+        const xNormal = makeSevenEntryDutyAlertSosR35();
+        const posPrefixedSos = runRound9Case((b) => {
+          b.scenarios[18]!.observed_server_or_recipient = `${b.scenarios[18]!.observed_server_or_recipient}\n${JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              xNormal,
+              "REQ-R35-SOS-POS-1",
+              "2026-12-13T10:19:43Z",
+            ),
+          )}`;
+          Object.assign(
+            b.scenarios[18]!,
+            toSnakeCaseApiEnvelope(
+              xNormal,
+              "REQ-R35-SOS-POS-2",
+              "2026-12-13T10:19:44Z",
+            ),
+          );
+        });
+        expect(posPrefixedSos.errors).toEqual([]);
+        expect(posPrefixedSos.unverifiedItems).toEqual([]);
+        expect(posPrefixedSos.passed).toBe(true);
+        expect(posPrefixedSos.canAutoRecordAcceptance).toBe(false);
+      }, 90_000);
+
+      it("2. merges equivalent aliases, rejects contradictory aliases, and detects pure entity wrappers and reversed photo sets as reused copies while preserving business notes, independent provenance, cross-scenario reuse, and independent reordered photos", () => {
+        const fixtures = makeFixturesR35();
+        const placements = [
+          "obs",
+          "row_root",
+          "att_root",
+          "sr",
+          "detail",
+        ] as const;
+
+        // Negatives A (25 + 25 = 50): equivalent driver_id/driverId alias on client or server across all 5 placements
+        for (const fx of fixtures) {
+          const baseEnv = toSnakeCaseApiEnvelope(
+            structuredClone(fx.payload),
+            fx.origUuid,
+            fx.ts,
+          ) as {
+            data: Record<string, unknown>;
+            meta: Record<string, unknown>;
+          };
+          const c = deepToCamelCaseR35(baseEnv.data) as Record<string, unknown>;
+          const cWithAlias = structuredClone(c);
+          const srvWithAlias = structuredClone(baseEnv) as {
+            data: Record<string, unknown>;
+            meta: Record<string, unknown>;
+          };
+          if (fx.idx === 18) {
+            const cEv = cWithAlias.event as Record<string, unknown>;
+            cEv.driver_id = cEv.driverId;
+            const sEv = srvWithAlias.data.event as Record<string, unknown>;
+            sEv.driverId = sEv.driver_id;
+          } else {
+            cWithAlias.driver_id = cWithAlias.driverId;
+            srvWithAlias.data.driverId = srvWithAlias.data.driver_id;
+          }
+
+          for (const placement of placements) {
+            const resCliAlias = placeServerContainerR35(
+              fx.idx,
+              fx.detailKey,
+              placement,
+              fx.needsLoginBindings,
+              JSON.stringify(cWithAlias),
+              baseEnv,
+            );
+            expect(resCliAlias.passed).toBe(false);
+            expect(resCliAlias.liveAcceptanceEligible).toBe(false);
+            expect(resCliAlias.canAutoRecordAcceptance).toBe(false);
+            expect(resCliAlias.errors.map((e) => e.code)).toContain(
+              "REUSED_SCENARIO_OBSERVATION",
+            );
+
+            const resSrvAlias = placeServerContainerR35(
+              fx.idx,
+              fx.detailKey,
+              placement,
+              fx.needsLoginBindings,
+              JSON.stringify(c),
+              srvWithAlias,
+            );
+            expect(resSrvAlias.passed).toBe(false);
+            expect(resSrvAlias.liveAcceptanceEligible).toBe(false);
+            expect(resSrvAlias.canAutoRecordAcceptance).toBe(false);
+            expect(resSrvAlias.errors.map((e) => e.code)).toContain(
+              "REUSED_SCENARIO_OBSERVATION",
+            );
+          }
+        }
+
+        // Negatives B: contradictory aliases (driverId vs driver_id with different values) must be rejected
+        for (const fx of [fixtures[1]!, fixtures[4]!]) {
+          const baseEnv = toSnakeCaseApiEnvelope(
+            structuredClone(fx.payload),
+            fx.origUuid,
+            fx.ts,
+          ) as {
+            data: Record<string, unknown>;
+            meta: Record<string, unknown>;
+          };
+          const indepClientEnv = toSnakeCaseApiEnvelope(
+            structuredClone(fx.payload),
+            fx.newUuid,
+            fx.prevTs,
+          );
+          const cliContradict = deepToCamelCaseR35(indepClientEnv) as {
+            data: Record<string, unknown>;
+          };
+          const srvContradict = structuredClone(baseEnv);
+          if (fx.idx === 18) {
+            (cliContradict.data.event as Record<string, unknown>).driver_id =
+              "TEST-DRIVER-99";
+            (srvContradict.data.event as Record<string, unknown>).driverId =
+              "TEST-DRIVER-99";
+          } else {
+            cliContradict.data.driver_id = "TEST-DRIVER-99";
+            srvContradict.data.driverId = "TEST-DRIVER-99";
+          }
+
+          const resCliBad = placeServerContainerR35(
+            fx.idx,
+            fx.detailKey,
+            "obs",
+            false,
+            JSON.stringify(cliContradict),
+            baseEnv,
+          );
+          expect(resCliBad.passed).toBe(false);
+          expect(resCliBad.liveAcceptanceEligible).toBe(false);
+          expect(resCliBad.canAutoRecordAcceptance).toBe(false);
+          expect(resCliBad.errors.length).toBeGreaterThan(0);
+
+          const resSrvBad = placeServerContainerR35(
+            fx.idx,
+            fx.detailKey,
+            "obs",
+            false,
+            JSON.stringify(deepToCamelCaseR35(indepClientEnv)),
+            srvContradict,
+          );
+          expect(resSrvBad.passed).toBe(false);
+          expect(resSrvBad.liveAcceptanceEligible).toBe(false);
+          expect(resSrvBad.canAutoRecordAcceptance).toBe(false);
+          expect(resSrvBad.errors.length).toBeGreaterThan(0);
+        }
+
+        // Negatives C (15 cases): pure entity wrappers ({ session: c } on [2], { task: c } on [4] & [6]) across 5 placements
+        for (const wrapperSpec of [
+          { fx: fixtures[0]!, wrapperKey: "session" as const },
+          { fx: fixtures[1]!, wrapperKey: "task" as const },
+          { fx: fixtures[2]!, wrapperKey: "task" as const },
+        ]) {
+          const { fx, wrapperKey } = wrapperSpec;
+          const baseEnv = toSnakeCaseApiEnvelope(
+            structuredClone(fx.payload),
+            fx.origUuid,
+            fx.ts,
+          ) as {
+            data: Record<string, unknown>;
+            meta: Record<string, unknown>;
+          };
+          const c = deepToCamelCaseR35(baseEnv.data) as Record<string, unknown>;
+          const wrappedClientJson = JSON.stringify({ [wrapperKey]: c });
+          for (const placement of placements) {
+            const res = placeServerContainerR35(
+              fx.idx,
+              fx.detailKey,
+              placement,
+              fx.needsLoginBindings,
+              wrappedClientJson,
+              baseEnv,
+            );
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.canAutoRecordAcceptance).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "REUSED_SCENARIO_OBSERVATION",
+            );
+          }
+        }
+
+        // Negatives D (5 cases): [6] reversed c.proof.photos without independent envelope provenance across 5 placements
+        const fx6 = fixtures[2]!;
+        const baseEnv6 = toSnakeCaseApiEnvelope(
+          structuredClone(fx6.payload),
+          fx6.origUuid,
+          fx6.ts,
+        ) as {
+          data: Record<string, unknown>;
+          meta: Record<string, unknown>;
+        };
+        const c6 = deepToCamelCaseR35(baseEnv6.data) as Record<string, unknown>;
+        const c6Reversed = structuredClone(c6);
+        (c6Reversed.proof as Record<string, unknown>).photos = [
+          ...((c6Reversed.proof as Record<string, unknown>).photos as string[]),
+        ].reverse();
+        const c6ReversedJson = JSON.stringify(c6Reversed);
+        for (const placement of placements) {
+          const res = placeServerContainerR35(
+            fx6.idx,
+            fx6.detailKey,
+            placement,
+            false,
+            c6ReversedJson,
+            baseEnv6,
+          );
+          expect(res.passed).toBe(false);
+          expect(res.liveAcceptanceEligible).toBe(false);
+          expect(res.canAutoRecordAcceptance).toBe(false);
+          expect(res.errors.map((e) => e.code)).toContain(
+            "REUSED_SCENARIO_OBSERVATION",
+          );
+        }
+
+        // Positives:
+        // 1. Non-empty business notes on server passes
+        const diffServerEnv6 = structuredClone(baseEnv6);
+        (diffServerEnv6.data.proof as Record<string, unknown>).notes =
+          "server reconciled proof note";
+        const posNotes = placeServerContainerR35(
+          fx6.idx,
+          fx6.detailKey,
+          "obs",
+          false,
+          JSON.stringify(c6),
+          diffServerEnv6,
+        );
+        expect(posNotes.errors).toEqual([]);
+        expect(posNotes.unverifiedItems).toEqual([]);
+        expect(posNotes.passed).toBe(true);
+        expect(posNotes.canAutoRecordAcceptance).toBe(false);
+
+        // 2. Independent envelope (new UUID + 1s earlier) with equivalent alias & wrapper passes
+        const fx4 = fixtures[1]!;
+        const baseEnv4 = toSnakeCaseApiEnvelope(
+          structuredClone(fx4.payload),
+          fx4.origUuid,
+          fx4.ts,
+        );
+        const indepClientEnv4 = deepToCamelCaseR35(
+          toSnakeCaseApiEnvelope(
+            structuredClone(fx4.payload),
+            fx4.newUuid,
+            fx4.prevTs,
+          ),
+        ) as { data: Record<string, unknown>; meta: Record<string, unknown> };
+        indepClientEnv4.data.driver_id = indepClientEnv4.data.driverId;
+        const posIndepAlias = placeServerContainerR35(
+          fx4.idx,
+          fx4.detailKey,
+          "obs",
+          false,
+          JSON.stringify(indepClientEnv4),
+          baseEnv4,
+        );
+        expect(posIndepAlias.errors).toEqual([]);
+        expect(posIndepAlias.passed).toBe(true);
+
+        // 3. Cross-scenario same-order [4]/[10] passes
+        const posCrossOrder = runRound9Case((b) => {
+          b.scenarios[4]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              taskEnvelopePayload,
+              "71111111-1111-4111-8111-111111111104",
+              "2026-12-13T10:12:40Z",
+            ),
+          );
+          b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              taskEnvelopePayload,
+              "71111111-1111-4111-8111-111111111199",
+              "2026-12-13T10:15:40Z",
+            ),
+          );
+        });
+        expect(posCrossOrder.errors).toEqual([]);
+        expect(posCrossOrder.passed).toBe(true);
+
+        // 4. Independent envelope (new UUID + 1s earlier) on [6] client with reversed proof.photos passes
+        const indepClientPayload6 = structuredClone(fx6.payload);
+        (
+          (indepClientPayload6.proof as Record<string, unknown>)
+            .photos as string[]
+        ).reverse();
+        const indepClientEnv6 = deepToCamelCaseR35(
+          toSnakeCaseApiEnvelope(indepClientPayload6, fx6.newUuid, fx6.prevTs),
+        );
+        const posIndepReversed = placeServerContainerR35(
+          fx6.idx,
+          fx6.detailKey,
+          "obs",
+          false,
+          JSON.stringify(indepClientEnv6),
+          baseEnv6,
+        );
+        expect(posIndepReversed.errors).toEqual([]);
+        expect(posIndepReversed.unverifiedItems).toEqual([]);
+        expect(posIndepReversed.passed).toBe(true);
+        expect(posIndepReversed.canAutoRecordAcceptance).toBe(false);
+      }, 90_000);
+
+      it("3. detects and redacts SOS recipient driverLabel, plateLabel, locationLabel, and incident.location across camel/snake shapes and all five diagnostic surfaces while preserving null, [REDACTED], ID fallbacks, em-dash, and permission location", () => {
+        const baseSos = makeReconciledOpsSos();
+        const evEventNo = "SOS-20261213101920-ABCDEF";
+        const evVehicleId = "VEH-AND-01";
+        const evDriverId = "TEST-DRIVER-01";
+        const ev: Record<string, unknown> = {
+          ...baseSos.event,
+          eventNo: evEventNo,
+          vehicleId: evVehicleId,
+          driverId: evDriverId,
+          location: {
+            lat: 25.033,
+            lng: 121.565,
+            reverseGeocodedAddress: "TEST-ADDRESS-001",
+          },
+        };
+        const incidentCamel: Record<string, unknown> = {
+          incidentId: "INC-AND-001",
+          title: `Driver SOS ${evEventNo}`,
+          description: `Driver SOS ${evEventNo} submitted from the driver app.`,
+          category: "other",
+          severity: "high",
+          status: "closed",
+          relatedOrderId: null,
+          relatedVehicleId: evVehicleId,
+          relatedDriverId: evDriverId,
+          relatedComplaintCaseNo: null,
+          reportedBy: evDriverId,
+          assignedTo: "DUTY-TEST-01",
+          escalationTarget: null,
+          sourceDispatchExceptionOrderId: null,
+          occurredAt: ev.originalTriggeredAt,
+          location: "TEST-ADDRESS-001",
+          resolutionNote: null,
+          serviceRecoveryActions: [],
+          matchingSuppression: {
+            active: true,
+            reasonCode: "incident",
+            sourceIncidentId: "INC-AND-001",
+            expiresAt: "2026-12-13T11:19:20Z",
+            liftedAt: null,
+          },
+          availableActions: [],
+          createdAt: "2026-12-13T10:19:20Z",
+          updatedAt: "2026-12-13T10:19:40Z",
+        };
+        const rowCamel: Record<string, unknown> = {
+          id: "INC-AND-001",
+          eventNo: evEventNo,
+          statusLabel: "已結案",
+          statusTone: "neutral",
+          waitLabel: "—",
+          elapsedLabel: "1m",
+          driverLabel: "TEST-PERSON-001",
+          plateLabel: "TEST-PLATE-001",
+          orderLabel: "—",
+          locationLabel: "TEST-ADDRESS-001",
+          typeLabel: "Driver SOS",
+          severityLabel: "高",
+          severityTone: "warn",
+          ackLabel: "DUTY-TEST-01",
+          occurredAtLabel: "10:19",
+          isPending: false,
+          isCriticalAlert: false,
+          highlight: false,
+          incident: incidentCamel,
+        };
+        const minCamel: Record<string, unknown> = {
+          driverLabel: "TEST-PERSON-001",
+          plateLabel: "TEST-PLATE-001",
+          locationLabel: "TEST-ADDRESS-001",
+          incident: {
+            incidentId: "INC-AND-001",
+            location: "TEST-ADDRESS-001",
+          },
+        };
+
+        const leakShapes: Array<Record<string, unknown>> = [
+          { row: rowCamel },
+          deepToSnakeCaseR35({ row: rowCamel }) as Record<string, unknown>,
+          { incident: incidentCamel },
+          deepToSnakeCaseR35({ incident: incidentCamel }) as Record<
+            string,
+            unknown
+          >,
+          minCamel,
+          deepToSnakeCaseR35(minCamel) as Record<string, unknown>,
+        ];
+
+        const leakTokens = [
+          "TEST-PERSON-001",
+          "TEST-PLATE-001",
+          "TEST-ADDRESS-001",
+        ] as const;
+
+        for (const qObj of leakShapes) {
+          const qJson = JSON.stringify(qObj);
+
+          // Placement 1: [18] attachment root
+          const negAttRoot = runRound9Case(undefined, (attIdx, att) => {
+            if (attIdx !== 18) {
+              return false;
+            }
+            Object.assign(att, qObj);
+            return true;
+          });
+          expect(negAttRoot.passed).toBe(false);
+          expect(negAttRoot.liveAcceptanceEligible).toBe(false);
+          expect(negAttRoot.canAutoRecordAcceptance).toBe(false);
+          expect(negAttRoot.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negAttRoot.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          // Placement 2: [18] observed_server_or_recipient envelope
+          const negObs = runRound9Case((b) => {
+            b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                { ...makeReconciledOpsSos(), ...qObj },
+                "REQ-R35-SOS-LEAK",
+                "2026-12-13T10:19:44Z",
+              ),
+            );
+          });
+          expect(negObs.passed).toBe(false);
+          expect(negObs.liveAcceptanceEligible).toBe(false);
+          expect(negObs.canAutoRecordAcceptance).toBe(false);
+          expect(negObs.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negObs.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          // Placement 3: [18] observed_client next line
+          const negClient = runRound9Case((b) => {
+            b.scenarios[18]!.observed_client = `${b.scenarios[18]!.observed_client}\n${qJson}`;
+          });
+          expect(negClient.passed).toBe(false);
+          expect(negClient.liveAcceptanceEligible).toBe(false);
+          expect(negClient.canAutoRecordAcceptance).toBe(false);
+          expect(negClient.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negClient.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          // Five diagnostic/redaction zero-echo surfaces
+          const redactedText = redactDriverEvidenceText(qJson);
+          expect(redactedText).toContain("[REDACTED]");
+          const redactedNote = JSON.stringify(
+            redactDriverEvidenceObject({ note: qJson }),
+          );
+          expect(redactedNote).toContain("[REDACTED]");
+
+          const declLeak = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "bundle",
+                path: "$",
+                code: "NO_PROOF",
+                blocksLiveAcceptance: true,
+                message: qJson,
+              },
+            ];
+          });
+          expect(declLeak.passed).toBe(false);
+          expect(declLeak.liveAcceptanceEligible).toBe(false);
+          expect(declLeak.canAutoRecordAcceptance).toBe(false);
+          const errorsJson = JSON.stringify(declLeak.errors);
+          const unverifiedJson = JSON.stringify(declLeak.unverifiedItems);
+          const summaryText = formatEvaluationFailureSummary(declLeak);
+
+          for (const token of leakTokens) {
+            expect(redactedText).not.toContain(token);
+            expect(redactedNote).not.toContain(token);
+            expect(errorsJson).not.toContain(token);
+            expect(unverifiedJson).not.toContain(token);
+            expect(summaryText).not.toContain(token);
+          }
+        }
+
+        // Positives: null, [REDACTED], ID fallbacks, em-dash "—", and permission location pass cleanly
+        const positiveShapes: Array<Record<string, unknown>> = [
+          {
+            driverLabel: null,
+            plateLabel: null,
+            locationLabel: null,
+            incident: { incidentId: "INC-AND-001", location: null },
+          },
+          {
+            driverLabel: "[REDACTED]",
+            plateLabel: "[REDACTED]",
+            locationLabel: "[REDACTED]",
+            incident: { incidentId: "INC-AND-001", location: "[REDACTED]" },
+          },
+          {
+            row: {
+              ...rowCamel,
+              driverLabel: "TEST-DRIVER-01",
+              plateLabel: "VEH-AND-01",
+              locationLabel: "—",
+              incident: { ...incidentCamel, location: null },
+            },
+          },
+          {
+            driverLabel: "TEST-DRIVER-01",
+            plateLabel: "VEH-AND-01",
+            locationLabel: "—",
+            incident: { incidentId: "INC-AND-001", location: "—" },
+          },
+        ];
+
+        for (const baseQ of positiveShapes) {
+          for (const qObj of [
+            baseQ,
+            deepToSnakeCaseR35(baseQ) as Record<string, unknown>,
+          ]) {
+            const posSos = runRound9Case(
+              (b) => {
+                b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    { ...makeReconciledOpsSos(), ...qObj },
+                    "REQ-R35-SOS-POS",
+                    "2026-12-13T10:19:44Z",
+                  ),
+                );
+                b.scenarios[18]!.observed_client = `${b.scenarios[18]!.observed_client}\n${JSON.stringify(qObj)}`;
+              },
+              (attIdx, att) => {
+                if (attIdx !== 18) {
+                  return false;
+                }
+                Object.assign(att, qObj);
+                return true;
+              },
+            );
+            expect(posSos.errors).toEqual([]);
+            expect(posSos.unverifiedItems).toEqual([]);
+            expect(posSos.sensitiveLeaks).toEqual([]);
+            expect(posSos.passed).toBe(true);
+            expect(posSos.canAutoRecordAcceptance).toBe(false);
+          }
+        }
+
+        // Positive permission location (both structured object in scenario[0] and string state under permissions)
+        const permObj = {
+          location: { denied_observed: true, regranted_observed: true },
+          camera: { denied_observed: true, regranted_observed: true },
+          notifications: { denied_observed: true, regranted_observed: true },
+        };
+        const posPermLocation = runRound9Case(
+          (b) => {
+            b.scenarios[0]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                { permissions: permObj },
+                "REQ-R35-PERM-POS",
+                "2026-12-13T10:10:40Z",
+              ),
+            );
+          },
+          (attIdx, att) => {
+            if (attIdx !== 0) {
+              return false;
+            }
+            Object.assign(att, { permissions: permObj });
+            return true;
+          },
+        );
+        expect(posPermLocation.errors).toEqual([]);
+        expect(posPermLocation.unverifiedItems).toEqual([]);
+        expect(posPermLocation.sensitiveLeaks).toEqual([]);
+        expect(posPermLocation.passed).toBe(true);
+        expect(posPermLocation.canAutoRecordAcceptance).toBe(false);
+
+        const permStringObj = {
+          permissions: {
+            location: "granted",
+            camera: "granted",
+            notifications: "granted",
+          },
+        };
+        expect(detectSensitiveDataLeaks(permStringObj)).toEqual([]);
+        expect(redactDriverEvidenceObject(permStringObj)).toEqual(
+          permStringObj,
+        );
+      }, 90_000);
+    });
   });
 });
 
