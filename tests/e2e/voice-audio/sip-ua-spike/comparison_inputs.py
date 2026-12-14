@@ -172,6 +172,10 @@ BARESIP_NETWORK_ISOLATION_PREMISE = (
     "Requires an isolated network namespace with only loopback (lo) up: "
     "baresip v4.14.0 binds RTP/RTCP ports 16000-16001 on wildcard interfaces (src/stream.c)."
 )
+TIMED_PLAYBACK_NOT_RETURN_TRIGGER_NOTICE = (
+    "Timed SIPp <pause> playback or fixed-delay baresip /ausrc switching "
+    "MUST NOT be counted as return-audio-triggered interruption."
+)
 
 
 class ComparisonInputError(ValueError):
@@ -260,9 +264,9 @@ def validate_sip_uri(
     require(int(port_text) == expected_port, f"unexpected SIP URI port: {port_text}")
 
 
-def _validate_safe_path_string(path: Path) -> str:
+def _validate_safe_path_string(path: Path | str) -> str:
     """Restrict paths to characters read verbatim by both SIPp 3.8.0 and baresip 4.14.0."""
-    text = str(path)
+    text = path if isinstance(path, str) else str(path)
     require(bool(text), "path must be non-empty")
     _validate_no_whitespace(text, "path")
     require(
@@ -285,19 +289,53 @@ def _validate_no_whitespace(text: str, label: str) -> str:
     return text
 
 
-def _validate_baresip_audio_dev_path(path: Path, label: str) -> str:
-    """Validate path string against baresip v4.14.0 128-byte (127 + NUL) audio device buffer."""
-    text = _validate_safe_path_string(path)
-    _validate_no_whitespace(text, label)
-    encoded_len = len(text.encode("utf-8"))
+def _validate_canonical_abs_path_raw(
+    raw: Any,
+    label: str,
+    *,
+    max_bytes: int | None = None,
+    limit_desc: str = "",
+) -> str:
+    """Validate raw path string before Path() normalization (verbatim chars, length, canonical form)."""
+    require(isinstance(raw, str) and bool(raw), f"{label} must be a non-empty path")
+    _validate_no_whitespace(raw, label)
+    require(raw.startswith("/"), f"{label} must be an absolute path: {raw!r}")
     require(
-        encoded_len <= BARESIP_AUDIO_DEV_MAX_BYTES,
+        ".." not in raw.split("/"),
+        f"{label} must not contain '..' traversal segments: {raw!r}",
+    )
+    require(
+        _SAFE_PATH_RE.fullmatch(raw) is not None,
         (
-            f"{label} exceeds baresip 128-byte (127-byte + NUL) audio device field limit "
-            f"({encoded_len} bytes); use a shorter temp directory: {text}"
+            f"{label} contains unsafe delimiter, SIPp/XML/baresip metacharacters, "
+            f"or control characters: {raw!r}"
         ),
     )
-    return text
+    if max_bytes is not None:
+        encoded_len = len(raw.encode("utf-8"))
+        require(
+            encoded_len <= max_bytes,
+            f"{label} exceeds {limit_desc} ({encoded_len} bytes); use a shorter temp directory: {raw}",
+        )
+    require(
+        not raw.endswith("/")
+        and "//" not in raw
+        and "." not in raw.split("/")
+        and os.path.normpath(raw) == raw,
+        f"{label} must be a canonical path without trailing '/', '//', or '.' segments: {raw!r}",
+    )
+    return raw
+
+
+def _validate_baresip_audio_dev_path(path: Path | str, label: str) -> str:
+    """Validate raw path string against baresip v4.14.0 128-byte (127 + NUL) audio device buffer."""
+    raw = path if isinstance(path, str) else str(path)
+    return _validate_canonical_abs_path_raw(
+        raw,
+        label,
+        max_bytes=BARESIP_AUDIO_DEV_MAX_BYTES,
+        limit_desc="baresip 128-byte (127-byte + NUL) audio device field limit",
+    )
 
 
 def _validate_baresip_dir_path_len(text: str, label: str) -> str:
@@ -313,7 +351,7 @@ def _validate_baresip_dir_path_len(text: str, label: str) -> str:
 def _validate_baresip_module_path(raw: Any) -> str:
     """Validate baresip ``module_path`` is a clean, absolute directory path without traversal."""
     require(isinstance(raw, (str, Path)), "baresip module_path must be a string or Path")
-    text = str(raw)
+    text = raw if isinstance(raw, str) else str(raw)
     require(bool(text), "baresip config missing module_path")
     _validate_no_whitespace(text, "baresip module_path")
     require(
@@ -321,7 +359,7 @@ def _validate_baresip_module_path(raw: Any) -> str:
         f"baresip module_path must be an absolute directory path (not relative '.'): {text}",
     )
     require(
-        ".." not in PurePosixPath(text).parts,
+        ".." not in text.split("/"),
         f"baresip module_path must not contain '..' traversal segments: {text}",
     )
     require(
@@ -332,6 +370,13 @@ def _validate_baresip_module_path(raw: Any) -> str:
         ),
     )
     _validate_baresip_dir_path_len(text, "baresip module_path")
+    require(
+        not text.endswith("/")
+        and "//" not in text
+        and "." not in text.split("/")
+        and os.path.normpath(text) == text,
+        f"baresip module_path must be a canonical path without trailing '/', '//', or '.' segments: {text!r}",
+    )
     return text
 
 
@@ -548,6 +593,17 @@ def _render_sipp_xml(first_ulaw: Path, interrupt_ulaw: Path, target: ComparisonT
     )
 
 
+def _render_baresip_account_line(target: ComparisonTarget) -> str:
+    """Render the canonical isolated baresip account line."""
+    return (
+        f"<sip:{target.caller_user}@{target.host}:{target.caller_sip_port};transport=udp>;"
+        f"regint={target.register_interval};"
+        f"audio_codecs={target.codec}/{RATE}/1;"
+        f"ptime={target.ptime_ms};"
+        "answermode=manual"
+    )
+
+
 def _render_baresip_files(
     first_wav: Path,
     interrupt_wav: Path,
@@ -595,13 +651,7 @@ def _render_baresip_files(
     ])
     accounts_text = "\n".join([
         f"# Isolated loopback account for baresip {BARESIP_VERSION} (registration disabled).",
-        (
-            f"<sip:{target.caller_user}@{target.host}:{target.caller_sip_port};transport=udp>;"
-            f"regint={target.register_interval};"
-            f"audio_codecs={target.codec}/{RATE}/1;"
-            f"ptime={target.ptime_ms};"
-            "answermode=manual"
-        ),
+        _render_baresip_account_line(target),
         "",
     ])
     contacts_text = "# Intentionally empty for isolated loopback comparison.\n"
@@ -1042,13 +1092,12 @@ def parse_and_validate_sipp_xml(
         require(loop_count == "1", f"SIPp {seg_label} rtp_stream loop count must be 1, got {loop_count!r}")
         require(payload_type == str(PCMU_PAYLOAD_TYPE),
                 f"SIPp {seg_label} rtp_stream payload type must be 0 (PCMU), got {payload_type!r}")
+        _validate_canonical_abs_path_raw(raw_path, f"SIPp {seg_label} rtp_stream path")
         ulaw_path = Path(raw_path)
-        require(ulaw_path.is_absolute(), f"SIPp {seg_label} rtp_stream path must be absolute: {raw_path!r}")
-        _validate_safe_path_string(ulaw_path)
         segment_durations_ms.append(_check_ulaw_segment(ulaw_path, expected_hz, forbidden_hz, seg_label))
         if expected_path is not None:
-            require(ulaw_path.resolve() == expected_path.resolve(),
-                    f"SIPp {seg_label} rtp_stream path mismatch: {ulaw_path}")
+            require(raw_path == str(expected_path.resolve()),
+                    f"SIPp {seg_label} rtp_stream path mismatch: {raw_path}")
         parsed_streams.append(ulaw_path)
 
     first_ms, interrupt_ms = segment_durations_ms
@@ -1099,19 +1148,42 @@ def parse_and_validate_sipp_xml(
     }
 
 
+def _read_baresip_active_lines(path: Path, label: str) -> list[str]:
+    """Read active lines matching baresip v4.14.0 conf_parse (skip only empty lines or col-0 '#')."""
+    require(not path.is_symlink() and path.is_file(), f"missing {label}: {path}")
+    raw_bytes = path.read_bytes()
+    require(b"\x00" not in raw_bytes, f"{label} must not contain NUL bytes")
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ComparisonInputError(f"{label} is not valid UTF-8: {error}") from error
+    require("\r" not in raw_text, f"{label} must use LF line endings without CR")
+    active: list[str] = []
+    for raw_line in raw_text.split("\n"):
+        if raw_line == "" or raw_line.startswith("#"):
+            continue
+        require(
+            not any(ord(ch) < 32 or ch in "\u0085\u2028\u2029" for ch in raw_line),
+            f"{label} contains control characters or non-LF line breaks: {raw_line!r}",
+        )
+        active.append(raw_line)
+    return active
+
+
 def _parse_baresip_main_config(config_path: Path) -> tuple[dict[str, str], list[str], list[str]]:
     """Parse baresip ``config`` directives, ``module`` list, and ``module_app`` list."""
-    require(not config_path.is_symlink() and config_path.is_file(), f"missing baresip config: {config_path}")
     settings: dict[str, str] = {}
     modules: list[str] = []
     module_apps: list[str] = []
-    for raw_line in config_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split(None, 1)
-        require(len(parts) == 2, f"malformed baresip config line: {raw_line!r}")
-        key, value = parts[0], parts[1].strip()
+    for raw_line in _read_baresip_active_lines(config_path, "baresip config"):
+        require(
+            raw_line == raw_line.strip(),
+            f"baresip config line must not have leading or trailing whitespace: {raw_line!r}",
+        )
+        parts = raw_line.split(" ", 1)
+        require(len(parts) == 2 and bool(parts[0]) and bool(parts[1]), f"malformed baresip config line: {raw_line!r}")
+        key, value = parts[0], parts[1]
+        _validate_no_whitespace(value, f"baresip config {key}")
         require(key not in FORBIDDEN_BARESIP_DIRECTIVES, f"forbidden external/video directive: {key}")
         require(key in ALLOWED_BARESIP_DIRECTIVES, f"unexpected baresip config directive: {key}")
         if key == "module":
@@ -1128,24 +1200,29 @@ def _parse_baresip_main_config(config_path: Path) -> tuple[dict[str, str], list[
 
 def _parse_baresip_accounts(accounts_path: Path) -> dict[str, Any]:
     """Parse baresip ``accounts`` file and enforce isolated unregistered single-codec profile."""
-    require(not accounts_path.is_symlink() and accounts_path.is_file(), f"missing baresip accounts: {accounts_path}")
-    lines = [
-        line.strip()
-        for line in accounts_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
+    lines = _read_baresip_active_lines(accounts_path, "baresip accounts")
     require(len(lines) == 1, f"expected exactly 1 baresip loopback account, found {len(lines)}")
     line = lines[0]
-    require(line.startswith("<") and ">" in line, f"malformed baresip account line: {line!r}")
+    require(not any(ch.isspace() for ch in line), f"baresip account line must not contain whitespace: {line!r}")
+    require(
+        line.startswith("<") and ">" in line and line.count("<") == 1 and line.count(">") == 1,
+        f"malformed baresip account line: {line!r}",
+    )
     uri, rest = line[1:].split(">", 1)
     validate_sip_uri(uri, expected_user=CALLER_USER, expected_port=CALLER_SIP_PORT, allow_transport_udp=True)
     require(uri.endswith(";transport=udp"), "baresip account URI must pin ;transport=udp")
 
+    require(
+        rest.startswith(";"),
+        f"baresip account parameters must begin with ';' delimiter after '>': {rest!r}",
+    )
+    require(
+        not rest.endswith(";"),
+        f"baresip account parameters must not end with trailing ';': {rest!r}",
+    )
     params: dict[str, str] = {}
-    for token in rest.split(";"):
-        token = token.strip()
-        if not token:
-            continue
+    for token in rest[1:].split(";"):
+        require(bool(token), f"empty baresip account parameter between ';' delimiters: {rest!r}")
         require("=" in token, f"malformed baresip account parameter: {token!r}")
         key, value = token.split("=", 1)
         require(key not in FORBIDDEN_BARESIP_ACCOUNT_PARAMS, f"forbidden baresip account parameter: {key}")
@@ -1158,6 +1235,11 @@ def _parse_baresip_accounts(accounts_path: Path) -> dict[str, Any]:
             "baresip account must pin audio_codecs=PCMU/8000/1")
     require(params.get("ptime") == str(PTIME_MS), "baresip account must pin ptime=20")
     require(params.get("answermode") == "manual", "baresip account must set answermode=manual")
+    expected_line = _render_baresip_account_line(ComparisonTarget())
+    require(
+        line == expected_line,
+        f"baresip account line deviates from canonical isolated format: {line!r}",
+    )
     return {"uri": uri, "params": params}
 
 
@@ -1192,10 +1274,9 @@ def parse_and_validate_baresip_config(
     require(settings.get("ausrc_format") == "s16", "baresip ausrc_format must be s16")
     require(settings.get("auplay_format") == "s16", "baresip auplay_format must be s16")
 
-    try:
-        timeout_s = int(settings.get("call_local_timeout", ""))
-    except ValueError as error:
-        raise ComparisonInputError("baresip call_local_timeout must be an integer") from error
+    timeout_raw = settings.get("call_local_timeout", "")
+    require(timeout_raw.isdigit(), "baresip call_local_timeout must be an integer")
+    timeout_s = int(timeout_raw)
     require(1 <= timeout_s <= 60, "baresip call_local_timeout must be within 1..60 seconds")
 
     module_path = _validate_baresip_module_path(settings.get("module_path", ""))
@@ -1210,37 +1291,47 @@ def parse_and_validate_baresip_config(
 
     snd_path_raw = settings.get("snd_path", "")
     require(bool(snd_path_raw), "baresip config missing snd_path")
-    snd_path = Path(snd_path_raw)
-    _validate_baresip_dir_path_len(
-        _validate_no_whitespace(_validate_safe_path_string(snd_path), "baresip snd_path"),
+    _validate_canonical_abs_path_raw(
+        snd_path_raw,
         "baresip snd_path",
+        max_bytes=BARESIP_PATH_MAX_BYTES,
+        limit_desc="baresip 256-byte (255-byte + NUL) path limit",
     )
+    snd_path = Path(snd_path_raw)
     _ensure_private_dir(snd_path, "baresip snd_path")
     resolved_snd = snd_path.resolve()
     require(resolved_snd.is_relative_to(resolved_dir),
             f"baresip snd_path escapes private config directory: {snd_path}")
+    require(
+        snd_path_raw == str(resolved_dir / "capture"),
+        f"baresip snd_path must match {resolved_dir / 'capture'}: {snd_path_raw!r}",
+    )
 
     audio_source = settings.get("audio_source", "")
     require(audio_source.startswith("aufile,"), "baresip audio_source must use aufile,PATH")
-    first_wav = Path(audio_source.split(",", 1)[1])
-    _validate_baresip_audio_dev_path(first_wav, "baresip audio_source")
+    first_wav_raw = audio_source.split(",", 1)[1]
+    _validate_baresip_audio_dev_path(first_wav_raw, "baresip audio_source")
+    require(first_wav_raw.endswith(".wav"), f"baresip audio_source target must be a .wav file: {first_wav_raw!r}")
+    first_wav = Path(first_wav_raw)
     require(not first_wav.parent.is_symlink(), f"baresip audio_source parent must not be a symlink: {first_wav}")
     _check_wav_segment(first_wav, FIRST_HZ, INTERRUPT_HZ, "baresip audio_source")
     if expected_first_wav is not None:
-        require(first_wav.resolve() == expected_first_wav.resolve(),
-                f"baresip audio_source WAV mismatch: {first_wav}")
+        require(first_wav_raw == str(expected_first_wav.resolve()),
+                f"baresip audio_source WAV mismatch: {first_wav_raw}")
 
     audio_player = settings.get("audio_player", "")
     require(audio_player.startswith("aufile,"), "baresip audio_player must use aufile,PATH")
-    return_wav = Path(audio_player.split(",", 1)[1])
-    _validate_baresip_audio_dev_path(return_wav, "baresip audio_player")
-    require(return_wav.suffix == ".wav", "baresip audio_player target must be a .wav file")
+    return_wav_raw = audio_player.split(",", 1)[1]
+    _validate_baresip_audio_dev_path(return_wav_raw, "baresip audio_player")
+    require(return_wav_raw.endswith(".wav"), "baresip audio_player target must be a .wav file")
+    return_wav = Path(return_wav_raw)
     require(not return_wav.parent.is_symlink(), f"baresip audio_player parent must not be a symlink: {return_wav}")
     require(return_wav.parent.resolve().is_relative_to(resolved_snd),
             f"baresip audio_player escapes private snd_path: {return_wav}")
+    expected_return_wav = str(resolved_snd / "ua-return.wav")
     require(
-        return_wav.parent.resolve() == resolved_snd and return_wav.name == "ua-return.wav",
-        f"baresip audio_player must target ua-return.wav inside snd_path: {return_wav}",
+        return_wav_raw == expected_return_wav,
+        f"baresip audio_player must target exact path {expected_return_wav}: {return_wav_raw!r}",
     )
     require(
         not (return_wav.exists() or return_wav.is_symlink()),
@@ -1253,35 +1344,27 @@ def parse_and_validate_baresip_config(
 
     account = _parse_baresip_accounts(config_dir / "accounts")
 
-    contacts_path = config_dir / "contacts"
-    require(not contacts_path.is_symlink() and contacts_path.is_file(),
-            f"missing baresip contacts: {contacts_path}")
-    contact_lines = [
-        line.strip()
-        for line in contacts_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
+    contact_lines = _read_baresip_active_lines(config_dir / "contacts", "baresip contacts")
     require(not contact_lines, "baresip contacts must remain empty for isolated loopback comparison")
 
-    control_path = config_dir / "control-sequence.txt"
-    require(not control_path.is_symlink() and control_path.is_file(),
-            f"missing baresip control-sequence.txt: {control_path}")
-    cmds = [
-        line.strip()
-        for line in control_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
+    cmds = _read_baresip_active_lines(config_dir / "control-sequence.txt", "baresip control-sequence.txt")
+    require(
+        all(cmd == cmd.strip() for cmd in cmds),
+        "baresip control-sequence.txt lines must not have leading or trailing whitespace",
+    )
     require(len(cmds) == 4, "baresip control-sequence.txt must contain 4 commands (/dial, /ausrc, /hangup, /quit)")
     require(cmds[0].startswith("/dial "), "first baresip control command must be /dial")
-    validate_sip_uri(cmds[0][len("/dial ") :].strip(), expected_user=TARGET_USER, expected_port=TARGET_SIP_PORT)
+    validate_sip_uri(cmds[0][len("/dial ") :], expected_user=TARGET_USER, expected_port=TARGET_SIP_PORT)
     require(cmds[1].startswith("/ausrc aufile,"), "second baresip control command must switch /ausrc aufile,PATH")
-    interrupt_wav = Path(cmds[1].split(",", 1)[1])
-    _validate_baresip_audio_dev_path(interrupt_wav, "baresip control /ausrc")
+    interrupt_wav_raw = cmds[1].split(",", 1)[1]
+    _validate_baresip_audio_dev_path(interrupt_wav_raw, "baresip control /ausrc")
+    require(interrupt_wav_raw.endswith(".wav"), f"baresip control /ausrc target must be a .wav file: {interrupt_wav_raw!r}")
+    interrupt_wav = Path(interrupt_wav_raw)
     require(not interrupt_wav.parent.is_symlink(), f"baresip control /ausrc parent must not be a symlink: {interrupt_wav}")
     _check_wav_segment(interrupt_wav, INTERRUPT_HZ, FIRST_HZ, "baresip control /ausrc")
     if expected_interrupt_wav is not None:
-        require(interrupt_wav.resolve() == expected_interrupt_wav.resolve(),
-                f"baresip control /ausrc WAV mismatch: {interrupt_wav}")
+        require(interrupt_wav_raw == str(expected_interrupt_wav.resolve()),
+                f"baresip control /ausrc WAV mismatch: {interrupt_wav_raw}")
     require(cmds[2] == "/hangup", "third baresip control command must be /hangup")
     require(cmds[3] == "/quit", "fourth baresip control command must be /quit")
 
@@ -1296,9 +1379,9 @@ def parse_and_validate_baresip_config(
         "account_uri": account["uri"],
         "regint": account["params"]["regint"],
         "audio_codecs": account["params"]["audio_codecs"],
-        "first_wav": str(first_wav),
-        "interrupt_wav": str(interrupt_wav),
-        "return_capture_wav": str(return_wav),
+        "first_wav": first_wav_raw,
+        "interrupt_wav": interrupt_wav_raw,
+        "return_capture_wav": return_wav_raw,
     }
 
 
@@ -1425,9 +1508,8 @@ def _validate_manifest(manifest: Any, root: Path) -> dict[str, Path]:
     )
     require(limitations.get("runtime_tested") is False, "limitations.runtime_tested must be false")
     require(
-        isinstance(limitations.get("timed_playback_not_return_trigger"), str)
-        and bool(limitations["timed_playback_not_return_trigger"].strip()),
-        "limitations must explicitly prohibit counting timed playback as return-triggered",
+        limitations.get("timed_playback_not_return_trigger") == TIMED_PLAYBACK_NOT_RETURN_TRIGGER_NOTICE,
+        "limitations.timed_playback_not_return_trigger must match the pinned prohibition notice",
     )
     untested = limitations.get("untested_capabilities")
     require(
@@ -1788,10 +1870,7 @@ def generate_comparison_inputs(
                 "fault_injection_netem",
                 "hosted_sip_rtp_trace",
             ],
-            "timed_playback_not_return_trigger": (
-                "Timed SIPp <pause> playback or fixed-delay baresip /ausrc switching "
-                "MUST NOT be counted as return-audio-triggered interruption."
-            ),
+            "timed_playback_not_return_trigger": TIMED_PLAYBACK_NOT_RETURN_TRIGGER_NOTICE,
         },
     }
     manifest_path = root / "comparison-manifest.json"

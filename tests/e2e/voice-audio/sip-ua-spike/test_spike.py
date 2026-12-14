@@ -1022,6 +1022,22 @@ class ComparisonInputsTests(unittest.TestCase):
             generate_comparison_inputs(ok_dir)
             validate_comparison_bundle(ok_dir)
 
+            # Mutating /capture/ua-return.wav -> /capture//ua-return.wav makes raw string 128 bytes
+            # (truncating pl_strcpy in baresip play_dev[128]) and must be rejected before Path().
+            raw_128_player = str(ok_dir.resolve() / "baresip/capture") + "//ua-return.wav"
+            self.assertEqual(len(raw_128_player.encode("utf-8")), BARESIP_AUDIO_DEV_MAX_BYTES + 1)
+            self._rewrite_bundle_file_and_manifest(
+                ok_dir,
+                "baresip_config",
+                "baresip/config",
+                (ok_dir / "baresip/config").read_text(encoding="utf-8").replace(
+                    "/capture/ua-return.wav",
+                    "/capture//ua-return.wav",
+                ),
+            )
+            with self.assertRaisesRegex(ComparisonInputError, "128-byte"):
+                validate_comparison_bundle(ok_dir)
+
             # 128-byte overflow must fail cleanly without leaving a partial directory.
             bad_dir = root / ("b" * (ok_name_len + 1))
             self.assertEqual(len(str(bad_dir / "baresip/capture/ua-return.wav").encode("utf-8")), BARESIP_AUDIO_DEV_MAX_BYTES + 1)
@@ -1437,6 +1453,93 @@ class ComparisonInputsTests(unittest.TestCase):
                     encoding="utf-8",
                 ),
                 "exactly 1 baresip loopback account",
+            )
+            mutated_copy(
+                "leading_space_hash_extra_account",
+                lambda d: (d / "accounts").write_text(
+                    (d / "accounts").read_text(encoding="utf-8")
+                    + " #<sip:extra@192.0.2.1:5060>;regint=3600\n",
+                    encoding="utf-8",
+                ),
+                "exactly 1 baresip loopback account",
+            )
+            mutated_copy(
+                "account_missing_leading_semicolon",
+                lambda d: edit_text(d / "accounts", ">;regint=0", ">regint=0"),
+                "begin with ';'",
+            )
+            mutated_copy(
+                "account_double_semicolon",
+                lambda d: edit_text(d / "accounts", ";regint=0", ";;regint=0"),
+                "empty baresip account parameter",
+            )
+            mutated_copy(
+                "account_reordered_params",
+                lambda d: edit_text(d / "accounts", "ptime=20;answermode=manual", "answermode=manual;ptime=20"),
+                "canonical isolated format",
+            )
+            mutated_copy(
+                "leading_space_hash_contacts",
+                lambda d: (d / "contacts").write_text(
+                    (d / "contacts").read_text(encoding="utf-8")
+                    + " #<sip:ext@192.0.2.1:5060>\n",
+                    encoding="utf-8",
+                ),
+                "contacts must remain empty",
+            )
+            mutated_copy(
+                "leading_space_hash_config",
+                lambda d: (d / "config").write_text(
+                    (d / "config").read_text(encoding="utf-8")
+                    + " #module opus.so\n",
+                    encoding="utf-8",
+                ),
+                "whitespace",
+            )
+            mutated_copy(
+                "audio_source_trailing_slash",
+                lambda d: edit_text(
+                    d / "config",
+                    f"audio_source aufile,{first_wav}",
+                    f"audio_source aufile,{first_wav}/",
+                ),
+                "canonical path",
+            )
+            mutated_copy(
+                "audio_player_trailing_slash",
+                lambda d: edit_text(
+                    d / "config",
+                    f"audio_player aufile,{d / 'capture' / 'ua-return.wav'}",
+                    f"audio_player aufile,{d / 'capture' / 'ua-return.wav'}/",
+                ),
+                "canonical path",
+            )
+            mutated_copy(
+                "ausrc_trailing_slash",
+                lambda d: edit_text(
+                    d / "control-sequence.txt",
+                    f"/ausrc aufile,{interrupt_wav}",
+                    f"/ausrc aufile,{interrupt_wav}/",
+                ),
+                "canonical path",
+            )
+            mutated_copy(
+                "audio_player_double_slash_under_limit",
+                lambda d: edit_text(
+                    d / "config",
+                    "/capture/ua-return.wav",
+                    "/capture//ua-return.wav",
+                ),
+                "canonical path",
+            )
+            mutated_copy(
+                "snd_path_trailing_slash",
+                lambda d: edit_text(
+                    d / "config",
+                    f"snd_path {d / 'capture'}",
+                    f"snd_path {d / 'capture'}/",
+                ),
+                "canonical path",
             )
             mutated_copy(
                 "max_calls_two",
@@ -1938,6 +2041,77 @@ class ComparisonInputsTests(unittest.TestCase):
                 lambda b: mutate_manifest(b, lambda d, _: d["baresip"].pop("network_isolation_premise", None)),
                 "baresip manifest section keys mismatch",
             )
+            check_standalone_mutation(
+                "baresip_leading_space_hash_account_recomputed_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "baresip_accounts",
+                    "baresip/accounts",
+                    (b / "baresip/accounts").read_text(encoding="utf-8")
+                    + " #<sip:extra@192.0.2.1:5060>;regint=3600\n",
+                ),
+                "exactly 1 baresip loopback account",
+            )
+            check_standalone_mutation(
+                "baresip_missing_semicolon_regint_recomputed_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "baresip_accounts",
+                    "baresip/accounts",
+                    (b / "baresip/accounts").read_text(encoding="utf-8").replace(">;regint=0", ">regint=0"),
+                ),
+                "begin with ';'",
+            )
+            check_standalone_mutation(
+                "baresip_audio_source_trailing_slash_recomputed_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "baresip_config",
+                    "baresip/config",
+                    (b / "baresip/config").read_text(encoding="utf-8").replace(
+                        f"audio_source aufile,{(b / 'audio/caller-first.wav').resolve()}",
+                        f"audio_source aufile,{(b / 'audio/caller-first.wav').resolve()}/",
+                    ),
+                ),
+                "canonical path",
+            )
+            check_standalone_mutation(
+                "baresip_audio_player_trailing_slash_recomputed_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "baresip_config",
+                    "baresip/config",
+                    (b / "baresip/config").read_text(encoding="utf-8").replace(
+                        f"audio_player aufile,{(b / 'baresip/capture/ua-return.wav').resolve()}",
+                        f"audio_player aufile,{(b / 'baresip/capture/ua-return.wav').resolve()}/",
+                    ),
+                ),
+                "canonical path",
+            )
+            check_standalone_mutation(
+                "baresip_ausrc_trailing_slash_recomputed_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "baresip_control_sequence",
+                    "baresip/control-sequence.txt",
+                    (b / "baresip/control-sequence.txt").read_text(encoding="utf-8").replace(
+                        f"/ausrc aufile,{(b / 'audio/caller-interrupt.wav').resolve()}",
+                        f"/ausrc aufile,{(b / 'audio/caller-interrupt.wav').resolve()}/",
+                    ),
+                ),
+                "canonical path",
+            )
+            check_standalone_mutation(
+                "limitations_must_not_changed_to_must",
+                lambda b: mutate_manifest(
+                    b,
+                    lambda d, _: d["limitations"].__setitem__(
+                        "timed_playback_not_return_trigger",
+                        d["limitations"]["timed_playback_not_return_trigger"].replace("MUST NOT", "MUST"),
+                    ),
+                ),
+                "pinned prohibition notice",
+            )
 
     def test_cli_generate_and_validate_offline_and_refuse_overwrite(self):
         with self._short_tmpdir() as directory:
@@ -1971,3 +2145,17 @@ class ComparisonInputsTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertEqual(missing.returncode, 1)
+
+            self._rewrite_bundle_file_and_manifest(
+                out,
+                "baresip_accounts",
+                "baresip/accounts",
+                (out / "baresip/accounts").read_text(encoding="utf-8")
+                + " #<sip:extra@192.0.2.1:5060>;regint=3600\n",
+            )
+            tampered_cli = subprocess.run(
+                [sys.executable, "-B", script, "validate", str(out)],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(tampered_cli.returncode, 1, tampered_cli.stdout + tampered_cli.stderr)
+            self.assertIn("exactly 1 baresip loopback account", tampered_cli.stderr)
