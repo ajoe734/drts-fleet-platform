@@ -820,6 +820,13 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "customer_phone",
   "rider_name",
   "rider_phone",
+  "route_summary",
+  "encoded_polyline",
+  "route_polyline",
+  "overview_polyline",
+  "active_driver_names",
+  "active_driver_name",
+  "driver_names",
 ] as const;
 
 const CANONICAL_LATIN_INLINE_ADDRESS_LABELS = [
@@ -1267,7 +1274,7 @@ const SECRET_QUOTED_CLOSE = "\\\\?[\"'”’」』]";
 const SECRET_REDACTED_LITERAL = "\\[REDACTED(?:_[A-Z0-9_]+)?\\]";
 const INLINE_HSPACE_CLASS = "[ \\t\\u00a0\\u3000]";
 const MULTI_VALUE_LIST_LABEL_REGEX =
-  /(?:旅客名單|旅客名单|規劃停靠點|规划停靠点|\b(?:passenger[\s_-]*roster|roster[\s_-]*passengers|passengers|planned[\s_-]*stops|via[\s_-]*stops)\b)/i;
+  /(?:旅客名單|旅客名单|規劃停靠點|规划停靠点|\b(?:passenger[\s_-]*roster|roster[\s_-]*passengers|passengers|planned[\s_-]*stops|via[\s_-]*stops|active[\s_-]*driver[\s_-]*names|driver[\s_-]*names)\b)/i;
 const LABELED_SECRET_KEY_BRANCH = `(?:(?:${SECRET_QUOTED_OPEN})?(?<![A-Za-z0-9_])(?:${SENSITIVE_INLINE_KEY_PATTERN})(?![A-Za-z0-9_])(?:${SECRET_QUOTED_CLOSE})?|(?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN}|${CJK_DELIMITER_ONLY_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?)`;
 const NUMERIC_CODE_DIGIT_SEQ_PATTERN =
   "\\d(?:(?:[ \\t\\u00a0\\u3000-]|(?:\\r?\\n|\\\\r\\\\n|\\\\r|\\\\n)[ \\t\\u00a0\\u3000]*)?\\d){3,11}(?!\\d)";
@@ -1303,6 +1310,10 @@ const SPACE_SEP_LATIN_UI_LABELS = [
   "plate[\\s-]+number",
   "license[\\s-]+plate",
   "national[\\s-]+id",
+  "route[\\s-]+summary",
+  "encoded[\\s-]+polyline",
+  "active[\\s-]+driver[\\s-]+names",
+  "driver[\\s-]+names",
 ].join("|");
 const SPACE_SEP_LATIN_UI_LABEL_PREFIX_BRANCH = `(?<![A-Za-z0-9_])(?:${SECRET_QUOTED_OPEN})?(?:${SPACE_SEP_LATIN_UI_LABELS})(?:${SECRET_QUOTED_CLOSE})?(?![A-Za-z0-9_])(?:${INLINE_HSPACE_CLASS}+(?:is|was|are|were)(?:${INLINE_HSPACE_CLASS}*[:=：＝]${INLINE_HSPACE_CLASS}*(?:\\r?\\n${INLINE_HSPACE_CLASS}*)?|${INLINE_HSPACE_CLASS}*\\r?\\n${INLINE_HSPACE_CLASS}*|${INLINE_HSPACE_CLASS}+)|${INLINE_HSPACE_CLASS}+)(?!(?:is|are|was|were|has|have|had|not|no|none|empty|redacted|masked|omitted|hidden|verified|confirmed|displayed|shown|checked|cleared|removed|untouched|protected|encrypted|and|or|to|from|in|on|at|for|with|only|observed|input|completed|recorded|logged|stored|saved|exposed)\\b|已(?:遮罩|隱藏|移除|清除|去識別|脫敏|保護|加密)|未(?:記錄|紀錄|保存|留存|顯示|輸出|暴露|包含)|不(?:記錄|紀錄|保存|留存|顯示|包含)|無(?:記錄|紀錄|外洩|洩漏))`;
 const QUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX = new RegExp(
@@ -4102,20 +4113,26 @@ function extractPushTimestampValues(
     return [];
   }
   const timestamps = new Set<bigint>();
-  const containers: Record<string, unknown>[] = [target];
-  if (isRecord(target.push_detail)) {
-    containers.push(target.push_detail);
-  }
-  if (isRecord(target.pushDetail)) {
-    containers.push(target.pushDetail);
-  }
-  if (isRecord(target.data)) {
-    containers.push(target.data);
-    if (isRecord(target.data.push_detail)) {
-      containers.push(target.data.push_detail);
+  const containers: Record<string, unknown>[] = [];
+  const visited = new Set<Record<string, unknown>>();
+  const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [
+    { obj: target, depth: 0 },
+  ];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (visited.has(current.obj)) {
+      continue;
     }
-    if (isRecord(target.data.pushDetail)) {
-      containers.push(target.data.pushDetail);
+    visited.add(current.obj);
+    containers.push(current.obj);
+    if (current.depth >= 6) {
+      continue;
+    }
+    for (const childKey of ["push_detail", "pushDetail", "data"] as const) {
+      const child = current.obj[childKey];
+      if (isRecord(child) && !visited.has(child)) {
+        queue.push({ obj: child, depth: current.depth + 1 });
+      }
     }
   }
   for (const container of containers) {
@@ -9857,6 +9874,51 @@ function inspectStructuredPayloadObject(
       }> = [];
       let dutyAckTimelineCount = 0;
       let opsAlertRenderedCount = 0;
+      const opsAlertRenderedAnchors: Array<{
+        sosEventId: string;
+        occUs: bigint;
+        incidentId: string | null;
+      }> = [];
+      for (const preEntry of payload.timeline) {
+        if (!isRecord(preEntry)) {
+          continue;
+        }
+        const preEvRaw = preEntry.eventType ?? preEntry.event_type;
+        const preEvType =
+          typeof preEvRaw === "string" ? preEvRaw.trim().toLowerCase() : "";
+        if (preEvType !== "ops_alert_rendered") {
+          continue;
+        }
+        const preOccUs = parseUtcTimestampUs(
+          preEntry.occurredAt ?? preEntry.occurred_at,
+        );
+        if (preOccUs === null) {
+          continue;
+        }
+        const prePayload = isRecord(preEntry.payload) ? preEntry.payload : null;
+        const rawPreSosId =
+          preEntry.sosEventId ??
+          preEntry.sos_event_id ??
+          preEntry.eventId ??
+          preEntry.event_id ??
+          prePayload?.sosEventId ??
+          prePayload?.sos_event_id ??
+          expectedTaskRef;
+        const preSosId =
+          typeof rawPreSosId === "string" && rawPreSosId.trim() !== ""
+            ? normalizeUuidRefForComparison(rawPreSosId.trim())
+            : "";
+        const rawPreIncId = prePayload?.incidentId ?? prePayload?.incident_id;
+        const preIncId =
+          typeof rawPreIncId === "string" && rawPreIncId.trim() !== ""
+            ? rawPreIncId.trim()
+            : null;
+        opsAlertRenderedAnchors.push({
+          sosEventId: preSosId,
+          occUs: preOccUs,
+          incidentId: preIncId,
+        });
+      }
       for (const entry of payload.timeline) {
         if (!isRecord(entry)) {
           return "invalid_sos_timeline";
@@ -10006,6 +10068,63 @@ function inspectStructuredPayloadObject(
         const isOpsAlertRenderedEvent = evType === "ops_alert_rendered";
         const rawOcc = entry.occurredAt ?? entry.occurred_at;
         const occUs = parseUtcTimestampUs(rawOcc);
+        let isPairedDutyAlertDispatched = false;
+        if (
+          evType === "duty_alert_dispatched" &&
+          occUs !== null &&
+          (!hasActorTypeField || normActorTypeVal === "system")
+        ) {
+          const hasConflictingRendered =
+            nestedPayload !== null &&
+            "opsAlertRenderedAt" in nestedPayload &&
+            "ops_alert_rendered_at" in nestedPayload &&
+            nestedPayload.opsAlertRenderedAt !==
+              nestedPayload.ops_alert_rendered_at;
+          const hasConflictingIncident =
+            nestedPayload !== null &&
+            "incidentId" in nestedPayload &&
+            "incident_id" in nestedPayload &&
+            nestedPayload.incidentId !== nestedPayload.incident_id;
+          const rawDutyRenderedAt =
+            nestedPayload?.opsAlertRenderedAt ??
+            nestedPayload?.ops_alert_rendered_at;
+          const dutyRenderedUs =
+            rawDutyRenderedAt !== undefined
+              ? parseUtcTimestampUs(rawDutyRenderedAt)
+              : occUs;
+          const rawDutyInc =
+            nestedPayload?.incidentId ?? nestedPayload?.incident_id;
+          const dutyIncId =
+            typeof rawDutyInc === "string" && rawDutyInc.trim() !== ""
+              ? rawDutyInc.trim()
+              : null;
+          const rawDutySosId =
+            entry.sosEventId ??
+            entry.sos_event_id ??
+            entry.eventId ??
+            entry.event_id ??
+            nestedPayload?.sosEventId ??
+            nestedPayload?.sos_event_id ??
+            expectedTaskRef;
+          const dutySosId =
+            typeof rawDutySosId === "string" && rawDutySosId.trim() !== ""
+              ? normalizeUuidRefForComparison(rawDutySosId.trim())
+              : "";
+          if (
+            !hasConflictingRendered &&
+            !hasConflictingIncident &&
+            dutyRenderedUs === occUs
+          ) {
+            isPairedDutyAlertDispatched = opsAlertRenderedAnchors.some(
+              (anchor) =>
+                anchor.sosEventId === dutySosId &&
+                anchor.occUs === occUs &&
+                (anchor.incidentId === null ||
+                  dutyIncId === null ||
+                  anchor.incidentId === dutyIncId),
+            );
+          }
+        }
         if (
           occUs === null ||
           !isTimestampInWindows(
@@ -10046,9 +10165,15 @@ function inspectStructuredPayloadObject(
           ) ||
           (origTrigUs !== null && recUs < origTrigUs) ||
           (sosTimeline?.emittedUs != null && recUs < sosTimeline.emittedUs) ||
-          (isOpsAlertRenderedEvent
+          (isOpsAlertRenderedEvent || isPairedDutyAlertDispatched
             ? occUs > recUs + OPS_RENDER_RECEIPT_FUTURE_TOLERANCE_US
-            : recUs < occUs)
+            : recUs < occUs) ||
+          (isPairedDutyAlertDispatched &&
+            recUs < occUs &&
+            ((srvRecvUs !== null && recUs < srvRecvUs) ||
+              (sosTimeline?.ingestedUs != null &&
+                recUs < sosTimeline.ingestedUs) ||
+              (fleetConfirmedUs !== null && recUs < fleetConfirmedUs)))
         ) {
           return "sos_timeline_timestamp_invalid";
         }
@@ -11844,8 +11969,58 @@ function canonicalizeKeyForComparison(key: string): string {
     .toLowerCase();
 }
 
+const ISO_CANONICAL_COMPARISON_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+function parseCanonicalIsoTimestampNs(value: string): bigint | null {
+  const match = ISO_CANONICAL_COMPARISON_REGEX.exec(value);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracRaw = match[7] ?? "";
+  const offSign = match[8];
+  const offHour = match[9] !== undefined ? Number(match[9]) : 0;
+  const offMin = match[10] !== undefined ? Number(match[10]) : 0;
+  if (offHour > 23 || offMin > 59) {
+    return null;
+  }
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second, 0);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  const check = new Date(ms);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  let utcNs = BigInt(ms) * 1_000_000n + BigInt(fracRaw.padEnd(9, "0"));
+  if (offSign) {
+    const offsetNs = BigInt((offHour * 60 + offMin) * 60) * 1_000_000_000n;
+    utcNs = offSign === "+" ? utcNs - offsetNs : utcNs + offsetNs;
+  }
+  return utcNs;
+}
+
 function stableStringifyCanonicalKeys(value: unknown): string {
   if (value === null || typeof value !== "object") {
+    if (typeof value === "string") {
+      const canonicalNs = parseCanonicalIsoTimestampNs(value);
+      if (canonicalNs !== null) {
+        return JSON.stringify(`__iso_ts__:${canonicalNs.toString()}`);
+      }
+    }
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
@@ -11884,19 +12059,45 @@ const BUSINESS_COMPARISON_EXCLUDED_BINDING_KEYS = new Set<string>([
   "utc_start",
   "utc_end",
   "outcome",
+  "expected",
+  "redacted_evidence_path",
+  "redacted_evidence_sha256",
+  "status_code",
+  "http_status",
+  "http_status_code",
 ]);
+
+function isRedactedOrMaskedBusinessValue(value: unknown): boolean {
+  if (isErasedOrRedactedLiteral(value) || isAllowedRedactedValue(value)) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return (
+      value.length > 0 &&
+      value.every((item) => isRedactedOrMaskedBusinessValue(item))
+    );
+  }
+  if (isRecord(value)) {
+    const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+    return (
+      entries.length > 0 &&
+      entries.every(([, v]) => isRedactedOrMaskedBusinessValue(v))
+    );
+  }
+  return false;
+}
 
 function isEmptyBusinessComparisonNoteValue(value: unknown): boolean {
   if (value === null || value === undefined) {
     return true;
   }
   if (typeof value === "string") {
-    return value.trim() === "";
+    return value.trim() === "" || isRedactedOrMaskedBusinessValue(value);
   }
   if (Array.isArray(value)) {
     return value.every((item) => isEmptyBusinessComparisonNoteValue(item));
   }
-  return false;
+  return isRedactedOrMaskedBusinessValue(value);
 }
 
 function isExcludedBusinessComparisonEntry(
@@ -11906,13 +12107,63 @@ function isExcludedBusinessComparisonEntry(
   if (BUSINESS_COMPARISON_EXCLUDED_BINDING_KEYS.has(canonicalKey)) {
     return true;
   }
+  if ((canonicalKey === "ok" || canonicalKey === "success") && value === true) {
+    return true;
+  }
   if (
     (canonicalKey === "note" || canonicalKey === "notes") &&
     isEmptyBusinessComparisonNoteValue(value)
   ) {
     return true;
   }
+  if (isRedactedOrMaskedBusinessValue(value)) {
+    return true;
+  }
   return false;
+}
+
+function stripNestedRedactedValuesForBusinessComparison(
+  value: unknown,
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      isRecord(item) || Array.isArray(item)
+        ? stripNestedRedactedValuesForBusinessComparison(item)
+        : item,
+    );
+  }
+  if (!isRecord(value)) {
+    return value;
+  }
+  const rawKeys = Object.keys(value);
+  if (rawKeys.length === 0) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) {
+      continue;
+    }
+    const ck = canonicalizeKeyForComparison(k);
+    if (
+      ((ck === "note" || ck === "notes") &&
+        isEmptyBusinessComparisonNoteValue(v)) ||
+      isRedactedOrMaskedBusinessValue(v)
+    ) {
+      continue;
+    }
+    const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+    if (
+      isRecord(v) &&
+      Object.keys(v).length > 0 &&
+      isRecord(cleaned) &&
+      Object.keys(cleaned).length === 0
+    ) {
+      continue;
+    }
+    out[k] = cleaned;
+  }
+  return out;
 }
 
 function stripBindingKeysForBusinessComparison(value: unknown): unknown {
@@ -11925,7 +12176,16 @@ function stripBindingKeysForBusinessComparison(value: unknown): unknown {
       v !== undefined &&
       !isExcludedBusinessComparisonEntry(canonicalizeKeyForComparison(k), v)
     ) {
-      stripped[k] = v;
+      const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+      if (
+        isRecord(v) &&
+        Object.keys(v).length > 0 &&
+        isRecord(cleaned) &&
+        Object.keys(cleaned).length === 0
+      ) {
+        continue;
+      }
+      stripped[k] = cleaned;
     }
   }
   return Object.keys(stripped).length > 0 ? stripped : null;
@@ -12252,10 +12512,20 @@ function isSameStructuredClientServerContainerCopy(
       continue;
     }
     if (!wrapperKeys.has(ck)) {
-      hasNonWrapperBusinessKey = true;
-      extractedBusiness[ck] = v;
+      const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+      if (
+        !(
+          isRecord(v) &&
+          Object.keys(v).length > 0 &&
+          isRecord(cleaned) &&
+          Object.keys(cleaned).length === 0
+        )
+      ) {
+        hasNonWrapperBusinessKey = true;
+        extractedBusiness[ck] = cleaned;
+      }
     } else if (clientCanonicalKeys.has(ck)) {
-      extractedBusiness[ck] = v;
+      extractedBusiness[ck] = stripNestedRedactedValuesForBusinessComparison(v);
     }
   }
   if (!hasNonWrapperBusinessKey) {
@@ -22434,10 +22704,23 @@ export function evaluateLiveDriverEvidence(
             (typeof timelineSosObs)[number],
             Set<string>
           >();
+          const uploadedAttKeysByObs = new Map<
+            (typeof timelineSosObs)[number],
+            Set<string>
+          >();
+          const isFullTimelineByObs = new Map<
+            (typeof timelineSosObs)[number],
+            boolean
+          >();
           for (const obs of timelineSosObs) {
             const perAtt = new Map<string, SosTimelineImmutableFact[]>();
             const mentionedAttKeys = new Set<string>();
+            const uploadedAttKeys = new Set<string>();
+            let hasIncidentCreated = false;
             for (const fact of obs.timelineFacts) {
+              if (fact.eventType === "incident_created") {
+                hasIncidentCreated = true;
+              }
               if (
                 fact.attachmentId === null ||
                 (fact.eventType !== "attachment_uploaded" &&
@@ -22451,7 +22734,8 @@ export function evaluateLiveDriverEvidence(
                 fallbackSosEventKey;
               const eventAttKey = `${evKey}:${fact.attachmentId}`;
               mentionedAttKeys.add(eventAttKey);
-              if (fact.eventType !== "attachment_scan_updated") {
+              if (fact.eventType === "attachment_uploaded") {
+                uploadedAttKeys.add(eventAttKey);
                 continue;
               }
               allEventAttKeys.add(eventAttKey);
@@ -22479,87 +22763,143 @@ export function evaluateLiveDriverEvidence(
             }
             scansByObsAndAttKey.set(obs, perAtt);
             mentionedAttKeysByObs.set(obs, mentionedAttKeys);
+            uploadedAttKeysByObs.set(obs, uploadedAttKeys);
+            isFullTimelineByObs.set(obs, hasIncidentCreated);
           }
-          for (const eventAttKey of allEventAttKeys) {
-            const seqEntries: Array<{
-              obs: (typeof timelineSosObs)[number];
-              scans: SosTimelineImmutableFact[];
-            }> = [];
-            for (const obs of timelineSosObs) {
-              const mentioned = mentionedAttKeysByObs.get(obs)!;
-              if (!mentioned.has(eventAttKey)) {
+          const fullTimelineObs = timelineSosObs.filter(
+            (obs) => isFullTimelineByObs.get(obs) === true,
+          );
+          if (fullTimelineObs.length > 1) {
+            for (const obsA of fullTimelineObs) {
+              const mentionedA = mentionedAttKeysByObs.get(obsA)!;
+              const uploadedA = uploadedAttKeysByObs.get(obsA)!;
+              const evPrefixA = `${obsA.primarySosEventId ?? fallbackSosEventKey}:`;
+              for (const obsB of fullTimelineObs) {
+                if (obsA === obsB) {
+                  continue;
+                }
+                const mentionedB = mentionedAttKeysByObs.get(obsB)!;
+                const uploadedB = uploadedAttKeysByObs.get(obsB)!;
+                const evPrefixB = `${obsB.primarySosEventId ?? fallbackSosEventKey}:`;
+                let missingFromB = false;
+                for (const key of mentionedA) {
+                  if (key.startsWith(evPrefixB) && !mentionedB.has(key)) {
+                    missingFromB = true;
+                    break;
+                  }
+                }
+                if (!missingFromB) {
+                  for (const key of uploadedA) {
+                    if (key.startsWith(evPrefixB) && !uploadedB.has(key)) {
+                      missingFromB = true;
+                      break;
+                    }
+                  }
+                }
+                if (!missingFromB) {
+                  continue;
+                }
+                let missingFromA = false;
+                for (const key of mentionedB) {
+                  if (key.startsWith(evPrefixA) && !mentionedA.has(key)) {
+                    missingFromA = true;
+                    break;
+                  }
+                }
+                const bAtOrAfterA =
+                  obsA.readbackTsUs !== null &&
+                  obsB.readbackTsUs !== null &&
+                  obsB.readbackTsUs >= obsA.readbackTsUs;
+                if (bAtOrAfterA || missingFromA) {
+                  hasTimelineReplayConflict = true;
+                  break;
+                }
+              }
+              if (hasTimelineReplayConflict) {
+                break;
+              }
+            }
+          }
+          if (!hasTimelineReplayConflict) {
+            for (const eventAttKey of allEventAttKeys) {
+              const seqEntries: Array<{
+                obs: (typeof timelineSosObs)[number];
+                scans: SosTimelineImmutableFact[];
+              }> = [];
+              for (const obs of timelineSosObs) {
+                const mentioned = mentionedAttKeysByObs.get(obs)!;
+                if (!mentioned.has(eventAttKey)) {
+                  continue;
+                }
+                const perAtt = scansByObsAndAttKey.get(obs)!;
+                const scans = perAtt.get(eventAttKey) ?? [];
+                seqEntries.push({ obs, scans });
+              }
+              if (seqEntries.length < 2) {
                 continue;
               }
-              const perAtt = scansByObsAndAttKey.get(obs)!;
-              const scans = perAtt.get(eventAttKey) ?? [];
-              seqEntries.push({ obs, scans });
-            }
-            if (seqEntries.length < 2) {
-              continue;
-            }
-            seqEntries.sort((a, b) => b.scans.length - a.scans.length);
-            const longest = seqEntries[0]!;
-            for (let i = 1; i < seqEntries.length; i += 1) {
-              const other = seqEntries[i]!;
-              for (let k = 0; k < other.scans.length; k += 1) {
-                const aFact = other.scans[k]!;
-                const bFact = longest.scans[k]!;
-                if (
-                  aFact.normalizedTimelineId !== bFact.normalizedTimelineId ||
-                  aFact.factFingerprint !== bFact.factFingerprint
-                ) {
-                  hasTimelineReplayConflict = true;
+              seqEntries.sort((a, b) => b.scans.length - a.scans.length);
+              const longest = seqEntries[0]!;
+              for (let i = 1; i < seqEntries.length; i += 1) {
+                const other = seqEntries[i]!;
+                for (let k = 0; k < other.scans.length; k += 1) {
+                  const aFact = other.scans[k]!;
+                  const bFact = longest.scans[k]!;
+                  if (
+                    aFact.normalizedTimelineId !== bFact.normalizedTimelineId ||
+                    aFact.factFingerprint !== bFact.factFingerprint
+                  ) {
+                    hasTimelineReplayConflict = true;
+                    break;
+                  }
+                }
+                if (hasTimelineReplayConflict) {
                   break;
                 }
               }
               if (hasTimelineReplayConflict) {
                 break;
               }
-            }
-            if (hasTimelineReplayConflict) {
-              break;
-            }
-            for (let aIdx = 0; aIdx < seqEntries.length; aIdx += 1) {
-              const obsA = seqEntries[aIdx]!;
-              for (let bIdx = 0; bIdx < seqEntries.length; bIdx += 1) {
-                if (aIdx === bIdx) {
-                  continue;
+              for (let aIdx = 0; aIdx < seqEntries.length; aIdx += 1) {
+                const obsA = seqEntries[aIdx]!;
+                for (let bIdx = 0; bIdx < seqEntries.length; bIdx += 1) {
+                  if (aIdx === bIdx) {
+                    continue;
+                  }
+                  const obsB = seqEntries[bIdx]!;
+                  if (obsB.scans.length >= obsA.scans.length) {
+                    continue;
+                  }
+                  const nextMissing = obsA.scans[obsB.scans.length]!;
+                  const bAtOrAfterA =
+                    obsA.obs.readbackTsUs !== null &&
+                    obsB.obs.readbackTsUs !== null &&
+                    obsB.obs.readbackTsUs >= obsA.obs.readbackTsUs;
+                  const bTimelineAtOrAfterMissingRec =
+                    obsB.obs.maxTimelineRecUs !== null &&
+                    nextMissing.recordedAtUs !== null &&
+                    obsB.obs.maxTimelineRecUs >= nextMissing.recordedAtUs;
+                  const bWithScansAtOrAfterMissing =
+                    obsB.scans.length > 0 &&
+                    obsB.obs.readbackTsUs !== null &&
+                    nextMissing.recordedAtUs !== null &&
+                    obsB.obs.readbackTsUs >= nextMissing.recordedAtUs;
+                  if (
+                    bAtOrAfterA ||
+                    bTimelineAtOrAfterMissingRec ||
+                    bWithScansAtOrAfterMissing
+                  ) {
+                    hasTimelineReplayConflict = true;
+                    break;
+                  }
                 }
-                const obsB = seqEntries[bIdx]!;
-                if (obsB.scans.length >= obsA.scans.length) {
-                  continue;
-                }
-                const nextMissing = obsA.scans[obsB.scans.length]!;
-                const bAtOrAfterA =
-                  obsA.obs.readbackTsUs !== null &&
-                  obsB.obs.readbackTsUs !== null &&
-                  obsB.obs.readbackTsUs >= obsA.obs.readbackTsUs;
-                const bTimelineAtOrAfterMissingRec =
-                  obsB.obs.maxTimelineRecUs !== null &&
-                  nextMissing.recordedAtUs !== null &&
-                  obsB.obs.maxTimelineRecUs >= nextMissing.recordedAtUs;
-                const bWithScansAtOrAfterMissing =
-                  obsB.scans.length > 0 &&
-                  obsB.obs.readbackTsUs !== null &&
-                  ((nextMissing.recordedAtUs !== null &&
-                    obsB.obs.readbackTsUs >= nextMissing.recordedAtUs) ||
-                    (nextMissing.occurredAtUs !== null &&
-                      obsB.obs.readbackTsUs >= nextMissing.occurredAtUs));
-                if (
-                  bAtOrAfterA ||
-                  bTimelineAtOrAfterMissingRec ||
-                  bWithScansAtOrAfterMissing
-                ) {
-                  hasTimelineReplayConflict = true;
+                if (hasTimelineReplayConflict) {
                   break;
                 }
               }
               if (hasTimelineReplayConflict) {
                 break;
               }
-            }
-            if (hasTimelineReplayConflict) {
-              break;
             }
           }
         }
