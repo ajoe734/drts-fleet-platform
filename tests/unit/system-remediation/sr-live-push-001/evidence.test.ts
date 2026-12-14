@@ -5508,3 +5508,313 @@ describe("Codex2 R8 regressions", () => {
     ).toBe("synthetic_valid");
   });
 });
+
+describe("Codex2 R9 regressions", () => {
+  it("R9-F1 rejects post-ACK unknown_db_failure failedAtUtc earlier than attributed partnerAcceptedAtUtc across accepted/duplicate and omitted/null/explicit ACK forms", async () => {
+    const buildThreeAttemptCase = () => {
+      const scenario = retryCase();
+      const { record, last, device, click, dedupe } = scenario;
+      const middle: NonNullable<LayerBDeliveryRecord["attempts"]>[number] = {
+        ...structuredClone(last),
+        attemptNumber: 2,
+        fenceToken: 8,
+        outcome: "unknown_db_failure",
+        retryDisposition: null,
+        failureReason: null,
+        claimedAtUtc: "2026-12-13T10:05:13.000Z",
+        leaseExpiresAtUtc: "2026-12-13T10:07:13.000Z",
+        attemptedAtUtc: "2026-12-13T10:05:13.000Z",
+        httpStatus: 201,
+        ackStatus: "duplicate",
+        receiptId: record.ack.receipt_id,
+      };
+      delete middle.acknowledgedAtUtc;
+      delete middle.failedAtUtc;
+      delete middle.nextAttemptAtUtc;
+      last.attemptNumber = 3;
+      last.fenceToken = 9;
+      last.claimedAtUtc = "2026-12-13T10:07:13.000Z";
+      last.attemptedAtUtc = "2026-12-13T10:07:14.000Z";
+      last.acknowledgedAtUtc = "2026-12-13T10:07:15.000Z";
+      last.outcome = "partner_accepted";
+      last.httpStatus = 201;
+      last.ackStatus = "duplicate";
+      last.receiptId = record.ack.receipt_id;
+      record.attempts = [scenario.first, middle, last];
+      record.outbox.attemptCount = 3;
+      record.claim.fenceToken = 9;
+      record.pushDeliveryReceipt.fenceToken = 9;
+      record.outbox.deliveredAtUtc =
+        record.outbox.nextAttemptAtUtc =
+        record.deliveryContext.deliveredAtUtc =
+          "2026-12-13T10:07:16.000Z";
+      record.timestamps.partnerAcceptedAtUtc = device.partnerAcceptedAtUtc =
+        "2026-12-13T10:05:15Z";
+      dedupe.resendAttemptCount = 3;
+      dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+      click.clickedAtUtc = "2026-12-13T10:07:24.000Z";
+      click.openedAtUtc = "2026-12-13T10:07:26.000Z";
+      device.deviceReceivedAtUtc = "2026-12-13T10:07:18.000Z";
+      return { ...scenario, middle };
+    };
+
+    // 1. 2-attempt recoveryCase(true) (accepted): tAcc attributed to first attempt (10:05:04Z), failedAtUtc 1ms earlier -> rejected (with and without layerC, across omitted/null first.acknowledgedAtUtc & last.acknowledgedAtUtc)
+    for (const firstAck of [undefined, null] as const) {
+      for (const lastAck of [
+        undefined,
+        null,
+        "2026-12-13T10:07:05.000Z",
+      ] as const) {
+        const c = recoveryCase(true);
+        c.record.timestamps.partnerAcceptedAtUtc =
+          c.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04Z";
+        if (firstAck === undefined) {
+          delete c.first.acknowledgedAtUtc;
+        } else {
+          c.first.acknowledgedAtUtc = firstAck;
+        }
+        if (lastAck === undefined) {
+          delete c.last.acknowledgedAtUtc;
+        } else {
+          c.last.acknowledgedAtUtc = lastAck;
+        }
+        c.first.failedAtUtc = "2026-12-13T10:05:03.999Z";
+        c.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+
+        const fullRes = evaluateSyntheticLivePushBundle(c.bundle, {
+          expectedCandidateSha: c.bundle.candidateSha,
+        });
+        expect(fullRes.overallState).toBe("rejected");
+        expect(fullRes.proof).toBeNull();
+        expect(fullRes.layerB.reasons).toContainEqual(
+          expect.objectContaining({
+            code: "retry_attempt_timestamp_invalid",
+            path: "layerB.deliveries[1].attempts[0].failedAtUtc",
+          }),
+        );
+
+        const bOnly = structuredClone(c.bundle);
+        delete bOnly.layerC;
+        const bOnlyRes = evaluateSyntheticLayerBEvidence(bOnly, {
+          expectedCandidateSha: bOnly.candidateSha,
+        });
+        expect(bOnlyRes.state).toBe("rejected");
+        expect(bOnlyRes.proof).toBeNull();
+        expect(bOnlyRes.reasons).toContainEqual(
+          expect.objectContaining({
+            code: "retry_attempt_timestamp_invalid",
+            path: "layerB.deliveries[1].attempts[0].failedAtUtc",
+          }),
+        );
+      }
+    }
+
+    // 2. 3-attempt case (duplicate + unknown_db_failure on middle attempt): tAcc=10:05:15Z, middle.failedAtUtc < 10:05:15Z -> rejected; >= or omitted/null -> valid
+    for (const midAck of [undefined, null] as const) {
+      for (const badFail of [
+        "2026-12-13T10:05:14Z",
+        "2026-12-13T10:05:14.999Z",
+      ]) {
+        const c = buildThreeAttemptCase();
+        if (midAck === undefined) {
+          delete c.middle.acknowledgedAtUtc;
+        } else {
+          c.middle.acknowledgedAtUtc = midAck;
+        }
+        c.middle.failedAtUtc = badFail;
+
+        const fullRes = evaluateSyntheticLivePushBundle(c.bundle, {
+          expectedCandidateSha: c.bundle.candidateSha,
+        });
+        expect(fullRes.overallState).toBe("rejected");
+        expect(fullRes.proof).toBeNull();
+        expect(fullRes.layerB.reasons).toContainEqual(
+          expect.objectContaining({
+            code: "retry_attempt_timestamp_invalid",
+            path: "layerB.deliveries[1].attempts[1].failedAtUtc",
+          }),
+        );
+
+        const bOnly = structuredClone(c.bundle);
+        delete bOnly.layerC;
+        const bOnlyRes = evaluateSyntheticLayerBEvidence(bOnly, {
+          expectedCandidateSha: bOnly.candidateSha,
+        });
+        expect(bOnlyRes.state).toBe("rejected");
+        expect(bOnlyRes.proof).toBeNull();
+        expect(bOnlyRes.reasons).toContainEqual(
+          expect.objectContaining({
+            code: "retry_attempt_timestamp_invalid",
+            path: "layerB.deliveries[1].attempts[1].failedAtUtc",
+          }),
+        );
+      }
+
+      for (const okFail of [
+        "2026-12-13T10:05:15.000Z",
+        "2026-12-13T10:05:15.001Z",
+        undefined,
+        null,
+      ] as const) {
+        const c = buildThreeAttemptCase();
+        if (midAck === undefined) {
+          delete c.middle.acknowledgedAtUtc;
+        } else {
+          c.middle.acknowledgedAtUtc = midAck;
+        }
+        if (okFail === undefined) {
+          delete c.middle.failedAtUtc;
+        } else {
+          c.middle.failedAtUtc = okFail;
+        }
+        const res = evaluateSyntheticLivePushBundle(c.bundle, {
+          expectedCandidateSha: c.bundle.candidateSha,
+        });
+        expect(res.overallState).toBe("synthetic_valid");
+        expect(res.proof).toBeNull();
+      }
+    }
+
+    // 3. Explicit first.acknowledgedAtUtc control (rejects < ACK without duplicate errors, accepts >= ACK)
+    const explicitBad = recoveryCase(true);
+    explicitBad.record.timestamps.partnerAcceptedAtUtc =
+      explicitBad.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04Z";
+    explicitBad.first.acknowledgedAtUtc = "2026-12-13T10:05:04Z";
+    explicitBad.first.failedAtUtc = "2026-12-13T10:05:03.999Z";
+    explicitBad.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    const explicitBadRes = evaluateSyntheticLivePushBundle(explicitBad.bundle, {
+      expectedCandidateSha: explicitBad.bundle.candidateSha,
+    });
+    expect(explicitBadRes.overallState).toBe("rejected");
+    expect(explicitBadRes.proof).toBeNull();
+    expect(
+      explicitBadRes.layerB.reasons.filter(
+        (r) =>
+          r.code === "retry_attempt_timestamp_invalid" &&
+          r.path === "layerB.deliveries[1].attempts[0].failedAtUtc",
+      ),
+    ).toHaveLength(1);
+
+    for (const okFail of [
+      "2026-12-13T10:05:04.000Z",
+      "2026-12-13T10:05:04.001Z",
+    ]) {
+      const explicitOk = recoveryCase(true);
+      explicitOk.record.timestamps.partnerAcceptedAtUtc =
+        explicitOk.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04Z";
+      explicitOk.first.acknowledgedAtUtc = "2026-12-13T10:05:04Z";
+      explicitOk.first.failedAtUtc = okFail;
+      explicitOk.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+      const res = evaluateSyntheticLivePushBundle(explicitOk.bundle, {
+        expectedCandidateSha: explicitOk.bundle.candidateSha,
+      });
+      expect(res.overallState).toBe("synthetic_valid");
+      expect(res.proof).toBeNull();
+    }
+
+    // 4. Positive boundaries: equal/after/omitted/null with early receipt & slow DB; tAcc pointing to final attempt does NOT constrain prior attempt failedAtUtc
+    for (const okFail of [
+      "2026-12-13T10:05:04.000Z",
+      "2026-12-13T10:05:04.001Z",
+      undefined,
+      null,
+    ] as const) {
+      const validEarlySlowDb = recoveryCase(true);
+      validEarlySlowDb.record.timestamps.partnerAcceptedAtUtc =
+        validEarlySlowDb.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04Z";
+      delete validEarlySlowDb.first.acknowledgedAtUtc;
+      if (okFail === undefined) {
+        delete validEarlySlowDb.first.failedAtUtc;
+      } else {
+        validEarlySlowDb.first.failedAtUtc = okFail;
+      }
+      validEarlySlowDb.last.acknowledgedAtUtc = "2026-12-13T10:07:05.000Z";
+      validEarlySlowDb.record.outbox.deliveredAtUtc =
+        validEarlySlowDb.record.outbox.nextAttemptAtUtc =
+        validEarlySlowDb.record.deliveryContext.deliveredAtUtc =
+          "2026-12-13T10:07:37.000Z";
+      validEarlySlowDb.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+      validEarlySlowDb.dedupe.observedAtUtc = "2026-12-13T10:07:45.000Z";
+      const res = evaluateSyntheticLivePushBundle(validEarlySlowDb.bundle, {
+        expectedCandidateSha: validEarlySlowDb.bundle.candidateSha,
+      });
+      expect(res.overallState).toBe("synthetic_valid");
+      expect(res.proof).toBeNull();
+    }
+
+    const finalTAccDoesNotConstrainPrior = recoveryCase(true);
+    delete finalTAccDoesNotConstrainPrior.first.acknowledgedAtUtc;
+    finalTAccDoesNotConstrainPrior.first.failedAtUtc =
+      "2026-12-13T10:05:04.000Z";
+    finalTAccDoesNotConstrainPrior.record.timestamps.partnerAcceptedAtUtc =
+      finalTAccDoesNotConstrainPrior.device.partnerAcceptedAtUtc =
+        "2026-12-13T10:07:05.000Z";
+    finalTAccDoesNotConstrainPrior.dedupe.observedAtUtc =
+      "2026-12-13T10:07:22.000Z";
+    const finalTAccRes = evaluateSyntheticLivePushBundle(
+      finalTAccDoesNotConstrainPrior.bundle,
+      {
+        expectedCandidateSha:
+          finalTAccDoesNotConstrainPrior.bundle.candidateSha,
+      },
+    );
+    expect(finalTAccRes.overallState).toBe("synthetic_valid");
+    expect(finalTAccRes.proof).toBeNull();
+
+    // 5. Formal production runtime probe (deliverPassengerNotification + fake timers): ACK read completes at 10:05:04Z before recordPushDeliveryOutcome commit failure
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:05:02.000Z"));
+    try {
+      const h = await harness();
+      h.row.eventType = "receipt_ready";
+      const normalFetch = h.fetch.getMockImplementation()!;
+      const outcomeCallTimes: string[] = [];
+      h.fetch.mockImplementationOnce(async (url, init) => {
+        const resp = await normalFetch(url, init);
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          text: () =>
+            new Promise<string>((resolve) => {
+              setTimeout(() => {
+                void resp.text!().then(resolve);
+              }, 2_000);
+            }),
+        };
+      });
+      h.repository.recordPushDeliveryOutcome.mockImplementationOnce(
+        async () => {
+          outcomeCallTimes.push(new Date().toISOString());
+          throw new Error("commit_failed");
+        },
+      );
+
+      const firstRun = h.service.deliverPassengerNotification(h.row);
+      const firstAssertion = expect(firstRun).rejects.toThrow(
+        PassengerPushPersistenceUnknownError,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.repository.recordPushDeliveryOutcome).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await firstAssertion;
+      expect(outcomeCallTimes).toEqual(["2026-12-13T10:05:04.000Z"]);
+      expect(h.row.status).toBe("sending");
+      expect(h.getContext()?.retryDisposition).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(120_001);
+      const secondOutcome = await h.service.deliverPassengerNotification(h.row);
+      expect(secondOutcome).toMatchObject({
+        result: "delivered",
+        attemptCount: 2,
+      });
+      expect(h.fetch).toHaveBeenCalledTimes(2);
+      expect(h.fetch.mock.calls[1]![1]?.body).toBe(
+        h.fetch.mock.calls[0]![1]?.body,
+      );
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+});

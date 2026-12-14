@@ -3813,6 +3813,8 @@ function evaluateLayerBInternal(
     let firstPriorAcceptedAttempt: {
       attemptedAtMs: number;
       acknowledgedAtMs: number | null;
+      failedAtMs: number | null;
+      path: string;
     } | null = null;
     const priorVerifiedAckMs = new Set<number>();
     let finalAttemptMs: number | null = null;
@@ -4250,6 +4252,12 @@ function evaluateLayerBInternal(
                   firstPriorAcceptedAttempt = {
                     attemptedAtMs: attMs,
                     acknowledgedAtMs: attAckMs,
+                    failedAtMs:
+                      attRaw.failedAtUtc !== undefined &&
+                      attRaw.failedAtUtc !== null
+                        ? parseUtcMs(attRaw.failedAtUtc)
+                        : null,
+                    path: attPath,
                   };
                 }
                 if (attAckMs !== null) {
@@ -4306,17 +4314,34 @@ function evaluateLayerBInternal(
               } else if (
                 firstPriorAcceptedAttempt !== null &&
                 firstPriorAcceptedAttempt.acknowledgedAtMs === null &&
-                tAcc >= firstPriorAcceptedAttempt.attemptedAtMs &&
-                tAcc - firstPriorAcceptedAttempt.attemptedAtMs >
-                  effectiveAttemptDeadlineMs
+                tAcc >= firstPriorAcceptedAttempt.attemptedAtMs
               ) {
-                rejections.push({
-                  code: "attempt_ack_timeout_exceeded",
-                  layer: "B",
-                  path: `${pathPrefix}.timestamps.partnerAcceptedAtUtc`,
-                  message:
-                    "HTTP dispatch-to-ACK duration (including partner_ack_v1 body read) exceeds per-attempt timeout deadline",
-                });
+                if (
+                  tAcc - firstPriorAcceptedAttempt.attemptedAtMs >
+                  effectiveAttemptDeadlineMs
+                ) {
+                  rejections.push({
+                    code: "attempt_ack_timeout_exceeded",
+                    layer: "B",
+                    path: `${pathPrefix}.timestamps.partnerAcceptedAtUtc`,
+                    message:
+                      "HTTP dispatch-to-ACK duration (including partner_ack_v1 body read) exceeds per-attempt timeout deadline",
+                  });
+                }
+                if (
+                  attMs !== null &&
+                  tAcc < attMs &&
+                  firstPriorAcceptedAttempt.failedAtMs !== null &&
+                  firstPriorAcceptedAttempt.failedAtMs < tAcc
+                ) {
+                  rejections.push({
+                    code: "retry_attempt_timestamp_invalid",
+                    layer: "B",
+                    path: `${firstPriorAcceptedAttempt.path}.failedAtUtc`,
+                    message:
+                      "Unknown DB outcome failedAtUtc, when provided, must be a valid UTC timestamp at or after attempt start/deadline/ACK and not after evidence generation",
+                  });
+                }
               }
             }
 
