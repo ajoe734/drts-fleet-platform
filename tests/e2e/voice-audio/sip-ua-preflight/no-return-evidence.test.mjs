@@ -38,8 +38,12 @@ function tone(hz) {
   );
 }
 
-function wav(...frequencies) {
-  const bytes = Buffer.alloc(44 + frequencies.length * 320);
+function pcm(frame) {
+  return Array.isArray(frame) ? frame : tone(frame);
+}
+
+function wav(...frames) {
+  const bytes = Buffer.alloc(44 + frames.length * 320);
   bytes.write("RIFF");
   bytes.writeUInt32LE(bytes.length - 8, 4);
   bytes.write("WAVEfmt ", 8);
@@ -52,15 +56,15 @@ function wav(...frequencies) {
   bytes.writeUInt16LE(16, 34);
   bytes.write("data", 36);
   bytes.writeUInt32LE(bytes.length - 44, 40);
-  frequencies
-    .flatMap(tone)
+  frames
+    .flatMap(pcm)
     .forEach((sample, i) => bytes.writeInt16LE(sample, 44 + i * 2));
   return bytes;
 }
 
-function payload(hz) {
+function payload(frame) {
   return Buffer.from(
-    tone(hz).map((sample) => {
+    pcm(frame).map((sample) => {
       const biased = Math.abs(sample) + 132;
       const exp = Math.floor(Math.log2(biased)) - 7;
       return (
@@ -673,6 +677,49 @@ for (const hz of [700, 950]) {
   });
 }
 
+// Mix before PCMU encoding. Neither of the equal-strength tones dominates
+// the frame, and both are well below clipping even when added together.
+const interrupt = tone(700);
+const mixed = tone(950).map((value, i) => value + interrupt[i]);
+for (const side of ["caller RTP", "ingress", "both"]) {
+  test(`rejects mixed 700 and 950 Hz on ${side} with matching hashes`, (t) => {
+    const { capture, write, invoke } = fixture(t);
+    if (side !== "ingress") {
+      const rows = trace();
+      for (const row of rows.slice(34, 64)) payload(mixed).copy(row, 70);
+      capture(rows);
+    }
+    if (side !== "caller RTP") {
+      write(
+        ingress,
+        wav(
+          ...Array(30).fill(450),
+          ...Array(30).fill(mixed),
+          ...Array(290).fill(0),
+        ),
+      );
+    }
+    expectRejected(invoke, /second caller WAV|return marker/);
+  });
+}
+
+for (const hz of [700, 950]) {
+  test(`rejects a quieter ${hz} Hz marker mixed into dominant 450 Hz`, (t) => {
+    const { capture, write, invoke } = fixture(t);
+    const quieter = tone(hz);
+    const frame = tone(450).map(
+      (value, i) => value + Math.round(quieter[i] / 10),
+    );
+    const rows = trace();
+    payload(frame).copy(rows[4], 70);
+    capture(rows);
+    expectRejected(invoke, /second caller WAV|return marker/);
+    capture(trace());
+    write(ingress, wav(...Array(6).fill(450), frame));
+    expectRejected(invoke, /second caller WAV|return marker/);
+  });
+}
+
 test("checks both clipping limits even on the last sample after valid first markers", (t) => {
   const { write, capture, check } = fixture(t);
   const bytes = wav(...Array(6).fill(450), 0);
@@ -701,6 +748,51 @@ test("refuses a short capture with a plausible log, clean teardown and valid fir
   rows.splice(-2, 2, sip(800, "BYE"), sip(820, "BYE", "200 OK"));
   capture(rows);
   assert.throws(check, /Incomplete duplex wait/);
+});
+
+function delay(rows, start, seconds) {
+  for (const row of rows.slice(start))
+    row.writeUInt32LE(row.readUInt32LE(0) + seconds, 0);
+}
+
+for (const [stage, start, seconds, reason] of [
+  ["answer", 2, 10, /answer/],
+  ["answer", 2, 30, /caller timeout/],
+  ["ACK", 3, 2, /ACK/],
+  ["media", -2, 2, /duplex wait/],
+  ["cleanup", -1, 3, /cleanup/],
+  ["cleanup", -1, 60, /caller timeout/],
+]) {
+  test(`rejects an extra ${seconds}s before ${stage} completion with a valid timeout log`, (t) => {
+    const { capture, invoke } = fixture(t);
+    const rows = trace();
+    delay(rows, start, seconds);
+    capture(rows);
+    expectRejected(invoke, reason);
+  });
+}
+
+test("rejects RTCP beyond each process timeout even after normal SIP teardown", (t) => {
+  const { capture, invoke } = fixture(t);
+  for (const [ms, src, dst, ssrc] of [
+    [24000, 16001, 16013, 41],
+    [33000, 16013, 16001, 42],
+  ]) {
+    const bye = Buffer.of(0x81, 203, 0, 1, 0, 0, 0, ssrc);
+    capture([...trace(), packet(ms, src, dst, bye)]);
+    expectRejected(invoke, /RTCP.*timeout/);
+  }
+});
+
+test("allows delayed answer, event scheduling and cleanup on a nonzero PCAP clock", (t) => {
+  const { capture, invoke } = fixture(t);
+  const rows = trace();
+  delay(rows, 2, 7);
+  rows.splice(-2, 2, sip(14250, "BYE"), sip(16050, "BYE", "200 OK"));
+  delay(rows, 0, 1700000000);
+  capture(rows);
+  const result = invoke();
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test("the command uses the same verifier and fails closed without leaking file content", (t) => {
