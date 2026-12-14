@@ -153,6 +153,7 @@ interface Attempt {
   cancel: AbortController;
   timer: ReturnType<typeof setTimeout>;
   ready?: { resolve: () => void; reject: () => void };
+  restoring?: boolean;
 }
 
 /** Owned by a single main PBX route. The duplex session owns socket identity,
@@ -188,7 +189,11 @@ export class NativeProviderRecovery {
     if (!attempt) return;
     if (event.kind === "session_ready") attempt.ready?.resolve();
     if (event.kind === "ended") {
-      if (event.reason === "closed_by_caller" || this.duplex.isTerminated())
+      if (
+        attempt.restoring ||
+        event.reason === "closed_by_caller" ||
+        this.duplex.isTerminated()
+      )
         this.stop();
       else attempt.ready?.reject();
     }
@@ -255,6 +260,7 @@ export class NativeProviderRecovery {
     } finally {
       delete attempt.ready;
     }
+    attempt.restoring = true;
     generation = this.duplex.getConnectionGeneration?.() ?? 0;
     requireValid(Number.isSafeInteger(generation) && generation > previous);
     check();

@@ -480,6 +480,12 @@ export class NativeVoiceCallRoute {
         // Never opened. Nothing queued could ever be sent on this
         // transport; discard rather than holding caller audio forever.
         this.pendingInboundAudio.length = 0;
+        if (
+          this.recovery &&
+          !this.recovery.pending &&
+          !this.readyConnectionGeneration
+        )
+          this.close();
       },
     );
   }
@@ -1177,7 +1183,7 @@ export class NativeVoiceCallRoute {
     this.inSpeech = false;
     this.silentSinceSpeechMs = 0;
     this.pendingInboundAudio.length = 0;
-    if (!this.abortPendingNativeOutput() && flush) this.fence.localClear();
+    this.abortPendingNativeOutput(flush);
   }
 
   private providerGeneration(): number {
@@ -1653,12 +1659,14 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  private abortPendingNativeOutput(): boolean {
+  private abortPendingNativeOutput(forceClear = false): boolean {
     const pending = this.pendingNativeOutput;
     this.pendingNativeOutput = undefined;
     pending?.cancellation.abort();
-    if (!pending?.outboundStarted) return false;
-    this.fence.localClear();
+    if (!pending?.outboundStarted && !forceClear) return false;
+    // A missing or transferred PBX leg cannot confirm discarding old audio.
+    if (this.fence.localClear().result === "unknown" && this.recovery?.pending)
+      this.close();
     return true;
   }
 
@@ -1827,7 +1835,7 @@ export class NativeVoiceCallRoute {
     );
     this.unsubscribe();
     this.recovery?.cancel();
-    this.retireConnection();
+    if (!this.toolConnection.signal.aborted) this.retireConnection();
     this.duplexSession.terminate("closed_by_caller");
   }
 }

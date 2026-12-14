@@ -16,7 +16,10 @@ import {
   attachNativeVoiceCallBridge,
   createPbxNativeAttachGate,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
-import { createNativeToolCallExecutor } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import {
+  createNativeDuplexConfirmationReadbackAudioPlayer,
+  createNativeToolCallExecutor,
+} from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
 class Wire extends EventEmitter implements NativeVoiceTransportLike {
@@ -223,9 +226,15 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
     sendAudio: vi.fn(),
     flush: vi.fn(),
   });
-  const playReadback = vi.fn(
-    async (_session: string, _result: unknown, _signal: AbortSignal) => false,
-  );
+  const playReadback = vi
+    .fn<
+      (
+        session: string,
+        result: unknown,
+        signal: AbortSignal,
+      ) => Promise<boolean>
+    >()
+    .mockResolvedValue(false);
   let adapter!: NativeAudioDuplexSession;
   const bridge = attachNativeVoiceCallBridge(pbx, {
     decision: { enabled: true, reason: "offline" },
@@ -252,6 +261,7 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
     token,
     bridge,
     adapter,
+    create,
     playReadback,
     statusOverride,
     route: bridge.get("voice")!,
@@ -699,4 +709,74 @@ it("retires a readback during disconnect, ignores its late completion, and unblo
     1,
   );
   expect(next.sent.join("")).not.toContain("old-proposal");
+});
+
+it("stops if the PBX cannot flush the abandoned output", async () => {
+  const f = await setup();
+  f.wires[0]!.ready();
+  f.pbx.flush.mockImplementation(() => {
+    throw new Error("lost leg");
+  });
+  f.wires[0]!.close();
+  await tick(500);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.wires).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("aborts outstanding snapshot IO immediately when the replacement disconnects", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  const gate = deferred();
+  const original = f.api.getDialogueSnapshotRestoration.bind(f.api);
+  const read = vi
+    .spyOn(f.api, "getDialogueSnapshotRestoration")
+    .mockImplementation(async (...args) => {
+      const result = await original(...args);
+      await gate.ready;
+      return result;
+    });
+  next.ready();
+  await tick();
+  expect(read).toHaveBeenCalledOnce();
+  next.close();
+  expect(read.mock.calls[0]![2]?.aborted).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+  gate.release();
+  await tick(20000);
+  expect(f.wires).toHaveLength(2);
+  expect(f.calls).toHaveLength(0);
+});
+
+it("terminates the isolated readback during socket open without scheduling its own recovery", async () => {
+  const f = await setup();
+  const cancel = new AbortController();
+  const play = createNativeDuplexConfirmationReadbackAudioPlayer(
+    f.pbx,
+    f.create,
+  );
+  const playing = play(
+    {
+      sessionId: "voice",
+      confirmationId: "test",
+      text: "offline",
+      result: {
+        tool: "present_confirmation",
+        outcome: "ok",
+        data: {},
+        correlation_ref: "test",
+      },
+    },
+    cancel.signal,
+  );
+  const isolated = f.wires[1]!;
+  expect(isolated).toBeDefined();
+  cancel.abort();
+  await tick();
+  expect(isolated.close).toHaveBeenCalledOnce();
+  expect(await playing).toBe(false);
+  isolated.ready();
+  await tick(30000);
+  expect(f.wires).toHaveLength(2);
+  expect(f.pbx.sendAudio).not.toHaveBeenCalled();
 });
