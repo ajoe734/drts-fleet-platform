@@ -1969,6 +1969,180 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which returned 403 Forbidden during apt-get update in ui-route-e2e
+          # (run 49128276754 / job 151141818605). Isolate only that proven external
+          # source across .list, .sources and mixed source files in this ephemeral
+          # runner while keeping all Ubuntu repositories and APT signature checks intact.
+          sudo python3 - /etc/apt <<'PY_ISOLATE_MS_APT'
+          import re
+          import sys
+          from pathlib import Path
+
+          apt_root = Path(sys.argv[1])
+          if not apt_root.is_dir():
+              sys.exit(f"APT directory not found: {apt_root}")
+
+          target_uri_re = re.compile(
+              r"(?i:https?://packages\.microsoft\.com)/ubuntu/24\.04/prod/?"
+          )
+
+
+          def is_target_uri(token: str) -> bool:
+              return bool(target_uri_re.fullmatch(token))
+
+
+          def disable_list_file(path: Path, *, allow_rename: bool) -> None:
+              original = path.read_text(encoding="utf-8")
+              lines = original.splitlines(keepends=True)
+              matched_indices: set[int] = set()
+              active_count = 0
+
+              for idx, line in enumerate(lines):
+                  code = line.split("#", 1)[0].strip()
+                  if not code:
+                      continue
+                  active_count += 1
+                  if any(is_target_uri(tok) for tok in code.split()):
+                      matched_indices.add(idx)
+
+              if not matched_indices:
+                  return
+
+              if allow_rename and active_count > 0 and len(matched_indices) == active_count:
+                  path.rename(path.with_name(f"{path.name}.disabled"))
+                  return
+
+              updated = [
+                  f"# {line}" if idx in matched_indices else line
+                  for idx, line in enumerate(lines)
+              ]
+              path.write_text("".join(updated), encoding="utf-8")
+
+
+          def disable_sources_file(path: Path) -> None:
+              original = path.read_text(encoding="utf-8")
+              lines = original.splitlines(keepends=True)
+
+              blocks: list[tuple[bool, list[str]]] = []
+              for line in lines:
+                  is_blank = line.strip() == ""
+                  if blocks and blocks[-1][0] == is_blank:
+                      blocks[-1][1].append(line)
+                  else:
+                      blocks.append((is_blank, [line]))
+
+              changed = False
+              non_comment_stanzas = 0
+              fully_disabled_stanzas = 0
+              rebuilt_blocks: list[list[str]] = []
+
+              for is_blank, block in blocks:
+                  if is_blank:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  has_field = any(
+                      not ln.lstrip().startswith("#") and ln.strip() != ""
+                      for ln in block
+                  )
+                  if not has_field:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  non_comment_stanzas += 1
+
+                  entries: list[tuple[str, str | None, list[str]]] = []
+                  last_field_idx: int | None = None
+                  for ln in block:
+                      if ln.lstrip().startswith("#"):
+                          entries.append(("comment", None, [ln]))
+                      elif ln[0] in (" ", "\t") and last_field_idx is not None:
+                          entries[last_field_idx][2].append(ln)
+                      elif ":" in ln:
+                          key = ln.split(":", 1)[0].strip().lower()
+                          last_field_idx = len(entries)
+                          entries.append(("field", key, [ln]))
+                      else:
+                          last_field_idx = None
+                          entries.append(("other", None, [ln]))
+
+                  already_disabled = False
+                  for kind, key, flines in entries:
+                      if kind == "field" and key == "enabled":
+                          val = "".join(flines).split(":", 1)[1].strip().lower()
+                          if val in ("no", "false", "0"):
+                              already_disabled = True
+                  if already_disabled:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  stanza_matched = False
+                  stanza_fully_removed = False
+                  new_entries: list[list[str]] = []
+
+                  for kind, key, flines in entries:
+                      if kind == "field" and key == "uris":
+                          raw_header, raw_value = flines[0].split(":", 1)
+                          combined_value = raw_value + "".join(flines[1:])
+                          uris = combined_value.split()
+                          kept = [u for u in uris if not is_target_uri(u)]
+                          if len(kept) != len(uris):
+                              stanza_matched = True
+                              if not kept:
+                                  stanza_fully_removed = True
+                              else:
+                                  nl = (
+                                      "\r\n"
+                                      if flines[-1].endswith("\r\n")
+                                      else ("\n" if flines[-1].endswith("\n") else "")
+                                  )
+                                  new_entries.append([f"{raw_header}: {' '.join(kept)}{nl}"])
+                                  continue
+                      new_entries.append(flines)
+
+                  if not stanza_matched:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  changed = True
+                  if stanza_fully_removed:
+                      fully_disabled_stanzas += 1
+                      commented = [
+                          ln if ln.lstrip().startswith("#") else f"# {ln}"
+                          for ln in block
+                      ]
+                      rebuilt_blocks.append(commented)
+                  else:
+                      rebuilt_blocks.append([ln for flines in new_entries for ln in flines])
+
+              if not changed:
+                  return
+
+              if non_comment_stanzas > 0 and fully_disabled_stanzas == non_comment_stanzas:
+                  path.rename(path.with_name(f"{path.name}.disabled"))
+                  return
+
+              path.write_text(
+                  "".join(ln for blk in rebuilt_blocks for ln in blk),
+                  encoding="utf-8",
+              )
+
+
+          sources_list = apt_root / "sources.list"
+          if sources_list.is_file():
+              disable_list_file(sources_list, allow_rename=False)
+
+          sources_dir = apt_root / "sources.list.d"
+          if sources_dir.is_dir():
+              for entry in sorted(sources_dir.iterdir()):
+                  if not entry.is_file():
+                      continue
+                  if entry.suffix == ".list":
+                      disable_list_file(entry, allow_rename=True)
+                  elif entry.suffix == ".sources":
+                      disable_sources_file(entry)
+          PY_ISOLATE_MS_APT
           pnpm exec playwright install --with-deps chromium
           pnpm exec playwright test -c playwright.deterministic-route-suite.config.ts
           pnpm exec playwright test -c playwright.tenant-map-booking.config.ts
