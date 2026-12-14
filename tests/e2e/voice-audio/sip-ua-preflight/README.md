@@ -139,7 +139,8 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 | `caller_status`、`peer_status`、`capture_status`                      | 保留 shell 取得的數字 1、0、0。外層 timeout、訊號或其他失敗均拒絕。                                                                                                                                    |
 | `file_sha256`                                                         | 由 runner 在產物關閉時獨立封存以下九個原始檔的檔名到 SHA-256 對照，重跑時逐一比對檔案內容。                                                                                                            |
 
-- `caller.log` 只能是 `duplex media: timeout` 和一個換行。這是 `caller.run` 在七秒等待失敗後走 `finally` 的路徑。此時沒有成功路徑的 `ua.json`、`ua-return.wav` 或 baseline 的 `summary.json`，混入即拒絕。Call-ID 雜湊來自單一 SIP dialog，無法由這些資料另證 UA 內部 RX callback 的內容。
+- `caller.log` 須恰有一行完整的 `duplex media: timeout`，以 LF 結束。這是 `caller.run` 在七秒等待失敗後走 `finally` 的路徑。`run-hosted.sh` 合併 stdout 和 stderr，因此逾時行之前或之後可以有一組從第一行開始、依序出現的 PJSUA2 2.17 初始化訊息。核對時間格式、來源欄位、縮排及訊息全文，只接受下方列出的 POSIX 預設建置輸出。整份原檔都計入雜湊。
+- 逾時路徑沒有 `ua.json`、`ua-return.wav` 或 baseline 的 `summary.json`，混入即拒絕。Call-ID 雜湊來自單一 SIP dialog，無法由這些資料另證 UA 內部 RX callback 的內容。
 - `peer.ready` 和 `peer.log` 應為空檔。`peer.json` 來自 `pbx_peer.run` 在 StasisEnd、DELETE 與 GET 清場及 ingress 驗證後寫出的 `cleanup: verified` 與三個相異的 `pbx_channel_sha256`、`bridge_sha256`、`external_media_sha256`。全場 PBX 停機與殘留資源仍由 runner 查核。
 - `caller-first.wav`、`caller-interrupt.wav` 比對 `audio.make_inputs` 的原始 SHA-256。兩個輸入檔都要有，第二段不得送出。`pbx-ingress.wav` 依 Python wave 的 8 kHz 單聲道 PCM16LE、20 ms 完整影格檢查。ingress 和 caller RTP 各需至少六幀 450 Hz，兩者都拒絕任何 700 Hz 或 950 Hz 標記。
 - Caller RTP 解碼與 ingress WAV 各自建立 `markerDetector`，互不共用取樣。任一取樣絕對值達 32000 即拒絕。第一段計數沿用 `audio.has_tone`，只計原始 160 取樣幀中 RMS 大於 500 且 450 Hz 占能量至少 70% 的幀。
@@ -149,13 +150,14 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 - `trace.sip_times_us` 記錄 PCAP 中的 `invite`、`answer`、`ack`、`bye`、`byeOk` 微秒時間戳。依 [caller.run](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/caller.py#L159-L181)，接聽、媒體及清場分別等待 8、7、2 秒。考量 20 ms 事件輪詢、排程和階段切換，離線檢查為各階段上限預留 500 ms。INVITE 到 ACK 最多 8.5 秒，接聽 200 到 ACK 最多 0.5 秒，ACK 到 BYE 須在 7 至 7.5 秒內，BYE 到最後 200 最多 2.5 秒。
 - [run-hosted.sh](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh#L56-L77) 在 INVITE 前啟動兩個外層計時器。從 INVITE 算起，最後 200 和 caller RTCP 均須早於 23 秒，PBX RTCP 須早於 32 秒。這只能排除與外限矛盾的紀錄，實際程序時長及退出仍須由 runner 核對。
 - 依 `caller.configure` 的 noVad 和 20 ms 送音時鐘，本離線檢查要求至少 350 包且首尾跨度至少 6.9 秒。各向 RTP 只接受單一 SSRC、PT 0、160 bytes、無擴充標頭，序號連續且時間戳步距 160，允許回繞。回程可無 RTP，若有則每個 PCMU 樣本解碼後須為零。序號核對能發現串流內缺包，無法單憑封包缺席證明對端的發送意圖，故同時要求 runner 保留實際參數。
-- RTCP 可缺席。若在 SDP 兩端 RTP 埠各加一的流向看到 RTCP，逐段核對版本、長度與 SSRC。受控格式限無 padding 的 SR、RR、隨附的 SDES 及 BYE，每端只有一個來源。PBX 沒送 RTP 時仍可用固定 SSRC 回報 caller 的接收狀況。每份 SR 或 RR 至多一個接收區塊，須指向已擷取的對向 RTP，區間與累計遺失都為零，延伸最高序號在當時已見的範圍內。SR 的送包數不得超過當時同向的擷取量，payload 位元組數須為送包數乘 160。送包數與延伸最高序號均不得倒退。無法判讀、來源不符或同端 RTCP BYE 後仍送包都拒絕。
+- RTCP 可缺席。若在 SDP 兩端 RTP 埠各加一的流向看到 RTCP，逐段核對版本、長度與 SSRC。受控格式限無 padding 的 SR、RR、隨附的 SDES 及 BYE，每端只有一個來源。PBX 沒送 RTP 時仍可用固定 SSRC 回報 caller 的接收狀況。每份 SR 或 RR 至多一個接收區塊。只有 caller 尚未收到回程 RTP 時可用 24 bytes 全零的空區塊。其餘區塊須指向已擷取的對向 RTP，區間與累計遺失都為零，延伸最高序號在當時已見的範圍內。
+- SR 的送包數不得超過當時同向的擷取量，payload 位元組數須為送包數乘 160。送包數與延伸最高序號均不得倒退。固定版 caller 只在新增發送後組 SR。RTCP BYE 必須結束該 datagram，此後同端不能再送 RTP。只允許 caller 停流和銷毀串流時的兩份一致結束報告，第二份必須是 RR、相同 SDES 與 BYE。詳細條件見下方 PJSUA2 對照。
 
 ### DEV-3 離線重跑
 
-下列 [56 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
+下列 [71 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
 實際呼叫驗證函式與 CLI。套件欄位在此是測試資料，沒有解包或載入。
-[根層入口](./no-return-evidence.node.test.ts) 逐項核對 TAP，要求 56 項全過，拒絕缺項、取消、跳過與待辦。
+[根層入口](./no-return-evidence.node.test.ts) 逐項核對 TAP，要求 71 項全過，拒絕缺項、取消、跳過與待辦。
 單次 CLI 測試限 3 秒，整組 Node 子程序限 30 秒，外層 Vitest 案例限 35 秒。
 
 ```bash
@@ -215,7 +217,9 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
     "d974485a4bbf21bd998b0636df96d9e4269443ee 80ddb7a1851c107e9fc4c770bd5c42e6cf6ca2b7" \
     "6998857324bb555bda2e7868f52e207f4d04dfa7 fdede8f595e40c6156d49653f94ddaa03cd3983d" \
     "6ae969fab9c939ed9ad2ea838f5c24e9643ce4d3 f106a0ce8d06984c31c0cc0fc13c4673a1512f15" \
-    "7760ee1703c7f5843b94371c59e7974a6411ef73 26b5d2c994665f592a9e55e0f9c58053f9995465"; do
+    "7760ee1703c7f5843b94371c59e7974a6411ef73 26b5d2c994665f592a9e55e0f9c58053f9995465" \
+    "ff470006bb45c8103b9f732fbf97df666e53145b 3afe6bdc23d3bb11927c89507ee6f514dc53134d" \
+    "bd616541e6950a95c71fe0af382f4799ddfca13a 3292f76df9bef20b104a2a64e920a3a03679a38a"; do
     read -r suite previous <<<"$pair"
     git show "$suite:$d/no-return-evidence.test.mjs" >"$probe/no-return-evidence.test.mjs"
     for ref in "$previous" HEAD; do
@@ -305,3 +309,36 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
 根層收集、單測及靜態檢查的命令與退出碼見 `final/checks.txt`，含文件的交接版本另見 `final/candidate-checks.txt`。
 兩入口與根層型別、ESLint、Prettier、差異、提交格式及文件一致性檢查均退出 0。檢查後還原並比對原有依賴連結，`final/dependencies.before` 與 `final/dependencies.after` 相同。
 從 `a151e0ac0` 到交接候選僅更新本文件。
+
+#### Codex2 複審後的 PJSUA2 2.17 產物對照
+
+[#3930](https://github.com/ajoe734/drts-fleet-platform/pull/3930) 退修版 `3afe6bdc23d3bb11927c89507ee6f514dc53134d`，審查 generation `98e91804f4f44efc97e44aa0da0b51d6`。
+依 [#3850 的獨立建置說明](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md?plain=1#L131-L139)，
+唯讀比對 `pjproject-2.17.tar.bz2` 原始碼。封存檔 8975382 bytes，
+SHA-256 `04b2eb1f0f01aa0ad1945b167171843448a51aa6b7c3e806496d434f13a112b7` 與 [鎖檔](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) 相符。
+以下資料都由測試合成。每次變更重算產物雜湊和 PCAP 擷取計數，再呼叫正式驗證器。
+
+| 觸發情境       | 原始碼依據與實測                                                                                                                                                                                                                                       | 拒絕邊界                                                                                                                                                                                                       |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 合併日誌       | `run-hosted.sh:70–71` 合併輸出。`caller.configure` 先呼叫 `libCreate`，到 `libInit` 才套用等級 0。`pjsua_core.c:964–1054,1097–1099` 與 `log.c:392–459` 對應 `4478c1f41` 的 `verifyCallerLog`。只有 pj_init 加逾時、六行在逾時前或後，CLI 均由 1 變 0。 | 唯一完整逾時及整份原始雜湊缺一不可。錯版、其他錯誤、重複逾時、錯序、未知行及截斷均拒絕。                                                                                                                       |
+| 空接收區塊     | `stream.c:2440–2443`、`pjsua_aud.c:740–741` 送啟動報告。`rtcp.c:219–245,950–1005` 固定一個區塊，`stream_imp_common.c:591–595` 收到 RTP 才更新來源。`8506a7874` 的 `rtcpReport` 讓 45 ms 的 RR 及 5010 ms 的 SR（248 包、39680 bytes）由 1 變 0。       | PBX 空區塊、已有回程 RTP、24 bytes 中任一非零且無對向來源、SSRC 不符、錯誤發送量或非法尾段均拒絕。無區塊的 RR 仍通過。                                                                                         |
+| 停流後銷毀串流 | `pjsua_aud.c:518,567`、`stream_common.c:543–550,651–686,744–756` 及 `stream.c:2526–2535` 對應 `3292f76df` 的 `rtcp`、`rtcpBye`。7051 ms 送 SR、7052 ms 送 RR，各帶 SDES 和 BYE，單放均退出 0，連放由 1 變 0。                                          | 僅限同一 caller、單一接收區塊、相同 CNAME 與不帶原因的 BYE。最後 SR 計數須與當時發送量一致。兩份接收欄位須一致，只有同一非零 LSR 的延遲可增加。拒絕遺失、改來源、缺段、第三份、PBX 重複結束、同端 BYE 後 RTP。 |
+| 啟動至清場     | 無回程及純靜音回程各合併兩份啟動 RR、中途 SR、兩份結束報告與緩衝日誌。CLI 均由 1 變 0，逐一核對九份檔案雜湊、350 包出向、0 或 350 包回程及 peer 清場。                                                                                                 | 同時保留候選、固定套件、第一段、禁用音、抑制參數、退出碼、SIP 時限、擷取丟包與清場缺件回歸。                                                                                                                   |
+
+初始化六行依序來自 `os_core_unix.c:260` 的 pjlib 2.17 POSIX、`sip_endpoint.c:464` 的 endpoint、
+`ioqueue_select.c:293` 的 select queue、`sip_endpoint.c:232` 的 mod-msg-print、
+`sip_transport.c:1733` 的 transport manager 及 `pjsua_core.c:2233` 的 NULL → CREATED。
+`pj/config.h:477–488` 的 22 與 14 欄來源格式分別驗證，佇列位址只接受十六進位指標。只留雜湊，不在摘要輸出日誌內容。
+兩份結束報告的合成 PCAP SHA-256 為 `351ac7cb5fa043f9e623f0fe396b82870fbe20d6c71ff17ff6b24c72f9c59540`。
+
+驗證器版本 `6e9bd66b03c872ac39823a7e1991c17a08281fea`。上方固定測試 `ff470006b` 在退修版為 59/69，退出 1。
+九個正例誤拒，另有一項 BYE 後 RTP 負例提前在第二份 RTCP 失敗。修正後 69/69，退出 0。
+初修版 `3292f76df` 還允許首包 RTP 前的零計數 SR。`rtcp.c:950–991` 只在上次 SR 後新增發送才送 SR，否則送 RR。
+加入此負例、14 欄日誌及 DLSR 正反例的固定測試 `bd616541e` 在初修版為 70/71，退出 1。
+收緊 caller SR 計數後 71/71，前四組 25/25、42/42、52/52、56/56，均退出 0。
+
+本輪機器證據根目錄 `E` 為主工作樹的 `.local/voice-e2e-sip-ua-spike-001-dev-3/3afe6bdc23d3-repair/`。
+`inputs.txt` 記錄封存檔與沿用腳本的來源及 SHA-256，`compare.tap` 記錄六組兩版重跑結果。
+`timeout 80s bash "$E/pj-probe.sh"` 重放 #3850 第 78–88 行的原判斷與兩版 CLI，另用 tcpdump 4.99.4 唯讀解碼合成 PCAP，退出 0，見 `pj-probe.txt`。
+合成封包未填 IP 校驗和，僅用來驗證控制組的 UDP 內容。原判斷只有兩份日誌仍可退出 0。
+`timeout 90s bash "$E/../f106a0ce8d06-repair/interop.sh"` 重跑前輪 #3850 原 Python 音訊對照，退出 0，見 `interop.txt`。
