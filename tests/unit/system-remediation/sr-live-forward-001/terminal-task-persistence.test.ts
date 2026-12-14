@@ -1,6 +1,10 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it, vi } from "vitest";
-import type { DispatchAssignmentRecord, DriverTaskRecord, DispatchTraceLogRecord } from "../../../../packages/contracts/src/index";
+import { describe, expect, it } from "vitest";
+import type {
+  DispatchAssignmentRecord,
+  DriverTaskRecord,
+  DispatchTraceLogRecord,
+} from "../../../../packages/contracts/src/index";
 import { PLATFORM_CODE_UBER } from "../../../../packages/contracts/src/platform-codes";
 import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
@@ -9,64 +13,156 @@ import { DriverProfileService } from "../../../../apps/api/src/modules/driver-pr
 import { ForwarderService } from "../../../../apps/api/src/modules/forwarder/forwarder.service";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
-import type { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { RegulatoryRegistryService } from "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 
-// Contract double for the production repository methods; no PostgreSQL is started here.
-// The service's real cancellation method must supply the assignment/task/trace
-// in one workflow write, followed by a fenced reservation release.
+// SQL executor double only: production repository and service methods are real.
+// This exercises the repository's actual upsert and loadState SQL, but does
+// not simulate PG FKs, triggers or isolation (those require hosted PG CI).
 function harness() {
   const assignments = new Map<string, DispatchAssignmentRecord>();
   const tasks = new Map<string, DriverTaskRecord>();
   const traces = new Map<string, DispatchTraceLogRecord>();
   const reservations = new Map<string, "held" | "released">();
   let fail = false;
-  const writes: Array<{ assignments: string[]; tasks: string[]; traces: string[] }> = [];
-  const repository = {
-    isEnabled: () => true,
-    withTransaction: async (work: (tx: object) => Promise<unknown>) => {
-      // Copy-on-write transaction simulation, including rollback of reservation state.
-      const before = new Map(reservations);
-      try { return await work({}); }
-      catch (error) { reservations.clear(); for (const [id, value] of before) reservations.set(id, value); throw error; }
-    },
-    persistOrderWorkflow: async (_tx: object, changes: {
-      dispatchAssignments?: DispatchAssignmentRecord[];
-      driverTasks?: DriverTaskRecord[];
-      dispatchTraceLogs?: DispatchTraceLogRecord[];
-    }) => {
-      if (fail) throw new Error("workflow write failed");
-      writes.push({
-        assignments: (changes.dispatchAssignments ?? []).map((a) => a.assignmentId),
-        tasks: (changes.driverTasks ?? []).map((t) => t.taskId),
-        traces: (changes.dispatchTraceLogs ?? []).map((t) => t.traceId),
-      });
-      for (const a of changes.dispatchAssignments ?? []) assignments.set(a.assignmentId, structuredClone(a));
-      for (const t of changes.driverTasks ?? []) tasks.set(t.taskId, structuredClone(t));
-      for (const t of changes.dispatchTraceLogs ?? []) traces.set(t.traceId, structuredClone(t));
-    },
-    releaseDispatchResourceReservations: async (id: string) => { reservations.set(id, "released"); return 1; },
-    reportPersistenceFailure: vi.fn(),
+  const writes: Array<{
+    assignments: string[];
+    tasks: string[];
+    traces: string[];
+  }> = [];
+  const tables = {
+    phase1_dispatch_assignments: assignments,
+    phase1_driver_tasks: tasks,
+    phase1_dispatch_trace_logs: traces,
   };
+  let prior: {
+    assignments: Map<string, DispatchAssignmentRecord>;
+    tasks: Map<string, DriverTaskRecord>;
+    traces: Map<string, DispatchTraceLogRecord>;
+    reservations: Map<string, "held" | "released">;
+  } | null = null;
+  let transactionWrite: {
+    assignments: string[];
+    tasks: string[];
+    traces: string[];
+  } | null = null;
+  const query = async (sql: string, args: unknown[] = []) => {
+    if (sql === "BEGIN") {
+      prior = {
+        assignments: new Map(assignments),
+        tasks: new Map(tasks),
+        traces: new Map(traces),
+        reservations: new Map(reservations),
+      };
+      transactionWrite = { assignments: [], tasks: [], traces: [] };
+    } else if (sql === "ROLLBACK" && prior) {
+      transactionWrite = null;
+      for (const [target, snapshot] of [
+        [assignments, prior.assignments],
+        [tasks, prior.tasks],
+        [traces, prior.traces],
+        [reservations, prior.reservations],
+      ] as const) {
+        target.clear();
+        for (const [key, value] of snapshot) target.set(key, value);
+      }
+    } else if (sql === "COMMIT") {
+      if (transactionWrite) writes.push(transactionWrite);
+      transactionWrite = null;
+      prior = null;
+    }
+    const table = /ops\.(phase1_\w+)/.exec(sql)?.[1] as
+      | keyof typeof tables
+      | undefined;
+    if (sql.includes("INSERT INTO ops.phase1_") && table && table in tables) {
+      if (fail) throw new Error("workflow write failed");
+      const record = JSON.parse(args.at(-1) as string);
+      if (table === "phase1_dispatch_assignments") {
+        assignments.set(record.assignmentId, record);
+        transactionWrite!.assignments.push(record.assignmentId);
+      } else if (table === "phase1_driver_tasks") {
+        tasks.set(record.taskId, record);
+        transactionWrite!.tasks.push(record.taskId);
+      } else {
+        traces.set(record.traceId, record);
+        transactionWrite!.traces.push(record.traceId);
+      }
+    } else if (sql.includes("UPDATE ops.dispatch_resource_reservations")) {
+      if (reservations.get(args[0] as string) === "held")
+        reservations.set(args[0] as string, "released");
+      return { rows: [], rowCount: 1 };
+    } else if (sql.includes("SELECT record") && table && table in tables) {
+      const records = tables[table] as Map<string, unknown>;
+      return {
+        rows: [...records.values()].map((record) => ({
+          record: structuredClone(record),
+        })),
+        rowCount: records.size,
+      };
+    }
+    return { rows: [], rowCount: 0 };
+  };
+  const repository = new OwnedMobilityRepository({
+    isEnabled: () => true,
+    query,
+    connect: async () => ({ query, release: () => undefined }),
+  } as never);
   const audit = new AuditNotificationService();
-  const registry = new RegulatoryRegistryService(new OpsDispatchEventsService(new EventEmitter() as never), audit, new DriverProfileService(audit));
-  const owned = new OwnedMobilityService(registry, audit, new CallcenterService(audit), new OwnedMobilityTaskEventsService(new EventEmitter() as never), new OpsDispatchEventsService(new EventEmitter() as never), repository as unknown as OwnedMobilityRepository);
+  const registry = new RegulatoryRegistryService(
+    new OpsDispatchEventsService(new EventEmitter() as never),
+    audit,
+    new DriverProfileService(audit),
+  );
+  const owned = new OwnedMobilityService(
+    registry,
+    audit,
+    new CallcenterService(audit),
+    new OwnedMobilityTaskEventsService(new EventEmitter() as never),
+    new OpsDispatchEventsService(new EventEmitter() as never),
+    repository,
+  );
   const forwarder = new ForwarderService(registry, audit, [], undefined, owned);
   function seed(orderId: string, id: string) {
     const task: DriverTaskRecord = {
-      taskId: `task-${id}`, orderId, dispatchJobId: `job-${id}`, assignmentId: `assignment-${id}`,
-      driverId: `driver-${id}`, vehicleId: `vehicle-${id}`, sourcePlatform: PLATFORM_CODE_UBER,
-      routeProvided: false, waypoints: [], status: "accepted", acceptedAt: "2026-01-01T00:00:00Z",
-      departedAt: null, arrivedPickupAt: null, startedAt: null, completedAt: null,
-      actualDistanceKm: null, actualDurationSec: null, fare: null, proof: null,
+      taskId: `task-${id}`,
+      orderId,
+      dispatchJobId: `job-${id}`,
+      assignmentId: `assignment-${id}`,
+      driverId: `driver-${id}`,
+      vehicleId: `vehicle-${id}`,
+      sourcePlatform: PLATFORM_CODE_UBER,
+      routeProvided: false,
+      waypoints: [],
+      status: "accepted",
+      acceptedAt: "2026-01-01T00:00:00Z",
+      departedAt: null,
+      arrivedPickupAt: null,
+      startedAt: null,
+      completedAt: null,
+      actualDistanceKm: null,
+      actualDurationSec: null,
+      fare: null,
+      proof: null,
     };
     const assignment: DispatchAssignmentRecord = {
-      assignmentId: task.assignmentId, dispatchJobId: task.dispatchJobId, orderId,
-      taskId: task.taskId, vehicleId: task.vehicleId, driverId: task.driverId,
-      assignmentType: "metered", status: "accepted", acceptedAt: task.acceptedAt,
-      rejectedAt: null, rejectReasonCode: null, createdAt: task.acceptedAt!, updatedAt: task.acceptedAt!,
+      assignmentId: task.assignmentId,
+      dispatchJobId: task.dispatchJobId,
+      orderId,
+      taskId: task.taskId,
+      vehicleId: task.vehicleId,
+      driverId: task.driverId,
+      assignmentType: "metered",
+      status: "accepted",
+      acceptedAt: task.acceptedAt,
+      rejectedAt: null,
+      rejectReasonCode: null,
+      createdAt: task.acceptedAt!,
+      updatedAt: task.acceptedAt!,
     };
-    const state = owned as unknown as { driverTasks: DriverTaskRecord[]; dispatchAssignments: DispatchAssignmentRecord[] };
+    const state = owned as unknown as {
+      driverTasks: DriverTaskRecord[];
+      dispatchAssignments: DispatchAssignmentRecord[];
+    };
     state.driverTasks.push(structuredClone(task));
     state.dispatchAssignments.push(structuredClone(assignment));
     tasks.set(task.taskId, structuredClone(task));
@@ -74,54 +170,216 @@ function harness() {
     reservations.set(assignment.assignmentId, "held");
     return { task, assignment };
   }
-  return { owned, forwarder, seed, assignments, tasks, traces, reservations, writes, repository, setFail: (value: boolean) => { fail = value; } };
+  return {
+    owned,
+    forwarder,
+    seed,
+    assignments,
+    tasks,
+    traces,
+    reservations,
+    writes,
+    repository,
+    setFail: (value: boolean) => {
+      fail = value;
+    },
+  };
 }
 
 // Mirror-linked owned assignments are a synthetic initial state: forwarder
 // ingest registers only source metadata and projects a virtual task; it does
 // not create an owned order, dispatch job or assignment.
 describe("terminal mirror cancellation repository contract (offline, synthetic linkage)", () => {
-  it.each(["lost_race", "cancelled_by_platform"] as const)("sync %s persists only matching cancellation and releases its reservation", async (status) => {
+  it("formal ingest/broadcast projects a virtual task, not a mirror-linked owned assignment", async () => {
     const h = harness();
-    const mirror = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: `sync-${status}`, payload: {} });
-    const other = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: `other-${status}`, payload: {} });
-    const matched = h.seed(mirror.mirrorOrderId, "matched");
-    const unrelated = h.seed(other.mirrorOrderId, "unrelated");
-    await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status });
-    expect(h.writes).toHaveLength(1);
-    expect(h.writes[0]).toMatchObject({ assignments: [matched.assignment.assignmentId], tasks: [matched.task.taskId] });
-    expect(h.writes[0].traces).toHaveLength(1);
-    expect(h.assignments.get(matched.assignment.assignmentId)?.status).toBe("cancelled");
-    expect(h.tasks.get(matched.task.taskId)?.status).toBe("cancelled");
-    expect([...h.traces.values()][0]).toMatchObject({ orderId: mirror.mirrorOrderId, eventType: "forwarder.terminal_state" });
-    expect(h.reservations.get(matched.assignment.assignmentId)).toBe("released");
-    expect(h.reservations.get(unrelated.assignment.assignmentId)).toBe("held");
-    expect(h.assignments.get(unrelated.assignment.assignmentId)?.status).toBe("accepted");
-    expect(h.tasks.get(unrelated.task.taskId)?.status).toBe("accepted");
-    await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status });
-    expect(h.writes).toHaveLength(1);
+    const mirror = await h.forwarder.ingestExternalOrder({
+      platformCode: PLATFORM_CODE_UBER,
+      externalOrderId: "official-virtual",
+      payload: { serviceBucket: "standard_taxi" },
+    });
+    await h.forwarder.broadcastOrder(mirror.mirrorOrderId, {
+      candidateDriverIds: ["drv-demo-001"],
+    });
+    expect(h.forwarder.listDriverTaskViews("drv-demo-001")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ orderId: mirror.mirrorOrderId }),
+      ]),
+    );
+    expect(h.owned.listOrders()).toHaveLength(0);
+    expect(h.owned.getReportingSnapshot().driverTasks).toHaveLength(0);
+    expect(h.owned.getReportingSnapshot().dispatchAssignments).toHaveLength(0);
+    await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+      nativeStatus: "lost_race",
+    });
+    expect(h.writes).toHaveLength(0);
+    expect((await h.repository.loadState()).dispatchAssignments).toHaveLength(
+      0,
+    );
   });
 
-  it("reconciliation retries after workflow failure without mutating memory or releasing resources", async () => {
+  it.each(["lost_race", "cancelled_by_platform"] as const)(
+    "sync %s persists only matching cancellation and releases its reservation",
+    async (status) => {
+      const h = harness();
+      const mirror = await h.forwarder.ingestExternalOrder({
+        platformCode: PLATFORM_CODE_UBER,
+        externalOrderId: `sync-${status}`,
+        payload: {},
+      });
+      const other = await h.forwarder.ingestExternalOrder({
+        platformCode: PLATFORM_CODE_UBER,
+        externalOrderId: `other-${status}`,
+        payload: {},
+      });
+      const matched = h.seed(mirror.mirrorOrderId, "matched");
+      const unrelated = h.seed(other.mirrorOrderId, "unrelated");
+      await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+        nativeStatus: status,
+      });
+      expect(h.writes).toHaveLength(1);
+      expect(h.writes[0]).toMatchObject({
+        assignments: [matched.assignment.assignmentId],
+        tasks: [matched.task.taskId],
+      });
+      expect(h.writes[0].traces).toHaveLength(1);
+      expect(h.assignments.get(matched.assignment.assignmentId)?.status).toBe(
+        "cancelled",
+      );
+      expect(h.tasks.get(matched.task.taskId)?.status).toBe("cancelled");
+      const reloaded = await h.repository.loadState();
+      expect(
+        reloaded.dispatchAssignments.find(
+          (a) => a.assignmentId === matched.assignment.assignmentId,
+        )?.status,
+      ).toBe("cancelled");
+      expect(
+        reloaded.driverTasks.find((t) => t.taskId === matched.task.taskId)
+          ?.status,
+      ).toBe("cancelled");
+      expect(reloaded.dispatchTraceLogs).toHaveLength(1);
+      expect([...h.traces.values()][0]).toMatchObject({
+        orderId: mirror.mirrorOrderId,
+        eventType: "forwarder.terminal_state",
+      });
+      expect(h.reservations.get(matched.assignment.assignmentId)).toBe(
+        "released",
+      );
+      expect(h.reservations.get(unrelated.assignment.assignmentId)).toBe(
+        "held",
+      );
+      expect(h.assignments.get(unrelated.assignment.assignmentId)?.status).toBe(
+        "accepted",
+      );
+      expect(h.tasks.get(unrelated.task.taskId)?.status).toBe("accepted");
+      await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+        nativeStatus: status,
+      });
+      expect(h.writes).toHaveLength(1);
+    },
+  );
+
+  it.each(["lost_race", "cancelled_by_platform"] as const)(
+    "reconciliation %s retries after workflow failure without mutating memory or releasing resources",
+    async (status) => {
+      const h = harness();
+      const mirror = await h.forwarder.ingestExternalOrder({
+        platformCode: PLATFORM_CODE_UBER,
+        externalOrderId: "reconcile",
+        payload: {},
+      });
+      const matched = h.seed(mirror.mirrorOrderId, "retry");
+      await h.forwarder.engageManualFallback(mirror.mirrorOrderId, {
+        reason: "test-reconciliation",
+      });
+      h.setFail(true);
+      await expect(
+        h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+          nativeStatus: status,
+          mismatchCount: 0,
+        }),
+      ).rejects.toThrow("workflow write failed");
+      // The mirror ACK precedes owned cancellation; retry the same terminal event.
+      expect(h.forwarder.getOrder(mirror.mirrorOrderId).status).toBe(status);
+      expect(
+        h.owned
+          .getReportingSnapshot()
+          .driverTasks.find((t) => t.taskId === matched.task.taskId)?.status,
+      ).toBe("accepted");
+      expect(
+        h.owned
+          .getReportingSnapshot()
+          .dispatchAssignments.find(
+            (a) => a.assignmentId === matched.assignment.assignmentId,
+          )?.status,
+      ).toBe("accepted");
+      expect(h.owned.getReportingSnapshot().dispatchTraceLogs).toHaveLength(0);
+      expect(h.reservations.get(matched.assignment.assignmentId)).toBe("held");
+      h.setFail(false);
+      await h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+        nativeStatus: status,
+        mismatchCount: 0,
+      });
+      expect(h.writes).toHaveLength(1);
+      expect(h.assignments.get(matched.assignment.assignmentId)?.status).toBe(
+        "cancelled",
+      );
+      expect(h.reservations.get(matched.assignment.assignmentId)).toBe(
+        "released",
+      );
+      const reloaded = await h.repository.loadState();
+      expect(
+        reloaded.dispatchAssignments.find(
+          (a) => a.assignmentId === matched.assignment.assignmentId,
+        )?.status,
+      ).toBe("cancelled");
+      expect(reloaded.dispatchTraceLogs[0]?.details).toMatchObject({
+        terminalStatus: status,
+      });
+    },
+  );
+
+  it("nonterminal sync leaves owned task, assignment and reservation untouched", async () => {
     const h = harness();
-    const mirror = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: "reconcile", payload: {} });
-    const matched = h.seed(mirror.mirrorOrderId, "retry");
-    const state = h.forwarder as unknown as { forwardedOrders: Array<{ reconciliationJob: unknown }> };
-    state.forwardedOrders[0].reconciliationJob = {
-      reconciliationJobId: "job-reconcile", mirrorOrderId: mirror.mirrorOrderId,
-      status: "queued", reason: "sync_error", createdAt: new Date().toISOString(),
-      completedAt: null, mismatchCount: null, notes: null,
-    };
-    h.setFail(true);
-    await expect(h.forwarder.completeReconciliation(mirror.mirrorOrderId, { nativeStatus: "cancelled_by_platform", mismatchCount: 0 })).rejects.toThrow("workflow write failed");
-    expect(h.owned.getReportingSnapshot().driverTasks.find((t) => t.taskId === matched.task.taskId)?.status).toBe("accepted");
-    expect(h.owned.getReportingSnapshot().dispatchAssignments.find((a) => a.assignmentId === matched.assignment.assignmentId)?.status).toBe("accepted");
-    expect(h.owned.getReportingSnapshot().dispatchTraceLogs).toHaveLength(0);
+    const mirror = await h.forwarder.ingestExternalOrder({
+      platformCode: PLATFORM_CODE_UBER,
+      externalOrderId: "nonterminal",
+      payload: {},
+    });
+    const matched = h.seed(mirror.mirrorOrderId, "nonterminal");
+    await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+      nativeStatus: "confirmed_by_platform",
+    });
+    expect(h.writes).toHaveLength(0);
     expect(h.reservations.get(matched.assignment.assignmentId)).toBe("held");
-    h.setFail(false);
-    await h.forwarder.completeReconciliation(mirror.mirrorOrderId, { nativeStatus: "cancelled_by_platform", mismatchCount: 0 });
-    expect(h.writes).toHaveLength(1);
-    expect(h.assignments.get(matched.assignment.assignmentId)?.status).toBe("cancelled");
-    expect(h.reservations.get(matched.assignment.assignmentId)).toBe("released");
+    expect(
+      (await h.repository.loadState()).driverTasks.find(
+        (t) => t.taskId === matched.task.taskId,
+      )?.status,
+    ).toBe("accepted");
+  });
+
+  it("a task with an unrelated assignment ID cannot close or release that assignment", async () => {
+    const h = harness();
+    const mirror = await h.forwarder.ingestExternalOrder({
+      platformCode: PLATFORM_CODE_UBER,
+      externalOrderId: "mismatch",
+      payload: {},
+    });
+    const matched = h.seed(mirror.mirrorOrderId, "mismatch");
+    const state = h.owned as unknown as {
+      dispatchAssignments: DispatchAssignmentRecord[];
+    };
+    state.dispatchAssignments[0].taskId = "some-other-task";
+    await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+      nativeStatus: "lost_race",
+    });
+    expect(h.writes[0]).toMatchObject({
+      assignments: [],
+      tasks: [matched.task.taskId],
+    });
+    expect(h.reservations.get(matched.assignment.assignmentId)).toBe("held");
+    expect(
+      (await h.repository.loadState()).dispatchAssignments[0]?.status,
+    ).toBe("accepted");
   });
 });
