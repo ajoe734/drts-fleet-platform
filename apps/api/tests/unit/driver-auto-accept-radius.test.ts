@@ -740,6 +740,22 @@ describe("automatic acceptance revalidates the exact offer", () => {
       expect(mobility.getOrder(orderId)).toEqual(before);
       expect(await executor.requestDispatch(orderId)).toEqual(result);
       if (action === "manual") expect(result.status).toBe("already_assigned");
+      else {
+        expect(result.taskId).not.toBe(taskId);
+        if (action === "replace")
+          expect(result).toMatchObject({
+            status: "offered",
+            taskId:
+              mobility.getActiveDispatchAssignmentForOrder(orderId)!.taskId,
+          });
+        else
+          expect(result.status).toBe(
+            action === "cancel" ? "terminal" : "no_supply",
+          );
+      }
+      expect(
+        executor.getReceipt(`job:${offer.dispatchJobId}:round:1:offer`)?.result,
+      ).toEqual(result);
       const expected = action === "manual" ? "occupied" : "released";
       expect(executor.getInMemReservations().map((r) => r.status)).toEqual([
         expected,
@@ -1124,4 +1140,159 @@ describe("qualification during final presence read", () => {
       ).toEqual([]);
     },
   );
+});
+
+describe("driver API and scheduler retries", () => {
+  it.each(["reject", "timeout"] as const)(
+    "after %s releases the exact offer and auto-accepts the alternate once",
+    async (action) => {
+      vi.stubEnv("DISPATCH_ACCEPTANCE_TIMEOUT_MS", "60000");
+      const { mobility, orderId, executor, audit } = await pairedDrivers();
+      const offer = await executor.requestDispatch(orderId);
+      expect(offer).toMatchObject({ driverId: firstDriver, status: "offered" });
+      if (action === "reject") {
+        const controller = new OwnedMobilityController(
+          mobility,
+          mobility.getIdempotencyService(),
+        );
+        const reject = () =>
+          controller.rejectDriverTask(
+            offer.taskId!,
+            { reasonCode: "declined" },
+            {
+              realm: "driver",
+              actorId: firstDriver,
+            } as BootstrapRequestIdentity,
+          );
+        expect((await reject()).data.status).toBe("rejected");
+        expect((await reject()).data.status).toBe("rejected");
+        expect(
+          audit
+            .listAuditLogs()
+            .filter((row) => row.actionName === "reject_task"),
+        ).toHaveLength(1);
+      } else {
+        vi.setSystemTime(Date.parse(offer.acceptanceDeadline!) + 1);
+        expect(await mobility.runDispatchSchedulerSweep()).toMatchObject({
+          acceptanceTimeouts: 1,
+          failures: 0,
+        });
+        expect(await mobility.runDispatchSchedulerSweep()).toMatchObject({
+          acceptanceTimeouts: 0,
+          failures: 0,
+        });
+      }
+      expect(mobility.getDriverTasksForOrder(orderId)).toMatchObject([
+        { driverId, status: "accepted" },
+        {
+          driverId: firstDriver,
+          status: action === "reject" ? "rejected" : "cancelled",
+        },
+      ]);
+      expect(executor.getInMemReservations().map((row) => row.status)).toEqual([
+        "released",
+        "released",
+        "occupied",
+        "occupied",
+      ]);
+      expect(executor.getOutboxRecords()).toHaveLength(2);
+      expect(
+        audit
+          .listAuditLogs()
+          .filter((row) => row.actionName === "auto_accept_task"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each(["outside radius", "no consent"] as const)(
+    "rechecks the alternate after driver rejection with %s",
+    async (change) => {
+      const { mobility, orderId, executor, registry, settings } =
+        await pairedDrivers();
+      const offer = await executor.requestDispatch(orderId);
+      vi.setSystemTime(Date.now() + 1000);
+      if (change === "outside radius") {
+        await registry.recordDriverLocation({
+          driverId,
+          lat: pickup.lat + 0.02,
+          lng: pickup.lng,
+          accuracyM: 10,
+        });
+        await settings.updateSettings(driverId, { maxAcceptRadius: 1 });
+      } else {
+        await settings.updateSettings(driverId, {
+          autoAcceptByPlatform: { owned: false },
+        });
+      }
+      await mobility.rejectDriverTask(offer.taskId!, {
+        reasonCode: "declined",
+      });
+      expect(executor.getInMemReservations().map((row) => row.status)).toEqual(
+        change === "outside radius"
+          ? ["released", "released"]
+          : ["released", "released", "held", "held"],
+      );
+      expect(
+        mobility
+          .getDriverTasksForOrder(orderId)
+          .filter((t) => t.driverId === driverId)
+          .map((t) => t.status),
+      ).toEqual(change === "outside radius" ? [] : ["pending_acceptance"]);
+    },
+  );
+
+  it.each(["reject", "timeout"] as const)(
+    "does not retry a manual %s",
+    async (action) => {
+      const { mobility, orderId, executor } = await pairedDrivers();
+      const { dispatchJobId } = await mobility.dispatchOrder(orderId, {
+        mode: "auto",
+      });
+      const task = await mobility.assignDispatch({
+        dispatchJobId,
+        driverId: firstDriver,
+        vehicleId: "veh-demo-001",
+      });
+      if (action === "reject")
+        await mobility.rejectDriverTask(task.taskId, {
+          reasonCode: "declined",
+        });
+      else {
+        vi.setSystemTime(
+          Date.parse(
+            mobility.requireAssignment(task.assignmentId).acceptanceDeadline!,
+          ) + 1,
+        );
+        expect(await mobility.runDispatchSchedulerSweep()).toMatchObject({
+          acceptanceTimeouts: 1,
+          failures: 0,
+        });
+      }
+      expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(1);
+      expect(executor.getOutboxRecords()).toEqual([]);
+    },
+  );
+});
+
+it("does not consume a valid scheduler retry when a premature timer names a different deadline", async () => {
+  const { executor, mobility, orderId } = await pairedDrivers();
+  const offer = await executor.requestDispatch(orderId);
+  const stale = await executor.handleOfferTimeout({
+    orderId,
+    targetJobId: offer.dispatchJobId,
+    targetAssignmentId: offer.assignmentId!,
+    assignmentVersion: offer.round,
+    round: offer.round,
+    acceptanceDeadline: new Date(Date.now() - 1).toISOString(),
+  });
+  expect(stale.outcome).toBe("superseded_or_no_op");
+  expect(mobility.getDriverTask(offer.taskId!).status).toBe(
+    "pending_acceptance",
+  );
+  vi.setSystemTime(Date.parse(offer.acceptanceDeadline!) + 1);
+  expect(await mobility.runDispatchSchedulerSweep()).toMatchObject({
+    acceptanceTimeouts: 1,
+    failures: 0,
+  });
+  expect(mobility.getOrder(orderId).status).toBe("driver_accepted");
 });

@@ -153,7 +153,11 @@ export class OwnedAutonomousDispatchExecutorService {
 
     this.recordReceipt(
       opKey,
-      offerResult.status === "no_supply" ? "failed" : "succeeded",
+      offerResult.status === "no_supply"
+        ? "failed"
+        : offerResult.status === "terminal"
+          ? "superseded"
+          : "succeeded",
       { orderId, mode: "auto" },
       offerResult as unknown as Record<string, unknown>,
     );
@@ -317,14 +321,26 @@ export class OwnedAutonomousDispatchExecutorService {
             { dispatchAttemptSequence: round },
           );
 
-        createdAssignmentId = assignmentResult.assignmentId;
-
         const assignment = this.ownedMobilityService.requireAssignment(
           assignmentResult.assignmentId,
         );
         const task = this.ownedMobilityService.requireTask(
           assignmentResult.taskId,
         );
+
+        if (
+          this.ownedMobilityService.getActiveDispatchAssignmentForOrder(orderId)
+            ?.assignmentId !== assignment.assignmentId ||
+          assignment.status !== "assigned" ||
+          task.status !== "pending_acceptance"
+        ) {
+          throw new ApiRequestError(
+            409,
+            "DISPATCH_ROUND_SUPERSEDED",
+            "The assignment was closed before notification.",
+          );
+        }
+        createdAssignmentId = assignment.assignmentId;
 
         // In-memory reservation ledger: bind provisional reservation to actual assignment
         if (
@@ -371,7 +387,7 @@ export class OwnedAutonomousDispatchExecutorService {
           { outboxId, status: "queued" },
         );
 
-        const offerResult: AutonomousDispatchOfferResult = {
+        let offerResult: AutonomousDispatchOfferResult = {
           status: "offered",
           orderId: order.orderId,
           dispatchJobId: job.dispatchJobId,
@@ -390,24 +406,55 @@ export class OwnedAutonomousDispatchExecutorService {
         // Only a new offer may trigger acceptance. Use this executor's
         // reservation ledger and write the final status to both receipts.
         await this.tryAutoAcceptOffer(offerResult, options?.requestId);
-        // A direct driver/ops command may have won during the authority
-        // reads. Reconcile only this assignment, never its replacement.
-        const outcome = this.ownedMobilityService
-          .getDispatchAssignmentsForOrder(orderId)
-          .find((row) => row.assignmentId === assignment.assignmentId)?.status;
-        if (outcome === "accepted") {
+        // The assignment has committed. A reconciliation failure must never
+        // roll it back in memory or overwrite a newer command's projection.
+        createdAssignmentId = null;
+        if (this.ownedMobilityRepository?.isEnabled()) {
+          await this.ownedMobilityService.prepareOrderAction({ orderId });
+        }
+        // Only release this attempt's reservation. The response and both
+        // receipts must describe the winner, never a closed offer.
+        const active =
+          this.ownedMobilityService.getActiveDispatchAssignmentForOrder(
+            orderId,
+          );
+        if (active?.assignmentId !== assignment.assignmentId) {
+          if (provisionalReservation)
+            this.releaseInMem(assignment.assignmentId);
+          const current = this.ownedMobilityService.requireOrder(orderId);
+          offerResult = active
+            ? {
+                status:
+                  active.status === "accepted" ? "already_assigned" : "offered",
+                orderId,
+                dispatchJobId: active.dispatchJobId,
+                round: active.assignmentVersion ?? round,
+                assignmentId: active.assignmentId,
+                taskId: active.taskId,
+                driverId: active.driverId,
+                vehicleId: active.vehicleId,
+                acceptanceDeadline: active.acceptanceDeadline ?? null,
+                operationKey: offerOpKey,
+              }
+            : {
+                status: ["cancelled", "completed"].includes(current.status)
+                  ? "terminal"
+                  : "no_supply",
+                orderId,
+                dispatchJobId: job.dispatchJobId,
+                round,
+                operationKey: offerOpKey,
+              };
+        } else if (active.status === "accepted") {
           offerResult.status = "already_assigned";
           if (provisionalReservation) this.occupyInMem(assignment.assignmentId);
-        } else if (
-          provisionalReservation &&
-          (outcome === "rejected" || outcome === "cancelled")
-        ) {
-          this.releaseInMem(assignment.assignmentId);
         }
 
         this.recordReceipt(
           offerOpKey,
-          "succeeded",
+          active?.assignmentId === assignment.assignmentId
+            ? "succeeded"
+            : "superseded",
           {
             round,
             driverId: candidate.driverId,
@@ -612,7 +659,7 @@ export class OwnedAutonomousDispatchExecutorService {
     const rejectOpKey = `assignment:${assignment.assignmentId}:reject`;
 
     return this.runOnce(rejectOpKey, async () => {
-      await this.ownedMobilityService.rejectDriverTask(
+      await this.ownedMobilityService.applyDriverRejection(
         taskId,
         command,
         options?.requestId,
@@ -741,9 +788,25 @@ export class OwnedAutonomousDispatchExecutorService {
       return result;
     }
 
-    // 4. Verify deadline
+    // A malformed timer must not consume the receipt for the actual deadline.
+    // The locked transition checks these fields again for other instances.
+    if (
+      currentAssignment.assignmentVersion != null &&
+      (currentAssignment.dispatchJobId !== command.targetJobId ||
+        currentAssignment.assignmentVersion !== command.round ||
+        currentAssignment.assignmentVersion !==
+          (command.assignmentVersion ?? command.round) ||
+        currentAssignment.acceptanceDeadline !== command.acceptanceDeadline)
+    ) {
+      return {
+        outcome: "superseded_or_no_op",
+        reason: "offer_changed",
+        orderId: command.orderId,
+        targetAssignmentId: command.targetAssignmentId,
+      };
+    }
     const deadlineMs = Date.parse(command.acceptanceDeadline);
-    if (Number.isFinite(deadlineMs) && Date.now() < deadlineMs) {
+    if (!Number.isFinite(deadlineMs) || Date.now() < deadlineMs) {
       return {
         outcome: "not_expired",
         orderId: command.orderId,
@@ -751,36 +814,17 @@ export class OwnedAutonomousDispatchExecutorService {
       };
     }
 
-    // 5. Verified expired! Close offer and release reservation.
-    // When DB-backed, `handleDispatchTimeout` re-verifies the target
-    // assignment under a real DB row lock (`closeSupersededDispatchAssignment`)
-    // before touching anything, precisely because steps 1-3 above only
-    // checked *this* process's in-memory cache, which can be stale if
-    // another instance accepted or replaced the offer after this cache was
-    // hydrated but before this timeout fired. When that fresh, authoritative
-    // check finds the offer already left "assigned", it reports
-    // `escalationAction: "superseded"` and leaves all state untouched --
-    // this must be treated as the same safe no-op as steps 1-3, not silently
-    // ignored: falling through here would still mark this stale instance's
-    // cached order `redispatch_required` and start a spurious extra offer
-    // round for an order another instance already resolved. Scoped to the
-    // DB-backed path specifically: the in-memory-only fallback inside
-    // `applyDispatchTimeout` re-derives "already expired" from the stored
-    // assignment's own deadline rather than re-verifying supersession under a
-    // lock, which is a different (and, without a shared DB, unfenceable)
-    // check that existing in-memory-mode callers already account for.
+    // The transition rechecks the actual job, round, deadline and pending
+    // assignment under the same locks used by the driver response.
     const timeoutOutcome =
       await this.ownedMobilityService.handleDispatchTimeout(
         command.orderId,
         "acceptance_timeout",
         command.requestId,
-        { targetAssignmentId: command.targetAssignmentId },
+        { targetAssignmentId: command.targetAssignmentId, retryOffer: command },
       );
 
-    if (
-      this.ownedMobilityRepository?.isEnabled() &&
-      timeoutOutcome.escalationAction === "superseded"
-    ) {
+    if (timeoutOutcome.escalationAction === "superseded") {
       const result: AutonomousDispatchTimeoutResult = {
         outcome: "superseded_or_no_op",
         reason: "offer_already_closed",
@@ -799,11 +843,6 @@ export class OwnedAutonomousDispatchExecutorService {
     if (!this.ownedMobilityRepository?.isEnabled()) {
       this.releaseInMem(command.targetAssignmentId);
     }
-
-    // Allow order to be redispatched in next round
-    const order = this.ownedMobilityService.requireOrder(command.orderId);
-    order.status = "redispatch_required";
-    order.updatedAt = new Date().toISOString();
 
     const nextRound = (command.assignmentVersion ?? command.round) + 1;
     const priorAssignments =

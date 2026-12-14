@@ -77,6 +77,7 @@ import type {
   CompletionProofBundle,
   ConsumerNotificationOutboxRecord,
   AutonomousDispatchOfferResult,
+  AutonomousDispatchTimeoutCommand,
   AssignDispatchCommand,
   BookingRecord,
   CancelOwnedOrderCommand,
@@ -10005,6 +10006,41 @@ export class OwnedMobilityService
     command: DriverRejectTaskCommand,
     requestId?: string,
   ) {
+    const task = this.requireTask(taskId);
+    const assignment = this.requireAssignment(task.assignmentId);
+    if (this.isAutomaticOwnedOffer(assignment)) {
+      if (
+        task.status === "rejected" &&
+        assignment.status === "rejected" &&
+        assignment.rejectReasonCode === command.reasonCode
+      )
+        return this.getDriverTask(taskId);
+      await this.getAutonomousDispatchExecutor().handleDriverReject(
+        taskId,
+        command,
+        requestId ? { requestId } : {},
+      );
+      return this.getDriverTask(taskId);
+    }
+    return this.applyDriverRejection(taskId, command, requestId);
+  }
+
+  // Only the autonomous executor creates an assignment with a round.
+  // Ops manual assignment and reassignment can also use an auto-mode job.
+  private isAutomaticOwnedOffer(assignment: DispatchAssignmentRecord) {
+    return (
+      (assignment.assignmentVersion ?? 0) > 0 &&
+      this.isOwnedMatching(this.requireOrder(assignment.orderId))
+    );
+  }
+
+  // One transition shared by manual rejection and the executor. The executor
+  // owns the reject receipt, release and retry, so never re-enter it here.
+  async applyDriverRejection(
+    taskId: string,
+    command: DriverRejectTaskCommand,
+    requestId?: string,
+  ) {
     if (!command.reasonCode?.trim()) {
       throw new ApiRequestError(
         HttpStatus.BAD_REQUEST,
@@ -12904,6 +12940,20 @@ export class OwnedMobilityService
       );
       for (const assignment of overdueAssignments) {
         try {
+          if (this.isAutomaticOwnedOffer(assignment)) {
+            const result =
+              await this.getAutonomousDispatchExecutor().handleOfferTimeout({
+                orderId: assignment.orderId,
+                targetJobId: assignment.dispatchJobId,
+                targetAssignmentId: assignment.assignmentId,
+                round: assignment.assignmentVersion!,
+                assignmentVersion: assignment.assignmentVersion!,
+                acceptanceDeadline: assignment.acceptanceDeadline!,
+              });
+            if (result.outcome === "timed_out_and_retried")
+              summary.acceptanceTimeouts += 1;
+            continue;
+          }
           const result = await this.handleDispatchTimeout(
             assignment.orderId,
             "acceptance_timeout",
@@ -14248,7 +14298,10 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId?: string,
-    options?: { targetAssignmentId?: string },
+    options?: {
+      targetAssignmentId?: string;
+      retryOffer?: AutonomousDispatchTimeoutCommand;
+    },
   ) {
     if (this.ownedMobilityRepository?.isEnabled()) {
       await Promise.all([...this.pendingWorkflowWrites]);
@@ -14280,7 +14333,12 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId: string | undefined,
-    options: { targetAssignmentId?: string } | undefined,
+    options:
+      | {
+          targetAssignmentId?: string;
+          retryOffer?: AutonomousDispatchTimeoutCommand;
+        }
+      | undefined,
     afterCommit: (() => void)[],
     tx?: OwnedMobilityQueryExecutor,
   ) {
@@ -14342,6 +14400,25 @@ export class OwnedMobilityService
       options?.targetAssignmentId &&
       (latestAssignment?.assignmentId !== options.targetAssignmentId ||
         latestAssignment.status !== "assigned")
+    ) {
+      return {
+        orderId,
+        status: order.status,
+        timeoutReasonCode,
+        escalationAction: "superseded" as const,
+      };
+    }
+
+    const retry = options?.retryOffer;
+    if (
+      retry &&
+      (!latestAssignment ||
+        retry.targetJobId !== activeJob?.dispatchJobId ||
+        retry.targetJobId !== latestAssignment.dispatchJobId ||
+        (retry.assignmentVersion ?? retry.round) !==
+          latestAssignment.assignmentVersion ||
+        retry.round !== latestAssignment.assignmentVersion ||
+        retry.acceptanceDeadline !== latestAssignment.acceptanceDeadline)
     ) {
       return {
         orderId,
@@ -14480,11 +14557,11 @@ export class OwnedMobilityService
       latestTask.completedAt = now;
     }
     if (activeJob) {
-      activeJob.status = "timed_out";
+      activeJob.status = retry ? "matching" : "timed_out";
       activeJob.updatedAt = now;
     }
 
-    order.status = "dispatch_timeout";
+    order.status = retry ? "redispatch_required" : "dispatch_timeout";
     order.dispatchAttemptCount += 1;
     order.lastDispatchFailureReason = timeoutReasonCode;
     order.queueFamily = "redispatch_priority_queue";
