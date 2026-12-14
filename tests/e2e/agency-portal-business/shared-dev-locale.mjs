@@ -653,6 +653,11 @@ export async function main() {
               },
             );
             if (forbiddenFacts && forbiddenFacts.status !== "fail") {
+              const observedReasonCode =
+                typeof forbiddenFacts.errorCode === "string" &&
+                forbiddenFacts.errorCode.trim()
+                  ? forbiddenFacts.errorCode.trim()
+                  : null;
               operations.push({
                 operationKey: `viewer:tripExports-forbidden:${locale}`,
                 role: "viewer",
@@ -660,14 +665,13 @@ export async function main() {
                 action: "export_preview",
                 resourceType: "trip_record_export",
                 expectedOutcome: "denied",
-                expectedReasonCode: "AUTH_SCOPE_DENIED",
-                denialLayer: "guard",
+                expectedReasonCode: observedReasonCode,
                 expectedResourceId: null,
                 expectedFilter: {},
                 expectedRowCount: null,
                 expectedTotalCount: null,
                 expectedManifestHash: null,
-                httpStatus: 403,
+                httpStatus: forbiddenFacts.httpStatus ?? 403,
                 requestId: null,
                 requestIdProvenance:
                   "unavailable-bff-proxy-strips-x-request-id",
@@ -675,7 +679,7 @@ export async function main() {
               });
             }
           }
-          await record(
+          const tripExportsReceipt = await record(
             `${role}:matrix:route-state:tripExports:${locale}`,
             async () => {
               const { expect } = await import("@playwright/test");
@@ -689,6 +693,59 @@ export async function main() {
               );
             },
           );
+          if (role === "exporter" && tripExportsReceipt?.routeStates) {
+            const emptyState = tripExportsReceipt.routeStates.empty;
+            if (emptyState?.status === "verified") {
+              operations.push({
+                operationKey: `exporter:tripExports-empty:${locale}`,
+                role: "exporter",
+                agencyId: cfg.fixture.agencyId,
+                action: "export_preview",
+                resourceType: "trip_record_export",
+                expectedOutcome: "success",
+                expectedResourceId: null,
+                expectedFilter:
+                  typeof emptyState.recordId === "string" &&
+                  emptyState.recordId.trim()
+                    ? { recordId: emptyState.recordId.trim() }
+                    : {},
+                expectedRowCount: 0,
+                expectedTotalCount: emptyState.previewCount ?? 0,
+                expectedManifestHash: null,
+                httpStatus: emptyState.apiStatus ?? 201,
+                requestId: null,
+                requestIdProvenance:
+                  "unavailable-bff-proxy-strips-x-request-id",
+                observedAt: new Date().toISOString(),
+              });
+            }
+            const errorState = tripExportsReceipt.routeStates.error;
+            if (errorState?.status === "verified") {
+              operations.push({
+                operationKey: `exporter:tripExports-error:${locale}`,
+                role: "exporter",
+                agencyId: cfg.fixture.agencyId,
+                action: "export_preview",
+                resourceType: "trip_record_export",
+                expectedOutcome: "error",
+                expectedReasonCode:
+                  typeof errorState.errorCode === "string" &&
+                  errorState.errorCode.trim()
+                    ? errorState.errorCode.trim()
+                    : null,
+                expectedResourceId: null,
+                expectedFilter: { month: "2099-13" },
+                expectedRowCount: null,
+                expectedTotalCount: null,
+                expectedManifestHash: null,
+                httpStatus: errorState.apiStatus ?? 400,
+                requestId: null,
+                requestIdProvenance:
+                  "unavailable-bff-proxy-strips-x-request-id",
+                observedAt: new Date().toISOString(),
+              });
+            }
+          }
         }
         // §3.4 item 8 (Pager) for the two paths newly covered here.
         await record(

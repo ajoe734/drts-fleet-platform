@@ -81,8 +81,71 @@ export const ACTION_ROUTE_KEYS = {
 
 const SHA40_RE = /^[a-f0-9]{40}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+const SAFE_OP_KEY_RE = /^[A-Za-z0-9:_-]{1,120}$/;
+const SAFE_TOKEN_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+const SAFE_REASON_CODE_RE = /^[A-Z][A-Z0-9_]{1,99}$/;
+const SAFE_ROUTE_KEY_RE = /^[A-Za-z0-9:_-]{1,120}$/;
 const DEFAULT_WINDOW_SKEW_MS = 5000;
 const GUARD_DENIAL_CODES = new Set(["AUTH_SCOPE_DENIED", "AUTH_REALM_DENIED"]);
+const ALLOWED_ROLES = new Set(["viewer", "exporter"]);
+const ALLOWED_DENIAL_LAYERS = new Set(["guard", "service"]);
+const CONFIRMED_REQUEST_ID_PROVENANCE = "confirmed-x-request-id";
+const UNAVAILABLE_REQUEST_ID_PROVENANCES = new Set([
+  "unavailable-bff-proxy-strips-x-request-id",
+  "unavailable-no-x-request-id-sent",
+]);
+const INVALID_REQUEST_ID_PROVENANCES = new Set([
+  "invalid-sent-x-request-id",
+  "mismatch-response-header-request-id",
+  "mismatch-envelope-request-id",
+]);
+const ALL_REQUEST_ID_PROVENANCES = new Set([
+  CONFIRMED_REQUEST_ID_PROVENANCE,
+  ...UNAVAILABLE_REQUEST_ID_PROVENANCES,
+  ...INVALID_REQUEST_ID_PROVENANCES,
+]);
+const BFF_PROXY_ERROR_CODES = new Set([
+  "CSRF_TOKEN_INVALID",
+  "AGENCY_PATH_INVALID",
+  "AUTHENTICATION_REQUIRED",
+  "AGENCY_API_UNAVAILABLE",
+]);
+const ALLOWED_PERSISTENCE_SOURCES = new Set(["admin.phase1_report_jobs"]);
+const PERSISTENCE_JOB_TYPE = "multi_taxi_trip_records";
+const EXPORT_ACTIONS = new Set([
+  "export_preview",
+  "export_create",
+  "export_status",
+  "export_download",
+]);
+const NOT_FOUND_REASON_CODES = new Set([
+  "MULTI_TAXI_EXPORT_JOB_NOT_FOUND",
+  "AGENCY_TRIP_RECORD_NOT_FOUND",
+]);
+
+const SAFE_SENSITIVE_LIKE_KEYS = new Set(["sourceipprefix", "useragenthash"]);
+const FORBIDDEN_KEY_SUBSTRINGS = [
+  "password",
+  "passwd",
+  "secret",
+  "cookie",
+  "authorization",
+  "apikey",
+  "signedurl",
+  "downloadurl",
+  "email",
+  "phone",
+  "mobile",
+  "passenger",
+  "nationalid",
+  "address",
+  "rawcsv",
+  "csvcontent",
+  "rawbody",
+  "storagestate",
+  "idempotencykey",
+];
 
 const FORBIDDEN_NORMALIZED_KEYS = new Set([
   "authorization",
@@ -222,7 +285,12 @@ export function findSensitiveReceiptLeaks(value) {
     }
     for (const [k, v] of Object.entries(node)) {
       const nextPath = path ? `${path}.${k}` : k;
-      if (FORBIDDEN_NORMALIZED_KEYS.has(normalizeKey(k))) {
+      const normalized = normalizeKey(k);
+      const isForbiddenKey =
+        FORBIDDEN_NORMALIZED_KEYS.has(normalized) ||
+        (!SAFE_SENSITIVE_LIKE_KEYS.has(normalized) &&
+          FORBIDDEN_KEY_SUBSTRINGS.some((sub) => normalized.includes(sub)));
+      if (isForbiddenKey) {
         leaks.push({ path: nextPath, kind: "forbidden-key" });
       }
       walk(v, nextPath);
@@ -375,17 +443,66 @@ export function buildViewerExportRefusalReceipt({
   create,
   persistenceResult = null,
 }) {
+  if (typeof agencyId !== "string" || !SAFE_ID_RE.test(agencyId)) {
+    throw new Error("invalid-agency-id");
+  }
   const sanitizedScope = sanitizeFilterInput(scope);
-  const previewReqId = preview?.requestIdInfo ?? {
-    requestId: null,
-    provenance: "unavailable-bff-proxy-strips-x-request-id",
-  };
-  const createReqId = create?.requestIdInfo ?? {
-    requestId: null,
-    provenance: "unavailable-bff-proxy-strips-x-request-id",
-  };
-  const previewObservedAt = preview?.observedAt ?? new Date().toISOString();
-  const createObservedAt = create?.observedAt ?? new Date().toISOString();
+  const previewReqId = isPlainObject(preview?.requestIdInfo)
+    ? preview.requestIdInfo
+    : {
+        requestId: null,
+        provenance: "unavailable-bff-proxy-strips-x-request-id",
+      };
+  const createReqId = isPlainObject(create?.requestIdInfo)
+    ? create.requestIdInfo
+    : {
+        requestId: null,
+        provenance: "unavailable-bff-proxy-strips-x-request-id",
+      };
+  if (
+    typeof previewReqId.provenance !== "string" ||
+    !ALL_REQUEST_ID_PROVENANCES.has(previewReqId.provenance) ||
+    typeof createReqId.provenance !== "string" ||
+    !ALL_REQUEST_ID_PROVENANCES.has(createReqId.provenance)
+  ) {
+    throw new Error("invalid-request-id-provenance");
+  }
+
+  const previewStatus = preview?.status ?? 403;
+  const createStatus = create?.status ?? 403;
+  if (
+    !Number.isSafeInteger(previewStatus) ||
+    previewStatus < 100 ||
+    previewStatus > 599 ||
+    !Number.isSafeInteger(createStatus) ||
+    createStatus < 100 ||
+    createStatus > 599
+  ) {
+    throw new Error("invalid-http-status");
+  }
+
+  const previewErrorCode = readOptionalString(preview?.errorCode);
+  const createErrorCode = readOptionalString(create?.errorCode);
+  if (
+    (previewErrorCode !== null &&
+      !SAFE_REASON_CODE_RE.test(previewErrorCode)) ||
+    (createErrorCode !== null && !SAFE_REASON_CODE_RE.test(createErrorCode))
+  ) {
+    throw new Error("invalid-error-code");
+  }
+
+  const previewObservedAt =
+    parseIsoMs(preview?.observedAt) !== null
+      ? preview.observedAt
+      : new Date().toISOString();
+  const createObservedAt =
+    parseIsoMs(create?.observedAt) !== null
+      ? create.observedAt
+      : new Date().toISOString();
+
+  const bffProxyDenial =
+    (previewErrorCode && BFF_PROXY_ERROR_CODES.has(previewErrorCode)) ||
+    (createErrorCode && BFF_PROXY_ERROR_CODES.has(createErrorCode));
 
   const persistenceVerification = persistenceResult
     ? { ...persistenceResult }
@@ -404,17 +521,17 @@ export function buildViewerExportRefusalReceipt({
       action: "export_preview",
       resourceType: "trip_record_export",
       expectedOutcome: "denied",
-      expectedReasonCode: preview?.errorCode ?? "AUTH_SCOPE_DENIED",
+      expectedReasonCode: previewErrorCode,
       denialLayer:
-        preview?.errorCode && GUARD_DENIAL_CODES.has(preview.errorCode)
+        previewErrorCode && GUARD_DENIAL_CODES.has(previewErrorCode)
           ? "guard"
           : undefined,
       expectedResourceId: null,
-      expectedFilter: sanitizedScope,
+      expectedFilter: {},
       expectedRowCount: null,
       expectedTotalCount: null,
       expectedManifestHash: null,
-      httpStatus: preview?.status ?? 403,
+      httpStatus: previewStatus,
       requestId: previewReqId.requestId ?? null,
       requestIdProvenance: previewReqId.provenance,
       observedAt: previewObservedAt,
@@ -426,25 +543,26 @@ export function buildViewerExportRefusalReceipt({
       action: "export_create",
       resourceType: "trip_record_export",
       expectedOutcome: "denied",
-      expectedReasonCode: create?.errorCode ?? "AUTH_SCOPE_DENIED",
+      expectedReasonCode: createErrorCode,
       denialLayer:
-        create?.errorCode && GUARD_DENIAL_CODES.has(create.errorCode)
+        createErrorCode && GUARD_DENIAL_CODES.has(createErrorCode)
           ? "guard"
           : undefined,
       expectedResourceId: null,
-      expectedFilter: sanitizedScope,
+      expectedFilter: {},
       expectedRowCount: null,
       expectedTotalCount: null,
       expectedManifestHash: null,
-      httpStatus: create?.status ?? 403,
+      httpStatus: createStatus,
       requestId: createReqId.requestId ?? null,
       requestIdProvenance: createReqId.provenance,
       observedAt: createObservedAt,
     },
   ];
 
-  const status =
-    persistenceVerification.status === "fail"
+  const status = bffProxyDenial
+    ? "fail"
+    : persistenceVerification.status === "fail"
       ? "fail"
       : persistenceVerification.status === "verified"
         ? "pass"
@@ -452,18 +570,25 @@ export function buildViewerExportRefusalReceipt({
 
   const receipt = {
     status,
+    ...(bffProxyDenial
+      ? { reason: "bff-proxy-denial-not-api-scope-refusal" }
+      : {}),
     role: "viewer",
     agencyId,
-    previewStatus: preview?.status ?? 403,
-    createStatus: create?.status ?? 403,
+    scope: sanitizedScope,
+    previewStatus,
+    createStatus,
     observedRefusal: {
-      status: "verified",
+      status: bffProxyDenial ? "fail" : "verified",
+      ...(bffProxyDenial
+        ? { reason: "bff-proxy-denial-not-api-scope-refusal" }
+        : {}),
       preview: {
         action: "export_preview",
         resourceType: "trip_record_export",
-        httpStatus: preview?.status ?? 403,
+        httpStatus: previewStatus,
         expectedOutcome: "denied",
-        errorCode: preview?.errorCode ?? null,
+        errorCode: previewErrorCode,
         observedAt: previewObservedAt,
         requestId: previewReqId.requestId ?? null,
         requestIdProvenance: previewReqId.provenance,
@@ -472,9 +597,9 @@ export function buildViewerExportRefusalReceipt({
       create: {
         action: "export_create",
         resourceType: "trip_record_export",
-        httpStatus: create?.status ?? 403,
+        httpStatus: createStatus,
         expectedOutcome: "denied",
-        errorCode: create?.errorCode ?? null,
+        errorCode: createErrorCode,
         observedAt: createObservedAt,
         requestId: createReqId.requestId ?? null,
         requestIdProvenance: createReqId.provenance,
@@ -493,17 +618,55 @@ export function buildExporterExportReceipt({
   jobId,
   recordCount = 1,
   scope = {},
-  csvFacts,
+  csvFacts = {},
   operations = [],
 }) {
+  if (typeof agencyId !== "string" || !SAFE_ID_RE.test(agencyId)) {
+    throw new Error("invalid-agency-id");
+  }
+  if (typeof jobId !== "string" || !SAFE_TOKEN_ID_RE.test(jobId)) {
+    throw new Error("invalid-job-id");
+  }
+  if (!Number.isSafeInteger(recordCount) || recordCount < 0) {
+    throw new Error("invalid-record-count");
+  }
+  const safeCsvFacts = {};
+  if (isPlainObject(csvFacts)) {
+    if (Number.isSafeInteger(csvFacts.csvBytes) && csvFacts.csvBytes >= 0) {
+      safeCsvFacts.csvBytes = csvFacts.csvBytes;
+    }
+    if (
+      typeof csvFacts.csvSha256 === "string" &&
+      SHA256_RE.test(csvFacts.csvSha256)
+    ) {
+      safeCsvFacts.csvSha256 = csvFacts.csvSha256;
+    }
+    if (
+      typeof csvFacts.manifestHash === "string" &&
+      SHA256_RE.test(csvFacts.manifestHash)
+    ) {
+      safeCsvFacts.manifestHash = csvFacts.manifestHash;
+    }
+    if (Number.isSafeInteger(csvFacts.csvRows) && csvFacts.csvRows >= 0) {
+      safeCsvFacts.csvRows = csvFacts.csvRows;
+    }
+    if (
+      Array.isArray(csvFacts.verifiedColumns) &&
+      csvFacts.verifiedColumns.every(
+        (col) => typeof col === "string" && SAFE_ID_RE.test(col),
+      )
+    ) {
+      safeCsvFacts.verifiedColumns = [...csvFacts.verifiedColumns];
+    }
+  }
   const receipt = {
     role: "exporter",
     agencyId,
     jobId,
     recordCount,
     scope: sanitizeFilterInput(scope),
-    ...csvFacts,
-    operations,
+    ...safeCsvFacts,
+    operations: Array.isArray(operations) ? operations : [],
   };
   assertNoSensitiveReceiptFields(receipt);
   return receipt;
@@ -573,6 +736,14 @@ export function normalizeAccessLogRecord(raw) {
       return { valid: false, reason: "invalid-access-log-contract" };
     }
   }
+  if (
+    !SAFE_TOKEN_ID_RE.test(fields.accessId) ||
+    fields.accessId.length > 120 ||
+    !SAFE_ID_RE.test(fields.agencyId) ||
+    !SAFE_ROUTE_KEY_RE.test(fields.routeKey)
+  ) {
+    return { valid: false, reason: "invalid-access-log-contract" };
+  }
   if (parseIsoMs(fields.occurredAt) === null) {
     return { valid: false, reason: "invalid-access-log-contract" };
   }
@@ -600,6 +771,18 @@ export function normalizeAccessLogRecord(raw) {
     if (typeof fields[optStrKey] === "string") {
       fields[optStrKey] = readOptionalString(fields[optStrKey]);
     }
+  }
+  if (fields.reasonCode && !SAFE_REASON_CODE_RE.test(fields.reasonCode)) {
+    return { valid: false, reason: "invalid-access-log-contract" };
+  }
+  if (fields.resourceId && !SAFE_TOKEN_ID_RE.test(fields.resourceId)) {
+    return { valid: false, reason: "invalid-access-log-contract" };
+  }
+  if (
+    fields.requestId &&
+    (fields.requestId.length > 100 || !SAFE_TOKEN_ID_RE.test(fields.requestId))
+  ) {
+    return { valid: false, reason: "invalid-access-log-contract" };
   }
   if (fields.sourceIpPrefix && hasUnmaskedIpv4(fields.sourceIpPrefix)) {
     return { valid: false, reason: "sensitive-field-detected-in-receipt" };
@@ -668,7 +851,7 @@ function checkVersionPair(
 }
 
 function windowCovers(outerWindow, innerStartMs, innerEndMs) {
-  if (!isPlainObject(outerWindow)) return true;
+  if (!isPlainObject(outerWindow)) return false;
   const startKey = outerWindow.startedAt !== undefined ? "startedAt" : "from";
   const endKey = outerWindow.finishedAt !== undefined ? "finishedAt" : "to";
   const startMs = parseIsoMs(outerWindow[startKey]);
@@ -677,11 +860,424 @@ function windowCovers(outerWindow, innerStartMs, innerEndMs) {
   return startMs <= innerStartMs && endMs >= innerEndMs;
 }
 
+function inspectRoleBinding(roleName, binding, expectedAgencyId) {
+  if (binding == null) {
+    return { state: "missing", reason: "role-binding-missing", binding: null };
+  }
+  if (!isPlainObject(binding)) {
+    return {
+      state: "invalid",
+      reason: `invalid-${roleName}-role-binding`,
+      binding: null,
+    };
+  }
+  if (
+    binding.role !== undefined &&
+    binding.role !== null &&
+    binding.role !== roleName
+  ) {
+    return {
+      state: "invalid",
+      reason: `invalid-${roleName}-role-binding`,
+      binding: null,
+    };
+  }
+  if (binding.agencyId !== undefined && binding.agencyId !== null) {
+    if (
+      typeof binding.agencyId !== "string" ||
+      !SAFE_ID_RE.test(binding.agencyId) ||
+      binding.agencyId !== expectedAgencyId
+    ) {
+      return {
+        state: "invalid",
+        reason: `${roleName}-agency-binding-mismatch`,
+        binding: null,
+      };
+    }
+  }
+  for (const idField of ["principalId", "membershipId", "sessionId"]) {
+    if (
+      binding[idField] !== undefined &&
+      binding[idField] !== null &&
+      !readOptionalString(binding[idField])
+    ) {
+      return {
+        state: "invalid",
+        reason: `invalid-${roleName}-role-binding`,
+        binding: null,
+      };
+    }
+  }
+  if (binding.roles !== undefined && binding.roles !== null) {
+    if (
+      !Array.isArray(binding.roles) ||
+      !binding.roles.every(
+        (entry) =>
+          typeof entry === "string" && /^agency_[a-z0-9_]+$/.test(entry),
+      )
+    ) {
+      return {
+        state: "invalid",
+        reason: `invalid-${roleName}-role-binding`,
+        binding: null,
+      };
+    }
+    if (roleName === "viewer") {
+      if (
+        !binding.roles.includes("agency_viewer") ||
+        binding.roles.includes("agency_exporter")
+      ) {
+        return {
+          state: "invalid",
+          reason: "invalid-viewer-role-binding",
+          binding: null,
+        };
+      }
+    } else if (!binding.roles.includes("agency_exporter")) {
+      return {
+        state: "invalid",
+        reason: "invalid-exporter-role-binding",
+        binding: null,
+      };
+    }
+  }
+
+  const principalId = readOptionalString(binding.principalId);
+  const membershipId = readOptionalString(binding.membershipId);
+  const sessionId = readOptionalString(binding.sessionId);
+  const hasAgency = binding.agencyId === expectedAgencyId;
+  const hasRoles = Array.isArray(binding.roles);
+  if (!hasAgency || !principalId || !membershipId || !hasRoles) {
+    return {
+      state: "incomplete",
+      reason: "role-binding-incomplete",
+      binding: {
+        role: roleName,
+        agencyId: hasAgency ? expectedAgencyId : null,
+        principalId,
+        membershipId,
+        sessionId,
+        roles: hasRoles ? binding.roles : null,
+      },
+    };
+  }
+  return {
+    state: "valid",
+    reason: null,
+    binding: {
+      role: roleName,
+      agencyId: expectedAgencyId,
+      principalId,
+      membershipId,
+      sessionId,
+      roles: binding.roles,
+    },
+  };
+}
+
+function validateOperationExpectations(
+  op,
+  {
+    expectedRuntimeSha,
+    expectedDefinitionSha,
+    expectedAgencyId,
+    startMs,
+    endMs,
+    skewMs,
+  },
+) {
+  if (!isPlainObject(op)) return "invalid-operation-entry";
+  const opVersionErr = checkVersionPair(
+    op,
+    expectedRuntimeSha,
+    expectedDefinitionSha,
+    "operation",
+  );
+  if (opVersionErr) return opVersionErr;
+
+  if (typeof op.role !== "string" || !ALLOWED_ROLES.has(op.role)) {
+    return "invalid-operation-role";
+  }
+  if (
+    op.operationKey !== undefined &&
+    op.operationKey !== null &&
+    (typeof op.operationKey !== "string" ||
+      !SAFE_OP_KEY_RE.test(op.operationKey))
+  ) {
+    return "invalid-operation-key";
+  }
+  if (op.agencyId !== undefined && op.agencyId !== null) {
+    if (
+      typeof op.agencyId !== "string" ||
+      !SAFE_ID_RE.test(op.agencyId) ||
+      op.agencyId !== expectedAgencyId
+    ) {
+      return "operation-agency-mismatch";
+    }
+  }
+  if (!AGENCY_ACCESS_LOG_ACTIONS.includes(op.action)) {
+    return "invalid-operation-action";
+  }
+  if (!AGENCY_ACCESS_LOG_RESOURCE_TYPES.includes(op.resourceType)) {
+    return "invalid-operation-resource-type";
+  }
+  if (!ACTION_ROUTE_KEYS[`${op.action}:${op.resourceType}`]) {
+    return "invalid-operation-action-resource-pair";
+  }
+  if (!AGENCY_ACCESS_LOG_OUTCOMES.includes(op.expectedOutcome)) {
+    return "invalid-operation-outcome";
+  }
+  if (
+    op.role === "viewer" &&
+    EXPORT_ACTIONS.has(op.action) &&
+    op.expectedOutcome !== "denied"
+  ) {
+    return "viewer-export-action-must-be-denied";
+  }
+  if (op.denialLayer !== undefined && op.denialLayer !== null) {
+    if (
+      typeof op.denialLayer !== "string" ||
+      !ALLOWED_DENIAL_LAYERS.has(op.denialLayer) ||
+      op.expectedOutcome !== "denied"
+    ) {
+      return "invalid-operation-denial-layer";
+    }
+  }
+  if (op.expectedReasonCode !== undefined && op.expectedReasonCode !== null) {
+    if (
+      typeof op.expectedReasonCode !== "string" ||
+      !SAFE_REASON_CODE_RE.test(op.expectedReasonCode) ||
+      op.expectedOutcome === "success"
+    ) {
+      return "invalid-operation-reason-code";
+    }
+  }
+  if (op.httpStatus === undefined || op.httpStatus === null) {
+    return "operation-http-status-missing";
+  }
+  if (
+    !Number.isSafeInteger(op.httpStatus) ||
+    op.httpStatus < 100 ||
+    op.httpStatus > 599
+  ) {
+    return "invalid-operation-http-status";
+  }
+
+  const isViewerExport = op.role === "viewer" && EXPORT_ACTIONS.has(op.action);
+  const isGuardDenial =
+    op.expectedOutcome === "denied" &&
+    (op.denialLayer === "guard" ||
+      isViewerExport ||
+      GUARD_DENIAL_CODES.has(op.expectedReasonCode ?? ""));
+
+  if (op.expectedOutcome === "success") {
+    const expectedHttp =
+      op.action === "export_preview" || op.action === "export_create"
+        ? 201
+        : 200;
+    if (op.httpStatus !== expectedHttp) {
+      return "operation-http-status-mismatch";
+    }
+  } else if (op.expectedOutcome === "denied") {
+    if (isGuardDenial) {
+      if (op.httpStatus !== 403) return "operation-http-status-mismatch";
+    } else if (NOT_FOUND_REASON_CODES.has(op.expectedReasonCode ?? "")) {
+      if (op.httpStatus !== 404) return "operation-http-status-mismatch";
+    } else if (op.httpStatus !== 403 && op.httpStatus !== 404) {
+      return "operation-http-status-mismatch";
+    }
+  } else {
+    if (op.httpStatus < 400 || op.httpStatus === 403 || op.httpStatus === 404) {
+      return "operation-http-status-mismatch";
+    }
+  }
+
+  const requiresResourceId =
+    !isGuardDenial &&
+    ((op.action === "export_create" && op.expectedOutcome === "success") ||
+      op.action === "export_status" ||
+      op.action === "export_download" ||
+      op.action === "detail");
+  if (requiresResourceId) {
+    if (op.expectedResourceId == null) {
+      return "operation-expected-resource-id-missing";
+    }
+    if (
+      typeof op.expectedResourceId !== "string" ||
+      !SAFE_TOKEN_ID_RE.test(op.expectedResourceId)
+    ) {
+      return "invalid-operation-expected-resource-id";
+    }
+  } else if (
+    op.expectedResourceId !== undefined &&
+    op.expectedResourceId !== null
+  ) {
+    return "invalid-operation-expected-resource-id";
+  }
+
+  if (
+    op.expectedFilter !== undefined &&
+    op.expectedFilter !== null &&
+    !isPlainObject(op.expectedFilter)
+  ) {
+    return "invalid-operation-expected-filter";
+  }
+  const mustHaveEmptyFilter =
+    isGuardDenial ||
+    op.action === "export_status" ||
+    op.action === "export_download" ||
+    op.action === "detail";
+  if (mustHaveEmptyFilter) {
+    if (op.expectedFilter != null) {
+      const nonEmptyEntries = Object.entries(op.expectedFilter).filter(
+        ([, v]) => v !== null && v !== undefined,
+      );
+      if (nonEmptyEntries.length > 0) {
+        return "invalid-operation-expected-filter";
+      }
+    }
+  } else if (!isPlainObject(op.expectedFilter)) {
+    return "operation-expected-filter-missing";
+  }
+
+  if (op.expectedOutcome === "success") {
+    if (op.expectedRowCount === undefined || op.expectedRowCount === null) {
+      return "operation-expected-row-count-missing";
+    }
+    if (!Number.isSafeInteger(op.expectedRowCount) || op.expectedRowCount < 0) {
+      return "invalid-operation-expected-counts";
+    }
+    if (
+      (op.action === "export_preview" ||
+        op.action === "export_create" ||
+        op.action === "export_status") &&
+      op.expectedRowCount !== 0
+    ) {
+      return "invalid-operation-expected-counts";
+    }
+    if (op.action === "detail" && op.expectedRowCount !== 1) {
+      return "invalid-operation-expected-counts";
+    }
+
+    const requiresTotalCount =
+      EXPORT_ACTIONS.has(op.action) || op.action === "list";
+    if (requiresTotalCount) {
+      if (
+        op.expectedTotalCount === undefined ||
+        op.expectedTotalCount === null
+      ) {
+        return "operation-expected-total-count-missing";
+      }
+      if (
+        !Number.isSafeInteger(op.expectedTotalCount) ||
+        op.expectedTotalCount < 0
+      ) {
+        return "invalid-operation-expected-counts";
+      }
+      if (
+        op.action === "export_download" &&
+        op.expectedTotalCount !== op.expectedRowCount
+      ) {
+        return "invalid-operation-expected-counts";
+      }
+    } else if (
+      op.action === "detail" &&
+      op.expectedTotalCount !== undefined &&
+      op.expectedTotalCount !== null
+    ) {
+      return "invalid-operation-expected-counts";
+    } else if (
+      op.expectedTotalCount !== undefined &&
+      op.expectedTotalCount !== null &&
+      (!Number.isSafeInteger(op.expectedTotalCount) ||
+        op.expectedTotalCount < 0)
+    ) {
+      return "invalid-operation-expected-counts";
+    }
+
+    if (op.action === "export_download") {
+      if (
+        op.expectedManifestHash === undefined ||
+        op.expectedManifestHash === null
+      ) {
+        return "operation-expected-manifest-hash-missing";
+      }
+      if (
+        typeof op.expectedManifestHash !== "string" ||
+        !SHA256_RE.test(op.expectedManifestHash)
+      ) {
+        return "invalid-operation-expected-manifest-hash";
+      }
+    } else if (
+      op.expectedManifestHash !== undefined &&
+      op.expectedManifestHash !== null
+    ) {
+      return "invalid-operation-expected-manifest-hash";
+    }
+  } else {
+    if (
+      (op.expectedRowCount !== undefined && op.expectedRowCount !== null) ||
+      (op.expectedTotalCount !== undefined && op.expectedTotalCount !== null)
+    ) {
+      return "invalid-operation-expected-counts";
+    }
+    if (
+      op.expectedManifestHash !== undefined &&
+      op.expectedManifestHash !== null
+    ) {
+      return "invalid-operation-expected-manifest-hash";
+    }
+  }
+
+  if (op.observedAt !== undefined) {
+    const obsMs = parseIsoMs(op.observedAt);
+    if (obsMs === null || obsMs < startMs - skewMs || obsMs > endMs + skewMs) {
+      return "operation-observed-at-outside-window";
+    }
+  }
+
+  if (op.requestIdProvenance !== undefined && op.requestIdProvenance !== null) {
+    if (
+      typeof op.requestIdProvenance !== "string" ||
+      !ALL_REQUEST_ID_PROVENANCES.has(op.requestIdProvenance)
+    ) {
+      return "invalid-operation-request-id-provenance";
+    }
+    if (INVALID_REQUEST_ID_PROVENANCES.has(op.requestIdProvenance)) {
+      return "operation-request-id-provenance-invalid";
+    }
+  }
+
+  if (op.requestId !== null && op.requestId !== undefined) {
+    if (
+      typeof op.requestId !== "string" ||
+      !op.requestId.trim() ||
+      op.requestId.length > 100 ||
+      !SAFE_TOKEN_ID_RE.test(op.requestId)
+    ) {
+      return "invalid-operation-request-id";
+    }
+    if (
+      op.requestIdProvenance &&
+      UNAVAILABLE_REQUEST_ID_PROVENANCES.has(op.requestIdProvenance)
+    ) {
+      return "operation-request-id-provenance-contradiction";
+    }
+  } else if (op.requestIdProvenance === CONFIRMED_REQUEST_ID_PROVENANCE) {
+    return "operation-request-id-provenance-contradiction";
+  }
+
+  return null;
+}
+
 function expectedRouteKeysForOperation(op) {
   const key = `${op.action}:${op.resourceType}`;
   const entry = ACTION_ROUTE_KEYS[key];
   if (!entry) return [];
   if (op.expectedOutcome === "denied") {
+    if (op.role === "viewer" && EXPORT_ACTIONS.has(op.action)) {
+      return [entry.guard];
+    }
     if (op.denialLayer === "guard") return [entry.guard];
     if (op.denialLayer === "service") return [entry.service];
     if (
@@ -756,11 +1352,22 @@ function evaluateSingleOperationAudit(
     return "audit-outcome-mismatch";
   }
 
+  const isViewerExport = op.role === "viewer" && EXPORT_ACTIONS.has(op.action);
   const isGuardDenial =
     op.expectedOutcome === "denied" &&
     (op.denialLayer === "guard" ||
+      isViewerExport ||
       GUARD_DENIAL_CODES.has(record.reasonCode ?? "") ||
       GUARD_DENIAL_CODES.has(op.expectedReasonCode ?? ""));
+
+  if (isViewerExport) {
+    if (
+      record.outcome !== "denied" ||
+      !GUARD_DENIAL_CODES.has(record.reasonCode ?? "")
+    ) {
+      return "audit-outcome-mismatch";
+    }
+  }
 
   if (op.expectedOutcome === "success") {
     if (record.reasonCode !== null) {
@@ -781,13 +1388,8 @@ function evaluateSingleOperationAudit(
 
   const expectedResourceId = isGuardDenial
     ? null
-    : op.expectedResourceId !== undefined
-      ? op.expectedResourceId
-      : undefined;
-  if (
-    expectedResourceId !== undefined &&
-    record.resourceId !== expectedResourceId
-  ) {
+    : (op.expectedResourceId ?? null);
+  if (record.resourceId !== expectedResourceId) {
     return "audit-resource-id-mismatch";
   }
 
@@ -796,6 +1398,9 @@ function evaluateSingleOperationAudit(
     op.action === "export_status" ||
     op.action === "export_download" ||
     op.action === "detail";
+  if (!mustHaveEmptyFilter && !isPlainObject(op.expectedFilter)) {
+    return "audit-filter-mismatch";
+  }
   if (!filtersMatch(record.filter, op.expectedFilter, mustHaveEmptyFilter)) {
     return "audit-filter-mismatch";
   }
@@ -812,26 +1417,34 @@ function evaluateSingleOperationAudit(
     }
   } else {
     if (
-      op.expectedRowCount !== undefined &&
+      !Number.isSafeInteger(op.expectedRowCount) ||
       record.rowCount !== op.expectedRowCount
     ) {
       return "audit-count-mismatch";
     }
-    if (
-      op.expectedTotalCount !== undefined &&
+    if (op.action === "detail") {
+      if (record.totalCount !== null) {
+        return "audit-count-mismatch";
+      }
+    } else if (op.action === "report_view") {
+      if (
+        op.expectedTotalCount !== undefined &&
+        record.totalCount !== op.expectedTotalCount
+      ) {
+        return "audit-count-mismatch";
+      }
+    } else if (
+      !Number.isSafeInteger(op.expectedTotalCount) ||
       record.totalCount !== op.expectedTotalCount
     ) {
       return "audit-count-mismatch";
     }
     if (op.action === "export_download") {
       if (
+        typeof op.expectedManifestHash !== "string" ||
+        !SHA256_RE.test(op.expectedManifestHash) ||
         !record.exportManifestHash ||
-        !SHA256_RE.test(record.exportManifestHash)
-      ) {
-        return "audit-manifest-hash-mismatch";
-      }
-      if (
-        op.expectedManifestHash &&
+        !SHA256_RE.test(record.exportManifestHash) ||
         record.exportManifestHash !== op.expectedManifestHash
       ) {
         return "audit-manifest-hash-mismatch";
@@ -850,16 +1463,17 @@ function evaluatePersistenceEvidence({
   expectedAgencyId,
   startMs,
   endMs,
-  roleBindings,
+  roleBindingInfo,
   operations,
   auditStatus,
 }) {
-  const hasViewerCreateDenial = operations.some(
+  const viewerCreateDenials = operations.filter(
     (op) =>
       op.role === "viewer" &&
       op.action === "export_create" &&
       op.expectedOutcome === "denied",
   );
+  const hasViewerCreateDenial = viewerCreateDenials.length > 0;
   if (!hasViewerCreateDenial && persistenceEvidence == null) {
     return {
       status: "not-applicable",
@@ -906,10 +1520,13 @@ function evaluatePersistenceEvidence({
       reason: "persistence-evidence-agency-mismatch",
     };
   }
-  if (
+  const hasCollectedAt =
     persistenceEvidence.collectedAt !== undefined &&
-    parseIsoMs(persistenceEvidence.collectedAt) === null
-  ) {
+    persistenceEvidence.collectedAt !== null;
+  const collectedAtMs = hasCollectedAt
+    ? parseIsoMs(persistenceEvidence.collectedAt)
+    : null;
+  if (hasCollectedAt && collectedAtMs === null) {
     return {
       status: "fail",
       authoritativeNoJobCreatedVerified: false,
@@ -918,6 +1535,7 @@ function evaluatePersistenceEvidence({
   }
   if (
     persistenceEvidence.window !== undefined &&
+    persistenceEvidence.window !== null &&
     !windowCovers(persistenceEvidence.window, startMs, endMs)
   ) {
     return {
@@ -934,28 +1552,17 @@ function evaluatePersistenceEvidence({
     };
   }
 
-  const viewerPrincipalId = roleBindings.viewer?.principalId ?? null;
-  if (hasViewerCreateDenial && !viewerPrincipalId) {
-    return {
-      status: "pending",
-      authoritativeNoJobCreatedVerified: false,
-      reason: "viewer-principal-binding-missing",
-    };
-  }
-
+  const viewerPrincipalId =
+    roleBindingInfo.viewer?.binding?.principalId ?? null;
+  const exporterPrincipalId =
+    roleBindingInfo.exporter?.binding?.principalId ?? null;
   const viewerRefusalRequestIds = new Set(
-    operations
+    viewerCreateDenials
       .filter(
-        (op) =>
-          op.role === "viewer" &&
-          op.action === "export_create" &&
-          op.expectedOutcome === "denied" &&
-          typeof op.requestId === "string" &&
-          op.requestId.length > 0,
+        (op) => typeof op.requestId === "string" && op.requestId.length > 0,
       )
       .map((op) => op.requestId),
   );
-  const exporterPrincipalId = roleBindings.exporter?.principalId ?? null;
   const unexpectedJobs = [];
 
   for (const job of persistenceEvidence.jobs) {
@@ -966,25 +1573,69 @@ function evaluatePersistenceEvidence({
         reason: "invalid-persistence-job-entry",
       };
     }
-    if (job.agencyId !== expectedAgencyId) {
+    if (typeof job.jobId !== "string" || !SAFE_TOKEN_ID_RE.test(job.jobId)) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-job-entry",
+      };
+    }
+    const agencyValues = [
+      job.agencyId,
+      job.multiTaxiTripExport?.agencyId,
+    ].filter((v) => v !== undefined && v !== null);
+    if (
+      agencyValues.length === 0 ||
+      agencyValues.some((v) => v !== expectedAgencyId)
+    ) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "persistence-evidence-agency-mismatch",
       };
     }
-    const jobPrincipal = readOptionalString(
-      job.requestedByPrincipalId ??
-        job.requestedByActorId ??
-        job.principalId ??
-        job.actorId,
-    );
+    const rawPrincipalCandidates = [
+      job.multiTaxiTripExport?.requestedByActorId,
+      job.requestedByActorId,
+      job.requestedByPrincipalId,
+      job.actorId,
+      job.principalId,
+    ];
+    const presentPrincipals = [];
+    for (const candidate of rawPrincipalCandidates) {
+      if (candidate === undefined || candidate === null) continue;
+      const normalized = readOptionalString(candidate);
+      if (!normalized) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "invalid-persistence-job-entry",
+        };
+      }
+      presentPrincipals.push(normalized);
+    }
+    const uniquePrincipals = [...new Set(presentPrincipals)];
+    if (uniquePrincipals.length === 0) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-attribution-missing",
+      };
+    }
+    if (uniquePrincipals.length > 1) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-attribution-conflict",
+      };
+    }
+    const jobPrincipal = uniquePrincipals[0];
     const jobReqId = readOptionalString(job.requestId);
     if (
       (viewerPrincipalId && jobPrincipal === viewerPrincipalId) ||
       (jobReqId && viewerRefusalRequestIds.has(jobReqId))
     ) {
-      unexpectedJobs.push(readOptionalString(job.jobId) ?? "unknown-job");
+      unexpectedJobs.push(job.jobId);
     }
     const exporterCreateOps = operations.filter(
       (op) =>
@@ -997,7 +1648,6 @@ function evaluatePersistenceEvidence({
     if (
       exporterCreateOps.length > 0 &&
       exporterPrincipalId &&
-      jobPrincipal &&
       jobPrincipal !== exporterPrincipalId
     ) {
       return {
@@ -1015,6 +1665,188 @@ function evaluatePersistenceEvidence({
       reason: "viewer-refusal-created-persistent-export-job",
       unexpectedJobCount: unexpectedJobs.length,
       unexpectedJobIds: unexpectedJobs,
+    };
+  }
+
+  if (!hasViewerCreateDenial) {
+    return {
+      status: "not-applicable",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "no-viewer-export-create-refusal-observed",
+      inspectedJobCount: persistenceEvidence.jobs.length,
+    };
+  }
+
+  if (roleBindingInfo.viewer.state !== "valid") {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason:
+        roleBindingInfo.viewer.state === "missing"
+          ? "viewer-principal-binding-missing"
+          : "viewer-role-binding-incomplete",
+      missingEvidence: ["viewer-role-binding"],
+    };
+  }
+
+  if (!hasCollectedAt) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-collected-at-missing",
+      missingEvidence: ["persistence-readback-collected-at"],
+    };
+  }
+
+  const denialObservedMs = viewerCreateDenials.map((op) =>
+    parseIsoMs(op.observedAt),
+  );
+  const allDenialsHaveObservedAt = denialObservedMs.every((ms) => ms !== null);
+  const minCollectedAtMs = allDenialsHaveObservedAt
+    ? Math.max(startMs, ...denialObservedMs)
+    : endMs;
+  if (collectedAtMs < minCollectedAtMs) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-collected-at-before-refusal",
+    };
+  }
+
+  if (persistenceEvidence.window == null) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-window-missing",
+      missingEvidence: ["persistence-readback-window"],
+    };
+  }
+
+  if (persistenceEvidence.queryScope == null) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-query-scope-missing",
+      missingEvidence: ["persistence-readback-query-scope"],
+    };
+  }
+  if (!isPlainObject(persistenceEvidence.queryScope)) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "invalid-persistence-query-scope",
+    };
+  }
+
+  const qs = persistenceEvidence.queryScope;
+  if (qs.truncated === true || qs.complete === false) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-truncated",
+      missingEvidence: ["complete-persistence-readback"],
+    };
+  }
+  if (qs.source == null) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-query-scope-incomplete",
+      missingEvidence: ["persistence-query-scope-source"],
+    };
+  }
+  if (
+    typeof qs.source !== "string" ||
+    !ALLOWED_PERSISTENCE_SOURCES.has(qs.source)
+  ) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-query-scope-source-untrusted",
+    };
+  }
+  if (qs.jobType == null) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-query-scope-incomplete",
+      missingEvidence: ["persistence-query-scope-job-type"],
+    };
+  }
+  if (qs.jobType !== PERSISTENCE_JOB_TYPE) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-query-scope-job-type-mismatch",
+    };
+  }
+  if (qs.agencyId == null) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-query-scope-incomplete",
+      missingEvidence: ["persistence-query-scope-agency"],
+    };
+  }
+  if (qs.agencyId !== expectedAgencyId) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-query-scope-agency-mismatch",
+    };
+  }
+
+  const hasActorScope = qs.actorScope != null;
+  const hasRequestedActorId = qs.requestedByActorId != null;
+  const hasRequestedActorIds = qs.requestedByActorIds != null;
+  if (hasActorScope && qs.actorScope !== "all-agency-actors") {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-query-scope-viewer-mismatch",
+    };
+  }
+  if (
+    hasRequestedActorId &&
+    (typeof qs.requestedByActorId !== "string" ||
+      qs.requestedByActorId !== viewerPrincipalId)
+  ) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-query-scope-viewer-mismatch",
+    };
+  }
+  if (hasRequestedActorIds) {
+    if (
+      !Array.isArray(qs.requestedByActorIds) ||
+      !qs.requestedByActorIds.every((id) => Boolean(readOptionalString(id))) ||
+      !qs.requestedByActorIds.includes(viewerPrincipalId)
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-query-scope-viewer-mismatch",
+      };
+    }
+  }
+  if (
+    hasRequestedActorId &&
+    hasRequestedActorIds &&
+    !qs.requestedByActorIds.includes(qs.requestedByActorId)
+  ) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-query-scope-viewer-mismatch",
+    };
+  }
+  if (!hasActorScope && !hasRequestedActorId && !hasRequestedActorIds) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-readback-viewer-scope-missing",
+      missingEvidence: ["persistence-query-scope-viewer"],
     };
   }
 
@@ -1038,15 +1870,24 @@ export function evaluateAgencyAccessAuditEvidence({
   clockSkewMs = DEFAULT_WINDOW_SKEW_MS,
 } = {}) {
   const buildFail = (reason, extra = {}) => {
+    const safeRuntimeSha =
+      typeof expectedRuntimeSha === "string" &&
+      SHA40_RE.test(expectedRuntimeSha)
+        ? expectedRuntimeSha
+        : null;
+    const safeAgencyId =
+      typeof expectedAgencyId === "string" && SAFE_ID_RE.test(expectedAgencyId)
+        ? expectedAgencyId
+        : null;
     const out = {
       status: "fail",
       reason,
-      expectedRuntimeSha:
-        typeof expectedRuntimeSha === "string" ? expectedRuntimeSha : null,
-      expectedAgencyId:
-        typeof expectedAgencyId === "string" ? expectedAgencyId : null,
+      expectedRuntimeSha: safeRuntimeSha,
+      expectedAgencyId: safeAgencyId,
       auditStatus: "fail",
       persistenceStatus: "fail",
+      correlatedOperationCount: 0,
+      totalOperationCount: Array.isArray(operations) ? operations.length : 0,
       operationResults: [],
       ...extra,
     };
@@ -1056,6 +1897,10 @@ export function evaluateAgencyAccessAuditEvidence({
 
   if (
     findSensitiveReceiptLeaks({
+      expectedRuntimeSha,
+      expectedDefinitionSha,
+      expectedAgencyId,
+      window,
       roleBindings,
       operations,
       auditEvidence,
@@ -1078,7 +1923,10 @@ export function evaluateAgencyAccessAuditEvidence({
   ) {
     return buildFail("invalid-expected-definition-sha");
   }
-  if (!readOptionalString(expectedAgencyId)) {
+  if (
+    typeof expectedAgencyId !== "string" ||
+    !SAFE_ID_RE.test(expectedAgencyId)
+  ) {
     return buildFail("invalid-expected-agency-id");
   }
   const startMs = parseIsoMs(window?.startedAt);
@@ -1094,30 +1942,24 @@ export function evaluateAgencyAccessAuditEvidence({
   if (!isPlainObject(roleBindings)) {
     return buildFail("invalid-role-bindings");
   }
+  const roleBindingInfo = {
+    viewer: inspectRoleBinding("viewer", roleBindings.viewer, expectedAgencyId),
+    exporter: inspectRoleBinding(
+      "exporter",
+      roleBindings.exporter,
+      expectedAgencyId,
+    ),
+  };
   for (const roleName of ["viewer", "exporter"]) {
-    const b = roleBindings[roleName];
-    if (!b) continue;
-    if (!isPlainObject(b)) return buildFail(`invalid-${roleName}-role-binding`);
-    if (b.agencyId && b.agencyId !== expectedAgencyId) {
-      return buildFail(`${roleName}-agency-binding-mismatch`);
-    }
-    if (Array.isArray(b.roles)) {
-      if (roleName === "viewer") {
-        if (
-          !b.roles.includes("agency_viewer") ||
-          b.roles.includes("agency_exporter")
-        ) {
-          return buildFail("invalid-viewer-role-binding");
-        }
-      } else if (!b.roles.includes("agency_exporter")) {
-        return buildFail("invalid-exporter-role-binding");
-      }
+    if (roleBindingInfo[roleName].state === "invalid") {
+      return buildFail(roleBindingInfo[roleName].reason);
     }
   }
   if (
-    roleBindings.viewer?.principalId &&
-    roleBindings.exporter?.principalId &&
-    roleBindings.viewer.principalId === roleBindings.exporter.principalId
+    roleBindingInfo.viewer.binding?.principalId &&
+    roleBindingInfo.exporter.binding?.principalId &&
+    roleBindingInfo.viewer.binding.principalId ===
+      roleBindingInfo.exporter.binding.principalId
   ) {
     return buildFail("duplicate-role-principal-binding");
   }
@@ -1127,40 +1969,16 @@ export function evaluateAgencyAccessAuditEvidence({
   }
   const seenOpRequestIds = new Set();
   for (const op of operations) {
-    if (!isPlainObject(op)) return buildFail("invalid-operation-entry");
-    const opVersionErr = checkVersionPair(
-      op,
+    const opErr = validateOperationExpectations(op, {
       expectedRuntimeSha,
       expectedDefinitionSha,
-      "operation",
-    );
-    if (opVersionErr) return buildFail(opVersionErr);
-    if (op.agencyId && op.agencyId !== expectedAgencyId) {
-      return buildFail("operation-agency-mismatch");
-    }
-    if (!AGENCY_ACCESS_LOG_ACTIONS.includes(op.action)) {
-      return buildFail("invalid-operation-action");
-    }
-    if (!AGENCY_ACCESS_LOG_RESOURCE_TYPES.includes(op.resourceType)) {
-      return buildFail("invalid-operation-resource-type");
-    }
-    if (!AGENCY_ACCESS_LOG_OUTCOMES.includes(op.expectedOutcome)) {
-      return buildFail("invalid-operation-outcome");
-    }
-    if (op.observedAt !== undefined) {
-      const obsMs = parseIsoMs(op.observedAt);
-      if (
-        obsMs === null ||
-        obsMs < startMs - skewMs ||
-        obsMs > endMs + skewMs
-      ) {
-        return buildFail("operation-observed-at-outside-window");
-      }
-    }
+      expectedAgencyId,
+      startMs,
+      endMs,
+      skewMs,
+    });
+    if (opErr) return buildFail(opErr);
     if (op.requestId !== null && op.requestId !== undefined) {
-      if (typeof op.requestId !== "string" || !op.requestId.trim()) {
-        return buildFail("invalid-operation-request-id");
-      }
       if (seenOpRequestIds.has(op.requestId)) {
         return buildFail("duplicate-operation-request-id");
       }
@@ -1209,9 +2027,15 @@ export function evaluateAgencyAccessAuditEvidence({
     }
     if (
       auditEvidence.collectedAt !== undefined &&
-      parseIsoMs(auditEvidence.collectedAt) === null
+      auditEvidence.collectedAt !== null
     ) {
-      return buildFail("invalid-audit-collected-at");
+      const auditCollectedMs = parseIsoMs(auditEvidence.collectedAt);
+      if (auditCollectedMs === null) {
+        return buildFail("invalid-audit-collected-at");
+      }
+      if (auditCollectedMs < startMs) {
+        return buildFail("audit-collected-at-before-probe");
+      }
     }
     if (
       auditEvidence.window !== undefined &&
@@ -1270,16 +2094,41 @@ export function evaluateAgencyAccessAuditEvidence({
           });
           continue;
         }
-        const binding = roleBindings[op.role];
-        if (!binding?.principalId) {
+        if (op.requestIdProvenance !== CONFIRMED_REQUEST_ID_PROVENANCE) {
           anyPending = true;
-          firstPendingReason ??= "role-principal-binding-missing";
+          firstPendingReason ??= "operation-request-id-provenance-missing";
           operationResults.push({
             operationKey: opKey,
             role: op.role,
             action: op.action,
             status: "pending",
-            reason: "role-principal-binding-missing",
+            reason: "operation-request-id-provenance-missing",
+          });
+          continue;
+        }
+        const bindingEntry = roleBindingInfo[op.role];
+        if (!bindingEntry || bindingEntry.state !== "valid") {
+          const reason = bindingEntry?.reason ?? "role-binding-missing";
+          anyPending = true;
+          firstPendingReason ??= reason;
+          operationResults.push({
+            operationKey: opKey,
+            role: op.role,
+            action: op.action,
+            status: "pending",
+            reason,
+          });
+          continue;
+        }
+        if (op.expectedOutcome !== "success" && !op.expectedReasonCode) {
+          anyPending = true;
+          firstPendingReason ??= "operation-expected-reason-code-missing";
+          operationResults.push({
+            operationKey: opKey,
+            role: op.role,
+            action: op.action,
+            status: "pending",
+            reason: "operation-expected-reason-code-missing",
           });
           continue;
         }
@@ -1310,7 +2159,7 @@ export function evaluateAgencyAccessAuditEvidence({
         }
         const mismatchReason = evaluateSingleOperationAudit(op, matches[0], {
           expectedAgencyId,
-          binding,
+          binding: bindingEntry.binding,
           startMs,
           endMs,
           skewMs,
@@ -1358,7 +2207,7 @@ export function evaluateAgencyAccessAuditEvidence({
     expectedAgencyId,
     startMs,
     endMs,
-    roleBindings,
+    roleBindingInfo,
     operations,
     auditStatus,
   });
@@ -1428,41 +2277,63 @@ export function evaluatePlatformAdminAuditCheck(
   observedContext = {},
   env = process.env,
 ) {
+  const safeRuntimeSha =
+    typeof cfg?.runtimeSha === "string" && SHA40_RE.test(cfg.runtimeSha)
+      ? cfg.runtimeSha
+      : null;
+  const safeAgencyId =
+    typeof cfg?.fixture?.agencyId === "string" &&
+    SAFE_ID_RE.test(cfg.fixture.agencyId)
+      ? cfg.fixture.agencyId
+      : null;
+
   const loaded = loadAgencyAccessAuditEvidenceFromEnv(env);
   if (loaded.error) {
     return {
       status: "fail",
       reason: loaded.error,
-      expectedRuntimeSha: cfg?.runtimeSha ?? null,
-      expectedAgencyId: cfg?.fixture?.agencyId ?? null,
+      expectedRuntimeSha: safeRuntimeSha,
+      expectedAgencyId: safeAgencyId,
+      auditStatus: "fail",
+      persistenceStatus: "fail",
+      correlatedOperationCount: 0,
+      totalOperationCount: Array.isArray(observedContext.operations)
+        ? observedContext.operations.length
+        : 0,
+      operationResults: [],
     };
   }
   const bundle = loaded.bundle;
+  if (bundle != null && findSensitiveReceiptLeaks(bundle).length > 0) {
+    return {
+      status: "fail",
+      reason: "sensitive-field-detected-in-receipt",
+      expectedRuntimeSha: safeRuntimeSha,
+      expectedAgencyId: safeAgencyId,
+      auditStatus: "fail",
+      persistenceStatus: "fail",
+      correlatedOperationCount: 0,
+      totalOperationCount: Array.isArray(observedContext.operations)
+        ? observedContext.operations.length
+        : 0,
+      operationResults: [],
+    };
+  }
+
   const observedOperations = Array.isArray(observedContext.operations)
     ? observedContext.operations
     : [];
-  const useBundleFallback = observedOperations.length === 0 && bundle != null;
-
-  const effectiveWindow =
-    useBundleFallback && isPlainObject(bundle.window)
-      ? bundle.window
-      : observedContext.window;
-  const effectiveRoleBindings =
-    useBundleFallback && isPlainObject(bundle.roleBindings)
-      ? bundle.roleBindings
-      : observedContext.roleBindings;
-  const effectiveOperations =
-    useBundleFallback && Array.isArray(bundle.operations)
-      ? bundle.operations
-      : observedOperations;
+  const observedRoleBindings = isPlainObject(observedContext.roleBindings)
+    ? observedContext.roleBindings
+    : {};
 
   return evaluateAgencyAccessAuditEvidence({
     expectedRuntimeSha: cfg?.runtimeSha,
     expectedDefinitionSha: cfg?.definitionSha ?? null,
     expectedAgencyId: cfg?.fixture?.agencyId,
-    window: effectiveWindow,
-    roleBindings: effectiveRoleBindings,
-    operations: effectiveOperations,
+    window: observedContext.window,
+    roleBindings: observedRoleBindings,
+    operations: observedOperations,
     auditEvidence: bundle?.auditEvidence ?? null,
     persistenceEvidence: bundle?.persistenceEvidence ?? null,
   });

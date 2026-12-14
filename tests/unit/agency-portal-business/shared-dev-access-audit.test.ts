@@ -236,9 +236,11 @@ const {
   };
 };
 
-const { exportRecord, main: runTripRecordMain } = (await import(
-  tripProbePath
-)) as {
+const {
+  exportRecord,
+  main: runTripRecordMain,
+  readApiResponse,
+} = (await import(tripProbePath)) as {
   exportRecord: (
     page: unknown,
     role: "viewer" | "exporter",
@@ -247,6 +249,11 @@ const { exportRecord, main: runTripRecordMain } = (await import(
     expectImpl?: unknown,
   ) => Promise<Record<string, unknown>>;
   main: () => Promise<void>;
+  readApiResponse: (
+    response: unknown,
+    status?: number,
+    opts?: { forwardedToApi?: boolean },
+  ) => Promise<Record<string, unknown>>;
 };
 
 const AGENCY_ID = "agency_1f1710fc6d5041e785f9ed529d2fcdd0";
@@ -324,7 +331,9 @@ function buildPositiveMatrix() {
       denialLayer: "guard",
       expectedResourceId: null,
       expectedFilter: {},
+      httpStatus: 403,
       requestId: "req-v-preview",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:00:10.000Z",
     },
     {
@@ -338,7 +347,9 @@ function buildPositiveMatrix() {
       denialLayer: "guard",
       expectedResourceId: null,
       expectedFilter: {},
+      httpStatus: 403,
       requestId: "req-v-create",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:00:20.000Z",
     },
     {
@@ -352,7 +363,9 @@ function buildPositiveMatrix() {
       denialLayer: "guard",
       expectedResourceId: null,
       expectedFilter: {},
+      httpStatus: 403,
       requestId: "req-v-status",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:00:30.000Z",
     },
     {
@@ -366,7 +379,9 @@ function buildPositiveMatrix() {
       denialLayer: "guard",
       expectedResourceId: null,
       expectedFilter: {},
+      httpStatus: 403,
       requestId: "req-v-download",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:00:40.000Z",
     },
     {
@@ -381,7 +396,9 @@ function buildPositiveMatrix() {
       expectedRowCount: 0,
       expectedTotalCount: 1,
       expectedManifestHash: null,
+      httpStatus: 201,
       requestId: "req-e-preview",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:00.000Z",
     },
     {
@@ -394,7 +411,9 @@ function buildPositiveMatrix() {
       expectedReasonCode: "AGENCY_QUERY_INVALID",
       expectedResourceId: null,
       expectedFilter: { month: "2099-13" },
+      httpStatus: 400,
       requestId: "req-e-preview-err",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:10.000Z",
     },
     {
@@ -409,7 +428,9 @@ function buildPositiveMatrix() {
       expectedRowCount: 0,
       expectedTotalCount: 1,
       expectedManifestHash: null,
+      httpStatus: 201,
       requestId: "req-e-create",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:20.000Z",
     },
     {
@@ -422,7 +443,9 @@ function buildPositiveMatrix() {
       expectedReasonCode: "MULTI_TAXI_EXPORT_IDEMPOTENCY_CONFLICT",
       expectedResourceId: null,
       expectedFilter: SCOPE,
+      httpStatus: 409,
       requestId: "req-e-create-err",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:30.000Z",
     },
     {
@@ -437,7 +460,9 @@ function buildPositiveMatrix() {
       expectedRowCount: 0,
       expectedTotalCount: 1,
       expectedManifestHash: null,
+      httpStatus: 200,
       requestId: "req-e-status",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:40.000Z",
     },
     {
@@ -451,7 +476,9 @@ function buildPositiveMatrix() {
       denialLayer: "service",
       expectedResourceId: "JOB-missing",
       expectedFilter: {},
+      httpStatus: 404,
       requestId: "req-e-status-denied",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:45.000Z",
     },
     {
@@ -466,7 +493,9 @@ function buildPositiveMatrix() {
       expectedRowCount: 1,
       expectedTotalCount: 1,
       expectedManifestHash: MANIFEST_HASH,
+      httpStatus: 200,
       requestId: "req-e-download",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:50.000Z",
     },
     {
@@ -476,11 +505,13 @@ function buildPositiveMatrix() {
       action: "export_download",
       resourceType: "trip_record_export",
       expectedOutcome: "denied",
-      expectedReasonCode: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+      expectedReasonCode: "MULTI_TAXI_EXPORT_JOB_NOT_FOUND",
       denialLayer: "service",
       expectedResourceId: "JOB-other-agency",
       expectedFilter: {},
+      httpStatus: 404,
       requestId: "req-e-download-denied",
+      requestIdProvenance: "confirmed-x-request-id",
       observedAt: "2026-11-20T04:01:55.000Z",
     },
   ];
@@ -634,7 +665,7 @@ function buildPositiveMatrix() {
       rowCount: null,
       totalCount: null,
       outcome: "denied",
-      reasonCode: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+      reasonCode: "MULTI_TAXI_EXPORT_JOB_NOT_FOUND",
       requestId: "req-e-download-denied",
     }),
   ];
@@ -663,11 +694,17 @@ function buildPositiveMatrix() {
       agencyId: AGENCY_ID,
       collectedAt: "2026-11-20T04:04:10.000Z",
       window: WINDOW,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY_ID,
+        actorScope: "all-agency-actors",
+      },
       jobs: [
         {
           jobId: "JOB-synth-1",
           agencyId: AGENCY_ID,
-          requestedByPrincipalId: EXPORTER_BINDING.principalId,
+          requestedByActorId: EXPORTER_BINDING.principalId,
           requestId: "req-e-create",
         },
       ],
@@ -1482,7 +1519,13 @@ describe("evaluateAgencyAccessAuditEvidence() positive & negative matrix", () =>
     // Missing correlatable requestId must stay pending even if an audit log row
     // with requestId: null exists in the exact same time window.
     const opsMissingReq = base.operations.map((op, i) =>
-      i === 0 ? { ...op, requestId: null } : op,
+      i === 0
+        ? {
+            ...op,
+            requestId: null,
+            requestIdProvenance: "unavailable-bff-proxy-strips-x-request-id",
+          }
+        : op,
     );
     const recsNullReq = base.auditEvidence.records.map((rec, i) =>
       i === 0 ? { ...rec, requestId: null } : rec,
@@ -1592,6 +1635,482 @@ describe("evaluateAgencyAccessAuditEvidence() positive & negative matrix", () =>
       sessionId: "s1",
       roles: ["agency_viewer"],
     });
+  });
+
+  it("Finding 1: enforces authoritative post-refusal persistence coverage, rejects shadowed actor attribution, and never verifies without viewer refusal", () => {
+    const base = buildPositiveMatrix();
+
+    // Positive complete zero-jobs persistence readback -> pass & authoritativeNoJobCreatedVerified: true
+    const zeroJobsComplete = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      persistenceEvidence: {
+        ...base.persistenceEvidence,
+        jobs: [],
+      },
+    });
+    expect(zeroJobsComplete.status).toBe("pass");
+    expect(zeroJobsComplete.persistenceStatus).toBe("verified");
+    expect(zeroJobsComplete.viewerNoJobCreatedPersistence).toMatchObject({
+      status: "verified",
+      authoritativeNoJobCreatedVerified: true,
+      inspectedJobCount: 0,
+      viewerCreatedJobCount: 0,
+    });
+
+    // Stale collectedAt (day before probe or before viewer refusal) -> fail
+    const staleDayBefore = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      persistenceEvidence: {
+        ...base.persistenceEvidence,
+        collectedAt: "2026-11-19T04:04:10.000Z",
+      },
+    });
+    expect(staleDayBefore.status).toBe("fail");
+    expect(staleDayBefore.reason).toBe(
+      "persistence-collected-at-before-refusal",
+    );
+    expect(
+      staleDayBefore.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+
+    // Minimal { runtimeSha, agencyId, jobs: [] } without collectedAt/window/queryScope -> pending
+    const minimalEmpty = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      persistenceEvidence: {
+        runtimeSha: RUNTIME_SHA,
+        agencyId: AGENCY_ID,
+        jobs: [],
+      },
+    });
+    expect(minimalEmpty.status).toBe("pending");
+    expect(minimalEmpty.persistenceStatus).toBe("pending");
+    expect(
+      minimalEmpty.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+
+    // Missing queryScope or incomplete viewer scope -> pending, untrusted/wrong -> fail
+    const missingQueryScope = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      persistenceEvidence: {
+        runtimeSha: RUNTIME_SHA,
+        agencyId: AGENCY_ID,
+        collectedAt: "2026-11-20T04:04:10.000Z",
+        window: WINDOW,
+        jobs: [],
+      },
+    });
+    expect(missingQueryScope.status).toBe("pending");
+    expect(missingQueryScope.reason).toBe(
+      "persistence-readback-query-scope-missing",
+    );
+
+    const wrongViewerQueryScope = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      persistenceEvidence: {
+        ...base.persistenceEvidence,
+        queryScope: {
+          source: "admin.phase1_report_jobs",
+          jobType: "multi_taxi_trip_records",
+          agencyId: AGENCY_ID,
+          requestedByActorId: EXPORTER_BINDING.principalId,
+        },
+        jobs: [],
+      },
+    });
+    expect(wrongViewerQueryScope.status).toBe("fail");
+    expect(wrongViewerQueryScope.reason).toBe(
+      "persistence-query-scope-viewer-mismatch",
+    );
+
+    // Shadowed requestedByActorId vs requestedByPrincipalId -> fail (no shadowing!)
+    const shadowedAttribution = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      persistenceEvidence: {
+        ...base.persistenceEvidence,
+        jobs: [
+          {
+            jobId: "JOB-shadow",
+            agencyId: AGENCY_ID,
+            requestedByActorId: VIEWER_BINDING.principalId,
+            requestedByPrincipalId: EXPORTER_BINDING.principalId,
+          },
+        ],
+      },
+    });
+    expect(shadowedAttribution.status).toBe("fail");
+    expect(shadowedAttribution.reason).toBe(
+      "persistence-job-attribution-conflict",
+    );
+    expect(
+      shadowedAttribution.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+
+    // No viewer export_create refusal in operations -> never verified
+    const noViewerCreateOps = base.operations.filter(
+      (op) => !(op.role === "viewer" && op.action === "export_create"),
+    );
+    const noViewerCreateRecs = base.auditEvidence.records.filter(
+      (rec) => rec.requestId !== "req-v-create",
+    );
+    const noViewerCreateRes = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      operations: noViewerCreateOps,
+      auditEvidence: {
+        ...base.auditEvidence,
+        records: noViewerCreateRecs,
+      },
+    });
+    expect(noViewerCreateRes.persistenceStatus).toBe("not-applicable");
+    expect(
+      noViewerCreateRes.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+  });
+
+  it("Finding 2: evaluatePlatformAdminAuditCheck never falls back to bundle operations/window/roleBindings when observed operations are empty", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "f2-no-fallback-"));
+    try {
+      const positive = buildPositiveMatrix();
+      const bundlePath = join(tmpDir, "old-bundle.json");
+      writeFileSync(
+        bundlePath,
+        JSON.stringify({
+          window: positive.window,
+          roleBindings: positive.roleBindings,
+          operations: positive.operations,
+          auditEvidence: positive.auditEvidence,
+          persistenceEvidence: positive.persistenceEvidence,
+        }),
+      );
+
+      // 12/14 probe with empty operations + 11/20 bundle -> must fail on window mismatch (never pass!)
+      const staleWindowRes = evaluatePlatformAdminAuditCheck(
+        {
+          runtimeSha: RUNTIME_SHA,
+          definitionSha: DEF_SHA,
+          fixture: { agencyId: AGENCY_ID },
+        },
+        {
+          window: {
+            startedAt: "2026-12-14T07:00:00.000Z",
+            finishedAt: "2026-12-14T07:05:00.000Z",
+          },
+          roleBindings: {},
+          operations: [],
+        },
+        { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+      );
+      expect(staleWindowRes.status).toBe("fail");
+      expect(staleWindowRes.reason).toBe("audit-collected-at-before-probe");
+      expect(staleWindowRes.correlatedOperationCount).toBe(0);
+
+      const staleWindowNoCollectedAtPath = join(tmpDir, "old-window-only.json");
+      writeFileSync(
+        staleWindowNoCollectedAtPath,
+        JSON.stringify({
+          window: positive.window,
+          roleBindings: positive.roleBindings,
+          operations: positive.operations,
+          auditEvidence: {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            agencyId: AGENCY_ID,
+            window: positive.window,
+            records: positive.auditEvidence.records,
+          },
+          persistenceEvidence: {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            agencyId: AGENCY_ID,
+            jobs: [],
+          },
+        }),
+      );
+      const staleWindowOnlyRes = evaluatePlatformAdminAuditCheck(
+        {
+          runtimeSha: RUNTIME_SHA,
+          definitionSha: DEF_SHA,
+          fixture: { agencyId: AGENCY_ID },
+        },
+        {
+          window: {
+            startedAt: "2026-12-14T07:00:00.000Z",
+            finishedAt: "2026-12-14T07:05:00.000Z",
+          },
+          roleBindings: {},
+          operations: [],
+        },
+        { [AUDIT_EVIDENCE_ENV_VAR]: staleWindowNoCollectedAtPath },
+      );
+      expect(staleWindowOnlyRes.status).toBe("fail");
+      expect(staleWindowOnlyRes.reason).toBe(
+        "audit-window-does-not-cover-probe",
+      );
+      expect(staleWindowOnlyRes.correlatedOperationCount).toBe(0);
+
+      // Even if bundle omits window/auditWindow, empty observed operations stays pending
+      const noWindowBundlePath = join(tmpDir, "no-window-bundle.json");
+      writeFileSync(
+        noWindowBundlePath,
+        JSON.stringify({
+          window: positive.window,
+          roleBindings: positive.roleBindings,
+          operations: positive.operations,
+          auditEvidence: {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            agencyId: AGENCY_ID,
+            records: positive.auditEvidence.records,
+          },
+          persistenceEvidence: {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            agencyId: AGENCY_ID,
+            jobs: [],
+          },
+        }),
+      );
+      const emptyObsRes = evaluatePlatformAdminAuditCheck(
+        {
+          runtimeSha: RUNTIME_SHA,
+          definitionSha: DEF_SHA,
+          fixture: { agencyId: AGENCY_ID },
+        },
+        {
+          window: {
+            startedAt: "2026-12-14T07:00:00.000Z",
+            finishedAt: "2026-12-14T07:05:00.000Z",
+          },
+          roleBindings: {},
+          operations: [],
+        },
+        { [AUDIT_EVIDENCE_ENV_VAR]: noWindowBundlePath },
+      );
+      expect(emptyObsRes.status).toBe("pending");
+      expect(emptyObsRes.reason).toBe("no-observed-operations-to-correlate");
+      expect(emptyObsRes.correlatedOperationCount).toBe(0);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 3: enforces requestId provenance, complete role bindings, and non-fabricated BFF refusal reasons", async () => {
+    const base = buildPositiveMatrix();
+
+    // Unproven/contradictory requestIdProvenance -> fail
+    const badProvOps = [...base.operations];
+    badProvOps[1] = {
+      ...badProvOps[1]!,
+      requestIdProvenance: "unavailable-bff-proxy-strips-x-request-id",
+    };
+    const badProvRes = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      operations: badProvOps,
+    });
+    expect(badProvRes.status).toBe("fail");
+    expect(badProvRes.reason).toBe(
+      "operation-request-id-provenance-contradiction",
+    );
+
+    // Missing requestIdProvenance on non-empty requestId -> pending (never verified)
+    const missingProvOps = [...base.operations];
+    const opWithoutProv = { ...missingProvOps[1]! } as Record<string, unknown>;
+    delete opWithoutProv.requestIdProvenance;
+    missingProvOps[1] = opWithoutProv as (typeof base.operations)[number];
+    const missingProvRes = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      operations: missingProvOps,
+    });
+    expect(missingProvRes.status).toBe("pending");
+    expect(missingProvRes.reason).toBe(
+      "operation-request-id-provenance-missing",
+    );
+
+    // Partial viewer binding (only principalId) -> pending (never 12/12 verified!)
+    const partialBindingRes = evaluateAgencyAccessAuditEvidence({
+      ...base,
+      roleBindings: {
+        viewer: { principalId: VIEWER_BINDING.principalId },
+        exporter: EXPORTER_BINDING,
+      },
+    });
+    expect(partialBindingRes.status).toBe("pending");
+    expect(partialBindingRes.reason).toBe("role-binding-incomplete");
+    expect(partialBindingRes.correlatedOperationCount).toBeLessThan(
+      base.operations.length,
+    );
+
+    // BFF 403 { error: "CSRF_TOKEN_INVALID" } must not be backfilled as AUTH_SCOPE_DENIED
+    const csrfResponse = await readApiResponse(
+      {
+        status: () => 403,
+        headers: () => ({}),
+        request: () => ({ headers: () => ({}) }),
+        json: async () => ({ error: "CSRF_TOKEN_INVALID" }),
+      },
+      403,
+    );
+    expect(csrfResponse.errorCode).toBe("CSRF_TOKEN_INVALID");
+    const csrfReceipt = buildViewerExportRefusalReceipt({
+      agencyId: AGENCY_ID,
+      scope: SCOPE,
+      preview: csrfResponse,
+      create: csrfResponse,
+    });
+    expect(csrfReceipt.status).toBe("fail");
+    expect(csrfReceipt.reason).toBe("bff-proxy-denial-not-api-scope-refusal");
+    expect(
+      (csrfReceipt.observedRefusal as Record<string, unknown>).status,
+    ).toBe("fail");
+    expect(
+      (csrfReceipt.operations as Array<Record<string, unknown>>)[0]
+        ?.expectedReasonCode,
+    ).toBe("CSRF_TOKEN_INVALID");
+    expect(
+      (csrfReceipt.operations as Array<Record<string, unknown>>)[0]
+        ?.denialLayer,
+    ).toBeUndefined();
+
+    // Unobserved 403 error code -> null (never fabricated AUTH_SCOPE_DENIED)
+    const blank403 = await readApiResponse(
+      {
+        status: () => 403,
+        headers: () => ({}),
+        request: () => ({ headers: () => ({}) }),
+        json: async () => ({}),
+      },
+      403,
+    );
+    expect(blank403.errorCode).toBeNull();
+    const blankReceipt = buildViewerExportRefusalReceipt({
+      agencyId: AGENCY_ID,
+      scope: SCOPE,
+      preview: blank403,
+      create: blank403,
+    });
+    expect(
+      (blankReceipt.operations as Array<Record<string, unknown>>)[0]
+        ?.expectedReasonCode,
+    ).toBeNull();
+  });
+
+  it("Finding 4: enforces role-allowed outcomes, HTTP statuses, and non-skippable resource/filter/count/manifest expectations", () => {
+    const base = buildPositiveMatrix();
+
+    // Denied export_create with httpStatus: 201 -> fail
+    const denied201Ops = [...base.operations];
+    denied201Ops[1] = { ...denied201Ops[1]!, httpStatus: 201 };
+    expect(
+      evaluateAgencyAccessAuditEvidence({
+        ...base,
+        operations: denied201Ops,
+      }),
+    ).toMatchObject({
+      status: "fail",
+      reason: "operation-http-status-mismatch",
+    });
+
+    // Omitting expectedManifestHash / expectedRowCount / expectedTotalCount on export_download -> fail (never skipped!)
+    const omittedDlBase = buildPositiveMatrix();
+    const dlOp = { ...omittedDlBase.operations[10]! } as Record<
+      string,
+      unknown
+    >;
+    delete dlOp.expectedManifestHash;
+    delete dlOp.expectedRowCount;
+    delete dlOp.expectedTotalCount;
+    omittedDlBase.operations[10] = dlOp as (typeof base.operations)[number];
+    omittedDlBase.auditEvidence.records[10] = {
+      ...omittedDlBase.auditEvidence.records[10]!,
+      exportManifestHash: "f".repeat(64),
+      rowCount: 77,
+      totalCount: 77,
+    };
+    const omittedDlRes = evaluateAgencyAccessAuditEvidence(omittedDlBase);
+    expect(omittedDlRes.status).toBe("fail");
+    expect(omittedDlRes.correlatedOperationCount).toBe(0);
+
+    // Viewer export_download with outcome success -> fail
+    const viewerSuccessDl = buildPositiveMatrix();
+    viewerSuccessDl.operations[10] = {
+      ...viewerSuccessDl.operations[10]!,
+      role: "viewer",
+    };
+    viewerSuccessDl.auditEvidence.records[10] = {
+      ...viewerSuccessDl.auditEvidence.records[10]!,
+      principalId: VIEWER_BINDING.principalId!,
+      membershipId: VIEWER_BINDING.membershipId!,
+      sessionId: VIEWER_BINDING.sessionId!,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(viewerSuccessDl)).toMatchObject({
+      status: "fail",
+      reason: "viewer-export-action-must-be-denied",
+    });
+  });
+
+  it("Finding 5: enforces typed receipt fields and never echoes sensitive markers across pass, fail, or pending receipts", () => {
+    const marker = "SYNTHETIC_PHONE_MARKER";
+    const base = buildPositiveMatrix();
+
+    // Object operationKey with sensitive field on full matrix -> fail, zero echo
+    const pollutedPass = buildPositiveMatrix();
+    (pollutedPass.operations[0] as Record<string, unknown>).operationKey = {
+      passengerPhone: marker,
+    };
+    const pollutedPassRes = evaluateAgencyAccessAuditEvidence(pollutedPass);
+    expect(pollutedPassRes.status).toBe("fail");
+    expect(pollutedPassRes.reason).toBe("sensitive-field-detected-in-receipt");
+    expect(JSON.stringify(pollutedPassRes)).not.toContain("passengerPhone");
+    expect(JSON.stringify(pollutedPassRes)).not.toContain(marker);
+
+    // Object operationKey on pending-intended path (auditEvidence: null) -> fail, zero echo
+    const pollutedPending = buildPositiveMatrix();
+    (pollutedPending.operations[0] as Record<string, unknown>).operationKey = {
+      passengerPhone: marker,
+    };
+    const pollutedPendingRes = evaluateAgencyAccessAuditEvidence({
+      ...pollutedPending,
+      auditEvidence: null,
+      persistenceEvidence: null,
+    });
+    expect(pollutedPendingRes.status).toBe("fail");
+    expect(JSON.stringify(pollutedPendingRes)).not.toContain("passengerPhone");
+    expect(JSON.stringify(pollutedPendingRes)).not.toContain(marker);
+
+    // Non-string operationKey without forbidden keyword still rejected cleanly by type/allowlist
+    const objOpKey = buildPositiveMatrix();
+    (objOpKey.operations[0] as Record<string, unknown>).operationKey = {
+      nested: "arbitrary",
+    };
+    expect(evaluateAgencyAccessAuditEvidence(objOpKey)).toMatchObject({
+      status: "fail",
+      reason: "invalid-operation-key",
+    });
+
+    // Valid pass, pending, and fail receipts contain zero sensitive leaks
+    expect(
+      findSensitiveReceiptLeaks(evaluateAgencyAccessAuditEvidence(base)),
+    ).toEqual([]);
+    expect(
+      findSensitiveReceiptLeaks(
+        evaluateAgencyAccessAuditEvidence({
+          ...base,
+          auditEvidence: null,
+          persistenceEvidence: null,
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      findSensitiveReceiptLeaks(
+        evaluateAgencyAccessAuditEvidence({
+          ...base,
+          expectedRuntimeSha: "not-a-sha",
+        }),
+      ),
+    ).toEqual([]);
   });
 });
 

@@ -287,12 +287,17 @@ export async function readApiResponse(
     responseEnvelope: envelope,
     status,
   });
+  const errorCode =
+    typeof envelope?.error?.code === "string" && envelope.error.code.trim()
+      ? envelope.error.code.trim()
+      : typeof envelope?.error === "string" && envelope.error.trim()
+        ? envelope.error.trim()
+        : null;
   return {
     status,
     envelope,
     data: status >= 400 ? null : envelope.data,
-    errorCode:
-      typeof envelope?.error?.code === "string" ? envelope.error.code : null,
+    errorCode,
     requestIdInfo,
     observedAt: new Date().toISOString(),
   };
@@ -1575,7 +1580,9 @@ export async function selfTest() {
     denialLayer: "guard",
     expectedResourceId: null,
     expectedFilter: {},
+    httpStatus: 403,
     requestId: "req-viewer-create",
+    requestIdProvenance: "confirmed-x-request-id",
     observedAt: "2026-11-20T04:00:10.000Z",
   };
   const viewerAuditRow = {
@@ -1599,6 +1606,13 @@ export async function selfTest() {
     source_ip_prefix: "198.51.100.0/24",
     user_agent_hash: "sha256:" + "0".repeat(64),
   };
+  const validAuditEvidence = {
+    runtimeSha,
+    agencyId: AGENCY,
+    collectedAt: "2026-11-20T04:00:30.000Z",
+    window,
+    records: [viewerAuditRow],
+  };
   assert.equal(
     evaluateAgencyAccessAuditEvidence({
       expectedRuntimeSha: runtimeSha,
@@ -1606,11 +1620,7 @@ export async function selfTest() {
       window,
       roleBindings: { viewer: viewerBinding },
       operations: [viewerCreateOp],
-      auditEvidence: {
-        runtimeSha,
-        agencyId: AGENCY,
-        records: [viewerAuditRow],
-      },
+      auditEvidence: validAuditEvidence,
       persistenceEvidence: null,
     }).status,
     "pending",
@@ -1623,9 +1633,8 @@ export async function selfTest() {
       roleBindings: { viewer: viewerBinding },
       operations: [viewerCreateOp],
       auditEvidence: {
+        ...validAuditEvidence,
         runtimeSha: "d".repeat(40),
-        agencyId: AGENCY,
-        records: [viewerAuditRow],
       },
       persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
     }).status,
@@ -1638,11 +1647,7 @@ export async function selfTest() {
       window,
       roleBindings: { viewer: viewerBinding },
       operations: [viewerCreateOp],
-      auditEvidence: {
-        runtimeSha,
-        agencyId: AGENCY,
-        records: [viewerAuditRow],
-      },
+      auditEvidence: validAuditEvidence,
       persistenceEvidence: {
         runtimeSha,
         agencyId: AGENCY,
@@ -1657,21 +1662,47 @@ export async function selfTest() {
     }).status,
     "fail",
   );
+  const minimalEmptyPersistenceRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
+  });
+  assert.equal(minimalEmptyPersistenceRes.status, "pending");
   assert.equal(
-    evaluateAgencyAccessAuditEvidence({
-      expectedRuntimeSha: runtimeSha,
-      expectedAgencyId: AGENCY,
+    minimalEmptyPersistenceRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    false,
+  );
+  const completeZeroJobsRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: {
+      runtimeSha,
+      agencyId: AGENCY,
+      collectedAt: "2026-11-20T04:00:30.000Z",
       window,
-      roleBindings: { viewer: viewerBinding },
-      operations: [viewerCreateOp],
-      auditEvidence: {
-        runtimeSha,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
         agencyId: AGENCY,
-        records: [viewerAuditRow],
+        requestedByActorId: viewerBinding.principalId,
       },
-      persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
-    }).status,
-    "pass",
+      jobs: [],
+    },
+  });
+  assert.equal(completeZeroJobsRes.status, "pass");
+  assert.equal(
+    completeZeroJobsRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    true,
   );
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",
