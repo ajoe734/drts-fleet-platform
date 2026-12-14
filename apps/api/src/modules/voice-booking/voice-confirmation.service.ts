@@ -1127,13 +1127,26 @@ export class VoiceConfirmationService {
             "Proposal was already consumed; reconcile operation status via get_operation_status.",
         };
       }
-      if (input.decision === "confirm" && input.signal?.aborted) {
-        return {
-          ok: false,
-          errorCode: "NEWER_INPUT_PENDING",
-          message:
-            "Confirmation decision was revoked before transaction acceptance.",
-        };
+      const revoked = {
+        ok: false,
+        errorCode: "NEWER_INPUT_PENDING",
+        message:
+          "Confirmation decision was revoked before transaction acceptance.",
+      } as const;
+      if (input.decision === "confirm") {
+        if (input.signal?.aborted) return revoked;
+        // The session lock serializes presentation, but a separate writer
+        // can still hold the answer row. Wait here, before checking expiry
+        // and reading the active slot, so the consuming UPDATE cannot be
+        // the first attempt to acquire that row after the final abort check.
+        await tx.query(
+          `SELECT confirmation_id FROM voice.confirmation
+           WHERE voice_session_id = $1 AND proposal_id = $2
+             AND state = 'awaiting_answer'
+           FOR UPDATE`,
+          [input.voiceSessionId, proposal.proposalId],
+        );
+        if (input.signal?.aborted) return revoked;
       }
       if (Date.parse(proposal.expiresAt) <= Date.now()) {
         await this.repository.updateProposalStatus(
@@ -1279,14 +1292,7 @@ export class VoiceConfirmationService {
         };
       }
 
-      if (input.signal?.aborted) {
-        return {
-          ok: false,
-          errorCode: "NEWER_INPUT_PENDING",
-          message:
-            "Confirmation decision was revoked before transaction acceptance.",
-        };
-      }
+      if (input.signal?.aborted) return revoked;
 
       const confirmedAt = new Date().toISOString();
       await tx.query(
