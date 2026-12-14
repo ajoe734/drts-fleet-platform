@@ -5690,9 +5690,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         "pax_source_call_mismatch",
       );
 
-      // Counterexample 7: two readbacks where 1st is definitive decline then 2nd is captured
-      const readbackAfterDecline = makeResolvedCapturedTimeoutBundle();
-      const rt = readbackAfterDecline.scenarios[2]!;
+      // Counterexample 7: masked 1st readback tradeStatus="2" preserves source ambiguity,
+      // while provable 2-readback contradiction (2nd readback earlier than 1st / non-1 rtnCode / over schedule) is rejected
+      const readbackMaskedFirst = makeResolvedCapturedTimeoutBundle();
+      const rt = readbackMaskedFirst.scenarios[2]!;
       rt.paymentOutcome.readbackCount = 2;
       rt.calls = [
         rt.calls![0]!,
@@ -5713,12 +5714,26 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           },
         }),
       ];
-      const readbackAfterDeclineReport = evaluateSrLiveFinanceEvidence(
-        readbackAfterDecline,
+      const readbackMaskedFirstReport = evaluateSrLiveFinanceEvidence(
+        readbackMaskedFirst,
         { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
       );
-      expect(readbackAfterDeclineReport.offlineCorrelationPassed).toBe(false);
-      expect(readbackAfterDeclineReport.rejectionCodes).toContain(
+      expect(readbackMaskedFirstReport.offlineCorrelationPassed).toBe(true);
+      expect(readbackMaskedFirstReport.liveAcceptancePassed).toBe(false);
+      expect(readbackMaskedFirstReport.missingEvidence).toContain(
+        "capture_readback_trade_status_source_unrecorded_by_masker",
+      );
+
+      const readbackProvableBad = structuredClone(readbackMaskedFirst);
+      (
+        readbackProvableBad.scenarios[2]!.calls![2] as Record<string, unknown>
+      ).startedAt = "2026-12-13T00:00:00.500Z";
+      const readbackProvableBadReport = evaluateSrLiveFinanceEvidence(
+        readbackProvableBad,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(readbackProvableBadReport.offlineCorrelationPassed).toBe(false);
+      expect(readbackProvableBadReport.rejectionCodes).toContain(
         "pax_source_call_mismatch",
       );
 
@@ -16846,9 +16861,9 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         }).rejectionCodes,
       ).toContain("timeout_unresolved_contract_violation");
 
-      // Negative 2: readback after terminal state (1st tradeStatus=2, 2nd tradeStatus=1)
-      const afterTerminal = structuredClone(bDeclined);
-      const tat = afterTerminal.scenarios[2]!;
+      // Negative 2: provable contradiction on 2-readback schedule (unavailableCode=10100001 on 2nd readback)
+      const provableTwoReadbackFailure = structuredClone(bDeclined);
+      const tat = provableTwoReadbackFailure.scenarios[2]!;
       tat.paymentOutcome.readbackCount = 2;
       tat.calls = [
         makeBaseTimeoutCall(tat),
@@ -16870,10 +16885,13 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           },
           error: null,
         },
-        declinedRun.records[0] as unknown as Record<string, unknown>,
+        {
+          ...(declinedRun.records[0] as unknown as Record<string, unknown>),
+          rtnCode: 10100001,
+        },
       ];
       expect(
-        evaluateSrLiveFinanceEvidence(afterTerminal, {
+        evaluateSrLiveFinanceEvidence(provableTwoReadbackFailure, {
           expectedCandidateSha: CURRENT_CANDIDATE_SHA,
         }).rejectionCodes,
       ).toContain("pax_source_call_mismatch");
@@ -17094,6 +17112,870 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         ["GET", "GET"],
       ]) {
         const rep = evaluateSrLiveFinanceEvidence(makeMethodBundle(m06, mCb), {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(rep.offlineCorrelationPassed).toBe(true);
+        expect(rep.liveAcceptancePassed).toBe(false);
+      }
+    });
+  });
+
+  describe("CJ. Round-16 Finding 1 — Legitimate 2nd capture readback with masked TradeStatus source ambiguity", () => {
+    const merchantId = "2000132";
+    const hashKey = "ejCk326UnaZWKisg";
+    const hashIv = "q9jcZX8Ib9LM8wYk";
+    const captureKey = `pax:capture:${TIMEOUT_ORDER_ID}`;
+    const mtn = deriveEcpayMerchantTradeNo(captureKey);
+
+    it("accepts capture 10300066 followed by 2 readbacks (2/0 pending -> 0/2 card_declined) with explicit missingEvidence while keeping schedule/contradiction/ledger rejections", async () => {
+      const records: EcpayCallRecord[] = [];
+      let readbackSeq = 0;
+      const now = () => new Date();
+      vi.spyOn(globalThis, "fetch").mockImplementation((async (
+        input: string | URL | Request,
+      ) => {
+        const url = typeof input === "string" ? input : String(input);
+        const ts = Math.floor(now().getTime() / 1000);
+        const makeResp = (data: Record<string, unknown>) =>
+          new Response(
+            JSON.stringify({
+              ...buildEcpayEnvelope({
+                merchantId,
+                hashKey,
+                hashIv,
+                data,
+                timestamp: ts,
+              }),
+              TransCode: 1,
+              TransMsg: "",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        if (url.endsWith("/Merchant/CreatePaymentWithCardID")) {
+          return makeResp({
+            RtnCode: 10300066,
+            OrderInfo: { MerchantTradeNo: mtn, TotalAmount: 85 },
+          });
+        }
+        if (url.endsWith("/1.0.0/Cashier/QueryTrade")) {
+          readbackSeq += 1;
+          if (readbackSeq === 1) {
+            return makeResp({
+              RtnCode: 1,
+              MerchantTradeNo: mtn,
+              TradeStatus: 2,
+              OrderInfo: { TradeStatus: 0 },
+            });
+          }
+          return makeResp({
+            RtnCode: 1,
+            MerchantTradeNo: mtn,
+            TradeStatus: 0,
+            OrderInfo: { TradeStatus: 2 },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch);
+
+      try {
+        const provider = new EcpayPaymentProvider({
+          merchantId,
+          hashKey,
+          hashIv,
+          sandbox: true,
+          now,
+          fetchFn: createRecordingFetch({
+            merchantId,
+            hashKey,
+            hashIv,
+            redactor: new Redactor(),
+            records,
+            currentStep: () => "08_capture_with_card_id",
+          }),
+        });
+        const capRes = await provider.capture({
+          idempotencyKey: captureKey,
+          token: "bind-card-r16-cj",
+          passengerId: "pax-r16-cj",
+          amountMinor: 8500,
+          currency: "TWD",
+        });
+        expect(capRes).toEqual({ status: "pending" });
+        const rb1 = await provider.readCapture(captureKey);
+        expect(rb1).toEqual({ status: "pending" });
+        const d1 = captureDisposition(PAX_STAGE_CAPTURE_POLICY, {
+          result: rb1,
+          attemptCount: 1,
+          readbackCount: 1,
+          now: new Date(0),
+        });
+        expect(d1.status).toBe("failed");
+        expect(d1.nextOperation).toBe("readback");
+
+        const rb2 = await provider.readCapture(captureKey);
+        expect(rb2).toEqual({
+          status: "failed",
+          error: "card_declined",
+          retryable: false,
+        });
+        const d2 = captureDisposition(PAX_STAGE_CAPTURE_POLICY, {
+          result: rb2,
+          attemptCount: 1,
+          readbackCount: 2,
+          now: new Date(0),
+        });
+        expect(d2.status).toBe("manual_recovery");
+        expect(d2.nextOperation).toBeNull();
+        expect(records).toHaveLength(3);
+        expect(records[1]!.fields.tradeStatus).toBe("2");
+        expect(records[2]!.fields.tradeStatus).toBe("0");
+      } finally {
+        vi.restoreAllMocks();
+      }
+
+      const bDeclined = buildSyntheticBundle();
+      const t = bDeclined.scenarios[2]!;
+      t.timeoutResolution = "resolved_failed_via_readback";
+      t.paymentOutcome.status = "failed";
+      t.paymentOutcome.errorCode = "card_declined";
+      t.paymentOutcome.readbackCount = 2;
+      t.paymentOutcome.nextOperation = null;
+      t.dualLedger.chargeRecord.status = "manual_recovery";
+      t.dualLedger.chargeRecord.idempotencyOutcome = "failed";
+      t.dualLedger.billingPayment.status = "manual_recovery";
+      t.calls = records as unknown as Record<string, unknown>[];
+
+      const rep = evaluateSrLiveFinanceEvidence(bDeclined, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(rep.offlineCorrelationPassed).toBe(true);
+      expect(rep.liveAcceptancePassed).toBe(false);
+      expect(rep.missingEvidence).toContain(
+        "capture_readback_trade_status_source_unrecorded_by_masker",
+      );
+
+      // Preserved negative 1: exceeding [0, 0] readback schedule
+      const overSchedule = structuredClone(bDeclined);
+      const osT = overSchedule.scenarios[2]!;
+      osT.paymentOutcome.readbackCount = 3;
+      osT.calls = [
+        ...(osT.calls ?? []),
+        {
+          ...(records[2] as unknown as Record<string, unknown>),
+          startedAt: new Date(Date.now() + 2000).toISOString(),
+        },
+      ];
+      expect(
+        evaluateSrLiveFinanceEvidence(overSchedule, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("timeout_readback_failure_contract_violation");
+
+      // Preserved negative 2: provable terminal contradiction on last readback (unavailableCode=10100001)
+      const provableBadLast = structuredClone(bDeclined);
+      (
+        provableBadLast.scenarios[2]!.calls![2] as Record<string, unknown>
+      ).rtnCode = 10100001;
+      expect(
+        evaluateSrLiveFinanceEvidence(provableBadLast, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("timeout_readback_failure_contract_violation");
+
+      // Preserved negative 3: conflicting tradeNo_sha12 across readbacks
+      const conflictTradeNo = structuredClone(bDeclined);
+      (
+        conflictTradeNo.scenarios[2]!.calls![1]!.fields as Record<
+          string,
+          unknown
+        >
+      ).tradeNo_sha12 = syntheticDigest12("rb1-tn");
+      (
+        conflictTradeNo.scenarios[2]!.calls![2]!.fields as Record<
+          string,
+          unknown
+        >
+      ).tradeNo_sha12 = syntheticDigest12("rb2-tn");
+      expect(
+        evaluateSrLiveFinanceEvidence(conflictTradeNo, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("missing_or_invalid_trade_no_digest");
+
+      // Preserved negative 4: wrong dualLedger status (failed instead of manual_recovery)
+      const wrongLedger = structuredClone(bDeclined);
+      wrongLedger.scenarios[2]!.dualLedger.chargeRecord.status = "failed";
+      wrongLedger.scenarios[2]!.dualLedger.billingPayment.status = "failed";
+      expect(
+        evaluateSrLiveFinanceEvidence(wrongLedger, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("timeout_readback_failure_contract_violation");
+    });
+  });
+
+  describe("CK. Round-16 Finding 2 — Direct-bind excludes mutually exclusive 06/06b/07 cancel sources", () => {
+    const merchantId = "2000132";
+    const hashKey = "ejCk326UnaZWKisg";
+    const hashIv = "q9jcZX8Ib9LM8wYk";
+
+    const runDirectBindWithCancel = async (suffix: string) => {
+      const mtn = `synthetic-mtn-r16-ck-${suffix}`;
+      const tn = `synthetic-tn-r16-ck-${suffix}`;
+      const records: EcpayCallRecord[] = [];
+      const now = () => new Date();
+      vi.spyOn(globalThis, "fetch").mockImplementation((async (
+        input: string | URL | Request,
+      ) => {
+        const url = typeof input === "string" ? input : String(input);
+        const ts = Math.floor(now().getTime() / 1000);
+        const makeResp = (data: Record<string, unknown>) =>
+          new Response(
+            JSON.stringify({
+              ...buildEcpayEnvelope({
+                merchantId,
+                hashKey,
+                hashIv,
+                data,
+                timestamp: ts,
+              }),
+              TransCode: 1,
+              TransMsg: "",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        if (url.endsWith("/Merchant/CreateBindCard")) {
+          return makeResp({
+            RtnCode: 1,
+            MerchantMemberID: `mbr-r16-ck-${suffix}`,
+            CardInfo: {
+              BindCardID: `bind-r16-ck-${suffix}`,
+              Card4No: "2222",
+              CardValidMM: "12",
+              CardValidYY: "30",
+            },
+            OrderInfo: { MerchantTradeNo: mtn, TradeNo: tn, TotalAmount: 5 },
+          });
+        }
+        if (url.endsWith("/1.0.0/Credit/DoAction")) {
+          return makeResp({ RtnCode: 1, MerchantTradeNo: mtn, TradeNo: tn });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch);
+
+      try {
+        const provider = new EcpayPaymentProvider({
+          merchantId,
+          hashKey,
+          hashIv,
+          sandbox: true,
+          now,
+          fetchFn: createRecordingFetch({
+            merchantId,
+            hashKey,
+            hashIv,
+            redactor: new Redactor(),
+            records,
+            currentStep: () => "04_get_bind_card_pay_token",
+          }),
+        });
+        const res = await provider.bind(
+          `tok-r16-ck-${suffix}`,
+          `pax:bind:r16-ck-${suffix}`,
+          { passengerId: `pax-r16-ck-${suffix}` },
+        );
+        expect(res.status).toBe("completed");
+        return records;
+      } finally {
+        vi.restoreAllMocks();
+      }
+    };
+
+    const makeDirectCancelBundle = (
+      bindRecords: EcpayCallRecord[],
+    ): SrLiveFinanceEvidenceBundle => {
+      const b = buildSyntheticBundle();
+      const s = b.scenarios[0]!;
+      s.steps = [
+        {
+          name: "05_create_bind_card",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:00.500Z",
+          finishedAt: "2026-12-13T00:00:00.600Z",
+          outcome: {
+            controllerEndpoint: "POST /api/passenger-app/payment-methods",
+            httpStatus: 201,
+            status: "completed",
+            operationKey_present: true,
+            db_bind_journal_outcome: "completed",
+            db_psp_tokens_count_before_3ds: 1,
+          },
+          error: null,
+        },
+      ];
+      s.calls = [
+        ...(structuredClone(bindRecords) as unknown as Record<
+          string,
+          unknown
+        >[]),
+        {
+          step: "08_capture_with_card_id",
+          endpoint: "/Merchant/CreatePaymentWithCardID",
+          host: new URL(ECPAY_STAGE_BASE_URL).host,
+          startedAt: new Date(Date.now() + 5000).toISOString(),
+          durationMs: 10,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: null,
+          rtnCode: 1,
+          rtnMsg: null,
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: s.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: s.paymentOutcome.tradeNo_sha12,
+            totalAmount: "85",
+          },
+          error: null,
+        },
+      ];
+      return b;
+    };
+
+    it("rejects direct-bind cancel calls moved to 06/06b/07 or reusing 08 capture fields and omitted-calls 05+06b while preserving legitimate direct cancel and genuine 3DS", async () => {
+      const bindRecords = await runDirectBindWithCancel("review");
+      const baseOk = makeDirectCancelBundle(bindRecords);
+      const okRep = evaluateSrLiveFinanceEvidence(baseOk, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(okRep.offlineCorrelationPassed).toBe(true);
+      expect(okRep.liveAcceptancePassed).toBe(false);
+
+      // Negatives 1–3: move calls[1].step (DoAction) to 06, 06b, or 07
+      for (const badStep of [
+        "06_three_d_verification",
+        "06b_cancel_binding_authorization",
+        "07_bound_card_masked",
+      ]) {
+        const moved = makeDirectCancelBundle(bindRecords);
+        moved.scenarios[0]!.calls![1]!.step = badStep;
+        const rep = evaluateSrLiveFinanceEvidence(moved, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(rep.offlineCorrelationPassed).toBe(false);
+        expect(rep.rejectionCodes).toContain("pax_source_call_mismatch");
+      }
+
+      // Negative 4: move calls[1].step to 06 AND replace cancel trade identifiers with 08 capture fields
+      const replacedFields = makeDirectCancelBundle(bindRecords);
+      replacedFields.scenarios[0]!.calls![1]!.step = "06_three_d_verification";
+      replacedFields.scenarios[0]!.calls![1]!.fields = structuredClone(
+        replacedFields.scenarios[0]!.calls![2]!.fields,
+      );
+      const repFields = evaluateSrLiveFinanceEvidence(replacedFields, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(repFields.offlineCorrelationPassed).toBe(false);
+      expect(repFields.rejectionCodes).toContain("pax_source_call_mismatch");
+
+      // Negative 5: delete calls, keep 05 completed, add passed 06b
+      const omittedCallsWith06b = makeDirectCancelBundle(bindRecords);
+      delete omittedCallsWith06b.scenarios[0]!.calls;
+      omittedCallsWith06b.scenarios[0]!.steps = [
+        ...(omittedCallsWith06b.scenarios[0]!.steps ?? []),
+        {
+          name: "06b_cancel_binding_authorization",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:01.000Z",
+          finishedAt: "2026-12-13T00:00:01.200Z",
+          outcome: {
+            invokedBy: "PaymentMethodService.verifyNotification",
+            attempted: true,
+            httpStatus: 200,
+            transCode: 1,
+            rtnCode: 1,
+          },
+          error: null,
+        },
+      ];
+      const rep06b = evaluateSrLiveFinanceEvidence(omittedCallsWith06b, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(rep06b.offlineCorrelationPassed).toBe(false);
+      expect(rep06b.rejectionCodes).toContain("pax_source_step_mismatch");
+
+      // Positive control: genuine 3DS callback (05 action_required + 06 + 06b + 07 replay)
+      const genuine3ds = buildSyntheticBundle();
+      const g = genuine3ds.scenarios[0]!;
+      g.steps = [
+        {
+          name: "05_create_bind_card",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:00.200Z",
+          finishedAt: "2026-12-13T00:00:00.400Z",
+          outcome: {
+            controllerEndpoint: "POST /api/passenger-app/payment-methods",
+            httpStatus: 201,
+            status: "action_required",
+            operationKey_present: true,
+            db_bind_journal_outcome: "action_required",
+            db_psp_tokens_count_before_3ds: 0,
+          },
+          error: null,
+        },
+        {
+          name: "06_three_d_verification",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:00.500Z",
+          finishedAt: "2026-12-13T00:00:01.000Z",
+          outcome: {
+            merchantTradeNo_sha12: syntheticDigest12("3ds-mtn-ck"),
+            tradeNo_sha12: syntheticDigest12("3ds-tn-ck"),
+            controllerHttpStatus: 200,
+            bindStatus: "completed",
+          },
+          error: null,
+        },
+        {
+          name: "06b_cancel_binding_authorization",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:01.000Z",
+          finishedAt: "2026-12-13T00:00:01.100Z",
+          outcome: {
+            invokedBy: "PaymentMethodService.verifyNotification",
+            attempted: true,
+            httpStatus: 200,
+            transCode: 1,
+            rtnCode: 1,
+            rtnMsg: null,
+          },
+          error: null,
+        },
+      ];
+      g.calls = [
+        {
+          step: "04_get_bind_card_pay_token",
+          endpoint: "/Merchant/CreateBindCard",
+          host: new URL(ECPAY_STAGE_BASE_URL).host,
+          startedAt: "2026-12-13T00:00:00.300Z",
+          durationMs: 10,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: null,
+          rtnCode: 1,
+          rtnMsg: null,
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: syntheticDigest12("3ds-mtn-ck"),
+            threeDUrl_present: true,
+          },
+          error: null,
+        },
+        {
+          step: "06_three_d_verification",
+          endpoint: "/1.0.0/Credit/DoAction",
+          host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+          startedAt: "2026-12-13T00:00:00.900Z",
+          durationMs: 10,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: null,
+          rtnCode: 1,
+          rtnMsg: null,
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: syntheticDigest12("3ds-mtn-ck"),
+            tradeNo_sha12: syntheticDigest12("3ds-tn-ck"),
+          },
+          error: null,
+        },
+        {
+          step: "08_capture_with_card_id",
+          endpoint: "/Merchant/CreatePaymentWithCardID",
+          host: new URL(ECPAY_STAGE_BASE_URL).host,
+          startedAt: "2026-12-13T00:00:02.000Z",
+          durationMs: 10,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: null,
+          rtnCode: 1,
+          rtnMsg: null,
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: g.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: g.paymentOutcome.tradeNo_sha12,
+            totalAmount: "85",
+          },
+          error: null,
+        },
+      ];
+      const rep3ds = evaluateSrLiveFinanceEvidence(genuine3ds, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(rep3ds.offlineCorrelationPassed).toBe(true);
+      expect(rep3ds.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("CL. Round-16 Finding 3 — Same step-08 snapshot status consistency and step chronological ordering", () => {
+    it("rejects mismatched 08_capture_with_card_id vs productOrder snapshot status and refund-before-capture step ordering while preserving 08 captured -> 09 refunded", () => {
+      const bSuccess = buildSyntheticBundle();
+      const s = bSuccess.scenarios[0]!;
+      const captureRefDigest = s.paymentOutcome.providerCaptureRef_sha12!;
+      const refundRefDigest = syntheticDigest12("r16-cl-refund");
+      s.productOrder.chargeRecordStatus = "captured";
+      s.productOrder.billingLedgerStatus = "captured";
+      s.dualLedger.chargeRecord.status = "refunded";
+      (
+        s.dualLedger.chargeRecord as Record<string, unknown>
+      ).providerRefundRef_sha12 = refundRefDigest;
+      s.dualLedger.billingPayment.status = "refunded";
+      (
+        s.dualLedger.billingPayment as Record<string, unknown>
+      ).providerRefundRef_sha12 = refundRefDigest;
+      bSuccess.refundRecord = {
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        orderId: PRIMARY_ORDER_ID,
+        paymentId: PRIMARY_PAYMENT_ID,
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        refundIdempotencyKey: `pax:refund:${PRIMARY_ORDER_ID}`,
+        controllerHttpStatus: 201,
+        refundReplayHttpStatus: 201,
+        dbChargeStatusAfterRefund: "refunded",
+        dbBillingStatusAfterRefund: "refunded",
+        dbRefundJournalOutcome: "completed",
+        providerRefundRef_sha12: refundRefDigest,
+        errorCode: null,
+        classification: "stage_refund_succeeded_via_product_controller",
+      };
+      s.refund = {
+        classification: "stage_refund_succeeded_via_product_controller",
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        controllerHttpStatus: 201,
+        postRefundDbStatus: "refunded",
+        queryTradeHttp: 200,
+        queryTradeRtnCode: 1,
+        queryTradeCloseStatus: "1",
+        doActionAttempted: true,
+        doActionHttp: 200,
+        doActionRtnCode: 1,
+        providerRefundRef_sha12: refundRefDigest,
+      };
+      s.steps = [
+        {
+          name: "08_capture_with_card_id",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:00.000Z",
+          finishedAt: "2026-12-13T00:00:01.000Z",
+          outcome: {
+            status: "captured",
+            providerCaptureRef_sha12: captureRefDigest,
+          },
+          error: null,
+        },
+        {
+          name: "09_refund_attempt",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:01.000Z",
+          finishedAt: "2026-12-13T00:00:02.000Z",
+          outcome: {
+            controllerEndpoint:
+              "POST /api/passenger-app/platform/rides/:orderId/refund",
+            controllerHttpStatus: 201,
+            refundReplayHttpStatus: 201,
+            dbChargeStatusAfterRefund: "refunded",
+            dbBillingStatusAfterRefund: "refunded",
+            dbRefundJournalOutcome: "completed",
+            providerRefundRef_sha12: refundRefDigest,
+            errorCode: null,
+          },
+          error: null,
+        },
+      ];
+
+      const okRep = evaluateSrLiveFinanceEvidence(bSuccess, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(okRep.offlineCorrelationPassed).toBe(true);
+      expect(okRep.liveAcceptancePassed).toBe(false);
+
+      // Negative 1: only steps[0].outcome.status="refunded" while productOrder remains "captured"
+      const step08RefundedOnly = structuredClone(bSuccess);
+      (
+        step08RefundedOnly.scenarios[0]!.steps![0]!.outcome as Record<
+          string,
+          unknown
+        >
+      ).status = "refunded";
+      const r1 = evaluateSrLiveFinanceEvidence(step08RefundedOnly, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(r1.offlineCorrelationPassed).toBe(false);
+      expect(r1.rejectionCodes).toContain("ledger_status_mismatch");
+
+      // Negative 2: only productOrder statuses="refunded" while 08 remains "captured"
+      const orderRefundedOnly = structuredClone(bSuccess);
+      orderRefundedOnly.scenarios[0]!.productOrder.chargeRecordStatus =
+        "refunded";
+      orderRefundedOnly.scenarios[0]!.productOrder.billingLedgerStatus =
+        "refunded";
+      const r2 = evaluateSrLiveFinanceEvidence(orderRefundedOnly, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(r2.offlineCorrelationPassed).toBe(false);
+      expect(r2.rejectionCodes).toContain("ledger_status_mismatch");
+
+      // Negative 3: both 08.outcome.status and productOrder statuses="refunded"
+      const bothRefunded = structuredClone(bSuccess);
+      (
+        bothRefunded.scenarios[0]!.steps![0]!.outcome as Record<string, unknown>
+      ).status = "refunded";
+      bothRefunded.scenarios[0]!.productOrder.chargeRecordStatus = "refunded";
+      bothRefunded.scenarios[0]!.productOrder.billingLedgerStatus = "refunded";
+      const r3 = evaluateSrLiveFinanceEvidence(bothRefunded, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(r3.offlineCorrelationPassed).toBe(false);
+      expect(r3.rejectionCodes).toContain("ledger_status_mismatch");
+
+      // Negative 4: no calls, swap 09 and 08 timestamps AND reverse steps ([09, 08])
+      const reversedStepsAndTimes = structuredClone(bSuccess);
+      const st08 = reversedStepsAndTimes.scenarios[0]!.steps![0]!;
+      const st09 = reversedStepsAndTimes.scenarios[0]!.steps![1]!;
+      st09.startedAt = "2026-12-13T00:00:00.000Z";
+      st09.finishedAt = "2026-12-13T00:00:01.000Z";
+      st08.startedAt = "2026-12-13T00:00:01.000Z";
+      st08.finishedAt = "2026-12-13T00:00:02.000Z";
+      reversedStepsAndTimes.scenarios[0]!.steps = [st09, st08];
+      const r4 = evaluateSrLiveFinanceEvidence(reversedStepsAndTimes, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(r4.offlineCorrelationPassed).toBe(false);
+      expect(r4.rejectionCodes).toContain("pax_source_step_mismatch");
+
+      // Negative 5: keep [08, 09] order, swap timestamps so 09 precedes 08
+      const swappedTimesOnly = structuredClone(bSuccess);
+      swappedTimesOnly.scenarios[0]!.steps![0]!.startedAt =
+        "2026-12-13T00:00:01.000Z";
+      swappedTimesOnly.scenarios[0]!.steps![0]!.finishedAt =
+        "2026-12-13T00:00:02.000Z";
+      swappedTimesOnly.scenarios[0]!.steps![1]!.startedAt =
+        "2026-12-13T00:00:00.000Z";
+      swappedTimesOnly.scenarios[0]!.steps![1]!.finishedAt =
+        "2026-12-13T00:00:01.000Z";
+      const r5 = evaluateSrLiveFinanceEvidence(swappedTimesOnly, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(r5.offlineCorrelationPassed).toBe(false);
+      expect(r5.rejectionCodes).toContain("pax_source_step_mismatch");
+
+      // Positive control: omitted productOrder statuses and omitted step timestamps
+      const omittedFields = structuredClone(bSuccess);
+      delete omittedFields.scenarios[0]!.productOrder.chargeRecordStatus;
+      delete omittedFields.scenarios[0]!.productOrder.billingLedgerStatus;
+      delete omittedFields.scenarios[0]!.steps![0]!.startedAt;
+      delete omittedFields.scenarios[0]!.steps![0]!.finishedAt;
+      delete omittedFields.scenarios[0]!.steps![1]!.startedAt;
+      delete omittedFields.scenarios[0]!.steps![1]!.finishedAt;
+      const okOmitted = evaluateSrLiveFinanceEvidence(omittedFields, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(okOmitted.offlineCorrelationPassed).toBe(true);
+      expect(okOmitted.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("CM. Round-16 Finding 4 — Split passenger/member owner bijection across receipts", () => {
+    it("rejects merchantMemberId_sha12 shared by two passengers even when passengerId and merchantMemberId_sha12 appear on separate receipts for the same paymentMethodId", () => {
+      const m = digest12(deriveEcpayMerchantMemberId("demo-b", "2000132"));
+      const pm2 = "00000000-0000-4000-8000-000000000099";
+
+      const bSplit = buildSyntheticBundle();
+      const [s, d, , r] = bSplit.scenarios;
+      s!.environment = { passengerId: "demo-a" };
+      d!.environment = { merchantMemberId_sha12: m };
+      r!.productOrder.paymentMethodId = pm2;
+      r!.environment = { passengerId: "demo-b", merchantMemberId_sha12: m };
+
+      const splitRep = evaluateSrLiveFinanceEvidence(bSplit, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(splitRep.offlineCorrelationPassed).toBe(false);
+      expect(splitRep.liveAcceptancePassed).toBe(false);
+      expect(splitRep.rejectionCodes).toContain("payment_owner_mismatch");
+
+      // Order-independent check: r/t first vs s last
+      const bReversed = buildSyntheticBundle();
+      const [sRev, , tRev, rRev] = bReversed.scenarios;
+      rRev!.environment = { passengerId: "demo-a" };
+      tRev!.environment = { merchantMemberId_sha12: m };
+      sRev!.productOrder.paymentMethodId = pm2;
+      sRev!.environment = { passengerId: "demo-b", merchantMemberId_sha12: m };
+      const revRep = evaluateSrLiveFinanceEvidence(bReversed, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(revRep.offlineCorrelationPassed).toBe(false);
+      expect(revRep.rejectionCodes).toContain("payment_owner_mismatch");
+
+      // Positive control 1: single passenger demo-b owning multiple paymentMethods (PM1 and pm2)
+      const bSingleOwner = structuredClone(bSplit);
+      bSingleOwner.scenarios[0]!.environment = { passengerId: "demo-b" };
+      const singleRep = evaluateSrLiveFinanceEvidence(bSingleOwner, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(singleRep.offlineCorrelationPassed).toBe(true);
+      expect(singleRep.liveAcceptancePassed).toBe(false);
+
+      // Positive control 2: pure synthetic defaults without owner fields
+      const synthRep = evaluateSrLiveFinanceEvidence(buildSyntheticBundle(), {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(synthRep.offlineCorrelationPassed).toBe(true);
+      expect(synthRep.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("CN. Round-16 Finding 5 — Self-contradictory 05_create_bind_card when calls, 06, and acceptance are omitted", () => {
+    const makeStep05Bundle = (
+      outcomeOverrides: Record<string, unknown>,
+    ): SrLiveFinanceEvidenceBundle => {
+      const b = buildSyntheticBundle();
+      b.scenarios[0]!.steps = [
+        {
+          name: "05_create_bind_card",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:00.500Z",
+          finishedAt: "2026-12-13T00:00:00.600Z",
+          outcome: {
+            controllerEndpoint: "POST /api/passenger-app/payment-methods",
+            httpStatus: 201,
+            status: "completed",
+            operationKey_present: true,
+            db_bind_journal_outcome: "completed",
+            db_psp_tokens_count_before_3ds: 1,
+            ...outcomeOverrides,
+          },
+          error: null,
+        },
+      ];
+      return b;
+    };
+
+    it("rejects mismatched 05 status, db_bind_journal_outcome, and db_psp_tokens_count_before_3ds without calls while preserving consistent completed/1 and action_required/0", () => {
+      for (const badOutcome of [
+        { db_bind_journal_outcome: "action_required" },
+        { status: "action_required" },
+        { db_psp_tokens_count_before_3ds: 0 },
+        {
+          status: "action_required",
+          db_bind_journal_outcome: "action_required",
+        },
+      ]) {
+        const rep = evaluateSrLiveFinanceEvidence(
+          makeStep05Bundle(badOutcome),
+          {
+            expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+          },
+        );
+        expect(rep.offlineCorrelationPassed).toBe(false);
+        expect(rep.liveAcceptancePassed).toBe(false);
+        expect(rep.rejectionCodes).toContain("pax_source_step_mismatch");
+      }
+
+      const okDirect = evaluateSrLiveFinanceEvidence(makeStep05Bundle({}), {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(okDirect.offlineCorrelationPassed).toBe(true);
+      expect(okDirect.liveAcceptancePassed).toBe(false);
+
+      const okActionRequired = evaluateSrLiveFinanceEvidence(
+        makeStep05Bundle({
+          status: "action_required",
+          db_bind_journal_outcome: "action_required",
+          db_psp_tokens_count_before_3ds: 0,
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(okActionRequired.offlineCorrelationPassed).toBe(true);
+      expect(okActionRequired.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("CO. Round-16 Finding 6 — Explicit null orderResultMethod / interceptedMethod on passed 06 and browser callback", () => {
+    it("rejects explicit null method on passed 06_three_d_verification and browser callbackDelivery while preserving POST/POST, GET/GET, and omitted fields", () => {
+      const makeMethodBundle = (
+        orderResultMethod: unknown,
+        interceptedMethod: unknown,
+        extra?: {
+          interceptedPath?: unknown;
+          threeDPerformed?: boolean;
+        },
+      ): SrLiveFinanceEvidenceBundle => {
+        const b = buildSyntheticBundle();
+        const rawCb = b.scenarios[0]!.callbackDelivery as unknown as Record<
+          string,
+          unknown
+        >;
+        if (interceptedMethod !== undefined) {
+          rawCb.interceptedMethod = interceptedMethod;
+        }
+        if (extra && Object.hasOwn(extra, "interceptedPath")) {
+          rawCb.interceptedPath = extra.interceptedPath;
+        }
+        if (extra && extra.threeDPerformed !== undefined) {
+          b.scenarios[0]!.acceptance = {
+            three_d_performed: extra.threeDPerformed,
+          };
+        }
+        const stepOutcome: Record<string, unknown> = {
+          controllerEndpoint:
+            "POST /api/passenger-app/payment-methods/ecpay/order-result",
+          controllerHttpStatus: 200,
+          bindStatus: "completed",
+        };
+        if (orderResultMethod !== undefined) {
+          stepOutcome.orderResultMethod = orderResultMethod;
+        }
+        b.scenarios[0]!.steps = [
+          {
+            name: "06_three_d_verification",
+            status: "passed",
+            startedAt: "2026-12-13T00:00:00.000Z",
+            finishedAt: "2026-12-13T00:00:01.000Z",
+            outcome: stepOutcome,
+            error: null,
+          },
+        ];
+        return b;
+      };
+
+      for (const bad of [
+        makeMethodBundle(null, null),
+        makeMethodBundle(null, null, {
+          interceptedPath:
+            "/api/passenger-app/payment-methods/ecpay/order-result",
+          threeDPerformed: true,
+        }),
+        makeMethodBundle(null, undefined),
+        makeMethodBundle(undefined, null),
+      ]) {
+        const rep = evaluateSrLiveFinanceEvidence(bad, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(rep.offlineCorrelationPassed).toBe(false);
+        expect(rep.liveAcceptancePassed).toBe(false);
+        expect(rep.rejectionCodes).toContain(
+          "callback_controller_verification_failed",
+        );
+      }
+
+      for (const good of [
+        makeMethodBundle("POST", "POST"),
+        makeMethodBundle("GET", "GET"),
+        makeMethodBundle(undefined, undefined),
+      ]) {
+        const rep = evaluateSrLiveFinanceEvidence(good, {
           expectedCandidateSha: CURRENT_CANDIDATE_SHA,
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
