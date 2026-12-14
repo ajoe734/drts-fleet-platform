@@ -159,7 +159,7 @@ _ALLOWED_SIP_HEADERS_BY_METHOD = {
 _SIP_URI_RE = re.compile(
     r"^sip:([A-Za-z0-9._-]+)@([0-9.]+):([0-9]+)(;transport=udp)?$"
 )
-_UNSAFE_PATH_CHARS_RE = re.compile(r'[\x00-\x1f\x7f,"\';<>]')
+_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9/._+-]+$")
 _CLEANUP_COMMON_HEAD = (
     "stop tcpdump capture on lo and verify 0 kernel drops",
 )
@@ -167,6 +167,10 @@ _CLEANUP_COMMON_TAIL = (
     "verify Asterisk ARI channel, bridge, and ExternalMedia cleanup",
     "remove any per-run tc-netem qdisc if fault injection was applied",
     "archive hashes and remove or retain private run directory per runner policy",
+)
+BARESIP_NETWORK_ISOLATION_PREMISE = (
+    "Requires an isolated network namespace with only loopback (lo) up: "
+    "baresip v4.14.0 binds RTP/RTCP ports 16000-16001 on wildcard interfaces (src/stream.c)."
 )
 
 
@@ -257,12 +261,20 @@ def validate_sip_uri(
 
 
 def _validate_safe_path_string(path: Path) -> str:
-    """Reject path characters that would break SIPp or baresip argument parsing."""
+    """Restrict paths to characters read verbatim by both SIPp 3.8.0 and baresip 4.14.0."""
     text = str(path)
     require(bool(text), "path must be non-empty")
+    _validate_no_whitespace(text, "path")
     require(
-        _UNSAFE_PATH_CHARS_RE.search(text) is None,
-        f"path contains unsafe delimiter or control characters: {text}",
+        ".." not in PurePosixPath(text).parts,
+        f"path must not contain '..' traversal segments: {text}",
+    )
+    require(
+        _SAFE_PATH_RE.fullmatch(text) is not None,
+        (
+            "path contains unsafe delimiter, SIPp/XML/baresip metacharacters, "
+            f"or control characters: {text}"
+        ),
     )
     return text
 
@@ -305,16 +317,19 @@ def _validate_baresip_module_path(raw: Any) -> str:
     require(bool(text), "baresip config missing module_path")
     _validate_no_whitespace(text, "baresip module_path")
     require(
-        _UNSAFE_PATH_CHARS_RE.search(text) is None,
-        f"baresip module_path contains unsafe delimiter or control characters: {text}",
-    )
-    require(
         text.startswith("/"),
         f"baresip module_path must be an absolute directory path (not relative '.'): {text}",
     )
     require(
         ".." not in PurePosixPath(text).parts,
         f"baresip module_path must not contain '..' traversal segments: {text}",
+    )
+    require(
+        _SAFE_PATH_RE.fullmatch(text) is not None,
+        (
+            "baresip module_path contains unsafe delimiter, SIPp/XML/baresip metacharacters, "
+            f"or control characters: {text}"
+        ),
     )
     _validate_baresip_dir_path_len(text, "baresip module_path")
     return text
@@ -555,6 +570,7 @@ def _render_baresip_files(
     config_text = "\n".join([
         f"# Isolated loopback baresip {BARESIP_VERSION} comparison configuration (offline-generated).",
         "# Single call (call_max_calls 1), UDP-only SIP transport, registration disabled (regint=0).",
+        "# Requires an isolated loopback-only network namespace (only lo up): baresip RTP binds wildcard (src/stream.c).",
         "# Dynamic barge-in and netem fault injection are not_run.",
         "# Scheduled /ausrc switching MUST NOT be counted as return-triggered interruption.",
         f"# Official spike driver remains caller.py (PJSUA2 {PJSUA2_VERSION}).",
@@ -562,7 +578,7 @@ def _render_baresip_files(
         f"sip_listen {target.host}:{target.caller_sip_port}",
         "sip_transports udp",
         "sip_trans_def udp",
-        "net_interface lo",
+        f"net_interface {target.host}",
         "call_local_timeout 15",
         f"call_max_calls {target.max_calls}",
         f"audio_source aufile,{first_safe}",
@@ -629,6 +645,66 @@ def _check_wav_segment(wav_path: Path, expected_hz: int, forbidden_hz: int, labe
     require(count_tone(pcm, forbidden_hz) == 0, f"{label} WAV contains unexpected {forbidden_hz} Hz frames")
 
 
+def _check_ulaw_matches_wav(ulaw_path: Path, wav_path: Path, label: str) -> None:
+    """Verify a SIPp raw mu-law segment is byte-identical to pcm_to_ulaw(read_wav(wav))."""
+    expected_ulaw = pcm_to_ulaw(read_wav(wav_path))
+    actual_ulaw = ulaw_path.read_bytes()
+    require(
+        actual_ulaw == expected_ulaw,
+        f"{label} ulaw bytes do not match pcm_to_ulaw(read_wav({wav_path.name}))",
+    )
+
+
+def _extract_send_cdata_blocks(raw_xml: str) -> list[str]:
+    """Extract the strict single <![CDATA[...]]> payload from each <send> in SIPp XML."""
+    blocks: list[str] = []
+    pos = 0
+    length = len(raw_xml)
+    while pos < length:
+        if raw_xml.startswith("<!--", pos):
+            end_comment = raw_xml.find("-->", pos + 4)
+            require(end_comment != -1, "unterminated XML comment in SIPp scenario")
+            pos = end_comment + 3
+            continue
+        if raw_xml.startswith("<![CDATA[", pos):
+            end_cdata = raw_xml.find("]]>", pos + 9)
+            require(end_cdata != -1, "unterminated CDATA block in SIPp scenario")
+            pos = end_cdata + 3
+            continue
+        if raw_xml.startswith("<send", pos) and (
+            pos + 5 == length or raw_xml[pos + 5] in " \t\r\n>/"
+        ):
+            gt = raw_xml.find(">", pos + 5)
+            require(gt != -1, "unterminated <send> start tag in SIPp XML")
+            require(
+                not raw_xml[pos + 5 : gt].rstrip().endswith("/"),
+                "<send> element must enclose SIP message in a single <![CDATA[...]]> block",
+            )
+            cursor = gt + 1
+            while cursor < length and raw_xml[cursor] in " \t\r\n":
+                cursor += 1
+            require(
+                raw_xml.startswith("<![CDATA[", cursor),
+                "<send> element must enclose SIP message in a single <![CDATA[...]]> block",
+            )
+            cdata_start = cursor + 9
+            cdata_end = raw_xml.find("]]>", cdata_start)
+            require(cdata_end != -1, "unterminated <![CDATA[...]]> block in <send>")
+            payload = raw_xml[cdata_start:cdata_end]
+            after = cdata_end + 3
+            while after < length and raw_xml[after] in " \t\r\n":
+                after += 1
+            require(
+                raw_xml.startswith("</send>", after),
+                "<send> element must contain strictly one <![CDATA[...]]> block and no extra text or elements",
+            )
+            blocks.append(payload)
+            pos = after + len("</send>")
+            continue
+        pos += 1
+    return blocks
+
+
 def _parse_sip_message_block(raw_text: str) -> tuple[str, dict[str, str], list[str]]:
     """Parse raw SIP header lines and SDP body lines from a SIPp CDATA block."""
     lines = [line.rstrip("\r") for line in raw_text.strip("\r\n").split("\n")]
@@ -670,6 +746,13 @@ def _validate_sipp_sdp(sdp_lines: list[str]) -> None:
     rtpmap_lines = [line for line in sdp_lines if line.startswith("a=rtpmap:")]
     require(len(origin_lines) == 1 and origin_lines[0].endswith(f"IN IP4 {LOOPBACK_HOST}"),
             "SDP origin must stay on loopback 127.0.0.1")
+    require(
+        re.fullmatch(
+            rf"o={re.escape(CALLER_USER)} [0-9]+ [0-9]+ IN IP4 {re.escape(LOOPBACK_HOST)}",
+            origin_lines[0],
+        ) is not None,
+        f"unexpected SDP origin line in SIPp INVITE: {origin_lines[0]!r}",
+    )
     require(conn_lines == [f"c=IN IP4 {LOOPBACK_HOST}"], "SDP connection must stay on loopback 127.0.0.1")
     require(media_lines == [f"m=audio [media_port] RTP/AVP {PCMU_PAYLOAD_TYPE}"],
             "SDP media line must offer only PCMU (PT 0) audio")
@@ -681,15 +764,33 @@ def _validate_sipp_sdp(sdp_lines: list[str]) -> None:
         if line.startswith("o="):
             continue
         require(line in expected_fixed, f"unexpected SDP line in SIPp INVITE: {line!r}")
+    require(len(sdp_lines) == len(set(sdp_lines)), "INVITE SDP contains duplicate lines")
+    non_origin = {line for line in sdp_lines if not line.startswith("o=")}
+    missing_sdp = sorted(expected_fixed - non_origin)
+    require(not missing_sdp, f"INVITE SDP missing required line(s): {', '.join(missing_sdp)}")
     require(len(sdp_lines) == len(expected_fixed) + 1, "INVITE SDP contains duplicate or missing lines")
+    expected_order = [
+        "v=0",
+        origin_lines[0],
+        "s=-",
+        f"c=IN IP4 {LOOPBACK_HOST}",
+        "t=0 0",
+        f"m=audio [media_port] RTP/AVP {PCMU_PAYLOAD_TYPE}",
+        f"a=rtpmap:{PCMU_PAYLOAD_TYPE} {CODEC_NAME}/{RATE}",
+        f"a=ptime:{PTIME_MS}",
+        "a=sendrecv",
+    ]
+    require(sdp_lines == expected_order, "INVITE SDP lines must appear in canonical RFC 4566 order")
 
 
 def _validate_sipp_sip_headers(
     method: str,
     request_line: str,
     headers: dict[str, str],
-) -> int:
-    """Verify SIP request line, allowlisted loopback headers, and return integer CSeq."""
+    raw_cdata: str,
+    sdp_lines: list[str],
+) -> dict[str, Any]:
+    """Verify SIP request line, complete dialog headers, tags, Content-Length, and return CSeq/Call-ID info."""
     parts = request_line.split()
     require(len(parts) == 3 and parts[0] == method and parts[2] == "SIP/2.0",
             f"unexpected SIP request line for {method}: {request_line!r}")
@@ -698,25 +799,81 @@ def _validate_sipp_sip_headers(
     allowed_headers = _ALLOWED_SIP_HEADERS_BY_METHOD[method]
     for hdr_name in headers:
         require(hdr_name in allowed_headers, f"unexpected SIP header {hdr_name!r} in {method}")
+    missing_headers = sorted(allowed_headers - set(headers.keys()))
+    require(
+        not missing_headers,
+        f"missing required SIP header(s) in {method}: {', '.join(missing_headers)}",
+    )
 
-    via = headers.get("via", "")
+    via = headers["via"]
     require(via.startswith(f"SIP/2.0/UDP {LOOPBACK_HOST}:{CALLER_SIP_PORT};"),
             f"{method} Via must bind loopback UDP caller port {CALLER_SIP_PORT}")
-    from_hdr = headers.get("from", "")
-    to_hdr = headers.get("to", "")
-    contact_hdr = headers.get("contact", "")
+    require(
+        via == f"SIP/2.0/UDP {LOOPBACK_HOST}:{CALLER_SIP_PORT};branch=[branch]",
+        f"{method} Via must pin ;branch=[branch], got {via!r}",
+    )
+    from_hdr = headers["from"]
+    to_hdr = headers["to"]
+    contact_hdr = headers["contact"]
     require(from_hdr.startswith(f"<{CALLER_URI}>"), f"{method} From must use {CALLER_URI}")
+    require(
+        from_hdr == f"<{CALLER_URI}>;tag=[pid]SIPpTag00[call_number]",
+        f"{method} From tag must match [pid]SIPpTag00[call_number], got {from_hdr!r}",
+    )
     require(contact_hdr == f"<{CALLER_URI}>", f"{method} Contact must use {CALLER_URI}")
     require(to_hdr.startswith(f"<{TARGET_URI}>"), f"{method} To must use {TARGET_URI}")
+    if method == "INVITE":
+        require(to_hdr == f"<{TARGET_URI}>", f"INVITE To must not pre-set remote tag, got {to_hdr!r}")
+    else:
+        require(
+            to_hdr == f"<{TARGET_URI}>[peer_tag_param]",
+            f"{method} To must preserve [peer_tag_param] for in-dialog routing, got {to_hdr!r}",
+        )
+    call_id = headers["call-id"]
+    require(
+        call_id == "[call_id]",
+        f"{method} Call-ID must use [call_id] for same-dialog correlation, got {call_id!r}",
+    )
+    require(headers["max-forwards"] == "70", f"{method} Max-Forwards must be 70, got {headers['max-forwards']!r}")
 
-    cseq_parts = headers.get("cseq", "").split()
-    require(len(cseq_parts) == 2 and cseq_parts[1] == method, f"{method} CSeq mismatch: {headers.get('cseq')!r}")
+    cseq_parts = headers["cseq"].split()
+    require(len(cseq_parts) == 2 and cseq_parts[1] == method, f"{method} CSeq mismatch: {headers['cseq']!r}")
     try:
         seq = int(cseq_parts[0])
     except ValueError as error:
         raise ComparisonInputError(f"non-numeric {method} CSeq: {cseq_parts[0]!r}") from error
     require(seq >= 1, f"{method} CSeq must be >= 1")
-    return seq
+
+    if method == "INVITE":
+        require(
+            headers["subject"] == "drts-voice-sip-ua-spike-comparison",
+            f"INVITE Subject mismatch: {headers['subject']!r}",
+        )
+        require(
+            headers["content-type"] == "application/sdp",
+            f"INVITE Content-Type must be application/sdp, got {headers['content-type']!r}",
+        )
+        require(
+            headers["content-length"] == "[len]",
+            f"INVITE Content-Length must be [len] to match SDP body, got {headers['content-length']!r}",
+        )
+    else:
+        require(
+            headers["content-length"] == "0",
+            f"{method} Content-Length must be 0, got {headers['content-length']!r}",
+        )
+        require(not sdp_lines, f"{method} must not carry a message body")
+        require(
+            raw_cdata.replace("\r\n", "\n").endswith("\n\n"),
+            f"{method} SIP block must end with a blank header-terminating line",
+        )
+    return {
+        "method": method,
+        "seq": seq,
+        "call_id": call_id,
+        "from": from_hdr,
+        "to": to_hdr,
+    }
 
 
 def _validate_bool_attr(elem: ET.Element, attr: str, tag: str) -> None:
@@ -744,7 +901,15 @@ def parse_and_validate_sipp_xml(
     if "name" in root.attrib:
         require(bool(root.attrib["name"].strip()), "<scenario name> must be non-empty")
 
+    cdata_blocks = _extract_send_cdata_blocks(raw_xml)
+    send_count = sum(1 for child in root if child.tag == "send")
+    require(
+        len(cdata_blocks) == send_count,
+        f"expected {send_count} <send> CDATA blocks in SIPp XML, found {len(cdata_blocks)}",
+    )
+
     events: list[tuple[str, Any]] = []
+    send_idx = 0
     for child in root:
         if child.tag == "send":
             require(len(child) == 0, "<send> must not contain nested elements or actions")
@@ -756,14 +921,20 @@ def parse_and_validate_sipp_xml(
                 except ValueError as error:
                     raise ComparisonInputError(f"invalid <send retrans>: {child.attrib['retrans']!r}") from error
                 require(retrans_ms > 0, "<send retrans> must be positive")
+            raw_cdata = cdata_blocks[send_idx]
+            send_idx += 1
+            require(
+                raw_cdata.replace("\r\n", "\n") == (child.text or ""),
+                "<send> CDATA payload mismatch",
+            )
             request_line, headers, sdp_lines = _parse_sip_message_block(child.text or "")
             method = request_line.split()[0]
             require(method != "REGISTER", "SIPp scenario must not send REGISTER")
             require(method in {"INVITE", "ACK", "BYE"}, f"unexpected SIP method in SIPp scenario: {method}")
-            seq = _validate_sipp_sip_headers(method, request_line, headers)
+            send_info = _validate_sipp_sip_headers(method, request_line, headers, raw_cdata, sdp_lines)
             if method == "INVITE":
                 _validate_sipp_sdp(sdp_lines)
-            events.append(("send", (method, seq)))
+            events.append(("send", send_info))
         elif child.tag == "recv":
             require(len(child) == 0, "<recv> must not contain nested elements or actions")
             require(
@@ -815,20 +986,31 @@ def parse_and_validate_sipp_xml(
     dialog_seq = [(kind, val) for kind, val in events if kind in {"send", "recv"}]
     require(
         len(dialog_seq) == 5
-        and dialog_seq[0][0] == "send" and dialog_seq[0][1][0] == "INVITE"
+        and dialog_seq[0][0] == "send" and dialog_seq[0][1]["method"] == "INVITE"
         and dialog_seq[1] == ("recv", "200")
-        and dialog_seq[2][0] == "send" and dialog_seq[2][1][0] == "ACK"
-        and dialog_seq[3][0] == "send" and dialog_seq[3][1][0] == "BYE"
+        and dialog_seq[2][0] == "send" and dialog_seq[2][1]["method"] == "ACK"
+        and dialog_seq[3][0] == "send" and dialog_seq[3][1]["method"] == "BYE"
         and dialog_seq[4] == ("recv", "200"),
         "SIPp scenario must execute INVITE -> 200 -> ACK -> media -> BYE -> 200",
     )
-    invite_seq = dialog_seq[0][1][1]
-    ack_seq = dialog_seq[2][1][1]
-    bye_seq = dialog_seq[3][1][1]
+    invite_info = dialog_seq[0][1]
+    ack_info = dialog_seq[2][1]
+    bye_info = dialog_seq[3][1]
+    require(
+        {invite_info["call_id"], ack_info["call_id"], bye_info["call_id"]} == {"[call_id]"},
+        "SIPp dialog Call-ID mismatch",
+    )
+    require(
+        len({invite_info["from"], ack_info["from"], bye_info["from"]}) == 1,
+        "SIPp dialog From tag mismatch",
+    )
+    invite_seq = invite_info["seq"]
+    ack_seq = ack_info["seq"]
+    bye_seq = bye_info["seq"]
     require(ack_seq == invite_seq and bye_seq > invite_seq, "SIPp CSeq ordering mismatch")
 
-    ack_idx = next(idx for idx, item in enumerate(events) if item[0] == "send" and item[1][0] == "ACK")
-    bye_idx = next(idx for idx, item in enumerate(events) if item[0] == "send" and item[1][0] == "BYE")
+    ack_idx = next(idx for idx, item in enumerate(events) if item[0] == "send" and item[1]["method"] == "ACK")
+    bye_idx = next(idx for idx, item in enumerate(events) if item[0] == "send" and item[1]["method"] == "BYE")
     outside_media = [
         item for idx, item in enumerate(events)
         if item[0] in {"rtp_stream", "pause"} and not (ack_idx < idx < bye_idx)
@@ -861,6 +1043,8 @@ def parse_and_validate_sipp_xml(
         require(payload_type == str(PCMU_PAYLOAD_TYPE),
                 f"SIPp {seg_label} rtp_stream payload type must be 0 (PCMU), got {payload_type!r}")
         ulaw_path = Path(raw_path)
+        require(ulaw_path.is_absolute(), f"SIPp {seg_label} rtp_stream path must be absolute: {raw_path!r}")
+        _validate_safe_path_string(ulaw_path)
         segment_durations_ms.append(_check_ulaw_segment(ulaw_path, expected_hz, forbidden_hz, seg_label))
         if expected_path is not None:
             require(ulaw_path.resolve() == expected_path.resolve(),
@@ -885,12 +1069,22 @@ def parse_and_validate_sipp_xml(
         ),
     )
 
+    canonical_xml = _render_sipp_xml(parsed_streams[0], parsed_streams[1], ComparisonTarget())
+    require(
+        raw_xml == canonical_xml,
+        "SIPp XML deviates from canonical isolated SIPp 3.8.0 scenario format",
+    )
+
     return {
         "target_uri": TARGET_URI,
         "caller_uri": CALLER_URI,
         "codec": CODEC_NAME,
         "payload_type": PCMU_PAYLOAD_TYPE,
         "dialog": ["INVITE", "200", "ACK", "BYE", "200"],
+        "dialog_requests": [
+            {"method": info["method"], "cseq": info["seq"], "call_id": info["call_id"]}
+            for info in (invite_info, ack_info, bye_info)
+        ],
         "first_ulaw": str(parsed_streams[0]),
         "interrupt_ulaw": str(parsed_streams[1]),
         "pause_ms_total": between_ms + after_ms,
@@ -983,7 +1177,13 @@ def parse_and_validate_baresip_config(
             "baresip sip_listen must stay on 127.0.0.1:15061")
     require(settings.get("sip_transports") == "udp", "baresip sip_transports must be udp")
     require(settings.get("sip_trans_def") == "udp", "baresip sip_trans_def must be udp")
-    require(settings.get("net_interface") == "lo", "baresip net_interface must be lo")
+    require(
+        settings.get("net_interface") == LOOPBACK_HOST,
+        (
+            f"baresip net_interface must be explicit loopback IP {LOOPBACK_HOST} "
+            "(interface name 'lo' is excluded by baresip net_ifaddr_filter/sa_is_loopback)"
+        ),
+    )
     require(settings.get("call_max_calls") == str(MAX_CALLS),
             "baresip call_max_calls must be 1")
     require(settings.get("rtp_ports") == f"{CALLER_RTP_PORT}-{CALLER_RTCP_PORT}",
@@ -1087,6 +1287,7 @@ def parse_and_validate_baresip_config(
 
     return {
         "sip_listen": settings["sip_listen"],
+        "net_interface": settings["net_interface"],
         "sip_transports": settings["sip_transports"],
         "rtp_ports": settings["rtp_ports"],
         "module_path": module_path,
@@ -1111,7 +1312,8 @@ def _expected_cleanup_list(ua: str) -> list[str]:
     elif ua == "baresip":
         ua_socket_step = (
             f"terminate baresip process and confirm no lingering UDP sockets on "
-            f"{LOOPBACK_HOST}:{CALLER_SIP_PORT}/{CALLER_RTP_PORT}-{CALLER_RTCP_PORT}"
+            f"{LOOPBACK_HOST}:{CALLER_SIP_PORT} or loopback/wildcard (0.0.0.0/::) "
+            f"RTP/RTCP ports {CALLER_RTP_PORT}-{CALLER_RTCP_PORT}"
         )
     else:
         raise ComparisonInputError(f"unexpected UA key for cleanup list: {ua!r}")
@@ -1335,6 +1537,7 @@ def _validate_manifest(manifest: Any, root: Path) -> dict[str, Path]:
             "module_path",
             "modules",
             "module_apps",
+            "network_isolation_premise",
             "return_triggered_interruption",
             "scheduled_playback_only",
             "dynamic_barge_in_status",
@@ -1343,6 +1546,10 @@ def _validate_manifest(manifest: Any, root: Path) -> dict[str, Path]:
             "cleanup",
         },
         "baresip manifest section keys mismatch",
+    )
+    require(
+        baresip_section.get("network_isolation_premise") == BARESIP_NETWORK_ISOLATION_PREMISE,
+        "baresip network_isolation_premise mismatch",
     )
     baresip_dir = root / "baresip"
     require(baresip_section.get("command") == ["baresip", "-f", str(baresip_dir)],
@@ -1372,6 +1579,7 @@ def _validate_manifest(manifest: Any, root: Path) -> dict[str, Path]:
 def validate_comparison_bundle(output_dir: Path) -> dict[str, Any]:
     """Validate an offline-generated comparison bundle and both UA configuration sets."""
     root = _ensure_private_dir(Path(output_dir), "comparison output").resolve()
+    _validate_safe_path_string(root)
     for rel_dir, label in (
         ("audio", "comparison audio"),
         ("sipp", "comparison sipp"),
@@ -1397,6 +1605,8 @@ def validate_comparison_bundle(output_dir: Path) -> dict[str, Any]:
         expected_first_ulaw=resolved_files["first_ulaw"],
         expected_interrupt_ulaw=resolved_files["interrupt_ulaw"],
     )
+    _check_ulaw_matches_wav(resolved_files["first_ulaw"], resolved_files["first_wav"], "first")
+    _check_ulaw_matches_wav(resolved_files["interrupt_ulaw"], resolved_files["interrupt_wav"], "interrupt")
     baresip_report = parse_and_validate_baresip_config(
         root / "baresip",
         expected_first_wav=resolved_files["first_wav"],
@@ -1459,6 +1669,7 @@ def generate_comparison_inputs(
     mod_path_safe = _validate_baresip_module_path(baresip_module_path)
     raw_root = Path(output_dir)
     require(not (raw_root.exists() or raw_root.is_symlink()), f"refusing to overwrite existing output path: {raw_root}")
+    require(raw_root.name not in {"", ".", ".."}, f"invalid output directory name: {raw_root}")
     require(raw_root.parent.exists() and raw_root.parent.is_dir(),
             f"parent directory does not exist: {raw_root.parent}")
     root = raw_root.parent.resolve() / raw_root.name
@@ -1466,10 +1677,18 @@ def generate_comparison_inputs(
 
     # Pre-validate final child paths before creating any directory so invalid or over-limit
     # output directories never leave partial state on disk.
-    first_wav = root / "audio" / "caller-first.wav"
-    interrupt_wav = root / "audio" / "caller-interrupt.wav"
+    audio_dir = root / "audio"
+    first_wav = audio_dir / "caller-first.wav"
+    interrupt_wav = audio_dir / "caller-interrupt.wav"
+    sipp_dir = root / "sipp"
+    first_ulaw = sipp_dir / "caller-first.ulaw"
+    interrupt_ulaw = sipp_dir / "caller-interrupt.ulaw"
+    sipp_xml = sipp_dir / "uac-media-spike.xml"
+    sipp_log = sipp_dir / "sipp-messages.log"
     baresip_dir = root / "baresip"
     baresip_capture_dir = baresip_dir / "capture"
+    for path in (audio_dir, sipp_dir, first_ulaw, interrupt_ulaw, sipp_xml, sipp_log, baresip_dir):
+        _validate_safe_path_string(path)
     _validate_baresip_audio_dev_path(first_wav, "baresip audio_source")
     _validate_baresip_audio_dev_path(interrupt_wav, "baresip control /ausrc")
     _validate_baresip_dir_path_len(
@@ -1479,8 +1698,8 @@ def generate_comparison_inputs(
     _validate_baresip_audio_dev_path(baresip_capture_dir / "ua-return.wav", "baresip audio_player")
 
     _mkdir_private(root)
-    audio_dir = _mkdir_private(root / "audio")
-    sipp_dir = _mkdir_private(root / "sipp")
+    _mkdir_private(audio_dir)
+    _mkdir_private(sipp_dir)
     _mkdir_private(baresip_dir)
     _mkdir_private(baresip_capture_dir)
 
@@ -1488,12 +1707,9 @@ def generate_comparison_inputs(
     os.chmod(first_wav, 0o600)
     os.chmod(interrupt_wav, 0o600)
 
-    first_ulaw = sipp_dir / "caller-first.ulaw"
-    interrupt_ulaw = sipp_dir / "caller-interrupt.ulaw"
     _write_private_bytes(first_ulaw, pcm_to_ulaw(read_wav(first_wav)))
     _write_private_bytes(interrupt_ulaw, pcm_to_ulaw(read_wav(interrupt_wav)))
 
-    sipp_xml = sipp_dir / "uac-media-spike.xml"
     _write_private_text(sipp_xml, _render_sipp_xml(first_ulaw, interrupt_ulaw, target))
 
     baresip_texts = _render_baresip_files(
@@ -1554,6 +1770,7 @@ def generate_comparison_inputs(
             "module_path": mod_path_safe,
             "modules": list(REQUIRED_BARESIP_MODULES),
             "module_apps": list(REQUIRED_BARESIP_APP_MODULES),
+            "network_isolation_premise": BARESIP_NETWORK_ISOLATION_PREMISE,
             "return_triggered_interruption": False,
             "scheduled_playback_only": True,
             "dynamic_barge_in_status": "not_run",
