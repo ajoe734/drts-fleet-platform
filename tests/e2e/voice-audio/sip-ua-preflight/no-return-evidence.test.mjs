@@ -43,7 +43,8 @@ function pcm(frame) {
 }
 
 function wav(...frames) {
-  const bytes = Buffer.alloc(44 + frames.length * 320);
+  const samples = frames.flatMap(pcm);
+  const bytes = Buffer.alloc(44 + samples.length * 2);
   bytes.write("RIFF");
   bytes.writeUInt32LE(bytes.length - 8, 4);
   bytes.write("WAVEfmt ", 8);
@@ -56,9 +57,7 @@ function wav(...frames) {
   bytes.writeUInt16LE(16, 34);
   bytes.write("data", 36);
   bytes.writeUInt32LE(bytes.length - 44, 40);
-  frames
-    .flatMap(pcm)
-    .forEach((sample, i) => bytes.writeInt16LE(sample, 44 + i * 2));
+  samples.forEach((sample, i) => bytes.writeInt16LE(sample, 44 + i * 2));
   return bytes;
 }
 
@@ -717,6 +716,102 @@ for (const hz of [700, 950]) {
     capture(trace());
     write(ingress, wav(...Array(6).fill(450), frame));
     expectRejected(invoke, /second caller WAV|return marker/);
+  });
+}
+
+// #3850 collect_media receives whole PCMU frames, but the 30-frame clip
+// need not start on a packet boundary. Mix before encoding and derive the
+// synthetic peer's WAV from the wire bytes, including both partial frames.
+function shiftedClip(fx, side, offset, markerFrame, hz = 700) {
+  const data = Array(350 * 160).fill(0);
+  const clip = tone(450);
+  for (let i = 0; i < 30 * 160; i++) data[offset + i] = clip[i % 160];
+  if (markerFrame !== undefined) {
+    tone(hz).forEach((value, i) => {
+      // Python round(y / 10) rounds ties to the even integer.
+      const scaled = value / 10;
+      data[markerFrame * 160 + i] +=
+        Math.abs(scaled % 1) === 0.5
+          ? 2 * Math.round(scaled / 2)
+          : Math.round(scaled);
+    });
+  }
+  const wire = payload(data);
+  if (side !== "ingress") {
+    const rows = trace();
+    for (let i = 0; i < 350; i++)
+      wire.copy(rows[4 + i], 70, i * 160, (i + 1) * 160);
+    fx.capture(rows);
+  }
+  if (side !== "caller RTP") {
+    const decoded = Array.from(wire, (byte) => {
+      const exponent = 7 - ((byte >> 4) & 7);
+      const magnitude = (132 + 8 * (15 - (byte & 15))) * 2 ** exponent - 132;
+      return byte >= 128 ? magnitude : -magnitude;
+    });
+    fx.write(ingress, wav(decoded));
+  }
+}
+
+for (const side of ["caller RTP", "ingress", "both"]) {
+  test(`accepts a clean 48-sample offset on ${side} with matching hashes`, (t) => {
+    const fx = fixture(t);
+    shiftedClip(fx, side, 48);
+    if (side !== "caller RTP")
+      assert.equal(
+        fx.run.file_sha256[ingress],
+        "d0545d9f589b0ffffc652b1699156c83ac26f2769f32c1517bb63443345b0bd1",
+      );
+    const result = fx.invoke();
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.ingress_first_markers, side === "caller RTP" ? 6 : 29);
+    assert.equal(
+      report.trace.caller_to_pbx.first,
+      side === "ingress" ? 30 : 29,
+    );
+  });
+
+  test(`rejects 700 Hz at the trailing edge of a 21-sample offset on ${side}`, (t) => {
+    const fx = fixture(t);
+    shiftedClip(fx, side, 21, 30);
+    if (side !== "caller RTP")
+      assert.equal(
+        fx.run.file_sha256[ingress],
+        "8fadcfd539cd83a33ec9a664eb6c206ccce052159af1858cf41f97aabfb3dfac",
+      );
+    expectRejected(fx.invoke, /second caller WAV/);
+  });
+}
+
+test("keeps clean first-marker counts across sample offsets and a whole frame of silence", (t) => {
+  const fx = fixture(t);
+  for (const [offset, expected] of [
+    [0, 30],
+    [16, 30],
+    [21, 30],
+    [80, 29],
+    [160, 30],
+  ]) {
+    shiftedClip(fx, "both", offset);
+    const report = fx.check();
+    assert.equal(report.ingress_first_markers, expected);
+    assert.equal(report.trace.caller_to_pbx.first, expected);
+  }
+});
+
+for (const side of ["caller RTP", "ingress"]) {
+  test(`checks both edges and adjacent frames for single-frame overlays on ${side}`, (t) => {
+    const fx = fixture(t);
+    for (const hz of [700, 950]) {
+      for (const frame of [0, 29, 30, 31]) {
+        shiftedClip(fx, side, 21, frame, hz);
+        assert.throws(
+          fx.check,
+          hz === 700 ? /second caller WAV/ : /return marker/,
+        );
+      }
+    }
   });
 }
 
