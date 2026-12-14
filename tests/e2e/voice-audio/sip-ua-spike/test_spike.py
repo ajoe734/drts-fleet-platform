@@ -736,6 +736,45 @@ class TraceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "caller segments out of order"):
                     validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
 
+    def test_return_audio_before_any_caller_audio_is_rejected_regardless_of_mode(self):
+        # The return leg's first marker (.06s) arrives before the caller's first segment
+        # even starts (.10s): the shared pbx_peer.py collect_media only replies after
+        # receiving the caller's first segment, so this is physically impossible for either
+        # a return-triggered (PJSUA2) or a scheduled-playback (SIPp/baresip) caller.
+        rows = self._late_return_trace(0.06, 55)
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                with self.assertRaisesRegex(ValueError, "before any caller audio"):
+                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+
+    def test_timed_mode_rejects_overlap_counted_through_an_actual_silence_gap(self):
+        # The caller's interruption tone plays .70-.80s, falls silent, then resumes
+        # 1.18-1.28s; the return leg (.90-1.08s) only arrives during that silent gap, so
+        # there is zero actual simultaneous tone overlap even though .90-1.08 falls between
+        # the interruption's first (.70s) and last (1.28s) marker.
+        rows = [row for row in self._late_return_trace(0.74) if row["sip.Call-ID"]]
+        rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 6 + [0] * 18 + [INTERRUPT_HZ] * 6)
+        rows += stream(0.90, 16012, 16000, [RETURN_HZ] * 10)
+        rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+        with self.assertRaisesRegex(ValueError, "no sustained duplex"):
+            validate_trace(rows, CALL_ID, require_return_triggered=False)
+
+    def test_strict_mode_also_rejects_overlap_counted_through_an_actual_silence_gap(self):
+        # Same silent interruption gap (.80-1.18s) as above, but the return leg now spans
+        # both before (.22-.40s) and during (.90-1.08s) the gap. The pre-fix ``interrupt[0]
+        # < timestamp < interrupt[-1]`` window (.70, 1.28) wrongly counted the .90-1.08
+        # packets as overlap for both the strict (PJSUA2) and timed ordering paths, even
+        # though the caller was not actually sounding the interruption tone during that
+        # window.
+        rows = [row for row in self._late_return_trace(0.74) if row["sip.Call-ID"]]
+        rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 6 + [0] * 18 + [INTERRUPT_HZ] * 6)
+        rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 10 + [0] * 24 + [RETURN_HZ] * 10)
+        rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                with self.assertRaisesRegex(ValueError, "no sustained duplex"):
+                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+
     def test_wire_evidence_also_requires_pbx_ingress_wav(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory)
@@ -2612,6 +2651,81 @@ class ComparisonResultsTests(unittest.TestCase):
             self.assertGreaterEqual(baresip_section["trace"]["overlapping_return_packets"], 6)
             self.assertEqual(baresip_section["dynamic_barge_in_status"], "not_run")
             self.assertEqual(baresip_section["fault_injection_status"], "not_run")
+
+    def test_early_return_before_caller_audio_is_rejected_for_either_ua(self):
+        # Shared verify_capture.validate_trace fix (R5-F1): the return leg's first marker
+        # (.06s) arrives before the caller's own first segment starts (.10s); this is
+        # physically impossible and must be rejected for both UAs' timed comparison path,
+        # not just the PJSUA2-strict path.
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            rows = TraceTests()._late_return_trace(0.06, 55)
+            baresip_rows = [
+                row | {"sip.Call-ID": BARESIP_DIALOG_ID} if row["sip.Call-ID"] else row for row in rows
+            ]
+            for label, kwargs in (("sipp", {"sipp_rows": rows}), ("baresip", {"baresip_rows": baresip_rows})):
+                with self.subTest(ua=label):
+                    captures = self._captures(directory, manifest, **kwargs)
+                    with self.assertRaisesRegex(EvidenceError, "before any caller audio"):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_overlap_counted_through_an_actual_silence_gap_is_rejected(self):
+        # Shared verify_capture.validate_trace fix (R5-F2): the caller's interruption tone
+        # plays .70-.80s, falls silent, then resumes 1.18-1.28s; the return leg (.90-1.08s)
+        # only arrives during that silent gap, so there is zero actual duplex overlap even
+        # though the timed comparison path previously counted it via the interruption's
+        # first/last marker span.
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            rows = [row for row in TraceTests()._late_return_trace(0.74) if row["sip.Call-ID"]]
+            rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 6 + [0] * 18 + [INTERRUPT_HZ] * 6)
+            rows += stream(0.90, 16012, 16000, [RETURN_HZ] * 10)
+            rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+            captures = self._captures(directory, manifest, sipp_rows=rows)
+            with self.assertRaisesRegex(EvidenceError, "no sustained duplex"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_manifest_identity_and_runtime_status_tampering_is_rejected(self):
+        # R5-F3: _load_manifest previously never re-checked the manifest's own
+        # evidence_class/runtime_status/cleanup/network_isolation_premise, nor rejected an
+        # undefined field added at the top level or inside a UA section. Each mutation
+        # below is independently confirmed as a genuine comparison-manifest.json contract
+        # violation by the existing pre-run validator before checking compare_results.
+        mutations = {
+            "evidence_class_flipped_to_pjsua2_spike": lambda data: data.__setitem__(
+                "evidence_class", "sip_pbx_media_spike",
+            ),
+            "top_level_runtime_status_flipped_to_passed": lambda data: data.__setitem__(
+                "runtime_status", "passed",
+            ),
+            "sipp_runtime_status_flipped_to_passed": lambda data: data["sipp"].__setitem__(
+                "runtime_status", "passed",
+            ),
+            "baresip_runtime_status_flipped_to_passed": lambda data: data["baresip"].__setitem__(
+                "runtime_status", "passed",
+            ),
+            "sipp_cleanup_cleared": lambda data: data["sipp"].__setitem__("cleanup", []),
+            "baresip_cleanup_cleared": lambda data: data["baresip"].__setitem__("cleanup", []),
+            "baresip_network_isolation_premise_nulled": lambda data: data["baresip"].__setitem__(
+                "network_isolation_premise", None,
+            ),
+            "top_level_undefined_field_added": lambda data: data.__setitem__("extra_field", "unexpected"),
+            "sipp_undefined_field_added": lambda data: data["sipp"].__setitem__("extra_field", "unexpected"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    captures = self._captures(directory, tampered)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
 
     def _retamper_file(self, out, tampered, key, old, new):
         """Rewrite one pinned UA config/scenario file's actual bytes in-place and recompute

@@ -326,6 +326,30 @@ def marker_times(packets, hz):
     ]
 
 
+FRAME_SECONDS = SAMPLES / RATE
+
+
+def _tone_segments(times):
+    """Group sorted marker timestamps into maximal runs of consecutive 20 ms frames.
+
+    A gap larger than one frame step between two marker timestamps means the tone fell
+    silent in between (even though it resumes later), so that gap must not be treated as
+    part of one continuously audible segment.
+    """
+    segments = []
+    start = previous = None
+    for timestamp in times:
+        if previous is not None and abs(timestamp - previous - FRAME_SECONDS) < FRAME_SECONDS / 2:
+            previous = timestamp
+        else:
+            if previous is not None:
+                segments.append((start, previous))
+            start = previous = timestamp
+    if previous is not None:
+        segments.append((start, previous))
+    return segments
+
+
 def validate_trace(rows, call_id, *, require_return_triggered=True):
     """Validate one UA's SIP dialog and duplex RTP.
 
@@ -334,7 +358,8 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
     return audio). SIPp's ``<pause>`` scheduling and baresip's fixed-delay ``/ausrc`` switch
     their caller segment on a timer, independent of when the return leg happens to start, so
     callers comparing scheduled playback must pass ``require_return_triggered=False``; the
-    two-segment caller ordering and the sustained duplex-overlap requirement always apply.
+    two-segment caller ordering, the return leg starting no earlier than the caller's first
+    segment, and the sustained duplex-overlap requirement always apply regardless of this flag.
     """
     require(all(row["ip.src"] == row["ip.dst"] == "127.0.0.1" for row in rows),
             "trace escaped the loopback profile")
@@ -355,9 +380,21 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
     returned = marker_times(incoming, RETURN_HZ)
     require(min(len(first), len(interrupt), len(returned)) >= MIN_MARKERS, "missing synthetic WAV marker on wire")
     require(first[-1] < interrupt[0], "caller segments out of order")
+    # The return leg cannot physically precede any caller audio (the shared pbx_peer.py
+    # collect_media only replies after receiving the caller's first segment), regardless of
+    # whether this UA's interruption is return-triggered or scheduled on a timer.
+    require(first[0] < returned[0], "return audio observed before any caller audio was sent")
     if require_return_triggered:
-        require(first[0] < returned[0] < interrupt[0], "return-driven interruption out of order")
-    overlap = sum(interrupt[0] < timestamp < interrupt[-1] for timestamp in returned)
+        require(returned[0] < interrupt[0], "return-driven interruption out of order")
+    # Count overlap against the interruption tone's actual audible segments (maximal runs of
+    # consecutive 20 ms frames), not just the span between its first and last marker: a
+    # caller interruption segment that falls silent partway through and resumes later must
+    # not let return packets arriving during that silent gap count as real duplex overlap.
+    interrupt_segments = _tone_segments(interrupt)
+    overlap = sum(
+        any(segment_start <= timestamp <= segment_end for segment_start, segment_end in interrupt_segments)
+        for timestamp in returned
+    )
     require(overlap >= MIN_MARKERS, "no sustained duplex RTP during caller interruption")
     return sent, received, {
         "call_id_sha256": call_id,

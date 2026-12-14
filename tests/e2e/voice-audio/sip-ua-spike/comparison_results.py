@@ -15,11 +15,12 @@ does not assume or read any such field. Scheduled SIPp ``<pause>`` playback and
 baresip fixed-delay ``/ausrc`` switching are never recorded as return-triggered
 interruption, dynamic barge-in, or netem fault injection, and the shared
 ``verify_capture.validate_trace`` path distinguishes the two: SIPp/baresip's timed
-playback only requires the caller's two segments to stay in order and the return leg
-to sustain duplex overlap during the interruption, not that the return leg precede the
-interruption (the PJSUA2 return-triggered ordering `verify_capture.summarize_run` keeps
-unchanged). SIPp and baresip are independent calls, so their captures must carry
-distinct Call-IDs and distinct PCAPs; a reused capture across UA keys is rejected.
+playback only requires the caller's two segments to stay in order, the return leg to
+start no earlier than the caller's first segment, and the return leg to sustain duplex
+overlap during the interruption, not that the return leg precede the interruption (the
+PJSUA2 return-triggered ordering `verify_capture.summarize_run` keeps unchanged). SIPp
+and baresip are independent calls, so their captures must carry distinct Call-IDs and
+distinct PCAPs; a reused capture across UA keys is rejected.
 
 Each UA's post-run ``run report`` must also self-declare the ``candidate_sha``,
 ``call_id_sha256``, and ``pcap_sha256`` this module is asked to cross-check it
@@ -49,6 +50,7 @@ from typing import Any
 
 from audio import FIRST_HZ, INTERRUPT_HZ, RATE, file_sha256, sha256
 from comparison_inputs import (
+    BARESIP_NETWORK_ISOLATION_PREMISE,
     BARESIP_VERSION,
     CAPTURE_FILTER,
     EXPECTED_RECONSTRUCTED_WAVS,
@@ -59,6 +61,7 @@ from comparison_inputs import (
     ComparisonTarget,
     _check_ulaw_matches_wav,
     _check_wav_segment,
+    _expected_cleanup_list,
     _expected_media_schedule,
     _parse_baresip_main_config,
     _render_baresip_files,
@@ -122,6 +125,30 @@ EXPECTED_MANIFEST_FILE_PATHS = {
 RETURN_CAPTURE_KEYS = {
     "sipp": {"interface", "capture_filter", "reconstructed_wavs"},
     "baresip": {"interface", "capture_filter", "reconstructed_wavs", "ua_rx_dump"},
+}
+
+# comparison_inputs.py's own pinned manifest schema (its ``_validate_manifest``); re-checked
+# here against the same fixed key sets and offline-evidence values so a manifest rewritten
+# post-run (evidence_class/runtime_status flipped, cleanup/network_isolation_premise
+# cleared, or an undefined field added at the top level or inside a UA section) cannot pass
+# just because this module's field-by-field checks below only read the fields they expect.
+OFFLINE_EVIDENCE_CLASS = "sip_ua_comparison_inputs_offline"
+OFFLINE_RUNTIME_STATUS = "not_run"
+EXPECTED_MANIFEST_TOP_KEYS = {
+    "evidence_class", "runtime_status", "official_spike_driver", "fixture_profile",
+    "files", "sipp", "baresip", "limitations",
+}
+EXPECTED_UA_SECTION_KEYS = {
+    "sipp": {
+        "version", "runtime_status", "command", "media_schedule",
+        "return_triggered_interruption", "scheduled_playback_only",
+        "dynamic_barge_in_status", "fault_injection_status", "return_capture", "cleanup",
+    },
+    "baresip": {
+        "version", "runtime_status", "command", "module_path", "modules", "module_apps",
+        "network_isolation_premise", "return_triggered_interruption", "scheduled_playback_only",
+        "dynamic_barge_in_status", "fault_injection_status", "return_capture", "cleanup",
+    },
 }
 
 
@@ -188,6 +215,18 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ComparisonResultError(f"invalid comparison-manifest.json: {error}") from error
     require(isinstance(manifest, dict), "comparison-manifest.json must be a JSON object")
+    require(
+        set(manifest.keys()) == EXPECTED_MANIFEST_TOP_KEYS,
+        "comparison-manifest.json top-level keys do not match the pinned isolated bundle schema",
+    )
+    require(
+        manifest.get("evidence_class") == OFFLINE_EVIDENCE_CLASS,
+        "comparison-manifest.json evidence_class does not match the pinned offline comparison-inputs class",
+    )
+    require(
+        manifest.get("runtime_status") == OFFLINE_RUNTIME_STATUS,
+        "comparison-manifest.json runtime_status must stay not_run (it is written before any call happens)",
+    )
     target = ComparisonTarget()
 
     require(
@@ -276,6 +315,18 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         section = manifest.get(ua_key)
         require(isinstance(section, dict), f"comparison-manifest.json missing {ua_key} section")
         require(
+            set(section.keys()) == EXPECTED_UA_SECTION_KEYS[ua_key],
+            f"comparison-manifest.json {ua_key} section keys do not match the pinned isolated bundle schema",
+        )
+        require(
+            section.get("runtime_status") == OFFLINE_RUNTIME_STATUS,
+            f"comparison-manifest.json {ua_key}.runtime_status must stay not_run (it is written before any call happens)",
+        )
+        require(
+            section.get("cleanup") == _expected_cleanup_list(ua_key),
+            f"comparison-manifest.json {ua_key}.cleanup does not match the pinned cleanup specification",
+        )
+        require(
             section.get("version") == PINNED_UA_VERSIONS[ua_key],
             f"comparison-manifest.json {ua_key}.version does not match pinned {PINNED_UA_VERSIONS[ua_key]}",
         )
@@ -322,6 +373,10 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
     require(
         manifest["baresip"]["return_capture"].get("ua_rx_dump") == expected_rx_dump,
         f"comparison-manifest.json baresip.return_capture.ua_rx_dump must equal {expected_rx_dump}",
+    )
+    require(
+        manifest["baresip"].get("network_isolation_premise") == BARESIP_NETWORK_ISOLATION_PREMISE,
+        "comparison-manifest.json baresip.network_isolation_premise does not match the pinned lo-only premise",
     )
 
     # The checks above only confirm each pinned file's own bytes/hash are internally
