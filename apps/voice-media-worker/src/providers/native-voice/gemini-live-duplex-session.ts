@@ -193,6 +193,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     return this.connection?.sessionReady ?? false;
   }
 
+  getConnectionGeneration(): number | undefined {
+    return this.connection?.sessionReady
+      ? this.connection.generation
+      : undefined;
+  }
+
   isTerminated(): boolean {
     return this.terminated;
   }
