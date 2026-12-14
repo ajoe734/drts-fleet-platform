@@ -547,6 +547,30 @@ class DiskGuardTests(unittest.TestCase):
                 self.assertFalse(clean.exists())
                 self.assertIn("README.md", _git(parent, "ls-files", "--stage").stdout)
 
+    def test_direct_cleanup_and_prune_cannot_bypass_registration_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            config, parent, _, prior = self._archive_tick_fixture(tmp)
+            repo = tmp / "repo"
+            (repo / ".git/info/exclude").write_text(".artifacts/\n", encoding="utf-8")
+            child = parent / ".artifacts/checkout"
+            restored = prior.parent / "group" / "checkout"
+            for tree in (child, restored):
+                _git(repo, "worktree", "add", "--detach", str(tree), "dev")
+                (tree / "local").write_bytes(b"keep")
+            os.utime(restored.parent, (1, 1))
+            os.utime(prior, (1, 1))
+            raw = config["supervisor"]["worker_workspace_cleanup"]
+            result = worktree_maintenance._cleanup_registered_worktree(repo, parent, raw)
+            self.assertFalse(result["removed"], result)
+            self._assert_retained_tree(repo, child, child / "local", b"keep")
+            # A raw policy cannot identify which repository owns the archive.
+            self.assertEqual(worktree_maintenance._prune_worktree_archive(raw)["removed"], 0)
+            policy = worktree_maintenance.worktree_cleanup_settings(config)
+            self.assertEqual(worktree_maintenance._prune_worktree_archive(policy)["removed"], 1)
+            self.assertFalse(prior.exists())
+            self._assert_retained_tree(repo, restored, restored / "local", b"keep")
+
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
     def test_registered_names_are_literal_during_cleanup_and_utf8_in_diagnostics(self) -> None:
         for guard, name in product((False, True), (" a ", "a\nb", os.fsdecode(b"a-\xff"))):
@@ -1038,7 +1062,8 @@ class DiskGuardTests(unittest.TestCase):
                 error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
                 self.assertIn("archive root unavailable", error)
             with self.subTest(operation="prune"):
-                self.assertEqual(worktree_maintenance._prune_worktree_archive(settings),
+                policy = worktree_maintenance.worktree_cleanup_settings(config)
+                self.assertEqual(worktree_maintenance._prune_worktree_archive(policy),
                                  {"removed": 0, "freed_bytes": 0})
             self.assertEqual((dirty / "a").read_bytes(), b"local")
             self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
@@ -1061,7 +1086,8 @@ class DiskGuardTests(unittest.TestCase):
             with self.subTest(operation="cleanup"):
                 self._assert_archive_failure_isolated(config, dirty, clean, previous)
             with self.subTest(operation="prune"):
-                self.assertEqual(worktree_maintenance._prune_worktree_archive(settings),
+                policy = worktree_maintenance.worktree_cleanup_settings(config)
+                self.assertEqual(worktree_maintenance._prune_worktree_archive(policy),
                                  {"removed": 0, "freed_bytes": 0})
                 self.assertEqual((old / "data").read_bytes(), b"keep")
                 self.assertEqual(set(unrelated.iterdir()), {old, loop})
@@ -1084,7 +1110,8 @@ class DiskGuardTests(unittest.TestCase):
             expired.mkdir()
             (expired / "payload").write_bytes(b"old")
             os.utime(expired, (1, 1))
-            self.assertEqual(worktree_maintenance._prune_worktree_archive(settings),
+            policy = worktree_maintenance.worktree_cleanup_settings(config)
+            self.assertEqual(worktree_maintenance._prune_worktree_archive(policy),
                              {"removed": 1, "freed_bytes": 3})
             self.assertFalse(expired.exists())
             self.assertEqual((current / "files" / "a").read_bytes(), b"local")
