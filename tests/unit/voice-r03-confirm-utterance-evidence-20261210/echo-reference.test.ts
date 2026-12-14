@@ -431,6 +431,70 @@ describe("per-playback G.711 confirmation echo reference", () => {
     },
   );
 
+  it("checks isolated three-path returns with cancelling and inverted copies, including odd offsets", () => {
+    const audio = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    ).subarray(0, 4800);
+    const ref = referenceFor(audio);
+    const pcm = muLawToPcm16(audio);
+    try {
+      for (const [start, first, second, gain] of [
+        [3840, 12, 48, 0.7],
+        [4000, 12, 48, 0.7],
+        [4160, 12, 48, 0.7],
+        [4320, 12, 48, 0.7],
+        [2624, 69, 98, 0.7],
+        [2624, 12, 141, -0.7],
+        [2705, 97, 142, -0.7],
+        [2784, 13, 225, -0.7],
+      ] as const) {
+        const echo = pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) => {
+            const k = start + i;
+            return Math.round(
+              0.4 *
+                (pcm[k]! + 0.85 * pcm[k - first]! + gain * pcm[k - second]!),
+            );
+          }),
+        );
+        expect(
+          ref.isLikelyEcho(muLawToPcm16(echo)),
+          `offset ${start}, delays ${first}/${second}`,
+        ).not.toBe(false);
+      }
+      const [packet] = threePathEcho([audio], audio.length, {
+        start: 2702,
+        first: 69,
+        second: 97,
+        packets: 1,
+      });
+      expect(ref.isLikelyEcho(muLawToPcm16(packet!))).toBe(true);
+      expect(ref.isLikelyEcho(muLawToPcm16(makeSpeechMuLawFrame(329)))).toBe(
+        false,
+      );
+    } finally {
+      ref.dispose();
+    }
+  });
+
+  it("retains a prior rendering that differs by one interior packet even with identical ends", () => {
+    const next = new Uint8Array(24000).fill(0xff);
+    next.set(prompt);
+    next.set(prompt, next.length - prompt.length);
+    const previous = next.slice();
+    const changed = followUpAudio().slice(0, frame);
+    previous.set(changed, 12000);
+    const ref = new ConfirmationEchoReference([previous]);
+    try {
+      for (let i = 0; i < next.length; i += frame)
+        ref.recordSent(next.subarray(i, i + frame));
+      expect(ref.isLikelyEcho(muLawToPcm16(changed))).toBe(true);
+      expect(ref.isLikelyEcho(caller)).toBe(false);
+    } finally {
+      ref.dispose();
+    }
+  });
+
   it("keeps the padded head of a fragmented follow-up in the long readback scan at odd offsets", () => {
     const ref = referenceFor(new Uint8Array(24000).fill(0xff));
     ref.recordSent(prompt.subarray(0, frame));

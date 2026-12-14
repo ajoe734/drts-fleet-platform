@@ -2958,17 +2958,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     );
 
     it.each(cancellingEchoCases)(
-      "rejects cancelling three-path TTS via %s (%i samples in %i) at %i for %i packet(s) before fresh speech",
-      async (kind, samples, total, start, packets) => {
+      "rejects cancelling three-path TTS via %s (%i samples in %i) with %j before fresh speech",
+      async (kind, samples, total, echo) => {
         const { sent, player } = mandarinReadback(kind, samples, total);
         await assertControllerRejectsReflection(player, () => {
           expect(sent).toHaveLength(total / 160);
-          return threePathEcho(sent, samples, {
-            start,
-            packets,
-            first: 12,
-            second: 48,
-          });
+          return threePathEcho(sent, samples, echo);
         });
       },
     );

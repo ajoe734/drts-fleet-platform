@@ -193,17 +193,16 @@ export function mandarinReadback(
 
 // In these returns the delayed copies partially cancel. No pair alone
 // explains the single packet at 4160, even though all of it came from TTS.
+const cancellingReturns = [
+  { start: 4160, packets: 1, first: 12, second: 48 },
+  { start: 4160, packets: 2, first: 12, second: 48 },
+  { start: 3840, packets: 4, first: 12, second: 48 },
+  { start: 2702, packets: 1, first: 69, second: 97 },
+];
+
 export const cancellingEchoCases = threePathCases.flatMap(
   ([kind, samples, total]) =>
-    (
-      [
-        [4160, 1],
-        [4160, 2],
-        [3840, 4],
-      ] as const
-    ).map(
-      ([start, packets]) => [kind, samples, total, start, packets] as const,
-    ),
+    cancellingReturns.map((echo) => [kind, samples, total, echo] as const),
 );
 
 export function threePathEcho(
