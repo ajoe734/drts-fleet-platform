@@ -7,6 +7,8 @@ import {
   Param,
   Post,
   Query,
+  Req,
+  Res,
 } from "@nestjs/common";
 import {
   VoiceCapabilityScopeSchema,
@@ -107,6 +109,121 @@ import {
 const DEFAULT_TOOL_TURN_TIMEOUT_MS = 8_000;
 const MAX_TOOL_TURN_TIMEOUT_MS = 30_000;
 const PBX_CREATED_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+
+type ToolExecutionHttpRequestLike = {
+  aborted?: boolean;
+  complete?: boolean;
+  destroyed?: boolean;
+  on?: (event: "aborted" | "close", listener: () => void) => unknown;
+  off?: (event: "aborted" | "close", listener: () => void) => unknown;
+  removeListener?: (
+    event: "aborted" | "close",
+    listener: () => void,
+  ) => unknown;
+};
+
+type ToolExecutionHttpResponseLike = {
+  writableEnded?: boolean;
+  writableFinished?: boolean;
+  finished?: boolean;
+  destroyed?: boolean;
+  closed?: boolean;
+  on?: (event: "close", listener: () => void) => unknown;
+  off?: (event: "close", listener: () => void) => unknown;
+  removeListener?: (event: "close", listener: () => void) => unknown;
+};
+
+function isToolExecutionResponseCompleted(
+  response: ToolExecutionHttpResponseLike | undefined,
+): boolean {
+  return Boolean(
+    response?.writableEnded || response?.writableFinished || response?.finished,
+  );
+}
+
+function createToolExecutionLifecycleSignal(
+  timeoutMs: number,
+  request?: ToolExecutionHttpRequestLike,
+  response?: ToolExecutionHttpResponseLike,
+): { signal: AbortSignal; cleanup: () => void } {
+  const abortController = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cleanedUp = false;
+
+  const abortFromDisconnect = () => {
+    if (!abortController.signal.aborted) {
+      abortController.abort(new Error("voice_http_disconnected"));
+    }
+  };
+  const onRequestAborted = () => {
+    abortFromDisconnect();
+  };
+  const onRequestClose = () => {
+    // Express body parsing emits `req` "close" with `complete === true` on
+    // normal POST requests; only a premature/aborted close is a disconnect.
+    if (request?.aborted || request?.complete === false) {
+      abortFromDisconnect();
+    }
+  };
+  const onResponseClose = () => {
+    if (!isToolExecutionResponseCompleted(response)) {
+      abortFromDisconnect();
+    }
+  };
+
+  const detach = <E extends string>(
+    target:
+      | {
+          off?: (event: E, listener: () => void) => unknown;
+          removeListener?: (event: E, listener: () => void) => unknown;
+        }
+      | undefined,
+    event: E,
+    listener: () => void,
+  ) => {
+    if (!target) return;
+    if (typeof target.off === "function") {
+      target.off(event, listener);
+    } else if (typeof target.removeListener === "function") {
+      target.removeListener(event, listener);
+    }
+  };
+
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    detach(request, "aborted", onRequestAborted);
+    detach(request, "close", onRequestClose);
+    detach(response, "close", onResponseClose);
+  };
+
+  const alreadyDisconnected =
+    Boolean(request?.aborted) ||
+    Boolean(request?.destroyed && request.complete === false) ||
+    Boolean(
+      (response?.destroyed || response?.closed) &&
+      !isToolExecutionResponseCompleted(response),
+    );
+  if (alreadyDisconnected) {
+    abortFromDisconnect();
+    return { signal: abortController.signal, cleanup };
+  }
+
+  request?.on?.("aborted", onRequestAborted);
+  request?.on?.("close", onRequestClose);
+  response?.on?.("close", onResponseClose);
+  timer = setTimeout(() => {
+    if (!abortController.signal.aborted) {
+      abortController.abort(new Error("voice_deadline_timeout"));
+    }
+  }, timeoutMs);
+
+  return { signal: abortController.signal, cleanup };
+}
 
 function readPbxHandoffProof(
   value: unknown,
@@ -2678,6 +2795,8 @@ export class VoiceBookingController {
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Body() body: unknown,
     @Headers("x-request-id") requestId?: string,
+    @Req() request?: ToolExecutionHttpRequestLike,
+    @Res({ passthrough: true }) response?: ToolExecutionHttpResponseLike,
   ) {
     const voiceCapabilityGuard = this.requireVoiceApplicationDependency(
       this.voiceCapabilityGuard,
@@ -2696,83 +2815,100 @@ export class VoiceBookingController {
       this.voiceHandoffService,
       "voiceHandoffService",
     );
-    const claims = await voiceCapabilityGuard.authenticate(headers);
-    if (claims.voiceSessionId !== sessionId) {
-      throw new ApiRequestError(
-        403,
-        "VOICE_SESSION_NOT_OWNER",
-        "Voice capability is bound to a different session id.",
-      );
-    }
     const deadlineMs = Math.min(
       DEFAULT_TOOL_TURN_TIMEOUT_MS,
       MAX_TOOL_TURN_TIMEOUT_MS,
     );
-    const signal = AbortSignal.timeout(deadlineMs + 1_000);
-    const gateway = new VoiceToolGatewayService(
-      voiceCapabilityGuard,
-      voiceBookingRepository,
-      voiceBookingAuthorizationService,
-      new VoiceDomainToolPorts(
-        new VoiceHandoffToolPorts(voiceBookingRepository, voiceHandoffService),
-        this.geoService,
-        this.voiceDispatchProjectionService,
-        this.voiceSessionService &&
-          this.voiceContactService &&
-          this.voiceBookingDraftService &&
-          this.voiceConfirmationService
-          ? {
-              sessions: this.voiceSessionService,
-              ...(this.voiceSessionRepository
-                ? { sessionRepository: this.voiceSessionRepository }
-                : {}),
-              contacts: this.voiceContactService,
-              repository: voiceBookingRepository,
-              drafts: this.voiceBookingDraftService,
-              confirmation: this.voiceConfirmationService,
-              credential: String(headers.authorization ?? ""),
-              ...(this.voiceBookingCommandService
-                ? { commands: this.voiceBookingCommandService }
-                : {}),
-            }
-          : undefined,
-        this.pickupHints(),
-        this.passengerKnowledgeRetrievalService && this.voicePolicyService
-          ? {
-              retrieval: this.passengerKnowledgeRetrievalService,
-              policy: this.voicePolicyService,
-            }
-          : undefined,
-        {
-          ...(this.voiceLocationService
-            ? { locationService: this.voiceLocationService }
-            : {}),
-          ...(this.ownedMobilityService
-            ? { ownedMobility: this.ownedMobilityService }
-            : {}),
-          ...(this.complaintService
-            ? { complaints: this.complaintService }
-            : {}),
-          ...(this.paymentRefundService
-            ? { paymentRefund: this.paymentRefundService }
-            : {}),
-          ...(this.passengerOtpService
-            ? { otp: this.passengerOtpService }
-            : {}),
-          ...(this.voiceCallbackService
-            ? { callbacks: this.voiceCallbackService }
-            : {}),
-          handoffService: voiceHandoffService,
-        },
-      ),
-      {
-        headers,
-        deadline: Date.now() + deadlineMs,
-        signal,
-      },
+    const { signal, cleanup } = createToolExecutionLifecycleSignal(
+      deadlineMs + 1_000,
+      request,
+      response,
     );
-    const result = await gateway.executeToolCall(body);
-    return toApiSuccessEnvelope(result, requestId);
+    try {
+      if (signal.aborted) {
+        throw new Error("voice_aborted");
+      }
+      const claims = await voiceCapabilityGuard.authenticate(headers);
+      if (claims.voiceSessionId !== sessionId) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_SESSION_NOT_OWNER",
+          "Voice capability is bound to a different session id.",
+        );
+      }
+      if (signal.aborted) {
+        throw new Error("voice_aborted");
+      }
+      const gateway = new VoiceToolGatewayService(
+        voiceCapabilityGuard,
+        voiceBookingRepository,
+        voiceBookingAuthorizationService,
+        new VoiceDomainToolPorts(
+          new VoiceHandoffToolPorts(
+            voiceBookingRepository,
+            voiceHandoffService,
+          ),
+          this.geoService,
+          this.voiceDispatchProjectionService,
+          this.voiceSessionService &&
+            this.voiceContactService &&
+            this.voiceBookingDraftService &&
+            this.voiceConfirmationService
+            ? {
+                sessions: this.voiceSessionService,
+                ...(this.voiceSessionRepository
+                  ? { sessionRepository: this.voiceSessionRepository }
+                  : {}),
+                contacts: this.voiceContactService,
+                repository: voiceBookingRepository,
+                drafts: this.voiceBookingDraftService,
+                confirmation: this.voiceConfirmationService,
+                credential: String(headers.authorization ?? ""),
+                ...(this.voiceBookingCommandService
+                  ? { commands: this.voiceBookingCommandService }
+                  : {}),
+              }
+            : undefined,
+          this.pickupHints(),
+          this.passengerKnowledgeRetrievalService && this.voicePolicyService
+            ? {
+                retrieval: this.passengerKnowledgeRetrievalService,
+                policy: this.voicePolicyService,
+              }
+            : undefined,
+          {
+            ...(this.voiceLocationService
+              ? { locationService: this.voiceLocationService }
+              : {}),
+            ...(this.ownedMobilityService
+              ? { ownedMobility: this.ownedMobilityService }
+              : {}),
+            ...(this.complaintService
+              ? { complaints: this.complaintService }
+              : {}),
+            ...(this.paymentRefundService
+              ? { paymentRefund: this.paymentRefundService }
+              : {}),
+            ...(this.passengerOtpService
+              ? { otp: this.passengerOtpService }
+              : {}),
+            ...(this.voiceCallbackService
+              ? { callbacks: this.voiceCallbackService }
+              : {}),
+            handoffService: voiceHandoffService,
+          },
+        ),
+        {
+          headers,
+          deadline: Date.now() + deadlineMs,
+          signal,
+        },
+      );
+      const result = await gateway.executeToolCall(body);
+      return toApiSuccessEnvelope(result, requestId);
+    } finally {
+      cleanup();
+    }
   }
 
   /**

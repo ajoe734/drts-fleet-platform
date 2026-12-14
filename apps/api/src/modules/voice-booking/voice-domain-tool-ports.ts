@@ -2149,6 +2149,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         proposalRef: args.proposal_ref,
         decision: args.decision,
         trustedContext: context.trustedContext,
+        signal: context.signal,
         onConfirmed: async (tx, proposal, confirmationId) => {
           onConfirmedInvoked = true;
           const effectOutcome = await this.executeConfirmedProposalEffect(

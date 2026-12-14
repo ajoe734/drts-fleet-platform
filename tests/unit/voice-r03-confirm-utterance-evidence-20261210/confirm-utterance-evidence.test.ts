@@ -15,17 +15,26 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import type {
-  TrustedExecutionContext,
-  VoiceAgentToolCall,
-  VoiceCapabilityTokenClaims,
-  VoiceCapabilityTokenEnvelope,
-  VoiceToolExecutionResult,
+import {
+  voiceToolExecutionRequestSchema,
+  type TrustedExecutionContext,
+  type VoiceAgentToolCall,
+  type VoiceCapabilityTokenClaims,
+  type VoiceCapabilityTokenEnvelope,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
+import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
+import type { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
+import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import type { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
 import type { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
+import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
+import type { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import type { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
@@ -2615,6 +2624,793 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           state: "succeeded",
         },
       });
+    });
+  });
+
+  describe("VoiceBookingController + VoiceDomainToolPorts HTTP lifecycle and transactional revocation", () => {
+    function createHttpMocks() {
+      const req = Object.assign(new EventEmitter(), {
+        aborted: false,
+        complete: true,
+        destroyed: false,
+      });
+      const res = Object.assign(new EventEmitter(), {
+        writableEnded: false,
+        writableFinished: false,
+        finished: false,
+        destroyed: false,
+        closed: false,
+      });
+      return { req, res };
+    }
+
+    function createControllerLifecycleFixture(options?: {
+      onLock?: () => Promise<void>;
+      onRespondCommitted?: (controls: {
+        req: ReturnType<typeof createHttpMocks>["req"];
+        res: ReturnType<typeof createHttpMocks>["res"];
+      }) => void;
+      fetchHandler?: (ctx: {
+        rawReq: unknown;
+        signal: AbortSignal | undefined;
+        req: ReturnType<typeof createHttpMocks>["req"];
+        res: ReturnType<typeof createHttpMocks>["res"];
+        deliver: () => ReturnType<VoiceBookingController["executeToolCall"]>;
+      }) => Promise<Response>;
+    }) {
+      const stack = createRealConfirmationStack();
+      const proposal = stack.getProposal("prop_r03_1")!;
+      proposal.effect = "schedule_callback" as never;
+      proposal.confirmationPurpose = "schedule_callback";
+      (proposal as unknown as Record<string, unknown>).taskRef = "task_ctrl_1";
+      (proposal as unknown as Record<string, unknown>).resourceRefs = [];
+      (proposal as unknown as Record<string, unknown>).locationEvidenceRefs =
+        [];
+      (proposal as unknown as Record<string, unknown>).payload = {
+        callbackWindow: "今天稍後",
+        pendingGoal: "確認接送地址",
+      };
+
+      const baseRepo = (
+        stack.confirmationService as unknown as {
+          repository: VoiceBookingRepository;
+        }
+      ).repository;
+      let committedCallbackId: string | null = null;
+      const origWithTx = baseRepo.withTransaction.bind(baseRepo);
+      const repoRecord = baseRepo as unknown as Record<string, unknown>;
+      repoRecord.withTransaction = async <T>(
+        fn: Parameters<VoiceBookingRepository["withTransaction"]>[0],
+      ) =>
+        origWithTx(async (tx) => {
+          const wrappedTx = {
+            query: async (sql: string, params?: unknown[]) => {
+              if (sql.includes("FOR UPDATE") && options?.onLock) {
+                await options.onLock();
+              }
+              if (
+                sql.includes("FROM voice.confirmation") &&
+                sql.includes("WHERE voice_session_id = $1 AND proposal_id = $2")
+              ) {
+                const match = [...stack.getConfirmations()]
+                  .reverse()
+                  .find((c) => c.proposalId === params?.[1]);
+                return {
+                  rows: match
+                    ? [{ confirmation_id: match.confirmationId }]
+                    : [],
+                  rowCount: match ? 1 : 0,
+                };
+              }
+              if (committedCallbackId && sql.includes("FROM voice.intent")) {
+                return {
+                  rows: [
+                    {
+                      intent_id: proposal.intentId,
+                      task_ref: "task_ctrl_1",
+                      operation_ref: proposal.operationRef,
+                      action: "schedule_callback",
+                      effect: "schedule_callback",
+                      target_resource_type: "callback",
+                      target_resource_ref: committedCallbackId,
+                      bound_order_id: null,
+                      intent_status: "committed",
+                      intent_updated_at: "2026-12-14T00:00:00.000Z",
+                      command_id: null,
+                      brand_id: "brand-ctrl-1",
+                      call_id: "call-r03-f02-1",
+                      receipt_status: "succeeded",
+                      order_id: null,
+                      result_version: 1,
+                      error_code: null,
+                      receipt_updated_at: "2026-12-14T00:00:00.000Z",
+                    },
+                  ],
+                  rowCount: 1,
+                };
+              }
+              return tx.query(sql, params);
+            },
+          };
+          return fn(wrappedTx as never);
+        }) as Promise<T>;
+      repoRecord.findResourceScopeById = async (scopeId: string) =>
+        scopeId === SCOPE_ID
+          ? {
+              scopeId: SCOPE_ID,
+              brandId: "brand-ctrl-1",
+              status: "active",
+              runtimeMapping: {},
+            }
+          : null;
+      repoRecord.bindIntentResource = async (input: {
+        targetResourceRef?: string;
+      }) => {
+        if (input.targetResourceRef) {
+          committedCallbackId = input.targetResourceRef;
+        }
+      };
+      repoRecord.upsertCallResourceLink = async () => undefined;
+      repoRecord.appendApplicationEvent = async () => undefined;
+
+      const sessionRepository = {
+        findAssertedCallerPhone: async () => "0912345678",
+      } as unknown as VoiceSessionRepository;
+      const callbacks = new VoiceCallbackService(sessionRepository);
+      const callbackTasks = (
+        callbacks as unknown as { tasks: Map<string, unknown> }
+      ).tasks;
+
+      const capabilityEnvelope = makeCapabilityEnvelope("tok-ctrl-1");
+      const guard = {
+        authenticate: async () => capabilityEnvelope.claims,
+      } as unknown as VoiceCapabilityGuard;
+      const authorization = {
+        listAuthorizedOrderIds: async () => [],
+      } as unknown as VoiceBookingAuthorizationService;
+      const controller = new VoiceBookingController(
+        {} as never,
+        {} as never,
+        undefined,
+        undefined,
+        guard,
+        {} as VoiceSessionService,
+        baseRepo,
+        authorization,
+        {} as VoiceHandoffService,
+        undefined,
+        undefined,
+        undefined,
+        {} as VoiceContactService,
+        sessionRepository,
+        {} as VoiceBookingDraftService,
+        stack.confirmationService,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        callbacks,
+      );
+
+      const trackedControls: Array<ReturnType<typeof createHttpMocks>> = [];
+      const httpClient = new VoiceApiClient(
+        {
+          baseUrl: "https://fake.invalid",
+          fetchImpl: async (_url, init) => {
+            const rawReq = JSON.parse(String(init?.body ?? "{}"));
+            const { req, res } = createHttpMocks();
+            trackedControls.push({ req, res });
+            const signal = init?.signal as AbortSignal | undefined;
+            const onAbort = () => {
+              if (!res.writableEnded) {
+                res.emit("close");
+              }
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+            const deliver = () =>
+              controller.executeToolCall(
+                SESSION_ID,
+                { authorization: "Bearer tok-ctrl-1" },
+                rawReq,
+                "req-ctrl-1",
+                req,
+                res,
+              );
+            try {
+              if (options?.fetchHandler) {
+                return await options.fetchHandler({
+                  rawReq,
+                  signal,
+                  req,
+                  res,
+                  deliver,
+                });
+              }
+              const envelope = await deliver();
+              options?.onRespondCommitted?.({ req, res });
+              res.writableEnded = true;
+              res.emit("close");
+              return Response.json(envelope);
+            } finally {
+              signal?.removeEventListener("abort", onAbort);
+            }
+          },
+        },
+        { getToken: async () => "fixture" },
+      );
+
+      const api: Pick<
+        VoiceApiClient,
+        | "getSession"
+        | "issueCapability"
+        | "executeToolCall"
+        | "markConfirmationReadbackCompleted"
+      > = {
+        getSession: async () => ({ session: stack.getSessionState() }) as never,
+        issueCapability: async () => capabilityEnvelope,
+        executeToolCall: httpClient.executeToolCall.bind(httpClient),
+        markConfirmationReadbackCompleted: async (
+          _sid,
+          _token,
+          confirmationId,
+          meta,
+        ) => ({
+          confirmationId,
+          ...meta,
+          armed: await stack.confirmationService.markProposalReadbackCompleted({
+            voiceSessionId: SESSION_ID,
+            confirmationId,
+            ...meta,
+          }),
+        }),
+      };
+
+      const bridge = createR03Bridge(SESSION_ID, api);
+      return {
+        stack,
+        controller,
+        bridge,
+        trackedControls,
+        callbackCount: () => callbackTasks.size,
+        listenerTotal: () =>
+          trackedControls.reduce(
+            (sum, { req, res }) =>
+              sum +
+              req.listenerCount("aborted") +
+              req.listenerCount("close") +
+              res.listenerCount("close"),
+            0,
+          ),
+      };
+    }
+
+    it("ignores normal post-body req close (complete=true) and normal res close, commits once, and cleans up listeners", async () => {
+      const f = createControllerLifecycleFixture({
+        fetchHandler: async ({ req, res, deliver }) => {
+          req.complete = true;
+          req.emit("close");
+          const envelope = await deliver();
+          res.writableEnded = true;
+          res.emit("close");
+          return Response.json(envelope);
+        },
+      });
+      try {
+        await f.bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await f.bridge.played(1);
+        f.bridge.speech(329);
+        f.bridge.silence();
+
+        const res = await f.bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        expect(res.outcome).toBe("ok");
+        expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        expect(f.callbackCount()).toBe(1);
+        expect(f.listenerTotal()).toBe(0);
+      } finally {
+        f.bridge.close();
+      }
+    });
+
+    it("revokes in-flight confirmation when fetch delivers after new speech onset, leaving proposal awaiting_confirmation until fresh bound answer", async () => {
+      let intercepted = false;
+      let deliveryPromise:
+        | ReturnType<VoiceBookingController["executeToolCall"]>
+        | undefined;
+      const f = createControllerLifecycleFixture({
+        fetchHandler: async ({ rawReq, signal, deliver }) => {
+          const parsed = voiceToolExecutionRequestSchema.parse(rawReq);
+          if (
+            parsed.toolCall.name === "respond_to_confirmation" &&
+            !intercepted
+          ) {
+            intercepted = true;
+            deliveryPromise = deliver();
+            deliveryPromise.catch(() => undefined);
+            f.bridge.speech(329);
+            f.bridge.silence();
+            signal?.throwIfAborted();
+          }
+          return Response.json(await deliver());
+        },
+      });
+      try {
+        await f.bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await f.bridge.played(1);
+        f.bridge.speech();
+        f.bridge.silence();
+
+        const first = await f.bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        expect(first).toMatchObject({
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+        });
+        await expect(deliveryPromise).rejects.toThrow("voice_aborted");
+        await Promise.resolve();
+
+        expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+        expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        expect(f.callbackCount()).toBe(0);
+        expect(f.listenerTotal()).toBe(0);
+
+        expect(f.bridge.requests).toHaveLength(2);
+        const second = await f.bridge.tool(
+          {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          },
+          f.bridge.requests[1]!.requestId,
+        );
+        expect(second.outcome).toBe("ok");
+        expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        expect(f.callbackCount()).toBe(1);
+        expect(f.listenerTotal()).toBe(0);
+      } finally {
+        f.bridge.close();
+      }
+    });
+
+    it.each(["onset", "provider_onset", "ended"] as const)(
+      "revokes in-flight confirmation waiting on SELECT ... FOR UPDATE when %s aborts HTTP lifecycle, with zero mutations and clean listeners",
+      async (trigger) => {
+        let lockActive = false;
+        let lockEntered!: () => void;
+        const enteredLock = new Promise<void>((resolve) => {
+          lockEntered = resolve;
+        });
+        let releaseLock!: () => void;
+        const lockGate = new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        let backgroundTxSettled: Promise<void> | undefined;
+
+        const f = createControllerLifecycleFixture({
+          onLock: async () => {
+            if (lockActive) {
+              lockEntered();
+              await lockGate;
+            }
+          },
+          fetchHandler: async ({ rawReq, deliver }) => {
+            const parsed = voiceToolExecutionRequestSchema.parse(rawReq);
+            if (
+              parsed.toolCall.name === "respond_to_confirmation" &&
+              lockActive
+            ) {
+              const p = deliver();
+              backgroundTxSettled = p.then(
+                () => undefined,
+                () => undefined,
+              );
+              return Response.json(await p);
+            }
+            return Response.json(await deliver());
+          },
+        });
+
+        try {
+          await f.bridge.tool({
+            name: "present_confirmation",
+            args: { proposal_ref: "prop_r03_1" },
+          });
+          await f.bridge.played(1);
+          f.bridge.speech();
+          f.bridge.silence();
+
+          lockActive = true;
+          const pendingRespond = f.bridge.tool({
+            name: "respond_to_confirmation",
+            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          });
+          await enteredLock;
+
+          if (trigger === "onset") {
+            f.bridge.speech(329);
+            f.bridge.silence();
+          } else if (trigger === "provider_onset") {
+            f.bridge.emit({
+              kind: "input_speech_started",
+              itemId: "prov_lock_1",
+            });
+          } else {
+            f.bridge.emit({
+              kind: "ended",
+              reason: "closed_by_provider",
+            });
+          }
+
+          const first = await pendingRespond;
+          expect(first).toMatchObject({
+            outcome: "pending",
+            error_code: "OPERATION_PENDING",
+          });
+
+          lockActive = false;
+          releaseLock();
+          await backgroundTxSettled;
+
+          expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+          expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+            "awaiting_confirmation",
+          );
+          expect(f.callbackCount()).toBe(0);
+          expect(f.listenerTotal()).toBe(0);
+
+          if (trigger === "onset") {
+            expect(f.bridge.requests).toHaveLength(2);
+            const second = await f.bridge.tool(
+              {
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+              },
+              f.bridge.requests[1]!.requestId,
+            );
+            expect(second.outcome).toBe("ok");
+            expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+            expect(f.callbackCount()).toBe(1);
+          } else if (trigger === "provider_onset") {
+            f.bridge.speech(329);
+            f.bridge.silence();
+            expect(f.bridge.requests).toHaveLength(2);
+            const second = await f.bridge.tool(
+              {
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+              },
+              f.bridge.requests[1]!.requestId,
+            );
+            expect(second.outcome).toBe("ok");
+            expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+            expect(f.callbackCount()).toBe(1);
+          }
+        } finally {
+          releaseLock?.();
+          f.bridge.close();
+        }
+      },
+    );
+
+    it("rejects pre-aborted or req-aborted/premature-req-close requests without consuming and cleans up listeners", async () => {
+      let releaseLock: (() => void) | undefined;
+      let lockEntered: (() => void) | undefined;
+      let lockActive = false;
+      const f = createControllerLifecycleFixture({
+        onLock: async () => {
+          if (lockActive) {
+            lockEntered?.();
+            await new Promise<void>((resolve) => {
+              releaseLock = resolve;
+            });
+          }
+        },
+      });
+      try {
+        await f.bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await f.bridge.played(1);
+        f.bridge.speech();
+        f.bridge.silence();
+        const trustedContext = {
+          executionRef: "exec_req_abort_1",
+          voiceSessionId: SESSION_ID,
+          resourceScopeId: SCOPE_ID,
+          routeProfileVersion: 1,
+          controlOwner: "ai" as const,
+          leaseEpoch: 1,
+          sessionVersion: 3,
+          inputEpoch: 0,
+          lastProcessedInputSequence: 0,
+          sourceUtteranceRefs: [f.bridge.requests[0]!.requestId],
+          providerConnectionGeneration: 1,
+          providerResponseId: "resp-1",
+          providerCallId: "call-1",
+          confirmationUtterance: {
+            requestId: f.bridge.requests[0]!.requestId,
+            providerResponseId: "resp-1",
+            providerItemId: "item-1",
+            providerCallId: "call-1",
+            sourceUtteranceRef: f.bridge.requests[0]!.requestId,
+            callerLegId: SESSION_ID,
+            confirmationId: f.stack.getConfirmations()[0]!.confirmationId,
+            startedAfterPlaybackSeq: 1,
+            playbackGeneration: 1,
+            echoFiltered: true,
+          },
+        };
+        const reqBody = {
+          toolCall: {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          },
+          trustedContext,
+        };
+
+        const preAbortedReq = Object.assign(new EventEmitter(), {
+          aborted: true,
+          complete: false,
+          destroyed: true,
+        });
+        const preRes = Object.assign(new EventEmitter(), {
+          writableEnded: false,
+          writableFinished: false,
+          finished: false,
+        });
+        await expect(
+          f.controller.executeToolCall(
+            SESSION_ID,
+            { authorization: "Bearer tok-ctrl-1" },
+            reqBody,
+            "req-pre-abort",
+            preAbortedReq,
+            preRes,
+          ),
+        ).rejects.toThrow("voice_aborted");
+        expect(preAbortedReq.listenerCount("aborted")).toBe(0);
+        expect(preAbortedReq.listenerCount("close")).toBe(0);
+        expect(preRes.listenerCount("close")).toBe(0);
+
+        for (const kind of ["aborted", "premature_close"] as const) {
+          const entered = new Promise<void>((resolve) => {
+            lockEntered = resolve;
+          });
+          lockActive = true;
+          const req = Object.assign(new EventEmitter(), {
+            aborted: false,
+            complete: true,
+            destroyed: false,
+          });
+          const res = Object.assign(new EventEmitter(), {
+            writableEnded: false,
+            writableFinished: false,
+            finished: false,
+          });
+          const callPromise = f.controller.executeToolCall(
+            SESSION_ID,
+            { authorization: "Bearer tok-ctrl-1" },
+            reqBody,
+            `req-${kind}`,
+            req,
+            res,
+          );
+          const caught = callPromise.catch((err) => err as Error);
+          await entered;
+          if (kind === "aborted") {
+            req.aborted = true;
+            req.emit("aborted");
+          } else {
+            req.complete = false;
+            req.emit("close");
+          }
+          const err = await caught;
+          if (!(err instanceof Error)) {
+            throw new Error("Expected Error from aborted executeToolCall");
+          }
+          expect(err.message).toBe("voice_aborted");
+          lockActive = false;
+          releaseLock?.();
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(req.listenerCount("aborted")).toBe(0);
+          expect(req.listenerCount("close")).toBe(0);
+          expect(res.listenerCount("close")).toBe(0);
+          expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+            "awaiting_confirmation",
+          );
+          expect(f.callbackCount()).toBe(0);
+        }
+      } finally {
+        releaseLock?.();
+        f.bridge.close();
+      }
+    });
+
+    it("aborts via controller deadline timeout when lock exceeds turn timeout and preserves awaiting_confirmation", async () => {
+      let releaseLock!: () => void;
+      const lockGate = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let lockEntered!: () => void;
+      const enteredLock = new Promise<void>((resolve) => {
+        lockEntered = resolve;
+      });
+      let lockActive = false;
+
+      const f = createControllerLifecycleFixture({
+        onLock: async () => {
+          if (lockActive) {
+            lockEntered();
+            await lockGate;
+          }
+        },
+      });
+      try {
+        await f.bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await f.bridge.played(1);
+        f.bridge.speech();
+        f.bridge.silence();
+
+        const req = Object.assign(new EventEmitter(), {
+          aborted: false,
+          complete: true,
+        });
+        const res = Object.assign(new EventEmitter(), {
+          writableEnded: false,
+        });
+        const confId = f.stack.getConfirmations()[0]!.confirmationId;
+        const reqId = f.bridge.requests[0]!.requestId;
+        const ctx: TrustedExecutionContext = {
+          executionRef: "exec_timeout_1",
+          voiceSessionId: SESSION_ID,
+          resourceScopeId: SCOPE_ID,
+          routeProfileVersion: 1,
+          controlOwner: "ai",
+          leaseEpoch: 1,
+          sessionVersion: 3,
+          inputEpoch: 0,
+          lastProcessedInputSequence: 0,
+          sourceUtteranceRefs: ["utt-timeout-1"],
+          providerConnectionGeneration: 1,
+          providerResponseId: "resp-timeout-1",
+          providerCallId: "call-timeout-1",
+          confirmationUtterance: {
+            requestId: reqId,
+            providerResponseId: "resp-timeout-1",
+            providerItemId: "item-timeout-1",
+            providerCallId: "call-timeout-1",
+            sourceUtteranceRef: "utt-timeout-1",
+            callerLegId: SESSION_ID,
+            confirmationId: confId,
+            startedAfterPlaybackSeq: 1,
+            playbackGeneration: 1,
+            echoFiltered: true,
+          },
+        };
+
+        vi.useFakeTimers();
+        lockActive = true;
+        const callPromise = f.controller.executeToolCall(
+          SESSION_ID,
+          { authorization: "Bearer tok-ctrl-1" },
+          {
+            toolCall: {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+            },
+            trustedContext: ctx,
+          },
+          "req-timeout-1",
+          req,
+          res,
+        );
+        const caught = callPromise.catch((err) => err as Error);
+        await enteredLock;
+        await vi.advanceTimersByTimeAsync(9_500);
+        const err = await caught;
+        if (!(err instanceof Error)) {
+          throw new Error("Expected Error from timed-out executeToolCall");
+        }
+        expect(err.message).toBe("voice_aborted");
+
+        lockActive = false;
+        releaseLock();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+        expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        expect(f.callbackCount()).toBe(0);
+        expect(req.listenerCount("aborted")).toBe(0);
+        expect(req.listenerCount("close")).toBe(0);
+        expect(res.listenerCount("close")).toBe(0);
+      } finally {
+        vi.useRealTimers();
+        releaseLock?.();
+        f.bridge.close();
+      }
+    });
+
+    it("preserves durable receipt without rolling back when HTTP disconnects after API commit, and replays idempotently", async () => {
+      let abortedOnce = false;
+      const f = createControllerLifecycleFixture({
+        fetchHandler: async ({ rawReq, signal, res, deliver }) => {
+          const parsed = voiceToolExecutionRequestSchema.parse(rawReq);
+          const envelope = await deliver();
+          if (
+            parsed.toolCall.name === "respond_to_confirmation" &&
+            !abortedOnce
+          ) {
+            abortedOnce = true;
+            f.bridge.speech(329);
+            f.bridge.silence();
+            res.emit("close");
+            signal?.throwIfAborted();
+          }
+          res.writableEnded = true;
+          res.emit("close");
+          return Response.json(envelope);
+        },
+      });
+      try {
+        await f.bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await f.bridge.played(1);
+        f.bridge.speech();
+        f.bridge.silence();
+
+        const res = await f.bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        expect(res).toMatchObject({
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+        });
+        expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        expect(f.callbackCount()).toBe(1);
+        expect(f.listenerTotal()).toBe(0);
+
+        const replay = await f.bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        expect(replay).toMatchObject({
+          outcome: "ok",
+          data: { idempotent_replay: true },
+        });
+        expect(f.callbackCount()).toBe(1);
+        expect(f.listenerTotal()).toBe(0);
+      } finally {
+        f.bridge.close();
+      }
     });
   });
 });

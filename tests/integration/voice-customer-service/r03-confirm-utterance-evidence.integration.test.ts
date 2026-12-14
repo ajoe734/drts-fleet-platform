@@ -5,6 +5,7 @@
  * Schema harness follows dbqa-v0147.integration.test.ts verbatim.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -16,6 +17,9 @@ import {
   type VoiceToolExecutionRequest,
 } from "@drts/contracts";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
+import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
@@ -1077,5 +1081,527 @@ describe.skipIf(!connectionString)(
         await assertEchoRejectedThenSingleCallback(f, 329);
       },
     );
+
+    async function controllerFixture(
+      fetchHandler?: (ctx: {
+        reqBody: VoiceToolExecutionRequest;
+        signal: AbortSignal | undefined;
+        req: EventEmitter & {
+          aborted: boolean;
+          complete: boolean;
+          destroyed: boolean;
+        };
+        res: EventEmitter & {
+          writableEnded: boolean;
+          writableFinished: boolean;
+          finished: boolean;
+          destroyed: boolean;
+          closed: boolean;
+        };
+        deliver: () => ReturnType<VoiceBookingController["executeToolCall"]>;
+      }) => Promise<Response>,
+    ) {
+      const sid = randomUUID(),
+        scopeId = randomUUID(),
+        brandId = `r03-${scopeId}`,
+        callId = randomUUID(),
+        lineId = randomUUID(),
+        profileId = randomUUID();
+      await pool.query(
+        "INSERT INTO crm.phase1_call_sessions VALUES ($1,'active',now(),now(),$2::jsonb)",
+        [callId, JSON.stringify({ callId, callerPhone: "0912345678" })],
+      );
+      await pool.query(
+        "INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping) VALUES ($1,$2,'test','{}')",
+        [scopeId, brandId],
+      );
+      await pool.query(
+        "INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id) VALUES ($1,'test',$2,$3,'test')",
+        [lineId, callId, brandId],
+      );
+      await pool.query(
+        "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
+        [profileId],
+      );
+      await pool.query(
+        `INSERT INTO voice.session (voice_session_id,call_id,provider_account_id,provider_call_id,resource_scope_id,line_binding_id,route_profile_id,route_profile_version,dialog_state,media_state,lease_epoch,input_epoch)
+      VALUES ($1,$2,'test',$2,$3,$4,$5,1,'collecting','active',1,0)`,
+        [sid, callId, scopeId, lineId, profileId],
+      );
+      await contacts.initializeContacts({
+        voiceSessionId: sid,
+        callerPhone: "0912345678",
+        consentRef: "callback-contact-consent",
+      });
+      const operationRef = `op_${randomUUID()}`,
+        taskRef = `task_${randomUUID()}`;
+      const intent = await repository.createOrGetTaskIntent({
+        voiceSessionId: sid,
+        taskRef,
+        operationRef,
+        action: "schedule_callback",
+        effect: "schedule_callback",
+        targetResourceType: "callback",
+      });
+      const p = await repository.createProposal({
+        proposalRef: `prop_${randomUUID()}`,
+        voiceSessionId: sid,
+        intentId: intent.intentId,
+        taskRef,
+        operationRef,
+        proposalVersion: 1,
+        effect: "schedule_callback",
+        resourceRefs: [],
+        payload: { callbackWindow: "今天稍後", pendingGoal: "確認接送地址" },
+        payloadHash: createHash("sha256")
+          .update(
+            JSON.stringify({
+              callbackWindow: "今天稍後",
+              pendingGoal: "確認接送地址",
+            }),
+          )
+          .digest("hex"),
+        resourceVersions: {},
+        policyVersion: "callback-v1",
+        locationEvidenceRefs: [],
+        authoritativeReadback: "請確認安排回撥以更正接送地址。",
+        readbackVersion: "v1",
+        confirmationPurpose: "schedule_callback",
+        expiresAt: new Date(Date.now() + 180_000).toISOString(),
+      });
+      const claims: VoiceCapabilityTokenClaims = {
+        iss: "drts_voice_capability_issuer",
+        aud: "voice-tool-gateway",
+        exp: Math.floor(Date.now() / 1000) + 300,
+        servicePrincipalId: "external-worker",
+        voiceSessionId: sid,
+        resourceScopeId: scopeId,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        scopes: ["session_execute"],
+      };
+      const controller = new VoiceBookingController(
+        {} as never,
+        {} as never,
+        undefined,
+        undefined,
+        { authenticate: async () => claims } as unknown as VoiceCapabilityGuard,
+        new VoiceSessionService(
+          sessionRepository,
+          undefined,
+          undefined,
+          retention,
+        ),
+        repository,
+        new VoiceBookingAuthorizationService(repository),
+        {} as never,
+        undefined,
+        undefined,
+        undefined,
+        contacts,
+        sessionRepository,
+        {} as never,
+        confirmation,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        callbacks,
+      );
+      const trackedControls: Array<{
+        req: EventEmitter;
+        res: EventEmitter;
+      }> = [];
+      const httpClient = new VoiceApiClient(
+        {
+          baseUrl: "https://fake.invalid",
+          fetchImpl: async (_url, init) => {
+            const reqBody = voiceToolExecutionRequestSchema.parse(
+              JSON.parse(String(init?.body ?? "{}")),
+            );
+            const req = Object.assign(new EventEmitter(), {
+              aborted: false,
+              complete: true,
+              destroyed: false,
+            });
+            const res = Object.assign(new EventEmitter(), {
+              writableEnded: false,
+              writableFinished: false,
+              finished: false,
+              destroyed: false,
+              closed: false,
+            });
+            trackedControls.push({ req, res });
+            const signal = init?.signal as AbortSignal | undefined;
+            const onAbort = () => {
+              if (!res.writableEnded) {
+                res.emit("close");
+              }
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+            const deliver = () =>
+              controller.executeToolCall(
+                sid,
+                { authorization: "Bearer external-worker-capability" },
+                reqBody,
+                `req_${randomUUID()}`,
+                req,
+                res,
+              );
+            try {
+              if (fetchHandler) {
+                return await fetchHandler({
+                  reqBody,
+                  signal,
+                  req,
+                  res,
+                  deliver,
+                });
+              }
+              const envelope = await deliver();
+              res.writableEnded = true;
+              res.emit("close");
+              return Response.json(envelope);
+            } finally {
+              signal?.removeEventListener("abort", onAbort);
+            }
+          },
+        },
+        { getToken: async () => "fixture" },
+      );
+      const api: Pick<
+        VoiceApiClient,
+        | "getSession"
+        | "issueCapability"
+        | "executeToolCall"
+        | "markConfirmationReadbackCompleted"
+      > = {
+        getSession: async () =>
+          ({ session: (await repository.findSessionById(sid))! }) as never,
+        issueCapability: async () => ({
+          token: "external-worker-capability",
+          tokenType: "Bearer",
+          expiresIn: 300,
+          claims,
+        }),
+        executeToolCall: httpClient.executeToolCall.bind(httpClient),
+        markConfirmationReadbackCompleted: async (_sid, _token, id, meta) => ({
+          confirmationId: id,
+          ...meta,
+          armed: await confirmation.markProposalReadbackCompleted({
+            voiceSessionId: sid,
+            confirmationId: id,
+            ...meta,
+          }),
+        }),
+      };
+      const bridge = createR03Bridge(sid, api);
+      bridges.push(bridge);
+      return {
+        sid,
+        p,
+        bridge,
+        present: async () => {
+          const count = bridge.events.length;
+          const result = await bridge.tool({
+            name: "present_confirmation",
+            args: { proposal_ref: p.proposalRef },
+          });
+          expect(result.outcome).toBe("ok");
+          await bridge.played(count + 1);
+          return result;
+        },
+        respond: (
+          ref = p.proposalRef,
+          decision: "confirm" | "correct" = "confirm",
+        ) =>
+          bridge.tool({
+            name: "respond_to_confirmation",
+            args: { proposal_ref: ref, decision },
+          }),
+        count: async () =>
+          Number(
+            (
+              await pool.query(
+                "SELECT count(*) AS count FROM voice.callback_task WHERE voice_session_id=$1",
+                [sid],
+              )
+            ).rows[0].count,
+          ),
+        listenerTotal: () =>
+          trackedControls.reduce(
+            (sum, { req, res }) =>
+              sum +
+              req.listenerCount("aborted") +
+              req.listenerCount("close") +
+              res.listenerCount("close"),
+            0,
+          ),
+      };
+    }
+
+    it("completes normally through VoiceBookingController despite post-body req close (complete=true) and cleans up listeners in PG", async () => {
+      const f = await controllerFixture(async ({ req, res, deliver }) => {
+        req.complete = true;
+        req.emit("close");
+        const envelope = await deliver();
+        res.writableEnded = true;
+        res.emit("close");
+        return Response.json(envelope);
+      });
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+      const res = await f.respond();
+      expect(res.outcome).toBe("ok");
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("consumed");
+      expect(await f.count()).toBe(1);
+      expect(f.listenerTotal()).toBe(0);
+    });
+
+    it("revokes in-flight confirmation through VoiceBookingController when fetch delivers after new speech onset in PG, then executes fresh answer once", async () => {
+      let intercepted = false;
+      let deliveryPromise:
+        | ReturnType<VoiceBookingController["executeToolCall"]>
+        | undefined;
+      const f = await controllerFixture(
+        async ({ reqBody, signal, deliver }) => {
+          if (
+            reqBody.toolCall.name === "respond_to_confirmation" &&
+            !intercepted
+          ) {
+            intercepted = true;
+            deliveryPromise = deliver();
+            deliveryPromise.catch(() => undefined);
+            f.bridge.speech(329);
+            f.bridge.silence();
+            signal?.throwIfAborted();
+          }
+          return Response.json(await deliver());
+        },
+      );
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+
+      const first = await f.respond();
+      expect(first).toMatchObject({
+        outcome: "pending",
+        error_code: "OPERATION_PENDING",
+      });
+      await expect(deliveryPromise).rejects.toThrow("voice_aborted");
+      await pool.query(
+        "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+        [f.sid],
+      );
+      expect(
+        (await repository.findActiveSessionConfirmation(f.sid))?.state,
+      ).toBe("awaiting_answer");
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("awaiting_confirmation");
+      expect(await f.count()).toBe(0);
+      expect(f.listenerTotal()).toBe(0);
+
+      expect(f.bridge.requests).toHaveLength(2);
+      const second = await f.bridge.tool(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+        } satisfies VoiceAgentToolCall,
+        f.bridge.requests[1]!.requestId,
+      );
+      expect(second.outcome).toBe("ok");
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("consumed");
+      expect(await f.count()).toBe(1);
+      expect(f.listenerTotal()).toBe(0);
+    });
+
+    it.each(["onset", "provider_onset", "ended"] as const)(
+      "revokes confirmation blocked on real PG SELECT ... FOR UPDATE when %s disconnects HTTP lifecycle, with zero mutations",
+      async (trigger) => {
+        let holdLock = false;
+        let deliverySettled: Promise<void> | undefined;
+        const f = await controllerFixture(async ({ reqBody, deliver }) => {
+          if (reqBody.toolCall.name === "respond_to_confirmation" && holdLock) {
+            const p = deliver();
+            deliverySettled = p.then(
+              () => undefined,
+              () => undefined,
+            );
+            return Response.json(await p);
+          }
+          return Response.json(await deliver());
+        });
+        await f.present();
+        f.bridge.speech();
+        f.bridge.silence();
+
+        const lockClient = await pool.connect();
+        let rolledBack = false;
+        try {
+          await lockClient.query("BEGIN");
+          await lockClient.query(
+            "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+            [f.sid],
+          );
+
+          holdLock = true;
+          const pendingRespond = f.respond();
+
+          let sawLockWait = false;
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            const waiting = await pool.query<{ count: string }>(
+              `SELECT count(*)::text AS count
+               FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND pid <> pg_backend_pid()
+                 AND wait_event_type = 'Lock'
+                 AND query LIKE '%voice.session%'`,
+            );
+            if (Number(waiting.rows[0]?.count ?? 0) > 0) {
+              sawLockWait = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          expect(sawLockWait).toBe(true);
+
+          if (trigger === "onset") {
+            f.bridge.speech(329);
+            f.bridge.silence();
+          } else if (trigger === "provider_onset") {
+            f.bridge.emit({
+              kind: "input_speech_started",
+              itemId: "pg_ctrl_prov_onset",
+            });
+          } else {
+            f.bridge.emit({
+              kind: "ended",
+              reason: "closed_by_provider",
+            });
+          }
+
+          const first = await pendingRespond;
+          expect(first).toMatchObject({
+            outcome: "pending",
+            error_code: "OPERATION_PENDING",
+          });
+
+          holdLock = false;
+          await lockClient.query("ROLLBACK");
+          rolledBack = true;
+        } finally {
+          holdLock = false;
+          if (!rolledBack) {
+            await lockClient.query("ROLLBACK").catch(() => undefined);
+          }
+          lockClient.release();
+        }
+
+        await deliverySettled;
+        await pool.query(
+          "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+          [f.sid],
+        );
+
+        expect(
+          (await repository.findActiveSessionConfirmation(f.sid))?.state,
+        ).toBe("awaiting_answer");
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("awaiting_confirmation");
+        expect(await f.count()).toBe(0);
+        expect(f.listenerTotal()).toBe(0);
+
+        if (trigger === "onset") {
+          expect(f.bridge.requests).toHaveLength(2);
+          const second = await f.bridge.tool(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+            } satisfies VoiceAgentToolCall,
+            f.bridge.requests[1]!.requestId,
+          );
+          expect(second.outcome).toBe("ok");
+          expect(
+            (await repository.findProposalByRef(f.p.proposalRef))?.status,
+          ).toBe("consumed");
+          expect(await f.count()).toBe(1);
+        } else if (trigger === "provider_onset") {
+          f.bridge.speech(329);
+          f.bridge.silence();
+          expect(f.bridge.requests).toHaveLength(2);
+          const second = await f.bridge.tool(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+            } satisfies VoiceAgentToolCall,
+            f.bridge.requests[1]!.requestId,
+          );
+          expect(second.outcome).toBe("ok");
+          expect(
+            (await repository.findProposalByRef(f.p.proposalRef))?.status,
+          ).toBe("consumed");
+          expect(await f.count()).toBe(1);
+        }
+      },
+    );
+
+    it("preserves durable PG receipt through VoiceBookingController when HTTP disconnects after API commit, and replays idempotently", async () => {
+      let abortedOnce = false;
+      const f = await controllerFixture(
+        async ({ reqBody, signal, res, deliver }) => {
+          const envelope = await deliver();
+          if (
+            reqBody.toolCall.name === "respond_to_confirmation" &&
+            !abortedOnce
+          ) {
+            abortedOnce = true;
+            f.bridge.speech(329);
+            f.bridge.silence();
+            res.emit("close");
+            signal?.throwIfAborted();
+          }
+          res.writableEnded = true;
+          res.emit("close");
+          return Response.json(envelope);
+        },
+      );
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+
+      const res = await f.respond();
+      expect(res).toMatchObject({
+        outcome: "pending",
+        error_code: "OPERATION_PENDING",
+      });
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("consumed");
+      expect(await f.count()).toBe(1);
+      expect(f.listenerTotal()).toBe(0);
+
+      const replay = await f.respond();
+      expect(replay).toMatchObject({
+        outcome: "ok",
+        data: { idempotent_replay: true },
+      });
+      expect(await f.count()).toBe(1);
+      expect(f.listenerTotal()).toBe(0);
+    });
   },
 );
