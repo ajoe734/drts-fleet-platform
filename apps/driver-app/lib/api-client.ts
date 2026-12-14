@@ -19,6 +19,7 @@ import type {
   DriverDeviceProvisioningSession,
   DriverTaskRecord,
   ForwardedDriverActionResponse,
+  UnifiedDriverTaskListResponse,
 } from "@drts/contracts";
 
 import {
@@ -965,6 +966,21 @@ async function sendPendingDriverTaskCompletion(
 export async function replayPendingDriverTaskCompletion(): Promise<DriverTaskRecord | null> {
   const pending = await loadPendingDriverTaskCompletion();
   return pending ? sendPendingDriverTaskCompletion(pending) : null;
+}
+
+export async function listUnifiedDriverTasksWithMeta(filters?: {
+  driverId?: string;
+}): Promise<UnifiedDriverTaskListResponse> {
+  const client = getDriverClient() as ApiClient & {
+    listUnifiedDriverTasksWithMeta?: (filters?: {
+      driverId?: string;
+    }) => Promise<UnifiedDriverTaskListResponse>;
+  };
+  if (typeof client.listUnifiedDriverTasksWithMeta === "function") {
+    return await client.listUnifiedDriverTasksWithMeta(filters);
+  }
+  const items = await client.listUnifiedDriverTasks(filters);
+  return { items };
 }
 
 export async function acceptForwardedDriverOffer(

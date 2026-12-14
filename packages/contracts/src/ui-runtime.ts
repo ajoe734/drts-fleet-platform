@@ -94,6 +94,9 @@ export interface UiRefreshMetadata {
   staleAfterMs: number;
   dataFreshness: "fresh" | "stale" | "degraded" | "unknown";
   source: "live" | "cache" | "sandbox" | "static";
+  lastSuccessfulRefreshAt?: string | null;
+  nextSuggestedRefreshAt?: string | null;
+  refreshReason?: string | null;
 }
 
 /**
@@ -207,6 +210,14 @@ export interface ActionReceipt {
   resourceId: string;
   status: "accepted" | "completed" | "failed";
   message: string;
+  requestId?: string;
+  actorId?: string | null;
+  actorType?: string;
+  tenantId?: string | null;
+  actionName?: string;
+  createdAt?: string;
+  nextActions?: ResourceActionDescriptor[];
+  links?: CrossAppResourceLink[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -383,48 +394,83 @@ export interface SearchResultRecord {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Q-DRV04 — DriverOpsInstruction
+// DriverOpsInstruction — Binding Contract §2 / UI Functional Contracts §3
 // ─────────────────────────────────────────────────────────────────────────────
 
+export const DRIVER_OPS_INSTRUCTION_KINDS = [
+  "none",
+  "reauth_required",
+  "go_offline_required",
+  "matching_suppressed",
+  "incident_hold",
+  "manual_fallback_pending",
+  "sync_failed",
+  "lost_race",
+  "cancelled_by_platform",
+  "proof_required",
+  "contact_ops",
+  "device_rebind_required",
+] as const;
+export type DriverOpsInstructionKind =
+  (typeof DRIVER_OPS_INSTRUCTION_KINDS)[number];
+
 /**
- * Ops-issued instruction surfaced to the driver, primarily for
- * manual-fallback scenarios when a forwarded order needs human
- * coordination (Q-DRV04). The driver app shows this as an in-app banner
- * + optional push, NOT as a static label — the message is operator-
- * authored and tied to a specific task.
- *
- * Consumed by: driver-app `/trip` (forwarded mode, manual fallback
- * state).
+ * Ops/backend-issued instruction surfaced to the driver across workspace,
+ * task inbox, trip detail, and platform presence (Binding Contract §2).
  */
 export interface DriverOpsInstruction {
   instructionId: string;
-  taskId: string;
+  kind: DriverOpsInstructionKind;
+  severity: "info" | "warning" | "critical";
+  title: string;
   message: string;
-  issuedBy: string;
-  issuedAt: string;
+  driverId: string;
+  platformCode?: string | null;
+  taskId?: string | null;
+  orderId?: string | null;
+  effectiveAt: string;
   expiresAt?: string | null;
+  availableActions: ResourceActionDescriptor[];
+  links?: CrossAppResourceLink[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Q-OPS09 — DriverMatchingSuppression
+// DriverMatchingSuppression — Binding Contract §3 / UI Functional Contracts §3
 // ─────────────────────────────────────────────────────────────────────────────
 
+export const DRIVER_MATCHING_SUPPRESSION_REASONS = [
+  "shift_offline",
+  "platform_offline",
+  "platform_reauth_required",
+  "driver_cert_invalid",
+  "vehicle_ineligible",
+  "incident_hold",
+  "manual_ops_hold",
+  "external_platform_suspension",
+  "compliance_hold",
+] as const;
+export type DriverMatchingSuppressionReason =
+  (typeof DRIVER_MATCHING_SUPPRESSION_REASONS)[number];
+
 /**
- * State record showing whether driver matching is currently suppressed
- * for a given driver, and why. Created by ops actions during an incident
- * or compliance hold; auto-lifted when the source incident resolves;
- * has a default 24h TTL unless extended by `ops_manager`.
- *
- * Consumed by: ops-console `/incidents/[id]` (visible state),
- * `/drivers/[id]` (banner + lift CTA), driver-app eligibility
- * computation (reflected in `eligibleServiceBuckets` + reasons).
+ * Canonical public matching suppression record (Binding Contract §3).
+ * Internal PG storage rows are mapped to this shape via a single canonical
+ * mapper so legacy simplified fields never leak across API/UI boundaries.
  */
 export interface DriverMatchingSuppression {
-  active: boolean;
-  reasonCode: "incident" | "compliance_hold" | "manual_ops_hold";
-  sourceIncidentId?: string | null;
-  expiresAt: string;
-  liftedAt: string | null;
+  suppressionId: string;
+  driverId: string;
+  platformCode: string | null;
+  serviceBucket?: string | null;
+  reason: DriverMatchingSuppressionReason;
+  reasonMessage: string;
+  status: "active" | "released";
+  createdAt: string;
+  releasedAt: string | null;
+  createdByActorId: string | null;
+  expiresAt?: string | null;
+  releaseAction?: ResourceActionDescriptor | null;
+  auditId?: string | null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

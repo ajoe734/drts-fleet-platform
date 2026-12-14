@@ -7,6 +7,7 @@ import type {
   CrossAppResourceLink,
   DriverLocationSnapshot,
   DriverMatchingSuppression,
+  DriverOpsInstruction,
   DriverRegistryRecord,
   DriverStatementRecord,
   DriverTaskRecord,
@@ -867,14 +868,26 @@ export default async function DriverDetailPage({
     null;
   const sosActive = Boolean(sosIncident);
   const suppressionIncident =
-    driverIncidents.find((incident) => readSuppression(incident)?.active) ??
-    null;
+    driverIncidents.find(
+      (incident) => readSuppression(incident)?.status === "active",
+    ) ?? null;
+  const presenceActiveSuppression =
+    presenceSummary?.matchingSuppressions?.find(
+      (suppression) => suppression.status === "active",
+    ) ?? null;
   const activeSuppression: DriverMatchingSuppression | null =
-    suppressionIncident ? readSuppression(suppressionIncident) : null;
+    (suppressionIncident ? readSuppression(suppressionIncident) : null) ??
+    presenceActiveSuppression;
   const suppressionIncidentId =
-    activeSuppression?.sourceIncidentId ??
+    (activeSuppression?.suppressionId.startsWith("incident:")
+      ? activeSuppression.suppressionId.slice("incident:".length)
+      : null) ??
     suppressionIncident?.incidentId ??
     null;
+  const driverOpsInstructions: DriverOpsInstruction[] = [
+    ...(presenceSummary?.opsInstructions ?? []),
+    ...driverIncidents.flatMap((incident) => incident.opsInstructions ?? []),
+  ];
   const sosIncidentHref = sosIncident
     ? `/incidents/${encodeURIComponent(sosIncident.incidentId)}`
     : undefined;
@@ -1096,11 +1109,15 @@ export default async function DriverDetailPage({
       id: "suppression",
       tone: "warn",
       eyebrow: detailT(locale, "activity.matchingSuppression"),
-      title: formatOpsCodeLabel(locale, activeSuppression.reasonCode),
-      timestamp: detailT(locale, "ttlUntil", {
-        value: formatDateTime(locale, activeSuppression.expiresAt),
-      }),
-      detail: detailT(locale, "activity.suppressionDetail"),
+      title: formatOpsCodeLabel(locale, activeSuppression.reason),
+      timestamp: activeSuppression.expiresAt
+        ? detailT(locale, "ttlUntil", {
+            value: formatDateTime(locale, activeSuppression.expiresAt),
+          })
+        : formatDateTime(locale, activeSuppression.createdAt),
+      detail:
+        activeSuppression.reasonMessage ||
+        detailT(locale, "activity.suppressionDetail"),
       ...(suppressionIncidentHref
         ? {
             actions: (
@@ -1114,6 +1131,24 @@ export default async function DriverDetailPage({
             ),
           }
         : {}),
+    });
+  }
+  const seenInstructionIds = new Set<string>();
+  for (const instruction of driverOpsInstructions) {
+    if (seenInstructionIds.has(instruction.instructionId)) continue;
+    seenInstructionIds.add(instruction.instructionId);
+    activityItems.push({
+      id: `instruction-${instruction.instructionId}`,
+      tone:
+        instruction.severity === "critical"
+          ? "danger"
+          : instruction.severity === "warning"
+            ? "warn"
+            : "info",
+      eyebrow: `${detailT(locale, "activity.opsInstruction")} · ${formatOpsCodeLabel(locale, instruction.kind)}`,
+      title: instruction.title,
+      timestamp: formatDateTime(locale, instruction.effectiveAt),
+      detail: instruction.message,
     });
   }
   for (const incident of openDriverIncidents.slice(0, 5)) {
@@ -1533,10 +1568,14 @@ export default async function DriverDetailPage({
             title={detailT(locale, "banner.suppressionActive")}
             body={`${formatOpsCodeLabel(
               locale,
-              activeSuppression.reasonCode,
-            )} · ${detailT(locale, "ttlUntil", {
-              value: formatDateTime(locale, activeSuppression.expiresAt),
-            })}`}
+              activeSuppression.reason,
+            )} · ${activeSuppression.reasonMessage}${
+              activeSuppression.expiresAt
+                ? ` · ${detailT(locale, "ttlUntil", {
+                    value: formatDateTime(locale, activeSuppression.expiresAt),
+                  })}`
+                : ""
+            }`}
             actions={
               suppressionIncidentHref
                 ? renderDriverAction(

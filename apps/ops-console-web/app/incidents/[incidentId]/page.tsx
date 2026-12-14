@@ -376,6 +376,9 @@ function inferSuppression(
   incident: IncidentRuntimeRecord,
   driver: DriverRegistryRecord | null,
 ): DriverMatchingSuppression | null {
+  if (incident.matchingSuppression) {
+    return incident.matchingSuppression;
+  }
   if (incident.driverMatchingSuppression) {
     return incident.driverMatchingSuppression;
   }
@@ -385,11 +388,19 @@ function inferSuppression(
     incident.relatedDriverId
   ) {
     return {
-      active: true,
-      reasonCode: "incident",
-      sourceIncidentId: incident.incidentId,
+      suppressionId: `incident:${incident.incidentId}`,
+      driverId: incident.relatedDriverId,
+      platformCode: null,
+      reason: "incident_hold",
+      reasonMessage:
+        "Driver matching is suspended due to an active operational incident.",
+      status: "active",
+      createdAt: incident.createdAt,
+      releasedAt: null,
+      createdByActorId: incident.reportedBy ?? null,
       expiresAt: incident.updatedAt,
-      liftedAt: null,
+      releaseAction: null,
+      auditId: null,
     };
   }
 
@@ -1511,7 +1522,7 @@ export default async function IncidentDetailPage({
               theme={theme}
               title={t("incidents.detail.suppression.title", locale)}
             >
-              {suppression?.active ? (
+              {suppression?.status === "active" ? (
                 <div style={{ display: "grid", gap: 12 }}>
                   <Banner
                     theme={theme}
@@ -1522,7 +1533,7 @@ export default async function IncidentDetailPage({
                     }
                     body={[
                       t("incidents.detail.suppression.reason", locale, {
-                        reason: suppression.reasonCode,
+                        reason: suppression.reason,
                       }),
                       suppression.expiresAt
                         ? t("incidents.detail.suppression.expires", locale, {
@@ -1538,29 +1549,66 @@ export default async function IncidentDetailPage({
                     cols={1}
                     items={[
                       {
-                        k: t("incidents.detail.suppression.reasonCode", locale),
-                        v: formatOpsCodeLabel(locale, suppression.reasonCode),
-                      },
-                      {
-                        k: t("incidents.detail.suppression.expiresAt", locale),
-                        v: formatDateTime(locale, suppression.expiresAt),
+                        k: t("incidents.detail.suppression.suppressionId", locale),
+                        v: suppression.suppressionId,
                         mono: true,
                       },
+                      {
+                        k: t("incidents.detail.suppression.reasonCode", locale),
+                        v: formatOpsCodeLabel(locale, suppression.reason),
+                      },
+                      ...(suppression.expiresAt
+                        ? [
+                            {
+                              k: t("incidents.detail.suppression.expiresAt", locale),
+                              v: formatDateTime(locale, suppression.expiresAt),
+                              mono: true,
+                            },
+                          ]
+                        : []),
                       {
                         k: t(
                           "incidents.detail.suppression.sourceIncident",
                           locale,
                         ),
-                        v: suppression.sourceIncidentId ?? incident.incidentId,
+                        v: incident.incidentId,
+                      },
+                      {
+                        k: t("incidents.detail.suppression.auditId", locale),
+                        v: suppression.auditId ?? "—",
+                        mono: true,
                       },
                       {
                         k: t("incidents.detail.suppression.liftedAt", locale),
-                        v: suppression.liftedAt
-                          ? formatDateTime(locale, suppression.liftedAt)
+                        v: suppression.releasedAt
+                          ? formatDateTime(locale, suppression.releasedAt)
                           : "—",
                       },
                     ]}
                   />
+                  {incident.opsInstructions && incident.opsInstructions.length > 0 ? (
+                    <div style={{ display: "grid", gap: 6 }}>
+                      <strong style={{ fontSize: 12 }}>
+                        {t("incidents.detail.opsInstructions.title", locale)}
+                      </strong>
+                      {incident.opsInstructions.map((inst) => (
+                        <div
+                          key={inst.instructionId}
+                          style={{
+                            fontSize: 12,
+                            color: theme.textMuted,
+                            borderTop: `1px solid ${theme.border}`,
+                            paddingTop: 6,
+                          }}
+                        >
+                          <div>
+                            <strong>{inst.title}</strong> ({inst.kind})
+                          </div>
+                          <div>{inst.message}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ) : incident.relatedDriverId ? (
                 <EmptyStateBlock

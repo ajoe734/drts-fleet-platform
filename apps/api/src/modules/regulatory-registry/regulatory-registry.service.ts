@@ -44,6 +44,7 @@ import type {
   DriverLocationHeartbeatCommand,
   DriverLocationFreshness,
   DriverLocationSnapshot,
+  DriverMatchingSuppression,
   DriverTrackingStatus,
   DriverMasterLifecycleStatus,
   DriverRegistryRecord,
@@ -82,6 +83,13 @@ import {
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import {
+  isPersistedSuppressionActive,
+  mapPersistedSuppressionToPublic,
+  parsePersistedSuppressionRow,
+  type PersistedDriverMatchingSuppression,
+  type PersistedSuppressionRowInput,
+} from "../incident/driver-ops-instruction";
 import {
   LIVE_MAP_FIXTURE_DRIVER_ID,
   isIsolatedLiveMapFixture,
@@ -1035,7 +1043,7 @@ export class RegulatoryRegistryService
 
   private matchingSuppressions = new Map<
     string,
-    import("@drts/contracts").DriverMatchingSuppression[]
+    PersistedDriverMatchingSuppression[]
   >();
 
   prepareMatchingSuppressions(driverId?: string) {
@@ -1046,27 +1054,36 @@ export class RegulatoryRegistryService
   }
 
   private applyMatchingSuppressions(
-    rows: {
-      driver_id: string;
-      record: import("@drts/contracts").DriverMatchingSuppression;
-    }[],
+    rows: readonly PersistedSuppressionRowInput[],
     driverId?: string,
   ) {
     if (driverId) this.matchingSuppressions.delete(driverId);
     else this.matchingSuppressions.clear();
     for (const row of rows) {
-      const list = this.matchingSuppressions.get(row.driver_id) ?? [];
-      list.push({ ...row.record });
-      this.matchingSuppressions.set(row.driver_id, list);
+      const parsed = parsePersistedSuppressionRow(row);
+      if (!parsed) continue;
+      const list = this.matchingSuppressions.get(parsed.driverId) ?? [];
+      list.push(parsed);
+      this.matchingSuppressions.set(parsed.driverId, list);
     }
   }
 
   hasActiveMatchingSuppression(driverId: string, at = Date.now()) {
-    return (this.matchingSuppressions.get(driverId) ?? []).some(
-      (hold) =>
-        hold.active &&
-        hold.liftedAt === null &&
-        Date.parse(hold.expiresAt) > at,
+    return (this.matchingSuppressions.get(driverId) ?? []).some((hold) =>
+      isPersistedSuppressionActive(hold, at),
+    );
+  }
+
+  getPublicMatchingSuppressions(
+    driverId: string,
+    audience: "driver" | "ops" = "driver",
+    at = Date.now(),
+  ): DriverMatchingSuppression[] {
+    return (this.matchingSuppressions.get(driverId) ?? []).map((hold) =>
+      mapPersistedSuppressionToPublic(hold, {
+        nowMs: at,
+        audience,
+      }),
     );
   }
 

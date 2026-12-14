@@ -8,6 +8,7 @@ import {
   type PlatformEarningsByPlatformResponse,
   type PlatformEarningsItem,
   type PlatformEarningsSummary,
+  type UiRefreshMetadata,
 } from "@drts/contracts";
 
 import {
@@ -19,6 +20,7 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import { DriverRefreshMetadataBar } from "@/components/ops-instruction/driver-ops-instruction";
 import { DriverStatementRow } from "@/components/earnings/driver-statement-row";
 import {
   formatDriverError,
@@ -328,6 +330,8 @@ export default function EarningsScreen() {
   const { driverEarningsPeriodOptions, driverStrings } =
     useDriverStringResources();
   const [summary, setSummary] = useState<PlatformEarningsSummary | null>(null);
+  const [refreshMetadata, setRefreshMetadata] =
+    useState<UiRefreshMetadata | null>(null);
   const [platformItems, setPlatformItems] = useState<
     PlatformEarningsByPlatformResponse["items"]
   >([]);
@@ -346,6 +350,7 @@ export default function EarningsScreen() {
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
       setSummary(null);
+      setRefreshMetadata(null);
       setPlatformItems([]);
       setStatements([]);
       setStatementError(null);
@@ -356,6 +361,7 @@ export default function EarningsScreen() {
   const loadDashboard = async (period: PeriodKey) => {
     if (!isDriverIdentityProvisioned()) {
       setSummary(null);
+      setRefreshMetadata(null);
       setPlatformItems([]);
       setStatements([]);
       setStatementError(null);
@@ -366,8 +372,10 @@ export default function EarningsScreen() {
 
     try {
       const requests: [
-        Promise<PlatformEarningsSummary>,
-        Promise<PlatformEarningsByPlatformResponse>,
+        Promise<PlatformEarningsSummary & { refresh?: UiRefreshMetadata }>,
+        Promise<
+          PlatformEarningsByPlatformResponse & { refresh?: UiRefreshMetadata }
+        >,
         Promise<{
           rows: DriverStatementRecord[];
           error: string | (() => string) | null;
@@ -394,6 +402,9 @@ export default function EarningsScreen() {
         await Promise.all(requests);
 
       setSummary(summaryResponse);
+      setRefreshMetadata(
+        summaryResponse.refresh ?? byPlatformResponse.refresh ?? null,
+      );
       setPlatformItems(byPlatformResponse.items);
       setStatements(
         [...statementResult.rows].sort((left, right) =>
@@ -591,6 +602,8 @@ export default function EarningsScreen() {
           </Btn>
         }
       />
+
+      <DriverRefreshMetadataBar refresh={refreshMetadata} />
 
       {error ? (
         <Banner

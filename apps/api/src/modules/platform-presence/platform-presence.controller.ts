@@ -1,15 +1,19 @@
+import { randomUUID } from "node:crypto";
 import {
   Body,
   Controller,
   Get,
   Headers,
   HttpStatus,
+  Optional,
   Post,
   Query,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import type {
+  ActionReceipt,
   BindPlatformAccountCommand,
+  PlatformPresenceRecord,
   PlatformPresenceSummary,
   RecordPlatformHeartbeatCommand,
   SetPlatformBusyCommand,
@@ -17,6 +21,7 @@ import type {
   SetPlatformOnlineCommand,
   UnbindPlatformAccountCommand,
 } from "@drts/contracts";
+import { toActionReceipt } from "../../common/action-receipt";
 import {
   ApiRequestError,
   toApiSuccessEnvelope,
@@ -30,11 +35,58 @@ import {
 } from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import { READ_HEAVY_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
+import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import { resolveAuditLogActorType } from "../incident/driver-ops-instruction";
 import { PlatformPresenceService } from "./platform-presence.service";
 
 @Controller("platform-presence")
 export class PlatformPresenceController {
-  constructor(private readonly service: PlatformPresenceService) {}
+  constructor(
+    private readonly service: PlatformPresenceService,
+    @Optional()
+    private readonly auditNotificationService?: AuditNotificationService,
+  ) {}
+
+  private buildMutationReceipt(
+    actionName: string,
+    record: PlatformPresenceRecord,
+    identity: BootstrapRequestIdentity | null,
+    resolvedRequestId: string,
+    message: string,
+  ): ActionReceipt | undefined {
+    if (!this.auditNotificationService) {
+      return undefined;
+    }
+    const actorType = resolveAuditLogActorType(identity?.actorType);
+    const auditLog = this.auditNotificationService.recordAuditLog({
+      actorId: identity?.actorId ?? record.driverId,
+      actorType,
+      tenantId: identity?.tenantId ?? null,
+      moduleName: "platform_presence",
+      actionName,
+      resourceType: "platform_presence",
+      resourceId: `${record.driverId}:${record.platformCode}`,
+      requestId: resolvedRequestId,
+      newValuesSummary: {
+        platformCode: record.platformCode,
+        status: record.status,
+        bindingState: record.bindingState ?? null,
+      },
+    });
+    return {
+      ...toActionReceipt({
+        auditLog,
+        actionId: resolvedRequestId,
+        message,
+      }),
+      requestId: auditLog.requestId,
+      actorId: auditLog.actorId,
+      actorType: auditLog.actorType,
+      tenantId: auditLog.tenantId,
+      actionName,
+      createdAt: auditLog.createdAt,
+    };
+  }
 
   private resolveDriverId(
     identity: BootstrapRequestIdentity | null,
@@ -147,6 +199,7 @@ export class PlatformPresenceController {
   ) {
     this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
 
     const rec = await this.service.bindAccount(
       driverId,
@@ -154,7 +207,17 @@ export class PlatformPresenceController {
       body.accountId ?? null,
       { enforceDriverSelfService: this.isDriverCaller(identity) },
     );
-    return toApiSuccessEnvelope(rec, requestId);
+    const actionReceipt = this.buildMutationReceipt(
+      "bind_platform_account",
+      rec,
+      identity,
+      resolvedRequestId,
+      `Platform ${rec.platformCode} bound.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...rec, actionReceipt } : rec,
+      resolvedRequestId,
+    );
   }
 
   @Post("unbind")
@@ -168,6 +231,7 @@ export class PlatformPresenceController {
   ) {
     this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
 
     const rec = await this.service.unbindAccount(driverId, body.platformCode, {
       ...(body.expectedAccountId !== undefined
@@ -179,7 +243,17 @@ export class PlatformPresenceController {
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
       enforceDriverSelfService: this.isDriverCaller(identity),
     });
-    return toApiSuccessEnvelope(rec, requestId);
+    const actionReceipt = this.buildMutationReceipt(
+      "unbind_platform_account",
+      rec,
+      identity,
+      resolvedRequestId,
+      `Platform ${rec.platformCode} unbound.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...rec, actionReceipt } : rec,
+      resolvedRequestId,
+    );
   }
 
   @Post("online")
@@ -193,6 +267,7 @@ export class PlatformPresenceController {
   ) {
     this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
 
     const rec = await this.service.setOnline(
       driverId,
@@ -208,7 +283,17 @@ export class PlatformPresenceController {
         enforceDriverSelfService: this.isDriverCaller(identity),
       },
     );
-    return toApiSuccessEnvelope(rec, requestId);
+    const actionReceipt = this.buildMutationReceipt(
+      "set_platform_online",
+      rec,
+      identity,
+      resolvedRequestId,
+      `Platform ${rec.platformCode} set online.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...rec, actionReceipt } : rec,
+      resolvedRequestId,
+    );
   }
 
   @Post("offline")
@@ -222,6 +307,7 @@ export class PlatformPresenceController {
   ) {
     this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
 
     const rec = await this.service.setOffline(driverId, body.platformCode, {
       ...(body.expectedAccountId !== undefined
@@ -232,7 +318,17 @@ export class PlatformPresenceController {
         : {}),
       enforceDriverSelfService: this.isDriverCaller(identity),
     });
-    return toApiSuccessEnvelope(rec, requestId);
+    const actionReceipt = this.buildMutationReceipt(
+      "set_platform_offline",
+      rec,
+      identity,
+      resolvedRequestId,
+      `Platform ${rec.platformCode} set offline.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...rec, actionReceipt } : rec,
+      resolvedRequestId,
+    );
   }
 
   @Post("busy")
@@ -246,9 +342,20 @@ export class PlatformPresenceController {
   ) {
     this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
 
     const rec = await this.service.setBusy(driverId, body.platformCode);
-    return toApiSuccessEnvelope(rec, requestId);
+    const actionReceipt = this.buildMutationReceipt(
+      "set_platform_busy",
+      rec,
+      identity,
+      resolvedRequestId,
+      `Platform ${rec.platformCode} set busy.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...rec, actionReceipt } : rec,
+      resolvedRequestId,
+    );
   }
 
   @Post("heartbeat")
@@ -262,8 +369,22 @@ export class PlatformPresenceController {
   ) {
     this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
 
     const rec = await this.service.recordHeartbeat(driverId, body.platformCode);
-    return toApiSuccessEnvelope(rec, requestId);
+    if (!rec) {
+      return toApiSuccessEnvelope(rec, resolvedRequestId);
+    }
+    const actionReceipt = this.buildMutationReceipt(
+      "record_platform_heartbeat",
+      rec,
+      identity,
+      resolvedRequestId,
+      `Platform ${rec.platformCode} heartbeat recorded.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...rec, actionReceipt } : rec,
+      resolvedRequestId,
+    );
   }
 }

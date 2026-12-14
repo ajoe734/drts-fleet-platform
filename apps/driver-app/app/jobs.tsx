@@ -14,11 +14,15 @@ import { Ionicons } from "@expo/vector-icons";
 import { Redirect, useRouter } from "expo-router";
 import {
   PLATFORM_CODE_REGISTRY,
+  type ActionReceipt,
+  type DriverMatchingSuppression,
+  type DriverOpsInstruction,
   type DriverTaskAction,
   type DriverTaskRecord,
   type DriverTaskOrderSummary,
   type ForwardedDriverActionResponse,
   type PlatformCode,
+  type UiRefreshMetadata,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
 
@@ -33,6 +37,13 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+  isForwardedTaskActionAuthorized,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import { AuthorityBanner, PlatformBadge } from "@/components/ui";
 import {
   acceptForwardedDriverOffer,
@@ -43,6 +54,7 @@ import {
   initializeDriverIdentity,
   isDriverIdentityHydrated,
   isDriverIdentityProvisioned,
+  listUnifiedDriverTasksWithMeta,
   registerProtectedCacheClearHandler,
   rejectForwardedDriverOffer,
 } from "@/lib/api-client";
@@ -55,6 +67,7 @@ import {
 } from "@/lib/operational-labels";
 import { getDriverLocale } from "@/lib/driver-locale";
 import {
+  buildCachedJobsRefreshMetadata,
   clearDriverJobsSnapshot,
   getDriverJobsSnapshot,
   isDriverJobsSnapshotStale,
@@ -384,7 +397,8 @@ function buildFallbackUnifiedTaskView(
             : forwarded
               ? "read_only"
               : "blocked",
-    allowedActions: getAllowedActionsFromTask(task, forwarded),
+    allowedActions: forwarded ? [] : getAllowedActionsFromTask(task, false),
+    ...(forwarded ? { availableActions: [] } : {}),
     routeLocked: forwarded || !task.routeProvided,
     fareAuthority: forwarded ? "external_platform" : "drts",
     settlementAuthority: forwarded ? "external_platform" : "drts",
@@ -494,7 +508,8 @@ function canAcceptForwardedTask(
     !isOwnedTask(task) &&
     !hasSyncIssue(task) &&
     task.driverActionState === "action_required" &&
-    task.allowedActions.includes("accept")
+    task.allowedActions.includes("accept") &&
+    isForwardedTaskActionAuthorized(task, "accept")
   );
 }
 
@@ -507,7 +522,8 @@ function canRejectForwardedTask(
     !isOwnedTask(task) &&
     !hasSyncIssue(task) &&
     task.driverActionState === "action_required" &&
-    task.allowedActions.includes("reject")
+    task.allowedActions.includes("reject") &&
+    isForwardedTaskActionAuthorized(task, "reject")
   );
 }
 
@@ -1394,6 +1410,17 @@ export default function JobsScreen() {
   const [activeNotice, setActiveNotice] = useState<InlineNotice | null>(null);
   const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [refreshMetadata, setRefreshMetadata] =
+    useState<UiRefreshMetadata | null>(null);
+  const [opsInstructions, setOpsInstructions] = useState<
+    DriverOpsInstruction[]
+  >([]);
+  const [matchingSuppressions, setMatchingSuppressions] = useState<
+    DriverMatchingSuppression[]
+  >([]);
+  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
+    null,
+  );
   const [usingCachedSnapshot, setUsingCachedSnapshot] = useState(false);
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
@@ -1425,6 +1452,10 @@ export default function JobsScreen() {
     const unregister = registerProtectedCacheClearHandler(() => {
       setTasks([]);
       setOrderMap({});
+      setRefreshMetadata(null);
+      setOpsInstructions([]);
+      setMatchingSuppressions([]);
+      setActionReceipt(null);
       setUsingCachedSnapshot(false);
       clearDriverJobsSnapshot();
     });
@@ -1435,6 +1466,9 @@ export default function JobsScreen() {
     if (!isDriverIdentityProvisioned()) {
       setTasks([]);
       setOrderMap({});
+      setRefreshMetadata(null);
+      setOpsInstructions([]);
+      setMatchingSuppressions([]);
       return;
     }
 
@@ -1442,13 +1476,20 @@ export default function JobsScreen() {
 
     try {
       let fetchedTasks: UnifiedDriverTaskView[] = [];
+      let nextRefresh: UiRefreshMetadata | null = null;
+      let nextInstructions: DriverOpsInstruction[] = [];
+      let nextSuppressions: DriverMatchingSuppression[] = [];
       let degraded = false;
       const pendingCompletionPromise = getPendingDriverTaskCompletion().catch(
         () => null,
       );
 
       try {
-        fetchedTasks = await client.listUnifiedDriverTasks();
+        const metaResponse = await listUnifiedDriverTasksWithMeta();
+        fetchedTasks = metaResponse.items;
+        nextRefresh = metaResponse.refresh ?? null;
+        nextInstructions = metaResponse.opsInstructions ?? [];
+        nextSuppressions = metaResponse.matchingSuppressions ?? [];
       } catch {
         const legacyTasks = await client.listDriverTasks();
         fetchedTasks = legacyTasks.map(buildFallbackUnifiedTaskView);
@@ -1456,6 +1497,9 @@ export default function JobsScreen() {
       }
 
       setTasks(fetchedTasks);
+      setRefreshMetadata(nextRefresh);
+      setOpsInstructions(nextInstructions);
+      setMatchingSuppressions(nextSuppressions);
       setFallbackMode(degraded);
       const pendingCompletion = await pendingCompletionPromise;
       setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
@@ -1469,12 +1513,19 @@ export default function JobsScreen() {
       const fetchedAt = new Date().toISOString();
       setLastSyncedAt(fetchedAt);
       setUsingCachedSnapshot(false);
-      saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt);
+      saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt, {
+        refresh: nextRefresh,
+        opsInstructions: nextInstructions,
+        matchingSuppressions: nextSuppressions,
+      });
     } catch (nextError: unknown) {
       const cached = getDriverJobsSnapshot();
       if (cached) {
         setTasks(cached.tasks);
         setOrderMap(cached.orderMap);
+        setRefreshMetadata(buildCachedJobsRefreshMetadata(cached));
+        setOpsInstructions(cached.opsInstructions ?? []);
+        setMatchingSuppressions(cached.matchingSuppressions ?? []);
         setFallbackMode(false);
         setError(null);
         setLastSyncedAt(cached.fetchedAt);
@@ -1484,6 +1535,9 @@ export default function JobsScreen() {
 
       setTasks([]);
       setOrderMap({});
+      setRefreshMetadata(null);
+      setOpsInstructions([]);
+      setMatchingSuppressions([]);
       setFallbackMode(false);
       setUsingCachedSnapshot(false);
       setError(() => () => getErrorMessage(nextError) || driverMessage("m0563"));
@@ -1543,6 +1597,14 @@ export default function JobsScreen() {
       return;
     }
 
+    if (!isForwardedTaskActionAuthorized(task, action)) {
+      setActiveNotice({
+        tone: "warn",
+        title: driverMessage("m2090"),
+      });
+      return;
+    }
+
     try {
       setSubmittingTaskId(task.taskId);
       setActiveNotice(null);
@@ -1553,6 +1615,9 @@ export default function JobsScreen() {
               task.taskId,
               "driver_declined_forwarded_offer",
             );
+      if (result.actionReceipt) {
+        setActionReceipt(result.actionReceipt);
+      }
       const summary = describeForwardedActionOutcome(result.outcome, action);
       setActiveNotice({
         tone: summary.tone,
@@ -1874,6 +1939,25 @@ export default function JobsScreen() {
       />
 
       {renderNoticeBanner()}
+      <DriverRefreshMetadataBar
+        refresh={refreshMetadata}
+        fallbackGeneratedAt={lastSyncedAt}
+      />
+      <DriverActionReceiptBanner
+        receipt={actionReceipt}
+        onDismiss={() => setActionReceipt(null)}
+      />
+      <DriverMatchingSuppressionBanner suppressions={matchingSuppressions} />
+      <DriverOpsInstructionList
+        instructions={opsInstructions}
+        onActionPress={(instruction) => {
+          if (instruction.taskId) {
+            openTripWorkspace(instruction.taskId);
+          } else if (instruction.platformCode) {
+            router.push("/platform-presence");
+          }
+        }}
+      />
       {renderContent()}
 
       {layoutVariant === "B" && selectedFilter !== "all" && tasks.length > 0 ? (

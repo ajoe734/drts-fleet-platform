@@ -777,7 +777,7 @@ export default async function DriversPage({ searchParams }: DriversPageProps) {
           activeForwardedStatuses.has(order.status),
       ),
       matchingSuppression: driver.matchingSuppression ?? null,
-      suppressionActive: driver.matchingSuppression?.active === true,
+      suppressionActive: driver.matchingSuppression?.status === "active",
       availableActions: driver.availableActions ?? [],
     };
   });

@@ -12,11 +12,15 @@ import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { ApiClientError } from "@drts/api-client";
 import type {
+  ActionReceipt,
+  DriverMatchingSuppression,
+  DriverOpsInstruction,
   DriverTaskRecord,
   ForwardedDriverActionOutcome,
   ForwardedDriverActionResponse,
   OwnedOrderRecord,
   PlatformPresenceSummary,
+  UiRefreshMetadata,
   UnifiedDriverTaskView,
 } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web/canvas-tokens";
@@ -33,6 +37,13 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+  isForwardedTaskActionAuthorized,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import DriverTripMap, {
   type DriverTripMapLocation,
 } from "@/components/driver-trip-map";
@@ -1065,6 +1076,17 @@ export default function TripScreen() {
     useState<UnifiedDriverTaskView | null>(null);
   const [platformPresenceSummary, setPlatformPresenceSummary] =
     useState<PlatformPresenceSummary | null>(null);
+  const [tripRefresh, setTripRefresh] = useState<UiRefreshMetadata | null>(
+    null,
+  );
+  const [tripOpsInstructions, setTripOpsInstructions] = useState<
+    DriverOpsInstruction[]
+  >([]);
+  const [tripSuppressions, setTripSuppressions] = useState<
+    DriverMatchingSuppression[]
+  >([]);
+  const [lastActionReceipt, setLastActionReceipt] =
+    useState<ActionReceipt | null>(null);
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
@@ -1269,10 +1291,10 @@ export default function TripScreen() {
       tripExperienceState === "forwarded_pending");
   const forwardedAcceptAllowed =
     isForwardedOffer &&
-    (taskViewDetail?.allowedActions.includes("accept") ?? true);
+    isForwardedTaskActionAuthorized(taskViewDetail, "accept");
   const forwardedRejectAllowed =
     isForwardedOffer &&
-    (taskViewDetail?.allowedActions.includes("reject") ?? true);
+    isForwardedTaskActionAuthorized(taskViewDetail, "reject");
   const ownedRejectAllowed =
     !isForwardedTrip &&
     taskDetail?.status === "pending_acceptance" &&
@@ -1663,10 +1685,36 @@ export default function TripScreen() {
         setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
         setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
         setPlatformPresenceSummary(presenceSummary);
-        setTaskViewDetail(
+        const matchedView =
           unifiedTasks?.find((task) => task.taskId === firstTask?.taskId) ??
+          null;
+        setTaskViewDetail(matchedView);
+        setTripRefresh(
+          matchedView?.refresh ??
+            firstTask?.refresh ??
+            presenceSummary?.refresh ??
             null,
         );
+        const mergedSuppressions = Array.from(
+          new Map(
+            [
+              ...(presenceSummary?.matchingSuppressions ?? []),
+              ...(matchedView?.matchingSuppressions ?? []),
+              ...(firstTask?.matchingSuppressions ?? []),
+            ].map((item) => [item.suppressionId, item]),
+          ).values(),
+        );
+        const mergedInstructions = Array.from(
+          new Map(
+            [
+              ...(presenceSummary?.opsInstructions ?? []),
+              ...(matchedView?.opsInstructions ?? []),
+              ...(firstTask?.opsInstructions ?? []),
+            ].map((item) => [item.instructionId, item]),
+          ).values(),
+        );
+        setTripSuppressions(mergedSuppressions);
+        setTripOpsInstructions(mergedInstructions);
       };
       if (!firstTask?.orderId) {
         commitTask();
@@ -2099,33 +2147,55 @@ export default function TripScreen() {
 
     if (!isCurrentTask()) return;
 
+    if (isForwardedTrip) {
+      const descriptorAction =
+        action === "arrived" ? "arrived_pickup" : action;
+      if (!isForwardedTaskActionAuthorized(taskViewDetail, descriptorAction)) {
+        Alert.alert(driverMessage("m1618"), driverMessage("m2090"));
+        return;
+      }
+    }
+
     try {
       waypointActionInFlightRef.current = actionTaskId;
       setSubmittingAction(action);
 
+      let updatedTaskReceipt: ActionReceipt | undefined;
       switch (action) {
-        case "accept":
-          await client.acceptTask(taskDetail.taskId, { acceptedAt: now });
+        case "accept": {
+          const accepted = await client.acceptTask(taskDetail.taskId, {
+            acceptedAt: now,
+          });
+          updatedTaskReceipt = accepted.actionReceipt;
           break;
-        case "depart":
-          await client.departTask(taskDetail.taskId, {
+        }
+        case "depart": {
+          const departed = await client.departTask(taskDetail.taskId, {
             departedAt: now,
             ...(waypointVisit
               ? { waypointSequence: waypointVisit.sequence }
               : {}),
           });
+          updatedTaskReceipt = departed.actionReceipt;
           break;
-        case "arrived":
-          await client.arrivedPickupTask(taskDetail.taskId, {
+        }
+        case "arrived": {
+          const arrived = await client.arrivedPickupTask(taskDetail.taskId, {
             arrivedAt: now,
             ...(waypointVisit
               ? { waypointSequence: waypointVisit.sequence }
               : {}),
           });
+          updatedTaskReceipt = arrived.actionReceipt;
           break;
-        case "start":
-          await client.startTask(taskDetail.taskId, { startedAt: now });
+        }
+        case "start": {
+          const started = await client.startTask(taskDetail.taskId, {
+            startedAt: now,
+          });
+          updatedTaskReceipt = started.actionReceipt;
           break;
+        }
         case "complete":
           if (completionSubmitBlocker === "proof_requirements_unavailable") {
             Alert.alert(driverMessage("m0693"), driverMessage("m0516"));
@@ -2156,28 +2226,38 @@ export default function TripScreen() {
             return;
           }
 
-          await submitDriverTaskCompletion(taskDetail.taskId, {
-            ...actualFareInput.command,
-            completedAt: now,
-            actualDistanceKm: roundTripDistanceKm(liveDistanceKm),
-            actualDurationSec: calculateTripDurationSec(
-              tripStartTimeRef.current,
-            ),
-            proof: proofBundleHasEvidence
-              ? {
-                  photos: proofPhotos.map((photo) => photo.base64),
-                  signatureId:
-                    normalizeCompletionProofText(signoffReference) ?? undefined,
-                  expenseItems: expenseItem ? [expenseItem] : undefined,
-                }
-              : undefined,
-          });
+          {
+            const completed = await submitDriverTaskCompletion(
+              taskDetail.taskId,
+              {
+                ...actualFareInput.command,
+                completedAt: now,
+                actualDistanceKm: roundTripDistanceKm(liveDistanceKm),
+                actualDurationSec: calculateTripDurationSec(
+                  tripStartTimeRef.current,
+                ),
+                proof: proofBundleHasEvidence
+                  ? {
+                      photos: proofPhotos.map((photo) => photo.base64),
+                      signatureId:
+                        normalizeCompletionProofText(signoffReference) ??
+                        undefined,
+                      expenseItems: expenseItem ? [expenseItem] : undefined,
+                    }
+                  : undefined,
+              },
+            );
+            updatedTaskReceipt = completed.actionReceipt;
+          }
           break;
         default:
           return;
       }
 
       if (!isCurrentTask()) return;
+      if (updatedTaskReceipt) {
+        setLastActionReceipt(updatedTaskReceipt);
+      }
 
       if (action === "complete") {
         await stopDriverLocationHeartbeat();
@@ -2242,10 +2322,13 @@ export default function TripScreen() {
     setSubmittingAction("owned_reject");
     setOwnedRejectionError(null);
     try {
-      await getDriverClient().rejectTask(taskDetail.taskId, {
+      const rejected = await getDriverClient().rejectTask(taskDetail.taskId, {
         reasonCode: "driver_rejected",
         ...(reasonNote ? { reasonNote } : {}),
       });
+      if (rejected.actionReceipt) {
+        setLastActionReceipt(rejected.actionReceipt);
+      }
       setOwnedRejectionOpen(false);
       await loadTrip(false);
       Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
@@ -2275,6 +2358,9 @@ export default function TripScreen() {
       setSubmittingAction("forwarded_accept");
       const result = await acceptForwardedDriverOffer(taskDetail.taskId);
       setForwardedActionResult(result);
+      if (result.actionReceipt) {
+        setLastActionReceipt(result.actionReceipt);
+      }
       const summary = describeForwardedActionOutcome(result.outcome, "accept");
       Alert.alert(
         summary.title,
@@ -2309,6 +2395,9 @@ export default function TripScreen() {
         "driver_declined_forwarded_offer",
       );
       setForwardedActionResult(result);
+      if (result.actionReceipt) {
+        setLastActionReceipt(result.actionReceipt);
+      }
       const summary = describeForwardedActionOutcome(result.outcome, "reject");
       Alert.alert(
         summary.title,
@@ -2506,6 +2595,34 @@ export default function TripScreen() {
 
       {taskDetail ? (
         <>
+          <DriverRefreshMetadataBar refresh={tripRefresh} />
+
+          <DriverActionReceiptBanner
+            receipt={lastActionReceipt}
+            onDismiss={() => setLastActionReceipt(null)}
+          />
+
+          <DriverMatchingSuppressionBanner suppressions={tripSuppressions} />
+
+          <DriverOpsInstructionList
+            instructions={tripOpsInstructions}
+            onActionPress={(_instruction, descriptor) => {
+              if (descriptor.action === "accept" && isForwardedOffer) {
+                void handleForwardedAccept();
+              } else if (descriptor.action === "reject" && isForwardedOffer) {
+                void handleForwardedReject();
+              } else if (
+                !isForwardedTrip &&
+                (descriptor.action === "accept" ||
+                  descriptor.action === "depart" ||
+                  descriptor.action === "start" ||
+                  descriptor.action === "complete")
+              ) {
+                void handleAction(descriptor.action);
+              }
+            }}
+          />
+
           <Banner
             theme={driverCanvasTheme}
             tone={tripAuthorityBanner.tone}

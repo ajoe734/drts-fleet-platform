@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { HttpStatus, Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import type {
   AdapterHealthRecord,
+  DriverMatchingSuppression,
   PlatformEligibility,
   PlatformBindingState,
   PlatformCode,
@@ -13,6 +14,12 @@ import type {
 } from "@drts/contracts";
 import { PLATFORM_CODE_REGISTRY } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
+import { buildUiRefreshMetadata } from "../../common/ui-read-model";
+import {
+  deriveDriverOpsInstructions,
+  mapPersistedSuppressionToPublic,
+  type PersistedDriverMatchingSuppression,
+} from "../incident/driver-ops-instruction";
 import { DriverLeaveService } from "../driver-leave/driver-leave.service";
 import { ForwarderService } from "../forwarder/forwarder.service";
 import {
@@ -1700,14 +1707,97 @@ export class PlatformPresenceService {
     };
   }
 
+  private buildMatchingSuppressions(
+    driverId: string,
+    persisted: readonly PersistedDriverMatchingSuppression[],
+    context: { onLeave: boolean; incidentHeld: boolean },
+    audience: "driver" | "ops",
+    nowIso: string,
+  ): DriverMatchingSuppression[] {
+    const mapped = persisted.map((row) =>
+      mapPersistedSuppressionToPublic(row, { audience }),
+    );
+    if (
+      context.incidentHeld &&
+      !mapped.some(
+        (item) => item.status === "active" && item.reason === "incident_hold",
+      )
+    ) {
+      mapped.push({
+        suppressionId: `incident:${driverId}`,
+        driverId,
+        platformCode: null,
+        reason: "incident_hold",
+        reasonMessage:
+          "Driver matching is suspended due to an active operational incident hold.",
+        status: "active",
+        createdAt: nowIso,
+        releasedAt: null,
+        createdByActorId: null,
+        releaseAction: null,
+        auditId: null,
+      });
+    }
+    if (
+      context.onLeave &&
+      !mapped.some(
+        (item) => item.status === "active" && item.reason === "shift_offline",
+      )
+    ) {
+      mapped.push({
+        suppressionId: `leave:${driverId}`,
+        driverId,
+        platformCode: null,
+        reason: "shift_offline",
+        reasonMessage:
+          "Driver matching is paused while approved leave is active.",
+        status: "active",
+        createdAt: nowIso,
+        releasedAt: null,
+        createdByActorId: null,
+        releaseAction: null,
+        auditId: null,
+      });
+    }
+    return mapped;
+  }
+
+  private buildPresenceRefreshMetadata(
+    presences: readonly PlatformPresenceRecord[],
+    adapterStatuses: readonly PlatformPresenceAdapterStatusRecord[],
+    nowIso: string,
+  ) {
+    const anyDegraded = adapterStatuses.some(
+      (item) => item.status === "degraded" || item.status === "down",
+    );
+    const activeExternal = presences.filter(
+      (item) => this.hasBoundAccount(item) || item.status === "busy",
+    );
+    const sandboxOnly =
+      activeExternal.length > 0 &&
+      activeExternal.every(
+        (item) => item.platformCode === FORWARDER_SANDBOX_PLATFORM_CODE,
+      );
+    return buildUiRefreshMetadata({
+      generatedAt: nowIso,
+      staleAfterMs: 15_000,
+      dataFreshness: anyDegraded ? "degraded" : "fresh",
+      source: sandboxOnly ? "sandbox" : "live",
+    });
+  }
+
   async summary(
     driverId: string,
-    options?: { canWrite?: boolean },
+    options?: { canWrite?: boolean; audience?: "driver" | "ops" },
   ): Promise<PlatformPresenceSummary> {
     const canWrite = Boolean(options?.canWrite);
-    const [presences, context] = await Promise.all([
+    const audience = options?.audience ?? "driver";
+    const nowIso = isoNow();
+    const [presences, context, persistedSuppressions] = await Promise.all([
       this.listStoredForDriver(driverId),
       this.resolveSuspensionContext(driverId),
+      this.repo?.listDriverMatchingSuppressions?.(driverId) ??
+        Promise.resolve([]),
     ]);
     const adapterHealth = this.listAdapterHealthSafely();
     const adapterStatuses = presences.map((presence) =>
@@ -1715,22 +1805,45 @@ export class PlatformPresenceService {
     );
     const ownedDispatchBlock =
       this.resolveDispatchBlockingPresenceFromRecords(presences);
+    const decoratedPresences = presences.map((presence, index) =>
+      this.decoratePresenceRecord(
+        presence,
+        context,
+        adapterStatuses[index],
+        { canWrite },
+      ),
+    );
+    const matchingSuppressions = this.buildMatchingSuppressions(
+      driverId,
+      persistedSuppressions,
+      context,
+      audience,
+      nowIso,
+    );
+    const opsInstructions = deriveDriverOpsInstructions({
+      driverId,
+      suppressions: matchingSuppressions,
+      presences: decoratedPresences,
+      adapterStatuses,
+      audience,
+      nowIso,
+    });
     return {
       driverId,
-      presences: presences.map((presence, index) =>
-        this.decoratePresenceRecord(
-          presence,
-          context,
-          adapterStatuses[index],
-          { canWrite },
-        ),
-      ),
+      presences: decoratedPresences,
       driverSuppression: {
         incidentHeld: context.incidentHeld,
         onLeave: context.onLeave,
       },
       ownedDispatchBlock,
       adapterStatuses,
+      matchingSuppressions,
+      opsInstructions,
+      refresh: this.buildPresenceRefreshMetadata(
+        decoratedPresences,
+        adapterStatuses,
+        nowIso,
+      ),
       // Drivers read this summary in the app; storage and endpoint details
       // are not theirs to act on. The field stays for contract stability.
       notes: [],
@@ -1745,7 +1858,10 @@ export class PlatformPresenceService {
   async summaryForNonDriver(
     driverId: string,
   ): Promise<PlatformPresenceSummary> {
-    const base = await this.summary(driverId, { canWrite: false });
+    const base = await this.summary(driverId, {
+      canWrite: false,
+      audience: "ops",
+    });
     const filteredPresences = base.presences.filter(
       (presence) =>
         this.hasBoundAccount(presence) || presence.status === "busy",
@@ -1753,11 +1869,26 @@ export class PlatformPresenceService {
     const activeCodes = new Set(
       filteredPresences.map((presence) => presence.platformCode),
     );
+    const filteredAdapterStatuses = (base.adapterStatuses ?? []).filter(
+      (status) => activeCodes.has(status.platformCode),
+    );
+    const nowIso = base.refresh?.generatedAt ?? isoNow();
     return {
       ...base,
       presences: filteredPresences,
-      adapterStatuses: (base.adapterStatuses ?? []).filter((status) =>
-        activeCodes.has(status.platformCode),
+      adapterStatuses: filteredAdapterStatuses,
+      opsInstructions: deriveDriverOpsInstructions({
+        driverId,
+        suppressions: base.matchingSuppressions ?? [],
+        presences: filteredPresences,
+        adapterStatuses: filteredAdapterStatuses,
+        audience: "ops",
+        nowIso,
+      }),
+      refresh: this.buildPresenceRefreshMetadata(
+        filteredPresences,
+        filteredAdapterStatuses,
+        nowIso,
       ),
     };
   }
@@ -1773,7 +1904,7 @@ export class PlatformPresenceService {
     options?: { canWrite?: boolean },
   ): Promise<PlatformPresenceSummary> {
     const canWrite = options?.canWrite ?? true;
-    const base = await this.summary(driverId, { canWrite });
+    const base = await this.summary(driverId, { canWrite, audience: "driver" });
     const realPresences = base.presences.filter(
       (presence) =>
         this.hasBoundAccount(presence) || presence.status === "busy",
@@ -1800,11 +1931,25 @@ export class PlatformPresenceService {
       );
     }
 
+    const nowIso = base.refresh?.generatedAt ?? isoNow();
     return {
       ...base,
       presences: realPresences,
       bindablePlatforms,
       adapterStatuses,
+      opsInstructions: deriveDriverOpsInstructions({
+        driverId,
+        suppressions: base.matchingSuppressions ?? [],
+        presences: realPresences,
+        adapterStatuses,
+        audience: "driver",
+        nowIso,
+      }),
+      refresh: this.buildPresenceRefreshMetadata(
+        realPresences,
+        adapterStatuses,
+        nowIso,
+      ),
     };
   }
 }

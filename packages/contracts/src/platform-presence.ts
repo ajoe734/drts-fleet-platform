@@ -1,5 +1,11 @@
 import type { PlatformCode } from "./platform-codes";
-import type { ResourceActionDescriptor } from "./ui-runtime";
+import type {
+  ActionReceipt,
+  DriverMatchingSuppression,
+  DriverOpsInstruction,
+  ResourceActionDescriptor,
+  UiRefreshMetadata,
+} from "./ui-runtime";
 
 export type PlatformPresenceStatus = "online" | "offline" | "busy";
 
@@ -48,6 +54,8 @@ export interface PlatformPresenceRecord {
   driverSelfServiceBinding?: boolean;
   /** Backend-authoritative per-resource action descriptors (Q-X13 / amendment §3.1). */
   availableActions?: ResourceActionDescriptor[];
+  /** Backend action receipt returned by platform-presence mutations. */
+  actionReceipt?: ActionReceipt;
 }
 
 /** Reason a driver's cross-platform presence blocks a new owned-fleet
@@ -98,6 +106,12 @@ export interface PlatformPresenceSummary {
    * forwarder_sandbox). */
   ownedDispatchBlock?: PlatformPresenceDispatchBlock | null;
   adapterStatuses?: PlatformPresenceAdapterStatusRecord[];
+  /** Canonical matching suppressions derived from backend authority. */
+  matchingSuppressions?: DriverMatchingSuppression[];
+  /** Canonical backend-derived instructions for the driver/ops view. */
+  opsInstructions?: DriverOpsInstruction[];
+  /** Canonical freshness metadata for platform presence snapshots. */
+  refresh?: UiRefreshMetadata;
   notes?: string[];
 }
 

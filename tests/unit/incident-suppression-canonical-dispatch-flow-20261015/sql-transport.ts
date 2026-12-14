@@ -4,8 +4,8 @@ import type { DatabaseService } from "../../../apps/api/src/common/db";
 import type {
   IncidentRecord,
   IncidentTimelineEntry,
-  DriverMatchingSuppression,
 } from "../../../packages/contracts/src";
+import type { PersistedSuppressionRowInput } from "../../../apps/api/src/modules/incident/driver-ops-instruction";
 const copy = <T>(v: T): T => structuredClone(v);
 export function deferred() {
   let resolve!: () => void;
@@ -24,7 +24,16 @@ export class SqlTransport {
     timelines: new Map<string, IncidentTimelineEntry>(),
     suppressions: new Map<
       string,
-      { driverId: string; suppression: DriverMatchingSuppression }
+      {
+        sourceIncidentId: string;
+        driverId: string;
+        active: boolean;
+        reasonCode: string;
+        expiresAt: string;
+        liftedAt: string | null;
+        updatedAt: string;
+        record: Record<string, unknown>;
+      }
     >(),
     raw: new Map<string, RawRow[]>(),
   };
@@ -118,8 +127,18 @@ export class SqlTransport {
         rows.timelines.set(record.entryId, copy(record));
       } else if (table === "ops.phase1_driver_matching_suppressions")
         rows.suppressions.set(String(row.source_incident_id), {
+          sourceIncidentId: String(row.source_incident_id),
           driverId: String(row.driver_id),
-          suppression: copy(row.record as DriverMatchingSuppression),
+          active: Boolean(row.active),
+          reasonCode: String(row.reason_code ?? "incident"),
+          expiresAt: String(row.expires_at ?? ""),
+          liftedAt: row.lifted_at ? String(row.lifted_at) : null,
+          updatedAt: String(row.updated_at ?? ""),
+          record: copy(
+            (row.record && typeof row.record === "object"
+              ? row.record
+              : {}) as Record<string, unknown>,
+          ),
         });
       else {
         const stored = rows.raw.get(table) ?? [];
@@ -151,7 +170,18 @@ export class SqlTransport {
         .filter(
           (e) => !text.includes("driver_id = $1") || e.driverId === values[0],
         )
-        .map((e) => ({ record: copy(e.suppression), driver_id: e.driverId }));
+        .map(
+          (e): PersistedSuppressionRowInput => ({
+            source_incident_id: e.sourceIncidentId,
+            driver_id: e.driverId,
+            active: e.active,
+            reason_code: e.reasonCode,
+            expires_at: e.expiresAt,
+            lifted_at: e.liftedAt,
+            updated_at: e.updatedAt,
+            record: copy(e.record),
+          }),
+        );
     } else if (
       text.includes("SELECT") &&
       text.includes("ops.phase1_incident_timelines")

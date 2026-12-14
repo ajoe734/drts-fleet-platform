@@ -9,6 +9,7 @@ import {
 } from "@nestjs/common";
 
 import type {
+  ActionReceipt,
   AuditLogRecord,
   ConfirmDriverSosAttachmentUploadCommand,
   ConfirmDriverSosAttachmentUploadResult,
@@ -36,12 +37,14 @@ import type {
   SubmitDriverSosEventResult,
 } from "@drts/contracts";
 
+import { toActionReceipt } from "../../common/action-receipt";
 import { ApiRequestError } from "../../common/api-envelope";
 import {
   type BootstrapRequestIdentity,
   normalizeDriverId,
 } from "../../common/auth";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import { mapPersistedSuppressionToPublic } from "../incident/driver-ops-instruction";
 import { IncidentService } from "../incident/incident.service";
 import {
   type DriverSosRepositoryState,
@@ -167,7 +170,7 @@ export class DriverSosService implements OnModuleInit {
     const existingEventId = this.eventIdByDriverClientKey.get(key);
     if (existingEventId) {
       const existingEvent = this.requireEvent(existingEventId);
-      this.recordAudit(
+      const auditLog = this.recordAudit(
         {
           event: existingEvent,
           duplicate: true,
@@ -175,7 +178,16 @@ export class DriverSosService implements OnModuleInit {
         identity,
         requestId,
       );
-      return this.buildResult(existingEvent, true);
+      const actionReceipt = this.buildActionReceipt(
+        auditLog,
+        "submit_sos_event_duplicate",
+        `SOS event ${existingEvent.eventNo} already recorded.`,
+        requestId,
+      );
+      return {
+        ...this.buildResult(existingEvent, true),
+        ...(actionReceipt ? { actionReceipt } : {}),
+      } as SubmitDriverSosEventResult;
     }
 
     const now = new Date().toISOString();
@@ -243,9 +255,18 @@ export class DriverSosService implements OnModuleInit {
           };
 
     this.hydrateSubmission(persisted, identity);
-    this.recordAudit(persisted, identity, requestId);
+    const auditLog = this.recordAudit(persisted, identity, requestId);
+    const actionReceipt = this.buildActionReceipt(
+      auditLog,
+      persisted.duplicate ? "submit_sos_event_duplicate" : "submit_sos_event",
+      `SOS event ${persisted.event.eventNo} submitted.`,
+      requestId,
+    );
 
-    return this.buildResult(persisted.event, persisted.duplicate);
+    return {
+      ...this.buildResult(persisted.event, persisted.duplicate),
+      ...(actionReceipt ? { actionReceipt } : {}),
+    } as SubmitDriverSosEventResult;
   }
 
   async createAttachmentUploadIntent(
@@ -338,12 +359,18 @@ export class DriverSosService implements OnModuleInit {
     }
     await this.verificationRepository?.persistUploadIntent(intentRecord);
     this.uploadIntents.set(objectKey, intentRecord);
-    this.recordMutationAudit(
+    const auditLog = this.recordMutationAudit(
       "create_attachment_upload_intent",
       event,
       identity,
       requestId,
       { objectKey, attachmentType, provider: intentRecord.providerName },
+    );
+    const actionReceipt = this.buildActionReceipt(
+      auditLog,
+      "create_attachment_upload_intent",
+      `SOS attachment upload intent created for ${originalFileName}.`,
+      requestId,
     );
     return {
       state: "ready",
@@ -354,7 +381,8 @@ export class DriverSosService implements OnModuleInit {
       method: upload.method,
       headers: { ...upload.headers },
       provider: intentRecord.providerName,
-    };
+      ...(actionReceipt ? { actionReceipt } : {}),
+    } as CreateDriverSosAttachmentUploadIntentResult;
   }
 
   async confirmAttachmentUpload(
@@ -470,7 +498,7 @@ export class DriverSosService implements OnModuleInit {
     this.appendTimeline(uploadedTimeline);
 
     const scannedAttachment = await this.scanAttachment(event, attachment);
-    this.recordMutationAudit(
+    const auditLog = this.recordMutationAudit(
       "confirm_attachment_upload",
       event,
       identity,
@@ -480,10 +508,17 @@ export class DriverSosService implements OnModuleInit {
         scanStatus: scannedAttachment.scanStatus,
       },
     );
+    const actionReceipt = this.buildActionReceipt(
+      auditLog,
+      "confirm_attachment_upload",
+      `SOS attachment ${attachment.originalFileName} confirmed.`,
+      requestId,
+    );
     return {
       state: "confirmed",
       attachment: this.cloneAttachment(scannedAttachment),
-    };
+      ...(actionReceipt ? { actionReceipt } : {}),
+    } as ConfirmDriverSosAttachmentUploadResult;
   }
 
   async listAttachments(
@@ -2006,15 +2041,23 @@ export class DriverSosService implements OnModuleInit {
     driverId: string,
     now: string,
   ): DriverMatchingSuppression {
-    return {
-      active: true,
-      reasonCode: "incident",
-      sourceIncidentId: incidentId,
-      expiresAt: new Date(
-        new Date(now).getTime() + DRIVER_MATCHING_SUPPRESSION_DEFAULT_TTL_MS,
-      ).toISOString(),
-      liftedAt: null,
-    };
+    return mapPersistedSuppressionToPublic(
+      {
+        sourceKey: incidentId,
+        driverId,
+        active: true,
+        reasonCode: "incident",
+        expiresAt: new Date(
+          new Date(now).getTime() + DRIVER_MATCHING_SUPPRESSION_DEFAULT_TTL_MS,
+        ).toISOString(),
+        liftedAt: null,
+        updatedAt: now,
+        createdAt: now,
+        createdByActorId: driverId,
+        reasonMessage: `Driver matching suspended due to SOS incident ${incidentId}.`,
+      },
+      { audience: "ops" },
+    );
   }
 
   private buildIncidentTitle(event: DriverSosEventRecord) {
@@ -2376,9 +2419,33 @@ export class DriverSosService implements OnModuleInit {
         ...summary,
       },
     };
-    this.auditNotificationService.recordAuditLog(
+    return this.auditNotificationService.recordAuditLog(
       requestId ? { ...log, requestId } : log,
-    );
+    ) as AuditLogRecord | undefined;
+  }
+
+  private buildActionReceipt(
+    auditLog: AuditLogRecord | undefined,
+    actionName: string,
+    message: string,
+    requestId?: string,
+  ): ActionReceipt | undefined {
+    if (!auditLog || !auditLog.auditId) {
+      return undefined;
+    }
+    return {
+      ...toActionReceipt({
+        auditLog,
+        ...(requestId ? { actionId: requestId } : {}),
+        message,
+      }),
+      requestId: auditLog.requestId,
+      actorId: auditLog.actorId,
+      actorType: auditLog.actorType,
+      tenantId: auditLog.tenantId,
+      actionName,
+      createdAt: auditLog.createdAt,
+    };
   }
 
   private recordOpsRenderAudit(
@@ -2400,9 +2467,9 @@ export class DriverSosService implements OnModuleInit {
         incidentIds: observations.map((item) => item.incidentId),
       },
     };
-    this.auditNotificationService.recordAuditLog(
+    return this.auditNotificationService.recordAuditLog(
       requestId ? { ...log, requestId } : log,
-    );
+    ) as AuditLogRecord | undefined;
   }
 
   private recordAudit(
@@ -2434,7 +2501,9 @@ export class DriverSosService implements OnModuleInit {
     const payload = requestId
       ? ({ ...log, requestId } as Omit<AuditLogRecord, "auditId" | "createdAt">)
       : ({ ...log } as Omit<AuditLogRecord, "auditId" | "createdAt">);
-    this.auditNotificationService.recordAuditLog(payload);
+    return this.auditNotificationService.recordAuditLog(payload) as
+      | AuditLogRecord
+      | undefined;
   }
 
   private resolveAuditActorType(

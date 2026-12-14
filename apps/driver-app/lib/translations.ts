@@ -8295,6 +8295,78 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "目前外部平台行程進行中，暫時無法解除綁定。",
     en: "Cannot unbind while an active trip is in progress on this platform.",
   },
+  m2075: {
+    zhTW: "營運指示",
+    en: "Ops instructions",
+  },
+  m2076: {
+    zhTW: "配對抑制",
+    en: "Matching suppression",
+  },
+  m2077: {
+    zhTW: "動作回執",
+    en: "Action receipt",
+  },
+  m2078: {
+    zhTW: "資料更新：{0} · {1} · 來源：{2}",
+    en: "Updated: {0} · {1} · Source: {2}",
+  },
+  m2079: {
+    zhTW: "即時",
+    en: "Fresh",
+  },
+  m2080: {
+    zhTW: "已過期",
+    en: "Stale",
+  },
+  m2081: {
+    zhTW: "降級",
+    en: "Degraded",
+  },
+  m2082: {
+    zhTW: "未知",
+    en: "Unknown",
+  },
+  m2083: {
+    zhTW: "動作識別碼：{0} · 稽核：{1}",
+    en: "Action ID: {0} · Audit: {1}",
+  },
+  m2084: {
+    zhTW: "狀態：已完成",
+    en: "Status: Completed",
+  },
+  m2085: {
+    zhTW: "狀態：已受理（待確認）",
+    en: "Status: Accepted (Pending)",
+  },
+  m2086: {
+    zhTW: "狀態：未成功",
+    en: "Status: Failed",
+  },
+  m2087: {
+    zhTW: "到期：{0}",
+    en: "Expires: {0}",
+  },
+  m2088: {
+    zhTW: "稽核編號：{0}",
+    en: "Audit ID: {0}",
+  },
+  m2089: {
+    zhTW: "派單抑制由營運端與資格條件控管，司機端不可自行解除。",
+    en: "Matching suppression is controlled by operations and eligibility; drivers cannot clear it locally.",
+  },
+  m2090: {
+    zhTW: "缺少後端動作授權描述，無法執行此外部平台動作。",
+    en: "Cannot execute this external platform action without a backend action descriptor.",
+  },
+  m2091: {
+    zhTW: "平台：{0}",
+    en: "Platform: {0}",
+  },
+  m2092: {
+    zhTW: "關閉",
+    en: "Dismiss",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

@@ -22,6 +22,7 @@ import {
   RequireScopes,
   type BootstrapRequestIdentity,
 } from "../../common/auth";
+import { buildUiRefreshMetadata } from "../../common/ui-read-model";
 import type { AcknowledgeDriverSosDutyCommand } from "./driver-sos.service";
 import { DriverSosService } from "./driver-sos.service";
 
@@ -97,8 +98,15 @@ export class DriverSosController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
+    const readback = await this.driverSosService.getOwnEventForDriver(
+      sosEventId,
+      identity,
+    );
     return toApiSuccessEnvelope(
-      await this.driverSosService.getOwnEventForDriver(sosEventId, identity),
+      {
+        ...readback,
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 15_000 }),
+      },
       requestId,
     );
   }

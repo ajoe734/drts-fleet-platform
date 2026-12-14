@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { Injectable, Optional } from "@nestjs/common";
 import { DatabaseService } from "../../common/db";
+import {
+  parsePersistedSuppressionRow,
+  type PersistedDriverMatchingSuppression,
+  type PersistedSuppressionRowInput,
+} from "../incident/driver-ops-instruction";
 import type {
   PlatformEligibility,
   PlatformCode,
@@ -548,6 +553,25 @@ export class PlatformPresenceRepository {
       [driverId],
     );
     return Boolean(result.rows[0]?.held);
+  }
+
+  async listDriverMatchingSuppressions(
+    driverId: string,
+  ): Promise<PersistedDriverMatchingSuppression[]> {
+    if (!this.isEnabled()) return [];
+
+    const result = await this.db!.query<PersistedSuppressionRowInput>(
+      `SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
+       FROM ops.phase1_driver_matching_suppressions
+       WHERE driver_id = $1
+       ORDER BY updated_at DESC`,
+      [driverId],
+    );
+    return result.rows
+      .map((row) => parsePersistedSuppressionRow(row))
+      .filter(
+        (item): item is PersistedDriverMatchingSuppression => item !== null,
+      );
   }
 
   private mapRow(row: PresenceRow): PlatformPresenceRecord {

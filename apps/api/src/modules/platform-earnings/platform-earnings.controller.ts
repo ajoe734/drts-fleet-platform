@@ -13,6 +13,7 @@ import {
 } from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import { READ_HEAVY_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
+import { buildUiRefreshMetadata } from "../../common/ui-read-model";
 import { PlatformEarningsService } from "./platform-earnings.service";
 
 @RequireRealms("system", "platform", "ops", "driver")
@@ -70,7 +71,13 @@ export class PlatformEarningsController {
   ) {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
     const summary = await this.service.summary(driverId, period);
-    return toApiSuccessEnvelope(summary, requestId);
+    return toApiSuccessEnvelope(
+      {
+        ...summary,
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 30_000 }),
+      },
+      requestId,
+    );
   }
 
   @Get("by-platform")
@@ -84,6 +91,12 @@ export class PlatformEarningsController {
   ) {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
     const breakdown = await this.service.byPlatform(driverId, period);
-    return toApiSuccessEnvelope(breakdown, requestId);
+    return toApiSuccessEnvelope(
+      {
+        ...breakdown,
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 30_000 }),
+      },
+      requestId,
+    );
   }
 }

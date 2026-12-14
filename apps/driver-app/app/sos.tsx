@@ -14,6 +14,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { Redirect, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import {
+  type ActionReceipt,
   type ConfirmDriverSosAttachmentUploadResult,
   type CreateDriverSosAttachmentUploadIntentResult,
   type DriverSosAttachmentRecord,
@@ -21,6 +22,7 @@ import {
   PLATFORM_CODE_REGISTRY,
   type DriverTaskRecord,
   type DriverSosLocationSnapshot,
+  type UiRefreshMetadata,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
 
@@ -35,6 +37,10 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverRefreshMetadataBar,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import {
   formatDriverError,
   getDriverClient,
@@ -917,6 +923,11 @@ export default function DriverSosScreen() {
   const [uiNotice, setUiNotice] = useState<string | (() => string) | null>(
     null,
   );
+  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
+    null,
+  );
+  const [readbackRefresh, setReadbackRefresh] =
+    useState<UiRefreshMetadata | null>(null);
 
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -1075,11 +1086,15 @@ export default function DriverSosScreen() {
       try {
         const readback = await getDriverClient().get<{
           event: Pick<DriverSosEventRecord, "status" | "dutyAcknowledgement">;
+          refresh?: UiRefreshMetadata;
         }>(
           `/api/driver/sos-events/${encodeURIComponent(sosEventIdForReadback!)}`,
         );
         if (cancelled) {
           return;
+        }
+        if (readback.refresh) {
+          setReadbackRefresh(readback.refresh);
         }
         const current = latestCaseRef.current;
         if (current?.receipt?.sosEventId !== sosEventIdForReadback) {
@@ -1273,6 +1288,9 @@ export default function DriverSosScreen() {
           },
         },
       );
+      if (result.actionReceipt) {
+        setActionReceipt(result.actionReceipt);
+      }
       const submittedCase: DriverSosActiveCase = {
         ...markDriverSosCaseSubmitted(latestCopyOf(sendingCase), result),
         sessionLostAt: null,
@@ -1335,11 +1353,19 @@ export default function DriverSosScreen() {
               }
             });
           },
-          confirm(sosEventId, objectKey) {
-            return client.post<ConfirmDriverSosAttachmentUploadResult>(
+          async confirm(sosEventId, objectKey) {
+            const confirmed = await client.post<
+              ConfirmDriverSosAttachmentUploadResult & {
+                actionReceipt?: ActionReceipt;
+              }
+            >(
               `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/confirm`,
               { body: { objectKey } },
             );
+            if ("actionReceipt" in confirmed && confirmed.actionReceipt) {
+              setActionReceipt(confirmed.actionReceipt);
+            }
+            return confirmed;
           },
           retryScan(sosEventId, attachmentId) {
             return client.post<DriverSosAttachmentRecord>(
@@ -1801,6 +1827,13 @@ export default function DriverSosScreen() {
       />
 
       <StatusChip activeCase={activeCase} browserOnline={browserOnline} />
+
+      <DriverRefreshMetadataBar refresh={readbackRefresh} />
+
+      <DriverActionReceiptBanner
+        receipt={actionReceipt}
+        onDismiss={() => setActionReceipt(null)}
+      />
 
       {undeliveredAdvice ? (
         <Banner

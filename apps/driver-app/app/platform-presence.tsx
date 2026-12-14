@@ -15,6 +15,7 @@ import {
 import {
   PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODE_REGISTRY,
+  type ActionReceipt,
   type EmptyReason,
   type PlatformCode,
   type PlatformPresenceAdapterStatusRecord,
@@ -32,6 +33,12 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import {
   formatDriverError,
   getDriverClient,
@@ -1355,6 +1362,9 @@ export default function PlatformPresenceScreen() {
   const [actionError, setActionError] = useState<string | (() => string) | null>(
     null,
   );
+  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
+    null,
+  );
   const [networkOnline, setNetworkOnline] = useState<boolean>(
     readNavigatorOnline,
   );
@@ -2095,10 +2105,10 @@ export default function PlatformPresenceScreen() {
         attentionCount,
       ])
     : undefined;
-  const dataSource = summary?.refreshMeta?.source ?? "live";
+  const dataSource = summary?.refresh?.source ?? "live";
   const refreshLine = [
     driverMessage("m1796", [
-      formatCompactDateTime(summary?.refreshMeta?.generatedAt ?? lastLoadedAt),
+      formatCompactDateTime(summary?.refresh?.generatedAt ?? lastLoadedAt),
     ]),
     driverMessage("m0739"),
     dataSource === "live" ? null : getDataSourceLabel(dataSource),
@@ -2141,6 +2151,9 @@ export default function PlatformPresenceScreen() {
     if (updated.driverId) {
       currentDriverIdRef.current = updated.driverId;
     }
+    if (updated.actionReceipt) {
+      setActionReceipt(updated.actionReceipt);
+    }
     const updatePresences = (existing: PlatformPresenceRecord[]) => {
       const index = existing.findIndex(
         (entry) => entry.platformCode === updated.platformCode,
@@ -2172,7 +2185,7 @@ export default function PlatformPresenceScreen() {
   const isDeviceOffline =
     !readNavigatorOnline() ||
     !networkOnline ||
-    summary?.refreshMeta?.source === "cache";
+    summary?.refresh?.source === "cache";
 
   const runPresenceMutation = async (
     platformCode: PlatformCode,
@@ -2695,6 +2708,22 @@ export default function PlatformPresenceScreen() {
           {refreshLine}
         </Text>
       ) : null}
+
+      <DriverRefreshMetadataBar
+        refresh={summary?.refresh}
+        fallbackGeneratedAt={lastLoadedAt}
+      />
+
+      <DriverActionReceiptBanner
+        receipt={actionReceipt}
+        onDismiss={() => setActionReceipt(null)}
+      />
+
+      <DriverMatchingSuppressionBanner
+        suppressions={summary?.matchingSuppressions}
+      />
+
+      <DriverOpsInstructionList instructions={summary?.opsInstructions} />
 
       {showFilters ? (
         <PresenceFilterTabs activeFilter={activeFilter} onChange={setFilter} />

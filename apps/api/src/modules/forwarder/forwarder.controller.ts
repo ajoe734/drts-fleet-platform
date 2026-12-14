@@ -1,26 +1,33 @@
+import { randomUUID } from "node:crypto";
 import {
   Body,
   Controller,
   Get,
   Headers,
   HttpStatus,
+  Optional,
   Param,
   Post,
   Query,
 } from "@nestjs/common";
 
 import type {
+  ActionReceipt,
   BroadcastForwardedOrderCommand,
   CompleteForwarderReconciliationCommand,
   DriverForwardedOrderAcceptCommand,
   DriverForwardedOrderRejectCommand,
+  DriverMatchingSuppression,
   EngageForwarderManualFallbackCommand,
+  ForwardedDriverActionResponse,
   IngestExternalOrderCommand,
   ReportForwarderSyncFailureCommand,
   RelayDriverAcceptCommand,
   SyncForwardedOrderStatusCommand,
+  UnifiedDriverTaskView,
 } from "@drts/contracts";
 
+import { toActionReceipt } from "../../common/action-receipt";
 import {
   ApiRequestError,
   toApiSuccessEnvelope,
@@ -31,11 +38,158 @@ import {
   RequireScopes,
 } from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
+import { buildUiRefreshMetadata } from "../../common/ui-read-model";
+import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import {
+  buildTaskAvailableActions,
+  deriveDriverOpsInstructions,
+  resolveAuditLogActorType,
+} from "../incident/driver-ops-instruction";
+import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
 import { ForwarderService } from "./forwarder.service";
 
 @Controller()
 export class ForwarderController {
-  constructor(private readonly forwarderService: ForwarderService) {}
+  constructor(
+    private readonly forwarderService: ForwarderService,
+    @Optional()
+    private readonly auditNotificationService?: AuditNotificationService,
+    @Optional()
+    private readonly regulatoryRegistryService?: RegulatoryRegistryService,
+  ) {}
+
+  private hasDriverWriteScope(
+    identity: BootstrapRequestIdentity | null,
+  ): boolean {
+    if (!identity) {
+      return true;
+    }
+    const scopes = Array.isArray(identity.scopes) ? identity.scopes : [];
+    if (scopes.length === 0) {
+      return true;
+    }
+    return (
+      scopes.includes("driver:write") ||
+      scopes.includes("driver:*") ||
+      scopes.includes("*")
+    );
+  }
+
+  private async loadMatchingSuppressions(
+    driverId: string,
+    identity: BootstrapRequestIdentity | null,
+  ): Promise<DriverMatchingSuppression[]> {
+    const audience: "driver" | "ops" =
+      identity?.realm === "driver" ||
+      identity?.actorType === "driver_user" ||
+      !identity
+        ? "driver"
+        : "ops";
+    await this.regulatoryRegistryService?.prepareMatchingSuppressions?.(
+      driverId,
+    );
+    return (
+      this.regulatoryRegistryService?.getPublicMatchingSuppressions?.(
+        driverId,
+        audience,
+      ) ?? []
+    );
+  }
+
+  private enrichTaskView(
+    view: UnifiedDriverTaskView,
+    driverId: string,
+    suppressions: readonly DriverMatchingSuppression[],
+    identity: BootstrapRequestIdentity | null,
+  ): UnifiedDriverTaskView {
+    const isSuppressed = suppressions.some((item) => item.status === "active");
+    const isDriverWriter = this.hasDriverWriteScope(identity);
+    const availableActions = buildTaskAvailableActions(view, {
+      isSuppressed,
+      isDriverWriter,
+    });
+    const opsInstructions = deriveDriverOpsInstructions({
+      driverId,
+      suppressions,
+      tasks: [view],
+      audience: "driver",
+    }).filter((inst) => !inst.taskId || inst.taskId === view.taskId);
+    return {
+      ...view,
+      availableActions,
+      opsInstructions,
+    };
+  }
+
+  private mapForwardedOutcomeToReceiptStatus(
+    outcome: ForwardedDriverActionResponse["outcome"],
+  ): ActionReceipt["status"] {
+    switch (outcome) {
+      case "confirmed_by_platform":
+      case "rejected":
+        return "completed";
+      case "accept_pending":
+        return "accepted";
+      case "lost_race":
+      case "cancelled_by_platform":
+      case "sync_failed":
+        return "failed";
+      default:
+        return "completed";
+    }
+  }
+
+  private resolveForwardedActionReceipt(
+    actionName: string,
+    taskId: string,
+    driverId: string,
+    result: ForwardedDriverActionResponse,
+    identity: BootstrapRequestIdentity | null,
+    resolvedRequestId: string,
+  ): ActionReceipt | undefined {
+    if (!this.auditNotificationService) {
+      return undefined;
+    }
+    const existing = this.auditNotificationService
+      .getAuditLogsSnapshot?.()
+      ?.find(
+        (entry) =>
+          entry.requestId === resolvedRequestId &&
+          (entry.resourceId === taskId ||
+            entry.resourceId === result.managementCorrelationIds?.mirrorOrderId),
+      );
+    const actorType = resolveAuditLogActorType(identity?.actorType);
+    const auditLog =
+      existing ??
+      this.auditNotificationService.recordAuditLog({
+        actorId: identity?.actorId ?? driverId,
+        actorType,
+        tenantId: identity?.tenantId ?? null,
+        moduleName: "forwarder",
+        actionName,
+        resourceType: "forwarded_order",
+        resourceId: taskId,
+        requestId: resolvedRequestId,
+        newValuesSummary: {
+          outcome: result.outcome,
+          action: result.action,
+        },
+      });
+    return {
+      ...toActionReceipt({
+        auditLog,
+        actionId: resolvedRequestId,
+        status: this.mapForwardedOutcomeToReceiptStatus(result.outcome),
+        message: result.driverMessage,
+      }),
+      requestId: auditLog.requestId,
+      actorId: auditLog.actorId,
+      actorType: auditLog.actorType,
+      tenantId: auditLog.tenantId,
+      actionName,
+      createdAt: auditLog.createdAt,
+    };
+  }
 
   private resolveDriverId(
     identity: BootstrapRequestIdentity | null,
@@ -107,9 +261,25 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const [items, matchingSuppressions] = await Promise.all([
+      this.forwarderService.listDriverTaskViewsForRead(driverId),
+      this.loadMatchingSuppressions(driverId, identity),
+    ]);
+    const enrichedItems = items.map((item) =>
+      this.enrichTaskView(item, driverId, matchingSuppressions, identity),
+    );
+    const opsInstructions = deriveDriverOpsInstructions({
+      driverId,
+      suppressions: matchingSuppressions,
+      tasks: enrichedItems,
+      audience: "driver",
+    });
     return toApiSuccessEnvelope(
       {
-        items: await this.forwarderService.listDriverTaskViewsForRead(driverId),
+        items: enrichedItems,
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 5_000 }),
+        opsInstructions,
+        matchingSuppressions,
       },
       requestId,
     );
@@ -125,8 +295,22 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
+    const [view, matchingSuppressions] = await Promise.all([
+      this.forwarderService.getDriverTaskViewForRead(driverId, taskId),
+      this.loadMatchingSuppressions(driverId, identity),
+    ]);
+    const enriched = this.enrichTaskView(
+      view,
+      driverId,
+      matchingSuppressions,
+      identity,
+    );
     return toApiSuccessEnvelope(
-      await this.forwarderService.getDriverTaskViewForRead(driverId, taskId),
+      {
+        ...enriched,
+        matchingSuppressions,
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 5_000 }),
+      },
       requestId,
     );
   }
@@ -141,13 +325,39 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
+    const result = await this.forwarderService.acceptForwardedOrder(
+      taskId,
+      driverId,
+      resolvedRequestId,
+    );
+    const matchingSuppressions = await this.loadMatchingSuppressions(
+      driverId,
+      identity,
+    );
+    const enrichedTaskView = result.taskView
+      ? this.enrichTaskView(
+          result.taskView,
+          driverId,
+          matchingSuppressions,
+          identity,
+        )
+      : null;
+    const actionReceipt = this.resolveForwardedActionReceipt(
+      "driver_accept_forwarded_order",
+      taskId,
+      driverId,
+      result,
+      identity,
+      resolvedRequestId,
+    );
     return toApiSuccessEnvelope(
-      await this.forwarderService.acceptForwardedOrder(
-        taskId,
-        driverId,
-        requestId,
-      ),
-      requestId,
+      {
+        ...result,
+        taskView: enrichedTaskView,
+        ...(actionReceipt ? { actionReceipt } : {}),
+      },
+      resolvedRequestId,
     );
   }
 
@@ -161,14 +371,40 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
+    const resolvedRequestId = requestId?.trim() || randomUUID();
+    const result = await this.forwarderService.rejectForwardedOrder(
+      taskId,
+      driverId,
+      command.reason,
+      resolvedRequestId,
+    );
+    const matchingSuppressions = await this.loadMatchingSuppressions(
+      driverId,
+      identity,
+    );
+    const enrichedTaskView = result.taskView
+      ? this.enrichTaskView(
+          result.taskView,
+          driverId,
+          matchingSuppressions,
+          identity,
+        )
+      : null;
+    const actionReceipt = this.resolveForwardedActionReceipt(
+      "driver_reject_forwarded_order",
+      taskId,
+      driverId,
+      result,
+      identity,
+      resolvedRequestId,
+    );
     return toApiSuccessEnvelope(
-      await this.forwarderService.rejectForwardedOrder(
-        taskId,
-        driverId,
-        command.reason,
-        requestId,
-      ),
-      requestId,
+      {
+        ...result,
+        taskView: enrichedTaskView,
+        ...(actionReceipt ? { actionReceipt } : {}),
+      },
+      resolvedRequestId,
     );
   }
 

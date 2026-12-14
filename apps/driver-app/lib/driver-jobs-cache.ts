@@ -1,5 +1,8 @@
 import type {
+  DriverMatchingSuppression,
+  DriverOpsInstruction,
   DriverTaskOrderSummary,
+  UiRefreshMetadata,
   UnifiedDriverTaskView,
 } from "@drts/contracts";
 
@@ -12,6 +15,9 @@ export type DriverJobsSnapshot = {
   tasks: UnifiedDriverTaskView[];
   orderMap: Record<string, DriverTaskOrderSummary>;
   fetchedAt: string;
+  refresh?: UiRefreshMetadata | null;
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
 };
 
 let snapshot: DriverJobsSnapshot | null = null;
@@ -20,8 +26,37 @@ export function saveDriverJobsSnapshot(
   tasks: UnifiedDriverTaskView[],
   orderMap: Record<string, DriverTaskOrderSummary>,
   fetchedAt: string,
+  meta?: {
+    refresh?: UiRefreshMetadata | null;
+    opsInstructions?: DriverOpsInstruction[];
+    matchingSuppressions?: DriverMatchingSuppression[];
+  },
 ): void {
-  snapshot = { tasks, orderMap, fetchedAt };
+  snapshot = {
+    tasks,
+    orderMap,
+    fetchedAt,
+    ...(meta?.refresh !== undefined ? { refresh: meta.refresh } : {}),
+    ...(meta?.opsInstructions ? { opsInstructions: meta.opsInstructions } : {}),
+    ...(meta?.matchingSuppressions
+      ? { matchingSuppressions: meta.matchingSuppressions }
+      : {}),
+  };
+}
+
+export function buildCachedJobsRefreshMetadata(
+  cached: Pick<DriverJobsSnapshot, "fetchedAt" | "refresh">,
+  nowMs: number = Date.now(),
+): UiRefreshMetadata {
+  const stale = isDriverJobsSnapshotStale(cached.fetchedAt, nowMs);
+  return {
+    generatedAt: cached.refresh?.generatedAt ?? cached.fetchedAt,
+    staleAfterMs:
+      cached.refresh?.staleAfterMs ?? DRIVER_JOBS_CACHE_STALE_AFTER_MS,
+    dataFreshness: stale ? "stale" : "fresh",
+    source: "cache",
+    lastSuccessfulRefreshAt: cached.fetchedAt,
+  };
 }
 
 export function getDriverJobsSnapshot(): DriverJobsSnapshot | null {
