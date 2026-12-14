@@ -18,8 +18,11 @@ import {
   type LivePushAcceptanceBundle,
 } from "../../../e2e/system-remediation/sr-live-push-001/evidence";
 import { PartnerEntryNotificationBindingRepository } from "../../../../apps/api/src/modules/tenant-partner/partner-entry-notification-binding.repository";
+import { PartnerNotificationNavigationRepository } from "../../../../apps/api/src/modules/tenant-partner/partner-notification-navigation.repository";
+import { TenantPartnerController } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { WebhookDispatchService } from "../../../../apps/api/src/modules/tenant-partner/webhook-dispatch.service";
 import { notificationExpiresAt } from "../../../../apps/api/src/modules/multi-taxi/partner-notification.transport";
+import type { OwnedOrderStatus } from "@drts/contracts";
 
 /**
  * Offline synthetic regression suite for SR-LIVE-PUSH-001 evidence validator.
@@ -3513,5 +3516,459 @@ describe("Codex2 R4 offline receipt regressions", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Codex2 R5 offline receipt regressions", () => {
+  it.each([
+    { withExplicitLease: true, mode: "expired_send" as const },
+    { withExplicitLease: false, mode: "expired_send" as const },
+    { withExplicitLease: true, mode: "writeback_at_expiry" as const },
+    { withExplicitLease: false, mode: "writeback_at_expiry" as const },
+  ])(
+    "R5-F1 rejects final claim lease expiration ($mode, explicitLease=$withExplicitLease)",
+    ({ withExplicitLease, mode }) => {
+      const { bundle, last, moveRetry } = recoveryCase(true);
+      last.claimedAtUtc = "2026-12-13T10:07:01.000Z";
+      if (withExplicitLease) {
+        last.leaseExpiresAtUtc = "2026-12-13T10:09:01.000Z";
+      } else {
+        delete last.leaseExpiresAtUtc;
+      }
+
+      // Baseline 10:07:03Z -> writeback 10:07:06Z remains valid duplicate
+      expect(
+        evaluateSyntheticLivePushBundle(bundle, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).overallState,
+      ).toBe("synthetic_valid");
+
+      if (mode === "expired_send") {
+        // Send at 10:09:02Z (> 10:09:01Z lease expiry), writeback at 10:09:05Z
+        moveRetry("2026-12-13T10:09:02.000Z");
+      } else {
+        // Send at 10:08:58Z (< expiry), ACK 10:09:00Z, writeback at 10:09:01Z (=== lease_expires_at)
+        moveRetry("2026-12-13T10:08:58.000Z");
+      }
+      expectRejection(
+        bundle,
+        "layerB",
+        "retry_lease_recovery_timestamp_invalid",
+      );
+    },
+  );
+
+  it("R5-F1 rejects contradictory or unanchored final claim lease metadata", () => {
+    const wrongLease = recoveryCase(true);
+    wrongLease.last.claimedAtUtc = "2026-12-13T10:07:01.000Z";
+    wrongLease.last.leaseExpiresAtUtc = "2026-12-13T10:15:01.000Z";
+    expectRejection(
+      wrongLease.bundle,
+      "layerB",
+      "retry_lease_recovery_timestamp_invalid",
+    );
+
+    const unanchored = recoveryCase(true);
+    delete unanchored.last.claimedAtUtc;
+    unanchored.last.leaseExpiresAtUtc = "2026-12-13T10:09:01.000Z";
+    expectRejection(
+      unanchored.bundle,
+      "layerB",
+      "retry_lease_recovery_timestamp_invalid",
+    );
+  });
+
+  it("R5-F2 rejects undersized ackBodyBytes and aligns 4096/4097 ACK byte cap with WebhookDispatchService.dispatchAttempt", async () => {
+    // Minimal JSON of d.ack already exceeds 1 byte
+    const undersized = createSyntheticBundle();
+    undersized.layerB!.deliveries![0]!.http.ackBodyBytes = 1;
+    expectRejection(undersized, "layerB", "ack_body_size_invalid");
+
+    const buildAckBundle = (targetBytes: number) => {
+      const bundle = createSyntheticBundle();
+      const d = bundle.layerB!.deliveries![0]!;
+      const emptyAckBytes = Buffer.byteLength(
+        JSON.stringify({ ...d.ack, receipt_id: "" }),
+        "utf8",
+      );
+      const rcpt = "r".repeat(targetBytes - emptyAckBytes);
+      d.ack.receipt_id = rcpt;
+      d.outbox.partnerNotification.receiptId = rcpt;
+      d.deliveryContext.receiptId = rcpt;
+      d.pushDeliveryReceipt.providerMessageRef = rcpt;
+      bundle.layerC!.deviceDeliveries![0]!.receiptId = rcpt;
+      bundle.layerC!.clickHandoffs![0]!.receiptId = rcpt;
+      d.http.ackBodyBytes = 4096;
+      return { bundle, d, rawJson: JSON.stringify(d.ack) };
+    };
+
+    const overCap = buildAckBundle(4097);
+    expect(Buffer.byteLength(overCap.rawJson, "utf8")).toBe(4097);
+    const svc4097 = new WebhookDispatchService(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => overCap.rawJson,
+    }));
+    const out4097 = await svc4097.dispatchAttempt({
+      deliveryId: overCap.d.deliveryId,
+      tenantId: overCap.d.tenantId,
+      eventType: overCap.d.wireEvent,
+      url: ENDPOINT_URL_SYNTH,
+      secretValue: "test-signing-key",
+      secretVersion: ENDPOINT_SECRET_VERSION,
+      attempt: 1,
+      payload: overCap.d.wirePayload,
+      retryPolicy: overCap.d.deliveryContext.retryPolicySnapshot,
+      partnerAckV1: {
+        mode: "partner_ack_v1",
+        expected: {
+          notificationId: overCap.d.notificationId,
+          deliveryId: overCap.d.deliveryId,
+          partnerEntrySlug: overCap.d.entrySlug,
+        },
+      },
+    });
+    expect(out4097.status).toBe("delivery_failed");
+    expect(out4097.partnerAckV1).toEqual({
+      kind: "invalid",
+      reason: "body_too_large",
+    });
+    expectRejection(overCap.bundle, "layerB", "ack_body_size_invalid");
+
+    const atCap = buildAckBundle(4096);
+    expect(Buffer.byteLength(atCap.rawJson, "utf8")).toBe(4096);
+    const svc4096 = new WebhookDispatchService(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => atCap.rawJson,
+    }));
+    const out4096 = await svc4096.dispatchAttempt({
+      deliveryId: atCap.d.deliveryId,
+      tenantId: atCap.d.tenantId,
+      eventType: atCap.d.wireEvent,
+      url: ENDPOINT_URL_SYNTH,
+      secretValue: "test-signing-key",
+      secretVersion: ENDPOINT_SECRET_VERSION,
+      attempt: 1,
+      payload: atCap.d.wirePayload,
+      retryPolicy: atCap.d.deliveryContext.retryPolicySnapshot,
+      partnerAckV1: {
+        mode: "partner_ack_v1",
+        expected: {
+          notificationId: atCap.d.notificationId,
+          deliveryId: atCap.d.deliveryId,
+          partnerEntrySlug: atCap.d.entrySlug,
+        },
+      },
+    });
+    expect(out4096.status).toBe("delivered");
+    expect(
+      evaluateSyntheticLivePushBundle(atCap.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Preserve optional schema_version and legal JSON whitespace (ackBodyBytes > compact JSON, <= 4096)
+    const spaced = createSyntheticBundle();
+    const sd = spaced.layerB!.deliveries![0]!;
+    sd.ack.schema_version = "1.0";
+    sd.http.ackBodyBytes =
+      Buffer.byteLength(JSON.stringify(sd.ack), "utf8") + 32;
+    expect(
+      evaluateSyntheticLivePushBundle(spaced, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+  });
+
+  it.each(["TBD", "pending", "N/A"])(
+    "R5-F3 treats explicit Layer B receipt placeholder %s as unverified without counting deliveries",
+    (placeholder) => {
+      const b = createSyntheticBundle();
+      const d = b.layerB!.deliveries![0]!;
+      b.layerB!.deliveries = [d];
+      delete b.layerC;
+      d.ack.receipt_id = placeholder;
+      d.outbox.partnerNotification.receiptId = placeholder;
+      d.deliveryContext.receiptId = placeholder;
+      d.pushDeliveryReceipt.providerMessageRef = placeholder;
+
+      const res = evaluateSyntheticLayerBEvidence(b, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(res.state).toBe("unverified");
+      expect(res.proof).toBeNull();
+      expect(res.summary).toBeNull();
+      expect(res.missingRequirements).toEqual([
+        "partner_endpoint_receipt_and_durable_outbox_evidence",
+      ]);
+
+      // Contradiction with placeholder (wrong SHA or mismatched receipt) still rejects
+      d.outbox.partnerNotification.receiptId = "partner-rcpt-synth-001";
+      expect(
+        evaluateSyntheticLayerBEvidence(b, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).state,
+      ).toBe("rejected");
+    },
+  );
+
+  it("R5-F3 treats explicit Layer B/C authorization and Layer C observation placeholders as unverified while rejecting contradictions", () => {
+    // C deviceObservationRef placeholders (distinct & repeated) -> C unverified, B stays valid
+    const obsMixed = createSyntheticBundle();
+    const refs = ["TBD", "pending", "N/A", "unconfirmed"];
+    obsMixed.layerC!.deviceDeliveries!.forEach((dd, idx) => {
+      dd.deviceObservationRef = refs[idx]!;
+    });
+    const obsMixedRes = evaluateSyntheticLivePushBundle(obsMixed, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(obsMixedRes.layerB.state).toBe("synthetic_valid");
+    expect(obsMixedRes.layerC.state).toBe("unverified");
+    expect(obsMixedRes.layerC.proof).toBeNull();
+    expect(obsMixedRes.layerC.missingRequirements).toContain(
+      "device_delivery_evidence",
+    );
+    expect(obsMixedRes.overallState).toBe("unverified");
+    expect(obsMixedRes.proof).toBeNull();
+
+    // Repeated placeholder on all deviceObservationRef must not trip duplicate_device_observation_ref
+    const obsRepeated = createSyntheticBundle();
+    obsRepeated.layerC!.deviceDeliveries!.forEach((dd) => {
+      dd.deviceObservationRef = "TBD";
+    });
+    const obsRepeatedRes = evaluateSyntheticLivePushBundle(obsRepeated, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(obsRepeatedRes.layerC.state).toBe("unverified");
+    expect(obsRepeatedRes.layerC.reasons).toEqual([]);
+
+    // Contradiction in C alongside placeholder observationRef still rejects
+    obsMixed.layerC!.clickHandoffs![0]!.candidateSha = OTHER_SHA;
+    expectRejection(obsMixed, "layerC", "record_sha_mismatch");
+
+    // C authorization nativeAppVersion placeholder -> unverified
+    const appVerPending = createSyntheticBundle();
+    appVerPending.layerC!.authorization!.nativeAppVersion = "TBD";
+    const appVerRes = evaluateSyntheticLivePushBundle(appVerPending, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(appVerRes.layerB.state).toBe("synthetic_valid");
+    expect(appVerRes.layerC.state).toBe("unverified");
+    expect(appVerRes.layerC.missingRequirements).toContain(
+      "authorized_test_device",
+    );
+    expect(appVerRes.overallState).toBe("unverified");
+    expect(appVerRes.proof).toBeNull();
+
+    // Contradiction in C authorization alongside nativeAppVersion="TBD" still rejects
+    appVerPending.layerC!.authorization!.partnerCode = "OTHER-PARTNER";
+    expectRejection(
+      appVerPending,
+      "layerC",
+      "layer_c_partner_endpoint_mismatch",
+    );
+
+    // B authorization placeholder -> B unverified
+    const bAuthPending = createSyntheticBundle();
+    bAuthPending.layerB!.authorization!.endpointCode = "TBD";
+    const bAuthRes = evaluateSyntheticLayerBEvidence(bAuthPending, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(bAuthRes.state).toBe("unverified");
+    expect(bAuthRes.missingRequirements).toContain(
+      "authorized_partner_test_endpoint",
+    );
+    expect(bAuthRes.proof).toBeNull();
+  });
+
+  it.each([
+    ["assigned", "trip"],
+    ["driver_accepted", "trip"],
+    ["enroute_pickup", "trip"],
+    ["arrived_pickup", "trip"],
+    ["on_trip", "trip"],
+    ["cancelled", "cancelled"],
+    ["dispatch_failed", "cancelled"],
+    ["dispatch_timeout", "cancelled"],
+    ["no_supply", "cancelled"],
+    ["completed", "receipt"],
+  ] as const)(
+    "R5-F4 aligns C-2/3 order status %s -> %s with PartnerNotificationNavigationRepository & TenantPartnerController",
+    async (status, expectedScreen) => {
+      // Production path: DB rows, tenantPartnerService & identity link repository are boundaries
+      const query = vi.fn(async () => ({
+        rows: [
+          {
+            order_id: "order-synth-003",
+            tenant_id: "tenant-synth-001",
+            partner_id: "partner-synth-001",
+            entry_slug: "entry-synth-alpha",
+            partner_user_ref: "opaque-resident-synth-a",
+            drts_passenger_id: "passenger-synth-1",
+            ride_ref: "ride-ref-synth-003",
+            consent_bundle_version: "v1",
+            status,
+          },
+        ],
+      }));
+      const repository = new PartnerNotificationNavigationRepository({
+        connect: async () => ({ query, release: vi.fn() }),
+      } as never);
+      const issue = vi.fn(async () => ({ artifact: "fresh-test-artifact" }));
+      const controller = new TenantPartnerController(
+        {
+          getPartnerEntry: vi.fn(async () => ({
+            tenantId: "tenant-synth-001",
+            partnerId: "partner-synth-001",
+            entryHost: "entry.example.test",
+          })),
+          authenticatePartnerBootstrap: vi.fn(),
+          issueReferralEmbedHandoffArtifact: issue,
+        } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {
+          find: async () => ({
+            status: "active",
+            drtsPassengerId: "passenger-synth-1",
+          }),
+        } as never,
+        repository,
+      );
+      await controller.resolvePartnerNotificationNavigation(
+        "entry-synth-alpha",
+        {
+          rideRef: "ride-ref-synth-003",
+          partnerUserRef: "opaque-resident-synth-a",
+        },
+        { headers: { "x-api-key": "test-only" } },
+      );
+      expect(issue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          navigationContext: {
+            orderId: "order-synth-003",
+            screen: expectedScreen,
+          },
+        }),
+        undefined,
+        { allowInternalBootstrap: false },
+      );
+
+      const b = createSyntheticBundle();
+      b.layerC!.clickHandoffs![1]!.latestOrderStatus = status;
+      b.layerC!.clickHandoffs![1]!.landedView = expectedScreen;
+      const res = evaluateSyntheticLivePushBundle(b, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(res.overallState).toBe("synthetic_valid");
+      expect(res.proof).toBeNull();
+    },
+  );
+
+  it("R5-F4 rejects unknown order statuses and mismatched landing views", () => {
+    const unknownStatus = createSyntheticBundle();
+    unknownStatus.layerC!.clickHandoffs![1]!.latestOrderStatus =
+      "unknown_status" as unknown as OwnedOrderStatus;
+    unknownStatus.layerC!.clickHandoffs![1]!.landedView = "trip";
+    expectRejection(unknownStatus, "layerC", "invalid_handoff_landing_view");
+
+    const badPairs: [OwnedOrderStatus, "trip" | "cancelled" | "receipt"][] = [
+      ["arrived_pickup", "cancelled"],
+      ["on_trip", "receipt"],
+      ["dispatch_failed", "trip"],
+      ["dispatch_timeout", "trip"],
+      ["no_supply", "receipt"],
+      ["completed", "trip"],
+      ["cancelled", "trip"],
+    ];
+    for (const [status, wrongView] of badPairs) {
+      const b = createSyntheticBundle();
+      b.layerC!.clickHandoffs![1]!.latestOrderStatus = status;
+      b.layerC!.clickHandoffs![1]!.landedView = wrongView;
+      expectRejection(b, "layerC", "invalid_handoff_landing_view");
+    }
+  });
+
+  it("R5-F5 allows post-ACK DB-failure device receipt before retry while preserving dedupe coverage and strict unaccepted bounds", () => {
+    // Pattern A: record.timestamps.partnerAcceptedAtUtc & device.partnerAcceptedAtUtc stay at final duplicate (10:07:05Z),
+    // device actually received early at 10:05:15Z from first post-ACK accepted attempt (10:05:02Z)
+    const patA = recoveryCase(true);
+    patA.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    patA.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(patA.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Pattern B: record.timestamps.partnerAcceptedAtUtc & device.partnerAcceptedAtUtc record first acceptance (10:05:04Z)
+    const patB = recoveryCase(true);
+    patB.record.timestamps.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
+    patB.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
+    patB.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    patB.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(patB.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Pattern C: explicit per-attempt acknowledgedAtUtc bounds early device receipt
+    const patC = recoveryCase(true);
+    patC.first.acknowledgedAtUtc = "2026-12-13T10:05:04.000Z";
+    patC.last.acknowledgedAtUtc = "2026-12-13T10:07:05.000Z";
+    patC.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    patC.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(patC.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Device receipt before first.acknowledgedAtUtc (10:05:03Z < 10:05:04Z) -> rejected
+    patC.device.deviceReceivedAtUtc = "2026-12-13T10:05:03.000Z";
+    expectRejection(patC.bundle, "layerC", "device_timestamp_invalid");
+
+    // Device receipt before first.attemptedAtUtc (10:05:01Z < 10:05:02Z) -> rejected
+    const tooEarly = recoveryCase(true);
+    tooEarly.device.deviceReceivedAtUtc = "2026-12-13T10:05:01.000Z";
+    tooEarly.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expectRejection(tooEarly.bundle, "layerC", "device_timestamp_invalid");
+
+    // Dedupe observation omitted (defaults to early 10:05:15Z) or before retry (10:07:00Z) -> rejected
+    const noDedupeWindow = recoveryCase(true);
+    noDedupeWindow.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    delete noDedupeWindow.dedupe.observedAtUtc;
+    expectRejection(
+      noDedupeWindow.bundle,
+      "layerC",
+      "dedupe_resend_evidence_invalid",
+    );
+    noDedupeWindow.dedupe.observedAtUtc = "2026-12-13T10:07:00.000Z";
+    expectRejection(
+      noDedupeWindow.bundle,
+      "layerC",
+      "dedupe_resend_evidence_invalid",
+    );
+
+    // Unproven prior acceptance (timeout retry & pre-IO unknown DB failure) MUST NOT relax timing
+    const timeoutRetry = retryCase();
+    timeoutRetry.device.deviceReceivedAtUtc = "2026-12-13T10:05:08.000Z";
+    timeoutRetry.dedupe.observedAtUtc = "2026-12-13T10:05:25.000Z";
+    expectRejection(timeoutRetry.bundle, "layerC", "device_timestamp_invalid");
+
+    const preIo = recoveryCase(false);
+    preIo.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    preIo.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expectRejection(preIo.bundle, "layerC", "device_timestamp_invalid");
+
+    preIo.record.timestamps.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
+    preIo.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
+    expectRejection(preIo.bundle, "layerB", "retry_attempt_evidence_invalid");
   });
 });

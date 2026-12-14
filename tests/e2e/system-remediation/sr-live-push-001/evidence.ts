@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import {
   ORDER_PARTNER_NOTIFICATION_ROUTE_POLICY_VERSION,
+  OWNED_ORDER_STATUSES,
   PARTNER_NOTIFICATION_ACK_STATUSES,
   PARTNER_NOTIFICATION_ATTEMPT_TIMEOUT_MS,
   PARTNER_NOTIFICATION_DELIVERY_TARGETS,
@@ -13,6 +14,7 @@ import {
   PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS,
   PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
   PARTNER_PASSENGER_NOTIFICATION_EXTERNAL_EVENTS,
+  type OwnedOrderStatus,
   type PartnerPassengerEventType,
   type WebhookRetryPolicyRecord,
 } from "@drts/contracts";
@@ -290,6 +292,8 @@ export interface LayerBDeliveryAttemptRecord {
   ackStatus: "accepted" | "duplicate" | null;
   receiptId: string | null;
   secretVersion?: number;
+  /** Optional partner ACK timestamp for this specific attempt (used to bound early post-ACK device receipt). */
+  acknowledgedAtUtc?: string | null;
   /** MultiTaxiService failure time and persisted automatic retry schedule. */
   failedAtUtc?: string | null;
   nextAttemptAtUtc?: string | null;
@@ -500,7 +504,7 @@ export interface LayerCClickHandoffRecord {
   freshHttpOnlySessionIssued: boolean;
   stalePayloadIgnored: boolean;
   handoffArtifactRedacted: boolean;
-  latestOrderStatus: "assigned" | "cancelled" | "completed";
+  latestOrderStatus: OwnedOrderStatus;
   landedView: "trip" | "cancelled" | "receipt";
   replayRejected: {
     getNavigationStatus: number;
@@ -576,9 +580,10 @@ export interface EvaluateEvidenceOptions {
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const PLACEHOLDER_APPROVAL_VALUES = new Set([
+const PLACEHOLDER_EVIDENCE_VALUES = new Set([
   "todo",
   "tbd",
+  "tba",
   "pending",
   "none",
   "n/a",
@@ -586,6 +591,9 @@ const PLACEHOLDER_APPROVAL_VALUES = new Set([
   "readiness-report",
   "unconfirmed",
   "placeholder",
+  "待補",
+  "待定",
+  "待驗",
 ]);
 const ELIGIBLE_ACK_HTTP_STATUSES = new Set([200, 201, 202]);
 // MultiTaxiService.PUSH_DELIVERY_LEASE_SECONDS, used by claimPartnerNotification.
@@ -736,25 +744,26 @@ const EXAMPLE_HOSTNAME_RE =
 
 const VALID_PLATFORMS = new Set<string>(["ios", "android"]);
 const VALID_APP_STATES = new Set<string>(["background", "cold_start"]);
-const VALID_HANDOFF_ORDER_STATUSES = new Set<string>([
-  "assigned",
-  "cancelled",
-  "completed",
-]);
+const VALID_HANDOFF_ORDER_STATUSES = new Set<string>(OWNED_ORDER_STATUSES);
 const VALID_HANDOFF_LANDING_VIEWS = new Set<string>([
   "trip",
   "cancelled",
   "receipt",
 ]);
+const CANCELLED_HANDOFF_ORDER_STATUSES = new Set<OwnedOrderStatus>([
+  "cancelled",
+  "dispatch_failed",
+  "dispatch_timeout",
+  "no_supply",
+]);
 
-const EXPECTED_HANDOFF_VIEWS: Record<
-  LayerCClickHandoffRecord["latestOrderStatus"],
-  LayerCClickHandoffRecord["landedView"]
-> = {
-  assigned: "trip",
-  cancelled: "cancelled",
-  completed: "receipt",
-};
+function expectedHandoffLandingView(
+  status: OwnedOrderStatus,
+): LayerCClickHandoffRecord["landedView"] {
+  if (status === "completed") return "receipt";
+  if (CANCELLED_HANDOFF_ORDER_STATUSES.has(status)) return "cancelled";
+  return "trip";
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -782,7 +791,36 @@ function isStrictBoolean(value: unknown): value is boolean {
 
 function isPlaceholderApproval(value: unknown): boolean {
   if (!isNonEmptyString(value)) return true;
-  return PLACEHOLDER_APPROVAL_VALUES.has(value.trim().toLowerCase());
+  return PLACEHOLDER_EVIDENCE_VALUES.has(value.trim().toLowerCase());
+}
+
+function isExplicitPlaceholderString(value: unknown): boolean {
+  if (!isNonEmptyString(value)) return false;
+  return PLACEHOLDER_EVIDENCE_VALUES.has(value.trim().toLowerCase());
+}
+
+function computeMinimalPartnerAckBytes(
+  ackRaw: Record<string, unknown>,
+): number | null {
+  if (
+    !isNonEmptyString(ackRaw.notification_id) ||
+    !isNonEmptyString(ackRaw.delivery_id) ||
+    !isNonEmptyString(ackRaw.partner_entry_slug) ||
+    !isNonEmptyString(ackRaw.status) ||
+    !isNonEmptyString(ackRaw.receipt_id)
+  ) {
+    return null;
+  }
+  const minimalAck: Record<string, unknown> = {};
+  if (ackRaw.schema_version !== undefined) {
+    minimalAck.schema_version = ackRaw.schema_version;
+  }
+  minimalAck.notification_id = ackRaw.notification_id;
+  minimalAck.delivery_id = ackRaw.delivery_id;
+  minimalAck.partner_entry_slug = ackRaw.partner_entry_slug;
+  minimalAck.status = ackRaw.status;
+  minimalAck.receipt_id = ackRaw.receipt_id;
+  return Buffer.byteLength(JSON.stringify(minimalAck), "utf8");
 }
 
 // IDs are opaque and may contain colons (e.g. referral-assignment:<id>).
@@ -2021,12 +2059,21 @@ function validateExpectedNonDeliveries(
   return recordsRaw.length;
 }
 
+interface DeliveryAcceptanceTiming {
+  hasProvenPriorAcceptance: boolean;
+  earliestDeviceAcceptMs: number;
+  acceptedPartnerTimestampUtcs: Set<string>;
+  finalDispatchMs: number;
+  finalConfirmedMs: number;
+}
+
 interface InternalLayerBResult {
   state: VerificationState;
   proof: LayerBProof | null;
   missingRequirements: string[];
   reasons: EvidenceRejection[];
   deliveriesByKey: Map<string, LayerBDeliveryRecord>;
+  deliveryTimingByKey: Map<string, DeliveryAcceptanceTiming>;
 }
 
 function evaluateLayerBInternal(
@@ -2041,6 +2088,7 @@ function evaluateLayerBInternal(
       missingRequirements: [...LIVE_PUSH_REQUIRED_ACCEPTANCE_KEYS.B],
       reasons: [],
       deliveriesByKey: new Map(),
+      deliveryTimingByKey: new Map(),
     };
   }
 
@@ -2086,9 +2134,10 @@ function evaluateLayerBInternal(
     !auth ||
     auth.authorized !== true ||
     isPlaceholderApproval(auth.approvalRef) ||
-    !isNonEmptyString(auth.partnerCode) ||
-    !isNonEmptyString(auth.endpointCode) ||
-    !isNonEmptyString(auth.entrySlug)
+    isPlaceholderApproval(auth.partnerCode) ||
+    isPlaceholderApproval(auth.endpointCode) ||
+    isPlaceholderApproval(auth.entrySlug) ||
+    isExplicitPlaceholderString(auth.endpointUrl)
   ) {
     missingRequirements.push("authorized_partner_test_endpoint");
   }
@@ -2111,7 +2160,12 @@ function evaluateLayerBInternal(
     missingRequirements.push(
       "partner_endpoint_receipt_and_durable_outbox_evidence",
     );
-    if (auth && auth.authorized === true && auth.endpointUrl !== undefined) {
+    if (
+      auth &&
+      auth.authorized === true &&
+      auth.endpointUrl !== undefined &&
+      !isExplicitPlaceholderString(auth.endpointUrl)
+    ) {
       const stubUrlCheck = validatePublicHttpsEndpointUrl(
         auth.endpointUrl,
         mode,
@@ -2189,6 +2243,7 @@ function evaluateLayerBInternal(
       missingRequirements: uniqueMissing,
       reasons: rejections,
       deliveriesByKey: new Map(),
+      deliveryTimingByKey: new Map(),
     };
   }
   if (uniqueMissing.length > 0) {
@@ -2198,6 +2253,7 @@ function evaluateLayerBInternal(
       missingRequirements: uniqueMissing,
       reasons: [],
       deliveriesByKey: new Map(),
+      deliveryTimingByKey: new Map(),
     };
   }
 
@@ -2584,6 +2640,7 @@ function evaluateLayerBInternal(
   const deliveryOrderIds = new Set<string>();
   const verifiedReceiptIds = new Set<string>();
   const deliveriesByKey = new Map<string, LayerBDeliveryRecord>();
+  const deliveryTimingByKey = new Map<string, DeliveryAcceptanceTiming>();
   let latestAcceptedMs = -Infinity;
 
   resolvedDeliveries.forEach((recordRaw, index) => {
@@ -3205,6 +3262,7 @@ function evaluateLayerBInternal(
     // ACK validation
     const ackRaw = recordRaw.ack;
     let ackReceiptId = "";
+    let ackReceiptIsPlaceholder = false;
     let ackStatus = "";
     if (!isPlainObject(ackRaw)) {
       rejections.push({
@@ -3272,8 +3330,37 @@ function evaluateLayerBInternal(
           path: `${pathPrefix}.ack.receipt_id`,
           message: "Synthetic receipt_id is forbidden",
         });
+      } else if (isExplicitPlaceholderString(ackRaw.receipt_id)) {
+        ackReceiptIsPlaceholder = true;
+        ackReceiptId = ackRaw.receipt_id;
+        missingRequirements.push(
+          "partner_endpoint_receipt_and_durable_outbox_evidence",
+        );
       } else {
         ackReceiptId = ackRaw.receipt_id;
+      }
+      const minAckBytes = computeMinimalPartnerAckBytes(ackRaw);
+      if (minAckBytes !== null) {
+        if (minAckBytes > PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES) {
+          rejections.push({
+            code: "ack_body_size_invalid",
+            layer: "B",
+            path: `${pathPrefix}.ack`,
+            message: `Minimal partner_ack_v1 payload (${minAckBytes} UTF-8 bytes) exceeds ${PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES} bytes`,
+          });
+        } else if (
+          isPlainObject(httpRaw) &&
+          isPositiveSafeInteger(httpRaw.ackBodyBytes) &&
+          httpRaw.ackBodyBytes <= PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES &&
+          httpRaw.ackBodyBytes < minAckBytes
+        ) {
+          rejections.push({
+            code: "ack_body_size_invalid",
+            layer: "B",
+            path: `${pathPrefix}.http.ackBodyBytes`,
+            message: `Reported ackBodyBytes (${httpRaw.ackBodyBytes}) is smaller than minimal partner_ack_v1 UTF-8 payload (${minAckBytes} bytes)`,
+          });
+        }
       }
     }
 
@@ -3360,7 +3447,7 @@ function evaluateLayerBInternal(
     }
 
     // Deduplication & retry content integrity
-    if (ackReceiptId && outboxId && deliveryId) {
+    if (ackReceiptId && !ackReceiptIsPlaceholder && outboxId && deliveryId) {
       const priorOwner = seenReceiptOwnership.get(ackReceiptId);
       if (
         priorOwner &&
@@ -3379,7 +3466,7 @@ function evaluateLayerBInternal(
       verifiedReceiptIds.add(ackReceiptId);
     }
 
-    if (deliveryId) {
+    if (deliveryId && !ackReceiptIsPlaceholder) {
       uniqueAcceptedDeliveryIds.add(deliveryId);
     }
 
@@ -3508,7 +3595,18 @@ function evaluateLayerBInternal(
         message: "V0099 push_delivery_receipts row object is required",
       });
     } else {
-      if (isNonEmptyString(receiptRowRaw.localReceiptRowId)) {
+      const localReceiptIdIsPlaceholder = isExplicitPlaceholderString(
+        receiptRowRaw.localReceiptRowId,
+      );
+      if (localReceiptIdIsPlaceholder) {
+        missingRequirements.push(
+          "partner_endpoint_receipt_and_durable_outbox_evidence",
+        );
+      }
+      if (
+        isNonEmptyString(receiptRowRaw.localReceiptRowId) &&
+        !localReceiptIdIsPlaceholder
+      ) {
         if (seenLocalReceiptRowIds.has(receiptRowRaw.localReceiptRowId)) {
           rejections.push({
             code: "duplicate_local_receipt_row_id",
@@ -3520,7 +3618,11 @@ function evaluateLayerBInternal(
         } else {
           seenLocalReceiptRowIds.add(receiptRowRaw.localReceiptRowId);
         }
-        if (ackReceiptId && receiptRowRaw.localReceiptRowId === ackReceiptId) {
+        if (
+          ackReceiptId &&
+          !ackReceiptIsPlaceholder &&
+          receiptRowRaw.localReceiptRowId === ackReceiptId
+        ) {
           rejections.push({
             code: "push_receipt_provider_ref_mismatch",
             layer: "B",
@@ -3574,6 +3676,14 @@ function evaluateLayerBInternal(
     }
 
     // Retry attempt history validation (multi-attempt requires prior attempt evidence + identical wire bytes + monotonic fenceToken)
+    let firstPriorAcceptedAttempt: {
+      attemptedAtMs: number;
+      acknowledgedAtMs: number | null;
+      acknowledgedAtUtc: string | null;
+    } | null = null;
+    let finalAttemptMs: number | null = null;
+    let finalConfirmedMs: number | null = tAcc;
+    let finalAttemptAckUtc: string | null = null;
     if (outboxAttemptCount >= 2 && recordRaw.attempts === undefined) {
       rejections.push({
         code: "retry_attempt_evidence_missing",
@@ -3601,7 +3711,8 @@ function evaluateLayerBInternal(
         let priorAck = false;
         let priorDispatch = false;
         let prevAttemptMs: number | null = null;
-        attemptsRaw.forEach((attRaw, attIdx) => {
+        for (let attIdx = 0; attIdx < attemptsRaw.length; attIdx += 1) {
+          const attRaw = attemptsRaw[attIdx];
           const attPath = `${pathPrefix}.attempts[${attIdx}]`;
           if (!isPlainObject(attRaw)) {
             rejections.push({
@@ -3610,7 +3721,7 @@ function evaluateLayerBInternal(
               path: attPath,
               message: "Attempt entry must be an object",
             });
-            return;
+            continue;
           }
           if (attRaw.attemptNumber !== attIdx + 1) {
             rejections.push({
@@ -3674,6 +3785,33 @@ function evaluateLayerBInternal(
               });
             }
             prevAttemptMs = attMs;
+          }
+
+          let attAckMs: number | null = null;
+          let attAckUtc: string | null = null;
+          if (
+            attRaw.acknowledgedAtUtc !== undefined &&
+            attRaw.acknowledgedAtUtc !== null
+          ) {
+            attAckMs = parseUtcMs(attRaw.acknowledgedAtUtc);
+            if (
+              (attRaw.ackStatus !== "accepted" &&
+                attRaw.ackStatus !== "duplicate") ||
+              attAckMs === null ||
+              (attMs !== null && attAckMs < attMs) ||
+              (tOutDel !== null && attAckMs > tOutDel) ||
+              (generatedMs !== null && attAckMs > generatedMs)
+            ) {
+              rejections.push({
+                code: "retry_attempt_evidence_invalid",
+                layer: "B",
+                path: `${attPath}.acknowledgedAtUtc`,
+                message:
+                  "Attempt acknowledgedAtUtc must be a valid UTC timestamp between attempt start and outbox writeback on an accepted/duplicate ACK",
+              });
+            } else {
+              attAckUtc = String(attRaw.acknowledgedAtUtc);
+            }
           }
 
           if (
@@ -3749,6 +3887,53 @@ function evaluateLayerBInternal(
               rejections,
             );
           }
+
+          let activeClaimLeaseEndMs: number | null = null;
+          if (isFinalAttempt || attRaw.outcome !== "unknown_db_failure") {
+            const hasClaim =
+              attRaw.claimedAtUtc !== undefined && attRaw.claimedAtUtc !== null;
+            const hasLease =
+              attRaw.leaseExpiresAtUtc !== undefined &&
+              attRaw.leaseExpiresAtUtc !== null;
+            if (hasLease && !hasClaim) {
+              rejections.push({
+                code: "retry_lease_recovery_timestamp_invalid",
+                layer: "B",
+                path: `${attPath}.leaseExpiresAtUtc`,
+                message:
+                  "Attempt leaseExpiresAtUtc requires matching claimedAtUtc",
+              });
+            } else if (hasClaim) {
+              const claimedMs = parseUtcMs(attRaw.claimedAtUtc);
+              const expectedLeaseEndMs =
+                claimedMs === null ? null : claimedMs + PARTNER_CLAIM_LEASE_MS;
+              const explicitLeaseEndMs = hasLease
+                ? parseUtcMs(attRaw.leaseExpiresAtUtc)
+                : null;
+              if (
+                claimedMs === null ||
+                expectedLeaseEndMs === null ||
+                (tQue !== null && claimedMs < tQue) ||
+                attMs === null ||
+                claimedMs > attMs ||
+                attMs >= expectedLeaseEndMs ||
+                (hasLease &&
+                  (explicitLeaseEndMs === null ||
+                    explicitLeaseEndMs !== expectedLeaseEndMs))
+              ) {
+                rejections.push({
+                  code: "retry_lease_recovery_timestamp_invalid",
+                  layer: "B",
+                  path: attPath,
+                  message:
+                    "Claim lease must span 120s from claimedAtUtc and remain unexpired during attempt execution",
+                });
+              } else {
+                activeClaimLeaseEndMs = expectedLeaseEndMs;
+              }
+            }
+          }
+
           const effectiveRetryableCodes =
             effectiveRetryPolicy?.retryableStatusCodes ?? [];
 
@@ -3856,6 +4041,17 @@ function evaluateLayerBInternal(
                   message:
                     "Prior unknown_db_failure attempt must either be pre-IO (null http/ack/receipt) or post-eligible-ACK (200/201/202 + accepted/duplicate + matching receiptId)",
                 });
+              } else if (
+                postAckUnknownDb &&
+                attRaw.ackStatus === "accepted" &&
+                attMs !== null &&
+                firstPriorAcceptedAttempt === null
+              ) {
+                firstPriorAcceptedAttempt = {
+                  attemptedAtMs: attMs,
+                  acknowledgedAtMs: attAckMs,
+                  acknowledgedAtUtc: attAckUtc,
+                };
               }
             } else {
               rejections.push({
@@ -3867,6 +4063,29 @@ function evaluateLayerBInternal(
               });
             }
           } else {
+            finalAttemptMs = attMs;
+            finalAttemptAckUtc = attAckUtc;
+            const partnerAcceptedTimingOk =
+              firstPriorAcceptedAttempt === null
+                ? (tAcc === null || attMs === null || attMs <= tAcc) &&
+                  (attAckMs === null || tAcc === null || attAckMs === tAcc)
+                : tAcc !== null &&
+                  ((attMs !== null &&
+                    tAcc >= attMs &&
+                    (attAckMs === null || tAcc === attAckMs) &&
+                    (firstPriorAcceptedAttempt.acknowledgedAtMs === null ||
+                      tAcc >= firstPriorAcceptedAttempt.acknowledgedAtMs)) ||
+                    (tAcc >= firstPriorAcceptedAttempt.attemptedAtMs &&
+                      (attMs === null || tAcc < attMs) &&
+                      (firstPriorAcceptedAttempt.acknowledgedAtMs === null ||
+                        tAcc === firstPriorAcceptedAttempt.acknowledgedAtMs)));
+
+            finalConfirmedMs =
+              attAckMs ??
+              (tAcc !== null && attMs !== null && tAcc >= attMs
+                ? tAcc
+                : (tOutDel ?? attMs));
+
             if (
               attRaw.outcome !== "partner_accepted" ||
               attRaw.retryDisposition !== "none" ||
@@ -3877,7 +4096,10 @@ function evaluateLayerBInternal(
               attRaw.ackStatus !== ackStatus ||
               attRaw.receiptId !== ackReceiptId ||
               (claimFenceToken > 0 && attRaw.fenceToken !== claimFenceToken) ||
-              (tAcc !== null && attMs !== null && attMs > tAcc)
+              !partnerAcceptedTimingOk ||
+              (firstPriorAcceptedAttempt?.acknowledgedAtMs != null &&
+                finalConfirmedMs !== null &&
+                firstPriorAcceptedAttempt.acknowledgedAtMs > finalConfirmedMs)
             ) {
               rejections.push({
                 code: "retry_attempt_evidence_invalid",
@@ -3896,8 +4118,22 @@ function evaluateLayerBInternal(
                   "Outbox deliveredAtUtc must be >= final attempt timestamp",
               });
             }
+            if (
+              activeClaimLeaseEndMs !== null &&
+              ((tOutDel !== null && tOutDel >= activeClaimLeaseEndMs) ||
+                (finalConfirmedMs !== null &&
+                  finalConfirmedMs >= activeClaimLeaseEndMs))
+            ) {
+              rejections.push({
+                code: "retry_lease_recovery_timestamp_invalid",
+                layer: "B",
+                path: `${pathPrefix}.outbox.deliveredAtUtc`,
+                message:
+                  "Final attempt confirmation and outbox writeback require lease_expires_at > clock_timestamp()",
+              });
+            }
           }
-        });
+        }
       }
     }
 
@@ -3915,15 +4151,51 @@ function evaluateLayerBInternal(
       }
     }
 
-    if (tAcc !== null && tAcc > latestAcceptedMs) {
-      latestAcceptedMs = tAcc;
+    const recordLatestAcceptedMs = Math.max(
+      tAcc ?? -Infinity,
+      finalConfirmedMs ?? -Infinity,
+    );
+    if (recordLatestAcceptedMs > latestAcceptedMs) {
+      latestAcceptedMs = recordLatestAcceptedMs;
     }
 
-    if (notificationId && ackReceiptId) {
+    if (notificationId && ackReceiptId && !ackReceiptIsPlaceholder) {
       deliveriesByKey.set(
         evidenceKey(notificationId, ackReceiptId),
         recordRaw as unknown as LayerBDeliveryRecord,
       );
+      const acceptedPartnerTimestampUtcs = new Set<string>();
+      if (
+        isPlainObject(tsRaw) &&
+        isNonEmptyString(tsRaw.partnerAcceptedAtUtc)
+      ) {
+        acceptedPartnerTimestampUtcs.add(String(tsRaw.partnerAcceptedAtUtc));
+      }
+      if (firstPriorAcceptedAttempt?.acknowledgedAtUtc) {
+        acceptedPartnerTimestampUtcs.add(
+          firstPriorAcceptedAttempt.acknowledgedAtUtc,
+        );
+      }
+      if (finalAttemptAckUtc) {
+        acceptedPartnerTimestampUtcs.add(finalAttemptAckUtc);
+      }
+      const earliestDeviceAcceptMs =
+        firstPriorAcceptedAttempt !== null
+          ? (firstPriorAcceptedAttempt.acknowledgedAtMs ??
+            (tAcc !== null && finalAttemptMs !== null && tAcc < finalAttemptMs
+              ? tAcc
+              : firstPriorAcceptedAttempt.attemptedAtMs))
+          : (tAcc ?? finalAttemptMs ?? tAtt ?? 0);
+      const resolvedFinalDispatchMs = finalAttemptMs ?? tAtt ?? 0;
+      const resolvedFinalConfirmedMs =
+        finalConfirmedMs ?? tAcc ?? resolvedFinalDispatchMs;
+      deliveryTimingByKey.set(evidenceKey(notificationId, ackReceiptId), {
+        hasProvenPriorAcceptance: firstPriorAcceptedAttempt !== null,
+        earliestDeviceAcceptMs,
+        acceptedPartnerTimestampUtcs,
+        finalDispatchMs: resolvedFinalDispatchMs,
+        finalConfirmedMs: resolvedFinalConfirmedMs,
+      });
     }
   });
 
@@ -3967,13 +4239,25 @@ function evaluateLayerBInternal(
     rejections,
   );
 
+  const finalMissing = Array.from(new Set(missingRequirements));
   if (rejections.length > 0) {
     return {
       state: "rejected",
       proof: null,
-      missingRequirements: [],
+      missingRequirements: finalMissing,
       reasons: rejections,
       deliveriesByKey,
+      deliveryTimingByKey,
+    };
+  }
+  if (finalMissing.length > 0) {
+    return {
+      state: "unverified",
+      proof: null,
+      missingRequirements: finalMissing,
+      reasons: [],
+      deliveriesByKey: new Map(),
+      deliveryTimingByKey: new Map(),
     };
   }
 
@@ -3995,6 +4279,7 @@ function evaluateLayerBInternal(
     missingRequirements: [],
     reasons: [],
     deliveriesByKey,
+    deliveryTimingByKey,
   };
 }
 
@@ -4080,13 +4365,27 @@ function evaluateLayerCInternal(
     !auth ||
     auth.authorized !== true ||
     isPlaceholderApproval(auth.approvalRef) ||
-    !isNonEmptyString(auth.partnerCode) ||
-    !isNonEmptyString(auth.endpointCode) ||
-    !isNonEmptyString(auth.nativeAppVersion) ||
+    isPlaceholderApproval(auth.partnerCode) ||
+    isPlaceholderApproval(auth.endpointCode) ||
+    isPlaceholderApproval(auth.nativeAppVersion) ||
     !Array.isArray(auth.devices) ||
     auth.devices.length === 0
   ) {
     cMissing.push("authorized_test_device");
+  }
+  if (auth && Array.isArray(auth.devices)) {
+    for (const devRaw of auth.devices) {
+      if (
+        isPlainObject(devRaw) &&
+        (isExplicitPlaceholderString(devRaw.deviceCode) ||
+          isExplicitPlaceholderString(devRaw.osVersion) ||
+          isExplicitPlaceholderString(devRaw.testResidentAccountCode) ||
+          isExplicitPlaceholderString(devRaw.partnerUserRef))
+      ) {
+        cMissing.push("authorized_test_device");
+        break;
+      }
+    }
   }
 
   const deviceDeliveriesRaw = layerC?.deviceDeliveries;
@@ -4145,7 +4444,7 @@ function evaluateLayerCInternal(
     };
   }
 
-  if (rejections.length > 0 && uniqueCMissing.length > 0) {
+  if (rejections.length > 0) {
     return {
       layer: "C",
       state: "rejected",
@@ -4177,7 +4476,19 @@ function evaluateLayerCInternal(
     };
   }
 
-  if (uniqueCMissing.length > 0) {
+  const canEvaluateCBody =
+    Boolean(layerC) &&
+    Boolean(auth) &&
+    auth!.authorized === true &&
+    Array.isArray(auth!.devices) &&
+    auth!.devices.length > 0 &&
+    Array.isArray(deviceDeliveriesRaw) &&
+    deviceDeliveriesRaw.length > 0 &&
+    Array.isArray(clickHandoffsRaw) &&
+    clickHandoffsRaw.length > 0 &&
+    !uniqueCMissing.includes("live_candidate_sha");
+
+  if (!canEvaluateCBody && uniqueCMissing.length > 0) {
     return {
       layer: "C",
       state: "unverified",
@@ -4185,17 +4496,6 @@ function evaluateLayerCInternal(
       proof: null,
       missingRequirements: uniqueCMissing,
       reasons: [],
-    };
-  }
-
-  if (rejections.length > 0) {
-    return {
-      layer: "C",
-      state: "rejected",
-      passed: false,
-      proof: null,
-      missingRequirements: [],
-      reasons: rejections,
     };
   }
 
@@ -4207,8 +4507,10 @@ function evaluateLayerCInternal(
   const handoffs = clickHandoffsRaw as unknown[];
 
   if (
-    resolvedAuth.partnerCode !== bProof.partnerCode ||
-    resolvedAuth.endpointCode !== bProof.endpointCode
+    (!isExplicitPlaceholderString(resolvedAuth.partnerCode) &&
+      resolvedAuth.partnerCode !== bProof.partnerCode) ||
+    (!isExplicitPlaceholderString(resolvedAuth.endpointCode) &&
+      resolvedAuth.endpointCode !== bProof.endpointCode)
   ) {
     rejections.push({
       code: "layer_c_partner_endpoint_mismatch",
@@ -4410,6 +4712,12 @@ function evaluateLayerCInternal(
             evidenceKey(notificationId, receiptId),
           )
         : undefined;
+    const correlatedTiming =
+      notificationId && receiptId
+        ? layerBResult.deliveryTimingByKey.get(
+            evidenceKey(notificationId, receiptId),
+          )
+        : undefined;
     if (
       !correlatedB ||
       correlatedB.deliveryId !== deliveryId ||
@@ -4426,10 +4734,14 @@ function evaluateLayerCInternal(
       });
     } else {
       correlatedReceipts.add(receiptId);
-      if (
-        recRaw.partnerAcceptedAtUtc !==
-        correlatedB.timestamps.partnerAcceptedAtUtc
-      ) {
+      const partnerAccValid = correlatedTiming
+        ? isNonEmptyString(recRaw.partnerAcceptedAtUtc) &&
+          correlatedTiming.acceptedPartnerTimestampUtcs.has(
+            recRaw.partnerAcceptedAtUtc,
+          )
+        : recRaw.partnerAcceptedAtUtc ===
+          correlatedB.timestamps.partnerAcceptedAtUtc;
+      if (!partnerAccValid) {
         rejections.push({
           code: "device_partner_timestamp_mismatch",
           layer: "C",
@@ -4485,6 +4797,12 @@ function evaluateLayerCInternal(
       }
     }
 
+    const obsRefIsPlaceholder = isExplicitPlaceholderString(
+      recRaw.deviceObservationRef,
+    );
+    if (obsRefIsPlaceholder) {
+      cMissing.push("device_delivery_evidence");
+    }
     if (
       recRaw.deliveryStage !== "device_received" ||
       !isNonEmptyString(recRaw.deviceObservationRef)
@@ -4513,10 +4831,14 @@ function evaluateLayerCInternal(
 
     const tPartnerAcc = parseUtcMs(recRaw.partnerAcceptedAtUtc);
     const tDevRec = parseUtcMs(recRaw.deviceReceivedAtUtc);
+    const minDeviceAcceptMs = correlatedTiming
+      ? correlatedTiming.earliestDeviceAcceptMs
+      : tPartnerAcc;
     if (
       tPartnerAcc === null ||
       tDevRec === null ||
-      tDevRec < tPartnerAcc ||
+      minDeviceAcceptMs === null ||
+      tDevRec < minDeviceAcceptMs ||
       tDevRec > generatedMs
     ) {
       rejections.push({
@@ -4531,7 +4853,7 @@ function evaluateLayerCInternal(
     }
 
     let isDuplicateDeviceObservation = false;
-    if (isNonEmptyString(recRaw.deviceObservationRef)) {
+    if (isNonEmptyString(recRaw.deviceObservationRef) && !obsRefIsPlaceholder) {
       if (seenDeviceObservationRefs.has(recRaw.deviceObservationRef)) {
         isDuplicateDeviceObservation = true;
         rejections.push({
@@ -4827,9 +5149,12 @@ function evaluateLayerCInternal(
               "resendAttemptCount must equal partnerResendDispatches.length",
           });
         }
-        const partnerAcceptedMs = parseUtcMs(
-          matched.correlatedB.timestamps.partnerAcceptedAtUtc,
+        const matchedTiming = layerBResult.deliveryTimingByKey.get(
+          evidenceKey(matched.record.notificationId, matched.record.receiptId),
         );
+        const partnerAcceptedMs =
+          matchedTiming?.earliestDeviceAcceptMs ??
+          parseUtcMs(matched.correlatedB.timestamps.partnerAcceptedAtUtc);
         const seenDispatchRefs = new Set<string>();
         let prevDispatchMs: number | null = null;
         dispatchesRaw.forEach((dispRaw, dispIdx) => {
@@ -4876,6 +5201,8 @@ function evaluateLayerCInternal(
               message:
                 "Partner resend dispatch requires non-empty providerDispatchRef",
             });
+          } else if (isExplicitPlaceholderString(dispRaw.providerDispatchRef)) {
+            cMissing.push("device_delivery_evidence");
           } else if (seenDispatchRefs.has(dispRaw.providerDispatchRef)) {
             rejections.push({
               code: "dedupe_resend_evidence_invalid",
@@ -4890,6 +5217,9 @@ function evaluateLayerCInternal(
         });
       } else {
         const layerBAttempts = dispatchCount(matched.correlatedB.attempts);
+        const matchedTiming = layerBResult.deliveryTimingByKey.get(
+          evidenceKey(matched.record.notificationId, matched.record.receiptId),
+        );
         if (layerBAttempts < 2) {
           rejections.push({
             code: "dedupe_resend_evidence_missing",
@@ -4898,17 +5228,35 @@ function evaluateLayerCInternal(
             message:
               "Notification has only one evidenced dispatch and no partnerResendDispatches",
           });
-        } else if (
-          isPositiveSafeInteger(dedupeRaw.resendAttemptCount) &&
-          dedupeRaw.resendAttemptCount !== layerBAttempts
-        ) {
-          rejections.push({
-            code: "dedupe_resend_count_mismatch",
-            layer: "C",
-            path: `${pathPrefix}.resendAttemptCount`,
-            message:
-              "resendAttemptCount must match actual evidenced resend attempts",
-          });
+        } else {
+          if (
+            matchedTiming &&
+            observedMs <
+              Math.max(
+                matchedTiming.finalDispatchMs,
+                matchedTiming.finalConfirmedMs,
+              )
+          ) {
+            rejections.push({
+              code: "dedupe_resend_evidence_invalid",
+              layer: "C",
+              path: `${pathPrefix}.observedAtUtc`,
+              message:
+                "Dedupe observation window must cover the retried Layer B dispatch and final confirmation",
+            });
+          }
+          if (
+            isPositiveSafeInteger(dedupeRaw.resendAttemptCount) &&
+            dedupeRaw.resendAttemptCount !== layerBAttempts
+          ) {
+            rejections.push({
+              code: "dedupe_resend_count_mismatch",
+              layer: "C",
+              path: `${pathPrefix}.resendAttemptCount`,
+              message:
+                "resendAttemptCount must match actual evidenced resend attempts",
+            });
+          }
         }
       }
 
@@ -5181,16 +5529,16 @@ function evaluateLayerCInternal(
       !VALID_HANDOFF_ORDER_STATUSES.has(handoffRaw.latestOrderStatus) ||
       !isNonEmptyString(handoffRaw.landedView) ||
       !VALID_HANDOFF_LANDING_VIEWS.has(handoffRaw.landedView) ||
-      EXPECTED_HANDOFF_VIEWS[
-        handoffRaw.latestOrderStatus as LayerCClickHandoffRecord["latestOrderStatus"]
-      ] !== handoffRaw.landedView
+      expectedHandoffLandingView(
+        handoffRaw.latestOrderStatus as OwnedOrderStatus,
+      ) !== handoffRaw.landedView
     ) {
       rejections.push({
         code: "invalid_handoff_landing_view",
         layer: "C",
         path: `${pathPrefix}.landedView`,
         message:
-          "latestOrderStatus (assigned/cancelled/completed) and landedView (trip/cancelled/receipt) must be valid and aligned",
+          "latestOrderStatus (OWNED_ORDER_STATUSES) and landedView (trip/cancelled/receipt) must be valid and aligned",
       });
     }
 
@@ -5348,14 +5696,25 @@ function evaluateLayerCInternal(
     }
   }
 
+  const finalCMissing = Array.from(new Set(cMissing));
   if (rejections.length > 0) {
     return {
       layer: "C",
       state: "rejected",
       passed: false,
       proof: null,
-      missingRequirements: [],
+      missingRequirements: finalCMissing,
       reasons: rejections,
+    };
+  }
+  if (finalCMissing.length > 0) {
+    return {
+      layer: "C",
+      state: "unverified",
+      passed: false,
+      proof: null,
+      missingRequirements: finalCMissing,
+      reasons: [],
     };
   }
 
