@@ -64,6 +64,41 @@ import {
 // real ancestry/CI/merge or parent SR-ACCEPT-001 external acceptance; synthetic
 // evidence is an offline preflight only. Broken shared node_modules symlinks
 // require direct existing .pnpm packages for offline checks.
+// F12 Codex2 review: PR #3959 d47a748bb8c18108b44fe78fb8041549973e46f8
+// (generation 9e567ac26a0042f6b14ba97596ce54b7). coverage.json C044
+// has no implementation/issue source; its UV-EXEC-028 verification still needs
+// the task's locked candidate. unattended-voice-live-telephony-evidence.md:103
+// and UV-EXEC-028-UNBLOCK-MANUAL-UNBLOCK.md:121 bind
+// live_acceptance_candidate_sha to that task's reviewed candidate, unlike
+// SR-LIVE-PUSH-001.md:159 live_candidate_sha (full-system live deployment).
+// F12 table (synthetic receipts only; no PSTN/provider/deployment mocked as real):
+// Key / source | old d47a748b -> repaired candidate | not verified
+// UV / taskMissing, complete() | correct task b* rejected C044 177/178;
+//   wrong full-system a* accepted 178/178 -> task b* accepted; a*/c*/stale
+//   candidate rejected C044; all three bindings and missing key still checked.
+// PUSH / taskMissing, complete() | a* accepted; b*/c*/stale rejected;
+//   all three bindings and missing key still checked.
+// F1-F11 regressions above remain; no parent SR-ACCEPT-001 or UV-EXEC-028
+// external acceptance, actual ancestry, hosted CI, full-root typecheck or merge.
+// Repro invocation (cwd = this task worktree; both old/new Vitest 4.1.4):
+// timeout 70s node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; const name=fs.readdirSync("node_modules/.pnpm").find(n=>n.startsWith("vitest@4.1.4_")); const pkg=path.resolve("node_modules/.pnpm",name,"node_modules/vitest"); const {startVitest}=await import(path.join(pkg,"dist/node.js")); const v=await startVitest("test",["tests/unit/system-remediation/sr-accept-001/capability-evidence-reconciliation.test.ts"],{config:false,environment:"node",pool:"forks",maxWorkers:1,alias:{vitest:pkg},testNamePattern:"F12"}); await v?.close();'
+// Before code repair (HEAD d47a748b with only new test edits), F12 0/2,
+// 19 preexisting tests skipped, exit 1: wrong a* C044 missing=[];
+// correct b* C044 failed. After repair: F12 2/2; scoped Vitest
+// same invocation without testNamePattern, adding sr-scope-001 and
+// sr-readiness-001: 43/43 (21 here), exit 0. New full SHA = task
+// handoff candidate; no external endpoints called. TypeScript 5.9.3:
+// timeout 40s node -e (compiler API tsconfig strict/noEmit two files; .pnpm
+// node/vitest type paths replacing broken root symlinks): 0 diagnostics,
+// exit 0. ESLint 9.39.4: timeout 40s node -e (base.mjs equivalent
+// @eslint/js + typescript-eslint + prettier/globals through .pnpm): 0
+// errors/warnings, exit 0. Prettier 3.8.2 --check two files: exit 0.
+// Acceptance mapping: source/coverage 134+44 + C044 no-impl/no-issue and
+// SR-LIVE-PUSH C023/N10 -> original source-link tests + F12; candidate,
+// reviewer/CI/merge receipts -> F1/F11/F12; live/missing receipts -> F2/F12;
+// archived-only/unknown authority, exclusion and no-impl -> F2/F3/F6 and
+// original C003/C126 tests. Same-candidate independent review and CI,
+// merge ancestry, live PSTN and original parent acceptance stay unverified.
 const version = "a".repeat(40);
 const taskVersion = "b".repeat(40);
 const mergedVersion = "c".repeat(40);
@@ -149,9 +184,12 @@ function complete(): Inputs {
       (sources.taskAuthority[id]?.required_acceptance ?? []).map((key) => [
         key,
         {
-          evidence_ref: key.endsWith("candidate_sha")
-            ? version
-            : "redacted://synthetic/acceptance",
+          evidence_ref:
+            key === "live_acceptance_candidate_sha"
+              ? taskVersion
+              : key === "live_candidate_sha"
+                ? version
+                : "redacted://synthetic/acceptance",
           task_candidate_sha: taskVersion,
           merge_sha: mergedVersion,
           system_sha: version,
@@ -702,6 +740,80 @@ describe("SR-ACCEPT-001-DEV-3 authoritative itemized evidence preflight", () => 
       );
     expect(result.passed).toBe(false);
     // Distinct task candidate b*, merge c*, system a* remain a valid positive fixture.
+  });
+  it("F12: rejects full-system SHA masquerading as UV's task candidate", () => {
+    const input = complete();
+    const uv = input.tasks.find((t) => t.id === "UV-EXEC-028")!;
+    uv.acceptance_evidence!.live_acceptance_candidate_sha!.evidence_ref =
+      version;
+    expect(row(input, "C044").missing).toContain(
+      "task:UV-EXEC-028:acceptance:live_acceptance_candidate_sha:version_mismatch",
+    );
+  });
+  it("F12: UV task candidate and SR-LIVE deployment candidate remain distinct, version-bound receipts", () => {
+    const cases = [
+      {
+        id: "UV-EXEC-028",
+        key: "live_acceptance_candidate_sha",
+        rowId: "C044",
+        good: taskVersion,
+        wrong: version,
+      },
+      {
+        id: "SR-LIVE-PUSH-001",
+        key: "live_candidate_sha",
+        rowId: "C023",
+        good: version,
+        wrong: taskVersion,
+      },
+    ] as const;
+    expect(new Set([version, taskVersion, mergedVersion]).size).toBe(3);
+    expect(
+      reconcileEvidence(sources, complete()).rows.every((r) => r.passed),
+    ).toBe(true);
+    for (const { id, key, rowId, good, wrong } of cases) {
+      const diagnostic = `task:${id}:acceptance:${key}`;
+      for (const badRef of [wrong, mergedVersion, "d".repeat(40)]) {
+        const input = complete();
+        input.tasks.find((t) => t.id === id)!.acceptance_evidence![
+          key
+        ]!.evidence_ref = badRef;
+        expect(row(input, rowId).missing, `${id}: ${badRef}`).toContain(
+          `${diagnostic}:version_mismatch`,
+        );
+      }
+      const accepted = complete();
+      accepted.tasks.find((t) => t.id === id)!.acceptance_evidence![
+        key
+      ]!.evidence_ref = good;
+      expect(row(accepted, rowId).missing).toEqual([]);
+      expect(reconcileEvidence(sources, accepted).passed).toBe(true);
+      for (const field of [
+        "task_candidate_sha",
+        "merge_sha",
+        "system_sha",
+      ] as const) {
+        const input = complete();
+        input.tasks.find((t) => t.id === id)!.acceptance_evidence![key]![
+          field
+        ] = "d".repeat(40);
+        expect(row(input, rowId).missing).toContain(
+          `${diagnostic}:version_mismatch`,
+        );
+      }
+      const absent = complete();
+      delete absent.tasks.find((t) => t.id === id)!.acceptance_evidence![key];
+      expect(row(absent, rowId).missing).toContain(`${diagnostic}:missing`);
+    }
+    // A previous UV task candidate cannot stand in for the locked current
+    // candidate or for actual telephony checks: candidate identity alone is
+    // necessary, never sufficient (the other required receipts still apply).
+    const noTelephony = complete();
+    delete noTelephony.tasks.find((t) => t.id === "UV-EXEC-028")!
+      .acceptance_evidence!.test_telephony_authorization;
+    expect(row(noTelephony, "C044").missing).toContain(
+      "task:UV-EXEC-028:acceptance:test_telephony_authorization:missing",
+    );
   });
   it("F9: malformed declaration is local to its row; IAM markers remain legal", () => {
     const authority = structuredClone(sources);

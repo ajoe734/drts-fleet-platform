@@ -299,7 +299,13 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
           !validSystem ||
           !validSha(evidence.system_sha) ||
           evidence.system_sha !== input.system_sha ||
-          (key.endsWith("candidate_sha") &&
+          // UV-EXEC-028 locks its own independently reviewed task candidate;
+          // SR-LIVE-* keys identify the full-system live deployment instead.
+          // Neither identity substitutes for the other or for real-check receipts.
+          (key === "live_acceptance_candidate_sha" &&
+            (!validSha(t.candidate_sha) ||
+              evidence.evidence_ref !== t.candidate_sha)) ||
+          (key === "live_candidate_sha" &&
             evidence.evidence_ref !== input.system_sha)
         ) {
           missing.push(`task:${id}:acceptance:${key}:version_mismatch`);
