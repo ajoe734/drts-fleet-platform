@@ -19080,6 +19080,1050 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         expect(posDirectArrival.canAutoRecordAcceptance).toBe(false);
       }, 30_000);
     });
+
+    describe("Round-26 Codex review remediations", () => {
+      const snakeToCamel = (key: string): string =>
+        key.replace(/_([a-z])/g, (_m, letter: string) => letter.toUpperCase());
+
+      const deepToCamelCase = (value: unknown): unknown => {
+        if (Array.isArray(value)) {
+          return value.map((item) => deepToCamelCase(item));
+        }
+        if (value && typeof value === "object") {
+          return Object.fromEntries(
+            Object.entries(value).map(([key, nestedValue]) => [
+              snakeToCamel(key),
+              deepToCamelCase(nestedValue),
+            ]),
+          );
+        }
+        return value;
+      };
+
+      const toCamelApiEnvelope = (
+        data: unknown,
+        requestId: string,
+        timestamp: string,
+      ): Record<string, unknown> => ({
+        data,
+        meta: {
+          requestId,
+          timestamp,
+        },
+      });
+
+      it("1. rejects camelCase-converted unwrapped client copies and client copies of attachment server_readback envelopes while preserving independent provenance and cross-scenario rereads", () => {
+        const reuseFixtures = [
+          {
+            idx: 2,
+            payload: loginPayload,
+            reqId: "REQ-R26-REUSE-2",
+            ts: "2026-12-13T10:11:40Z",
+          },
+          {
+            idx: 4,
+            payload: taskEnvelopePayload,
+            reqId: "REQ-R26-REUSE-4",
+            ts: "2026-12-13T10:12:40Z",
+          },
+          {
+            idx: 6,
+            payload: makeRichOrderTask().task,
+            reqId: "REQ-R26-REUSE-6",
+            ts: "2026-12-13T10:13:40Z",
+          },
+          {
+            idx: 18,
+            payload: makeReconciledOpsSos(),
+            reqId: "REQ-R26-REUSE-18",
+            ts: "2026-12-13T10:19:41Z",
+          },
+        ] as const;
+
+        for (const { idx, payload, reqId, ts } of reuseFixtures) {
+          const envA = toSnakeCaseApiEnvelope(payload, reqId, ts);
+          const envAStr = JSON.stringify(envA);
+          const rawDataStr = JSON.stringify(envA.data);
+          const camelDataStr = JSON.stringify(deepToCamelCase(envA.data));
+
+          const negCamelObsCopy = runRound9Case((b) => {
+            b.scenarios[idx]!.observed_server_or_recipient = envAStr;
+            b.scenarios[idx]!.observed_client = camelDataStr;
+          });
+          expect(negCamelObsCopy.passed).toBe(false);
+          expect(negCamelObsCopy.liveAcceptanceEligible).toBe(false);
+          expect(negCamelObsCopy.canAutoRecordAcceptance).toBe(false);
+          expect(negCamelObsCopy.errors.map((e) => e.code)).toContain(
+            "REUSED_SCENARIO_OBSERVATION",
+          );
+
+          for (const clientVariant of [envAStr, rawDataStr, camelDataStr]) {
+            const negSrCopy = runRound9Case(
+              (b) => {
+                b.scenarios[idx]!.observed_client = clientVariant;
+              },
+              (attIdx, attPayload) => {
+                if (attIdx !== idx) {
+                  return false;
+                }
+                const sr = attPayload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                Object.assign(sr, envA);
+                return true;
+              },
+            );
+            expect(negSrCopy.passed).toBe(false);
+            expect(negSrCopy.liveAcceptanceEligible).toBe(false);
+            expect(negSrCopy.canAutoRecordAcceptance).toBe(false);
+            expect(negSrCopy.errors.map((e) => e.code)).toContain(
+              "REUSED_SCENARIO_OBSERVATION",
+            );
+          }
+
+          const posPlainClientWithSr = runRound9Case(undefined, (attIdx, p) => {
+            if (attIdx !== idx) {
+              return false;
+            }
+            const sr = p.server_readback as Record<string, unknown>;
+            Object.assign(sr, envA);
+            return true;
+          });
+          expect(posPlainClientWithSr.errors).toEqual([]);
+          expect(posPlainClientWithSr.unverifiedItems).toEqual([]);
+          expect(posPlainClientWithSr.passed).toBe(true);
+          expect(posPlainClientWithSr.liveAcceptanceEligible).toBe(true);
+          expect(posPlainClientWithSr.canAutoRecordAcceptance).toBe(false);
+        }
+
+        const posIndependentProvenanceSr = runRound9Case(
+          (b) => {
+            b.scenarios[6]!.observed_client = JSON.stringify(
+              toCamelApiEnvelope(
+                makeRichOrderTask().task,
+                "REQ-R26-INDEP-CLI-6",
+                "2026-12-13T10:13:35Z",
+              ),
+            );
+          },
+          (attIdx, attPayload) => {
+            if (attIdx !== 6) {
+              return false;
+            }
+            const sr = attPayload.server_readback as Record<string, unknown>;
+            Object.assign(
+              sr,
+              toSnakeCaseApiEnvelope(
+                makeRichOrderTask().task,
+                "REQ-R26-INDEP-SR-6",
+                "2026-12-13T10:13:45Z",
+              ),
+            );
+            return true;
+          },
+        );
+        expect(posIndependentProvenanceSr.errors).toEqual([]);
+        expect(posIndependentProvenanceSr.unverifiedItems).toEqual([]);
+        expect(posIndependentProvenanceSr.passed).toBe(true);
+        expect(posIndependentProvenanceSr.liveAcceptanceEligible).toBe(true);
+        expect(posIndependentProvenanceSr.canAutoRecordAcceptance).toBe(false);
+
+        const posCrossScenarioReread = runRound9Case((b) => {
+          b.scenarios[8]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              makeRichOrderTask(),
+              "REQ-R26-REREAD-8",
+              "2026-12-13T10:14:30Z",
+            ),
+          );
+          b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              makeRichOrderTask(),
+              "REQ-R26-REREAD-10",
+              "2026-12-13T10:15:30Z",
+            ),
+          );
+        });
+        expect(posCrossScenarioReread.errors).toEqual([]);
+        expect(posCrossScenarioReread.unverifiedItems).toEqual([]);
+        expect(posCrossScenarioReread.passed).toBe(true);
+        expect(posCrossScenarioReread.liveAcceptanceEligible).toBe(true);
+        expect(posCrossScenarioReread.canAutoRecordAcceptance).toBe(false);
+      }, 30_000);
+
+      it("2. detects and redacts settings page name labels and profile form keys across all 5 surfaces while preserving [REDACTED] and build metadata names", () => {
+        const leakSamples = [
+          "姓名: TEST-PERSON-001",
+          "聯絡人姓名: TEST-PERSON-001",
+          "Name: TEST-PERSON-001",
+          JSON.stringify({ profileName: "TEST-PERSON-001" }),
+          JSON.stringify({ profileSurname: "TEST-PERSON-001" }),
+          JSON.stringify({ emergencyName: "TEST-PERSON-001" }),
+        ] as const;
+
+        for (const sample of leakSamples) {
+          const negClient = runRound9Case((b) => {
+            b.scenarios[2]!.observed_client = `${b.scenarios[2]!.observed_client}\n${sample}`;
+          });
+          expect(negClient.passed).toBe(false);
+          expect(negClient.liveAcceptanceEligible).toBe(false);
+          expect(negClient.canAutoRecordAcceptance).toBe(false);
+          expect(negClient.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negClient.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          const negNote = runRound9Case(undefined, (attIdx, attPayload) => {
+            if (attIdx !== 2) {
+              return false;
+            }
+            attPayload.note = sample;
+            return true;
+          });
+          expect(negNote.passed).toBe(false);
+          expect(negNote.liveAcceptanceEligible).toBe(false);
+          expect(negNote.canAutoRecordAcceptance).toBe(false);
+          expect(negNote.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+
+          const redactedText = redactDriverEvidenceText(sample);
+          expect(redactedText).toContain("[REDACTED]");
+          expect(redactedText).not.toContain("TEST-PERSON-001");
+
+          const redactedNoteJson = JSON.stringify(
+            redactDriverEvidenceObject({ note: sample }),
+          );
+          expect(redactedNoteJson).toContain("[REDACTED]");
+          expect(redactedNoteJson).not.toContain("TEST-PERSON-001");
+
+          const declLeak = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "bundle",
+                path: "$",
+                code: "NO_PROOF",
+                blocksLiveAcceptance: true,
+                message: sample,
+              },
+            ];
+          });
+          expect(declLeak.passed).toBe(false);
+          expect(declLeak.liveAcceptanceEligible).toBe(false);
+          expect(declLeak.canAutoRecordAcceptance).toBe(false);
+          expect(JSON.stringify(declLeak.errors)).not.toContain(
+            "TEST-PERSON-001",
+          );
+          expect(JSON.stringify(declLeak.unverifiedItems)).not.toContain(
+            "TEST-PERSON-001",
+          );
+          expect(formatEvaluationFailureSummary(declLeak)).not.toContain(
+            "TEST-PERSON-001",
+          );
+        }
+
+        for (const formKey of [
+          "profileName",
+          "profileSurname",
+          "emergencyName",
+        ] as const) {
+          const negProfileValues = runRound9Case(
+            undefined,
+            (attIdx, attPayload) => {
+              if (attIdx !== 2) {
+                return false;
+              }
+              attPayload.profileValues = { [formKey]: "TEST-PERSON-001" };
+              return true;
+            },
+          );
+          expect(negProfileValues.passed).toBe(false);
+          expect(negProfileValues.liveAcceptanceEligible).toBe(false);
+          expect(negProfileValues.canAutoRecordAcceptance).toBe(false);
+          expect(negProfileValues.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(
+            JSON.stringify(
+              redactDriverEvidenceObject({
+                profileValues: { [formKey]: "TEST-PERSON-001" },
+              }),
+            ),
+          ).not.toContain("TEST-PERSON-001");
+        }
+
+        const redactedPosSamples = [
+          "姓名: [REDACTED]",
+          "聯絡人姓名: [REDACTED]",
+          "Name: [REDACTED]",
+          JSON.stringify({
+            profileName: "[REDACTED]",
+            profileSurname: "[REDACTED]",
+            emergencyName: "[REDACTED]",
+          }),
+        ] as const;
+
+        for (const sample of redactedPosSamples) {
+          expect(redactDriverEvidenceText(sample)).toContain("[REDACTED]");
+          const posRes = runRound9Case(
+            (b) => {
+              b.scenarios[2]!.observed_client = `${b.scenarios[2]!.observed_client}\n${sample}`;
+            },
+            (attIdx, attPayload) => {
+              if (attIdx !== 2) {
+                return false;
+              }
+              attPayload.note = sample;
+              attPayload.profileValues = {
+                profileName: "[REDACTED]",
+                profileSurname: "[REDACTED]",
+                emergencyName: "[REDACTED]",
+              };
+              return true;
+            },
+          );
+          expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
+          expect(posRes.passed).toBe(true);
+          expect(posRes.liveAcceptanceEligible).toBe(true);
+          expect(posRes.canAutoRecordAcceptance).toBe(false);
+        }
+
+        const posBuildNames = runRound9Case(
+          (b) => {
+            b.buildReceipt!.builds![0]!.metadataComparison!.project!.name =
+              "DRTS Driver App";
+            b.buildReceipt!.builds![0]!.artifactReadback!.inspection!.embedded_expo_config =
+              {
+                name: "DRTS Driver App",
+                slug: EXPECTED_DRIVER_APP.slug,
+                eas_project_id: EXPECTED_DRIVER_APP.projectId,
+                version: EXPECTED_DRIVER_APP.appVersion,
+                android_package: EXPECTED_DRIVER_APP.appIdentifier,
+                android_version_code: EXPECTED_DRIVER_APP.androidVersionCode,
+              };
+            b.buildReceipt!.builds![1]!.artifactReadback!.inspection!.provisioning_profile!.Name =
+              "TEST-ADHOC-PROFILE";
+          },
+          (attIdx, attPayload) => {
+            if (attIdx !== 2) {
+              return false;
+            }
+            attPayload.note = JSON.stringify({
+              name: "DRTS Driver App",
+              slug: EXPECTED_DRIVER_APP.slug,
+            });
+            return true;
+          },
+        );
+        expect(posBuildNames.errors).toEqual([]);
+        expect(posBuildNames.unverifiedItems).toEqual([]);
+        expect(posBuildNames.passed).toBe(true);
+        expect(posBuildNames.liveAcceptanceEligible).toBe(true);
+        expect(posBuildNames.canAutoRecordAcceptance).toBe(false);
+      }, 30_000);
+
+      it("3. validates embedded API envelopes spread onto row/attachment roots for permissions, push, same-order tasks, and cleanup while preserving historical revocations", () => {
+        const applyEnvelopeToTarget = (
+          idx: number,
+          placement: "row_root" | "att_root",
+          env: Record<string, unknown>,
+          setupBundle?: (b: DriverLiveEvidenceBundleInput) => void,
+        ) =>
+          runRound9Case(
+            (b) => {
+              setupBundle?.(b);
+              if (placement === "row_root") {
+                Object.assign(b.scenarios[idx]!, env);
+              }
+            },
+            (attIdx, attPayload) => {
+              if (attIdx !== idx || placement !== "att_root") {
+                return false;
+              }
+              Object.assign(attPayload, env);
+              return true;
+            },
+          );
+
+        for (const placement of ["row_root", "att_root"] as const) {
+          // 3a. [0] permissions_denied_and_regranted
+          const posPerm = runRound9Case(
+            (b) => {
+              const perms = structuredClone(b.scenarios[0]!.permissions_detail);
+              const env = toSnakeCaseApiEnvelope(
+                { permissions: perms },
+                `REQ-R26-PERM-POS-${placement}`,
+                "2026-12-13T10:10:30Z",
+              );
+              if (placement === "row_root") {
+                Object.assign(b.scenarios[0]!, env);
+              }
+            },
+            (attIdx, attPayload) => {
+              if (attIdx !== 0 || placement !== "att_root") {
+                return false;
+              }
+              const perms = structuredClone(attPayload.permissions_detail);
+              Object.assign(
+                attPayload,
+                toSnakeCaseApiEnvelope(
+                  { permissions: perms },
+                  `REQ-R26-PERM-POS-${placement}`,
+                  "2026-12-13T10:10:30Z",
+                ),
+              );
+              return true;
+            },
+          );
+          expect(posPerm.errors).toEqual([]);
+          expect(posPerm.passed).toBe(true);
+          expect(posPerm.liveAcceptanceEligible).toBe(true);
+
+          for (const permMutate of ["camera_false", "platform_ios"] as const) {
+            const negPerm = runRound9Case(
+              (b) => {
+                const perms = structuredClone(
+                  b.scenarios[0]!.permissions_detail as unknown as Record<
+                    string,
+                    Record<string, unknown>
+                  >,
+                );
+                if (permMutate === "camera_false") {
+                  perms.camera!.regranted_observed = false;
+                }
+                const payload: Record<string, unknown> = {
+                  permissions: perms,
+                  ...(permMutate === "platform_ios" ? { platform: "IOS" } : {}),
+                };
+                if (placement === "row_root") {
+                  Object.assign(
+                    b.scenarios[0]!,
+                    toSnakeCaseApiEnvelope(
+                      payload,
+                      `REQ-R26-PERM-NEG-${permMutate}-${placement}`,
+                      "2026-12-13T10:10:30Z",
+                    ),
+                  );
+                }
+              },
+              (attIdx, attPayload) => {
+                if (attIdx !== 0 || placement !== "att_root") {
+                  return false;
+                }
+                const perms = structuredClone(
+                  attPayload.permissions_detail as Record<
+                    string,
+                    Record<string, unknown>
+                  >,
+                );
+                if (permMutate === "camera_false") {
+                  perms.camera!.regranted_observed = false;
+                }
+                const payload: Record<string, unknown> = {
+                  permissions: perms,
+                  ...(permMutate === "platform_ios" ? { platform: "IOS" } : {}),
+                };
+                Object.assign(
+                  attPayload,
+                  toSnakeCaseApiEnvelope(
+                    payload,
+                    `REQ-R26-PERM-NEG-${permMutate}-${placement}`,
+                    "2026-12-13T10:10:30Z",
+                  ),
+                );
+                return true;
+              },
+            );
+            expect(negPerm.passed).toBe(false);
+            expect(negPerm.liveAcceptanceEligible).toBe(false);
+            expect(negPerm.canAutoRecordAcceptance).toBe(false);
+            expect(negPerm.errors.length).toBeGreaterThan(0);
+          }
+
+          // 3b. [16] push_notification_delivery
+          const basePushPayload = {
+            pushEventId: "PUSH-ANDROID-001",
+            deliveryStatus: "delivered",
+            deliveredAt: "2026-12-13T10:18:05Z",
+            deviceReceiptObserved: true,
+          };
+          const posPush = applyEnvelopeToTarget(
+            16,
+            placement,
+            toSnakeCaseApiEnvelope(
+              basePushPayload,
+              `REQ-R26-PUSH-POS-${placement}`,
+              "2026-12-13T10:18:25Z",
+            ),
+          );
+          expect(posPush.errors).toEqual([]);
+          expect(posPush.passed).toBe(true);
+          expect(posPush.liveAcceptanceEligible).toBe(true);
+
+          const pushMutations: Record<string, unknown>[] = [
+            { deviceReceiptObserved: false },
+            { platform: "IOS" },
+            { sourceSha: CHECKER_SHA },
+            { pushEventId: "PUSH-IOS-001" },
+            { deliveryStatus: "pending", deliveredAt: null },
+          ];
+          for (const mut of pushMutations) {
+            const negPush = applyEnvelopeToTarget(
+              16,
+              placement,
+              toSnakeCaseApiEnvelope(
+                { ...basePushPayload, ...mut },
+                `REQ-R26-PUSH-NEG-${placement}`,
+                "2026-12-13T10:18:25Z",
+              ),
+            );
+            expect(negPush.passed).toBe(false);
+            expect(negPush.liveAcceptanceEligible).toBe(false);
+            expect(negPush.canAutoRecordAcceptance).toBe(false);
+            expect(negPush.errors.length).toBeGreaterThan(0);
+          }
+
+          // 3c. [6] & [10] rich same-order task Q
+          const richQ = {
+            ...makeRichOrderTask().task,
+            departedAt: "2026-12-13T10:12:21Z",
+            arrivedPickupAt: "2026-12-13T10:12:36Z",
+            startedAt: "2026-12-13T10:12:44Z",
+            vehicleId: "TEST-VEHICLE-01",
+            assignmentId: "TEST-ASSIGNMENT-01",
+            dispatchJobId: "TEST-JOB-01",
+          };
+          const posQ6 = applyEnvelopeToTarget(
+            6,
+            placement,
+            toSnakeCaseApiEnvelope(
+              richQ,
+              `REQ-R26-Q6-POS-${placement}`,
+              "2026-12-13T10:13:40Z",
+            ),
+          );
+          expect(posQ6.errors).toEqual([]);
+          expect(posQ6.passed).toBe(true);
+          expect(posQ6.liveAcceptanceEligible).toBe(true);
+
+          for (const q6Mut of [
+            { proof: null },
+            { status: "cancelled" },
+            { startedAt: "2026-12-13T10:13:35Z" },
+          ]) {
+            const negQ6 = applyEnvelopeToTarget(
+              6,
+              placement,
+              toSnakeCaseApiEnvelope(
+                { ...richQ, ...q6Mut },
+                `REQ-R26-Q6-NEG-${placement}`,
+                "2026-12-13T10:13:40Z",
+              ),
+            );
+            expect(negQ6.passed).toBe(false);
+            expect(negQ6.liveAcceptanceEligible).toBe(false);
+            expect(negQ6.canAutoRecordAcceptance).toBe(false);
+            expect(negQ6.errors.length).toBeGreaterThan(0);
+          }
+
+          const obs6QStr = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              richQ,
+              `REQ-R26-Q6-OBS-${placement}`,
+              "2026-12-13T10:13:40Z",
+            ),
+          );
+          const posQ10 = applyEnvelopeToTarget(
+            10,
+            placement,
+            toSnakeCaseApiEnvelope(
+              richQ,
+              `REQ-R26-Q10-POS-${placement}`,
+              "2026-12-13T10:15:30Z",
+            ),
+            (b) => {
+              b.scenarios[6]!.observed_server_or_recipient = obs6QStr;
+            },
+          );
+          expect(posQ10.errors).toEqual([]);
+          expect(posQ10.passed).toBe(true);
+          expect(posQ10.liveAcceptanceEligible).toBe(true);
+
+          for (const q10Mut of [
+            { vehicleId: "TEST-OTHER-002" },
+            { startedAt: null },
+          ]) {
+            const negQ10 = applyEnvelopeToTarget(
+              10,
+              placement,
+              toSnakeCaseApiEnvelope(
+                { ...richQ, ...q10Mut },
+                `REQ-R26-Q10-NEG-${placement}`,
+                "2026-12-13T10:15:30Z",
+              ),
+              (b) => {
+                b.scenarios[6]!.observed_server_or_recipient = obs6QStr;
+              },
+            );
+            expect(negQ10.passed).toBe(false);
+            expect(negQ10.liveAcceptanceEligible).toBe(false);
+            expect(negQ10.canAutoRecordAcceptance).toBe(false);
+            expect(negQ10.errors.length).toBeGreaterThan(0);
+          }
+
+          // 3d. [2] obs=E(L) + [20] cleanup E({ driverId, deviceBindings: [B], updatedAt })
+          const obs2LoginStr = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              loginPayload,
+              `REQ-R26-CLN-L2-${placement}`,
+              "2026-12-13T10:11:40Z",
+            ),
+          );
+          const revokedBindingB = {
+            bindingId: loginPayload.bindingId,
+            deviceId: loginPayload.deviceId,
+            issuedAt: loginPayload.issuedAt,
+            deviceLabel: null,
+            status: "revoked",
+            refreshedAt: "2026-12-13T10:20:25Z",
+            revokedAt: "2026-12-13T10:20:25Z",
+          };
+          const historicalBinding = {
+            bindingId: "HIST-BIND-AND-00",
+            deviceId: "hist-android-00",
+            issuedAt: "2026-12-12T08:00:00Z",
+            deviceLabel: null,
+            status: "revoked",
+            refreshedAt: "2026-12-12T09:00:00Z",
+            revokedAt: "2026-12-12T09:00:00Z",
+          };
+
+          const posCleanup = applyEnvelopeToTarget(
+            20,
+            placement,
+            toSnakeCaseApiEnvelope(
+              {
+                driverId: loginPayload.driverId,
+                deviceBindings: [revokedBindingB, historicalBinding],
+                updatedAt: "2026-12-13T10:20:25Z",
+              },
+              `REQ-R26-CLN-POS-${placement}`,
+              "2026-12-13T10:20:30Z",
+            ),
+            (b) => {
+              b.scenarios[2]!.observed_server_or_recipient = obs2LoginStr;
+            },
+          );
+          expect(posCleanup.errors).toEqual([]);
+          expect(posCleanup.unverifiedItems).toEqual([]);
+          expect(posCleanup.passed).toBe(true);
+          expect(posCleanup.liveAcceptanceEligible).toBe(true);
+
+          const cleanupNegPayloads = [
+            {
+              driverId: loginPayload.driverId,
+              deviceBindings: [
+                { ...revokedBindingB, status: "active", revokedAt: null },
+              ],
+              updatedAt: "2026-12-13T10:20:25Z",
+            },
+            {
+              driverId: loginPayload.driverId,
+              deviceBindings: [
+                { ...revokedBindingB, deviceId: "TEST-DEVICE-02" },
+              ],
+              updatedAt: "2026-12-13T10:20:25Z",
+            },
+            {
+              driverId: "TEST-DRIVER-02",
+              deviceBindings: [revokedBindingB],
+              updatedAt: "2026-12-13T10:20:25Z",
+            },
+          ];
+          for (const negPayload of cleanupNegPayloads) {
+            const negCleanup = applyEnvelopeToTarget(
+              20,
+              placement,
+              toSnakeCaseApiEnvelope(
+                negPayload,
+                `REQ-R26-CLN-NEG-${placement}`,
+                "2026-12-13T10:20:30Z",
+              ),
+              (b) => {
+                b.scenarios[2]!.observed_server_or_recipient = obs2LoginStr;
+              },
+            );
+            expect(negCleanup.passed).toBe(false);
+            expect(negCleanup.liveAcceptanceEligible).toBe(false);
+            expect(negCleanup.canAutoRecordAcceptance).toBe(false);
+            expect(negCleanup.errors.length).toBeGreaterThan(0);
+          }
+        }
+      }, 30_000);
+
+      it("4. rejects cross-platform reuse of dispatch assignmentId and dispatchJobId primary keys while allowing shared vehicleId and same-order rereads", () => {
+        const sharedUuid = "11111111-2222-4333-8444-555555555555";
+        const andAsgUuid = "aaaaaaaa-1111-4222-8333-444444444444";
+        const iosAsgUuid = "bbbbbbbb-1111-4222-8333-444444444444";
+        const andJobUuid = "cccccccc-1111-4222-8333-444444444444";
+        const iosJobUuid = "dddddddd-1111-4222-8333-444444444444";
+
+        const makeIosTask = (extra: Record<string, unknown>) => ({
+          ...taskEnvelopePayload,
+          taskId: "TASK-IOS-001",
+          orderId: "TEST-ORDER-IOS-001",
+          acceptedAt: "2026-12-13T10:27:10Z",
+          ...extra,
+        });
+
+        // 4a. Shared assignmentId across ANDROID [4] and IOS [5]
+        for (const iosUuid of [sharedUuid, sharedUuid.toUpperCase()]) {
+          const negSharedAssignment = runRound9Case((b) => {
+            b.scenarios[4]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                {
+                  ...taskEnvelopePayload,
+                  assignmentId: sharedUuid,
+                  dispatchJobId: andJobUuid,
+                  vehicleId: "TEST-VEHICLE-SHARED",
+                },
+                "REQ-R26-ASG-AND",
+                "2026-12-13T10:12:40Z",
+              ),
+            );
+            b.scenarios[5]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                makeIosTask({
+                  assignmentId: iosUuid,
+                  dispatchJobId: iosJobUuid,
+                  vehicleId: "TEST-VEHICLE-SHARED",
+                }),
+                "REQ-R26-ASG-IOS",
+                "2026-12-13T10:27:40Z",
+              ),
+            );
+          });
+          expect(negSharedAssignment.passed).toBe(false);
+          expect(negSharedAssignment.liveAcceptanceEligible).toBe(false);
+          expect(negSharedAssignment.canAutoRecordAcceptance).toBe(false);
+          expect(negSharedAssignment.errors.map((e) => e.code)).toContain(
+            "CROSS_PLATFORM_TASK_REF_REUSE",
+          );
+        }
+
+        // 4b. Shared dispatchJobId across ANDROID [4] and IOS [5]
+        for (const iosUuid of [sharedUuid, sharedUuid.toUpperCase()]) {
+          const negSharedJob = runRound9Case((b) => {
+            b.scenarios[4]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                {
+                  ...taskEnvelopePayload,
+                  assignmentId: andAsgUuid,
+                  dispatchJobId: sharedUuid,
+                  vehicleId: "TEST-VEHICLE-SHARED",
+                },
+                "REQ-R26-JOB-AND",
+                "2026-12-13T10:12:40Z",
+              ),
+            );
+            b.scenarios[5]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                makeIosTask({
+                  assignmentId: iosAsgUuid,
+                  dispatchJobId: iosUuid,
+                  vehicleId: "TEST-VEHICLE-SHARED",
+                }),
+                "REQ-R26-JOB-IOS",
+                "2026-12-13T10:27:40Z",
+              ),
+            );
+          });
+          expect(negSharedJob.passed).toBe(false);
+          expect(negSharedJob.liveAcceptanceEligible).toBe(false);
+          expect(negSharedJob.canAutoRecordAcceptance).toBe(false);
+          expect(negSharedJob.errors.map((e) => e.code)).toContain(
+            "CROSS_PLATFORM_TASK_REF_REUSE",
+          );
+        }
+
+        // 4c. Same taskId across platforms still blocked
+        const negSharedTaskId = runRound9Case((b) => {
+          b.scenarios[4]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                ...taskEnvelopePayload,
+                assignmentId: andAsgUuid,
+                dispatchJobId: andJobUuid,
+              },
+              "REQ-R26-TID-AND",
+              "2026-12-13T10:12:40Z",
+            ),
+          );
+          b.scenarios[5]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              makeIosTask({
+                taskId: taskEnvelopePayload.taskId,
+                assignmentId: iosAsgUuid,
+                dispatchJobId: iosJobUuid,
+              }),
+              "REQ-R26-TID-IOS",
+              "2026-12-13T10:27:40Z",
+            ),
+          );
+        });
+        expect(negSharedTaskId.passed).toBe(false);
+        expect(negSharedTaskId.errors.map((e) => e.code)).toContain(
+          "CROSS_PLATFORM_TASK_REF_REUSE",
+        );
+
+        // 4d. Positive: distinct primary keys across platforms with shared vehicleId + same-order reread on ANDROID [10]
+        const posSharedVehicleAndReread = runRound9Case((b) => {
+          b.scenarios[4]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                ...taskEnvelopePayload,
+                assignmentId: andAsgUuid,
+                dispatchJobId: andJobUuid,
+                vehicleId: "TEST-VEHICLE-SHARED",
+              },
+              "REQ-R26-POS-AND-4",
+              "2026-12-13T10:12:40Z",
+            ),
+          );
+          b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                ...makeRichOrderTask().task,
+                assignmentId: andAsgUuid,
+                dispatchJobId: andJobUuid,
+                vehicleId: "TEST-VEHICLE-SHARED",
+              },
+              "REQ-R26-POS-AND-10",
+              "2026-12-13T10:15:30Z",
+            ),
+          );
+          b.scenarios[5]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              makeIosTask({
+                assignmentId: iosAsgUuid,
+                dispatchJobId: iosJobUuid,
+                vehicleId: "TEST-VEHICLE-SHARED",
+              }),
+              "REQ-R26-POS-IOS-5",
+              "2026-12-13T10:27:40Z",
+            ),
+          );
+        });
+        expect(posSharedVehicleAndReread.errors).toEqual([]);
+        expect(posSharedVehicleAndReread.unverifiedItems).toEqual([]);
+        expect(posSharedVehicleAndReread.passed).toBe(true);
+        expect(posSharedVehicleAndReread.liveAcceptanceEligible).toBe(true);
+        expect(posSharedVehicleAndReread.canAutoRecordAcceptance).toBe(false);
+      }, 30_000);
+
+      it("5. allows pre-completion proof:null based on observation timestamp while still rejecting post-completion regression and proof clearing", () => {
+        const runPrePostProofNullCase = (
+          clientMetaTs: string,
+          clientProof: unknown = null,
+        ) =>
+          runRound9Case((b) => {
+            b.scenarios[10]!.observed_client = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                {
+                  ...taskEnvelopePayload,
+                  status: "on_trip",
+                  completedAt: null,
+                  proof: clientProof,
+                },
+                "REQ-R26-PRF-CLI",
+                clientMetaTs,
+              ),
+            );
+            b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                {
+                  ...makeRichOrderTask().task,
+                  completedAt: "2026-12-13T10:15:30Z",
+                },
+                "REQ-R26-PRF-OBS",
+                "2026-12-13T10:15:40Z",
+              ),
+            );
+          });
+
+        const posPreCompletionProofNull = runPrePostProofNullCase(
+          "2026-12-13T10:15:10Z",
+          null,
+        );
+        expect(posPreCompletionProofNull.errors).toEqual([]);
+        expect(posPreCompletionProofNull.unverifiedItems).toEqual([]);
+        expect(posPreCompletionProofNull.passed).toBe(true);
+        expect(posPreCompletionProofNull.liveAcceptanceEligible).toBe(true);
+        expect(posPreCompletionProofNull.canAutoRecordAcceptance).toBe(false);
+
+        const negRegression1535 = runPrePostProofNullCase(
+          "2026-12-13T10:15:35Z",
+          null,
+        );
+        expect(negRegression1535.passed).toBe(false);
+        expect(negRegression1535.liveAcceptanceEligible).toBe(false);
+        expect(negRegression1535.canAutoRecordAcceptance).toBe(false);
+        expect(negRegression1535.errors.map((e) => e.code)).toContain(
+          "SAME_ORDER_PROOF_PHOTO_MISMATCH",
+        );
+        expect(negRegression1535.errors.map((e) => e.code)).toContain(
+          "INVALID_TASK_COMPLETED_AT",
+        );
+
+        const negEmptyPhotosPreCompletion = runPrePostProofNullCase(
+          "2026-12-13T10:15:10Z",
+          { photos: [] },
+        );
+        expect(negEmptyPhotosPreCompletion.passed).toBe(false);
+        expect(negEmptyPhotosPreCompletion.liveAcceptanceEligible).toBe(false);
+        expect(negEmptyPhotosPreCompletion.errors.map((e) => e.code)).toContain(
+          "SAME_ORDER_PROOF_PHOTO_MISMATCH",
+        );
+
+        const negClearedAfterCompletionObs = runRound9Case((b) => {
+          b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                ...taskEnvelopePayload,
+                status: "completed",
+                completedAt: "2026-12-13T10:15:30Z",
+                proof: null,
+              },
+              "REQ-R26-PRF-CLR-OBS",
+              "2026-12-13T10:15:40Z",
+            ),
+          );
+        });
+        expect(negClearedAfterCompletionObs.passed).toBe(false);
+        expect(negClearedAfterCompletionObs.liveAcceptanceEligible).toBe(false);
+        expect(
+          negClearedAfterCompletionObs.errors.map((e) => e.code),
+        ).toContain("SAME_ORDER_PROOF_PHOTO_MISMATCH");
+
+        const negClearedAfterCompletionSr = runRound9Case(
+          undefined,
+          (idx, attPayload) => {
+            if (idx !== 10) {
+              return false;
+            }
+            const sr = attPayload.server_readback as Record<string, unknown>;
+            Object.assign(
+              sr,
+              toSnakeCaseApiEnvelope(
+                {
+                  ...taskEnvelopePayload,
+                  status: "completed",
+                  completedAt: "2026-12-13T10:15:30Z",
+                  proof: null,
+                },
+                "REQ-R26-PRF-CLR-SR",
+                "2026-12-13T10:15:40Z",
+              ),
+            );
+            return true;
+          },
+        );
+        expect(negClearedAfterCompletionSr.passed).toBe(false);
+        expect(negClearedAfterCompletionSr.liveAcceptanceEligible).toBe(false);
+        expect(negClearedAfterCompletionSr.errors.map((e) => e.code)).toContain(
+          "SAME_ORDER_PROOF_PHOTO_MISMATCH",
+        );
+      }, 30_000);
+
+      it("6. unifies push_detail delivery_status/status='displayed' with client JSON displayed and received while still rejecting pending and delivered-only", () => {
+        const pushClientDisplayedEnv = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              pushEventId: "PUSH-ANDROID-001",
+              status: "displayed",
+            },
+            "REQ-R26-PUSH-DISP",
+            "2026-12-13T10:18:15Z",
+          ),
+        );
+
+        for (const field of ["delivery_status", "status"] as const) {
+          for (const allowedVal of ["displayed", "received"] as const) {
+            const posDisplayedDetail = runRound9Case(
+              (b) => {
+                b.scenarios[16]!.observed_client = pushClientDisplayedEnv;
+                (
+                  b.scenarios[16]!.push_detail as unknown as Record<
+                    string,
+                    unknown
+                  >
+                )[field] = allowedVal;
+              },
+              (attIdx, attPayload) => {
+                if (attIdx !== 16) {
+                  return false;
+                }
+                (attPayload.push_detail as Record<string, unknown>)[field] =
+                  allowedVal;
+                return true;
+              },
+            );
+            expect(posDisplayedDetail.errors).toEqual([]);
+            expect(posDisplayedDetail.unverifiedItems).toEqual([]);
+            expect(posDisplayedDetail.passed).toBe(true);
+            expect(posDisplayedDetail.liveAcceptanceEligible).toBe(true);
+            expect(posDisplayedDetail.canAutoRecordAcceptance).toBe(false);
+          }
+
+          const negPendingDetail = runRound9Case(
+            (b) => {
+              b.scenarios[16]!.observed_client = pushClientDisplayedEnv;
+              (
+                b.scenarios[16]!.push_detail as unknown as Record<
+                  string,
+                  unknown
+                >
+              )[field] = "pending";
+            },
+            (attIdx, attPayload) => {
+              if (attIdx !== 16) {
+                return false;
+              }
+              (attPayload.push_detail as Record<string, unknown>)[field] =
+                "pending";
+              return true;
+            },
+          );
+          expect(negPendingDetail.passed).toBe(false);
+          expect(negPendingDetail.liveAcceptanceEligible).toBe(false);
+          expect(negPendingDetail.canAutoRecordAcceptance).toBe(false);
+          expect(negPendingDetail.errors.map((e) => e.code)).toContain(
+            "INCOMPLETE_PUSH_EVIDENCE",
+          );
+        }
+
+        const negClientDeliveredOnly = placeScenarioPayload(
+          16,
+          "client",
+          {
+            pushEventId: "PUSH-ANDROID-001",
+            status: "delivered",
+          },
+          "REQ-R26-PUSH-DELIV-ONLY",
+          "2026-12-13T10:18:15Z",
+        );
+        expect(negClientDeliveredOnly.passed).toBe(false);
+        expect(negClientDeliveredOnly.liveAcceptanceEligible).toBe(false);
+        expect(negClientDeliveredOnly.canAutoRecordAcceptance).toBe(false);
+        expect(
+          negClientDeliveredOnly.errors.some((e) =>
+            e.message.includes("push_device_receipt_not_observed"),
+          ),
+        ).toBe(true);
+      }, 30_000);
+    });
   });
 });
 
