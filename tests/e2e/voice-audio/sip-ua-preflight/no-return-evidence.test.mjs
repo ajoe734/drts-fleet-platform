@@ -722,15 +722,15 @@ for (const hz of [700, 950]) {
 // #3850 collect_media receives whole PCMU frames, but the 30-frame clip
 // need not start on a packet boundary. Mix before encoding and derive the
 // synthetic peer's WAV from the wire bytes, including both partial frames.
-function shiftedClip(fx, side, offset, markerFrame, hz = 700) {
+function shiftedClip(fx, side, offset, markerStart, hz = 700) {
   const data = Array(350 * 160).fill(0);
   const clip = tone(450);
   for (let i = 0; i < 30 * 160; i++) data[offset + i] = clip[i % 160];
-  if (markerFrame !== undefined) {
+  if (markerStart !== undefined) {
     tone(hz).forEach((value, i) => {
       // Python round(y / 10) rounds ties to the even integer.
       const scaled = value / 10;
-      data[markerFrame * 160 + i] +=
+      data[markerStart + i] +=
         Math.abs(scaled % 1) === 0.5
           ? 2 * Math.round(scaled / 2)
           : Math.round(scaled);
@@ -774,7 +774,7 @@ for (const side of ["caller RTP", "ingress", "both"]) {
 
   test(`rejects 700 Hz at the trailing edge of a 21-sample offset on ${side}`, (t) => {
     const fx = fixture(t);
-    shiftedClip(fx, side, 21, 30);
+    shiftedClip(fx, side, 21, 30 * 160);
     if (side !== "caller RTP")
       assert.equal(
         fx.run.file_sha256[ingress],
@@ -805,13 +805,40 @@ for (const side of ["caller RTP", "ingress"]) {
     const fx = fixture(t);
     for (const hz of [700, 950]) {
       for (const frame of [0, 29, 30, 31]) {
-        shiftedClip(fx, side, 21, frame, hz);
+        shiftedClip(fx, side, 21, frame * 160, hz);
         assert.throws(
           fx.check,
           hz === 700 ? /second caller WAV/ : /return marker/,
         );
       }
     }
+  });
+
+  test(`rejects a quiet 20 ms marker straddling two frames on ${side}`, (t) => {
+    const fx = fixture(t);
+    for (const hz of [700, 950]) {
+      for (const offset of [70, 80, 90]) {
+        // A full tone beginning immediately after the shifted first clip.
+        shiftedClip(fx, side, offset, 30 * 160 + offset, hz);
+        assert.throws(
+          fx.check,
+          hz === 700 ? /second caller WAV/ : /return marker/,
+        );
+      }
+    }
+  });
+
+  test(`keeps low-level 700 + 950 Hz above the forbidden threshold on ${side}`, (t) => {
+    const fx = fixture(t);
+    const quiet = mixed.map((sample) => Math.round(sample * 0.06));
+    if (side === "caller RTP") {
+      const rows = trace();
+      payload(quiet).copy(rows[34], 70);
+      fx.capture(rows);
+    } else {
+      fx.write(ingress, wav(...Array(6).fill(450), quiet));
+    }
+    assert.throws(fx.check, /second caller WAV|return marker/);
   });
 }
 
