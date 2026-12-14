@@ -400,6 +400,28 @@ describe("runReconciliation: wires split current/archived authority into the exi
     expect(report.passed).toBe(true);
   });
 
+  it("F1 regression: a board task outside this audit's coverage must not block an otherwise-clean pass", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    // OUTSIDE-COVERAGE is not referenced by any capability/issue's
+    // implementation_tasks/verification_tasks in coverage.json, and its
+    // authority record is itself incomplete (no required_acceptance) --
+    // exactly the shape that used to make the whole-board projection
+    // report an unrelated `authority:OUTSIDE-COVERAGE:incomplete:current`
+    // gap and incorrectly flip the entry point's `passed` to false.
+    writeStatus(statusDir, [
+      ...currentRecords,
+      { id: "OUTSIDE-COVERAGE", mutates_canonical: true },
+    ]);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(buildCompleteInputs(sources)));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.result.passed).toBe(true);
+    expect(report.invalid).toEqual([]);
+    expect(report.passed).toBe(true);
+  });
+
   it("honestly reports every gap and ends non-success when no real receipts exist yet", () => {
     const statusDir = makeTmpDir();
     const { currentRecords, archivedRecords } = splitRecords(9);
@@ -616,5 +638,100 @@ describe("main(): CLI entry returns an exit code and a redacted summary", () => 
     );
     expect(printed.length).toBeLessThan(200_000);
     expect(JSON.parse(printed)).toHaveProperty("passed", false);
+  });
+});
+
+describe("F2 regression: CLI output never echoes unverified input content", () => {
+  const authority = manifestProjection();
+  const sources = loadSources(authority);
+  const referencedIds = [
+    ...new Set(
+      Object.values(sources.coverage).flatMap((c) => [
+        ...c.implementation_tasks,
+        ...c.verification_tasks,
+      ]),
+    ),
+  ];
+  const MARKER = "demo-contact@example.invalid";
+
+  function writeFullStatus(statusDir: string) {
+    writeStatus(
+      statusDir,
+      referencedIds.map((id) => ({ id, ...authority[id]! })),
+    );
+    writeArchive(statusDir, []);
+  }
+
+  it("redacts an unknown-subject receipt id instead of echoing it on stdout", () => {
+    const statusDir = makeTmpDir();
+    writeFullStatus(statusDir);
+    const inputs = buildCompleteInputs(sources);
+    // A receipt whose subject_id has not been checked against any known
+    // capability/issue id yet -- exactly the not-yet-verified value
+    // reconcileEvidence's receipt:unknown_subject diagnostic embeds verbatim.
+    inputs.receipts.push({ ...inputs.receipts[0]!, subject_id: MARKER });
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    const printed = logSpy.mock.calls[0]?.[0] as string;
+    logSpy.mockRestore();
+    expect(code).toBe(1);
+    expect(printed).not.toContain(MARKER);
+    expect(JSON.parse(printed).invalid).toContain("receipt:unknown_subject");
+  });
+
+  it("redacts an unknown-task receipt id instead of echoing it on stdout", () => {
+    const statusDir = makeTmpDir();
+    writeFullStatus(statusDir);
+    const inputs = buildCompleteInputs(sources);
+    inputs.receipts.push({ ...inputs.receipts[0]!, task_id: MARKER });
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    const printed = logSpy.mock.calls[0]?.[0] as string;
+    logSpy.mockRestore();
+    expect(code).toBe(1);
+    expect(printed).not.toContain(MARKER);
+    expect(JSON.parse(printed).invalid).toContain("receipt:unknown_task");
+  });
+
+  it("never echoes malformed inputs-file content on a JSON parse failure", () => {
+    const statusDir = makeTmpDir();
+    writeFullStatus(statusDir);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, `{"note":"${MARKER}"} bad`);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    const printedErrors = errorSpy.mock.calls.map((c) => String(c[0]));
+    errorSpy.mockRestore();
+    expect(code).toBe(1);
+    expect(printedErrors.some((line) => line.includes(MARKER))).toBe(false);
+  });
+
+  it("exits non-zero without crashing when system_sha is missing", () => {
+    const statusDir = makeTmpDir();
+    writeFullStatus(statusDir);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify({ tasks: [], receipts: [] }));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    errorSpy.mockRestore();
+    expect(code).toBe(1);
+  });
+
+  it("exits non-zero without crashing when a receipt entry is null", () => {
+    const statusDir = makeTmpDir();
+    writeFullStatus(statusDir);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(
+      inputsPath,
+      JSON.stringify({ system_sha: version, tasks: [], receipts: [null] }),
+    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    errorSpy.mockRestore();
+    expect(code).toBe(1);
   });
 });

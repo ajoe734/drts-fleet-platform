@@ -169,25 +169,38 @@ export function projectTaskAuthority(
   return { authority, invalid };
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** Reads the separately-supplied, de-identified candidate snapshot and
  * real-check receipts. This file is never generated from the task board;
- * absence of real receipts here is reported as a gap, not inferred. */
+ * absence of real receipts here is reported as a gap, not inferred. Never
+ * throws a message containing the file's own content: a caller-controlled
+ * (not-yet-verified) inputs file must not be able to smuggle its payload into
+ * an error string that later reaches a log or terminal. */
 export function loadInputs(inputsPath: string): Inputs {
-  const parsed = JSON.parse(
-    fs.readFileSync(inputsPath, "utf8"),
-  ) as Partial<Inputs>;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(inputsPath, "utf8"));
+  } catch {
+    throw new Error(`${inputsPath} is not valid JSON`);
+  }
+  const candidate = parsed as Partial<Inputs>;
   if (
-    !isNonEmptyString(parsed.system_sha) ||
-    !Array.isArray(parsed.tasks) ||
-    !Array.isArray(parsed.receipts)
+    !isPlainObject(parsed) ||
+    !isNonEmptyString(candidate.system_sha) ||
+    !Array.isArray(candidate.tasks) ||
+    !candidate.tasks.every(isPlainObject) ||
+    !Array.isArray(candidate.receipts) ||
+    !candidate.receipts.every(isPlainObject)
   )
     throw new Error(
-      `${inputsPath} must provide system_sha, tasks[], and receipts[]`,
+      `${inputsPath} must provide system_sha, tasks[], and receipts[] of objects`,
     );
   return {
-    system_sha: parsed.system_sha,
-    tasks: parsed.tasks,
-    receipts: parsed.receipts,
+    system_sha: candidate.system_sha,
+    tasks: candidate.tasks as Inputs["tasks"],
+    receipts: candidate.receipts as Inputs["receipts"],
   };
 }
 
@@ -206,9 +219,45 @@ export type RunReport = {
   passed: boolean;
 };
 
+/** Union of every task id the official coverage.json actually cites (via
+ * sources.coverage, the same field reconcileEvidence's taskMissing reads by),
+ * independent of whatever the live board additionally contains. */
+function referencedTaskIds(sources: {
+  coverage: Readonly<
+    Record<
+      string,
+      { implementation_tasks: unknown; verification_tasks: unknown }
+    >
+  >;
+}): Set<string> {
+  const ids = new Set<string>();
+  for (const cov of Object.values(sources.coverage)) {
+    for (const tid of Array.isArray(cov.implementation_tasks)
+      ? cov.implementation_tasks
+      : [])
+      if (isNonEmptyString(tid)) ids.add(tid);
+    for (const tid of Array.isArray(cov.verification_tasks)
+      ? cov.verification_tasks
+      : [])
+      if (isNonEmptyString(tid)) ids.add(tid);
+  }
+  return ids;
+}
+
 /** Wires the live task authority projection to the existing, unmodified
  * loadSources/reconcileEvidence reconciler. Never hardcodes a pass/fail result:
  * any authority gap, conflict, or reconciliation gap makes `passed` false.
+ *
+ * The live board holds far more tasks than the ones this audit's official
+ * coverage.json actually cites. A per-id authority gap (incomplete/duplicate/
+ * conflict) only matters -- and only blocks `passed` -- for a task id that
+ * coverage.json's implementation_tasks/verification_tasks union actually
+ * references; reconcileEvidence itself already looks up taskAuthority only by
+ * those ids, so scoping here just keeps the pass/fail decision (and anything
+ * printed) aligned with what reconcileEvidence can actually use. Whole-source
+ * failures (missing/unreadable/malformed file, or an entry too malformed to
+ * even carry an id) still block unconditionally: an unidentifiable entry could
+ * be a referenced task, so the source as a whole cannot be trusted.
  */
 export function runReconciliation(options: RunOptions): RunReport {
   const current = readCurrentTaskAuthority(
@@ -221,12 +270,16 @@ export function runReconciliation(options: RunOptions): RunReport {
     { label: "current", records: current.records },
     { label: "archived", records: archived.records },
   ]);
+  const sources = loadSources(projected.authority, options.sourcesRoot);
+  const referenced = referencedTaskIds(sources);
+  const scopedProjectedInvalid = projected.invalid.filter((entry) =>
+    [...referenced].some((id) => entry.startsWith(`authority:${id}:`)),
+  );
   const authorityInvalid = [
     ...current.invalid,
     ...archived.invalid,
-    ...projected.invalid,
+    ...scopedProjectedInvalid,
   ];
-  const sources = loadSources(projected.authority, options.sourcesRoot);
   const input = loadInputs(options.inputsPath);
   const result = reconcileEvidence(sources, input);
   const invalid = [...authorityInvalid, ...result.invalid];
@@ -251,6 +304,37 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   return args;
 }
 
+/** reconcileEvidence (DEV-3, unmodified) derives these specific diagnostic
+ * codes from caller-supplied, not-yet-verified `input.tasks`/`input.receipts`
+ * content -- a duplicate or unknown id embeds that payload verbatim -- before
+ * it has been checked against any known capability/issue/task identity. They
+ * must never reach stdout/stderr carrying that payload: only the fixed code
+ * may pass through. Every other diagnostic code is built from already-known,
+ * official identifiers (capability/issue ids from source/*.json, task ids from
+ * coverage.json) and is safe to print as-is. */
+const UNVERIFIED_INPUT_INVALID_PREFIXES = [
+  "task:duplicate:",
+  "receipt:duplicate:",
+  "receipt:unknown_subject:",
+  "receipt:unknown_task:",
+] as const;
+
+function redactUnverifiedInvalid(entries: readonly string[]): string[] {
+  const safe: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const prefix = UNVERIFIED_INPUT_INVALID_PREFIXES.find((p) =>
+      entry.startsWith(p),
+    );
+    const code = prefix ? prefix.slice(0, -1) : entry;
+    if (!seen.has(code)) {
+      seen.add(code);
+      safe.push(code);
+    }
+  }
+  return safe;
+}
+
 /** Only row ids, booleans, and the fixed `missing` diagnostic codes -- never
  * board text, capability/issue descriptions, PII, or secrets. */
 export function redactedSummary(report: RunReport) {
@@ -258,7 +342,7 @@ export function redactedSummary(report: RunReport) {
   return {
     passed: report.passed,
     row_count: report.result.rows.length,
-    invalid: report.invalid,
+    invalid: redactUnverifiedInvalid(report.invalid),
     failed_rows: Object.fromEntries(failed.map((r) => [r.id, r.missing])),
   };
 }
@@ -276,12 +360,23 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
     process.env.AI_STATUS_ROOT ??
     process.env.ORCH_STATUS_ROOT ??
     path.resolve(__dirname, "../../../..");
-  const report = runReconciliation({
-    statusRoot,
-    inputsPath: parsed.inputsPath,
-  });
-  console.log(JSON.stringify(redactedSummary(report), null, 2));
-  return report.passed ? 0 : 1;
+  // Any failure here (an unreadable/malformed inputs file, or a shape the
+  // reconciler cannot safely walk) must end in a fixed, safe diagnostic --
+  // never the exception's own message, which could otherwise echo back
+  // caller-controlled file content.
+  try {
+    const report = runReconciliation({
+      statusRoot,
+      inputsPath: parsed.inputsPath,
+    });
+    console.log(JSON.stringify(redactedSummary(report), null, 2));
+    return report.passed ? 0 : 1;
+  } catch {
+    console.error(
+      "run-capability-evidence-reconciliation: failed to read or parse the supplied inputs/status sources",
+    );
+    return 1;
+  }
 }
 
 if (
