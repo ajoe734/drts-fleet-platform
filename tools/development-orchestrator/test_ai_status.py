@@ -522,6 +522,15 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                 self.assertEqual(task["ci_status"], ci)
                 self.assertEqual(self.decision(state).target_agent, "Claude")
 
+    def test_failure_without_a_link_clears_earlier_ci_url(self) -> None:
+        state = self.state()
+        task = state["tasks"][0]
+        task.update(status="integrating", reviewed_sha=task["candidate_sha"], ci_status="running")
+        self.assertTrue(task["ci_run_url"])
+        self.reconcile(state, "failure", CI_RUN_URL="")
+        self.assertEqual(task["ci_status"], "failure")
+        self.assertFalse(task.get("ci_run_url"))
+
     def test_reviewed_failures_preserve_original_approval_and_failure_guards(self) -> None:
         for ci in ("failure", "closed", "merge_conflict"):
             state = self.state()

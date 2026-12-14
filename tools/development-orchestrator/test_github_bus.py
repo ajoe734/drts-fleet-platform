@@ -1259,6 +1259,18 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["workflowRuns"][1] = self.run_record(2)
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
 
+    def test_failure_never_borrows_a_sibling_url(self):
+        observation = dict(state="OPEN", number=1916, headRefOid=self.HEAD, headRefName=self.BRANCH,
+                           workflowRuns=[self.run_record(1)], statusCheckRollup=[self.check(1, "lint")])
+        for conclusion in ("FAILURE", "CANCELLED"):
+            observation["statusCheckRollup"][1:] = [
+                self.check(2, "integration", workflowName="integration", conclusion=conclusion, detailsUrl=None)]
+            with self.subTest(conclusion=conclusion):
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+        observation["statusCheckRollup"].pop()
+        observation["workflowRuns"].append(self.run_record(2, workflow_id=8, conclusion="failure", html_url=None))
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+
     def test_green_sibling_workflow_cannot_replace_missing_failed_workflow(self):
         url = "https://github.com/example/repo/pull/1916"
         handoff = dict(owner="Codex", reviewer="Codex2", candidate_sha=self.HEAD,

@@ -32,6 +32,7 @@ class RetryDispatchTest(unittest.TestCase):
         self.runtime = dict(workers={})
         self.check = dict(workflowName="CI", name="build", status="COMPLETED", conclusion="SUCCESS",
                           detailsUrl=f"https://github.com/{REPO}/actions/runs/10/job/20")
+        self.task["ci_run_url"] = f"https://github.com/{REPO}/actions/runs/10/job/19"
         self.run = dict(id=10, workflow_id=3, run_attempt=2, event="pull_request", head_branch="feature",
                         head_sha=SHA, status="completed", conclusion="success", pull_requests=[dict(number=7)],
                         created_at="2026-01-01T00:01:00Z", updated_at="2026-01-01T00:15:00Z")
@@ -62,7 +63,7 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.task["reviewed_sha"], SHA)
         self.assertFalse(self.task.get("merge_sha"))
 
-    def test_reviewed_retry_survives_owner_redispatch_on_disk(self):
+    def reviewed_candidate_on_disk(self):
         """Exercise both GitHub bus and worker transactions on a detached board."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
@@ -96,7 +97,7 @@ class RetryDispatchTest(unittest.TestCase):
         def poll():
             with mock.patch.object(bus, "gh_json", side_effect=[
                 {k: v for k, v in self.observation.items() if k != "workflowRuns"},
-                [{"workflow_runs": [self.run]}],
+                [{"workflow_runs": self.observation["workflowRuns"]}],
             ]):
                 return bus.reconcile_candidate_lifecycle(
                     config, {}, json.loads(path.read_text()), REPO, runtime_state=self.runtime)
@@ -107,6 +108,43 @@ class RetryDispatchTest(unittest.TestCase):
                 CANDIDATE_SHA=sha, CANDIDATE_BRANCH="feature", PR_URL=URL)
         original = read()
         execute("approve", "Independent review", actor="Codex2", run_id="review", REVIEWED_SHA=sha)
+        self.root, self.config, self.git = root, config, git
+        self.read, self.execute, self.poll = read, execute, poll
+        return original
+
+    def test_unlinked_failure_cannot_recover_on_lint_alone(self):
+        self.reviewed_candidate_on_disk()
+        read, execute, poll = self.read, self.execute, self.poll
+        with mock.patch.dict(self.check, workflowName="integration", conclusion="FAILURE", detailsUrl=None):
+            self.assertTrue(poll())
+        self.assertEqual((read()["status"], read()["ci_status"]), ("in_progress", "failure"))
+        self.assertFalse(read().get("ci_run_url"))
+        execute("start", "Check retry", actor="Codex", run_id="retry")
+        execute("progress", "Waiting for integration", actor="Codex", run_id="retry")
+        with mock.patch.dict(self.check, workflowName="lint"), mock.patch.dict(self.run, run_attempt=1):
+            changed = poll()
+        self.assertEqual((read()["status"], read()["ci_status"]), ("in_progress", "failure"))
+        self.assertFalse(changed)
+
+    def test_retry_requires_evidence_of_the_failed_run(self):
+        self.task["reviewed_sha"] = SHA
+        write = self.reconcile()
+        for url in (None, "", " ", self.check["detailsUrl"].replace(REPO, "x/y")):
+            with self.subTest(url=url), mock.patch.dict(self.task, ci_run_url=url):
+                self.reconcile().assert_not_called()
+                write.call_args.kwargs["extra_env"]["OBSERVED_RETRY_SNAPSHOT"] = bus.claim_snapshot(self.task)
+                before = copy.deepcopy(self.task)
+                self.apply(write)
+                self.assertEqual(self.task, before)
+        for attempt in (None, 1, "2"):
+            with self.subTest(attempt=attempt), mock.patch.dict(self.run, run_attempt=attempt):
+                self.reconcile().assert_not_called()
+
+    def test_reviewed_retry_survives_owner_redispatch_on_disk(self):
+        original = self.reviewed_candidate_on_disk()
+        root, config, git = self.root, self.config, self.git
+        read, execute, poll = self.read, self.execute, self.poll
+        owner, path, sha = root / "owner", root / "ai-status.json", original["candidate_sha"]
         with mock.patch.dict(self.run, run_attempt=1, conclusion="failure"), \
                 mock.patch.dict(self.check, conclusion="FAILURE"):
             self.assertTrue(poll())
