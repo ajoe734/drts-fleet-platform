@@ -135,6 +135,7 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertFalse(self.task.get("reviewed_sha"))
 
     def test_unsafe_or_missing_evidence_never_promotes(self):
+        self.task["reviewed_sha"] = SHA
         for changes in [dict(state="MERGED"), dict(isDraft=True), dict(mergeCommit={"oid": SHA}),
                         dict(headRefOid="b" * 40), dict(headRefName="another"), dict(number=9),
                         dict(url=URL+"0"), dict(workflowRuns=[]), dict(statusCheckRollup=[]),
@@ -149,7 +150,10 @@ class RetryDispatchTest(unittest.TestCase):
                 self.reconcile().assert_not_called()
 
     def test_no_handoff_or_independent_hold_or_active_attempt(self):
+        self.task["reviewed_sha"] = SHA
         for changes in [dict(external_gate=True), dict(waiting_for="owner"), dict(depends_on=["unknown"]),
+                        dict(owner="Pi"), dict(reviewer="Codex2"), dict(candidate_branch="different"),
+                        dict(candidate_sha="b" * 40), dict(merge_sha=SHA), dict(non_dispatchable=True),
                         dict(candidate_review_handoff=None), dict(candidate_generation="replaced"),
                         dict(reviewed_sha="b" * 40), dict(ci_sha="b" * 40), dict(acceptance_review_request=True),
                         dict(dispatch_hold_reason="manual"), dict(pr_url=URL.replace(REPO, "other/repo"))]:
@@ -160,12 +164,30 @@ class RetryDispatchTest(unittest.TestCase):
         self.board["blockers"].append(dict(task_id="T", status="open"))
         self.reconcile().assert_not_called()
 
+    def test_owner_or_replacement_arriving_during_observation_stops_retry(self):
+        self.task["reviewed_sha"] = SHA
+        for target, changes in [(self.runtime["workers"], dict(owner=dict(task_id="T", status="running"))),
+                                (self.task, dict(next="Owner resumed work"))]:
+            def observe(*args):
+                target.update(changes)
+                return self.observation
+
+            with self.subTest(changes=changes), mock.patch.dict(target), \
+                    mock.patch.object(bus, "candidate_pr_observation", side_effect=observe), \
+                    mock.patch.object(bus, "run_ai_status") as write:
+                bus.reconcile_candidate_lifecycle({}, {}, self.board, REPO, runtime_state=self.runtime)
+                write.assert_not_called()
+
     def test_rechecks_snapshot_dependencies_and_blockers_under_lock(self):
+        self.task["reviewed_sha"] = SHA
         self.task["depends_on"] = ["D"]
         dependency = dict(id="D", status="done")
         self.board["tasks"].append(dependency)
         observed = self.reconcile()
         for target, changes in [(self.task, dict(next="Owner update")), (self.task, dict(status="blocked")),
+                                (self.task, dict(candidate_review_handoff=None)), (self.task, dict(external_gate=True)),
+                                (self.task, dict(candidate_generation="new")), (self.task, dict(reviewer="Codex2")),
+                                (self.task, dict(reviewed_sha=None)), (self.task, dict(pr_url=URL+"0")),
                                 (dependency, dict(status="in_progress")),
                                 (self.board, dict(blockers=[dict(task_id="T", status="open")]))]:
             with self.subTest(changes=changes), mock.patch.dict(target, changes):

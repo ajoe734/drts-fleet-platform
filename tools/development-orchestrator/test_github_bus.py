@@ -1259,6 +1259,36 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["workflowRuns"][1] = self.run_record(2)
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
 
+    def test_green_sibling_workflow_cannot_replace_missing_failed_workflow(self):
+        url = "https://github.com/example/repo/pull/1916"
+        handoff = dict(owner="Codex", reviewer="Codex2", candidate_sha=self.HEAD,
+                       candidate_branch=self.BRANCH, candidate_generation="first")
+        task = dict(handoff, id="T", status="in_progress", candidate_review_handoff=handoff,
+                    reviewed_sha=self.HEAD, ci_status="failure", ci_sha=self.HEAD, pr_url=url,
+                    ci_run_url=self.check(1, "integration")["detailsUrl"])
+        observation = dict(state="OPEN", number=1916, url=url, isDraft=False,
+                           headRefOid=self.HEAD, headRefName=self.BRANCH,
+                           statusCheckRollup=[self.check(3, "lint")],
+                           workflowRuns=[self.run_record(3, workflow_id=8)])
+
+        def poll():
+            with mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation), \
+                    mock.patch.object(github_bus, "run_ai_status") as write:
+                github_bus.reconcile_candidate_lifecycle(
+                    {}, {}, {"tasks": [task]}, "example/repo", runtime_state={"workers": {}})
+            return write
+
+        poll().assert_not_called()
+        observation["workflowRuns"].append(self.run_record(1, conclusion="failure"))
+        poll().assert_not_called()
+        # A newer successful run in the same workflow context is valid.
+        replacement = self.check(2, "integration")
+        observation["workflowRuns"].append(self.run_record(2))
+        observation["statusCheckRollup"].append(replacement)
+        write = poll()
+        write.assert_called_once()
+        self.assertEqual(write.call_args.kwargs["extra_env"]["CI_RUN_URL"], replacement["detailsUrl"])
+
     def test_new_workflow_must_finish_even_when_all_visible_jobs_passed(self):
         observation = self.observation()
         observation["statusCheckRollup"] = [self.check(2, "Change scope")]
