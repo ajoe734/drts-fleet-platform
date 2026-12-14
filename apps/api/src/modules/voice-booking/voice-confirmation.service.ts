@@ -1028,6 +1028,7 @@ export class VoiceConfirmationService {
     proposalRef: string;
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
+    signal?: AbortSignal;
     onConfirmed?: (
       tx: VoiceQueryExecutor,
       proposal: VoiceProposalRecord,
@@ -1124,6 +1125,14 @@ export class VoiceConfirmationService {
           errorCode: "OPERATION_PENDING",
           message:
             "Proposal was already consumed; reconcile operation status via get_operation_status.",
+        };
+      }
+      if (input.decision === "confirm" && input.signal?.aborted) {
+        return {
+          ok: false,
+          errorCode: "NEWER_INPUT_PENDING",
+          message:
+            "Confirmation decision was revoked before transaction acceptance.",
         };
       }
       if (Date.parse(proposal.expiresAt) <= Date.now()) {
@@ -1267,6 +1276,15 @@ export class VoiceConfirmationService {
           errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
           message:
             "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
+        };
+      }
+
+      if (input.signal?.aborted) {
+        return {
+          ok: false,
+          errorCode: "NEWER_INPUT_PENDING",
+          message:
+            "Confirmation decision was revoked before transaction acceptance.",
         };
       }
 

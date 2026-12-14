@@ -10,9 +10,9 @@ const HISTORY_SAMPLES = 3 * 8_000;
 const MAX_SAMPLE_PRODUCTS = 8_000_000;
 const MAX_REFLECTION_DELAY = 32; // 4 ms at 8 kHz
 const MAX_EXTENDED_REFLECTION_DELAY = 240; // 30 ms at 8 kHz
-const MAX_NEIGHBORHOOD_PEAKS = 8;
+const STAGE2_BUDGET_RESERVE = 480_000;
 const PEAK_MIN_SEPARATION = 8;
-const PEAK_MIN_R2 = 0.12;
+const PEAK_MIN_R2 = 0.08;
 const MIN_VARIANCE = 64 ** 2;
 const MATCH_SQUARED = 0.86 ** 2;
 // A close match may also be a reflected/requantized copy. It is insufficient
@@ -198,14 +198,16 @@ export class ConfirmationEchoReference {
       return undefined;
 
     const n = input.length;
+    const offsets = this.#length + n - 1;
     // A fit over a subset cannot have more residual energy than a fit
     // over the full frame. Use the middle 60% to rule out offsets cheaply,
     // then verify possible matches against every sample, including edges.
     // For short prompts the entire scan fits. This also avoids repeating
     // edge work for many equivalent matches in a periodic response.
-    const fullScanProducts =
-      (this.#length + n - 1) * (n + 2 * MAX_REFLECTION_DELAY);
-    let trim = fullScanProducts <= MAX_SAMPLE_PRODUCTS ? 0 : Math.floor(n / 5);
+    let trim =
+      offsets * (n + MAX_EXTENDED_REFLECTION_DELAY) <= MAX_SAMPLE_PRODUCTS
+        ? 0
+        : Math.floor(n / 5);
     let middle = n - 2 * trim;
     let sum = 0,
       power = 0,
@@ -232,24 +234,49 @@ export class ConfirmationEchoReference {
       middleVariance = variance;
     }
     const minExplained = middleVariance - (1 - AMBIGUOUS_SQUARED) * variance;
+    const matchExplained = middleVariance - (1 - MATCH_SQUARED) * variance;
 
-    // Slide the reference backwards. Keep the last few window statistics
-    // and update each lag's cross-product by just its two edge samples.
-    // No single-delay peak is required: two paths can partly cancel.
+    // Slide the reference backwards. Cover as many delays up to 30 ms as fit
+    // in Stage 1 while reserving budget for Stage 2 when Stage 1 < 240.
+    // No single-delay peak is required within slidingDelay: two paths can
+    // partly cancel.
+    const slidingDelay =
+      offsets * (middle + MAX_EXTENDED_REFLECTION_DELAY) <= MAX_SAMPLE_PRODUCTS
+        ? MAX_EXTENDED_REFLECTION_DELAY
+        : Math.max(
+            MAX_REFLECTION_DELAY,
+            Math.min(
+              MAX_EXTENDED_REFLECTION_DELAY,
+              Math.floor(
+                (MAX_SAMPLE_PRODUCTS - STAGE2_BUDGET_RESERVE) /
+                  Math.max(1, offsets),
+              ) - middle,
+            ),
+          );
+    const needStage2 =
+      slidingDelay < MAX_EXTENDED_REFLECTION_DELAY &&
+      offsets * (middle + slidingDelay) <= MAX_SAMPLE_PRODUCTS;
+
     const reference = this.#samples;
     const last = FRAME + this.#length - 1;
     const first = FRAME - n + 1;
-    const size = MAX_REFLECTION_DELAY + 1;
+    const size = slidingDelay + 1;
     const sums = new Float64Array(2 * size);
     const powers = new Float64Array(2 * size);
     const dots = new Float64Array(2 * size);
     const variances = new Float64Array(2 * size);
     const covariances = new Float64Array(2 * size);
     const cross = new Float64Array(size);
+    const matchedDelays = new Int16Array(size);
     // Each outgoing pair entered exactly 'middle' offsets ago. A product
     // of two signed PCM16 samples fits in int32. Reuse that exact product
     // so the same budget covers more offsets without skipping any delay.
     const edgeProducts = new Int32Array(middle * size);
+    const allSums = needStage2 ? new Float64Array(offsets) : undefined;
+    const allPowers = needStage2 ? new Float64Array(offsets) : undefined;
+    const allDots = needStage2 ? new Float64Array(offsets) : undefined;
+    const allVariances = needStage2 ? new Float64Array(offsets) : undefined;
+    const allCovariances = needStage2 ? new Float64Array(offsets) : undefined;
     const inputMean = middleSum / middle;
     let refSum = 0;
     let refPower = 0;
@@ -263,27 +290,15 @@ export class ConfirmationEchoReference {
     let prevRising = false;
     const considerPeak = (s: number, score: number) => {
       if (score < peakMinScore) return;
-      for (let i = 0; i < peaks.length; i++) {
-        if (Math.abs(peaks[i]!.start - s) < PEAK_MIN_SEPARATION) {
-          if (score > peaks[i]!.score) {
-            peaks[i]!.start = s;
-            peaks[i]!.score = score;
-          }
-          return;
+      const lastPeak = peaks[peaks.length - 1];
+      if (lastPeak && lastPeak.start - s < PEAK_MIN_SEPARATION) {
+        if (score > lastPeak.score) {
+          lastPeak.start = s;
+          lastPeak.score = score;
         }
-      }
-      if (peaks.length < MAX_NEIGHBORHOOD_PEAKS) {
-        peaks.push({ start: s, score });
         return;
       }
-      let minIdx = 0;
-      for (let i = 1; i < peaks.length; i++) {
-        if (peaks[i]!.score < peaks[minIdx]!.score) minIdx = i;
-      }
-      if (score > peaks[minIdx]!.score) {
-        peaks[minIdx]!.start = s;
-        peaks[minIdx]!.score = score;
-      }
+      peaks.push({ start: s, score });
     };
     for (let start = last; start > FRAME - n; start--) {
       const left = start + trim;
@@ -292,7 +307,7 @@ export class ConfirmationEchoReference {
       const leave = reference[right]!;
       refSum += enter - leave;
       refPower += enter * enter - leave * leave;
-      const limit = Math.min(MAX_REFLECTION_DELAY, last - start);
+      const limit = Math.min(slidingDelay, last - start);
       let dot = 0;
       if (refPower > 0) {
         remaining -= middle;
@@ -310,13 +325,21 @@ export class ConfirmationEchoReference {
       const xy = dot - refSum * inputMean;
       variances[index] = variances[index + size] = xx;
       covariances[index] = covariances[index + size] = xy;
-      const singleExplained = xx > 0 ? (xy * xy) / xx : 0;
-      if (singleExplained < prevScore && prevRising) {
-        considerPeak(prevStart, prevScore);
+      if (needStage2) {
+        const offsetIdx = start - first;
+        allSums![offsetIdx] = refSum;
+        allPowers![offsetIdx] = refPower;
+        allDots![offsetIdx] = dot;
+        allVariances![offsetIdx] = xx;
+        allCovariances![offsetIdx] = xy;
+        const singleExplained = xx > 0 ? (xy * xy) / xx : 0;
+        if (singleExplained < prevScore && prevRising) {
+          considerPeak(prevStart, prevScore);
+        }
+        prevRising = singleExplained >= prevScore;
+        prevStart = start;
+        prevScore = singleExplained;
       }
-      prevRising = singleExplained >= prevScore;
-      prevStart = start;
-      prevScore = singleExplained;
       if (refPower) lastNonzero = start;
       if (lastNonzero > start + limit) continue;
       // Factor the first path once per offset. The residual dot product
@@ -324,12 +347,13 @@ export class ConfirmationEchoReference {
       const inversePower = xx > 0 ? 1 / xx : 0;
       const slope = xy * inversePower;
       const needed = minExplained - slope * xy;
+      const extendedNeeded = matchExplained - slope * xy;
       remaining -= limit;
       if (remaining < 0) return undefined;
       const edge = (start % middle) * size;
-      // One bit per non-zero delay (1..32). Keep the expensive edge
-      // verification outside the sliding correlation loop.
-      let matches = 0;
+      // Screen every sliding delay (1..slidingDelay). Keep the expensive
+      // edge verification outside the sliding correlation loop.
+      let matchCount = 0;
       for (let d = 1; d <= limit; d++) {
         const other = index + d;
         const entering = enter * reference[left + d]!;
@@ -342,16 +366,18 @@ export class ConfirmationEchoReference {
         const xz = product - mean * sums[other]!;
         const residualPower = variances[other]! - xz * xz * inversePower;
         const residualDot = covariances[other]! - slope * xz;
+        const dNeeded = d <= MAX_REFLECTION_DELAY ? needed : extendedNeeded;
         if (
-          needed <= 0 ||
+          dNeeded <= 0 ||
           (residualPower > 0 &&
-            residualDot * residualDot >= needed * residualPower)
-        )
-          matches |= 1 << (d - 1);
+            residualDot * residualDot >= dNeeded * residualPower)
+        ) {
+          matchedDelays[matchCount++] = d;
+        }
       }
-      if (needed > 0 && !matches) continue;
-      for (let d = 0; d <= limit; d++) {
-        if (d === 0 ? needed > 0 : !(matches & (1 << (d - 1)))) continue;
+      if (needed > 0 && extendedNeeded > 0 && matchCount === 0) continue;
+      for (let m = needed <= 0 ? -1 : 0; m < matchCount; m++) {
+        const d = m < 0 ? 0 : matchedDelays[m]!;
         const other = index + d;
         const otherSum = sums[other]!;
         remaining -= 2 * trim * 5;
@@ -384,71 +410,47 @@ export class ConfirmationEchoReference {
           mix - (sx * sz) / n,
         );
         if (fit >= MATCH_SQUARED * variance) return true;
-        if (fit >= AMBIGUOUS_SQUARED * variance) ambiguous = true;
+        if (d <= MAX_REFLECTION_DELAY && fit >= AMBIGUOUS_SQUARED * variance)
+          ambiguous = true;
       }
     }
-    if (prevRising) considerPeak(prevStart, prevScore);
-    if (peaks.length > 0) {
+    if (needStage2 && prevRising) considerPeak(prevStart, prevScore);
+    if (needStage2 && peaks.length > 0) {
       peaks.sort((a, b) => b.score - a.score);
-      // Stage 2: around top single-path correlation peaks, check extended
-      // local reflection lags (up to 30 ms) within the remaining work budget.
-      // Require MATCH_SQUARED so short periodic stubs (< 80 samples) cannot
-      // falsely trigger ambiguity at wide separations.
-      const matchExplained = middleVariance - (1 - MATCH_SQUARED) * variance;
+      // Stage 2: around all separated local single-path peaks, check remaining
+      // extended reflection lags (slidingDelay + 1 .. 240) within the budget.
       for (let pi = 0; pi < peaks.length; pi++) {
         const p = peaks[pi]!.start;
-        remaining -= middle;
-        if (remaining < 0) return undefined;
-        let sx = 0;
-        let px = 0;
-        let dx = 0;
-        for (let i = trim; i < n - trim; i++) {
-          const x = reference[p + i]!;
-          sx += x;
-          px += x * x;
-          dx += x * input[i]!;
-        }
-        const xMean = sx / middle;
-        const xx = px - sx * xMean;
-        const xy = dx - sx * inputMean;
+        const pIdx = p - first;
+        const sx = allSums![pIdx]!;
+        const px = allPowers![pIdx]!;
+        const dx = allDots![pIdx]!;
+        const xx = allVariances![pIdx]!;
+        const xy = allCovariances![pIdx]!;
         if (xx <= 0) continue;
+        const xMean = sx / middle;
         const invXX = 1 / xx;
         const slope = xy * invXX;
         const needed = matchExplained - slope * xy;
         for (const dir of [-1, 1] as const) {
-          const qStart = p + dir * (MAX_REFLECTION_DELAY + 1);
+          const qStart = p + dir * (slidingDelay + 1);
           const qEnd = p + dir * MAX_EXTENDED_REFLECTION_DELAY;
           const lo = Math.max(first, Math.min(qStart, qEnd));
           const hi = Math.min(last, Math.max(qStart, qEnd));
-          if (lo > hi) continue;
-          remaining -= middle;
-          if (remaining < 0) return undefined;
-          let sz = 0;
-          let pz = 0;
-          for (let i = trim; i < n - trim; i++) {
-            const z = reference[lo + i]!;
-            sz += z;
-            pz += z * z;
-          }
           for (let q = lo; q <= hi; q++) {
-            if (q > lo) {
-              const leave = reference[q - 1 + trim]!;
-              const enter = reference[q + trim + middle - 1]!;
-              sz += enter - leave;
-              pz += enter * enter - leave * leave;
-            }
-            if (pz <= 0) continue;
-            remaining -= 2 * middle;
+            const qIdx = q - first;
+            const pz = allPowers![qIdx]!;
+            const zz = allVariances![qIdx]!;
+            if (pz <= 0 || zz <= 0) continue;
+            remaining -= middle;
             if (remaining < 0) return undefined;
-            let dz = 0;
+            const sz = allSums![qIdx]!;
+            const dz = allDots![qIdx]!;
+            const zy = allCovariances![qIdx]!;
             let mix = 0;
             for (let i = trim; i < n - trim; i++) {
-              const z = reference[q + i]!;
-              dz += z * input[i]!;
-              mix += z * reference[p + i]!;
+              mix += reference[p + i]! * reference[q + i]!;
             }
-            const zz = pz - (sz * sz) / middle;
-            const zy = dz - sz * inputMean;
             const xz = mix - sz * xMean;
             const resPow = zz - xz * xz * invXX;
             const resDot = zy - slope * xz;

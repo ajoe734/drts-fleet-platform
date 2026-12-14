@@ -2307,4 +2307,314 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       }
     },
   );
+
+  it.each([
+    [2945, 40, 1],
+    [3360, 96, 0.85],
+    [3200, 80, -1],
+  ] as const)(
+    "rejects single-packet Mandarin WAV two-path reflection at j=%i delay=%i gain=%s, then accepts fresh speech(329)",
+    async (j, delay, gain) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const transmitted: Uint8Array[] = [];
+      const seedPcm = muLawToPcm16(
+        readFileSync("tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw"),
+      );
+      const wav = makeValidAsteriskWav(4800);
+      for (let i = 0; i < 4800; i += 1) {
+        new DataView(wav.buffer).setInt16(44 + 2 * i, seedPcm[i]!, true);
+      }
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_id, frame, onTransmitted) => {
+            transmitted.push(frame.slice());
+            onTransmitted?.();
+          },
+        },
+        async () => wav,
+      );
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        player,
+      );
+      try {
+        const args = { proposal_ref: "prop_r03_1" };
+        await bridge.tool({ name: "present_confirmation", args });
+        await bridge.played(1);
+        const playedPcm = muLawToPcm16(Buffer.concat(transmitted));
+        bridge.inbound(
+          pcm16ToMuLaw(
+            Int16Array.from({ length: 160 }, (_, i) =>
+              Math.round(
+                0.55 * (playedPcm[j + i]! + gain * playedPcm[j + i - delay]!),
+              ),
+            ),
+          ),
+        );
+        bridge.silence();
+        expect(bridge.requests).toHaveLength(0);
+        const echoResult = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { ...args, decision: "confirm" },
+        });
+        expect(echoResult).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+
+        bridge.speech(329);
+        bridge.silence();
+        const freshResult = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { ...args, decision: "confirm" },
+        });
+        expect(freshResult.outcome).toBe("ok");
+        expect(bridge.requests).toHaveLength(1);
+        expect(stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  describe("VoiceConfirmationService transactional abort signal barrier", () => {
+    function createSignalTestFixture(options?: {
+      onLock?: () => Promise<void>;
+      withReceipt?: boolean;
+    }) {
+      const stack = createRealConfirmationStack();
+      const confirmationId = "conf_tx_sig_1";
+      const proposal = stack.getProposal("prop_r03_1")!;
+      proposal.status = "awaiting_confirmation";
+      const confirmations = stack.getConfirmations();
+      confirmations.push({
+        confirmationId,
+        voiceSessionId: SESSION_ID,
+        intentId: proposal.intentId,
+        draftVersion: 1,
+        action: proposal.effect,
+        proposalId: proposal.proposalId,
+        confirmationPurpose: proposal.confirmationPurpose,
+        state: "awaiting_answer",
+        armedAfterPlaybackSeq: 1,
+        playbackGeneration: 1,
+        decision: null,
+        sourceUtteranceRefs: [],
+        confirmedAt: null,
+        expiresAt: "2030-01-01T00:00:00.000Z",
+        evidence: { armedAtInputEpoch: 0 },
+      });
+
+      let receiptCommitted = false;
+      const baseRepo = (
+        stack.confirmationService as unknown as {
+          repository: VoiceBookingRepository;
+        }
+      ).repository;
+      const origWithTx = baseRepo.withTransaction.bind(baseRepo);
+      baseRepo.withTransaction = async <T>(
+        fn: Parameters<VoiceBookingRepository["withTransaction"]>[0],
+      ) =>
+        origWithTx(async (tx) => {
+          const wrappedTx = {
+            query: async (sql: string, params?: unknown[]) => {
+              if (sql.includes("FOR UPDATE") && options?.onLock) {
+                await options.onLock();
+              }
+              if (
+                sql.includes("FROM voice.confirmation") &&
+                sql.includes("WHERE voice_session_id = $1 AND proposal_id = $2")
+              ) {
+                return {
+                  rows: [{ confirmation_id: confirmationId }],
+                  rowCount: 1,
+                };
+              }
+              if (
+                options?.withReceipt &&
+                receiptCommitted &&
+                sql.includes("FROM voice.intent")
+              ) {
+                return {
+                  rows: [
+                    {
+                      intent_id: proposal.intentId,
+                      task_ref: "task_tx_1",
+                      operation_ref: proposal.operationRef,
+                      action: proposal.effect,
+                      effect: proposal.effect,
+                      target_resource_type: "order",
+                      target_resource_ref: "order_tx_1",
+                      bound_order_id: "order_tx_1",
+                      intent_status: "executed",
+                      intent_updated_at: "2026-12-14T00:00:00.000Z",
+                      command_id: "cmd_tx_1",
+                      brand_id: "brand_1",
+                      call_id: "call_tx_1",
+                      receipt_status: "succeeded",
+                      order_id: "order_tx_1",
+                      result_version: 1,
+                      error_code: null,
+                      receipt_updated_at: "2026-12-14T00:00:00.000Z",
+                    },
+                  ],
+                  rowCount: 1,
+                };
+              }
+              return tx.query(sql, params);
+            },
+          };
+          return fn(wrappedTx as never);
+        }) as Promise<T>;
+
+      const trustedContext: TrustedExecutionContext = {
+        executionRef: "exec_tx_sig_1",
+        voiceSessionId: SESSION_ID,
+        resourceScopeId: SCOPE_ID,
+        routeProfileVersion: 1,
+        controlOwner: "ai",
+        leaseEpoch: 1,
+        sessionVersion: 3,
+        inputEpoch: 0,
+        lastProcessedInputSequence: 0,
+        sourceUtteranceRefs: ["utt_tx_1"],
+        providerConnectionGeneration: 1,
+        providerResponseId: "resp_tx_1",
+        providerCallId: "call_tx_1",
+        confirmationUtterance: {
+          requestId: "33333333-3333-4333-8333-333333333333",
+          providerResponseId: "resp_tx_1",
+          providerItemId: "item_tx_1",
+          providerCallId: "call_tx_1",
+          sourceUtteranceRef: "utt_tx_1",
+          callerLegId: SESSION_ID,
+          confirmationId,
+          startedAfterPlaybackSeq: 1,
+          playbackGeneration: 1,
+          echoFiltered: true,
+        },
+      };
+
+      return {
+        stack,
+        confirmationId,
+        trustedContext,
+        markReceiptCommitted: () => {
+          receiptCommitted = true;
+        },
+      };
+    }
+
+    it("rejects before transaction acceptance when signal is already aborted, leaving proposal awaiting_confirmation", async () => {
+      const f = createSignalTestFixture();
+      const abort = new AbortController();
+      abort.abort();
+      const onConfirmed = vi.fn();
+
+      const res =
+        await f.stack.confirmationService.respondToProposalConfirmation({
+          voiceSessionId: SESSION_ID,
+          proposalRef: "prop_r03_1",
+          decision: "confirm",
+          trustedContext: f.trustedContext,
+          signal: abort.signal,
+          onConfirmed,
+        });
+
+      expect(res).toMatchObject({
+        ok: false,
+        errorCode: "NEWER_INPUT_PENDING",
+      });
+      expect(onConfirmed).not.toHaveBeenCalled();
+      expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+      expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+        "awaiting_confirmation",
+      );
+    });
+
+    it("rejects without consuming when signal aborts while waiting for SELECT ... FOR UPDATE", async () => {
+      const abort = new AbortController();
+      const f = createSignalTestFixture({
+        onLock: async () => {
+          abort.abort();
+        },
+      });
+      const onConfirmed = vi.fn();
+
+      const res =
+        await f.stack.confirmationService.respondToProposalConfirmation({
+          voiceSessionId: SESSION_ID,
+          proposalRef: "prop_r03_1",
+          decision: "confirm",
+          trustedContext: f.trustedContext,
+          signal: abort.signal,
+          onConfirmed,
+        });
+
+      expect(res).toMatchObject({
+        ok: false,
+        errorCode: "NEWER_INPUT_PENDING",
+      });
+      expect(onConfirmed).not.toHaveBeenCalled();
+      expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+      expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+        "awaiting_confirmation",
+      );
+    });
+
+    it("commits and recovers receipt when signal aborts after durable acceptance inside onConfirmed", async () => {
+      const abort = new AbortController();
+      const f = createSignalTestFixture({ withReceipt: true });
+
+      const res =
+        await f.stack.confirmationService.respondToProposalConfirmation({
+          voiceSessionId: SESSION_ID,
+          proposalRef: "prop_r03_1",
+          decision: "confirm",
+          trustedContext: f.trustedContext,
+          signal: abort.signal,
+          onConfirmed: async () => {
+            f.markReceiptCommitted();
+            abort.abort();
+            return { ok: true, orderId: "order_tx_1" };
+          },
+        });
+
+      expect(res).toMatchObject({
+        ok: true,
+        status: "accepted",
+        confirmationId: f.confirmationId,
+        executionResult: { ok: true, orderId: "order_tx_1" },
+      });
+      expect(f.stack.getConfirmations()[0]?.state).toBe("consumed");
+      expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+
+      const replayOnConfirmed = vi.fn();
+      const replay =
+        await f.stack.confirmationService.respondToProposalConfirmation({
+          voiceSessionId: SESSION_ID,
+          proposalRef: "prop_r03_1",
+          decision: "confirm",
+          trustedContext: f.trustedContext,
+          signal: abort.signal,
+          onConfirmed: replayOnConfirmed,
+        });
+
+      expect(replayOnConfirmed).not.toHaveBeenCalled();
+      expect(replay).toMatchObject({
+        ok: true,
+        status: "accepted",
+        idempotentReplay: true,
+        recoveredReceipt: {
+          resourceRef: "order_tx_1",
+          state: "succeeded",
+        },
+      });
+    });
+  });
 });

@@ -1035,5 +1035,47 @@ describe.skipIf(!connectionString)(
         await assertEchoRejectedThenSingleCallback(f, 329);
       },
     );
+
+    it.each([
+      [2945, 40, 1],
+      [3360, 96, 0.85],
+      [3200, 80, -1],
+    ] as const)(
+      "rejects single-packet Mandarin WAV reflection at j=%i delay=%i gain=%s without consuming or creating callbacks, then accepts fresh caller once",
+      async (j, delay, gain) => {
+        const transmitted: Uint8Array[] = [];
+        const seedPcm = muLawToPcm16(
+          readFileSync(
+            "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+          ),
+        );
+        const wav = makeValidAsteriskWav(4800);
+        for (let i = 0; i < 4800; i += 1) {
+          new DataView(wav.buffer).setInt16(44 + 2 * i, seedPcm[i]!, true);
+        }
+        const player = createPbxConfirmationReadbackAudioPlayer(
+          {
+            sendAudio: (_id, frame, onTransmitted) => {
+              transmitted.push(frame.slice());
+              onTransmitted?.();
+            },
+          },
+          async () => wav,
+        );
+        const f = await fixture(player);
+        await f.present();
+        const playedPcm = muLawToPcm16(Buffer.concat(transmitted));
+        f.bridge.inbound(
+          pcm16ToMuLaw(
+            Int16Array.from({ length: 160 }, (_, i) =>
+              Math.round(
+                0.55 * (playedPcm[j + i]! + gain * playedPcm[j + i - delay]!),
+              ),
+            ),
+          ),
+        );
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
   },
 );

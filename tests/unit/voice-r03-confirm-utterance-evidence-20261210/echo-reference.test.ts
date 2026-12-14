@@ -316,6 +316,45 @@ describe("per-playback G.711 confirmation echo reference", () => {
         ),
       ).toBe(false);
     }
+    const speech329 = muLawToPcm16(signal(frame, 329, 1123));
+    for (const [j, delay, gain] of [
+      [2945, 40, 1],
+      [3360, 96, 0.85],
+      [3200, 80, -1],
+      [1276, 80, -1],
+    ] as const) {
+      const singleFrame = muLawToPcm16(
+        pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) =>
+            Math.round(
+              0.55 * (mandarinPcm[j + i]! + gain * mandarinPcm[j + i - delay]!),
+            ),
+          ),
+        ),
+      );
+      expect(
+        mandarinRef.isLikelyEcho(singleFrame),
+        `single-frame mandarin j=${j} delay=${delay} gain=${gain}`,
+      ).toBe(true);
+    }
+    expect(mandarinRef.isLikelyEcho(speech329)).toBe(false);
     mandarinRef.dispose();
+  });
+
+  it("fails closed (undefined) when Stage 2 peak verification exceeds the remaining budget on a dense readback", () => {
+    let seed = 42;
+    const ortho = Int16Array.from({ length: frame }, () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed >>> 18) - 8192;
+    });
+    const mixedPacket = pcm16ToMuLaw(
+      Int16Array.from({ length: frame }, (_, i) =>
+        Math.round(0.35 * caller[i]! + 0.9 * ortho[i]!),
+      ),
+    );
+    const ref = new ConfirmationEchoReference();
+    for (let i = 0; i < 6 * 8_000; i += frame) ref.recordSent(mixedPacket);
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    ref.dispose();
   });
 });
