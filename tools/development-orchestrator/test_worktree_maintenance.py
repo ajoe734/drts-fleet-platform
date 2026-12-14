@@ -393,6 +393,128 @@ class DiskGuardTests(unittest.TestCase):
         return result["errors"][0]
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
+    def test_staging_during_archive_keeps_index_and_local_bytes(self) -> None:
+        name = os.fsdecode(b"local-\xff")
+        staged, edited = b"need to retain\x00\xff", b"new local data\x00\xfe"
+        for when in ("first_listing", "after_patches"):
+            for rewrite in (False, True):
+                with self.subTest(when=when, rewrite=rewrite), tempfile.TemporaryDirectory() as tmpdir:
+                    config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+                    source = dirty / name
+                    source.write_bytes(staged)
+                    run = subprocess.run
+                    added = False
+
+                    def stage_once():
+                        nonlocal added
+                        added = True
+                        _git(dirty, "add", "--", name)
+                        if rewrite:
+                            source.write_bytes(edited)
+
+                    def run_git(command, **kwargs):
+                        if not added and when == "first_listing" and command == [
+                            "git", "ls-files", "--others", "--exclude-standard", "-z",
+                        ]:
+                            stage_once()
+                        result = run(command, **kwargs)
+                        if not added and when == "after_patches" and command == [
+                            "git", "diff", "--cached", "--binary", "--full-index",
+                        ]:
+                            stage_once()
+                        return result
+
+                    with mock.patch.object(subprocess, "run", side_effect=run_git):
+                        self._assert_archive_failure_isolated(config, dirty, clean, previous)
+                    self.assertTrue(added)
+                    self.assertEqual(subprocess.check_output(["git", "show", ":" + name], cwd=dirty), staged)
+                    self.assertEqual(source.read_bytes(), edited if rewrite else staged)
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
+    def test_already_staged_oversize_file_replays_both_patches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            name = os.fsdecode(b"local-\xff")
+            staged, edited = b"need to retain\x00\xff", b"new local data\x00\xfe"
+            (dirty / name).write_bytes(staged)
+            _git(dirty, "add", "--", name)
+            (dirty / name).write_bytes(edited)
+            result = self._run_archive_tick(config)
+            self.assertEqual((result["failed"], result["removed"], result["archived"]), (0, 2, 1), result)
+            self.assertFalse(clean.exists())
+            archive, = set(previous.parent.iterdir()) - {previous}
+            restore = Path(tmpdir) / "repo"
+            _git(restore, "apply", "--index", str(archive / "git-diff-cached.patch"))
+            _git(restore, "apply", str(archive / "git-diff.patch"))
+            self.assertEqual(subprocess.check_output(["git", "show", ":" + name], cwd=restore), staged)
+            self.assertEqual((restore / name).read_bytes(), edited)
+
+    def _run_disk_guard_tick(self, config: dict) -> dict:
+        config["supervisor"]["disk_guard"].update(
+            worktree_retention_days=0, block_dispatch_usage_percent=101, min_free_gb=0,
+        )
+        calls = []
+        ports = replace(recording_ports(calls, focus_mode="execution"),
+                        maintain_disk_guard=supervisor.maintain_disk_guard)
+        state = ports.load_runtime_state(config)
+        with (mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+              mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+              mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0})):
+            tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
+        self.assertTrue(tick.saved)
+        self.assertFalse(state["disk_guard"]["dispatch_blocked"])
+        self.assertEqual(calls.count("dispatch_ready"), 1)
+        self.assertLess(calls.index("dispatch_ready"), calls.index("process_queue"))
+        return state["disk_guard"]
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
+    def test_disk_guard_checks_entire_snapshot_before_removing_source(self) -> None:
+        name = os.fsdecode(b"local-\xff")
+        big = b"x" * 2048 + b"\n"
+        for limit in (1024, 16384, 0, "exact", "one_short"):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, dirty, clean, previous = self._archive_tick_fixture(tmp)
+                (dirty / name).write_bytes(b"local")
+                (dirty / "big").write_bytes(big)
+                _git(dirty, "add", "big")
+                settings = config["supervisor"]["worker_workspace_cleanup"]
+                if limit in ("exact", "one_short"):
+                    # Measure a complete snapshot independently of the pruning code.
+                    sample, warnings = worktree_maintenance._archive_dirty_worktree(
+                        dirty, {**settings, "archive_root": str(tmp / "sample")},
+                    )
+                    self.assertEqual(warnings, [])
+                    size = sum(p.stat().st_size for p in sample.rglob("*") if p.is_file())
+                    settings["archive_max_total_bytes"] = size if limit == "exact" else size - 1
+                else:
+                    settings["archive_max_total_bytes"] = limit
+                earlier = time.time() - 60
+                os.utime(previous, (earlier, earlier))
+                guard = self._run_disk_guard_tick(config)
+                result = guard["last_cleanup"]
+                self.assertFalse(clean.exists())
+                if limit in (1024, "one_short"):
+                    self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
+                    self.assertIn("archive_max_total_bytes", result["errors"][0])
+                    self.assertEqual((dirty / name).read_bytes(), b"local")
+                    self.assertEqual(subprocess.check_output(["git", "show", ":big"], cwd=dirty), big)
+                    self.assertEqual(list(previous.parent.iterdir()), [previous])
+                else:
+                    self.assertEqual((result["failed"], result["removed"], result["archived"]), (0, 2, 1), result)
+                    self.assertFalse(dirty.exists())
+                    archive, = set(previous.parent.iterdir()) - {previous}
+                    self.assertEqual((archive / "files" / name).read_bytes(), b"local")
+                    _git(tmp / "repo", "apply", "--index", str(archive / "git-diff-cached.patch"))
+                    self.assertEqual((tmp / "repo" / "big").read_bytes(), big)
+                if limit == "exact":
+                    self.assertEqual(guard["last_archive_prune"]["removed"], 1)
+                    self.assertFalse(previous.exists())
+                else:
+                    self.assertNotIn("last_archive_prune", guard)
+                    self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
     def test_untracked_file_created_during_copy_prevents_removal(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
