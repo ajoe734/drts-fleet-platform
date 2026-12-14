@@ -401,7 +401,7 @@ export function isRebook(p: VoiceProposalRecord) {
   return (
     ((p.effect === "create_booking" || p.effect === "cancel_booking") &&
       isReplacementTask(p.taskRef)) ||
-    p.payload.rebook !== undefined ||
+    p.payload?.rebook !== undefined ||
     p.readbackVersion === rebookReadbackVersion ||
     p.proposalRef.startsWith("prop_new_rebook_") ||
     p.proposalRef.startsWith("prop_cancel_rebook_")
@@ -420,7 +420,7 @@ export async function verifiedBinding(
   request: RebookRequest,
   tx?: VoiceQueryExecutor,
 ): Promise<RebookBinding | null> {
-  const b = p.payload.rebook as RebookBinding | undefined;
+  const b = p.payload?.rebook as RebookBinding | undefined;
   const isCreate = p.effect === "create_booking";
   if (!request.attemptRef) return null;
   const refs = rebookRefs(request.attemptRef);

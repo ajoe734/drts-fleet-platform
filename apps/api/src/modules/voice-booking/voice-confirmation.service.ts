@@ -1127,7 +1127,7 @@ export class VoiceConfirmationService {
           );
         if (recoveredReceipt && input.onConfirmed) {
           if (isRebook(proposal)) {
-            const binding = proposal.payload.rebook as
+            const binding = proposal.payload?.rebook as
               | RebookBinding
               | undefined;
             if (

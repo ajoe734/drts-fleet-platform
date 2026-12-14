@@ -259,6 +259,8 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     "snapshot",
     "older answer",
     "stale readback",
+    "missing cancellation payload",
+    "missing replacement payload",
     "proposal version",
     "intent",
     "other call",
@@ -286,6 +288,12 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
         break;
       case "stale readback":
         h.proposals.get(oldRef)!.authoritativeReadback = "取消這張訂單嗎？";
+        break;
+      case "missing cancellation payload":
+        Reflect.deleteProperty(h.proposals.get(oldRef)!, "payload");
+        break;
+      case "missing replacement payload":
+        Reflect.deleteProperty(next, "payload");
         break;
       case "snapshot":
         slot.snapshot_hash = "wrong";

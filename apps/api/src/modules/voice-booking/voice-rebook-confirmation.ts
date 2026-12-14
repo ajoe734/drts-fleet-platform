@@ -201,12 +201,15 @@ export async function canConfirmRebookStep(
   active?: VoiceConfirmationRecord,
 ) {
   const replacing = isRebook(proposal);
+  // A legacy summary may omit the payload. A replacement always needs it,
+  // including when only the task, readback or proposal reference identifies it.
+  if (replacing && !proposal.payload?.rebook) return false;
   // Unbound summaries cannot target an order. The domain effect also
   // requires a concrete bookingRef before it can read or cancel anything.
   if (
     !replacing &&
     (proposal.effect !== "cancel_booking" ||
-      typeof proposal.payload.bookingRef !== "string")
+      typeof proposal.payload?.bookingRef !== "string")
   )
     return true;
   const sid = session.voiceSessionId;
