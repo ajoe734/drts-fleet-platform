@@ -892,10 +892,6 @@ export class VoiceHandoffService {
       );
     }
 
-    // Invalidate any unaccepted confirmation slot before entering waiting mode
-    await this.sessionRepository.invalidateActiveConfirmationForSession(
-      session.voiceSessionId,
-    );
     const updatedSession = await this.sessionRepository.casUpdateSessionControl(
       session.voiceSessionId,
       session.sessionVersion,
@@ -905,6 +901,7 @@ export class VoiceHandoffService {
         controlOwner: "ai",
         confirmationState: "invalidated",
         activeConfirmationId: null,
+        invalidateConfirmationsForHandoffWait: true,
       },
     );
     if (!updatedSession) {

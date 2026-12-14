@@ -271,6 +271,7 @@ function createFakeVoiceDb() {
   const crmCalls = new Map<string, Record<string, unknown>>();
   const sessions = new Map<string, FakeSessionRow>();
   const ledger = new Map<string, FakeLedgerRow>();
+  const scopedFlags = new Map<string, boolean>();
   const legs = new Map<
     string,
     {
@@ -301,13 +302,26 @@ function createFakeVoiceDb() {
     }
 
     // Existing admission cases explicitly use an authorized shared no-stop
-    // fixture. Stop/failure/cross-replica cases live in uv-pbx-004's suite.
+    // fixture. Supports independent global (`voice.admissionStopped`) and
+    // scoped brand/line (`voice.killSwitch.*`) FOR SHARE queries.
     if (
       text.startsWith("SELECT") &&
       text.includes("FROM admin.feature_flags")
     ) {
-      expect(values).toEqual(["voice.admissionStopped"]);
       expect(text).toContain("tenant_id IS NULL FOR SHARE");
+      if (text.includes("flag_key = ANY($1::text[])")) {
+        expect(values).toHaveLength(1);
+        expect(Array.isArray(values[0])).toBe(true);
+        const keys = values[0] as string[];
+        for (const key of keys) {
+          expect(key.startsWith("voice.killSwitch.")).toBe(true);
+        }
+        const rows = keys
+          .filter((key) => scopedFlags.has(key))
+          .map((key) => ({ flag_key: key, enabled: scopedFlags.get(key)! }));
+        return { rows, rowCount: rows.length };
+      }
+      expect(values).toEqual(["voice.admissionStopped"]);
       return { rows: [{ enabled: false }], rowCount: 1 };
     }
 
@@ -463,7 +477,15 @@ function createFakeVoiceDb() {
     throw new Error(`createFakeVoiceDb: unhandled SQL: ${text}`);
   };
 
-  return { query, routeProfiles, crmCalls, sessions, ledger, legs };
+  return {
+    query,
+    routeProfiles,
+    crmCalls,
+    sessions,
+    ledger,
+    legs,
+    scopedFlags,
+  };
 }
 
 type FakeVoiceDb = ReturnType<typeof createFakeVoiceDb>;
@@ -602,6 +624,42 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     );
     expect(capabilityClaims.leaseEpoch).toBe(0);
     expect(capabilityClaims.scopes).toContain("session_execute");
+  });
+
+  it("enforces independent scoped brand/line kill-switch deny, revocation, and re-allow with FOR SHARE reads", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    repository.db.scopedFlags.set("voice.killSwitch.brand.brand-1", true);
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-scoped-denied",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_STOPPED" });
+    expect(repository.db.sessions.size).toBe(0);
+
+    repository.db.scopedFlags.set("voice.killSwitch.brand.brand-1", false);
+    const admitted = await service.admitCall(
+      systemIdentity("ari-controller-1"),
+      {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-scoped-restored",
+      },
+    );
+    expect(admitted.sessionId).toBeTruthy();
+    expect(admitted.brandId).toBe("brand-1");
   });
 
   it("fails closed on an unbound DID (fake/unknown DID) -- never mints a token", async () => {
@@ -2891,11 +2949,20 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const sockets: FakePbxWebSocket[] = [];
     const handled = vi.fn();
     const errors = vi.fn();
-    const client = new AriEventStreamClient(config, fakePbxWebSocketFactory(sockets), handled, errors);
-    const valid = { data: JSON.stringify({
-      type: "StasisStart", application: config.appName, args: ["fixture-did"],
-      channel: { id: "fixture-channel", name: "PJSIP/carrier-trunk-fixture" },
-    }) };
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      handled,
+      errors,
+    );
+    const valid = {
+      data: JSON.stringify({
+        type: "StasisStart",
+        application: config.appName,
+        args: ["fixture-did"],
+        channel: { id: "fixture-channel", name: "PJSIP/carrier-trunk-fixture" },
+      }),
+    };
     try {
       client.connect();
       const stale = sockets[0]!;
@@ -2906,7 +2973,9 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
       expect(handled).toHaveBeenCalledOnce();
       stale.fire("error", { data: "fixture-sensitive" });
       expect(stale.closed).toBe(true);
-      expect(errors).toHaveBeenCalledExactlyOnceWith(new Error("ARI event stream connection error"));
+      expect(errors).toHaveBeenCalledExactlyOnceWith(
+        new Error("ARI event stream connection error"),
+      );
       stale.fire("open", {});
       stale.fire("message", valid);
       expect(client.connected).toBe(false);
@@ -3012,7 +3081,10 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
           type: "StasisStart",
           application: config.appName,
           args: ["fixture-did"],
-          channel: { id: "chan-reconnected", name: "PJSIP/carrier-trunk-reconnected" },
+          channel: {
+            id: "chan-reconnected",
+            name: "PJSIP/carrier-trunk-reconnected",
+          },
         }),
       });
       expect(received).toHaveLength(1);

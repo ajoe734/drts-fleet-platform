@@ -1,10 +1,7 @@
-import { notFound, redirect } from "next/navigation";
-import { PartnerBookingReferenceFunnel } from "@drts/ui-web/partner-booking";
-import {
-  PartnerAuthorityError,
-  getPartnerRouteContext,
-} from "@/lib/api-client";
+import Link from "next/link";
 import { getServerLocale } from "@/lib/server-locale";
+import { t } from "@/lib/translations";
+import { loadPublicBookingEntry } from "../public-entry";
 
 type PageProps = {
   params: Promise<{ tenantSlug: string }>;
@@ -13,27 +10,48 @@ type PageProps = {
 export default async function PartnerHelpPage({ params }: PageProps) {
   const { tenantSlug } = await params;
   const locale = await getServerLocale();
-  try {
-    const { brand } = await getPartnerRouteContext(tenantSlug, {
-      allowMissing: true,
-    });
-    return (
-      <PartnerBookingReferenceFunnel
-        brand={brand}
-        activeScreen="help"
-        basePath={`/${tenantSlug}`}
-        locale={locale}
-      />
-    );
-  } catch (error) {
-    if (error instanceof PartnerAuthorityError) {
-      if (error.code === "PARTNER_ENTRY_NOT_FOUND") {
-        notFound();
-      }
-      if (error.code === "PARTNER_ENTRY_INACTIVE") {
-        redirect(`/${tenantSlug}/inactive`);
-      }
-    }
-    throw error;
+  const entry = await loadPublicBookingEntry(tenantSlug);
+  if (!entry) {
+    return <p role="status">{t("public.unavailable", undefined, locale)}</p>;
   }
+
+  const { supportPhone, supportEmail } = entry;
+  const dialNumber = supportPhone?.replace(/[\s().-]/g, "") ?? "";
+  const mailAddress = supportEmail
+    ? encodeURIComponent(supportEmail).replace("%40", "@")
+    : "";
+
+  return (
+    <section className="grid gap-5">
+      <header className="grid gap-2">
+        <h1 className="text-2xl font-semibold">
+          {t("public.help", undefined, locale)}
+        </h1>
+        <p className="text-[color:var(--pbk-muted)]">{entry.displayName}</p>
+      </header>
+      {supportPhone || supportEmail ? (
+        <address className="grid gap-2 not-italic">
+          {supportPhone ? (
+            /^\+?\d+$/.test(dialNumber) ? (
+              <a className="w-fit underline" href={`tel:${dialNumber}`}>
+                {supportPhone}
+              </a>
+            ) : (
+              <span>{supportPhone}</span>
+            )
+          ) : null}
+          {supportEmail ? (
+            <a className="w-fit underline" href={`mailto:${mailAddress}`}>
+              {supportEmail}
+            </a>
+          ) : null}
+        </address>
+      ) : (
+        <p>{t("public.helpNoContact", undefined, locale)}</p>
+      )}
+      <Link className="w-fit underline" href={entry.tenantPath}>
+        {t("public.home", undefined, locale)}
+      </Link>
+    </section>
+  );
 }

@@ -1259,6 +1259,59 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["workflowRuns"][1] = self.run_record(2)
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
 
+    def test_failure_never_borrows_a_sibling_url(self):
+        observation = dict(state="OPEN", number=1916, headRefOid=self.HEAD, headRefName=self.BRANCH,
+                           workflowRuns=[self.run_record(1)], statusCheckRollup=[self.check(1, "lint")])
+        for conclusion in ("FAILURE", "CANCELLED"):
+            observation["statusCheckRollup"][1:] = [
+                self.check(2, "integration", workflowName="integration", conclusion=conclusion, detailsUrl=None)]
+            with self.subTest(conclusion=conclusion):
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+        observation["statusCheckRollup"].pop()
+        observation["workflowRuns"].append(self.run_record(2, workflow_id=8, conclusion="failure", html_url=None))
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+        observation["workflowRuns"][1]["html_url"] = self.run_record(1)["html_url"]
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+        observation["workflowRuns"][1]["html_url"] = self.run_record(2)["html_url"]
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", self.run_record(2)["html_url"]))
+        observation["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+
+    def test_green_sibling_workflow_cannot_replace_missing_failed_workflow(self):
+        url = "https://github.com/example/repo/pull/1916"
+        handoff = dict(owner="Codex", reviewer="Codex2", candidate_sha=self.HEAD,
+                       candidate_branch=self.BRANCH, candidate_generation="first")
+        task = dict(handoff, id="T", status="in_progress", candidate_review_handoff=handoff,
+                    reviewed_sha=self.HEAD, ci_status="failure", ci_sha=self.HEAD, pr_url=url,
+                    ci_run_url=self.check(1, "integration")["detailsUrl"])
+        observation = dict(state="OPEN", number=1916, url=url, isDraft=False,
+                           headRefOid=self.HEAD, headRefName=self.BRANCH,
+                           statusCheckRollup=[self.check(3, "lint")],
+                           workflowRuns=[self.run_record(3, workflow_id=8)])
+
+        def poll():
+            with mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation), \
+                    mock.patch.object(github_bus, "run_ai_status") as write:
+                github_bus.reconcile_candidate_lifecycle(
+                    {}, {}, {"tasks": [task]}, "example/repo", runtime_state={"workers": {}})
+            return write
+
+        poll().assert_not_called()
+        # An old board could have borrowed the link of an always-green sibling.
+        # Even a newer replacement of that sibling proves nothing about failure.
+        observation["workflowRuns"].append(self.run_record(1, workflow_id=8, run_attempt=1))
+        poll().assert_not_called()
+        observation["workflowRuns"].pop()
+        observation["workflowRuns"].append(self.run_record(1, conclusion="failure"))
+        poll().assert_not_called()
+        # A newer successful run in the same workflow context is valid.
+        replacement = self.check(2, "integration")
+        observation["workflowRuns"].append(self.run_record(2))
+        observation["statusCheckRollup"].append(replacement)
+        write = poll()
+        write.assert_called_once()
+        self.assertEqual(write.call_args.kwargs["extra_env"]["CI_RUN_URL"], replacement["detailsUrl"])
+
     def test_new_workflow_must_finish_even_when_all_visible_jobs_passed(self):
         observation = self.observation()
         observation["statusCheckRollup"] = [self.check(2, "Change scope")]

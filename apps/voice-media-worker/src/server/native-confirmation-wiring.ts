@@ -35,6 +35,7 @@ export type NativeConfirmationReadbackAudioPlayer = (
     result: VoiceToolExecutionResult;
   },
   signal: AbortSignal,
+  onTransmitted?: (frame: Uint8Array) => void,
 ) => Promise<boolean>;
 
 export interface NativeToolCallExecutorOptions {
@@ -103,7 +104,13 @@ export function createNativeToolCallExecutor(
       };
     }
 
+    const requireCurrentConnection = () => {
+      signal.throwIfAborted();
+      if (meta?.isConnectionCurrent?.() === false)
+        throw new Error("Provider connection changed during tool admission.");
+    };
     const { session } = await voiceApiClient.getSession(sessionId, signal);
+    requireCurrentConnection();
     const scopes: VoiceCapabilityScope[] = [
       "session_execute",
       scopeForVoiceTool(toolCall.name),
@@ -118,28 +125,80 @@ export function createNativeToolCallExecutor(
       },
       signal,
     );
-    return voiceApiClient.executeToolCall(
-      sessionId,
-      capability.token,
-      {
-        toolCall,
-        trustedContext: buildTrustedExecutionContext({
-          voiceSessionId: session.voiceSessionId,
-          resourceScopeId: session.resourceScopeId,
-          routeProfileVersion: session.routeProfileVersion,
-          leaseEpoch: session.leaseEpoch,
-          sessionVersion: session.sessionVersion,
-          inputEpoch: session.inputEpoch ?? 0,
-          lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
-          sourceUtteranceRefs: meta?.sourceUtteranceRefs
-            ? [...meta.sourceUtteranceRefs]
-            : [],
-          providerConnectionGeneration: meta?.playbackGeneration ?? 1,
-          providerCallId: callId,
-        }),
-      },
-      signal,
+    requireCurrentConnection();
+    // Zero marks an unknown transport generation. Playback has its own fence.
+    const generation = meta?.providerConnectionGeneration ?? 0;
+    const hasGeneration = Number.isSafeInteger(generation) && generation > 0;
+    // A new onset or ownership change during either await invalidates the
+    // queued decision. Let the API reject the unproven call without consuming.
+    const evidence =
+      meta?.isConfirmationCurrent?.(session.leaseEpoch) &&
+      !meta?.confirmationSignal?.aborted
+        ? meta.confirmationUtterance
+        : undefined;
+    // A checked single-input confirmation keeps its own request binding,
+    // including Gemini's isolated decision on a separate socket.
+    const providerResponseId =
+      evidence?.providerResponseId ??
+      (hasGeneration ? meta?.providerResponseId : undefined);
+    const confirmingWithEvidence = Boolean(
+      evidence && meta?.confirmationSignal,
     );
+    const executeSignal = confirmingWithEvidence
+      ? AbortSignal.any([signal, meta!.confirmationSignal!])
+      : signal;
+    try {
+      return await voiceApiClient.executeToolCall(
+        sessionId,
+        capability.token,
+        {
+          toolCall,
+          trustedContext: buildTrustedExecutionContext({
+            voiceSessionId: session.voiceSessionId,
+            resourceScopeId: session.resourceScopeId,
+            routeProfileVersion: session.routeProfileVersion,
+            leaseEpoch: session.leaseEpoch,
+            sessionVersion: session.sessionVersion,
+            inputEpoch: session.inputEpoch ?? 0,
+            lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
+            sourceUtteranceRefs:
+              meta?.confirmationUtterance && !evidence
+                ? []
+                : [...(meta?.sourceUtteranceRefs ?? [])],
+            confirmationUtterance: evidence,
+            ...(providerResponseId ? { providerResponseId } : {}),
+            providerConnectionGeneration: hasGeneration ? generation : 0,
+            providerCallId: callId,
+          }),
+        },
+        executeSignal,
+      );
+    } catch (err) {
+      if (
+        confirmingWithEvidence &&
+        meta?.confirmationSignal?.aborted &&
+        !signal.aborted
+      ) {
+        return {
+          tool: toolCall.name,
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+          error_message:
+            "Confirmation decision was superseded while in flight; reconcile operation status via get_operation_status instead of assuming rollback.",
+          retryable: true,
+          suggested_next_actions: ["get_operation_status"],
+          data: {
+            ...(toolCall.name === "respond_to_confirmation"
+              ? { proposal_ref: toolCall.args.proposal_ref }
+              : {}),
+            status: "unknown",
+            recovery_required: true,
+          },
+          correlation_ref: callId,
+        };
+      }
+      throw err;
+    }
   };
 }
 
@@ -175,6 +234,7 @@ export function createNativeConfirmationReadbackPlayer(options: {
         result,
       },
       signal,
+      meta?.onReadbackFrameTransmitted,
     );
     if (!played || signal.aborted) return false;
 
@@ -205,7 +265,16 @@ export function createNativeConfirmationReadbackPlayer(options: {
       },
       signal,
     );
-    return Boolean(ack.armed);
+    if (
+      signal.aborted ||
+      ack.armed !== true ||
+      ack.confirmationId !== confirmationId ||
+      ack.playbackSequence !== (meta?.playbackSequence ?? 1) ||
+      ack.playbackGeneration !== (meta?.playbackGeneration ?? 1)
+    )
+      return false;
+    meta?.onArmed?.(session.leaseEpoch);
+    return true;
   };
 }
 
@@ -214,6 +283,7 @@ async function sendCarrierFrame(
   sessionId: string,
   frame: Uint8Array,
   signal: AbortSignal,
+  onTransmitted?: (frame: Uint8Array) => void,
 ): Promise<boolean> {
   if (signal.aborted) return false;
   return await new Promise<boolean>((resolve) => {
@@ -222,7 +292,17 @@ async function sendCarrierFrame(
       if (settled) return;
       settled = true;
       signal.removeEventListener("abort", onAbort);
-      resolve(ok);
+      // A synchronous callback and a non-queued return may both signal
+      // success. Record this carrier frame once, never on XOFF or discard.
+      if (ok && !signal.aborted) {
+        try {
+          onTransmitted?.(frame);
+        } catch {
+          resolve(false);
+          return;
+        }
+      }
+      resolve(ok && !signal.aborted);
     };
     const onAbort = () => finish(false);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -287,7 +367,7 @@ export function createPbxConfirmationReadbackAudioPlayer(
     >,
   renderWav: NativeBookingWavRenderer,
 ): NativeConfirmationReadbackAudioPlayer {
-  return async ({ sessionId, text }, signal) => {
+  return async ({ sessionId, text }, signal, onTransmitted) => {
     if (!text.trim() || signal.aborted) return false;
     const wav = await renderWav({ sessionId, text }, signal);
     if (signal.aborted) return false;
@@ -304,7 +384,13 @@ export function createPbxConfirmationReadbackAudioPlayer(
     }
 
     for (const frame of frames) {
-      const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);
+      const sent = await sendCarrierFrame(
+        pbxGateway,
+        sessionId,
+        frame,
+        signal,
+        onTransmitted,
+      );
       if (!sent) return false;
     }
 
@@ -401,7 +487,7 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
   const sampleRateHz = options?.sampleRateHz ?? DEFAULT_MULAW_SAMPLE_RATE_HZ;
   const maxBytes = Math.floor((sampleRateHz * maxAudioMs) / 1_000);
 
-  return async ({ sessionId, confirmationId, text }, signal) => {
+  return async ({ sessionId, confirmationId, text }, signal, onTransmitted) => {
     const trimmed = text.trim();
     if (!trimmed || signal.aborted) return false;
 
@@ -558,7 +644,13 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
     }
 
     for (const frame of frames) {
-      const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);
+      const sent = await sendCarrierFrame(
+        pbxGateway,
+        sessionId,
+        frame,
+        signal,
+        onTransmitted,
+      );
       if (!sent) return false;
     }
 

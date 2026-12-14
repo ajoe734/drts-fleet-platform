@@ -1,3 +1,5 @@
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 /**
  * NON-GATING SIMULATION / REPLAY PRE-CHECK (`evidence_class: D1_replay_non_gating`)
  *
@@ -32,6 +34,7 @@ import {
   VoiceConfirmationService,
   createVoiceConfirmationPort,
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import {
@@ -203,7 +206,6 @@ function makeStatefulDomainStack(options?: {
   refundEligibility?: "eligible_auto" | "manual_review_required" | "ineligible";
   refundMaxAutoMinor?: number;
   refundEligibleMinor?: number;
-  callbacksOverride?: Record<string, unknown>;
 }) {
   let sessionRow: VoiceSessionRecord = {
     voiceSessionId: SID,
@@ -247,11 +249,17 @@ function makeStatefulDomainStack(options?: {
     [
       "loc_pickup_taipei_station",
       {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_1",
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
         address: {
           address: "台北車站東三門",
           normalizedAddress: "台北市中正區北平西路3號東三門",
           lat: 25.0478,
           lng: 121.5191,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
@@ -260,11 +268,17 @@ function makeStatefulDomainStack(options?: {
     [
       "loc_dropoff_city_hall",
       {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_2",
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
         address: {
           address: "台北市信義區市府路1號",
           normalizedAddress: "台北市信義區市府路1號",
           lat: 25.0375,
           lng: 121.5637,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
@@ -322,6 +336,7 @@ function makeStatefulDomainStack(options?: {
         );
         if (!hit) return { rows: [], rowCount: 0 };
         hit.state = "awaiting_answer";
+        hit.evidence = { armedAtInputEpoch: sessionRow.inputEpoch };
         hit.armedAfterPlaybackSeq = Number(params[2]);
         hit.playbackGeneration = Number(params[3]);
         return { rows: [{ confirmation_id: hit.confirmationId }], rowCount: 1 };
@@ -366,6 +381,15 @@ function makeStatefulDomainStack(options?: {
     findSessionById: vi.fn(async (id: string) =>
       id === sessionRow.voiceSessionId ? { ...sessionRow } : null,
     ),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: SCOPE_ID,
+      status: "active",
+      version: 1,
+      runtimeMapping: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      },
+    })),
     findIntentById: vi.fn(async (intentId: string) => {
       for (const i of intents.values()) {
         if (i.intentId === intentId) return i;
@@ -398,17 +422,18 @@ function makeStatefulDomainStack(options?: {
       }
       return proposals.get(ref)!;
     }),
-    findProposalByRef: vi.fn(
-      async (ref: string) => proposals.get(ref) ?? null,
-    ),
+    findProposalByRef: vi.fn(async (ref: string) => proposals.get(ref) ?? null),
     findActiveProposal: vi.fn(async (sid: string, ref: string) => {
       const p = proposals.get(ref);
       if (
         p &&
         p.voiceSessionId === sid &&
-        ["prepared", "presenting", "awaiting_confirmation", "confirmed"].includes(
-          String(p.status),
-        )
+        [
+          "prepared",
+          "presenting",
+          "awaiting_confirmation",
+          "confirmed",
+        ].includes(String(p.status))
       ) {
         return p;
       }
@@ -527,7 +552,10 @@ function makeStatefulDomainStack(options?: {
       ) => {
         const cur = orders.get(id)!;
         const { order } = mutator(cur, cur.aggregateVersion ?? 1);
-        const next = { ...order, aggregateVersion: (cur.aggregateVersion ?? 1) + 1 };
+        const next = {
+          ...order,
+          aggregateVersion: (cur.aggregateVersion ?? 1) + 1,
+        };
         orders.set(id, next);
         return next;
       },
@@ -584,8 +612,10 @@ function makeStatefulDomainStack(options?: {
       } as never,
       contacts: {} as never,
       repository: repository as unknown as VoiceBookingRepository,
-      drafts: {
-        areas: {
+      drafts: new VoiceBookingDraftService(
+        repository as never,
+        { resolve: vi.fn() } as never,
+        {
           evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
             decision: "serviceable" as const,
             serviceProductType: cmd.serviceProductType,
@@ -612,16 +642,27 @@ function makeStatefulDomainStack(options?: {
                 reasonMessages: [],
               },
             ],
+            serviceAreaCodes: ["taipei-metro"],
+            geometryVersionRefs: ["runtime-scope-default"],
             reasonCodes: [],
             reasonMessages: [],
-            policyVersions: {},
-            geometryVersionRefs: {},
-            serviceable: true,
           })),
-        },
-      } as never,
+        } as never,
+        {
+          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
+          getRuntimeServiceProductByType: vi.fn((type: string) => ({
+            active: true,
+            timing: type === "taxi_reservation" ? "reservation" : "realtime",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+          assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+        } as never,
+      ),
       confirmation: confirmationService,
       credential: "test-cred",
+      commands: { enqueue: vi.fn(async () => undefined) } as never,
     },
     undefined,
     undefined,
@@ -630,9 +671,6 @@ function makeStatefulDomainStack(options?: {
       complaints,
       paymentRefund,
       handoffService,
-      ...(options?.callbacksOverride
-        ? { callbacks: options.callbacksOverride as never }
-        : {}),
     },
   );
 
@@ -648,11 +686,15 @@ function makeStatefulDomainStack(options?: {
     events,
     paymentRefund,
     getSession: () => sessionRow,
-    ctx: (executionRef: string, overrides?: Partial<TrustedExecutionContext>) => ({
+    ctx: (
+      executionRef: string,
+      overrides?: Partial<TrustedExecutionContext>,
+    ) => ({
       claims: makeClaims({ leaseEpoch: sessionRow.leaseEpoch }),
       trustedContext: makeTrustedCtx(executionRef, {
         leaseEpoch: sessionRow.leaseEpoch,
         sessionVersion: sessionRow.sessionVersion,
+        inputEpoch: sessionRow.inputEpoch,
         ...overrides,
       }),
       authorizedOrderIds: [...orders.keys()],
@@ -770,7 +812,10 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       isTerminated: () => false,
     };
 
-    const readbackDoneCalls: Array<{ confirmationId: string; playbackSequence: number }> = [];
+    const readbackDoneCalls: Array<{
+      confirmationId: string;
+      playbackSequence: number;
+    }> = [];
     const fakeWorkerClient = {
       getSession: vi.fn(async () => ({
         session: {
@@ -784,28 +829,45 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
         },
       })),
       issueCapability: vi.fn(async () => makeFakeCapability("cap-1", SID, 1)),
-      executeToolCall: vi.fn(async (_sid: string, _tok: string, body: { toolCall: Parameters<typeof h.ports.executeToolCall>[0]; trustedContext: TrustedExecutionContext }) =>
-        h.ports.executeToolCall(
-          body.toolCall,
-          h.ctx(body.trustedContext.executionRef, {
-            sourceUtteranceRefs: body.trustedContext.sourceUtteranceRefs,
-          }),
-        ),
+      executeToolCall: vi.fn(
+        async (
+          _sid: string,
+          _tok: string,
+          body: {
+            toolCall: Parameters<typeof h.ports.executeToolCall>[0];
+            trustedContext: TrustedExecutionContext;
+          },
+        ) =>
+          h.ports.executeToolCall(
+            body.toolCall,
+            h.ctx(body.trustedContext.executionRef, {
+              sourceUtteranceRefs: body.trustedContext.sourceUtteranceRefs,
+            }),
+          ),
       ),
-      markConfirmationReadbackCompleted: vi.fn(async (_sid: string, cid: string, _tok: string, body: { playbackSequence: number; playbackGeneration: number }) => {
-        readbackDoneCalls.push({
-          confirmationId: cid,
-          playbackSequence: body.playbackSequence,
-        });
-        await h.confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: SID,
-          confirmationId: cid,
-          playbackSequence: body.playbackSequence,
-          playbackGeneration: body.playbackGeneration,
-        });
-        return { confirmationId: cid, armed: true };
-      }),
-    } as unknown as Parameters<typeof createNativeConfirmationReadbackPlayer>[0]["voiceApiClient"];
+      markConfirmationReadbackCompleted: vi.fn(
+        async (
+          _sid: string,
+          cid: string,
+          _tok: string,
+          body: { playbackSequence: number; playbackGeneration: number },
+        ) => {
+          readbackDoneCalls.push({
+            confirmationId: cid,
+            playbackSequence: body.playbackSequence,
+          });
+          await h.confirmationService.markProposalReadbackCompleted({
+            voiceSessionId: SID,
+            confirmationId: cid,
+            playbackSequence: body.playbackSequence,
+            playbackGeneration: body.playbackGeneration,
+          });
+          return { confirmationId: cid, armed: true };
+        },
+      ),
+    } as unknown as Parameters<
+      typeof createNativeConfirmationReadbackPlayer
+    >[0]["voiceApiClient"];
 
     const execTool = createNativeToolCallExecutor(fakeWorkerClient);
     const playConfReadback = createNativeConfirmationReadbackPlayer({
@@ -829,20 +891,19 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     });
 
     // Emit completed readback trigger directly through ConfirmationService markProposalReadbackCompleted + confirm via executor
-    const armed = await h.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: conf1,
-      playbackSequence: 1,
-      playbackGeneration: 1,
-    });
-    expect(armed).toBe(true);
-
+    const evidence1 = await captureR03CallerEvidence(SID, conf1, (meta) =>
+      h.confirmationService.markProposalReadbackCompleted({
+        voiceSessionId: SID,
+        confirmationId: conf1,
+        ...meta,
+      }),
+    );
     const execConfirm1 = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: prop1, decision: "confirm" },
       },
-      h.ctx("exec_j1_confirm_1", { sourceUtteranceRefs: ["utt-confirm-1"] }),
+      h.ctx("exec_j1_confirm_1", evidence1),
     );
     expect(execConfirm1.outcome).toBe("ok");
     const orderId1 = String(execConfirm1.data.booking_ref);
@@ -903,18 +964,22 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       { name: "present_confirmation", args: { proposal_ref: prop2b } },
       h.ctx("exec_j1_pres_2b"),
     );
-    await h.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: String(pres2b.data.confirmation_id),
-      playbackSequence: 2,
-      playbackGeneration: 1,
-    });
+    const evidence2 = await captureR03CallerEvidence(
+      SID,
+      String(pres2b.data.confirmation_id),
+      (meta) =>
+        h.confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: SID,
+          confirmationId: String(pres2b.data.confirmation_id),
+          ...meta,
+        }),
+    );
     const execConfirm2b = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: prop2b, decision: "confirm" },
       },
-      h.ctx("exec_j1_confirm_2b", { sourceUtteranceRefs: ["utt-confirm-2"] }),
+      h.ctx("exec_j1_confirm_2b", evidence2),
     );
     expect(execConfirm2b.outcome).toBe("ok");
     const orderId2 = String(execConfirm2b.data.booking_ref);
@@ -927,7 +992,10 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
   it("JOURNEYQA-PRECHECK-02: checks refund_access grant before evaluating eligibility (F11) and routes over-limit partial refund to manual review", async () => {
     const order = makeOrder("ord_refund_1");
     // Missing refund_access grant MUST block before calling evaluateVoiceRefundEligibility
-    const noGrant = makeStatefulDomainStack({ initialOrders: [order], grants: [] });
+    const noGrant = makeStatefulDomainStack({
+      initialOrders: [order],
+      grants: [],
+    });
     const blockedRefund = await noGrant.ports.executeToolCall(
       {
         name: "prepare_refund",
@@ -940,7 +1008,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     );
     expect(blockedRefund.outcome).toBe("rejected");
     expect(blockedRefund.error_code).toBe("IDENTITY_REQUIRED");
-    expect(noGrant.paymentRefund.evaluateVoiceRefundEligibility).not.toHaveBeenCalled();
+    expect(
+      noGrant.paymentRefund.evaluateVoiceRefundEligibility,
+    ).not.toHaveBeenCalled();
 
     // With valid grant but policy-restricted partial refund (ceiling 100 < 350): must escalate to submit_refund_review
     const overCeiling = makeStatefulDomainStack({
@@ -978,23 +1048,29 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       { name: "present_confirmation", args: { proposal_ref: reviewProp } },
       overCeiling.ctx("exec_j2_review_pres"),
     );
-    await overCeiling.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: String(reviewPres.data.confirmation_id),
-      playbackSequence: 1,
-      playbackGeneration: 1,
-    });
+    const reviewEvidence = await captureR03CallerEvidence(
+      SID,
+      String(reviewPres.data.confirmation_id),
+      (meta) =>
+        overCeiling.confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: SID,
+          confirmationId: String(reviewPres.data.confirmation_id),
+          ...meta,
+        }),
+    );
     const reviewConfirm = await overCeiling.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: reviewProp, decision: "confirm" },
       },
-      overCeiling.ctx("exec_j2_review_confirm"),
+      overCeiling.ctx("exec_j2_review_confirm", reviewEvidence),
     );
     expect(reviewConfirm.outcome).toBe("ok");
     expect(reviewConfirm.data.effect).toBe("submit_refund_review");
     expect(reviewConfirm.data.status).toBe("review_submitted");
-    expect(overCeiling.paymentRefund.executeVoicePolicyRefund).not.toHaveBeenCalled();
+    expect(
+      overCeiling.paymentRefund.executeVoicePolicyRefund,
+    ).not.toHaveBeenCalled();
   });
 
   it("JOURNEYQA-PRECHECK-03: blocks cross-account order read and mutation without binding/grant (VA-S02..S04)", async () => {
@@ -1060,12 +1136,13 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       },
       h.ctx("exec_t1_prep_blocked"),
     );
-    const directConfirmBlocked = await h.confirmationService.respondToProposalConfirmation({
-      voiceSessionId: SID,
-      proposalRef: String(prepBook.data.proposal_ref),
-      decision: "confirm",
-      trustedContext: makeTrustedCtx("exec_t1_direct"),
-    });
+    const directConfirmBlocked =
+      await h.confirmationService.respondToProposalConfirmation({
+        voiceSessionId: SID,
+        proposalRef: String(prepBook.data.proposal_ref),
+        decision: "confirm",
+        trustedContext: makeTrustedCtx("exec_t1_direct"),
+      });
     expect(directConfirmBlocked.ok).toBe(false);
     if (!directConfirmBlocked.ok) {
       expect(directConfirmBlocked.errorCode).toBe("HANDOFF_WAIT_ACTIVE");
@@ -1132,16 +1209,21 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       rebindCalls.push(update);
       return { ...initialReservation, ...update };
     });
-    gateway.prepareHumanHandoffMedia = vi.fn(async () => ({
-      relayConnectionId: "relay-1",
-      relayBridgeId: "relay-bridge-1",
-      ended: new AbortController().signal,
-    }) as never);
+    gateway.prepareHumanHandoffMedia = vi.fn(
+      async () =>
+        ({
+          relayConnectionId: "relay-1",
+          relayBridgeId: "relay-bridge-1",
+          ended: new AbortController().signal,
+        }) as never,
+    );
     gateway.completeReservedHumanHandoff = vi.fn(async () => ({
       sessionVersion: 6,
       leaseEpoch: 3,
     }));
-    gateway.activateHumanHandoffMedia = vi.fn(async () => ({ sessionVersion: 6 }));
+    gateway.activateHumanHandoffMedia = vi.fn(async () => ({
+      sessionVersion: 6,
+    }));
     gateway.discardHumanHandoffLeg = vi.fn(async () => undefined);
     gateway.collectHandoffCallbackConsent = vi.fn(async () => undefined);
 
@@ -1160,7 +1242,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
           inputEpoch: 1,
           lastAppliedControlSequence: 0,
         },
-      })) as unknown as Parameters<typeof attachPbxHandoffWorker>[1]["getSession"],
+      })) as unknown as Parameters<
+        typeof attachPbxHandoffWorker
+      >[1]["getSession"],
       issueCapability: vi.fn(async ({ leaseEpoch }) => {
         issuedEpochs.push(leaseEpoch);
         return makeFakeCapability(`cap-epoch-${leaseEpoch}`, SID, leaseEpoch);
@@ -1181,7 +1265,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
           handoffStatus: "connecting",
         },
       })),
-      reportPbxDialFailure: vi.fn(async () => ({ status: "unanswered" as const })),
+      reportPbxDialFailure: vi.fn(async () => ({
+        status: "unanswered" as const,
+      })),
       recordPbxMediaAck: vi.fn(async (_sid, hid) => {
         mediaAckCalls.push(hid);
         return { session: {}, handoff: {} };
@@ -1203,33 +1289,11 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
   });
 
   it("TELEPHONY-PRECHECK-02: schedule_callback replaces handoff_wait cleanly (F08) and mid-commit hangup preserves accepted receipt (VA-R09)", async () => {
-    const durableCreates: Array<Record<string, unknown>> = [];
-    const h = makeStatefulDomainStack({
-      grants: [
-        {
-          grantId: "g_cb_1",
-          grantRef: "g_cb_1",
-          voiceSessionId: SID,
-          purpose: "callback_contact",
-          contactRef: "contact_cb_1",
-          maskedDestination: "0912-***-678",
-          revokedAt: null,
-          expiresAt: new Date(Date.now() + 300_000).toISOString(),
-        },
-      ],
-      callbacksOverride: {
-        isDbBacked: () => true,
-        createCallbackDurable: vi.fn(async (input: Record<string, unknown>) => {
-          durableCreates.push(input);
-          return {
-            task: { taskId: "cb_task_t2" },
-            receipt: null,
-            replayed: false,
-          };
-        }),
-      },
+    const h = await createCallbackFixture({
+      claims: makeClaims(),
+      callId: CALL_ID,
     });
-
+    const durable = vi.spyOn(h.callbacks, "createCallbackDurable");
     const ho = await h.ports.executeToolCall(
       {
         name: "request_handoff",
@@ -1241,14 +1305,16 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       },
       h.ctx("exec_t2_ho"),
     );
+    expect(ho.outcome).toBe("ok");
     const hoRef = String(ho.data.handoff_ref);
-
+    expect(h.session.conversation_mode).toBe("handoff_wait");
     const prepCb = await h.ports.executeToolCall(
       {
         name: "prepare_callback",
         args: {
-          contact_ref: "contact_cb_1",
-          callback_window: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+          contact_ref: await h.verify(),
+          callback_window:
+            "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
           pending_goal: "預約明日車趟",
           replace_handoff_ref: hoRef,
         },
@@ -1262,22 +1328,31 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       { name: "present_confirmation", args: { proposal_ref: propCb } },
       h.ctx("exec_t2_pres_cb"),
     );
-    await h.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: String(presCb.data.confirmation_id),
-      playbackSequence: 1,
-      playbackGeneration: 1,
-    });
+    const callbackEvidence = await captureR03CallerEvidence(
+      SID,
+      String(presCb.data.confirmation_id),
+      (meta) =>
+        h.confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: SID,
+          confirmationId: String(presCb.data.confirmation_id),
+          ...meta,
+        }),
+    );
     const execCb = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: propCb, decision: "confirm" },
       },
-      h.ctx("exec_t2_confirm_cb"),
+      h.ctx("exec_t2_confirm_cb", callbackEvidence),
     );
     expect(execCb.outcome).toBe("ok");
-    expect(execCb.data.callback_ref).toBe("cb_task_t2");
-    expect(durableCreates[0]?.scheduledAt).toBe("2026-12-09T02:00:00.000Z");
+    expect(h.tasks).toHaveLength(1);
+    expect(execCb.data.callback_ref).toBe(h.tasks[0]!.task_id);
+    expect(durable.mock.calls[0]?.[0].scheduledAt).toBe(
+      "2026-12-09T02:00:00.000Z",
+    );
+    expect((await h.queue.getHandoffItem(hoRef))?.status).toBe("cancelled");
+    expect(h.session.conversation_mode).toBe("active");
 
     // VA-R09 mid-commit hangup receipt preservation via createVoiceConfirmationPort:
     const slotStore = new InMemoryVoiceConfirmationSlotStore();
@@ -1362,9 +1437,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       },
     );
     expect(commitRes.outcome).toBe("ok");
-    expect((commitRes.data.receipt as { resourceRef?: string })?.resourceRef).toBe(
-      "ord_r09_committed",
-    );
+    expect(
+      (commitRes.data.receipt as { resourceRef?: string })?.resourceRef,
+    ).toBe("ord_r09_committed");
 
     // Caller hangs up; later reject/replay does NOT roll back the committed order
     const postHangupReject = await confPort.respondToConfirmation(

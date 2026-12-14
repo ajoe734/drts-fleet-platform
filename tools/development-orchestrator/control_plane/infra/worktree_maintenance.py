@@ -320,8 +320,7 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
     paths: list[str] = []
     for args in commands:
         result = _git_capture(worktree, args, timeout=30.0)
-        if result.returncode != 0:
-            continue
+        result.check_returncode()
         for line in (result.stdout or "").splitlines():
             candidate = line.strip()
             if not candidate or candidate in seen:
@@ -332,7 +331,6 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
 
 
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
-    warnings: list[str] = []
     archive_root = _worktree_archive_root(settings)
     try:
         archive_root.mkdir(parents=True, exist_ok=True)
@@ -347,6 +345,22 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     except OSError as exc:
         return None, [f"archive directory unavailable: {exc}"]
 
+    # Only this attempt's directory belongs to us. A failed retry must not
+    # consume the retention budget of earlier, recoverable archives.
+    complete = False
+    try:
+        warnings = _write_worktree_archive(worktree, archive_dir, settings)
+        if warnings:
+            return None, warnings
+        complete = True
+        return archive_dir, warnings
+    finally:
+        if not complete:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+
+
+def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[str, Any]) -> list[str]:
+    warnings: list[str] = []
     snapshots = (
         (["status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
         (["diff", "--binary", "--full-index"], "git-diff.patch"),
@@ -354,13 +368,17 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         (["ls-files", "--others", "--exclude-standard"], "untracked.txt"),
     )
     for args, filename in snapshots:
-        result = _git_capture(worktree, args, timeout=60.0)
+        # A Git text hunk may contain arbitrary bytes and CRLF. Route the
+        # subprocess directly to disk, without buffering a tree-sized patch.
         try:
-            (archive_dir / filename).write_text(result.stdout or result.stderr or "", encoding="utf-8")
-        except OSError as exc:
-            warnings.append(f"{filename}: {exc}")
-        if result.returncode != 0:
-            warnings.append(f"{' '.join(args)} exited {result.returncode}")
+            with (archive_dir / filename).open("xb") as snapshot:
+                subprocess.run(
+                    ["git", *args], cwd=worktree, stdout=snapshot, stderr=subprocess.DEVNULL,
+                    timeout=60.0, check=True,
+                )
+                os.fsync(snapshot.fileno())
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [f"{filename}: {exc}"]
 
     max_files = max(0, int(settings.get("max_copied_files_per_archive", 200)))
     max_file_bytes = max(0, int(settings.get("max_copied_file_bytes", 2 * 1024 * 1024)))
@@ -385,7 +403,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             try:
                 target = os.readlink(source)
             except OSError as exc:
-                target = f"<unreadable: {exc}>"
+                return [f"readlink {rel_path}: {exc}"]
             manifest["copied_files"].append({"path": rel_path, "kind": "symlink", "target": target})
             copied_entries += 1
             continue
@@ -405,8 +423,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         try:
             size = source.stat().st_size
         except OSError as exc:
-            manifest["skipped_files"].append({"path": rel_path, "reason": f"stat_failed: {exc}"})
-            continue
+            return [f"stat {rel_path}: {exc}"]
         if max_file_bytes and size > max_file_bytes:
             manifest["skipped_files"].append({"path": rel_path, "reason": f"file_too_large:{size}"})
             continue
@@ -418,8 +435,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
         except OSError as exc:
-            manifest["skipped_files"].append({"path": rel_path, "reason": f"copy_failed: {exc}"})
-            continue
+            return [f"copy {rel_path}: {exc}"]
         manifest["copied_files"].append({"path": rel_path, "kind": "file", "size": size})
         copied_entries += 1
         copied_bytes += size
@@ -431,8 +447,8 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             encoding="utf-8",
         )
     except OSError as exc:
-        warnings.append(f"manifest.json: {exc}")
-    return archive_dir, warnings
+        return [f"manifest.json: {exc}"]
+    return warnings
 
 
 def _cleanup_registered_worktree(
@@ -440,16 +456,25 @@ def _cleanup_registered_worktree(
     worktree: Path,
     settings: dict[str, Any],
 ) -> dict[str, Any]:
-    status = _git_capture(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
+    try:
+        status = _git_capture(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return {"removed": False, "archived": None, "warning": None, "error": str(exc)[:240]}
     if status.returncode != 0:
         message = (status.stderr or status.stdout or "").strip().replace("\n", " | ")
         return {"removed": False, "archived": None, "warning": None, "error": message[:240]}
 
     dirty = bool((status.stdout or "").strip())
     archive_dir: Path | None = None
-    warnings: list[str] = []
     if dirty and bool(settings.get("archive_dirty_worktrees", True)):
-        archive_dir, warnings = _archive_dirty_worktree(worktree, settings)
+        try:
+            archive_dir, warnings = _archive_dirty_worktree(worktree, settings)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            archive_dir, warnings = None, [str(exc)]
+        if archive_dir is None or warnings:
+            # No removal, even with force enabled. Other worktrees can still be checked.
+            message = " | ".join(warnings[:2]) or "incomplete archive"
+            return {"removed": False, "archived": None, "warning": None, "error": f"archive: {message}"[:240]}
 
     command = ["worktree", "remove"]
     force_remove = bool(
@@ -462,8 +487,6 @@ def _cleanup_registered_worktree(
     result = _git_capture(repo_root, command, timeout=60.0)
     if result.returncode != 0:
         message = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        if warnings:
-            message = f"{message} | archive: {' | '.join(warnings[:2])}"
         return {
             "removed": False,
             "archived": str(archive_dir) if archive_dir else None,
@@ -471,11 +494,10 @@ def _cleanup_registered_worktree(
             "error": message[:240],
         }
 
-    warning_message = " | ".join(warnings[:2])[:240] if warnings else None
     return {
         "removed": True,
         "archived": str(archive_dir) if archive_dir else None,
-        "warning": warning_message,
+        "warning": None,
         "error": None,
     }
 

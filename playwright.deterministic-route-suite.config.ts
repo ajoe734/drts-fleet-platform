@@ -4,7 +4,7 @@ const apiPort = process.env.ROUTE_SUITE_API_PORT ?? "3001";
 if (!/^\d+$/.test(apiPort)) {
   throw new Error(`ROUTE_SUITE_API_PORT must be numeric; received ${apiPort}`);
 }
-const apiOrigin = `http://127.0.0.1:${apiPort}`;
+export const apiOrigin = `http://127.0.0.1:${apiPort}`;
 // The config starts this API process itself, so its test-only auth contract
 // belongs here rather than in a particular CI job's inherited environment.
 const apiTestEnvironment = [
@@ -19,6 +19,14 @@ const apiTestEnvironment = [
   "PARTNER_INGRESS_KEY_BANK_DEMO_BETA_AIRPORT=ci-e2e-beta-ingress-key",
   "REPORTING_SNAPSHOT_SCHEDULER_ENABLED=false",
 ].join(" ");
+
+// Both route invocations start their own API against the runner's seeded DB.
+export const routeApiServer = {
+  command: `${apiTestEnvironment} pnpm --filter @drts/api start`,
+  url: `${apiOrigin}/health`,
+  reuseExistingServer: !process.env.CI,
+  timeout: 180_000,
+};
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -54,12 +62,7 @@ export default defineConfig({
     },
   ],
   webServer: [
-    {
-      command: `${apiTestEnvironment} pnpm --filter @drts/api start`,
-      url: `${apiOrigin}/health`,
-      reuseExistingServer: !process.env.CI,
-      timeout: 180_000,
-    },
+    routeApiServer,
     {
       command: `cd apps/ops-console-web && DRTS_API_URL=${apiOrigin} NEXT_PUBLIC_API_URL=/control-plane-proxy NEXT_PUBLIC_OPS_ASSISTANT_ENABLED=true pnpm exec next dev --webpack --hostname 127.0.0.1 --port 3202`,
       url: "http://127.0.0.1:3202",
