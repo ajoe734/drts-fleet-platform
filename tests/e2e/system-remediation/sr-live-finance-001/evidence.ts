@@ -2080,6 +2080,7 @@ interface ParsedReceiptCall {
   endpoint: string;
   host: string;
   startedAt: string;
+  durationMs: number;
   httpStatus: number | null;
   transCode: number | null;
   rtnCode: number | null;
@@ -2710,6 +2711,12 @@ function extractReceiptRefundFact(receipt: {
         endpoint: c.endpoint.trim(),
         host: typeof c.host === "string" ? c.host.trim().toLowerCase() : "",
         startedAt: typeof c.startedAt === "string" ? c.startedAt : "",
+        durationMs:
+          typeof c.durationMs === "number" &&
+          Number.isFinite(c.durationMs) &&
+          c.durationMs >= 0
+            ? c.durationMs
+            : 0,
         httpStatus: isHttpStatus(c.httpStatus) ? c.httpStatus : null,
         transCode: isSafeInt(c.transCode) ? c.transCode : null,
         rtnCode: isSafeInt(c.rtnCode) ? c.rtnCode : null,
@@ -4225,6 +4232,16 @@ function validatePaxReceiptSteps(
       ) {
         rejectionCodes.push("invalid_psp_tokens_row_count");
       }
+      if (!isSafeInt(cb.replayCount) || cb.replayCount < 1) {
+        rejectionCodes.push("missing_or_invalid_replay_count");
+        rejectionCodes.push("pax_source_step_mismatch");
+        if (
+          stepOutcome.bindingCallbackReplayIdempotent === true ||
+          stepOutcome.pspTokensRowCountAfterReplay !== undefined
+        ) {
+          rejectionCodes.push("binding_callback_replay_not_idempotent");
+        }
+      }
     } else if (stepName === "08_capture_with_card_id") {
       step08Status = rawStep.status;
       const expectsPassedCapture =
@@ -4235,9 +4252,11 @@ function validatePaxReceiptSteps(
       if (expectsPassedCapture && rawStep.status !== "passed") {
         rejectionCodes.push("pax_source_step_mismatch");
       }
-      if (!expectsPassedCapture && rawStep.status === "passed") {
+      if (!expectsPassedCapture && rawStep.status !== "failed") {
         rejectionCodes.push("pax_source_step_mismatch");
-        rejectionCodes.push("ledger_status_mismatch");
+        if (rawStep.status === "passed") {
+          rejectionCodes.push("ledger_status_mismatch");
+        }
       }
       if (
         Object.hasOwn(stepOutcome, "orderId") &&
@@ -4369,10 +4388,20 @@ function validatePaxReceiptSteps(
       }
       if (
         Object.hasOwn(stepOutcome, "billingLedgerMatchesChargeRecord") &&
-        stepOutcome.billingLedgerMatchesChargeRecord !== undefined &&
-        stepOutcome.billingLedgerMatchesChargeRecord !== true
+        stepOutcome.billingLedgerMatchesChargeRecord !== undefined
       ) {
-        rejectionCodes.push("pax_source_ledger_mismatch");
+        if (!expectsPassedCapture) {
+          rejectionCodes.push("pax_source_step_mismatch");
+          rejectionCodes.push("pax_source_ledger_mismatch");
+          if (
+            isPlainObject(receipt.acceptance) &&
+            receipt.acceptance.dual_ledger_single_entry_verified === false
+          ) {
+            rejectionCodes.push("pax_source_acceptance_mismatch");
+          }
+        } else if (stepOutcome.billingLedgerMatchesChargeRecord !== true) {
+          rejectionCodes.push("pax_source_ledger_mismatch");
+        }
       }
       for (const replayKey of [
         "captureReplayZeroExtraEcpayCalls",
@@ -4380,11 +4409,28 @@ function validatePaxReceiptSteps(
       ] as const) {
         if (
           Object.hasOwn(stepOutcome, replayKey) &&
-          stepOutcome[replayKey] !== undefined &&
-          (stepOutcome[replayKey] !== true ||
-            stepOutcome[replayKey] !== cb.captureReplayZeroExtraPspCalls)
+          stepOutcome[replayKey] !== undefined
         ) {
-          rejectionCodes.push("capture_replay_extra_psp_call_detected");
+          if (!expectsPassedCapture) {
+            if (stepOutcome[replayKey] === true) {
+              rejectionCodes.push("pax_source_step_mismatch");
+              rejectionCodes.push("pax_source_ledger_mismatch");
+              if (
+                isPlainObject(receipt.acceptance) &&
+                receipt.acceptance.capture_idempotency_verified === false
+              ) {
+                rejectionCodes.push("pax_source_acceptance_mismatch");
+              }
+            } else {
+              rejectionCodes.push("capture_replay_extra_psp_call_detected");
+              rejectionCodes.push("pax_source_step_mismatch");
+            }
+          } else if (
+            stepOutcome[replayKey] !== true ||
+            stepOutcome[replayKey] !== cb.captureReplayZeroExtraPspCalls
+          ) {
+            rejectionCodes.push("capture_replay_extra_psp_call_detected");
+          }
         }
       }
       if (
@@ -4413,11 +4459,7 @@ function validatePaxReceiptSteps(
         Object.hasOwn(stepOutcome, "unsettledCardDeleteBlocked409") &&
         stepOutcome.unsettledCardDeleteBlocked409 !== undefined
       ) {
-        if (
-          !isBoolean(stepOutcome.unsettledCardDeleteBlocked409) ||
-          (rawStep.status === "passed" &&
-            stepOutcome.unsettledCardDeleteBlocked409 !== true)
-        ) {
+        if (stepOutcome.unsettledCardDeleteBlocked409 !== true) {
           rejectionCodes.push("pax_source_step_mismatch");
         }
         if (isBoolean(stepOutcome.unsettledCardDeleteBlocked409)) {
@@ -5561,6 +5603,7 @@ function validatePaxReceiptCalls(
       typeof rawCall.durationMs !== "number" ||
       !Number.isFinite(rawCall.durationMs) ||
       rawCall.durationMs < 0 ||
+      !Number.isFinite(parsedCallStartMs + rawCall.durationMs) ||
       (rawCall.httpStatus !== null && !isHttpStatus(rawCall.httpStatus)) ||
       (rawCall.transCode !== null && !isSafeInt(rawCall.transCode)) ||
       (rawCall.transMsg !== null && typeof rawCall.transMsg !== "string") ||
@@ -5585,11 +5628,14 @@ function validatePaxReceiptCalls(
     ) {
       rejectionCodes.push("pax_source_call_mismatch");
     }
+    const parsedCallEndMs = parsedCallStartMs + rawCall.durationMs;
     const ownWindow = stepSummary.stepWindows.get(step);
     if (ownWindow !== undefined) {
       if (
         (ownWindow.startMs !== null && parsedCallStartMs < ownWindow.startMs) ||
-        (ownWindow.finishMs !== null && parsedCallStartMs > ownWindow.finishMs)
+        (ownWindow.finishMs !== null &&
+          (parsedCallStartMs > ownWindow.finishMs ||
+            parsedCallEndMs > ownWindow.finishMs))
       ) {
         rejectionCodes.push("pax_source_call_mismatch");
         rejectionCodes.push("pax_source_step_mismatch");
@@ -5616,9 +5662,11 @@ function validatePaxReceiptCalls(
         } else if (otherWin.order > callStepOrder) {
           if (
             (otherWin.startMs !== null &&
-              parsedCallStartMs > otherWin.startMs) ||
+              (parsedCallStartMs > otherWin.startMs ||
+                parsedCallEndMs > otherWin.startMs)) ||
             (otherWin.finishMs !== null &&
-              parsedCallStartMs > otherWin.finishMs)
+              (parsedCallStartMs > otherWin.finishMs ||
+                parsedCallEndMs > otherWin.finishMs))
           ) {
             rejectionCodes.push("pax_source_call_mismatch");
             rejectionCodes.push("pax_source_step_mismatch");
@@ -5647,6 +5695,7 @@ function validatePaxReceiptCalls(
       endpoint,
       host,
       startedAt: rawCall.startedAt,
+      durationMs: rawCall.durationMs,
       httpStatus: rawCall.httpStatus,
       transCode: rawCall.transCode,
       rtnCode: rawCall.rtnCode,
@@ -6305,6 +6354,13 @@ function validatePaxReceiptCalls(
         rejectionCodes.push("pax_source_call_mismatch");
       }
     }
+    if (
+      !isSafeInt(receipt.callbackDelivery?.replayCount) ||
+      receipt.callbackDelivery.replayCount < 1
+    ) {
+      rejectionCodes.push("missing_or_invalid_replay_count");
+      rejectionCodes.push("pax_source_call_mismatch");
+    }
     const maxStep07Attempts = Math.max(
       3,
       isSafeInt(receipt.callbackDelivery?.replayCount)
@@ -6395,12 +6451,17 @@ function validatePaxReceiptCalls(
         rejectionCodes.push("pax_source_step_mismatch");
       }
       const firstCancelMs = Date.parse(firstCancel.startedAt);
+      const firstCancelEndMs = firstCancelMs + firstCancel.durationMs;
       if (
         Number.isFinite(firstCancelMs) &&
-        ((s06b.startMs !== null && firstCancelMs > s06b.startMs) ||
-          (s06b.finishMs !== null && firstCancelMs > s06b.finishMs) ||
+        ((s06b.startMs !== null &&
+          (firstCancelMs > s06b.startMs || firstCancelEndMs > s06b.startMs)) ||
+          (s06b.finishMs !== null &&
+            (firstCancelMs > s06b.finishMs ||
+              firstCancelEndMs > s06b.finishMs)) ||
           (stepSummary.step06FinishMs !== null &&
-            firstCancelMs > stepSummary.step06FinishMs))
+            (firstCancelMs > stepSummary.step06FinishMs ||
+              firstCancelEndMs > stepSummary.step06FinishMs)))
       ) {
         rejectionCodes.push("pax_source_call_mismatch");
         rejectionCodes.push("pax_source_step_mismatch");
@@ -6412,7 +6473,10 @@ function validatePaxReceiptCalls(
             return false;
           }
           const ms = Date.parse(c.startedAt);
-          return Number.isFinite(ms) && ms > s06b.finishMs!;
+          return (
+            Number.isFinite(ms) &&
+            (ms > s06b.finishMs! || ms + c.durationMs > s06b.finishMs!)
+          );
         })
       ) {
         rejectionCodes.push("pax_source_call_mismatch");
@@ -6944,6 +7008,20 @@ function validatePaxReceiptCalls(
       }
     } else if (isInvalidAmountLocalDecline && captureCalls.length === 0) {
       missingEvidence.push("declined_capture_local_pre_submit_no_psp_receipt");
+    }
+  }
+  if (captureCalls.length > 0 || readbackCalls.length > 0) {
+    if (stepSummary.step08Status === "skipped") {
+      rejectionCodes.push("pax_source_call_mismatch");
+      rejectionCodes.push("pax_source_step_mismatch");
+    }
+    if (stepSummary.step08UnsettledBlocked409 === false) {
+      rejectionCodes.push("pax_source_call_mismatch");
+      rejectionCodes.push("pax_source_step_mismatch");
+    }
+    if (acc !== null && acc.unsettled_card_delete_blocked_409 === false) {
+      rejectionCodes.push("pax_source_call_mismatch");
+      rejectionCodes.push("pax_source_acceptance_mismatch");
     }
   }
 
@@ -7565,6 +7643,11 @@ export function validatePaymentScenarioReceipt(
     (chargeRecord.status === "captured" &&
       billingPayment.status === "captured") ||
     allowStep08CapturedSnapshot;
+  const expectedCaptureCompleted =
+    receipt.scenario === "success" ||
+    receipt.scenario === "duplicate_callback" ||
+    (receipt.scenario === "timeout" &&
+      receipt.timeoutResolution === "resolved_captured_via_readback");
 
   const rawOrder = order as unknown as Record<string, unknown>;
   if (
@@ -7688,12 +7771,27 @@ export function validatePaymentScenarioReceipt(
   }
   if (
     Object.hasOwn(rawOrder, "captureReplayZeroExtraPspCalls") &&
-    rawOrder.captureReplayZeroExtraPspCalls !== undefined &&
-    (rawOrder.captureReplayZeroExtraPspCalls !== true ||
-      rawOrder.captureReplayZeroExtraPspCalls !==
-        cb.captureReplayZeroExtraPspCalls)
+    rawOrder.captureReplayZeroExtraPspCalls !== undefined
   ) {
-    rejectionCodes.push("capture_replay_extra_psp_call_detected");
+    if (!expectedCaptureCompleted) {
+      if (rawOrder.captureReplayZeroExtraPspCalls === true) {
+        rejectionCodes.push("pax_source_ledger_mismatch");
+        if (
+          isPlainObject(receipt.acceptance) &&
+          receipt.acceptance.capture_idempotency_verified === false
+        ) {
+          rejectionCodes.push("pax_source_acceptance_mismatch");
+        }
+      } else {
+        rejectionCodes.push("capture_replay_extra_psp_call_detected");
+      }
+    } else if (
+      rawOrder.captureReplayZeroExtraPspCalls !== true ||
+      rawOrder.captureReplayZeroExtraPspCalls !==
+        cb.captureReplayZeroExtraPspCalls
+    ) {
+      rejectionCodes.push("capture_replay_extra_psp_call_detected");
+    }
   }
   if (
     Object.hasOwn(rawOrder, "receiptDownloadsHttpStatus") &&
@@ -7915,10 +8013,14 @@ export function validatePaymentScenarioReceipt(
       }
       if (
         Object.hasOwn(acc, "binding_idempotency_verified") &&
-        acc.binding_idempotency_verified !== undefined &&
-        acc.binding_idempotency_verified !== true
+        acc.binding_idempotency_verified !== undefined
       ) {
-        rejectionCodes.push("binding_callback_replay_not_idempotent");
+        if (acc.binding_idempotency_verified !== true) {
+          rejectionCodes.push("binding_callback_replay_not_idempotent");
+        } else if (!isSafeInt(cb.replayCount) || cb.replayCount < 1) {
+          rejectionCodes.push("missing_or_invalid_replay_count");
+          rejectionCodes.push("pax_source_acceptance_mismatch");
+        }
       }
       if (
         Object.hasOwn(acc, "same_product_order_created") &&
@@ -7927,11 +8029,6 @@ export function validatePaymentScenarioReceipt(
       ) {
         rejectionCodes.push("cross_order_correlation_mismatch");
       }
-      const expectedCaptureCompleted =
-        receipt.scenario === "success" ||
-        receipt.scenario === "duplicate_callback" ||
-        (receipt.scenario === "timeout" &&
-          receipt.timeoutResolution === "resolved_captured_via_readback");
       if (
         Object.hasOwn(acc, "dual_ledger_single_entry_verified") &&
         acc.dual_ledger_single_entry_verified !== undefined
@@ -8079,20 +8176,10 @@ export function validatePaymentScenarioReceipt(
       rejectionCodes.push("pax_source_refund_mismatch");
       rejectionCodes.push("pax_source_acceptance_mismatch");
     }
-    const expectedCaptureCompletedForStep08 =
-      receipt.scenario === "success" ||
-      receipt.scenario === "duplicate_callback" ||
-      (receipt.scenario === "timeout" &&
-        receipt.timeoutResolution === "resolved_captured_via_readback");
     if (
       Object.hasOwn(acc, "unsettled_card_delete_blocked_409") &&
       acc.unsettled_card_delete_blocked_409 !== undefined &&
-      ((stepSummary.step08UnsettledBlocked409 !== null &&
-        acc.unsettled_card_delete_blocked_409 !==
-          stepSummary.step08UnsettledBlocked409) ||
-        ((expectedCaptureCompletedForStep08 ||
-          stepSummary.step08Status === "passed") &&
-          acc.unsettled_card_delete_blocked_409 !== true))
+      acc.unsettled_card_delete_blocked_409 !== true
     ) {
       rejectionCodes.push("pax_source_acceptance_mismatch");
     }
@@ -8164,11 +8251,6 @@ export function validatePaymentScenarioReceipt(
         "stage_card_unbound",
         "stage_card_unbound_via_product_controller",
       ] as const;
-      const expectedCaptureCompleted =
-        receipt.scenario === "success" ||
-        receipt.scenario === "duplicate_callback" ||
-        (receipt.scenario === "timeout" &&
-          receipt.timeoutResolution === "resolved_captured_via_readback");
       const anyFalseConstituent = constituentKeys.some(
         (k) => Object.hasOwn(acc, k) && acc[k] === false,
       );
