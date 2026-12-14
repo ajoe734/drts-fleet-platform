@@ -1,6 +1,86 @@
 # VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211 — R03 F13
 
-## Checkpoint, not a review candidate
+## 2026-12-14 owner verification for Claude2
+
+This section supersedes the historical checkpoint limitations below. No prior
+review candidate was returned. The task retains published checkpoint
+`3e7f04cab318e027944a13ae8d80381f88d0329e`. After confirming no PR or candidate
+existed, merge `3f94d3319` brought in `origin/dev` at
+`b88c58b8cbaf99d5c005a80a1ad6f13f87dfbf24` (CALLBACK #3966, qualification
+#3804, PostgreSQL gate #3783). The tested code and tests are at
+`5856387ca6a7eb7c5d1068b9a7ee9b233cf0780b`. Only this evidence file changes
+in the closeout commit. The PR and machine handoff identify its exact SHA.
+
+The [R03 F13 finding](https://github.com/ajoe734/drts-fleet-platform/blob/59a168d3cff712060562454981bc962fb0216ae8/docs/04-uat/voice-llm-redesign-progress-reverification-20261209-r03.md#57-自然錄音同意國台語與模糊上車點)
+concerns missing provider evidence. The product rule is in
+[conversational geo §3.1](../../../docs/02-architecture/target-voice-multilingual-and-conversational-geo.md#31-四種不同的確定程度).
+Selection establishes a location for a proposal. The passenger still has to
+confirm the booking after hearing the readback. The driver assesses the actual
+stop on arrival.
+
+| Finding / acceptance                                                                     | Production path                                                                                                                                                                                                                                                                      | Base → tested code                                                                                                                                                                                                                       | Verification                                                                                           | Pending                                                                                 |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| F13 emergency entrance, mobility, intersection shop beside / opposite / behind, bare POI | `VoiceLocationService.executeConversationalResolve` keeps provider identity, normalized address and coordinates. It adds passenger text to both display fields and records `passenger_statement` in the plan.                                                                        | Five ordinary taxi cases changed from `needs_input` to `eligible`. The hospital retains a null entrance ID.                                                                                                                              | A, B                                                                                                   | PG confirmation and order checks in D                                                   |
+| F13 provider choices and accessibility                                                   | `normalizeCandidates` prioritizes available accessible choices on search and refine. An explicitly chosen point label is distinct from passenger notes. The Google mapping retains 南門 without asserting wheelchair access.                                                         | First choice steps → ramp. The previous Google test expected a block on missing metadata. The replacement asserts unknown accessibility and the sourced note.                                                                            | A, B. At `263896adc` first search still offered steps, 1 failed / 10 passed in `installed-before.log`. | No live Google request. Per-call budget integration belongs to GEO-PORTS.               |
+| Refusals and autonomy                                                                    | Same selector and `VoiceBookingRepository.findResolvedLocationByRef` at lines 1846–1874                                                                                                                                                                                              | Invalid coordinates and unresolved choices get no usable reference. Prohibited stops and unapproved autonomous points remain ineligible. In an approved zone, missing wheelchair access still requires input and verified access passes. | A, B. Eligible-only lookup from #3804 includes the current session and expiry.                         | D checks rejected proposals and cross-session access.                                   |
+| F13 pickup and dropoff readback                                                          | `VoiceDomainToolPorts.handlePrepareBooking` at lines 1471–1481                                                                                                                                                                                                                       | The old normalized-address preference omitted 乘客描述. Display address now comes first, with the normalized address as fallback.                                                                                                        | Source comparison and C. D checks the actual native player input, stored proposal and order.           | No local transaction result.                                                            |
+| Driver and ops display                                                                   | `qualifyResolved` → `voice-domain-tool-ports.ts:2808–2809` → `applyVoiceBookingQualification` copies both addresses. `apps/driver-app/app/trip.tsx:1243`, `apps/driver-app/components/route-display.tsx:79`, `apps/ops-console-web/app/review/page.tsx:267` render `pickup.address`. | Display fields now carry directions. No App or qualification change.                                                                                                                                                                     | Read-only source trace on the merged base and tested code                                              | No browser, real telephone or live dispatch run                                         |
+| `voice_r03_geo_ordinary_taxi_pickup_align_20261211_merged_with_ci_and_review`            | PR to dev and candidate lifecycle                                                                                                                                                                                                                                                    | Pending                                                                                                                                                                                                                                  | Exact SHA and PR in handoff. The GitHub bus marks the bound draft ready after handoff.                 | Hosted no-skip PG, green CI, Claude2 approval, merge and acceptance remain outstanding. |
+
+### Reproduction and results
+
+Node 22.23.2, pnpm 10.33.0, Vitest 4.1.4. Evidence directory `E` is
+`.local/voice-r03-geo-ordinary-taxi-pickup-align-20261211` in the assigned worktree.
+The shared dependency links included missing targets. Local configs resolve
+the already installed packages in the pnpm store. No install or shared
+dependency edits. Initial import failures (NestJS, Zod, React and Next) are
+excluded from the behavioral comparison. The earlier Google expectation failed
+as recorded in `checkpoint.log` before the scoped bridge update.
+
+- **A** uses the same `pickup.test.ts` through the official bridge, actual
+  GeoService, VoiceLocationService and in-memory revision repository. Only
+  GeoProvider is replaced. `origin-dev.config.ts` loads the original service
+  via `git show b88c58b8cbaf99d5c005a80a1ad6f13f87dfbf24:apps/api/src/modules/geo/voice-location.service.ts`.
+  With the same dependencies and cases, `final-base.log` has 6 failures and
+  7 passes (exit 1), `final-fixed.log` has 13 passes (exit 0).
+- **B** covers geo, Google mapping, voice customer service, provider budget,
+  qualification and confirmation transaction units. `full-affected.log` has
+  366 passes across 33 files, zero skipped (exit 0).
+- **C** includes the dedicated integration file, three unit files and imported
+  sources. TypeScript and ESLint exited 0 (`typecheck-all.log`, `lint-all.log`).
+  Prettier, diff whitespace and repository test coverage checks also passed.
+- **D** uses the dbqa-v0147 migration recipe and `UV_BOOKING_TEST_DATABASE_URL`.
+  The native bridge passes real tool calls to `VoiceDomainToolPorts.executeToolCall`,
+  sends the stored readback to the player and captures caller audio following
+  the real arming callback. Geo, carrier audio, provider, worker HTTP and unused
+  vehicle/telephony boundaries are external fixtures. The service product and
+  runtime policy are configured through ServiceProductService. The tests use
+  real authorization, location, confirmation, qualification, booking and order
+  repositories/services. They cover early confirmation, caller isolation,
+  service area denial, notes on both stops, wheelchair requirements, receipt
+  and order persistence. Collection only, 7 cases, exit 0 (`final-collect.log`).
+  **真 PG 證據待 CI gate**. The `integration` job of `ci-integ.yml` runs
+  `Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)` on ready PRs.
+  Use the matching run, job and `voice-r03-postgres-*` artifact in the PR.
+
+```bash
+D=tests/unit/voice-r03-geo-ordinary-taxi-pickup-align-20261211
+I=tests/integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts
+E=.local/voice-r03-geo-ordinary-taxi-pickup-align-20261211
+export NODE_PATH="$PWD/node_modules/.pnpm/node_modules"
+timeout 120s pnpm exec vitest run --config "$E/origin-dev.config.ts" "$D/pickup.test.ts"
+timeout 120s pnpm exec vitest run --config "$E/installed.config.ts" "$D/pickup.test.ts"
+timeout 210s pnpm exec vitest run --config "$E/installed.config.ts" --maxWorkers=3 tests/unit/voice-customer-service tests/unit/voice-r03-geo-* tests/unit/voice-r03-qualification-20261210 tests/unit/voice-r03-confirm-tx-dispatch-20261210
+timeout 180s pnpm exec tsc -p "$E/tsconfig.json" --noEmit
+timeout 105s pnpm exec eslint --max-warnings=0 apps/api/src/modules/geo/voice-location.service.ts apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts tests/unit/voice-r03-geo-google-destinations-20261211/bridge.test.ts "$I" "$D/pickup.test.ts" tests/unit/voice-customer-service/geo.test.ts
+timeout 100s env UV_BOOKING_TEST_DATABASE_URL=postgresql://fixture:fixture@127.0.0.1:1/collect_only pnpm exec vitest list --config "$E/installed.config.ts" "$I"
+```
+
+On a checkout with working dependency links, use the repository's Vitest
+configuration for the fixed cases and `$D/tsconfig.json` for the integration
+entry point. No PostgreSQL service or product runtime was started on this VM.
+
+## Historical checkpoint from 2026-12-11
 
 Owner: Codex. Reviewer: Claude2. Base fetched from `origin/dev` on
 2026-12-11: `2e8270f6c3fa172da437af0827acb09e0dfa05d9` (also initial HEAD).
@@ -150,7 +230,7 @@ would not provide the required evidence. No local PG/server/browser/Compose
 can substitute. The published checkpoint is recoverable work, not a final
 candidate; do not merge it as full acceptance before resolving this gap.
 
-## Current dispatch — authorized PG suite, 2026-12-11 09:00 UTC
+## Previous dispatch — authorized PG suite, 2026-12-11 09:00 UTC
 
 This section supersedes the remaining **scope request** above, without
 overwriting the historical results. Supervisor authorized the dedicated PG
