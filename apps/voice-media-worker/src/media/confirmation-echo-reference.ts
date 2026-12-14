@@ -49,7 +49,8 @@ const PAIR_SCREEN = 0.75 ** 2;
 class ReflectionCandidates {
   #anchors = new Set<number>();
   #uncertain = false;
-  #intervals: [number, number][] = [];
+  #intervals: { low: number; high: number; peak: number; magnitude: number }[] =
+    [];
 
   constructor(private readonly clippedHead: number) {}
 
@@ -64,8 +65,16 @@ class ReflectionCandidates {
     const low = start - MAX_EXTENDED_REFLECTION_DELAY;
     const high = start + MAX_EXTENDED_REFLECTION_DELAY;
     const last = this.#intervals.at(-1);
-    if (last && high >= last[0]) last[0] = low;
-    else this.#intervals.push([low, high]);
+    const magnitude = Math.abs(dot) / power;
+    if (!last || high < last.low) {
+      this.#intervals.push({ low, high, peak: start, magnitude });
+      return;
+    }
+    last.low = low;
+    if (magnitude > last.magnitude) {
+      last.peak = start;
+      last.magnitude = magnitude;
+    }
   }
 
   consider(a: number, b: number, fit: number, variance: number) {
@@ -141,9 +150,18 @@ class ReflectionCandidates {
       delta[i - 1] = d;
       energy += d * d;
     }
-    for (const [low, high] of this.#intervals) {
+    for (const { low, high, peak, magnitude } of this.#intervals) {
+      const start = Math.max(low, FRAME - n + 1);
       const end = Math.min(high, FRAME + length - 1);
-      for (let a = Math.max(low, FRAME - n + 1); a <= end; a++) {
+      // A common overtone can generate hundreds of difference peaks.
+      // For weak intervals try to exclude the entire set before fitting.
+      if (magnitude < 0.5) {
+        remaining -= 2 * n * (end - start + 1 + 5);
+        if (remaining < 0) return undefined;
+        if (excludesThreePaths(pcm, input, sum, variance, start, end, peak))
+          continue;
+      }
+      for (let a = start; a <= end; a++) {
         remaining -= 2 * (n - 1);
         if (remaining < 0) return undefined;
         let power = 0,
@@ -164,6 +182,57 @@ class ReflectionCandidates {
     }
     return false;
   }
+}
+
+// For any centred probe v, a three-path return with each gain <= 1
+// in magnitude must satisfy |v.y| <= 3 max_i |v.x_i| + |v.error|.
+// Reduce the strongest common component of the probe, never of the
+// input or stored PCM. Try twice, allowing 10% RMS error by Cauchy-Schwarz.
+// If neither direction separates them, keep the interval for a full fit.
+function excludesThreePaths(
+  pcm: Int16Array,
+  input: Int16Array,
+  sum: number,
+  variance: number,
+  start: number,
+  end: number,
+  peak: number,
+): boolean {
+  const n = input.length;
+  const probe = Float64Array.from(input, (sample) => sample - sum / n);
+  for (let round = 0; round < 2; round++) {
+    let sx = 0,
+      xx = 0,
+      xv = 0;
+    for (let i = 0; i < n; i++) {
+      const x = pcm[peak + i]!;
+      sx += x;
+      xx += x * x;
+      xv += x * probe[i]!;
+    }
+    xx -= (sx * sx) / n;
+    if (xx <= 0) return false;
+    const scale = (0.5 * xv) / xx;
+    let vy = 0,
+      vv = 0;
+    for (let i = 0; i < n; i++) {
+      const v = probe[i]! - scale * (pcm[peak + i]! - sx / n);
+      probe[i] = v;
+      vy += v * input[i]!;
+      vv += v * v;
+    }
+    let max = 0;
+    for (let a = start; a <= end; a++) {
+      let dot = 0;
+      for (let i = 0; i < n; i++) dot += probe[i]! * pcm[a + i]!;
+      if (Math.abs(dot) > max) {
+        max = Math.abs(dot);
+        peak = a;
+      }
+    }
+    if (Math.abs(vy) > 3 * max + 0.1 * Math.sqrt(vv * variance)) return true;
+  }
+  return false;
 }
 
 // Fix one path x. Remove its projection from y and every neighbouring
