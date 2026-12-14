@@ -138,16 +138,14 @@ const firstTone = basis(450);
 const interruptTone = basis(700);
 const returnTone = basis(950);
 
-// At these exact 20 ms bins a real tone splits its energy equally between
-// positive and negative frequencies. audio.has_tone requires a 70% share.
-function hasTone(frame, { cos, sin }, referenceEnergy) {
+function projection(frame, { cos, sin }) {
   let real = 0,
     imag = 0;
   for (const [i, value] of frame.entries()) {
     real += value * cos[i];
     imag += value * sin[i];
   }
-  return real ** 2 + imag ** 2 >= 0.35 * samples * referenceEnergy;
+  return { real, imag };
 }
 
 // The 30-frame first clip can start or end anywhere in a packet. A partial
@@ -182,33 +180,62 @@ function withoutFirstTone(frame) {
       }
     }
   }
+  // Do not subtract an incidental, sub-threshold fit from a quiet mix.
+  if (best.energy <= minFrameEnergy) return frame;
   const residual = Float64Array.from(frame);
   for (let i = best.start; i < best.end; i++)
     residual[i] -= best.a * cos[i] + best.b * sin[i];
   return residual;
 }
 
-function firstMarker(frame) {
-  // A clipped frame cannot establish the absence of a forbidden marker.
-  let energy = 0;
-  for (const value of frame) {
-    requireEvidence(Math.abs(value) < 32000, "Clipped audio frame");
-    energy += value * value;
+// A single 20 ms overlay can straddle packets. Move the window back one
+// sample at a time. At these exact bins, samples 160 positions apart have
+// the same phase, so each step replaces just one contribution.
+function hasForbiddenTone({ frame, residual, energy }, previous, tone) {
+  let { real, imag } = projection(residual, tone);
+  for (let i = samples - 1; i >= 0; i--) {
+    if (
+      energy > minFrameEnergy &&
+      real ** 2 + imag ** 2 >= 0.35 * samples * minFrameEnergy
+    )
+      return true;
+    if (!previous) break;
+    const delta = previous.residual[i] - residual[i];
+    real += delta * tone.cos[i];
+    imag += delta * tone.sin[i];
+    energy += previous.frame[i] ** 2 - frame[i] ** 2;
   }
-  if (energy <= minFrameEnergy) return 0;
-  // A forbidden tone need only reach the weakest qualifying marker power.
-  // Other tones in a mix must not raise that threshold. Only the positive
-  // first-marker count requires dominance over the entire frame.
-  const residual = withoutFirstTone(frame);
-  requireEvidence(
-    !hasTone(residual, interruptTone, minFrameEnergy),
-    "Unexpected second caller WAV",
-  );
-  requireEvidence(
-    !hasTone(residual, returnTone, minFrameEnergy),
-    "Unexpected return marker",
-  );
-  return Number(hasTone(frame, firstTone, energy));
+  return false;
+}
+
+function markerDetector() {
+  let previous;
+  return function firstMarker(frame) {
+    let energy = 0;
+    for (const value of frame) {
+      requireEvidence(Math.abs(value) < 32000, "Clipped audio frame");
+      energy += value * value;
+    }
+    if (!energy) {
+      previous = undefined;
+      return 0;
+    }
+    const current = { frame, energy, residual: withoutFirstTone(frame) };
+    requireEvidence(
+      !hasForbiddenTone(current, previous, interruptTone),
+      "Unexpected second caller WAV",
+    );
+    requireEvidence(
+      !hasForbiddenTone(current, previous, returnTone),
+      "Unexpected return marker",
+    );
+    previous = current;
+    // Count only the original frames, with audio.has_tone's 70% share.
+    // Half of a real tone's energy is in the negative frequency bin.
+    if (energy <= minFrameEnergy) return 0;
+    const { real, imag } = projection(frame, firstTone);
+    return Number(real ** 2 + imag ** 2 >= 0.35 * samples * energy);
+  };
 }
 
 function verifyIngress(wav) {
@@ -231,8 +258,9 @@ function verifyIngress(wav) {
     "Invalid PBX ingress WAV",
   );
   let first = 0;
-  const frame = new Int16Array(samples);
+  const firstMarker = markerDetector();
   for (let at = 44; at < wav.length; at += 2 * samples) {
+    const frame = new Int16Array(samples);
     for (let i = 0; i < samples; i++) frame[i] = wav.readInt16LE(at + 2 * i);
     first += firstMarker(frame);
   }
@@ -377,7 +405,7 @@ function signal(dialog, { src, dst, data, time }) {
   dialog.step++;
 }
 
-function rtp(stream, { data, time }, outgoing) {
+function rtp(stream, { data, time }, firstMarker) {
   requireEvidence(
     data.length === 12 + samples && data[0] === 0x80 && (data[1] & 127) === 0,
     "Expected 160-byte PCMU RTP",
@@ -405,7 +433,7 @@ function rtp(stream, { data, time }, outgoing) {
   Object.assign(stream, { lastSeq: seq, lastTs: timestamp, lastTime: time });
   stream.packets++;
   const frame = Int16Array.from(data.subarray(12), ulaw);
-  if (outgoing) stream.first += firstMarker(frame);
+  if (firstMarker) stream.first += firstMarker(frame);
   else
     requireEvidence(
       frame.every((sample) => sample === 0),
@@ -524,7 +552,7 @@ function verifyTrace(pcap, count) {
   const dialog = { step: 0, times: {} };
   const sent = { packets: 0, first: 0, jitter: 0 };
   const returned = { packets: 0, jitter: 0 };
-  const caller = { rtp: sent };
+  const caller = { rtp: sent, firstMarker: markerDetector() };
   const pbx = { rtp: returned };
   let records = 0;
   for (const packet of datagrams(pcap)) {
@@ -560,7 +588,7 @@ function verifyTrace(pcap, count) {
     );
     const sender = outgoing ? caller : pbx;
     requireEvidence(!sender.bye, "RTP after RTCP BYE");
-    rtp(sender.rtp, packet, outgoing);
+    rtp(sender.rtp, packet, sender.firstMarker);
   }
   requireEvidence(
     records === count && dialog.step === 5,
