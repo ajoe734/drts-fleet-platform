@@ -268,6 +268,16 @@ def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) ->
     return root.resolve(strict=True)
 
 
+def _archive_locations(path: Path) -> set[Path]:
+    # Veto removal both at the target (including a not-yet-created suffix)
+    # and at links needed to reach it through the configured path.
+    locations = {path.resolve(strict=False)}
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            locations.add(part.parent.resolve(strict=True) / part.name)
+    return locations
+
+
 def _protected_archive_roots(config: dict[str, Any], cleanup_settings: dict[str, Any]) -> set[Path]:
     # Either sweep can remove a tree holding the other sweep's snapshots.
     # Include the current caller's overrides as well as both configured roots.
@@ -276,9 +286,7 @@ def _protected_archive_roots(config: dict[str, Any], cleanup_settings: dict[str,
         if "archive_root" not in settings:
             continue
         try:
-            # Follow existing links even before the first snapshot creates
-            # the final directories. This lookup can only veto removal.
-            roots.add(_worktree_archive_path(settings).resolve(strict=False))
+            roots.update(_archive_locations(_worktree_archive_path(settings)))
         except (OSError, RuntimeError, ValueError):
             # The writer and pruner handle invalid roots with strict resolution.
             continue
@@ -310,11 +318,17 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
     """Enumerate snapshots at each configured level inside the pruning root."""
     root = _worktree_archive_root(settings)
     roots = [root]
+    protected = _archive_locations(_worktree_archive_path(settings))
     if "_disk_guard_archive_root" in settings:
         guard = {"archive_root": settings["_disk_guard_archive_root"]}
-        nested = _worktree_archive_root(guard)
-        if root in nested.parents:
-            roots.append(nested)
+        protected.update(_archive_locations(_worktree_archive_path(guard)))
+        try:
+            nested = _worktree_archive_root(guard)
+        except FileNotFoundError:
+            pass  # The first guard snapshot has not created its root yet.
+        else:
+            if root in nested.parents:
+                roots.append(nested)
 
     # A directory containing the other root is never a snapshot. Do not
     # recurse into arbitrary directories (in particular, snapshot payloads).
@@ -322,7 +336,7 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
         child
         for parent in roots
         for child in parent.iterdir()
-        if not any(other.is_relative_to(child) for other in roots)
+        if not any(location.is_relative_to(child) for location in protected)
     ]
 
 
