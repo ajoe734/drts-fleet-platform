@@ -13,6 +13,7 @@ from itertools import product
 from pathlib import Path
 from unittest import mock
 
+import common
 import watch_events
 from adapters import codex
 from control_plane.infra import runtime_repo, worktree_maintenance
@@ -539,8 +540,28 @@ class DiskGuardTests(unittest.TestCase):
         with Path(config["paths"]["activity_log"]).open(encoding="utf-8") as log:
             started, = (row for row in map(json.loads, log) if row["type"] == "worker_started")
         self.assertEqual(started["worker_run_id"], record["run_id"])
-        self.assertIn(str(workspace), started["command_summary"]["args_preview"])
+        preview = started["command_summary"]["args_preview"]
+        self.assertEqual(preview[preview.index("-C") + 1], str(workspace))
         return state
+
+    def test_json_writers_escape_only_surrogates_after_serializing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config = self._repo_config(root)
+            payload = {"工作樹🚐": "owner-\udcff", r"owner-\udcff": "換行\n尾 "}
+            document = root / "workspace.json"
+            common.write_json(document, payload)
+            text = document.read_text(encoding="utf-8")
+            self.assertEqual(text, '{\n  "工作樹🚐": "owner-\\udcff",\n  "owner-\\\\udcff": "換行\\n尾 "\n}\n')
+            self.assertEqual(json.loads(text), payload)
+            self.assertFalse(common.write_json_if_changed(document, payload))
+
+            common.write_activity_log(config, {"type": "workspace", "paths": payload})
+            line = Path(config["paths"]["activity_log"]).read_text(encoding="utf-8")
+            self.assertEqual(line.count("\n"), 1)
+            self.assertTrue(line.endswith("\n"))
+            self.assertIn('"工作樹🚐": "owner-\\udcff"', line)
+            self.assertEqual(json.loads(line)["paths"], payload)
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
     def test_workspace_snapshot_round_trips_bytes_and_literal_escape_through_state(self) -> None:
@@ -549,7 +570,11 @@ class DiskGuardTests(unittest.TestCase):
             config = self._repo_config(repo)
             config["paths"]["event_queue"] = str(repo / "queue.jsonl")
             workers = {}
-            paths = {"bytes": repo / os.fsdecode(b"owner-\xff"), "literal": repo / r"owner-\udcff"}
+            paths = {
+                "bytes": repo / os.fsdecode(b"owner-\xff"),
+                "literal": repo / r"owner-\udcff",
+                "utf8": repo / " 中文🚐\n尾 ",
+            }
             for run_id, path in paths.items():
                 path.mkdir()
                 request = supervisor.DeliveryRequest(
@@ -565,16 +590,22 @@ class DiskGuardTests(unittest.TestCase):
                     "request_snapshot": supervisor.request_snapshot(request),
                 }
             supervisor.save_runtime_state(config, {"workers": workers})
-            restored = runtime_repo.load_runtime_state(config)
+            restored = watch_events.load_runtime_state(config)
             self.assertEqual(worktree_maintenance.active_worker_workspace_roots(restored), set(map(str, paths.values())))
-            # The watcher also reads and rewrites this document independently of dispatch.
-            runtime_repo.save_runtime_state(config, restored)
-            saved = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
+            config["schema"] = {"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id"}
+            watch_events.run_scan(config, restored, replay=False, provider_capabilities={})
+            state_file = Path(config["paths"]["state_file"])
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertTrue(saved["last_scan_at"])
             for run_id, path in paths.items():
                 worker = saved["workers"][run_id]
                 self.assertEqual(worker["workspace_root"], str(path))
                 retry = supervisor.request_from_snapshot(worker["request_snapshot"])
                 self.assertEqual(os.fsencode(retry.metadata["workspace_root"]), os.fsencode(path))
+            files = (state_file, runtime_repo.state_digest_path(config))
+            before = [path.stat().st_ino for path in files]
+            watch_events.save_runtime_state(config, watch_events.load_runtime_state(config))
+            self.assertEqual([path.stat().st_ino for path in files], before)
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
     def test_literal_registrations_survive_both_sweeps_and_worker_delivery(self) -> None:
@@ -603,7 +634,7 @@ class DiskGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
     def test_delivery_reuses_literal_branch_path_outside_reviewer_directory(self) -> None:
-        for name in (" 上次 ", "上次\r\n作業 ", os.fsdecode(b"owner-\xff"), "review/copy "):
+        for name in (" 上次 ", "上次🚐\r\n作業 ", os.fsdecode(b"owner-\xff"), r"owner-\udcff", "review/copy "):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
                 config, original, clean, prior = self._archive_tick_fixture(tmp)
