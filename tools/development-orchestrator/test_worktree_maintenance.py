@@ -13,6 +13,8 @@ from itertools import product
 from pathlib import Path
 from unittest import mock
 
+import watch_events
+from adapters.base import DeliveryResult
 from control_plane.infra import worktree_maintenance
 from control_plane.runtime import supervisor_runtime as supervisor
 from control_plane.tests.test_supervisor_tick import recording_ports
@@ -479,6 +481,78 @@ class DiskGuardTests(unittest.TestCase):
         self.assertIn(b"\tREADME.md\0", index)
         names = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=tree)
         self.assertIn(os.fsencode(source.relative_to(tree)), names.split(b"\0"))
+
+    def _run_cleanup_and_delivery(self, config: dict) -> dict:
+        repo = Path(config["paths"]["status_file"]).parent
+        config["paths"].update(status_file=str(repo / "board.json"), event_queue=str(repo / "queue.jsonl"))
+        task = {"id": "ISOLATED-NEXT", "owner": "Codex", "reviewer": "Claude", "status": "todo", "depends_on": []}
+        (repo / "board.json").write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+        config["agents"] = {"codex": {"display_name": "Codex", "provider": "codex"}}
+        config["supervisor"]["disk_guard"].update(
+            worktree_retention_days=0, block_dispatch_usage_percent=101, min_free_gb=0,
+        )
+        ports = replace(
+            recording_ports([], focus_mode="execution"),
+            maintain_disk_guard=supervisor.maintain_disk_guard,
+            cleanup_inactive_worker_worktrees=worktree_maintenance.cleanup_inactive_worker_worktrees,
+            load_provider_report=lambda _: {"providers": {}},
+            dispatch_ready_tasks=supervisor.dispatch_ready_tasks,
+            process_queue=supervisor.process_queue,
+            save_runtime_state=supervisor.save_runtime_state,
+        )
+        with (mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+              mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+              mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+              mock.patch.object(watch_events, "render_wakeup_message", return_value="wake"),
+              mock.patch.object(watch_events, "selected_shared_files", return_value=[repo / "README.md"]),
+              mock.patch.object(supervisor, "ensure_task_brief"),
+              mock.patch.object(supervisor, "build_adapter") as adapter):
+            deliver = adapter.return_value.deliver
+            deliver.return_value = DeliveryResult(True, "file_inbox", "file_inbox", "Codex", True, False)
+            tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
+
+        self.assertTrue(tick.saved)
+        deliver.assert_called_once()
+        request = deliver.call_args.args[0]
+        self.assertEqual(request.task_id, task["id"])
+        workspace = Path(request.metadata["workspace_root"])
+        self.assertTrue(workspace.is_relative_to(repo / ".artifacts/worktrees/auto"))
+        self.assertEqual(_git(workspace, "branch", "--show-current").stdout.strip(), "codex/isolated-next")
+        event, = supervisor.load_event_queue(config)
+        state = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
+        record = state["queue"]["events"][event["event_id"]]
+        self.assertEqual((record["status"], record["attempt_count"]), ("started", 1))
+        return state
+
+    def test_dirty_removal_requires_a_fresh_archive_in_each_sweep(self) -> None:
+        for guard_archives, remove_dirty in product((False, True), repeat=2):
+            with self.subTest(guard=guard_archives, remove_dirty=remove_dirty), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, dirty, clean, prior = self._archive_tick_fixture(tmp)
+                config["supervisor"]["disk_guard"].update(
+                    archive_dirty_worktrees=guard_archives, remove_dirty_worktrees=remove_dirty,
+                )
+                config["supervisor"]["worker_workspace_cleanup"].update(
+                    archive_dirty_worktrees=not guard_archives, remove_dirty_worktrees=remove_dirty,
+                )
+                source = dirty / "local"
+                source.write_bytes(b"only local copy")
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    state = self._run_cleanup_and_delivery(config)
+                removals = [call.args[0][-1] for call in run.call_args_list
+                            if call.args[0][:3] == ["git", "worktree", "remove"]]
+                self.assertEqual(removals, [str(clean.resolve())])
+                self.assertFalse(clean.exists())
+                self._assert_retained_tree(tmp / "repo", dirty, source, b"only local copy")
+                self.assertEqual(list(prior.parent.iterdir()), [prior])
+                self.assertEqual((prior / "files" / "a").read_bytes(), b"prior")
+                guard = state["disk_guard"]["last_cleanup"]
+                regular = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                attempted, disabled = (guard, regular) if guard_archives else (regular, guard)
+                self.assertEqual((guard["removed"], regular["removed"]), (1, 0))
+                self.assertEqual((attempted["failed"], disabled["skipped"]), (1, 1))
+                self.assertIn("file_too_large:15", attempted["errors"][0])
+                self.assertEqual(guard["archived"] + regular["archived"], 0)
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
     def test_archive_prune_spares_registered_trees_and_their_ancestors(self) -> None:
