@@ -1,7 +1,7 @@
 # SIP UA media spike
 
 本模組原由 `VOICE-E2E-SIP-UA-SPIKE-001`（[#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850)，`origin/codex/voice-e2e-sip-ua-spike-001` @ `087da476a1594412a99c144c5063897f8ea428ee`）交付，規格使用 [PR #3847 的 35e4cfa5](https://github.com/ajoe734/drts-fleet-platform/tree/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad) 內的架構 §4.2–4.3、執行計畫 §2–5 和 UAT §2、§5。
-`VOICE-E2E-SIP-UA-SPIKE-001-DEV-4` 以專用工作區草稿（SHA-256 `3217c6b1680e6b52c9d1e8f46d1fc1953bcd51db14b618a9df9cc0794597905d`）與 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 為準，保留原卡與 [#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850) 分支歷史，將七檔完整模組接回 `dev` 候選，並落地固定 PBX 套件預檢與離線負例。相關 UAT 與前序文件、配置預檢、no-return 離線檢查見 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 與 `tests/e2e/voice-audio/sip-ua-preflight/README.md`（DEV / DEV-2 / DEV-3）。
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-4` 以專用工作區草稿（SHA-256 `3217c6b1680e6b52c9d1e8f46d1fc1953bcd51db14b618a9df9cc0794597905d`）與 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 為準，保留原卡與 [#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850) 分支歷史，將七檔完整模組接回 `dev` 候選，並落地固定 PBX 套件預檢與離線負例。`VOICE-E2E-SIP-UA-SPIKE-001-DEV-5` 以包含 `9a6cd06880da7dddfb2ba5689400dd4b17a3e670` 的 `dev` 為基準，新增 `comparison_inputs.py` 並擴充 `test_spike.py` 與本頁，將 SIPp 與 baresip 同條件比較所需的隔離設定、合成音訊與離線重跑解析補齊；原卡 `VOICE-E2E-SIP-UA-SPIKE-001` 與 [#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850) 保留不變。相關 UAT 與前序文件、配置預檢、no-return 離線檢查見 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 與 `tests/e2e/voice-audio/sip-ua-preflight/README.md`（DEV / DEV-2 / DEV-3）。
 
 使用 #3813 的 Asterisk 22.12.0 與雙向錄音補丁，以及
 [#3821 的 release package、來源 lock 和 module manifest](../../../../operations/verification/voice-pbx-release-build/README.md)。
@@ -30,14 +30,28 @@ pjproject 2.17 是 Asterisk 連結的依賴。以下版本是重跑建議，能�
 
 | UA 與固定版本 | 全雙工、WAV 和分段 | 動態插話與故障 | 同一 hosted fixture 的重跑方式 |
 | --- | --- | --- | --- |
-| [SIPp 3.8.0](https://github.com/SIPp/sipp/releases/tag/v3.8.0) | XML 控制 INVITE／BYE，支援 RTP streaming、PCAP replay、echo、雙向 RTP check。用外部 PCAP 擷取重建兩軌 WAV。 | 可排定多段 RTP 動作。接收音訊觸發下一段需要外部觀測或擴充，待同通實測。 | 固定啟用 PCAP 的 build。先以 `sipp -v` 記版本，使用自訂 UAC XML（單通 `-m 1`、`-trace_msg`）和本 fixture 的 SIP URI／埠；以相同的 PCMU、capture filter 與兩軌檢查重跑。 [SIPp 媒體文件](https://sipp.readthedocs.io/en/latest/media.html) |
-| [PJSUA2 / PJSIP 2.17](https://github.com/pjsip/pjproject/releases/tag/2.17) | `AudioMediaPort` 的 PCM 帧 callback 和雙方向 conference connections 可連接同一通話的收、送音軌。 | 根據回程音訊事件排入下一段 WAV，持續接收。baseline 要求順序、時間戳與重疊均吻合；故障由隔離網路施加。 | 使用與 PBX lock 同版來源編譯獨立 Python binding，執行下方 baseline 與 no-return。 [PJSUA2 2.17 媒體 API](https://docs.pjsip.org/en/2.17/api/generated/pjsip/group/group__PJSUA2__MED.html) |
-| [baresip 4.14.0](https://github.com/baresip/baresip/releases/tag/v4.14.0) | 模組 `g711`、`aufile`、`sndfile` 可作音源與 TX/RX dump。 | `/ausrc` 支援切換音源，`ctrl_tcp` 可接控制事件；同通不中斷的切源、音軌對齊及控制延遲待實測。 | 使用獨立 `baresip -f PRIVATE_CONFIG_DIR` 和 loopback account，停用註冊。設定 `aufile`、`sndfile`、`snd_path`、`g711`；以 `/dial sip:media-spike@127.0.0.1:15060`、`/ausrc aufile,PATH`、`/hangup` 試切段。 [baresip 模組](https://github.com/baresip/baresip/wiki/Modules) |
+| [SIPp 3.8.0](https://github.com/SIPp/sipp/releases/tag/v3.8.0) | XML 控制 INVITE／BYE，支援 RTP streaming、PCAP replay、echo、雙向 RTP check。用外部 PCAP 擷取重建兩軌 WAV。 | 可排定多段 RTP 動作（`<pause>` 屬定時播放，不得算作回程觸發插話）。動態插話與故障能力均未實測（`not_run`）。 | 固定啟用 PCAP 的 build。先以 `sipp -v` 記版本，使用 `comparison_inputs.py generate` 離線重建的 `sipp/uac-media-spike.xml`、`.ulaw` 兩段音訊與 `comparison-manifest.json` 內建單通命令（`-m 1 -l 1 -t u1`）；以相同的 PCMU、loopback capture filter 與兩軌檢查重跑。 [SIPp 媒體文件](https://sipp.readthedocs.io/en/latest/media.html) |
+| [PJSUA2 / PJSIP 2.17](https://github.com/pjsip/pjproject/releases/tag/2.17) | `AudioMediaPort` 的 PCM 帧 callback 和雙方向 conference connections 可連接同一通話的收、送音軌。 | 根據回程音訊事件排入下一段 WAV，持續接收；動態插話與故障均待 hosted 實測（`not_run`）。 | 正式試驗入口。使用與 PBX lock 同版來源編譯獨立 Python binding，執行下方 `run-hosted.sh` baseline 與 no-return。 [PJSUA2 2.17 媒體 API](https://docs.pjsip.org/en/2.17/api/generated/pjsip/group/group__PJSUA2__MED.html) |
+| [baresip 4.14.0](https://github.com/baresip/baresip/releases/tag/v4.14.0) | 模組 `g711`、`aufile`、`sndfile` 可作音源與 TX/RX dump。 | `/ausrc` 支援切換音源（固定延遲切換屬定時播放，不得算作回程觸發插話），`ctrl_tcp`／同通切源與故障能力均未實測（`not_run`）。 | 使用 `comparison_inputs.py generate` 離線重建的私有設定目錄 `baresip/`（`baresip -f "$COMPARE_DIR/baresip"`，停用註冊 `regint=0`、`call_max_calls 1`、`PCMU/8000/1`、`aufile`／`sndfile`）；依 `control-sequence.txt` 的 `/dial`、`/ausrc aufile,PATH`、`/hangup`、`/quit` 順序與相同 capture filter 重跑。 [baresip 模組](https://github.com/baresip/baresip/wiki/Modules) |
 
 三者皆可在 runner 已核准的私有 network namespace 透過 [netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html)
 對測試 RTP UDP flow 施加 delay、jitter、loss 或 reorder。SIP signaling 需要保留，
 施加擾動後讀相同 PCAP 的 sequence/timestamp 和結果，完畢移除該次 qdisc。
 本模組的 verifier 驗的是 clean baseline，遇到遺失或亂序會拒絕。
+
+### 同條件比較輸入的可重跑離線產生方式（DEV-5）
+
+`comparison_inputs.py` 重用 `audio.py` 的 `make_inputs`（450 Hz 與 700 Hz 兩段 8 kHz mono PCM16LE WAV，各 30 frames / 600 ms）與 `pcm_to_ulaw`，在指定的新私有目錄建立可重跑的離線比較輸入，取代人工手寫 XML 與私有設定；不啟動 UA、PBX、socket 或網路，也不作為替代通話入口：
+
+```bash
+COMPARE_DIR=/tmp/sip-ua-compare-inputs
+python3 -B tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py generate "$COMPARE_DIR"
+python3 -B tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py validate "$COMPARE_DIR"
+```
+
+- **輸出結構與隔離權限**：`generate` 建立 `0700` 目錄與 `0600` 檔案，包含 `audio/caller-first.wav`、`audio/caller-interrupt.wav`、`sipp/caller-first.ulaw`、`sipp/caller-interrupt.ulaw`、`sipp/uac-media-spike.xml`、`baresip/{config,accounts,contacts,control-sequence.txt,capture/}` 與 `comparison-manifest.json`；任何既有的目標目錄、檔案、符號連結或非隔離設定（非 `127.0.0.1`、非 `15060`/`15061`、`max_calls != 1`、`regint != 0`、非 PCMU PT 0 / 20 ms）一律拒絕，不覆寫既有檔案。
+- **回程擷取與清理規格**：SIPp 與 baresip 皆對齊 `run-hosted.sh` 的 `lo` capture filter（`ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)`）以重建 `caller-rtp.wav` 與 `return-rtp.wav`，baresip 另設私有 `snd_path` 與 `aufile` `capture/ua-return.wav`；每次重跑後須停止 capture 並確認 0 kernel drops、結束 UA 程序並確認無殘留 UDP socket、核對 PBX ARI channel/bridge/ExternalMedia 清場、移除 per-run `tc-netem` qdisc，並依 runner 規則保留或清除私有目錄。
+- **能力邊界與禁止事項**：本產生器僅提供離線設定與解析檢查（`runtime_status: not_run`）。正式試驗入口仍為 PJSUA2 2.17 的 `caller.py`、`run-hosted.sh`、`pbx_peer.py` 與 `verify_capture.py`，既有共用 `COMPOSE` 接線界線維持不變。SIPp `<pause>` 與 baresip 固定時間 `/ausrc` 僅屬定時播放，**嚴禁把定時播放當成回程音訊觸發的動態插話**；三個 UA 的動態插話與 `netem` 故障能力仍皆為未實測（`not_run`）。
 
 暫以 **PJSUA2** 實作媒體 driver 草案。其原生收送 callback 可在收到真正的回程
 PCM 後排入第二段 WAV。SIPp 可用於 signaling/load，baresip 保留作替代媒體 UA。
@@ -164,11 +178,17 @@ git diff --check origin/dev...HEAD
   - `test_spike.py`（直接 discovery 與共用 CI `Verify SIP audio spike offline` 步驟）：`Ran 19 tests`、`OK`、零跳過、退出 0（保留原 11 項行為並新增 8 項固定套件與 `run-hosted.sh` 正反例）。
   - `tools/ci/check_test_coverage.py`：`all 126 test files yield tests CI runs.`，退出 0。
   - `#3821` 舊包預檢（`codex-check-5b/drts-pbx.tar.gz`）：退出 1，輸出 `Evidence verification failed: PBX package archive size mismatch`（首個拒絕點於 `verify_capture.py:139`，`18,532,088 ≠ 18,636,049`，尚未讀取 manifest；另以 `tar -xOzf` 確認其 `drts-build.json` 不含 `requiredTimingModule` 鍵且無 timing ELF）；`#3866` 兩輪受控包（`check-fixed-1` 與 `check-fixed-2`）：皆輸出 `Pinned PBX package archive, manifest, source lock and res_timing_timerfd.so ELF verified`，退出 0。
+- `VOICE-E2E-SIP-UA-SPIKE-001-DEV-5` 本機實測（基底 `dev` `9a6cd06880da7dddfb2ba5689400dd4b17a3e670`）：
+  - `test_spike.py`（直接 discovery 與共用 CI `Verify SIP audio spike offline` 步驟）：完整執行原 19 項與新增 7 項 `ComparisonInputsTests`（共 `Ran 26 tests`、`OK`、零跳過、退出 0）；僅於暫存目錄產生及離線解析隔離設定與合成音訊，未啟動 UA、PBX、服務或網路。
+  - `tools/ci/check_test_coverage.py`：與 `bash -n run-hosted.sh`、`git diff --check` 皆通過（退出 0）；hosted runtime（SIPp／PJSUA2／baresip 實呼、動態插話、`netem` 故障、baseline 與 no-return）仍均為 `not_run`。
 
 ### 驗收與證據對照表
 
 | 驗收鍵／修復項 | 原始碼依據與修改位置 | 舊版結果 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
+| `DEV-5` 隔離設定與合成音訊產生器 | `comparison_inputs.py`（`ComparisonTarget`、`generate_comparison_inputs`、`_render_sipp_xml`、`_render_baresip_files`）、`audio.py`（`make_inputs`、`pcm_to_ulaw`） | 舊版 `README.md` 要求人工自訂 SIPp XML 與 baresip 私有設定 → 改以離線命令可重建之產生器輸出，限制 `127.0.0.1`、`15060`/`15061`、`16000-16001`、單通 `max_calls=1`、停用註冊 `regint=0`、PCMU PT 0 / 20 ms | `ComparisonInputsTests`（7 項含 CLI `generate`/`validate`）與 `test_spike.py` 26/26 OK（退出 0） | 僅離線產生與檔案解析；未安裝亦未執行 SIPp／baresip／PJSUA2 runtime |
+| `DEV-5` 離線解析、反覆保護與禁止誤判規則 | `comparison_inputs.py`（`parse_and_validate_sipp_xml`、`parse_and_validate_baresip_config`、`validate_comparison_bundle`）、`test_spike.py`（`ComparisonInputsTests`） | 離線解析與正反例核對目的地、埠、PCMU、兩段 450/700 Hz 音訊、回程擷取與清理方式；拒絕非隔離目標、覆寫既有檔／目錄／符號連結、及把定時播放標為回程觸發 | `python3 -B -m unittest discover -s tests/e2e/voice-audio/sip-ua-spike -p 'test_spike.py' -v`（`Ran 26 tests`、`OK`、0 skips）；`check_test_coverage.py`、`git diff --check` 退出 0 | 動態插話、`tc-netem` 故障能力、hosted 雙向媒體與回程重疊均未實測（`not_run`），保留交 `VOICE-E2E-SIP-UA-SPIKE-001` |
+| `DEV-5` 保留官方 PJSUA2 入口與 `COMPOSE` 界線 | `caller.py`、`pbx_peer.py`、`run-hosted.sh`、`verify_capture.py`、`audio.py`（全部未變更）、`README.md` | 未新增替代通話入口或更動共用 `COMPOSE` 接線；`README.md` 明列三 UA 動態插話／故障未實測與禁止定時播放充當回程觸發 | `git diff --stat origin/dev...HEAD` 僅含 `comparison_inputs.py`、`test_spike.py`、`README.md`；`bash -n run-hosted.sh` 退出 0 | 正式 PJSUA2 實呼與 UA 選型凍結待母卡於授權隔離 runner 完成 |
 | `R1-F1`（受控 hosted 重跑第 1 步純預檢順序） | `README.md` 受控 hosted 重跑第 1／4 步、`run-hosted.sh:9–18, 33–44, 61–84`、`verify_capture.py:413–416` | 舊版 `c23ab4f33` 第 1 步要求解包前同時通過 `run-hosted.sh` 與 Python 核對（但 `run-hosted.sh` 需 ARI 環境並即建目錄／啟動擷取與 peer） → 修正第 1 步僅用 `verify_capture.py --preflight-package-only` 純預檢後解包並保留載入後 `timing test`，僅第 4 步由 `run-hosted.sh` 重驗並執行 | Python 3.12.3 `verify_capture.py --preflight-package-only` 實測 `check-fixed-1`／`check-fixed-2` 均退出 0（不建 run 目錄）；原始碼邊界核對 | 授權隔離 runner、PBX 載入、`timing test` 與第 4 步 hosted 呼叫仍為 `not_run`（留母卡） |
 | `R1-F2`（`#3821` 實包內容、首個拒絕點與合成 `null` 負例） | `README.md` 固定套件段與離線摘要、`operations/verification/voice-pbx-release-build/EVIDENCE.md`（`codex-check-5b/drts-pbx.tar.gz`）、`verify_capture.py:139, 171`、`test_spike.py:173–180, 347–402` | 舊版 `c23ab4f33` L8 將 `#3821` 實包記為 `requiredTimingModule: null` → 修正區分實包 `drts-build.json` 不含 `requiredTimingModule` 鍵且無 timing ELF、正式預檢首個拒絕點為 `verify_capture.py:139` archive 大小不符（`18,532,088 ≠ 18,636,049`，未讀 manifest），以及 `test_spike.py` 合成 `null`／缺鍵 manifest 負例 | `tar -xOzf` 解析 `codex-check-5b/drts-pbx.tar.gz`；`verify_capture.py --preflight-package-only` 退出 1；`test_spike.py` 19 項 OK（退出 0） | 僅做唯讀 archive 解析與離線單測，未於 runtime 載入 PBX |
 | 接回 #3850 七檔並對齊 #3866 | `tests/e2e/voice-audio/sip-ua-spike/` 全 7 檔；`audio.py`、`caller.py`、`pbx_peer.py` 與 `087da476a` 逐位元一致 | `dev` 基底無模組（CI 略過）→ 接回完整 7 檔模組並對齊草稿 `3217c6b1` 與 `docs/04-uat/evidence/voice-sip-ua-preflight.md` | `git diff 087da476a -- audio.py caller.py pbx_peer.py` 無差異；`bash -n run-hosted.sh` 退出 0 | `caller.py`、`pbx_peer.py`、`run-hosted.sh` 實呼與環境執行保留給原卡 |
@@ -180,8 +200,8 @@ git diff --check origin/dev...HEAD
 
 ### 接回母卡（`VOICE-E2E-SIP-UA-SPIKE-001`）交接紀錄
 
-- **原分支／PR 保留**：`#3850`（`origin/codex/voice-e2e-sip-ua-spike-001` @ `087da476a1594412a99c144c5063897f8ea428ee`）與母卡原候選保留不變；`DEV-4` 為可獨立驗證之開發單，不代行外部操作或修改共用 CI／PBX。
-- **與 `087da476a` 差異範圍**：
-  - 未變更（位元一致）：`tests/e2e/voice-audio/sip-ua-spike/audio.py`、`tests/e2e/voice-audio/sip-ua-spike/caller.py`、`tests/e2e/voice-audio/sip-ua-spike/pbx_peer.py`。
-  - 已更新：`tests/e2e/voice-audio/sip-ua-spike/verify_capture.py`（落實 `#3866` 固定套件、manifest、來源 lock 與 `res_timing_timerfd.so` ELF 驗證，移除 `res_timing_pthread.so` 舊判定）、`tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh`（強制 `#3866` archive 大小與 SHA-256 預檢並保留乾淨 checkout 與授權 SHA 檢查）、`tests/e2e/voice-audio/sip-ua-spike/test_spike.py`（保留 11 項行為並補齊固定套件正反例與 `run-hosted.sh` 預檢守門）、`tests/e2e/voice-audio/sip-ua-spike/README.md`（依 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 接回三處並記錄本輪實證及 R1 預檢順序／`#3821` 實包區分修訂）。
-- **母卡續留外部驗收**：授權隔離 runner、私有 capture 位置、`res_timing_timerfd.so` 載入與 `timing test`、hosted baseline（`summary.json`）、no-return 控制組、SIPp／PJSUA2／baresip 三種 UA 同條件比較及契約凍結，均保留由 `VOICE-E2E-SIP-UA-SPIKE-001` 完成後辦理驗收。
+- **原分支／PR 保留**：`#3850`（`origin/codex/voice-e2e-sip-ua-spike-001` @ `087da476a1594412a99c144c5063897f8ea428ee`）與母卡原候選保留不變；`DEV-4` 與 `DEV-5` 皆為可獨立驗證之開發單，不代行外部操作或修改共用 CI／PBX／`COMPOSE` 接線。
+- **與 `087da476a`／`9a6cd0688` 差異範圍**：
+  - 未變更（與 `9a6cd0688` 位元一致）：`tests/e2e/voice-audio/sip-ua-spike/audio.py`、`tests/e2e/voice-audio/sip-ua-spike/caller.py`、`tests/e2e/voice-audio/sip-ua-spike/pbx_peer.py`、`tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh`、`tests/e2e/voice-audio/sip-ua-spike/verify_capture.py`。
+  - `DEV-5` 新增／更新（僅限授權三檔）：`tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py`（SIPp 3.8.0 與 baresip 4.14.0 離線比較輸入產生器與解析驗證器）、`tests/e2e/voice-audio/sip-ua-spike/test_spike.py`（保留原 19 項並新增 7 項 `ComparisonInputsTests`，共 26 項）、`tests/e2e/voice-audio/sip-ua-spike/README.md`（將手寫比較設定改為可重跑離線產生方式，補充限制與接回紀錄）。
+- **母卡續留外部驗收**：授權隔離 runner、私有 capture 位置、`res_timing_timerfd.so` 載入與 `timing test`、hosted baseline（`summary.json`）、no-return 控制組、SIPp／PJSUA2／baresip 三種 UA 同條件 hosted 重跑與動態插話／`netem` 故障實測及契約凍結，均保留由 `VOICE-E2E-SIP-UA-SPIKE-001` 完成後辦理驗收。
