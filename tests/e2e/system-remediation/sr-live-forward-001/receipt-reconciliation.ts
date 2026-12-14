@@ -73,15 +73,23 @@ type Readback = {
   /** Final successful local fulfillment, NOT a pending accept attempt or stale acceptedDriverId. */
   acceptedLocally: boolean;
   ownedTripCount: number;
+  ownedAssignmentReadRef?: string;
+  ownedAssignmentCount?: number;
+  ownedCancellationPolicyReadRef?: string;
+  ownedCancellationPolicyApplied?: boolean;
   activeTaskCount: number;
   candidateRetained: boolean;
   /** Controlled references to provider authority, not provider payloads. */
   authorityRef: string;
   persistenceRef: string;
   taskReadRef: string;
-  /** Controlled pre-cancel task visibility readback; final closure is activeTaskCount. */
+  /** Pre-cancel platform-confirmed visibility; final closure is separate. */
   activeTaskReadRef?: string;
   activeTaskVisible?: boolean;
+  /** Post-cancel driver-visible read-only state, not a provider ACK. */
+  cancellationTaskReadRef?: string;
+  cancellationVisible?: boolean;
+  cancellationTaskState?: "read_only";
   cancellationReasonRef?: string;
   externalWinnerRef?: string;
 };
@@ -120,9 +128,27 @@ export type ReconciliationResult = {
   liveAcceptance: false;
 };
 
-const sha = /^[a-f0-9]{40}$/;
+const sha = /^(?!0{40}$)[a-f0-9]{40}$/;
 const ref = /^[A-Za-z0-9_.:-]{3,128}$/;
-const timestamp = (s: string) => !Number.isNaN(Date.parse(s)) && /Z$/.test(s);
+// Date.parse accepts rollover days and partial UTC strings: validate calendar
+// components before comparing provider order or verification timestamps.
+function timestamp(s: string): boolean {
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z$/.exec(s);
+  if (!m) return false;
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number);
+  const date = new Date(0);
+  date.setUTCFullYear(year!, month! - 1, day!);
+  date.setUTCHours(hour!, minute!, second!, 0);
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month! - 1 &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hour &&
+    date.getUTCMinutes() === minute &&
+    date.getUTCSeconds() === second
+  );
+}
 const scenarios: Scenario[] = [
   "accept_complete",
   "reject",
@@ -172,16 +198,15 @@ const terminal: Record<Scenario, [string | null, string]> = {
 };
 // Explicit ForwarderService.FORWARDER_SYNC_STATUS_MAP (including the
 // non-terminal confirmation omitted by scenario-derived terminal mappings).
-// Ingest sets native "received"; broadcast is a local transition. A local
-// reject may retain either while other drivers remain eligible. All other
-// native values need a provider contract/readback interpretation, not a pass.
+// Ingest sets native "received"; broadcast is a local transition, NOT a
+// provider-native mapping. Other values need approved contract interpretation.
 const mappedNativeAuthorityStatuses = new Set([
   "confirmed_by_platform",
   "completed",
   "lost_race",
   "cancelled_by_platform",
 ]);
-const rejectCompatibleNativeStatuses = new Set(["received", "broadcasted"]);
+const rejectCompatibleNativeStatuses = new Set(["received"]);
 
 // Reject unknown keys everywhere: prevents accidentally persisting raw headers,
 // signatures or PII alongside an otherwise valid controlled-reference index.
@@ -397,6 +422,10 @@ export function parseReconciliationEvidence(
         "persistedStatus",
         "acceptedLocally",
         "ownedTripCount",
+        "ownedAssignmentReadRef",
+        "ownedAssignmentCount",
+        "ownedCancellationPolicyReadRef",
+        "ownedCancellationPolicyApplied",
         "activeTaskCount",
         "candidateRetained",
         "authorityRef",
@@ -404,6 +433,9 @@ export function parseReconciliationEvidence(
         "taskReadRef",
         "activeTaskReadRef",
         "activeTaskVisible",
+        "cancellationTaskReadRef",
+        "cancellationVisible",
+        "cancellationTaskState",
         "cancellationReasonRef",
         "externalWinnerRef",
       ],
@@ -443,13 +475,29 @@ export function parseReconciliationEvidence(
       "cancellationReasonRef",
       "externalWinnerRef",
       "activeTaskReadRef",
+      "cancellationTaskReadRef",
+      "ownedAssignmentReadRef",
+      "ownedCancellationPolicyReadRef",
     ])
       if (b[key] !== undefined) string(b[key], key);
+    for (const key of [
+      "activeTaskVisible",
+      "cancellationVisible",
+      "ownedCancellationPolicyApplied",
+    ])
+      if (b[key] !== undefined && typeof b[key] !== "boolean")
+        throw new Error(`invalid ${key}`);
     if (
-      b.activeTaskVisible !== undefined &&
-      typeof b.activeTaskVisible !== "boolean"
+      b.cancellationTaskState !== undefined &&
+      b.cancellationTaskState !== "read_only"
     )
-      throw new Error("invalid activeTaskVisible");
+      throw new Error("invalid cancellationTaskState");
+    if (
+      b.ownedAssignmentCount !== undefined &&
+      (!Number.isSafeInteger(b.ownedAssignmentCount) ||
+        (b.ownedAssignmentCount as number) < 0)
+    )
+      throw new Error("invalid ownedAssignmentCount");
     for (const key of ["acceptedLocally", "candidateRetained"])
       if (typeof b[key] !== "boolean") throw new Error(`invalid ${key}`);
     for (const key of ["ownedTripCount", "activeTaskCount"])
@@ -477,7 +525,7 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
     add(global, "pending", "scenario_set_incomplete");
   for (const [name, ids] of [
     ["case", e.cases.map((c) => c.caseId)],
-    ["order", e.cases.map((c) => `${c.platformRef}:${c.orderRef}`)],
+    ["order", e.cases.map((c) => JSON.stringify([c.platformRef, c.orderRef]))],
     ["receipt", e.receipts.map((r) => r.index)],
     ["verification", e.verifications.map((v) => v.index)],
     ["verifier_record", e.verifications.map((v) => v.verifierRecordRef)],
@@ -485,7 +533,7 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       "provider_event",
       e.receipts
         .filter((r) => r.providerEventRef)
-        .map((r) => `${r.platformRef}:${r.providerEventRef}`),
+        .map((r) => JSON.stringify([r.platformRef, r.providerEventRef])),
     ],
     // A case's own local action and its authority/persistence/cleanup
     // readback indexes must each belong to exactly one order; reusing one
@@ -503,6 +551,9 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       e.cases.flatMap((c) => [
         c.readback.taskReadRef,
         ...(c.readback.activeTaskReadRef ? [c.readback.activeTaskReadRef] : []),
+        ...(c.readback.cancellationTaskReadRef
+          ? [c.readback.cancellationTaskReadRef]
+          : []),
       ]),
     ],
   ] as const) {
@@ -569,6 +620,9 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       add(id, "rejected", "duplicate_case_receipt");
     if (c.scenario === "platform_cancel") {
       const hasAccept = events.some((r) => r.action === "accept");
+      const hasConfirm = events.some((r) => r.action === "confirm");
+      if (!hasConfirm && (b.activeTaskVisible === true || b.activeTaskReadRef))
+        add(id, "pending", "active_task_confirmation_missing");
       if (hasAccept && !c.localActionRef)
         add(id, "pending", "local_action_index_missing");
       if (!hasAccept) {
@@ -578,11 +632,24 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
         if (c.localActionRef)
           add(id, "pending", "local_action_receipt_missing");
       }
-      if (events.some((r) => r.action === "confirm")) {
+      if (hasConfirm) {
         if (!b.activeTaskReadRef || b.activeTaskVisible === undefined)
           add(id, "pending", "active_task_visibility_missing");
         else if (!b.activeTaskVisible)
           add(id, "rejected", "active_task_visibility_mismatch");
+        // SC-017 requires cancelled status visible to the confirmed driver
+        // after callback, separately from pre-cancel and closure reads.
+        if (
+          !b.cancellationTaskReadRef ||
+          b.cancellationVisible === undefined ||
+          b.cancellationTaskState === undefined
+        )
+          add(id, "pending", "cancellation_driver_readback_missing");
+        else if (
+          !b.cancellationVisible ||
+          b.cancellationTaskState !== "read_only"
+        )
+          add(id, "rejected", "cancellation_driver_readback_mismatch");
       }
     }
     const required =
@@ -664,6 +731,19 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
     if (c.scenario === "accept_complete" && !b.acceptedLocally)
       add(id, "rejected", "accept_complete_missing_local_acceptance");
     if (b.ownedTripCount !== 0) add(id, "rejected", "owned_trip_created");
+    if (!b.ownedAssignmentReadRef || b.ownedAssignmentCount === undefined)
+      add(id, "pending", "owned_assignment_readback_missing");
+    else if (b.ownedAssignmentCount !== 0)
+      add(id, "rejected", "owned_assignment_created");
+    if (c.scenario === "platform_cancel") {
+      if (
+        !b.ownedCancellationPolicyReadRef ||
+        b.ownedCancellationPolicyApplied === undefined
+      )
+        add(id, "pending", "owned_cancellation_policy_readback_missing");
+      else if (b.ownedCancellationPolicyApplied)
+        add(id, "rejected", "owned_cancellation_policy_applied");
+    }
     const [native, mirror] = terminal[c.scenario];
     if (
       (native !== null && b.nativeStatus !== native) ||

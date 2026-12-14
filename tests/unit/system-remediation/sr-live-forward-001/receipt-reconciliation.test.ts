@@ -26,8 +26,7 @@ function fixture(): ReconciliationEvidence {
     ["reject", ["inbound", "reject"], "received", "broadcasted"],
     [
       "platform_cancel",
-      // Default case models the "task already active" UAT row: a verified
-      // prior local accept, then the platform-initiated cancellation.
+      // Default case is awaiting platform: accept alone does not activate a task.
       ["inbound", "accept", "cancel"],
       "cancelled_by_platform",
       "cancelled_by_platform",
@@ -56,6 +55,14 @@ function fixture(): ReconciliationEvidence {
         persistedStatus: mirrorStatus,
         acceptedLocally: scenario === "accept_complete",
         ownedTripCount: 0,
+        ownedAssignmentReadRef: `assignment-read-${n}`,
+        ownedAssignmentCount: 0,
+        ...(scenario === "platform_cancel"
+          ? {
+              ownedCancellationPolicyReadRef: `policy-read-${n}`,
+              ownedCancellationPolicyApplied: false,
+            }
+          : {}),
         activeTaskCount: 0,
         candidateRetained: false,
         authorityRef: `authority-${n}`,
@@ -416,10 +423,10 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     expect(codes(unknown)).toContain("native_status_contract_gap");
     unknown.cases[1]!.readback.nativeStatus = "provider-reject-state";
     expect(codes(unknown)).toContain("native_status_contract_gap");
-    // Received and a local broadcast are valid while other candidates remain.
+    // Only received is an established native status; broadcasted is local.
     const broadcast = fixture();
     broadcast.cases[1]!.readback.nativeStatus = "broadcasted";
-    expect(reconcile(broadcast).verdict).toBe("ready_for_external_review");
+    expect(codes(broadcast)).toContain("native_status_contract_gap");
     expect(reconcile(fixture()).verdict).toBe("ready_for_external_review");
   });
   it("rejects an accept_complete readback that denies local fulfillment despite confirm/complete receipts", () => {
@@ -477,6 +484,9 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     expect(codes(e)).toContain("active_task_visibility_missing");
     e.cases[2]!.readback.activeTaskReadRef = "active-task-2";
     e.cases[2]!.readback.activeTaskVisible = true;
+    e.cases[2]!.readback.cancellationTaskReadRef = "cancel-task-2";
+    e.cases[2]!.readback.cancellationVisible = true;
+    e.cases[2]!.readback.cancellationTaskState = "read_only";
     expect(reconcile(e).verdict).toBe("ready_for_external_review");
     e.cases[2]!.readback.activeTaskCount = 1;
     expect(codes(e)).toContain("terminal_task_still_active");
@@ -523,6 +533,103 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     const complete = e.receipts.find((r) => r.action === "complete")!;
     e.cases[2]!.receiptIndexes.push(complete.index);
     expect(codes(e)).toContain("unexpected_receipt_event");
+  });
+  it("requires confirmation for claimed pre-cancel active visibility, not just an accept", () => {
+    const e = fixture();
+    e.cases[2]!.readback.activeTaskVisible = true;
+    e.cases[2]!.readback.activeTaskReadRef = "active-task-2";
+    expect(codes(e)).toContain("active_task_confirmation_missing");
+    expect(reconcile(e).verdict).not.toBe("ready_for_external_review");
+  });
+  it("requires driver-visible cancellation and closed state for confirmed tasks", () => {
+    const e = fixture();
+    const cancel = e.receipts.find((r) => r.action === "cancel")!;
+    const confirm = {
+      ...cancel,
+      index: "confirmed-2",
+      action: "confirm" as const,
+      verificationIndex: "verified-confirm-2",
+      providerEventRef: "event-confirm-2",
+    };
+    cancel.providerSequence = 4;
+    cancel.observedAt = "2026-01-01T00:00:04.000Z";
+    e.receipts.push(confirm);
+    e.verifications.push({
+      ...e.verifications.find((v) => v.receiptIndex === cancel.index)!,
+      index: "verified-confirm-2",
+      receiptIndex: confirm.index,
+      verifierRecordRef: "verifier-confirm-2",
+    });
+    e.cases[2]!.receiptIndexes.splice(2, 0, confirm.index);
+    const b = e.cases[2]!.readback;
+    b.activeTaskReadRef = "active-task-2";
+    b.activeTaskVisible = true;
+    expect(codes(e)).toContain("cancellation_driver_readback_missing");
+    b.cancellationTaskReadRef = "cancel-task-2";
+    b.cancellationVisible = false;
+    b.cancellationTaskState = "read_only";
+    expect(codes(e)).toContain("cancellation_driver_readback_mismatch");
+    b.cancellationVisible = true;
+    expect(reconcile(e).verdict).toBe("ready_for_external_review");
+  });
+  it("excludes all-zero Git placeholders and invalid UTC calendar timestamps", () => {
+    for (const key of ["baselineSha", "candidateSha", "deployedSha"] as const) {
+      const e = fixture();
+      e[key] = "0".repeat(40);
+      expect(() => parseReconciliationEvidence(e)).toThrow();
+    }
+    for (const value of [
+      "1Z",
+      "2025-02-30T00:00:00Z",
+      "2026-01-01T24:00:00Z",
+    ]) {
+      const e = fixture();
+      e.receipts[6]!.providerOccurredAt = value;
+      expect(() => parseReconciliationEvidence(e)).toThrow();
+      delete e.receipts[6]!.providerOccurredAt;
+      e.verifications[6]!.checkedAt = value;
+      expect(() => parseReconciliationEvidence(e)).toThrow();
+    }
+  });
+  it("uses unambiguous platform/order and platform/provider-event pairs", () => {
+    const e = fixture();
+    for (const [i, p, o] of [
+      [0, "vendor:A", "ord-000"],
+      [1, "vendor", "A:ord-000"],
+    ] as const) {
+      const c = e.cases[i]!;
+      for (const x of [
+        c,
+        c.readback,
+        ...e.receipts.filter((r) => r.caseId === c.caseId),
+      ]) {
+        x.platformRef = p;
+        x.orderRef = o;
+      }
+    }
+    expect(codes(e)).not.toContain("duplicate_order_index");
+    e.receipts[0]!.platformRef = "vendor:A";
+    e.receipts[0]!.providerEventRef = "event-0-0";
+    e.receipts[4]!.platformRef = "vendor";
+    e.receipts[4]!.providerEventRef = "A:event-0-0";
+    expect(codes(e)).not.toContain("duplicate_provider_event_index");
+    e.cases[1]!.platformRef = e.cases[0]!.platformRef;
+    e.cases[1]!.orderRef = e.cases[0]!.orderRef;
+    expect(codes(e)).toContain("duplicate_order_index");
+  });
+  it("requires distinct owned assignment and cancellation policy readbacks, not only no trip", () => {
+    const e = fixture();
+    delete e.cases[2]!.readback.ownedAssignmentReadRef;
+    delete e.cases[2]!.readback.ownedCancellationPolicyReadRef;
+    expect(codes(e)).toContain("owned_assignment_readback_missing");
+    expect(codes(e)).toContain("owned_cancellation_policy_readback_missing");
+    e.cases[2]!.readback.ownedAssignmentReadRef = "assignment-read-2";
+    e.cases[2]!.readback.ownedCancellationPolicyReadRef = "policy-read-2";
+    expect(reconcile(e).verdict).toBe("ready_for_external_review");
+    e.cases[2]!.readback.ownedAssignmentCount = 1;
+    e.cases[2]!.readback.ownedCancellationPolicyApplied = true;
+    expect(codes(e)).toContain("owned_assignment_created");
+    expect(codes(e)).toContain("owned_cancellation_policy_applied");
   });
   it("rejects reused local-action and persistence references across different cases", () => {
     const sharedAction = fixture();
