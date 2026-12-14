@@ -15,6 +15,7 @@ import {
   getPartnerRouteContext,
   getPartnerTrip,
   PartnerAuthorityError,
+  type PartnerSessionRecord,
   verifyPartnerEligibility,
 } from "./api-client";
 import {
@@ -122,33 +123,40 @@ export async function verifyPartnerBookingEligibility(
   }
 }
 
-/** Uses the same caller-supplied partnerUserRef ingress as the airport ServerAction. */
+/** A site session is resolved only on the server, never from the submitted form. */
 export async function submitPartnerProgramBooking(
   input: {
     tenantSlug: string;
     partnerUserRef: string | null;
     referenceToken: string | null;
     eligibilityVerificationId: string | null;
+    siteSession?: PartnerSessionRecord;
     submission: PartnerBookingSubmission;
     locale: Locale;
   },
   dependencies: Dependencies = defaults,
 ): Promise<PartnerBookingActionResult> {
-  let eligibilityVerificationId =
-    input.submission.eligibilityVerificationId ??
-    input.eligibilityVerificationId;
+  let eligibilityVerificationId = input.siteSession
+    ? input.eligibilityVerificationId
+    : (input.submission.eligibilityVerificationId ??
+      input.eligibilityVerificationId);
   try {
-    const { entry } = await dependencies.getPartnerRouteContext(
-      input.tenantSlug,
-    );
-    if (!entry || entry.status !== "active" || !entry.activeFlag) {
+    const entry =
+      input.siteSession?.partnerEntry ??
+      (await dependencies.getPartnerRouteContext(input.tenantSlug)).entry;
+    if (
+      !entry ||
+      entry.entrySlug !== input.tenantSlug ||
+      entry.status !== "active" ||
+      !entry.activeFlag
+    ) {
       throw new PartnerAuthorityError(
         409,
         "PARTNER_ENTRY_INACTIVE",
         "Partner entry is unavailable.",
       );
     }
-    if (!input.partnerUserRef?.trim()) {
+    if (!input.siteSession && !input.partnerUserRef?.trim()) {
       throw new PartnerAuthorityError(
         400,
         "PARTNER_USER_REF_REQUIRED",
@@ -186,22 +194,26 @@ export async function submitPartnerProgramBooking(
     }
 
     if (
-      subtype === "credit_card_airport_transfer" &&
+      (input.siteSession || subtype === "credit_card_airport_transfer") &&
       entry.eligibilityMode !== "none" &&
       !eligibilityVerificationId
     ) {
       throw new PartnerAuthorityError(
         400,
         "ELIGIBILITY_VERIFICATION_REQUIRED",
-        "This airport program requires a verified eligibility record before booking.",
+        "This program requires a verified eligibility record before booking.",
       );
     }
 
-    const handoff = await dependencies.createPartnerIngressHandoff({
-      entrySlug: entry.entrySlug,
-      partnerUserRef: input.partnerUserRef,
-    });
-    const session = createPartnerSessionFromIngressHandoff(handoff, entry);
+    const session =
+      input.siteSession ??
+      createPartnerSessionFromIngressHandoff(
+        await dependencies.createPartnerIngressHandoff({
+          entrySlug: entry.entrySlug,
+          partnerUserRef: input.partnerUserRef!,
+        }),
+        entry,
+      );
     if (entry.eligibilityMode !== "none" && !eligibilityVerificationId) {
       const eligibility = await dependencies.verifyPartnerEligibility(session, {
         ...(input.referenceToken
@@ -307,6 +319,18 @@ export async function submitPartnerProgramBooking(
       created.order.orderId,
     );
     if (
+      (input.siteSession &&
+        (!booking.bookingId?.trim() ||
+          !order.orderId?.trim() ||
+          [booking, order].some(
+            (record) =>
+              record.tenantId !== entry.tenantId ||
+              record.partnerId !== entry.partnerId ||
+              record.partnerProgramId !== entry.programId ||
+              record.partnerEntrySlug !== entry.entrySlug ||
+              record.businessDispatchSubtype !== subtype ||
+              record.eligibilityVerificationId !== eligibilityVerificationId,
+          ))) ||
       booking.bookingId !== created.booking.bookingId ||
       booking.orderId !== created.order.orderId ||
       order.orderId !== booking.orderId ||
@@ -434,21 +458,27 @@ const mapDependencies: MapDependencies = {
   routePartnerGeo,
 };
 
-/** Normal per-request ingress, just like the existing booking/eligibility actions. */
+/** The standalone site reuses the same API session as eligibility and booking. */
 export async function readPartnerAirportMap(
   input: {
     tenantSlug: string;
     partnerUserRef: string | null;
+    siteSession?: PartnerSessionRecord;
     request: PartnerAirportMapRequest;
     locale: Locale;
   },
   dependencies: MapDependencies = mapDependencies,
 ): Promise<PartnerAirportMapResult> {
   try {
-    const { entry } = await dependencies.getPartnerRouteContext(
-      input.tenantSlug,
-    );
-    if (!entry || entry.status !== "active" || !entry.activeFlag)
+    const entry =
+      input.siteSession?.partnerEntry ??
+      (await dependencies.getPartnerRouteContext(input.tenantSlug)).entry;
+    if (
+      !entry ||
+      entry.entrySlug !== input.tenantSlug ||
+      entry.status !== "active" ||
+      !entry.activeFlag
+    )
       throw new PartnerAuthorityError(
         409,
         "PARTNER_ENTRY_INACTIVE",
@@ -460,17 +490,21 @@ export async function readPartnerAirportMap(
         "PARTNER_ENTRY_SUBTYPE_MISMATCH",
         "This map belongs to an airport program.",
       );
-    if (!input.partnerUserRef?.trim())
+    if (!input.siteSession && !input.partnerUserRef?.trim())
       throw new PartnerAuthorityError(
         400,
         "PARTNER_USER_REF_REQUIRED",
         "Partner ingress identity is missing.",
       );
-    const handoff = await dependencies.createPartnerIngressHandoff({
-      entrySlug: entry.entrySlug,
-      partnerUserRef: input.partnerUserRef,
-    });
-    const session = createPartnerSessionFromIngressHandoff(handoff, entry);
+    const session =
+      input.siteSession ??
+      createPartnerSessionFromIngressHandoff(
+        await dependencies.createPartnerIngressHandoff({
+          entrySlug: entry.entrySlug,
+          partnerUserRef: input.partnerUserRef!,
+        }),
+        entry,
+      );
     const request = input.request;
     switch (request.operation) {
       case "health": {

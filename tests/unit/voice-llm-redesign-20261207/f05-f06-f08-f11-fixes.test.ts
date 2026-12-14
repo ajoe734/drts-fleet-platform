@@ -189,6 +189,7 @@ function makeHarness(options?: {
   assertedCallerPhone?: string | null;
   orders?: OwnedOrderRecord[];
   refundGrants?: Array<Record<string, unknown>>;
+  extraGrants?: Array<Record<string, unknown>>;
   policyAutoMaxMinor?: number;
   callbacksOverride?: Record<string, unknown>;
   complaintsOverride?: Record<string, unknown>;
@@ -201,16 +202,19 @@ function makeHarness(options?: {
   const orders = new Map<string, OwnedOrderRecord>(
     (options?.orders ?? [makeOrder()]).map((o) => [o.orderId, o]),
   );
-  const grants = options?.refundGrants ?? [
-    {
-      grantId: "grant_refund_1",
-      grantRef: "grant_refund_1",
-      voiceSessionId: SID,
-      purpose: "refund_access",
-      allowedResourceRefs: [ORDER_ID],
-      revokedAt: null,
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
-    },
+  const grants = [
+    ...(options?.refundGrants ?? [
+      {
+        grantId: "grant_refund_1",
+        grantRef: "grant_refund_1",
+        voiceSessionId: SID,
+        purpose: "refund_access",
+        allowedResourceRefs: [ORDER_ID],
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      },
+    ]),
+    ...(options?.extraGrants ?? []),
   ];
   const locations = new Map<string, Record<string, unknown>>([
     [
@@ -266,6 +270,7 @@ function makeHarness(options?: {
     })),
     findResourceScopeById: vi.fn(async () => ({
       scopeId: SCOPE_ID,
+      brandId: "brand_1",
       status: "active",
       version: 1,
       runtimeMapping: {
@@ -331,8 +336,10 @@ function makeHarness(options?: {
           (!resourceType || l.resourceType === resourceType),
       ),
     ),
-    listActiveIdentityGrants: vi.fn(async (_sid: string, purpose?: string) =>
-      grants.filter((g) => !purpose || g.purpose === purpose),
+    listActiveIdentityGrants: vi.fn(async (sid: string, purpose?: string) =>
+      grants.filter(
+        (g) => g.voiceSessionId === sid && (!purpose || g.purpose === purpose),
+      ),
     ),
     appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
       events.push(ev);
@@ -880,9 +887,58 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     expect(prepFail.outcome).toBe("rejected");
   });
 
+  function bookingGrant() {
+    return {
+      grantId: "grant_booking_f09",
+      grantRef: "grant_booking_f09",
+      voiceSessionId: SID,
+      purpose: "booking_access",
+      subjectRef: "phone:0912345678",
+      actorRole: "passenger",
+      verifiedMethod: "otp",
+      accountVerified: false,
+      allowedResourceRefs: [ORDER_ID],
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    };
+  }
+
+  it("F09: rejects a change confirmed with refund access alone", async () => {
+    const refundOnly = makeHarness();
+    const prepRefundOnly = await refundOnly.ports.executeToolCall(
+      {
+        name: "prepare_booking_change",
+        args: {
+          booking_ref: ORDER_ID,
+          changes: { luggage_count: 2 },
+        },
+      },
+      refundOnly.ctx("prep_chg_refund_only"),
+    );
+    expect(prepRefundOnly.outcome).toBe("ok");
+    const execRefundOnly = await refundOnly.ports.executeToolCall(
+      {
+        name: "respond_to_confirmation",
+        args: {
+          proposal_ref: String(prepRefundOnly.data.proposal_ref),
+          decision: "confirm",
+        },
+      },
+      refundOnly.ctx("exec_chg_refund_only"),
+    );
+    expect(execRefundOnly).toMatchObject({
+      outcome: "rejected",
+      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    });
+    expect(refundOnly.orders.get(ORDER_ID)?.luggageCount).toBe(0);
+  });
+
   it("F09: requires replacement preflight for wheelchair and oversized luggage before allowing cancellation", async () => {
     const original = makeOrder();
-    const h = makeHarness({ orders: [structuredClone(original)] });
+    const h = makeHarness({
+      orders: [structuredClone(original)],
+      extraGrants: [bookingGrant()],
+    });
     const change = await h.ports.executeToolCall(
       {
         name: "prepare_booking_change",
@@ -927,12 +983,14 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       expect(h.orders.get(ORDER_ID)).toStrictEqual(original);
     }
     expect(h.repository.createProposal).not.toHaveBeenCalled();
+    expect(h.confirmation.respondToProposalConfirmation).not.toHaveBeenCalled();
+    expect(h.repository.bindIntentResource).not.toHaveBeenCalled();
     expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
     expect(h.ownedMobility.cancelOwnedOrder).not.toHaveBeenCalled();
   });
 
   it("F09: persists requalified luggage and pickup edits, keeps unknown cancellation fees distinct from free and rejects version drift", async () => {
-    const h = makeHarness();
+    const h = makeHarness({ extraGrants: [bookingGrant()] });
     const chgPrep = await h.ports.executeToolCall(
       {
         name: "prepare_booking_change",

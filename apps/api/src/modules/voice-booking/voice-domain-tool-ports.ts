@@ -46,6 +46,11 @@ import {
   type ResolveLocationToolInput,
 } from "../geo/voice-location.service";
 import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import {
+  DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
+  OwnedMobilityRepository,
+  normalizePhoneForOwnershipMatch,
+} from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
@@ -63,7 +68,13 @@ import {
   VoiceBookingRepository,
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
+  type VoiceSessionRecord,
 } from "./voice-booking.repository";
+import {
+  CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
+  VoiceBookingAuthorizationService,
+  resolveSessionConversationMode,
+} from "./voice-booking-authorization.service";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
 import { VoiceBookingCommandService } from "./voice-booking-command.service";
 import { recordBookingAuditAndEnqueueFollowUp } from "./voice-command-runner.service";
@@ -378,6 +389,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     private readonly domain?: {
       locationService?: VoiceLocationService;
       ownedMobility?: OwnedMobilityService;
+      ownedMobilityRepository?: OwnedMobilityRepository;
       complaints?: ComplaintService;
       paymentRefund?: PaymentRefundService;
       otp?: PassengerOtpService;
@@ -686,6 +698,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    if (typeof repo.findSessionById === "function") {
+      const session = await repo.findSessionById(sid);
+      const modeCheck = this.checkSessionAllowsVerificationPurpose(
+        session,
+        args.purpose,
+      );
+      if (!modeCheck.ok) {
+        return this.rejected(
+          "begin_identity_verification",
+          modeCheck.errorCode,
+          modeCheck.message,
+          corr,
+          modeCheck.data,
+        );
+      }
+    }
+
     let destination = "";
     if (args.target.kind === "claimed_contact") {
       destination = args.target.phone;
@@ -705,6 +734,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           "begin_identity_verification",
           "RESOURCE_NOT_ACCESSIBLE",
           "Unmasked verified contact destination is not available in this session.",
+          corr,
+        );
+      }
+      if (
+        matched.purpose === "callback_contact" &&
+        args.purpose !== "callback_contact"
+      ) {
+        return this.rejected(
+          "begin_identity_verification",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "Callback-only contact reference cannot be escalated to booking, case, or refund access.",
           corr,
         );
       }
@@ -768,7 +808,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       destination,
       maskedDestination,
       expiresAt,
-      resourceRefs: [...context.authorizedOrderIds],
+      resourceRefs: [],
     };
 
     const repoAny = repo as unknown as {
@@ -869,6 +909,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    if (typeof repo.findSessionById === "function") {
+      const session = await repo.findSessionById(sid);
+      const modeCheck = this.checkSessionAllowsVerificationPurpose(
+        session,
+        challenge.purpose,
+      );
+      if (!modeCheck.ok) {
+        return this.rejected(
+          "complete_identity_verification",
+          modeCheck.errorCode,
+          modeCheck.message,
+          corr,
+          modeCheck.data,
+        );
+      }
+    }
+
     try {
       await otpService.verify(
         {
@@ -891,24 +948,155 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     await this.consumePendingChallenge(repo, sid, args.challenge_ref, corr);
 
     const isCallbackOnly = challenge.purpose === "callback_contact";
-    const grantRef = `grant_${randomUUID().slice(0, 12)}`;
+    let grantPlans: Array<{
+      actorRole: "passenger" | "booker" | "callback_recipient";
+      allowedResourceRefs: string[];
+    }> = [
+      {
+        actorRole: isCallbackOnly ? "callback_recipient" : "passenger",
+        allowedResourceRefs: [],
+      },
+    ];
+    if (!isCallbackOnly) {
+      const authService = new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      );
+      const dbBackedRepo =
+        typeof repo.isEnabled === "function" &&
+        repo.isEnabled() &&
+        typeof (repo as unknown as { withTransaction?: unknown })
+          .withTransaction === "function";
+      const dbBackedOwnedRepo =
+        typeof this.domain?.ownedMobilityRepository?.isEnabled === "function" &&
+        this.domain.ownedMobilityRepository.isEnabled();
+      const fallbackOrders =
+        !dbBackedRepo &&
+        !dbBackedOwnedRepo &&
+        typeof this.domain?.ownedMobility?.listOrdersForRead === "function"
+          ? await this.domain.ownedMobility
+              .listOrdersForRead(undefined, {
+                createdSince: new Date(
+                  Date.now() -
+                    DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
+                ),
+              })
+              .catch(() => [])
+          : undefined;
+      const resolved =
+        await authService.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+          voiceSessionId: sid,
+          resourceScopeId: context.claims.resourceScopeId,
+          verifiedPhone: challenge.destination,
+          purpose: challenge.purpose,
+          verifiedScopeFallback:
+            context.verifiedCallScope?.resourceScope ?? null,
+          ...(this.domain?.ownedMobilityRepository
+            ? { ownedMobilityRepository: this.domain.ownedMobilityRepository }
+            : {}),
+          ...(fallbackOrders ? { fallbackOrders } : {}),
+        });
+      const rolePlans: typeof grantPlans = [];
+      if (resolved.orderIdsByRole.passenger.length > 0) {
+        rolePlans.push({
+          actorRole: "passenger",
+          allowedResourceRefs: resolved.orderIdsByRole.passenger,
+        });
+      }
+      if (resolved.orderIdsByRole.booker.length > 0) {
+        rolePlans.push({
+          actorRole: "booker",
+          allowedResourceRefs: resolved.orderIdsByRole.booker,
+        });
+      }
+      if (rolePlans.length > 0) {
+        grantPlans = rolePlans;
+      }
+    }
+
+    const normalizedSubjectPhone =
+      normalizePhoneForOwnershipMatch(challenge.destination) ||
+      challenge.destination;
+    const subjectRef = isCallbackOnly
+      ? null
+      : `pax_${hashPayload(normalizedSubjectPhone).slice(0, 12)}`;
     const contactRef = `cref_${randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + 1_800_000).toISOString();
-    const grant = await repo.createIdentityGrant({
-      grantRef,
-      voiceSessionId: sid,
-      purpose: challenge.purpose,
-      subjectRef: isCallbackOnly
-        ? null
-        : `pax_${hashPayload(challenge.destination).slice(0, 12)}`,
-      actorRole: isCallbackOnly ? "callback_recipient" : "passenger",
-      contactRef,
-      maskedDestination: challenge.maskedDestination,
-      verifiedMethod: challenge.method,
-      accountVerified: !isCallbackOnly,
-      allowedResourceRefs: isCallbackOnly ? [] : challenge.resourceRefs,
-      expiresAt,
-    });
+    const createPlannedGrants = async (tx?: VoiceQueryExecutor) => {
+      const created = [];
+      for (const plan of grantPlans) {
+        const grantRef = `grant_${randomUUID().slice(0, 12)}`;
+        const grantInput = {
+          grantRef,
+          voiceSessionId: sid,
+          purpose: challenge.purpose,
+          subjectRef,
+          actorRole: plan.actorRole,
+          contactRef,
+          maskedDestination: challenge.maskedDestination,
+          verifiedMethod: challenge.method,
+          accountVerified: !isCallbackOnly,
+          allowedResourceRefs: plan.allowedResourceRefs,
+          expiresAt,
+        };
+        const stored = tx
+          ? await repo.createIdentityGrant(grantInput, tx)
+          : await repo.createIdentityGrant(grantInput);
+        created.push(stored);
+      }
+      return created;
+    };
+    const dbBackedForGrantTx =
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled() &&
+      typeof (repo as unknown as { withTransaction?: unknown })
+        .withTransaction === "function";
+    const txResult = dbBackedForGrantTx
+      ? await repo.withTransaction(async (tx) => {
+          await tx.query(
+            "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+            [sid],
+          );
+          const liveSession = await repo.findSessionById(sid, tx);
+          const modeCheck = this.checkSessionAllowsVerificationPurpose(
+            liveSession,
+            challenge.purpose,
+          );
+          if (!modeCheck.ok) {
+            return { ok: false as const, check: modeCheck };
+          }
+          return {
+            ok: true as const,
+            grants: await createPlannedGrants(tx),
+          };
+        })
+      : await (async () => {
+          if (typeof repo.findSessionById === "function") {
+            const liveSession = await repo.findSessionById(sid);
+            const modeCheck = this.checkSessionAllowsVerificationPurpose(
+              liveSession,
+              challenge.purpose,
+            );
+            if (!modeCheck.ok) {
+              return { ok: false as const, check: modeCheck };
+            }
+          }
+          return {
+            ok: true as const,
+            grants: await createPlannedGrants(),
+          };
+        })();
+    if (!txResult.ok) {
+      return this.rejected(
+        "complete_identity_verification",
+        txResult.check.errorCode,
+        txResult.check.message,
+        corr,
+        txResult.check.data,
+      );
+    }
+    const createdGrants = txResult.grants;
+    const primaryGrant = createdGrants[0]!;
     await this.storeVerifiedContactDestination(
       repo,
       sid,
@@ -920,12 +1108,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return this.ok(
       "complete_identity_verification",
       {
-        grant_ref: grant.grantRef,
-        purpose: grant.purpose,
-        contact_ref: grant.contactRef,
-        masked_destination: grant.maskedDestination,
-        account_verified: grant.accountVerified,
-        expires_at: grant.expiresAt,
+        grant_ref: primaryGrant.grantRef,
+        ...(createdGrants.length > 1
+          ? {
+              grant_refs: createdGrants.map((g) => g.grantRef),
+              grants: createdGrants.map((g) => ({
+                grant_ref: g.grantRef,
+                actor_role: g.actorRole,
+              })),
+            }
+          : {}),
+        purpose: primaryGrant.purpose,
+        actor_role: primaryGrant.actorRole,
+        contact_ref: primaryGrant.contactRef,
+        masked_destination: primaryGrant.maskedDestination,
+        account_verified: primaryGrant.accountVerified,
+        expires_at: primaryGrant.expiresAt,
       },
       corr,
     );
@@ -1109,6 +1307,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
     if (context.authorizedOrderIds.length === 0) {
+      const repo = this.booking?.repository;
+      const hasActiveBookingGrant =
+        repo && typeof repo.listActiveIdentityGrants === "function"
+          ? (
+              await repo.listActiveIdentityGrants(
+                context.claims.voiceSessionId,
+                "booking_access",
+              )
+            ).some(
+              (g) =>
+                g.purpose === "booking_access" &&
+                !g.revokedAt &&
+                (!g.expiresAt || Date.parse(g.expiresAt) > Date.now()),
+            )
+          : false;
+      if (hasActiveBookingGrant) {
+        return this.ok("list_bookings", { bookings: [] }, corr);
+      }
       return {
         tool: "list_bookings",
         outcome: "needs_identity",
@@ -1765,6 +1981,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const prepareAuth = await new VoiceBookingAuthorizationService(
+      repo,
+      this.domain?.ownedMobilityRepository,
+    ).resolveOrderMutationAuthorization({
+      voiceSessionId: context.claims.voiceSessionId,
+      resourceScopeId: context.claims.resourceScopeId,
+      orderId: args.booking_ref,
+    });
+    if (
+      !prepareAuth.authorized &&
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled()
+    ) {
+      return this.rejected(
+        "prepare_booking_change",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Order is not accessible in this session.",
+        corr,
+      );
+    }
     const order = await this.domain.ownedMobility
       .getOrderForRead(args.booking_ref)
       .catch(() => null);
@@ -1951,6 +2187,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         [args.booking_ref]: String(order.aggregateVersion ?? 1),
       },
       policyVersion: `order-v${order.aggregateVersion ?? 1}`,
+      identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
       locationEvidenceRefs: [
         ...(args.changes.pickup_location_ref
           ? [args.changes.pickup_location_ref]
@@ -1999,6 +2236,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
     if (!context.authorizedOrderIds.includes(args.booking_ref)) {
+      return this.rejected(
+        "prepare_booking_cancellation",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Order is not accessible in this session.",
+        corr,
+      );
+    }
+    const prepareAuth = await new VoiceBookingAuthorizationService(
+      repo,
+      this.domain?.ownedMobilityRepository,
+    ).resolveOrderMutationAuthorization({
+      voiceSessionId: context.claims.voiceSessionId,
+      resourceScopeId: context.claims.resourceScopeId,
+      orderId: args.booking_ref,
+    });
+    if (
+      !prepareAuth.authorized &&
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled()
+    ) {
       return this.rejected(
         "prepare_booking_cancellation",
         "RESOURCE_NOT_ACCESSIBLE",
@@ -2110,6 +2367,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         [args.booking_ref]: String(order.aggregateVersion ?? 1),
       },
       policyVersion: `cancel-policy-v1:${order.runtimeProfileCode}`,
+      identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
       locationEvidenceRefs: [],
       amountMinor: evaluation.feeMinor,
       currency: "TWD",
@@ -2666,6 +2924,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         decision: args.decision,
         trustedContext: context.trustedContext,
         authorizedOrderIds: context.authorizedOrderIds,
+        signal: context.signal,
         onConfirmed: async (tx, proposal, confirmationId) => {
           onConfirmedInvoked = true;
           const effectOutcome = await this.executeConfirmedProposalEffect(
@@ -3240,6 +3499,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         };
       }
       const bookingRef = String(proposal.payload.bookingRef);
+      const commitAuth = await new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      ).resolveOrderMutationAuthorization({
+        voiceSessionId: sid,
+        resourceScopeId: context.claims.resourceScopeId,
+        orderId: bookingRef,
+        expectedGrantRef: proposal.identityGrantRef ?? null,
+        ...(tx ? { executor: tx } : {}),
+      });
+      if (!commitAuth.authorized) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message:
+            "Order authorization is missing, revoked, or expired at confirmation commit time.",
+        };
+      }
       const expectedVersion = Number(
         proposal.payload.expectedAggregateVersion ?? 1,
       );
@@ -3522,6 +3799,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           intentId: proposal.intentId,
           resourceType: "order",
           resourceRef: bookingRef,
+          ownershipSource:
+            commitAuth.source === "same_call_bound"
+              ? "receipt_bound"
+              : CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
         },
         tx,
       );
@@ -3555,6 +3836,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ok: false,
           errorCode: "RESOURCE_NOT_ACCESSIBLE",
           message: "取消提案缺少原訂單參照。",
+        };
+      }
+      const commitAuth = await new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      ).resolveOrderMutationAuthorization({
+        voiceSessionId: sid,
+        resourceScopeId: context.claims.resourceScopeId,
+        orderId: bookingRef,
+        expectedGrantRef: proposal.identityGrantRef ?? null,
+        ...(tx ? { executor: tx } : {}),
+      });
+      if (!commitAuth.authorized) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message:
+            "Order authorization is missing, revoked, or expired at confirmation commit time.",
         };
       }
       const reason = String(proposal.payload.reason ?? "passenger_requested");
@@ -3780,6 +4079,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             intentId: proposal.intentId,
             resourceType: "order",
             resourceRef: bookingRef,
+            ownershipSource:
+              commitAuth.source === "same_call_bound"
+                ? "receipt_bound"
+                : CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
           },
           tx,
         );
@@ -4445,5 +4748,52 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return { ok: false, errorCode: parsed.data, message: err.message };
     }
     return null;
+  }
+
+  private checkSessionAllowsVerificationPurpose(
+    session: Pick<
+      VoiceSessionRecord,
+      "dialogState" | "controlOwner" | "conversationMode"
+    > | null,
+    purpose: PendingVerificationChallenge["purpose"],
+  ):
+    | { ok: true }
+    | {
+        ok: false;
+        errorCode: "OWNER_CHANGED" | "HANDOFF_WAIT_ACTIVE";
+        message: string;
+        data?: Record<string, unknown>;
+      } {
+    if (
+      !session ||
+      session.dialogState === "closed" ||
+      (session.controlOwner && session.controlOwner !== "ai")
+    ) {
+      return {
+        ok: false,
+        errorCode: "OWNER_CHANGED",
+        message: "Session is closed or no longer controlled by AI.",
+      };
+    }
+    const mode = resolveSessionConversationMode(session);
+    if (mode === "connecting" || mode === "human") {
+      return {
+        ok: false,
+        errorCode: "OWNER_CHANGED",
+        message:
+          "Session is currently connecting or controlled by a human agent.",
+        data: { conversation_mode: mode },
+      };
+    }
+    if (mode === "handoff_wait" && purpose !== "callback_contact") {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_WAIT_ACTIVE",
+        message:
+          "Only callback_contact verification is permitted while waiting for handoff.",
+        data: { conversation_mode: mode, purpose },
+      };
+    }
+    return { ok: true };
   }
 }

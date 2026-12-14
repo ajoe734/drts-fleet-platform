@@ -41,12 +41,11 @@ export function pcm16ToMuLaw(pcm: Int16Array): Uint8Array {
   return encoded;
 }
 
-export function pcmDurationMs(
-  sampleCount: number,
-  format: PcmFormat,
-): number {
+export function pcmDurationMs(sampleCount: number, format: PcmFormat): number {
   if (format.sampleRateHz <= 0 || format.channels <= 0) {
-    throw new Error("PCM format must have positive sample rate and channel count.");
+    throw new Error(
+      "PCM format must have positive sample rate and channel count.",
+    );
   }
   return (sampleCount / format.channels / format.sampleRateHz) * 1_000;
 }
@@ -56,6 +55,8 @@ export interface VoiceVadEchoAssessment {
   speechCandidate: boolean;
   /** A candidate matching the local output must not start a passenger turn. */
   likelyEcho: boolean;
+  /** True only for a definitive result from the output reference. */
+  echoChecked: boolean;
   rms: number;
 }
 
@@ -63,7 +64,7 @@ export interface VoiceVadEchoGateOptions {
   /** RMS amplitude required to flag a frame as candidate speech. */
   speechRmsThreshold: number;
   /** Optional echo detector fed by a separately captured output reference leg. */
-  isLikelyEcho?: (samples: Int16Array) => boolean;
+  isLikelyEcho?: (samples: Int16Array) => boolean | undefined;
 }
 
 /**
@@ -75,16 +76,24 @@ export class VoiceVadEchoGate {
 
   assessPcm16(samples: Int16Array): VoiceVadEchoAssessment {
     if (samples.length === 0) {
-      return { speechCandidate: false, likelyEcho: false, rms: 0 };
+      return {
+        speechCandidate: false,
+        likelyEcho: false,
+        echoChecked: false,
+        rms: 0,
+      };
     }
     let energy = 0;
     for (const sample of samples) energy += sample * sample;
     const rms = Math.sqrt(energy / samples.length);
     const speechCandidate = rms >= this.options.speechRmsThreshold;
+    const echo = speechCandidate
+      ? this.options.isLikelyEcho?.(samples)
+      : undefined;
     return {
       speechCandidate,
-      likelyEcho:
-        speechCandidate && (this.options.isLikelyEcho?.(samples) ?? false),
+      likelyEcho: echo === true,
+      echoChecked: echo === true || echo === false,
       rms,
     };
   }

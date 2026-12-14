@@ -40,6 +40,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
@@ -50,6 +51,7 @@ import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -406,11 +408,54 @@ describe.skipIf(!connectionString)(
       return { sid, scopeId, lineId, profileId, callId, brandId };
     }
 
+    async function seedBookingAccessGrant(
+      session: { sid: string; scopeId: string },
+      orderId: string,
+    ) {
+      // Resolve ownership against the real PostgreSQL order + resource_scope
+      // boundary before issuing a formal `booking_access` grant; never uses
+      // `accountVerified: true` or relaxes commit-time authorization.
+      const resolved = await new VoiceBookingAuthorizationService(
+        repository,
+        orders,
+      ).resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+        voiceSessionId: session.sid,
+        resourceScopeId: session.scopeId,
+        verifiedPhone: "0912345678",
+        purpose: "booking_access",
+      });
+      const matched = resolved.entries.find(
+        (entry) => entry.orderId === orderId,
+      );
+      if (!matched) {
+        throw new Error(
+          `Order ${orderId} is not authorized for 0912345678 in scope ${session.scopeId}`,
+        );
+      }
+      const grant = await repository.createIdentityGrant({
+        grantRef: `grant_r03_tx_${randomUUID()}`,
+        voiceSessionId: session.sid,
+        purpose: "booking_access",
+        subjectRef: "phone:0912345678",
+        actorRole: matched.actorRole,
+        contactRef: null,
+        maskedDestination: "0912-***-678",
+        verifiedMethod: "otp",
+        accountVerified: false,
+        allowedResourceRefs: [orderId],
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+      return grant.grantRef;
+    }
+
     async function seedProposal(
       session: { sid: string; callId: string; scopeId: string },
       effect: "create_booking" | "change_booking" | "cancel_booking",
       payload: Record<string, unknown>,
-      options?: { confirmationPurpose?: string },
+      options?: {
+        confirmationPurpose?: string;
+        identityGrantRef?: string | null;
+      },
     ) {
       const intentId = randomUUID();
       const taskRef = `task_${intentId}`;
@@ -470,9 +515,9 @@ describe.skipIf(!connectionString)(
         `INSERT INTO voice.proposal (
           proposal_id,proposal_ref,voice_session_id,intent_id,task_ref,operation_ref,
           proposal_version,effect,payload,payload_hash,policy_version,
-          authoritative_readback,readback_version,confirmation_purpose,status,expires_at,location_evidence_refs
+          authoritative_readback,readback_version,confirmation_purpose,status,expires_at,location_evidence_refs,identity_grant_ref
          ) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8::jsonb,'hash-r03',$9,
-          'readback','v1',$10,'awaiting_confirmation',$11,$12::jsonb)`,
+          'readback','v1',$10,'awaiting_confirmation',$11,$12::jsonb,$13)`,
         [
           proposalId,
           proposalRef,
@@ -486,6 +531,7 @@ describe.skipIf(!connectionString)(
           confirmationPurpose,
           expiresAt,
           JSON.stringify(locationEvidenceRefs),
+          options?.identityGrantRef ?? null,
         ],
       );
       await pool.query(
@@ -506,15 +552,31 @@ describe.skipIf(!connectionString)(
           JSON.stringify(["utt_1"]),
         ],
       );
-      expect(
-        await confirmation.markProposalReadbackCompleted({
-          voiceSessionId: session.sid,
-          confirmationId,
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
-      return { intentId, taskRef, operationRef, proposalRef, confirmationId };
+      const callerEvidence = await captureR03CallerEvidence(
+        session.sid,
+        confirmationId,
+        async (playback) => {
+          const armed = await confirmation.markProposalReadbackCompleted({
+            voiceSessionId: session.sid,
+            confirmationId,
+            ...playback,
+          });
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
+      const armedSession = await repository.findSessionById(session.sid);
+      if (!armedSession)
+        throw new Error("Missing armed transaction test session");
+      return {
+        intentId,
+        taskRef,
+        operationRef,
+        proposalRef,
+        confirmationId,
+        callerEvidence,
+        armedSession,
+      };
     }
 
     function makeCtx(
@@ -526,6 +588,7 @@ describe.skipIf(!connectionString)(
         profileId: string;
       },
       executionRef: string,
+      proposal: Awaited<ReturnType<typeof seedProposal>>,
     ) {
       return {
         claims: {
@@ -545,10 +608,11 @@ describe.skipIf(!connectionString)(
           executionRef,
           turnId: "turn_1",
           leaseEpoch: 1,
-          sourceUtteranceRefs: ["utt_1"],
-          inputEpoch: 1,
-          lastProcessedInputSequence: 1,
-          sessionVersion: 1,
+          ...proposal.callerEvidence,
+          inputEpoch: proposal.armedSession.inputEpoch,
+          lastProcessedInputSequence:
+            proposal.armedSession.lastAppliedControlSequence,
+          sessionVersion: proposal.armedSession.sessionVersion,
         } as never,
         authorizedOrderIds: [] as string[],
         verifiedCallScope: {
@@ -612,7 +676,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_a"),
+        makeCtx(session, "r03_a", proposal),
       );
       expect(res.outcome).toBe("ok");
       expect(res.data.effect).toBe("create_booking");
@@ -650,7 +714,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_c"),
+        makeCtx(session, "r03_c", proposal),
       );
       expect(res.outcome).toBe("ok");
       const bookingRef = String(res.data.booking_ref);
@@ -721,7 +785,7 @@ describe.skipIf(!connectionString)(
             name: "respond_to_confirmation",
             args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
           },
-          makeCtx(session, "r03_b_fault"),
+          makeCtx(session, "r03_b_fault", proposal),
         ),
       ).rejects.toThrow("injected response loss after write");
       fault = undefined;
@@ -745,7 +809,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_b_retry"),
+        makeCtx(session, "r03_b_retry", proposal),
       );
       expect(retry.outcome).toBe("ok");
       const afterRetry = await counts(proposal.intentId);
@@ -778,7 +842,7 @@ describe.skipIf(!connectionString)(
             name: "respond_to_confirmation",
             args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
           },
-          makeCtx(session, "r03_b_commit_fault"),
+          makeCtx(session, "r03_b_commit_fault", proposal),
         ),
       ).rejects.toThrow("injected connection loss before write");
       fault = undefined;
@@ -796,7 +860,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_b_commit_retry"),
+        makeCtx(session, "r03_b_commit_retry", proposal),
       );
       expect(retry.outcome).toBe("ok");
       const afterRetry = await counts(proposal.intentId);
@@ -824,7 +888,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(setupSession, "r03_change_rollback_setup"),
+        makeCtx(setupSession, "r03_change_rollback_setup", createProposal),
       );
       expect(created.outcome).toBe("ok");
       const orderId = String(created.data.booking_ref);
@@ -832,6 +896,10 @@ describe.skipIf(!connectionString)(
       expect(beforeOrder.aggregateVersion).toBe(1);
 
       const changeSession = await seedSession(setupSession);
+      const changeGrantRef = await seedBookingAccessGrant(
+        changeSession,
+        orderId,
+      );
       const changeProposal = await seedProposal(
         changeSession,
         "change_booking",
@@ -840,6 +908,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 1,
           changes: { passenger_instructions: "請在側門等候" },
         },
+        { identityGrantRef: changeGrantRef },
       );
       fault = {
         matches: (sql) => sql.includes("INSERT INTO voice.call_resource_link"),
@@ -854,7 +923,7 @@ describe.skipIf(!connectionString)(
               decision: "confirm",
             },
           },
-          makeCtx(changeSession, "r03_change_rollback_fault"),
+          makeCtx(changeSession, "r03_change_rollback_fault", changeProposal),
         ),
       ).rejects.toThrow("injected response loss after write");
       fault = undefined;
@@ -887,7 +956,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(changeSession, "r03_change_rollback_retry"),
+        makeCtx(changeSession, "r03_change_rollback_retry", changeProposal),
       );
       expect(retry.outcome).toBe("ok");
       const committed = await pool.query<{
@@ -925,7 +994,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(setupSession, "r03_change_setup"),
+        makeCtx(setupSession, "r03_change_setup", createProposal),
       );
       expect(created.outcome).toBe("ok");
       const orderId = String(created.data.booking_ref);
@@ -936,6 +1005,10 @@ describe.skipIf(!connectionString)(
       // change_booking: passenger_instructions is the simplest field to move
       // without touching location resolution.
       const changeSession = await seedSession(setupSession);
+      const changeGrantRef = await seedBookingAccessGrant(
+        changeSession,
+        orderId,
+      );
       const changeProposal = await seedProposal(
         changeSession,
         "change_booking",
@@ -944,6 +1017,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 1,
           changes: { passenger_instructions: "請在側門等候" },
         },
+        { identityGrantRef: changeGrantRef },
       );
       const changeRes = await ports.executeToolCall(
         {
@@ -953,7 +1027,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(changeSession, "r03_change"),
+        makeCtx(changeSession, "r03_change", changeProposal),
       );
       expect(changeRes.outcome).toBe("ok");
       const changeCounts = await counts(changeProposal.intentId);
@@ -977,6 +1051,10 @@ describe.skipIf(!connectionString)(
       // an uncaught ApiRequestError crashing the tool call (the gap this
       // task also closes).
       const staleCancelSession = await seedSession(setupSession);
+      const staleCancelGrantRef = await seedBookingAccessGrant(
+        staleCancelSession,
+        orderId,
+      );
       const staleCancelProposal = await seedProposal(
         staleCancelSession,
         "cancel_booking",
@@ -986,6 +1064,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 1,
           feeKnown: false,
         },
+        { identityGrantRef: staleCancelGrantRef },
       );
       const staleCancelRes = await ports.executeToolCall(
         {
@@ -995,7 +1074,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(staleCancelSession, "r03_cancel_stale"),
+        makeCtx(staleCancelSession, "r03_cancel_stale", staleCancelProposal),
       );
       expect(staleCancelRes.outcome).toBe("rejected");
       expect(staleCancelRes.error_code).toBe("ORDER_VERSION_CHANGED");
@@ -1008,6 +1087,10 @@ describe.skipIf(!connectionString)(
       // Re-confirm against the current (v2) version succeeds and commits
       // the cancellation, intent bind, and call_resource_link atomically.
       const cancelSession = await seedSession(setupSession);
+      const cancelGrantRef = await seedBookingAccessGrant(
+        cancelSession,
+        orderId,
+      );
       const cancelProposal = await seedProposal(
         cancelSession,
         "cancel_booking",
@@ -1017,6 +1100,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 2,
           feeKnown: false,
         },
+        { identityGrantRef: cancelGrantRef },
       );
       const cancelRes = await ports.executeToolCall(
         {
@@ -1026,7 +1110,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(cancelSession, "r03_cancel"),
+        makeCtx(cancelSession, "r03_cancel", cancelProposal),
       );
       expect(cancelRes.outcome).toBe("ok");
       expect(cancelRes.data.status).toBe("cancelled");

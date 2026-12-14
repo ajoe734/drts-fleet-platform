@@ -2,6 +2,7 @@ import React, {
   createContext,
   useContext,
   useEffect,
+  useMemo,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -58,11 +59,22 @@ export function useNativePassengerRuntime() {
 }
 function NativePassengerPaymentRoute({
   runtime,
+  passengerId,
+  identityVersion,
 }: {
   runtime: NativePassengerRuntime;
+  passengerId: string | undefined;
+  identityVersion: number;
 }) {
   const [managedFields, setManagedFields] =
     useState<PassengerPaymentFieldsAvailability>({ status: "unavailable" });
+  const pendingBind = useMemo(
+    () =>
+      passengerId
+        ? runtime.pendingPaymentBindPort(passengerId, identityVersion)
+        : undefined,
+    [runtime, passengerId, identityVersion],
+  );
   const { options, payment: client } = runtime;
   const renderer = options.renderPaymentFields;
   const hostedFieldsView = renderer
@@ -74,6 +86,7 @@ function NativePassengerPaymentRoute({
       fields={renderer ? managedFields : options.paymentFields}
       hostedFieldsView={hostedFieldsView}
       browser={options.paymentBrowser}
+      {...(pendingBind ? { pendingBind } : {})}
       onSupport={() => runtime.contactSupport()}
     />
   );
@@ -378,6 +391,8 @@ function ApplicationBody() {
           <NativePassengerPaymentRoute
             key={state.identityVersion}
             runtime={runtime}
+            passengerId={state.account?.drtsPassengerId}
+            identityVersion={state.identityVersion}
           />
         )}
         {state.route.kind === "account" && (

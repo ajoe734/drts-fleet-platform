@@ -221,9 +221,43 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
+
+  it.each([undefined, "invalid-offline-key"])(
+    "keeps controlled downloads explicitly UNSIGNED when the PDF signing key is %s",
+    async (key) => {
+      vi.stubEnv("BANK_ARTIFACT_SIGNING_PRIVATE_KEY", key);
+      vi.stubEnv("BANK_SIGNING_PRIVATE_KEY", undefined);
+      const session = signSessionRole("bank_finance", "acme");
+      const response = await getStatementArtifact(
+        new NextRequest(
+          "https://bank.example.invalid/artifacts/statements/2026-08",
+          {
+            headers: { cookie: `drts_bank_console_session=${session}` },
+          },
+        ),
+        { params: Promise.resolve({ id: "2026-08" }) },
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-drts-signature")).toBe("c".repeat(64));
+      expect(response.headers.get("x-drts-pdf-signature-status")).toBe(
+        "UNSIGNED",
+      );
+      expect(response.headers.get("x-drts-pdf-signature-algorithm")).toBe(
+        "NONE",
+      );
+      expect(response.headers.get("x-drts-pdf-signature-key-id")).toBe("NONE");
+      expect(response.headers.has("x-drts-pdf-signature")).toBe(false);
+      expect(response.headers.get("x-drts-artifact-sha256")).toBe(
+        createHash("sha256")
+          .update(new Uint8Array(await response.arrayBuffer()))
+          .digest("hex"),
+      );
+    },
+  );
 
   it("allows bank_finance and bank_program_admin to download statement artifacts with valid server session cookie", async () => {
     const signedFinance = signSessionRole("bank_finance", "acme");

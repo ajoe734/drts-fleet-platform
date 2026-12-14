@@ -22,6 +22,7 @@ from common import (
     load_config,
     load_json,
     load_status,
+    normalize_agent_id,
     relpath,
     render_template,
     run_command,
@@ -31,7 +32,12 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from control_plane.domain.chair_policy import candidate_ci_blockers_recoverable, candidate_ci_recovery_identity
+from control_plane.domain.chair_policy import (
+    candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
+)
+from control_plane.domain.dispatch_policy import claim_snapshot, material_task_fingerprint
+from control_plane.domain.task_records import _task_branch
+from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -767,7 +773,8 @@ def run_ai_status(
     env: dict[str, str] = {}
     if actor:
         env["AI_NAME"] = actor
-    env.update({key: value for key, value in (extra_env or {}).items() if value})
+    # An explicit empty observation must mask any inherited CI or merge evidence.
+    env.update(extra_env or {})
     result = run_task_board_command(
         config,
         command,
@@ -869,14 +876,17 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:
-    match = re.fullmatch(
-        r"https://github\.com/[^/]+/[^/]+/actions/runs/(\d+)(?:/job/\d+)?(?:\?[^#]*)?",
-        str(check.get("detailsUrl") or ""),
-    )
-    return int(match.group(1)) if match else None
+    return github_actions_run_id(check.get("detailsUrl"))
 
 
-def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
+def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
+    return (run.get("workflow_id"), run.get("event"), run.get("head_branch"),
+            tuple(sorted(pr["number"] for pr in run["pull_requests"])))
+
+
+def latest_workflow_checks(
+    observation: dict[str, Any], *, required_run_id: int | None = None,
+) -> tuple[list[Any], list[dict[str, Any]]]:
     """Discard an older run only with matching head and workflow context."""
     checks = observation.get("statusCheckRollup") or []
     if observation.get("workflowRunLookupFailed"):
@@ -887,6 +897,10 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
     if not isinstance(rows, list):
         raise ValueError("Invalid workflow run provenance")
     observed_ids = {action_run_id(check) for check in checks if isinstance(check, dict)} - {None}
+    # A partial rollup may omit the original failure. Require its metadata
+    # and apply the same head, branch and supersession rules as visible jobs.
+    if required_run_id is not None:
+        observed_ids.add(required_run_id)
     by_id: dict[int, dict[str, Any]] = {}
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), int):
@@ -908,7 +922,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
-        context = (run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs)))
+        context = _workflow_context(run)
         contexts[run_id] = context
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
@@ -937,7 +951,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
             or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs)
         ):
             raise ValueError("Incomplete newer workflow context")
-        context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
+        context = _workflow_context(run)
         previous = latest.get(context)
         if previous is None and not is_pr_run:
             continue
@@ -975,6 +989,7 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
 
 
 IN_FLIGHT_WORKFLOW_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
+FAILED_WORKFLOW_CONCLUSIONS = frozenset({"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"})
 
 
 def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
@@ -999,6 +1014,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     if not isinstance(checks, list) or not checks:
         return "queued", ""
     details_url = ""
+    failures: dict[int | None, str] = {}
     pending = False
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
@@ -1014,31 +1030,36 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         status = str(check.get("status") or "").upper()
         check_url = str(check.get("detailsUrl") or "")
         details_url = details_url or check_url
-        if conclusion in {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", check_url or details_url
-        if conclusion == "CANCELLED":
+        if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
             run_id = action_run_id(check)
             # Before GitHub publishes a replacement run or final workflow
             # conclusion, a completed CANCELLED job within an exact matched
             # workflow still queued/in progress is incomplete CI.
-            if run_id is not None and _is_inflight_workflow_run(runs_by_id.get(run_id)):
+            if conclusion == "CANCELLED" and _is_inflight_workflow_run(runs_by_id.get(run_id)):
                 pending = True
                 continue
-            return "failure", check_url or details_url
+            failures.setdefault(run_id, check_url)
         if status != "COMPLETED" or not conclusion:
             pending = True
     for run in workflow_runs:
         conclusion = str(run.get("conclusion") or "").upper()
-        if conclusion in {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", str(run.get("html_url") or details_url)
+        if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
+            url = str(run.get("html_url") or "")
+            failures.setdefault(run["id"], url if github_actions_run_id(url) == run["id"] else "")
         # New dependent jobs may not have check rows yet. The workflow itself
         # must finish before its partial set of successful jobs can prove CI.
         if str(run.get("status") or "").upper() != "COMPLETED" or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
             pending = True
+    if failures:
+        # The board stores one run. Never attribute an unlinked failure or
+        # failures from distinct workflows to an arbitrary visible job.
+        return "failure", next(iter(failures.values())) if len(failures) == 1 else ""
     return ("running" if pending else "success"), details_url
 
 
-def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
+def candidate_ci_recovery_observation_succeeded(
+    observation: dict[str, Any], *, failed_run_id: int | None = None,
+) -> tuple[bool, str]:
     """Stricter than candidate_ci_status, for explicit CI recovery only.
 
     candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
@@ -1053,11 +1074,24 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
     if ci_status != "success":
         return False, ""
     try:
-        checks, workflow_runs = latest_workflow_checks(observation)
+        checks, workflow_runs = latest_workflow_checks(observation, required_run_id=failed_run_id)
     except (ValueError, TypeError):
         return False, ""
     if not workflow_runs:
         return False, ""
+    failed_context = None
+    if failed_run_id is not None:
+        failed = next(run for run in observation["workflowRuns"] if run["id"] == failed_run_id)
+        # Even a superseded URL may have been inherited from a green sibling.
+        # Require an actual failed run or evidence that it was rerun.
+        attempt = failed.get("run_attempt")
+        conclusion = str(failed.get("conclusion") or "").upper()
+        if str(failed.get("status") or "").upper() != "COMPLETED" or not (
+            conclusion in FAILED_WORKFLOW_CONCLUSIONS
+            or (conclusion == "SUCCESS" and isinstance(attempt, int) and attempt >= 2)
+        ):
+            return False, ""
+        failed_context = _workflow_context(failed)
     successful_jobs: dict[int, str] = {}
     for row in latest_check_runs(checks, separate_runs=True):
         conclusion = str(row.get("conclusion") or "").upper()
@@ -1076,6 +1110,8 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
             return False, ""
         if not job_url:
             return False, ""
+        if failed_context is not None and _workflow_context(run) != failed_context:
+            continue
         if not recovery_url and any(pr["number"] == pr_number for pr in run["pull_requests"]):
             recovery_url = job_url
     return bool(recovery_url), recovery_url
@@ -1118,11 +1154,77 @@ def candidate_pr_for_task(
     return int(found["number"])
 
 
+def _has_active_worker(runtime_state: dict[str, Any], task_id: str) -> bool:
+    return any(w.get("task_id") == task_id and is_active_worker(w)
+               for w in runtime_state.get("workers", {}).values())
+
+
+def _retry_has_local_work(
+    config: dict[str, Any], task: dict[str, Any], runtime_state: dict[str, Any],
+) -> bool:
+    """Check both the published branch and where the owner actually worked."""
+    if not config.get("paths", {}).get("status_file"):
+        return False
+    root = config_path(config, "status_file").parent
+    owner = normalize_agent_id(task["owner"])
+    override = str(task.get("execution_branch") or "").strip()
+    branches: dict[str, set[str]] = {
+        task["candidate_branch"]: set(),
+        override or _task_branch(owner, task["id"]): set(),
+    }
+    # Worker history can outlive a branch override. Ignore reviewer worktrees
+    # and dispatches fenced to older candidates, even on the same task.
+    for worker in runtime_state.get("workers", {}).values():
+        if worker.get("task_id") != task["id"] or normalize_agent_id(worker.get("agent_id")) != owner:
+            continue
+        metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
+        if metadata.get("dispatch_role", "owner") != "owner" or any(
+            metadata.get(f"dispatch_{key}", task[key]) != task[key]
+            for key in ("candidate_sha", "candidate_generation")
+        ):
+            continue
+        branch = worker.get("task_branch") or metadata.get("task_branch")
+        workspace = worker.get("workspace_root") or metadata.get("workspace_root")
+        if branch:
+            paths = branches.setdefault(branch, set())
+            if workspace:
+                paths.add(workspace)
+
+    try:
+        for branch, paths in branches.items():
+            ref = f"refs/heads/{branch}"
+            result = subprocess.check_output(
+                ["git", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)", ref],
+                cwd=root, stderr=subprocess.PIPE, timeout=5,
+            )
+            if not result.startswith(ref.encode() + b"\0"):
+                if paths or branch == override:
+                    return True
+                continue  # No local ref for a remote candidate or unused default.
+            _, tip, workspace = result.removesuffix(b"\n").split(b"\0", 2)
+            if tip != task["candidate_sha"].encode():
+                return True
+            # Never run Git in an arbitrary worker-supplied directory. A
+            # detached or switched workspace is not evidence of a clean retry.
+            if any(os.fsencode(path) != workspace for path in paths):
+                return True
+            if workspace and subprocess.check_output(
+                ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal"],
+                cwd=workspace, stderr=subprocess.PIPE, timeout=5,
+            ):
+                return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+    return False
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    *,
+    runtime_state: dict[str, Any] | None = None,
 ) -> bool:
     """Write GitHub CI/merge evidence only through ai-status' candidate transaction."""
     if not (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True):
@@ -1131,7 +1233,16 @@ def reconcile_candidate_lifecycle(
     changed = False
     for task in status.get("tasks", []):
         blocked = task.get("status") == "blocked"
-        if blocked:
+        retry = runtime_state is not None and retained_ci_retry(status, task)
+        if retry:
+            if (not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", task["pr_url"])
+                    or _has_active_worker(runtime_state, task["id"])):
+                continue
+            failed_run_id = github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
+            if not failed_run_id:
+                continue
+            retry_snapshot = claim_snapshot(task)
+        elif blocked:
             # Refresh eligible waits outside the Chair window as well. The
             # board stays blocked until Chair verification.
             identity = candidate_ci_recovery_identity(task)
@@ -1148,6 +1259,19 @@ def reconcile_candidate_lifecycle(
             continue
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
+        if retry:
+            # Failure sent the task to its owner. Only the same, strictly verified
+            # open PR can return to its previous route. No merge or new approval.
+            if (retry_snapshot != claim_snapshot(task) or head_sha != candidate_sha
+                    or observation.get("url") != task["pr_url"]
+                    or observation.get("headRefName") != task["candidate_branch"]
+                    or observation.get("number") != number or observation.get("isDraft") is not False
+                    or observation.get("mergeCommit")):
+                continue
+            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
+                observation, failed_run_id=failed_run_id)
+            if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
+                continue
         if blocked and (
             head_sha != candidate_sha or observation.get("url") != task["pr_url"]
             or observation.get("headRefName") != task["candidate_branch"]
@@ -1210,14 +1334,18 @@ def reconcile_candidate_lifecycle(
         }
         if task.get("candidate_generation"):
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
+        if retry:
+            if _retry_has_local_work(config, task, runtime_state) or _has_active_worker(runtime_state, task["id"]):
+                continue
+            env["OBSERVED_RETRY_SNAPSHOT"] = retry_snapshot
+            env["CI_RUN_URL"] = recovery_url
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
             env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
             if recovered:
                 env["CI_RUN_URL"] = recovery_url
-        # Compare the fields the board transaction can persist. An empty URL
-        # leaves prior evidence intact, and a task in review cannot record a merge.
+        # A fresh failure supersedes the previous URL even when it has no link.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
@@ -1226,7 +1354,7 @@ def reconcile_candidate_lifecycle(
             observed_fields["ci_recovery_generation"] = task["candidate_generation"] if recovered else ""
         for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
                                 ("CI_RUN_URL", "ci_run_url")):
-            if env[env_name]:
+            if env[env_name] or (field == "ci_run_url" and ci_status == "failure"):
                 observed_fields[field] = env[env_name]
         if task.get("status") == "integrating" and merge_sha:
             observed_fields["merge_sha"] = merge_sha
@@ -1883,6 +2011,65 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def wake_progress_on_ci(runtime_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+    """Expire only the last owner's progress delay. Never hand off from prose."""
+    now = _iso_now_dt()
+    workers = runtime_state.get("workers", {})
+    active = {w.get("task_id") for w in workers.values() if is_active_worker(w)}
+    indexed = {t["id"]: t for t in status.get("tasks", []) if t.get("id")}
+    changed = False
+    for task in indexed.values():
+        if (task.get("status") != "in_progress" or task.get("id") in active
+                or task.get("candidate_sha") or task.get("external_gate") or task.get("waiting_for")
+                or task.get("non_dispatchable") or task.get("dispatch_hold_reason")):
+            continue
+        owner = str(task.get("owner") or "").lower()
+        attempts = [w for w in workers.values() if w.get("task_id") == task.get("id")
+                    and owner and str(w.get("agent_id") or "").lower() == owner]
+        if not attempts:
+            continue
+        attempt = max(attempts, key=lambda w: str(w.get("completed_at") or w.get("last_event_at") or ""))
+        metadata = (attempt.get("request_snapshot") or {}).get("metadata") or {}
+        if (attempt.get("status") != "completed" or attempt.get("terminal_outcome") != "progress"
+                or metadata.get("dispatch_role") != "owner" or not attempt.get("task_branch")
+                or attempt.get("progress_fingerprint") != material_task_fingerprint(task, indexed)):
+            continue
+        end = _parse_iso(attempt.get("completed_at"))
+        resume = _parse_iso(attempt.get("redispatch_after"))
+        match = re.match(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]*)\b", str(attempt.get("pr_url") or ""))
+        if not match or not end or not resume or not end < now < resume:
+            continue
+        number = int(match[1])
+        try:
+            observed = candidate_pr_observation(repo, number)
+            head = str(observed.get("headRefOid") or "")
+            if (observed.get("state") != "OPEN" or observed.get("url") != match[0]
+                    or observed.get("number") != number or observed.get("headRefName") != attempt["task_branch"]
+                    or not re.fullmatch("[0-9a-f]{40}", head)
+                    or not re.search(rf"(?<![0-9a-f]){head}(?![0-9a-f])", str(task.get("next") or ""))):
+                continue
+            _, runs = latest_workflow_checks(observed)
+            for run in runs:
+                updated = _parse_iso(run.get("updated_at"))
+                if (run.get("event") != "pull_request" or run.get("status") != "completed"
+                        or run.get("conclusion") not in {"success", "failure", "cancelled", "timed_out", "action_required"}
+                        or not any(pr["number"] == number for pr in run["pull_requests"])
+                        or not updated or not end < updated <= now):
+                    continue
+                attempt["progress_ci_wakeup"] = {
+                    "head_sha": head, "run_id": run["id"], "updated_at": run["updated_at"],
+                    "previous_redispatch_after": attempt.pop("redispatch_after"),
+                }
+                changed = True
+                break
+        except GitHubBusOffline:
+            raise
+        except (GitHubBusError, ValueError, TypeError, KeyError):
+            # Malformed or unavailable optional evidence leaves the original timer in force.
+            continue
+    return changed
+
+
 def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
     bus_cfg = config.get("github_bus", {}) or {}
     if not bus_cfg.get("enabled", False):
@@ -1910,7 +2097,7 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         changed = False
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
-        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo, runtime_state=runtime_state) or changed
         status = load_status(config)
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
         status = load_status(config)
@@ -1920,6 +2107,8 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)
+        if bus_cfg.get("candidate_reconcile_enabled", True):
+            changed = wake_progress_on_ci(runtime_state, status, repo) or changed
         bus_state["offline_until"] = None
         bus_state["last_error"] = None
         save_bus_state(config, bus_state)

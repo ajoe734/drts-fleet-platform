@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
+  nativeConfirmationUtteranceSchema,
   bookingRequirementsSchema,
   voiceToolErrorCodeSchema,
   type BookingQualification,
@@ -1053,6 +1054,7 @@ export class VoiceConfirmationService {
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
     authorizedOrderIds?: string[];
+    signal?: AbortSignal;
     onConfirmed?: (
       tx: VoiceQueryExecutor,
       proposal: VoiceProposalRecord,
@@ -1182,6 +1184,27 @@ export class VoiceConfirmationService {
             "Proposal was already consumed; reconcile operation status via get_operation_status.",
         };
       }
+      const revoked = {
+        ok: false,
+        errorCode: "NEWER_INPUT_PENDING",
+        message:
+          "Confirmation decision was revoked before transaction acceptance.",
+      } as const;
+      if (input.decision === "confirm") {
+        if (input.signal?.aborted) return revoked;
+        // The session lock serializes presentation, but a separate writer
+        // can still hold the answer row. Wait here, before checking expiry
+        // and reading the active slot, so the consuming UPDATE cannot be
+        // the first attempt to acquire that row after the final abort check.
+        await tx.query(
+          `SELECT confirmation_id FROM voice.confirmation
+           WHERE voice_session_id = $1 AND proposal_id = $2
+             AND state = 'awaiting_answer'
+           FOR UPDATE`,
+          [input.voiceSessionId, proposal.proposalId],
+        );
+        if (input.signal?.aborted) return revoked;
+      }
       if (Date.parse(proposal.expiresAt) <= Date.now()) {
         await this.repository.updateProposalStatus(
           proposal.proposalId,
@@ -1296,7 +1319,7 @@ export class VoiceConfirmationService {
 
       if (
         session.pendingInput ||
-        input.trustedContext.inputEpoch < session.inputEpoch
+        input.trustedContext.inputEpoch !== session.inputEpoch
       ) {
         return {
           ok: false,
@@ -1304,6 +1327,46 @@ export class VoiceConfirmationService {
           message: "A newer caller utterance arrived before confirmation.",
         };
       }
+      // R03 F02: epoch is a concurrency fence, not proof of speech onset.
+      // Only the authenticated worker can attest local non-echo caller speech
+      // after this exact completed playback. The gateway strips model args
+      // from trustedContext; missing/legacy metadata must be replayed.
+      const armedAtInputEpoch =
+        active.evidence && typeof active.evidence === "object"
+          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
+          : undefined;
+      const evidence = nativeConfirmationUtteranceSchema.safeParse(
+        input.trustedContext.confirmationUtterance,
+      );
+      if (
+        typeof armedAtInputEpoch !== "number" ||
+        !Number.isSafeInteger(armedAtInputEpoch) ||
+        armedAtInputEpoch < 0 ||
+        armedAtInputEpoch > session.inputEpoch ||
+        !evidence.success ||
+        evidence.data.echoFiltered !== true ||
+        evidence.data.callerLegId !== input.voiceSessionId ||
+        input.trustedContext.voiceSessionId !== input.voiceSessionId ||
+        evidence.data.confirmationId !== active.confirmationId ||
+        evidence.data.providerResponseId !==
+          input.trustedContext.providerResponseId ||
+        evidence.data.providerCallId !== input.trustedContext.providerCallId ||
+        input.trustedContext.sourceUtteranceRefs.length !== 1 ||
+        input.trustedContext.sourceUtteranceRefs[0] !==
+          evidence.data.sourceUtteranceRef ||
+        evidence.data.startedAfterPlaybackSeq !==
+          active.armedAfterPlaybackSeq ||
+        evidence.data.playbackGeneration !== active.playbackGeneration
+      ) {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+          message:
+            "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
+        };
+      }
+
+      if (input.signal?.aborted) return revoked;
 
       const confirmedAt = new Date().toISOString();
       await tx.query(

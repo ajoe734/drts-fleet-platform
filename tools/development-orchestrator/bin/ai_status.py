@@ -56,8 +56,10 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     CANDIDATE_CI_RECOVERED,
     CANDIDATE_CI_RECOVERY_IDENTITY_KEYS,
     candidate_ci_blockers_recoverable,
+    github_actions_run_id,
     open_task_blockers,
     candidate_ci_recovery_identity,
+    retained_ci_retry,
     open_blocker_fingerprint,
 )
 
@@ -1722,12 +1724,16 @@ def write_current_work(state: dict[str, Any], logs: list[dict[str, Any]]) -> Non
         lines.append("| _(none)_ | - | - | - | - | - |")
 
     lines.extend(["", "## Latest Checkpoints", ""])
-    if current_logs:
-        for entry in current_logs:
-            task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
-            lines.append(f"- {entry['ts']} {entry['agent']}:{task_id} {entry['message']}")
-    else:
-        lines.append("- No checkpoints yet.")
+    checkpoint_lines: list[str] = []
+    for entry in current_logs:
+        description = str(entry.get("message") or "").strip() or str(entry.get("type") or "").strip()
+        if not description:
+            continue
+        task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
+        ts = entry.get("ts") or "-"
+        agent = entry.get("agent") or "-"
+        checkpoint_lines.append(f"- {ts} {agent}:{task_id} {description}")
+    lines.extend(checkpoint_lines or ["- No checkpoints yet."])
 
     atomic_write_text(CURRENT_WORK_FILE, "\n".join(lines) + "\n")
 
@@ -2254,11 +2260,25 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
             f"Cannot start {task_id} from {task['status']}; use note/progress for a status report, "
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
         )
+    if task.get("candidate_sha"):
+        require_dispatched_candidate(task)
+        if os.environ.get("ORCH_RUN_ID") and task.get("status") in {"review", "integrating", "blocked"}:
+            raise SystemExit("Candidate is no longer awaiting owner work")
+        # CI failure redispatches the owner even when the reviewer already
+        # approved this generation. Acknowledging that dispatch is not a
+        # reopen. Explicit authoring and unreviewed starts still invalidate.
+        retry_dispatch = (
+            os.environ.get("ORCH_RUN_ID")
+            and os.environ.get("ORCH_DISPATCH_ROLE") == "owner"
+            and os.environ.get("ORCH_DISPATCH_AGENT") == actor
+            and os.environ.get("ORCH_DISPATCH_TASK_ID") == task_id
+            and task.get("reviewed_sha") == task["candidate_sha"]
+            and retained_ci_retry(state, task)
+        )
+        if not retry_dispatch:
+            task["candidate_review_handoff"] = None
     timestamp = iso_now()
     record_implementation_owner(task, actor)
-    if task.get("candidate_sha"):
-        # Explicit owner work requires a fresh handoff, even at the same SHA.
-        task["candidate_review_handoff"] = None
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
@@ -2269,7 +2289,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
 
 def require_dispatched_candidate(task: dict[str, Any]) -> None:
     if os.environ.get("ORCH_RUN_ID") and any(
-        os.environ.get("ORCH_DISPATCH_" + key.upper()) != task[key]
+        os.environ.get("ORCH_DISPATCH_" + key.upper()) != (task.get(key) or "")
         for key in ("candidate_sha", "candidate_generation")
     ):
         raise SystemExit("Candidate changed since owner dispatch")
@@ -2322,10 +2342,12 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can progress {task_id}")
     if len(args) > 2:
         wait_for_ci_dependencies(state, task, args[3:])
-    if task.get("status") in {"acceptance", "done"}:
-        # Acceptance workers report verification progress without changing the
-        # already merged candidate. Reopening implementation is a separate
-        # reviewer action; a status report must never discard its provenance.
+    if task.get("status") in {"acceptance", "done"} or (
+        task.get("status") == "integrating" and task.get("candidate_sha")
+        and task.get("reviewed_sha") == task["candidate_sha"]
+    ):
+        # A late progress report after CI recovery or merge must not discard
+        # the reviewed candidate. Reopening implementation is a separate action.
         command_note(state, args)
         return
     timestamp = iso_now()
@@ -2738,6 +2760,17 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     observed_generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
     if observed_generation and task.get("candidate_generation") != observed_generation:
         return
+    retry = os.environ.get("OBSERVED_RETRY_SNAPSHOT")
+    if retry and (
+        retry != claim_snapshot(task) or not retained_ci_retry(state, task)
+        or observed_generation != task.get("candidate_generation") or head_sha != candidate_sha
+        or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
+        or os.environ.get("PR_URL") != task["pr_url"]
+        or ci_status != "success" or merge_sha
+        or not github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
+        or not github_actions_run_id(os.environ.get("CI_RUN_URL"), pr_url=task["pr_url"])
+    ):
+        return
     observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"
     if observed_blocked and task.get("status") != "blocked":
         return
@@ -2766,6 +2799,13 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         )
         return
 
+    # An ordinary observation may have left the bus before CI failed or the
+    # owner resumed work. Only the fenced retry above can return a reviewed
+    # candidate from owner work to integration, never a delayed rollup/merge.
+    if (task.get("status") == "in_progress" and task.get("reviewed_sha") == candidate_sha
+            and not retry and ci_status not in {"failure", "merge_conflict", "closed"}):
+        return
+
     observed_branch = os.environ.get("CANDIDATE_BRANCH", "").strip()
     if observed_branch and task.get("candidate_branch") and task["candidate_branch"] != observed_branch:
         raise SystemExit("CANDIDATE_BRANCH must match the frozen handoff branch")
@@ -2790,6 +2830,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         value = os.environ.get(env_name, "").strip()
         if value:
             task[key] = value
+        elif key == "ci_run_url" and ci_status == "failure":
+            task.pop(key, None)
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
