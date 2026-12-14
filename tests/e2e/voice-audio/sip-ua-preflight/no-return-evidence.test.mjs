@@ -673,6 +673,25 @@ for (const hz of [700, 950]) {
   });
 }
 
+test("checks both clipping limits even on the last sample after valid first markers", (t) => {
+  const { write, capture, check } = fixture(t);
+  const bytes = wav(...Array(6).fill(450), 0);
+  for (const sign of [1, -1]) {
+    bytes.writeInt16LE(sign * 31999, bytes.length - 2);
+    write(ingress, bytes);
+    assert.equal(check().ingress_first_markers, 6);
+    bytes.writeInt16LE(sign * 32000, bytes.length - 2);
+    write(ingress, bytes);
+    assert.throws(check, /Clipped/);
+  }
+  write(ingress, wav(...Array(6).fill(450)));
+  const rows = trace();
+  const last = rows.at(-3);
+  last[last.length - 1] = 0x00; // PCMU decodes to -32124
+  capture(rows);
+  assert.throws(check, /Clipped/);
+});
+
 test("refuses a short capture with a plausible log, clean teardown and valid first clip", (t) => {
   const { capture, check } = fixture(t);
   const rows = trace();

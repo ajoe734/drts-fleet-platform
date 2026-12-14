@@ -125,27 +125,28 @@ function captureCount(log) {
 
 // Same 20 ms spectral test as audio.has_tone. A single forbidden frame
 // invalidates the control even though the caller needs three to interrupt.
-function hasTone(frame, hz) {
+function hasTone(frame, hz, energy) {
   let real = 0,
-    imag = 0,
-    energy = 0;
+    imag = 0;
   for (const [i, value] of frame.entries()) {
-    if (Math.abs(value) >= 32000) return false;
     const phase = (2 * Math.PI * hz * i) / rate;
     real += value * Math.cos(phase);
     imag += value * Math.sin(phase);
-    energy += value * value;
   }
-  return (
-    energy > samples * 500 ** 2 &&
-    real ** 2 + imag ** 2 >= 0.35 * samples * energy
-  );
+  return real ** 2 + imag ** 2 >= 0.35 * samples * energy;
 }
 
 function firstMarker(frame) {
-  requireEvidence(!hasTone(frame, 700), "Unexpected second caller WAV");
-  requireEvidence(!hasTone(frame, 950), "Unexpected return marker");
-  return Number(hasTone(frame, 450));
+  // A clipped frame cannot establish the absence of a forbidden marker.
+  let energy = 0;
+  for (const value of frame) {
+    requireEvidence(Math.abs(value) < 32000, "Clipped audio frame");
+    energy += value * value;
+  }
+  if (energy <= samples * 500 ** 2) return 0;
+  requireEvidence(!hasTone(frame, 700, energy), "Unexpected second caller WAV");
+  requireEvidence(!hasTone(frame, 950, energy), "Unexpected return marker");
+  return Number(hasTone(frame, 450, energy));
 }
 
 function verifyIngress(wav) {
