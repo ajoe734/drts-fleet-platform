@@ -375,3 +375,12 @@ SHA-256 `04b2eb1f0f01aa0ad1945b167171843448a51aa6b7c3e806496d434f13a112b7` 與 [
 上述兩份缺包樣本的 SHA-256 分別為 `799689d6e5e7b7357172f59bb879db30e7b5b4af6b17310881c7a5677c36b544`（357 包）及
 `b9bc686caeff5964961053170183444e8521d22207ffe003ec30c83c7eaeae16`（708 包，兩份 RR）。
 每案以 `fixture.capture` 重算 PCAP、擷取計數和雜湊。上方固定測試 `fb988e3ad` 在退修版為 72/84，退出 1。修正後 84/84，退出 0。
+
+從工作樹根目錄執行下列命令，`E` 指向主工作樹的 `.local/voice-e2e-sip-ua-spike-001-dev-3/6e536293a136-repair/`。
+使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3、Python 3.12.3 和 tcpdump 4.99.4。
+
+- `inputs.txt`、`history.txt` 記錄來源、雜湊與提交。執行 `timeout 70s bash "$E/rtcp-probe.sh"` 和 `timeout 70s bash "$E/closing.sh"`，兩版結果見同名 `.txt`。前者核對審查樣本和 tcpdump 離線解碼，後者分別核對結束 SR、RR 及第二份 BYE 的延遲。兩個比對腳本均退出 0。
+- `timeout 45s bash "$E/ticks.sh"` 退出 0，見 `ticks.txt`。27 個合成案例核對兩向 SR、RR、零欄位和同一微秒的擷取順序。當擷取時差為 10 ms，計入容差後 DLSR 1967 通過，1968 拒絕。
+- `compare.tap` 記錄本輪兩版及前六組固定測試。前六組在修正版為 25/25、42/42、52/52、56/56、69/69、71/71，均退出 0。沿用前兩輪的 `pj-probe.sh` 和 `interop.sh` 各限 90 秒，均退出 0，見 `pj-probe.txt` 和 `interop.txt`。雙 BYE 和偏移 48 的乾淨第一段通過，偏移 21 的末幀疊音在出向、ingress 及兩側均拒絕。
+- `f1448376e8dbf60ab70bc923e88fb39a52b44e56` 的 `verified/checks.txt` 記錄上方限時檢查。專測 84/84、語音 276/276、根層單入口 1/1、雙入口 2/2、六檔 338/338，均退出 0，零跳過。列檔 1257，語音 7，本入口 1。兩入口及根層型別、ESLint、Prettier、差異、提交格式與一致性均退出 0。共用依賴的 `@drts/passenger-client` 連結失效，按上方鎖檔離線隔離安裝，還原後 22 個連結與原紀錄相同。候選僅再補本文件，另見 `candidate-checks.txt`。
+- 未改 #3850。待 Codex2 獨審、GitHub bus 核對同版 CI 和 dev 合併後交回 `VOICE-E2E-SIP-UA-SPIKE-001`。原卡須替換 `run-hosted.sh` 第 80–88 行的提前成功判斷，保留 baseline 和 ingress 核對。合成資料只供離線驗證，未跑 hosted 或私有擷取，live D2 0。
