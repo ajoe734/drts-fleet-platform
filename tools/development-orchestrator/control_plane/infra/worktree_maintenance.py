@@ -176,6 +176,13 @@ def _diagnostic(message: str) -> str:
     return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
+def _worktree_admin_root(repo_root: Path) -> Path:
+    common = subprocess.check_output(
+        ["git", "rev-parse", "--git-common-dir"], cwd=repo_root, stderr=subprocess.PIPE, timeout=10.0,
+    )
+    return repo_root / os.fsdecode(common.removesuffix(b"\n")) / "worktrees"
+
+
 def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
     """Map each literal worktree path to its lock reason (None if unlocked)."""
     result = subprocess.run(
@@ -201,6 +208,16 @@ def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
         records[path] = reason
     if repo_root not in records:
         raise ValueError("worktree list missing canonical checkout")
+    # Git silently omits a linked checkout when it cannot read its gitdir
+    # pointer. Expect one record per admin directory plus the main checkout.
+    admin_root = _worktree_admin_root(repo_root)
+    try:
+        with os.scandir(admin_root) as entries:
+            linked = sum(entry.is_dir() for entry in entries)
+    except FileNotFoundError:
+        linked = 0
+    if len(records) != linked + 1:
+        raise ValueError(f"incomplete worktree list: expected {linked + 1}, got {len(records)}")
     return records
 
 
@@ -217,13 +234,10 @@ def _worktree_admin_dir(repo_root: Path, worktree: Path) -> Path | None:
     if text.startswith("gitdir: "):
         return worktree / text[len("gitdir: "):]
     # The worktree directory may already be gone while git still lists it.
-    common = _git_capture(repo_root, ["rev-parse", "--git-common-dir"], timeout=10.0)
-    if common.returncode != 0:
+    try:
+        candidate = _worktree_admin_root(repo_root) / worktree.name
+    except (OSError, subprocess.SubprocessError):
         return None
-    root = Path((common.stdout or "").strip())
-    if not root.is_absolute():
-        root = (repo_root / root).resolve()
-    candidate = root / "worktrees" / worktree.name
     return candidate if candidate.is_dir() else None
 
 
