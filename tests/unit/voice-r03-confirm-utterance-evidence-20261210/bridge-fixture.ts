@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import {
   muLawToPcm16,
@@ -87,6 +88,53 @@ export function makeSpeechMuLawFrame(frequency = 233): Uint8Array {
       );
     }),
   );
+}
+
+/** An eight-second rendering with a silent lead-in. Only carrier bytes that
+ * actually crossed the player boundary contribute to the returning packet. */
+export const longReflectionCases = [
+  [2945, 40, 1, 4800],
+  [3360, 96, 0.85, 4800],
+  [3200, 80, -1, 4800],
+  [2945, 40, 1, 52000],
+  [3360, 96, 0.85, 52000],
+  [3200, 80, -1, 52000],
+] as const;
+
+export function longReadback(samples: number) {
+  const sent: Uint8Array[] = [];
+  const prefix = 64000 - samples;
+  const seed = muLawToPcm16(
+    readFileSync("tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw"),
+  );
+  const wav = makeValidAsteriskWav(prefix + samples);
+  const view = new DataView(wav.buffer);
+  for (let i = 0; i < prefix + samples; i++)
+    view.setInt16(44 + 2 * i, i < prefix ? 0 : seed[i - prefix]!, true);
+  const player = createPbxConfirmationReadbackAudioPlayer(
+    {
+      sendAudio: (_id, chunk, transmitted) => {
+        sent.push(chunk.slice());
+        transmitted?.();
+      },
+    },
+    async () => wav,
+  );
+  return {
+    sent,
+    player,
+    reflection(offset: number, delay: number, gain: number) {
+      const played = muLawToPcm16(Buffer.concat(sent));
+      const start = prefix + offset;
+      return pcm16ToMuLaw(
+        Int16Array.from({ length: 160 }, (_, i) =>
+          Math.round(
+            0.55 * (played[start + i]! + gain * played[start + i - delay]!),
+          ),
+        ),
+      );
+    },
+  };
 }
 
 /** Two acoustically different renderings of the same proposal. Only the

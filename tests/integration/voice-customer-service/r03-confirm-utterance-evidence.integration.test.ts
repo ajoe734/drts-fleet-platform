@@ -42,6 +42,8 @@ import {
   createR03Bridge,
   differentReadbackRenderings,
   followUpAudio,
+  longReadback,
+  longReflectionCases,
   makeValidAsteriskWav,
   reflectReadback,
   transmitReadback,
@@ -1078,6 +1080,18 @@ describe.skipIf(!connectionString)(
             ),
           ),
         );
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
+
+    it.each(longReflectionCases)(
+      "rejects a reflected packet after an 8s readback at j=%i delay=%i gain=%s samples=%i, then creates exactly one callback for fresh speech",
+      async (j, delay, gain, samples) => {
+        const { sent, player, reflection } = longReadback(samples);
+        const f = await fixture(player);
+        await f.present();
+        expect(sent).toHaveLength(400);
+        f.bridge.inbound(reflection(j, delay, gain));
         await assertEchoRejectedThenSingleCallback(f, 329);
       },
     );
