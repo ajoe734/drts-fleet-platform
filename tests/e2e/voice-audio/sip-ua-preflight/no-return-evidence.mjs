@@ -116,11 +116,11 @@ function cleanupEvidence(data) {
 // ordered POSIX messages from pj_init and pjsua_create (2.17, select()).
 const callerStartup = [
   ["os_core_unix.c", /^ !pjlib 2\.17 for POSIX initialized$/],
-  ["sip_endpoint.c", /^  \.Creating endpoint instance\.\.\.$/],
-  ["pjlib", /^  \.select\(\) I\/O Queue created \(0x[0-9a-f]{1,16}\)$/],
-  ["sip_endpoint.c", /^  \.Module "mod-msg-print" registered$/],
-  ["sip_transport.c", /^  \.Transport manager created\.$/],
-  ["pjsua_core.c", /^  \.PJSUA state changed: NULL --> CREATED$/],
+  ["sip_endpoint.c", /^ {2}\.Creating endpoint instance\.\.\.$/],
+  ["pjlib", /^ {2}\.select\(\) I\/O Queue created \(0x[0-9a-f]{1,16}\)$/],
+  ["sip_endpoint.c", /^ {2}\.Module "mod-msg-print" registered$/],
+  ["sip_transport.c", /^ {2}\.Transport manager created\.$/],
+  ["pjsua_core.c", /^ {2}\.PJSUA state changed: NULL --> CREATED$/],
 ];
 
 function verifyCallerLog(log) {
