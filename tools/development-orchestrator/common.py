@@ -225,8 +225,15 @@ def load_json(path: Path, default: Any | None = None, *, strict_document: bool =
     return deepcopy(default)
 
 
+def _dump_json(payload: Any, *, indent: int | None = None) -> str:
+    text = json.dumps(payload, indent=indent, ensure_ascii=False)
+    # UTF-8 rejects only surrogates. Escape them after JSON has quoted literal
+    # backslashes so a filesystem byte 0xff stays distinct from the text \udcff.
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 def _json_text(payload: Any) -> str:
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return _dump_json(payload, indent=2) + "\n"
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -730,7 +737,7 @@ def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
         **entry,
     }
     log_path = config_path(config, "activity_log")
-    encoded_payload = json.dumps(payload, ensure_ascii=False)
+    encoded_payload = _dump_json(payload)
     with hold_jsonl_lock(log_path):
         # Rotation and append must share the same lock. Otherwise a rotator can
         # replace the file while another process appends, producing NUL-padded

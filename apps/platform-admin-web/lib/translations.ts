@@ -1848,15 +1848,19 @@ const en = {
   "partnerNotification.event.eta_changed": "ETA changed",
   "partnerNotification.event.driver_arrived": "Driver arrived",
   "partnerNotification.event.receipt_ready": "Receipt ready",
-  "partnerNotification.historical_unknown": "Historical Record (Device Unknown)",
+  "partnerNotification.event.trip_cancelled": "Trip cancelled",
+  "partnerNotification.historical_unknown":
+    "Historical Record (Device Unknown)",
   "partnerNotification.scopeDeniedTitle":
     "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED (incl. getBinding)",
   "partnerNotification.scopeDeniedBody":
     "You do not have access scope for this partner entry; the binding, delivery history, and all actions are hidden. This page provides no read-only fallback.",
-  "partnerNotification.secretHidden": "•••••••• (hidden on this page, not editable)",
+  "partnerNotification.secretHidden":
+    "•••••••• (hidden on this page, not editable)",
   "partnerNotification.webhookHelp":
     "Manage in the existing /webhooks admin (requires tenant:webhooks:write)",
-  "partnerNotification.testStatus.passed_current": "Test Passed · Current Endpoint",
+  "partnerNotification.testStatus.passed_current":
+    "Test Passed · Current Endpoint",
   "partnerNotification.testStatus.passed_stale":
     "Test Stale · Endpoint Fingerprint Changed",
   "partnerNotification.testStatus.failed": "Test Failed",
@@ -1929,27 +1933,31 @@ const en = {
     "Binding was updated by someone else (expectedVersion {version})",
   "partnerNotification.versionConflictBody":
     "Your selections are preserved. Reload, then save again; nothing is silently overwritten.",
-  "partnerNotification.selectWebhookLabel": "webhookId · Select an existing webhook",
+  "partnerNotification.selectWebhookLabel":
+    "webhookId · Select an existing webhook",
   "partnerNotification.selectWebhookHint":
     "Endpoint URL, secret, and timeout/retry remain managed by the existing webhook admin; not duplicated here",
   "partnerNotification.webhookListForbidden":
     "No permission to read the endpoint list (requires tenant:webhooks:read)",
   "partnerNotification.webhookListFailed": "Failed to load endpoints: {error}",
   "partnerNotification.eventTypesLabel": "eventTypes · Internal Events",
-  "partnerNotification.expectedVersionHint": "Optimistic lock · mismatch returns 409",
+  "partnerNotification.expectedVersionHint":
+    "Optimistic lock · mismatch returns 409",
   "partnerNotification.notSet": "Not set",
   "partnerNotification.noneValue": "None",
   "partnerNotification.versionTransition": "{from} → {to} after save",
   "partnerNotification.saveNoteBody":
     "After saving, the binding returns to test_pending; if the webhook endpoint fingerprint changes, the previous test becomes invalid and must be retested before enabling.",
   "partnerNotification.saving": "Saving...",
-  "partnerNotification.notFoundBody": "Select an existing webhook and events to create one.",
+  "partnerNotification.notFoundBody":
+    "Select an existing webhook and events to create one.",
   "partnerNotification.unexpectedError": "An unexpected error occurred",
   "partnerNotification.testUnexpectedError": "Unexpected error while testing",
   "partnerNotification.testFailedPrefix": "Test failed: ",
   "partnerNotification.resumeTestFailedPrefix": "Resume test failed: ",
   "partnerNotification.retryFailedGeneric": "Retry Failed",
-  "partnerNotification.deliveriesForbidden": "No permission to read delivery records (Forbidden)",
+  "partnerNotification.deliveriesForbidden":
+    "No permission to read delivery records (Forbidden)",
   // ── App ──
   "app.name": "DRTS Fleet",
   "app.sub": "Platform Admin",
@@ -4909,7 +4917,8 @@ const en = {
     "Canvas-aligned filter surface is reserved for the next iteration.",
   "fleetUi.filter": "Filter",
   "fleetUi.filterHide": "Hide filters",
-  "fleetUi.filterSearchPlaceholder": "Search plate, driver, contract, vehicle ID...",
+  "fleetUi.filterSearchPlaceholder":
+    "Search plate, driver, contract, vehicle ID...",
   "fleetUi.filterStatusAll": "All states",
   "fleetUi.filterClear": "Clear filters",
   "fleetUi.filterSummary": "Showing {shown} of {total}",
@@ -5666,15 +5675,18 @@ const zh: typeof en = {
   "partnerNotification.event.eta_changed": "ETA 變更",
   "partnerNotification.event.driver_arrived": "駕駛已抵達",
   "partnerNotification.event.receipt_ready": "收據就緒",
+  "partnerNotification.event.trip_cancelled": "行程已取消",
   "partnerNotification.historical_unknown": "歷史紀錄（裝置未知）",
   "partnerNotification.scopeDeniedTitle":
     "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED（含 getBinding）",
   "partnerNotification.scopeDeniedBody":
     "您無此夥伴 entry 的存取範圍；綁定、派送紀錄與所有動作皆不可見。此頁不提供唯讀降級。",
   "partnerNotification.secretHidden": "••••••••（此頁不顯示、不編輯）",
-  "partnerNotification.webhookHelp": "既有 /webhooks 管理（需 tenant:webhooks:write）",
+  "partnerNotification.webhookHelp":
+    "既有 /webhooks 管理（需 tenant:webhooks:write）",
   "partnerNotification.testStatus.passed_current": "測試通過 · 目前端點",
-  "partnerNotification.testStatus.passed_stale": "測試已失效 · 端點 fingerprint 已變",
+  "partnerNotification.testStatus.passed_stale":
+    "測試已失效 · 端點 fingerprint 已變",
   "partnerNotification.testStatus.failed": "測試失敗",
   "partnerNotification.testStatus.none": "尚未測試",
   "partnerNotification.retryDeny.terminal": "已是終止狀態",
@@ -5720,7 +5732,8 @@ const zh: typeof en = {
     "您沒有本 entry 綁定的寫入權限，無法執行生命週期操作（需 foundation:write）。",
   "partnerNotification.testRejectedBody":
     "夥伴端點回傳錯誤狀態碼，拒絕了測試要求，無法啟用。",
-  "partnerNotification.enableFailedBody": "無法啟用綁定，請確認測試狀態有效後重試。",
+  "partnerNotification.enableFailedBody":
+    "無法啟用綁定，請確認測試狀態有效後重試。",
   "partnerNotification.disableFailedBody": "無法停用綁定，請重試。",
   "partnerNotification.resumeFailedBody": "無法恢復綁定狀態，請重試。",
   "partnerNotification.testFailedAckBody":
@@ -5743,7 +5756,8 @@ const zh: typeof en = {
   "partnerNotification.selectWebhookLabel": "webhookId · 選擇既有 webhook",
   "partnerNotification.selectWebhookHint":
     "端點 URL、密鑰、逾時/重試由既有 webhook 管理維護，本頁不重複 CRUD",
-  "partnerNotification.webhookListForbidden": "無權限讀取端點列表 (需 tenant:webhooks:read)",
+  "partnerNotification.webhookListForbidden":
+    "無權限讀取端點列表 (需 tenant:webhooks:read)",
   "partnerNotification.webhookListFailed": "端點讀取失敗: {error}",
   "partnerNotification.eventTypesLabel": "eventTypes · 內部事件",
   "partnerNotification.expectedVersionHint": "樂觀鎖 · 不符將回 409",

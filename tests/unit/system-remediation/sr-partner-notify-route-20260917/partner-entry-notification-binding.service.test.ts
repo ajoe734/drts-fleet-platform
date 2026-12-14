@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME } from "@drts/contracts";
 
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import { PartnerEntryNotificationBindingController } from "../../../../apps/api/src/modules/tenant-partner/partner-entry-notification-binding.controller";
 import {
   computeEndpointFingerprint,
   PartnerEntryNotificationBindingService,
@@ -78,6 +80,9 @@ async function createHarness(
     tenantPartnerService,
     dispatchFacade,
   );
+  const bindingController = new PartnerEntryNotificationBindingController(
+    bindingService,
+  );
 
   const entry = await tenantPartnerService.createPlatformPartnerEntry({
     tenantId: "tenant-demo-001",
@@ -108,6 +113,7 @@ async function createHarness(
 
   return {
     tenantPartnerService,
+    bindingController,
     bindingService,
     bindingRepository,
     entry,
@@ -351,6 +357,347 @@ describe("PartnerEntryNotificationBindingService", () => {
     );
     expect(binding.validatedAt).toBeNull();
     expect(binding.validatedEndpointFingerprint).toBeNull();
+  });
+
+  it("formal PUT path accepts explicitly subscribed trip_cancelled alongside all five existing events without auto-subscribing", async () => {
+    const { bindingController, tenantPartnerService, entry } =
+      await createHarness(async () => jsonResponse(200, null));
+    const allExternalEvents = Object.values(
+      PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
+    );
+    expect(PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.trip_cancelled).toBe(
+      "passenger.trip_cancelled.v1",
+    );
+
+    const subscribedEndpoint = await tenantPartnerService.createWebhookEndpoint(
+      entry.tenantId,
+      {
+        url: "https://partner.example.test/webhooks/passenger-all",
+        secret: "whsec_partner_route_test_all",
+        events: [...allExternalEvents, TEST_WIRE_EVENT],
+      },
+    );
+
+    const created = await bindingController.putBinding(
+      ENTRY_SLUG,
+      {
+        webhookId: subscribedEndpoint.webhookId,
+        eventTypes: ["assignment_disclosure_ready"],
+        expectedVersion: 0,
+      },
+      PLATFORM_IDENTITY,
+      "req-create-v1",
+    );
+    expect(created.data.version).toBe(1);
+    expect(created.data.eventTypes).toEqual(["assignment_disclosure_ready"]);
+
+    const updated = await bindingController.putBinding(
+      ENTRY_SLUG,
+      {
+        webhookId: subscribedEndpoint.webhookId,
+        eventTypes: [
+          "assignment_disclosure_ready",
+          "assignment_replaced",
+          "eta_changed",
+          "driver_arrived",
+          "receipt_ready",
+          "trip_cancelled",
+        ],
+        expectedVersion: 1,
+      },
+      PLATFORM_IDENTITY,
+      "req-put-trip-cancelled",
+    );
+    expect(updated.data.version).toBe(2);
+    expect(updated.data.state).toBe("test_pending");
+    expect(updated.data.eventTypes).toEqual([
+      "assignment_disclosure_ready",
+      "assignment_replaced",
+      "eta_changed",
+      "driver_arrived",
+      "receipt_ready",
+      "trip_cancelled",
+    ]);
+  });
+
+  it("formal PUT path rejects trip_cancelled when endpoint is not subscribed to passenger.trip_cancelled.v1 and preserves existing binding and endpoint", async () => {
+    const { bindingController, tenantPartnerService, entry, endpoint } =
+      await createHarness(async () => jsonResponse(200, null));
+    await bindingController.putBinding(
+      ENTRY_SLUG,
+      {
+        webhookId: endpoint.webhookId,
+        eventTypes: ["assignment_disclosure_ready"],
+        expectedVersion: 0,
+      },
+      PLATFORM_IDENTITY,
+      "req-seed-existing",
+    );
+
+    let caught: unknown;
+    try {
+      await bindingController.putBinding(
+        ENTRY_SLUG,
+        {
+          webhookId: endpoint.webhookId,
+          eventTypes: ["assignment_disclosure_ready", "trip_cancelled"],
+          expectedVersion: 1,
+        },
+        PLATFORM_IDENTITY,
+        "req-unsubscribed-cancel",
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiRequestError);
+    const err = caught as ApiRequestError;
+    expect(err.getStatus()).toBe(409);
+    expect(err.code).toBe(
+      "PARTNER_NOTIFICATION_BINDING_ENDPOINT_EVENTS_MISSING",
+    );
+    expect(
+      (err.getResponse() as { error: { details: unknown } }).error.details,
+    ).toEqual({
+      webhookId: endpoint.webhookId,
+      missing: ["trip_cancelled"],
+    });
+
+    const existing = await bindingController.getBinding(
+      ENTRY_SLUG,
+      PLATFORM_IDENTITY,
+    );
+    expect(existing.data.version).toBe(1);
+    expect(existing.data.eventTypes).toEqual(["assignment_disclosure_ready"]);
+    const latestEndpoint = tenantPartnerService
+      .listWebhookEndpoints(entry.tenantId)
+      .find((item) => item.webhookId === endpoint.webhookId);
+    expect(latestEndpoint?.events).not.toContain("passenger.trip_cancelled.v1");
+  });
+
+  it("formal PUT path rejects unknown/disallowed event types without outdated five-event wording and preserves existing binding", async () => {
+    const { bindingController, endpoint } = await createHarness(async () =>
+      jsonResponse(200, null),
+    );
+    await bindingController.putBinding(
+      ENTRY_SLUG,
+      {
+        webhookId: endpoint.webhookId,
+        eventTypes: ["assignment_disclosure_ready"],
+        expectedVersion: 0,
+      },
+      PLATFORM_IDENTITY,
+      "req-seed-existing-2",
+    );
+
+    let caught: unknown;
+    try {
+      await bindingController.putBinding(
+        ENTRY_SLUG,
+        {
+          webhookId: endpoint.webhookId,
+          eventTypes: [
+            "payment_recovery_required" as any,
+            "unknown_event" as any,
+            "toString" as any,
+          ],
+          expectedVersion: 1,
+        },
+        PLATFORM_IDENTITY,
+        "req-invalid-events",
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiRequestError);
+    const err = caught as ApiRequestError;
+    expect(err.getStatus()).toBe(400);
+    expect(err.code).toBe("PARTNER_NOTIFICATION_BINDING_EVENT_TYPES_INVALID");
+    const responseBody = err.getResponse() as {
+      error: { message: string; details: unknown };
+    };
+    expect(responseBody.error.message).not.toMatch(/\bfive\b/i);
+    expect(responseBody.error.details).toEqual({
+      invalid: ["payment_recovery_required", "unknown_event", "toString"],
+    });
+
+    const existing = await bindingController.getBinding(
+      ENTRY_SLUG,
+      PLATFORM_IDENTITY,
+    );
+    expect(existing.data.version).toBe(1);
+    expect(existing.data.eventTypes).toEqual(["assignment_disclosure_ready"]);
+  });
+
+  it("formal PUT path rejects expectedVersion conflict even when endpoint subscribes to passenger.trip_cancelled.v1 and preserves existing binding", async () => {
+    const { bindingController, tenantPartnerService, entry } =
+      await createHarness(async () => jsonResponse(200, null));
+    const subscribedEndpoint = await tenantPartnerService.createWebhookEndpoint(
+      entry.tenantId,
+      {
+        url: "https://partner.example.test/webhooks/passenger-version-check",
+        secret: "whsec_partner_route_version",
+        events: [
+          ...Object.values(PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME),
+          TEST_WIRE_EVENT,
+        ],
+      },
+    );
+
+    await bindingController.putBinding(
+      ENTRY_SLUG,
+      {
+        webhookId: subscribedEndpoint.webhookId,
+        eventTypes: ["assignment_disclosure_ready"],
+        expectedVersion: 0,
+      },
+      PLATFORM_IDENTITY,
+      "req-seed-v1",
+    );
+
+    let caught: unknown;
+    try {
+      await bindingController.putBinding(
+        ENTRY_SLUG,
+        {
+          webhookId: subscribedEndpoint.webhookId,
+          eventTypes: ["assignment_disclosure_ready", "trip_cancelled"],
+          expectedVersion: 0,
+        },
+        PLATFORM_IDENTITY,
+        "req-stale-version",
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiRequestError);
+    const err = caught as ApiRequestError;
+    expect(err.getStatus()).toBe(409);
+    expect(err.code).toBe("PARTNER_NOTIFICATION_BINDING_VERSION_CONFLICT");
+
+    const existing = await bindingController.getBinding(
+      ENTRY_SLUG,
+      PLATFORM_IDENTITY,
+    );
+    expect(existing.data.version).toBe(1);
+    expect(existing.data.eventTypes).toEqual(["assignment_disclosure_ready"]);
+  });
+
+  it("formal PUT path enforces tenant scope authorization (403) when requesting trip_cancelled", async () => {
+    const { bindingController, tenantPartnerService, entry } =
+      await createHarness(async () => jsonResponse(200, null));
+    const subscribedEndpoint = await tenantPartnerService.createWebhookEndpoint(
+      entry.tenantId,
+      {
+        url: "https://partner.example.test/webhooks/passenger-auth-check",
+        secret: "whsec_partner_route_auth",
+        events: [
+          ...Object.values(PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME),
+          TEST_WIRE_EVENT,
+        ],
+      },
+    );
+
+    let caught: unknown;
+    try {
+      await bindingController.putBinding(
+        ENTRY_SLUG,
+        {
+          webhookId: subscribedEndpoint.webhookId,
+          eventTypes: ["trip_cancelled"],
+          expectedVersion: 0,
+        },
+        {
+          ...PLATFORM_IDENTITY,
+          tenantId: "some-other-tenant",
+        },
+        "req-cross-tenant",
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiRequestError);
+    const err = caught as ApiRequestError;
+    expect(err.getStatus()).toBe(403);
+    expect(err.code).toBe("PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED");
+
+    let notFoundCaught: unknown;
+    try {
+      await bindingController.getBinding(ENTRY_SLUG, PLATFORM_IDENTITY);
+    } catch (error) {
+      notFoundCaught = error;
+    }
+    expect(notFoundCaught).toBeInstanceOf(ApiRequestError);
+    const notFoundErr = notFoundCaught as ApiRequestError;
+    expect(notFoundErr.getStatus()).toBe(404);
+    expect(notFoundErr.code).toBe("PARTNER_NOTIFICATION_BINDING_NOT_FOUND");
+  });
+
+  it("formal PUT path maps trip_cancelled strictly to passenger.trip_cancelled.v1 on an endpoint subscribed only to cancellation", async () => {
+    const { bindingController, tenantPartnerService, entry } =
+      await createHarness(async () => jsonResponse(200, null));
+    const cancelOnlyEndpoint = await tenantPartnerService.createWebhookEndpoint(
+      entry.tenantId,
+      {
+        url: "https://partner.example.test/webhooks/passenger-cancel-only",
+        secret: "whsec_partner_route_cancel_only",
+        events: ["passenger.trip_cancelled.v1", TEST_WIRE_EVENT],
+      },
+    );
+
+    const created = await bindingController.putBinding(
+      ENTRY_SLUG,
+      {
+        webhookId: cancelOnlyEndpoint.webhookId,
+        eventTypes: ["trip_cancelled"],
+        expectedVersion: 0,
+      },
+      PLATFORM_IDENTITY,
+      "req-cancel-only",
+    );
+    expect(created.data.version).toBe(1);
+    expect(created.data.state).toBe("test_pending");
+    expect(created.data.eventTypes).toEqual(["trip_cancelled"]);
+
+    let missingEtaCaught: unknown;
+    try {
+      await bindingController.putBinding(
+        ENTRY_SLUG,
+        {
+          webhookId: cancelOnlyEndpoint.webhookId,
+          eventTypes: ["eta_changed"],
+          expectedVersion: 1,
+        },
+        PLATFORM_IDENTITY,
+        "req-missing-eta",
+      );
+    } catch (error) {
+      missingEtaCaught = error;
+    }
+
+    expect(missingEtaCaught).toBeInstanceOf(ApiRequestError);
+    const missingEtaErr = missingEtaCaught as ApiRequestError;
+    expect(missingEtaErr.getStatus()).toBe(409);
+    expect(missingEtaErr.code).toBe(
+      "PARTNER_NOTIFICATION_BINDING_ENDPOINT_EVENTS_MISSING",
+    );
+    expect(
+      (missingEtaErr.getResponse() as { error: { details: unknown } }).error
+        .details,
+    ).toEqual({
+      webhookId: cancelOnlyEndpoint.webhookId,
+      missing: ["eta_changed"],
+    });
+
+    const existing = await bindingController.getBinding(
+      ENTRY_SLUG,
+      PLATFORM_IDENTITY,
+    );
+    expect(existing.data.version).toBe(1);
+    expect(existing.data.eventTypes).toEqual(["trip_cancelled"]);
   });
 });
 

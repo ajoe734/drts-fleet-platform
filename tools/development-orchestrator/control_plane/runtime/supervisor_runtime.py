@@ -11,6 +11,7 @@ import random
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -151,6 +152,7 @@ from control_plane.infra.artifact_retention import (
     prune_stale_releases,
 )
 from control_plane.infra.worktree_maintenance import (
+    _diagnostic as _worktree_diagnostic,
     _disk_guard_path,
     _disk_guard_should_cleanup,
     _prune_worktree_archive,
@@ -159,6 +161,7 @@ from control_plane.infra.worktree_maintenance import (
     disk_usage_snapshot,
     prune_stale_worker_worktrees,
     worktree_cleanup_settings,
+    worktree_entries,
 )
 from control_plane.projections.control_plane_summary import (
     refresh_control_plane_summary,
@@ -942,25 +945,6 @@ def _execution_branch(repo_root: Path, request: DeliveryRequest) -> str:
     return (result.stdout or "").strip() or default_branch
 
 
-def _worktree_entries(repo_root: Path) -> list[dict[str, str]]:
-    result = _git_capture(repo_root, ["worktree", "list", "--porcelain"])
-    if result.returncode != 0:
-        return []
-    entries: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            if current:
-                entries.append(current)
-                current = {}
-            continue
-        key, _, value = line.partition(" ")
-        current[key] = value.strip()
-    if current:
-        entries.append(current)
-    return entries
-
-
 def _path_is_within(path: Path, parent: Path) -> bool:
     try:
         path.resolve().relative_to(parent.resolve())
@@ -981,8 +965,13 @@ def _worktree_for_branch(
     excluded = exclude.resolve() if exclude else None
     required_parent = within.resolve() if within else None
     excluded_parent = exclude_within.resolve() if exclude_within else None
-    for entry in _worktree_entries(repo_root):
-        if entry.get("branch") == ref and entry.get("worktree"):
+    try:
+        entries = worktree_entries(repo_root)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Never reuse a guessed path. Let Git check branch occupancy on add.
+        return None
+    for entry in entries:
+        if entry.get("branch") == ref:
             path = Path(entry["worktree"]).resolve()
             if excluded is not None and path == excluded:
                 continue
@@ -995,8 +984,13 @@ def _worktree_for_branch(
 
 
 def _current_branch(path: Path) -> str | None:
-    result = _git_capture(path, ["branch", "--show-current"])
-    if result.returncode != 0:
+    # An unrelated checkout can occupy the preferred owner path. If we
+    # cannot confirm its branch, keep looking for an available suffix.
+    try:
+        result = _git_capture(path, ["branch", "--show-current"])
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if result.returncode != 0 or result.stderr:
         return None
     return (result.stdout or "").strip() or None
 
@@ -1142,17 +1136,6 @@ def _reviewer_candidate_commit(
     return "", False
 
 
-def _current_commit(path: Path) -> str | None:
-    result = _git_capture(path, ["rev-parse", "--verify", "--quiet", "HEAD"])
-    value = (result.stdout or "").strip()
-    return value if result.returncode == 0 and value else None
-
-
-def _worktree_is_dirty(path: Path) -> bool:
-    result = _git_capture(path, ["status", "--porcelain"])
-    return result.returncode != 0 or bool((result.stdout or "").strip())
-
-
 def _reusable_review_worktree(path: Path, commit: str) -> bool:
     """True only when `path` is still exactly what a fresh reviewer allocation would be.
 
@@ -1165,15 +1148,31 @@ def _reusable_review_worktree(path: Path, commit: str) -> bool:
     back before (see SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923 R3-N1). Such
     a path is left untouched and a fresh one is allocated instead.
     """
-    return (
-        _current_commit(path) == commit
-        and not _worktree_is_dirty(path)
-        and _current_branch(path) is None
-    )
+    try:
+        # Don't discover the enclosing repository through a missing .git.
+        if not stat.S_ISREG((path / ".git").lstat().st_mode):
+            return False
+        head = _git_capture(path, ["rev-parse", "--is-inside-work-tree", "--verify", "--quiet", "HEAD"])
+        if head.returncode or head.stderr or head.stdout.splitlines() != ["true", commit]:
+            return False
+        # Filenames and warnings can contain arbitrary bytes. Git can exit
+        # zero with only a warning when it cannot read a directory.
+        status = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
+            cwd=path, capture_output=True, timeout=30.0,
+        )
+        if status.returncode or status.stdout or status.stderr:
+            return False
+        # Only a successful, empty answer proves HEAD is detached.
+        branch = _git_capture(path, ["branch", "--show-current"])
+        return branch.returncode == 0 and not (branch.stdout or branch.stderr)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # Even entering the old workspace as Git's cwd can fail.
+        return False
 
 
-def _candidate_reviewer_worktree_path(review_base: Path, agent_id: str, task_id: str, commit: str) -> Path:
-    """Pick a path for a reviewer's detached workspace, reusing a clean one already on `commit`.
+def _select_review_worktree(review_base: Path, agent_id: str, task_id: str, commit: str) -> tuple[Path, bool]:
+    """Return the detached workspace path and whether it is safe to reuse.
 
     Never resets or force-checks-out an existing path: if something already
     occupies the natural slug and isn't already a clean, still-detached
@@ -1183,14 +1182,19 @@ def _candidate_reviewer_worktree_path(review_base: Path, agent_id: str, task_id:
     is left untouched (see SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923).
     """
     slug = f"{_agent_task_slug(agent_id, task_id)}-{commit[:12]}"
-    candidate = review_base / slug
-    if not candidate.exists() or _reusable_review_worktree(candidate, commit):
-        return candidate
-    for index in range(2, 20):
-        suffixed = review_base / f"{slug}-{index}"
-        if not suffixed.exists() or _reusable_review_worktree(suffixed, commit):
-            return suffixed
-    return review_base / f"{slug}-{new_runtime_id('rev')}"
+    for index in range(1, 20):
+        candidate = review_base / (slug if index == 1 else f"{slug}-{index}")
+        try:
+            # A link can resolve outside the isolated reviewer directory.
+            if not stat.S_ISDIR(candidate.lstat().st_mode):
+                continue
+        except FileNotFoundError:
+            return candidate, False
+        except OSError:
+            continue
+        if _reusable_review_worktree(candidate, commit):
+            return candidate, True
+    return review_base / f"{slug}-{new_runtime_id('rev')}", False
 
 
 def ensure_reviewer_review_workspace(
@@ -1247,8 +1251,8 @@ def ensure_reviewer_review_workspace(
 
     review_base = _reviewer_workspace_base(base)
     review_base.mkdir(parents=True, exist_ok=True)
-    destination = _candidate_reviewer_worktree_path(review_base, request.agent_id, request.task_id or "", commit)
-    if _is_git_worktree(destination) and _reusable_review_worktree(destination, commit):
+    destination, reuse = _select_review_worktree(review_base, request.agent_id, request.task_id or "", commit)
+    if reuse:
         return destination.resolve(), commit, base_branch, "existing_review_worktree"
 
     result = _git_capture(repo_root, ["worktree", "add", "--detach", str(destination), commit], timeout=90.0)
@@ -1634,7 +1638,15 @@ def attach_workspace_metadata(
     marker = "\n\nSupervisor-assigned workspace:"
     marker_index = request.message.find(marker)
     base_message = request.message[:marker_index] if marker_index != -1 else request.message
-    request.message = base_message.rstrip() + notice + acceptance_review_notice
+    # Adapters write the prompt as UTF-8 and hash it for the activity log.
+    # Keep the actual cwd in metadata, argv and the environment byte-exact.
+    display_notice = _worktree_diagnostic(notice)
+    if display_notice != notice:
+        display_notice += (
+            "- The workspace path above contains escaped bytes. Use the assigned cwd "
+            "or \"$ORCH_WORKSPACE_ROOT\" for filesystem operations.\n"
+        )
+    request.message = base_message.rstrip() + display_notice + acceptance_review_notice
 
 
 def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> dict[str, Any]:

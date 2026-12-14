@@ -24,8 +24,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME } from "@drts/contracts";
 
-import { t, translations } from "../../../apps/platform-admin-web/lib/translations";
+import {
+  t,
+  translations,
+} from "../../../apps/platform-admin-web/lib/translations";
 
 const PANEL_PATH = resolve(
   __dirname,
@@ -81,6 +85,7 @@ describe("partner notification delivery panel — translation coverage", () => {
       "partnerNotification.event.eta_changed",
       "partnerNotification.event.driver_arrived",
       "partnerNotification.event.receipt_ready",
+      "partnerNotification.event.trip_cancelled",
       "partnerNotification.historical_unknown",
       "partnerNotification.scopeDeniedTitle",
       "partnerNotification.secretHidden",
@@ -130,5 +135,21 @@ describe("partner notification delivery panel — translation coverage", () => {
     expect(zh).not.toBe("partnerNotification.reason.route_missing");
     expect(en).not.toBe("partnerNotification.reason.route_missing");
     expect(zh).not.toBe(en);
+  });
+
+  it("every PartnerPassengerEventType in PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME has distinct zh/en translations and is referenced by the panel", () => {
+    const source = readFileSync(PANEL_PATH, "utf-8");
+    const referencedKeys = new Set(extractTranslationKeys(source));
+    for (const eventType of Object.keys(
+      PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
+    )) {
+      const key = `partnerNotification.event.${eventType}`;
+      expect(referencedKeys.has(key)).toBe(true);
+      const zh = t(key, "zh");
+      const en = t(key, "en");
+      expect(zh).not.toBe(key);
+      expect(en).not.toBe(key);
+      expect(zh).not.toBe(en);
+    }
   });
 });
