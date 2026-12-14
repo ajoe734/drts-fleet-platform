@@ -2259,11 +2259,25 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
             f"Cannot start {task_id} from {task['status']}; use note/progress for a status report, "
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
         )
+    if task.get("candidate_sha"):
+        require_dispatched_candidate(task)
+        if os.environ.get("ORCH_RUN_ID") and task.get("status") in {"review", "integrating", "blocked"}:
+            raise SystemExit("Candidate is no longer awaiting owner work")
+        # CI failure redispatches the owner even when the reviewer already
+        # approved this generation. Acknowledging that dispatch is not a
+        # reopen. Explicit authoring and unreviewed starts still invalidate.
+        retry_dispatch = (
+            os.environ.get("ORCH_RUN_ID")
+            and os.environ.get("ORCH_DISPATCH_ROLE") == "owner"
+            and os.environ.get("ORCH_DISPATCH_AGENT") == actor
+            and os.environ.get("ORCH_DISPATCH_TASK_ID") == task_id
+            and task.get("reviewed_sha") == task["candidate_sha"]
+            and retained_ci_retry(state, task)
+        )
+        if not retry_dispatch:
+            task["candidate_review_handoff"] = None
     timestamp = iso_now()
     record_implementation_owner(task, actor)
-    if task.get("candidate_sha"):
-        # Explicit owner work requires a fresh handoff, even at the same SHA.
-        task["candidate_review_handoff"] = None
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
@@ -2274,7 +2288,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
 
 def require_dispatched_candidate(task: dict[str, Any]) -> None:
     if os.environ.get("ORCH_RUN_ID") and any(
-        os.environ.get("ORCH_DISPATCH_" + key.upper()) != task[key]
+        os.environ.get("ORCH_DISPATCH_" + key.upper()) != (task.get(key) or "")
         for key in ("candidate_sha", "candidate_generation")
     ):
         raise SystemExit("Candidate changed since owner dispatch")
@@ -2327,10 +2341,12 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can progress {task_id}")
     if len(args) > 2:
         wait_for_ci_dependencies(state, task, args[3:])
-    if task.get("status") in {"acceptance", "done"}:
-        # Acceptance workers report verification progress without changing the
-        # already merged candidate. Reopening implementation is a separate
-        # reviewer action; a status report must never discard its provenance.
+    if task.get("status") in {"acceptance", "done"} or (
+        task.get("status") == "integrating" and task.get("candidate_sha")
+        and task.get("reviewed_sha") == task["candidate_sha"]
+    ):
+        # A late progress report after CI recovery or merge must not discard
+        # the reviewed candidate. Reopening implementation is a separate action.
         command_note(state, args)
         return
     timestamp = iso_now()

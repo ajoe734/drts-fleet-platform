@@ -220,6 +220,8 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                "ORCH_DISPATCH_CANDIDATE_SHA": task["candidate_sha"],
                "ORCH_DISPATCH_CANDIDATE_GENERATION": "old-generation"}
         with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(SystemExit, "Candidate changed"):
+                ai_status.command_start(state, [task["id"], "Stale retry"])
             with self.assertRaises(SystemExit):
                 ai_status.command_progress(state, [task["id"], "CI wait", "--wait-for-task", "NAV"])
             with self.assertRaises(SystemExit):
@@ -429,6 +431,23 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
         self.handoff(state)
         self.reconcile(state, "success")
         self.assert_review(state)
+
+    def test_late_owner_messages_do_not_restart_a_reviewed_candidate(self) -> None:
+        state = self.state()
+        self.handoff(state)
+        task = state["tasks"][0]
+        task.update(status="integrating", reviewed_sha=task["candidate_sha"], ci_status="success")
+        before = copy.deepcopy(task)
+        env = {"AI_NAME": task["owner"], "ORCH_RUN_ID": "retry", "ORCH_DISPATCH_ROLE": "owner",
+               "ORCH_DISPATCH_AGENT": task["owner"], "ORCH_DISPATCH_TASK_ID": task["id"],
+               "ORCH_DISPATCH_CANDIDATE_SHA": task["candidate_sha"],
+               "ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"]}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(SystemExit, "no longer awaiting owner work"):
+                ai_status.command_start(state, [task["id"], "Late start"])
+            self.assertEqual(task, before)
+            ai_status.command_progress(state, [task["id"], "Late CI report"])
+        self.assertEqual(task, {**before, "next": "Late CI report", "last_update": task["last_update"]})
 
     def test_real_reopen_and_changed_source_cannot_revive_review(self) -> None:
         for action in ("reopen", "changed_head", "owner_progress"):
