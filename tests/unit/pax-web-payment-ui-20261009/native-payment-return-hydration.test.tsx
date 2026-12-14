@@ -85,6 +85,19 @@ function wireMethod(method: PassengerPaymentMethod) {
   };
 }
 
+function parseJsonBody(body: BodyInit | null | undefined): unknown {
+  if (typeof body === "string") return body ? JSON.parse(body) : undefined;
+  if (body instanceof ArrayBuffer) {
+    const text = new TextDecoder().decode(body);
+    return text ? JSON.parse(text) : undefined;
+  }
+  if (ArrayBuffer.isView(body)) {
+    const text = new TextDecoder().decode(body);
+    return text ? JSON.parse(text) : undefined;
+  }
+  return undefined;
+}
+
 const activeHydrations: Array<{ root: Root; container: HTMLDivElement }> = [];
 
 function renderServerHtmlWithoutQuery(element: React.ReactElement): string {
@@ -465,9 +478,15 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
   });
 
   it("reads the same-account method list after SSR hydration with active Web session and never trusts callback query alone", async () => {
+    const EXPECTED_COMPLETED_WEB_NOTICE =
+      "已收到綠界安全驗證回傳，請由下方信用卡清單確認此帳號的實際綁卡結果。";
+    const FORBIDDEN_BIND_SUCCESS_TEXT =
+      /綁卡成功|綁定成功|新增成功|完成綁卡|完成綁定|成功/;
     let serverMethods: PassengerPaymentMethod[] = [];
     let nextOrderResultStatus: "completed" | "failed" | "pending" = "completed";
     let upstreamTrace: string[] = [];
+    let pendingMethodsResponse: Promise<Response> | null = null;
+    let resolveMethodsResponse: ((response: Response) => void) | null = null;
 
     vi.stubGlobal(
       "fetch",
@@ -493,6 +512,11 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
         }
         if (url === `${API_ORIGIN}/api/passenger-app/payment-methods`) {
           upstreamTrace.push("GET /payment-methods");
+          if (pendingMethodsResponse) {
+            const deferred = pendingMethodsResponse;
+            pendingMethodsResponse = null;
+            return deferred;
+          }
           return apiWireResponse({
             methods: serverMethods.map(wireMethod),
           });
@@ -508,9 +532,12 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
       }),
     );
 
-    // 1. completed callback when server method list is still empty -> never shows card or fake success
+    // 1. completed callback when server method list is still empty -> never shows card or fake success before or after readback
     nextOrderResultStatus = "completed";
     await postOrderResultAndFollowRedirect("completed");
+    pendingMethodsResponse = new Promise<Response>((resolveResponse) => {
+      resolveMethodsResponse = resolveResponse;
+    });
     const emptyCompleted = await hydrateServerRendered(<PaymentMethodsPage />);
     expect(emptyCompleted.recoverableErrors).toEqual([]);
     expect(hasHydrationConsoleError(emptyCompleted.consoleErrorCalls)).toBe(
@@ -519,9 +546,39 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
     expect(emptyCompleted.container.querySelector("h1")).toBe(
       emptyCompleted.serverHeading,
     );
+
+    await waitFor(() => {
+      expect(upstreamTrace).toEqual(["GET /me", "GET /payment-methods"]);
+    });
+    expect(emptyCompleted.view.getByText("正在查詢付款方式…")).toBeTruthy();
+    expect(
+      emptyCompleted.view.getAllByRole("alert").map((node) => node.textContent),
+    ).toEqual([EXPECTED_COMPLETED_WEB_NOTICE]);
+    expect(emptyCompleted.container.textContent).not.toMatch(
+      FORBIDDEN_BIND_SUCCESS_TEXT,
+    );
+    expect(emptyCompleted.view.queryByText("VISA •••• 4242")).toBeNull();
+    expect(emptyCompleted.view.queryByText("尚未設定付款卡片")).toBeNull();
+    expect(
+      emptyCompleted.view
+        .getByTestId("payment-native-app-return")
+        .getAttribute("href"),
+    ).toBe(`${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed`);
+
+    await act(async () => {
+      resolveMethodsResponse!(apiWireResponse({ methods: [] }));
+    });
     await emptyCompleted.view.findByText("尚未設定付款卡片");
-    await emptyCompleted.view.findByText(
-      /由下方信用卡清單確認此帳號的實際綁卡結果/,
+    expect(upstreamTrace).toEqual([
+      "GET /me",
+      "GET /payment-methods",
+      "GET /me",
+    ]);
+    expect(
+      emptyCompleted.view.getAllByRole("alert").map((node) => node.textContent),
+    ).toEqual([EXPECTED_COMPLETED_WEB_NOTICE]);
+    expect(emptyCompleted.container.textContent).not.toMatch(
+      FORBIDDEN_BIND_SUCCESS_TEXT,
     );
     expect(
       emptyCompleted.view
@@ -529,11 +586,6 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
         .getAttribute("href"),
     ).toBe(`${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed`);
     expect(emptyCompleted.view.queryByText("VISA •••• 4242")).toBeNull();
-    expect(upstreamTrace).toEqual([
-      "GET /me",
-      "GET /payment-methods",
-      "GET /me",
-    ]);
 
     // 2. completed callback when server materialized the owner's card -> shows card after /me -> /payment-methods -> /me
     upstreamTrace = [];
@@ -550,6 +602,14 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
     );
     await materializedCompleted.view.findByText("VISA •••• 4242");
     expect(materializedCompleted.view.getByText("預設付款卡片")).toBeTruthy();
+    expect(
+      materializedCompleted.view
+        .getAllByRole("alert")
+        .map((node) => node.textContent),
+    ).toEqual([EXPECTED_COMPLETED_WEB_NOTICE]);
+    expect(materializedCompleted.container.textContent).not.toMatch(
+      FORBIDDEN_BIND_SUCCESS_TEXT,
+    );
     expect(upstreamTrace).toEqual([
       "GET /me",
       "GET /payment-methods",
@@ -684,6 +744,8 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
   it("drops the hydrated 3DS return notice and App return link when the passenger starts subsequent setDefault, delete, or bind operations", async () => {
     // 1. setDefault clears earlier ?ecpay_3ds=failed notice & return link
     let defaultId = "pm_first";
+    const putCalls: Array<{ url: string; body: unknown }> = [];
+    let setDefaultTrace: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -695,12 +757,14 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
           return apiWireResponse({ status: "failed" });
         }
         if (url === `${API_ORIGIN}/api/passenger-app/me`) {
+          setDefaultTrace.push("GET /me");
           return apiWireResponse({
             ...me,
             account: { ...me.account, drtsPassengerId: OWNER_ACCOUNT_ID },
           });
         }
         if (url === `${API_ORIGIN}/api/passenger-app/payment-methods`) {
+          setDefaultTrace.push("GET /payment-methods");
           return apiWireResponse({
             methods: [
               wireMethod(
@@ -717,8 +781,13 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
             `${API_ORIGIN}/api/passenger-app/payment-methods/pm_second/default` &&
           init?.method === "PUT"
         ) {
+          putCalls.push({ url, body: parseJsonBody(init?.body) });
+          setDefaultTrace.push("PUT /payment-methods/pm_second/default");
           defaultId = "pm_second";
-          return apiWireResponse({ status: "completed" });
+          return apiWireResponse({
+            status: "completed",
+            method: wireMethod(makeCard("pm_second", "2222", true)),
+          });
         }
         if (url.startsWith("/api/passenger-app/")) {
           return forwardBffRequest(
@@ -736,17 +805,62 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
     expect(defaultView.recoverableErrors).toEqual([]);
     await defaultView.view.findByText("VISA •••• 2222");
     expect(
+      within(
+        defaultView.view.getByText("VISA •••• 1111").parentElement!,
+      ).getByText("預設付款卡片"),
+    ).toBeTruthy();
+    expect(
+      within(
+        defaultView.view.getByText("VISA •••• 2222").parentElement!,
+      ).queryByText("預設付款卡片"),
+    ).toBeNull();
+    expect(
       defaultView.view.getByText("綁定失敗或發卡行拒絕，請改用其他卡片。"),
     ).toBeTruthy();
     expect(
       defaultView.view.getByTestId("payment-native-app-return"),
     ).toBeTruthy();
 
+    setDefaultTrace = [];
     await act(async () => {
       fireEvent.click(
         defaultView.view.getByRole("button", { name: "設為預設" }),
       );
     });
+    expect(putCalls).toEqual([
+      {
+        url: `${API_ORIGIN}/api/passenger-app/payment-methods/pm_second/default`,
+        body: { paymentMethodId: "pm_second" },
+      },
+    ]);
+    await waitFor(() => {
+      expect(setDefaultTrace).toEqual([
+        "GET /me",
+        "PUT /payment-methods/pm_second/default",
+        "GET /me",
+        "GET /me",
+        "GET /payment-methods",
+        "GET /me",
+      ]);
+    });
+    await waitFor(() => {
+      expect(
+        within(
+          defaultView.view.getByText("VISA •••• 2222").parentElement!,
+        ).getByText("預設付款卡片"),
+      ).toBeTruthy();
+    });
+    expect(
+      within(
+        defaultView.view.getByText("VISA •••• 1111").parentElement!,
+      ).queryByText("預設付款卡片"),
+    ).toBeNull();
+    expect(
+      defaultView.view.queryByText(
+        "付款方式尚未完成更新，請重新查詢或聯絡客服。",
+      ),
+    ).toBeNull();
+    expect(defaultView.view.queryByRole("alert")).toBeNull();
     expect(
       defaultView.view.queryByText("綁定失敗或發卡行拒絕，請改用其他卡片。"),
     ).toBeNull();
@@ -809,6 +923,12 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
       );
     });
     await deleteView.view.findByText("尚未設定付款卡片");
+    expect(
+      deleteView.view.queryByText(
+        "付款方式尚未完成更新，請重新查詢或聯絡客服。",
+      ),
+    ).toBeNull();
+    expect(deleteView.view.queryByRole("alert")).toBeNull();
     expect(
       deleteView.view.queryByText("綁定失敗或發卡行拒絕，請改用其他卡片。"),
     ).toBeNull();
@@ -884,6 +1004,10 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-3: same-DOM SSR 
     });
 
     await bindView.view.findByText("VISA •••• 4242");
+    expect(
+      bindView.view.queryByText("付款方式尚未完成更新，請重新查詢或聯絡客服。"),
+    ).toBeNull();
+    expect(bindView.view.queryByRole("alert")).toBeNull();
     expect(
       bindView.view.queryByText("綁定失敗或發卡行拒絕，請改用其他卡片。"),
     ).toBeNull();
