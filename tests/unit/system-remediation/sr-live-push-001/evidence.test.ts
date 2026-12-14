@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -4533,6 +4534,533 @@ describe("Codex2 R6 offline receipt regressions", () => {
       evaluateSyntheticLivePushBundle(noteReal, {
         expectedCandidateSha: CANDIDATE_SHA,
       }).overallState,
+    ).toBe("synthetic_valid");
+  });
+});
+
+describe("Codex2 R7 offline receipt regressions", () => {
+  it("R7-F1 enforces first-attempt ACK timeout even when final attempt records acknowledgedAtUtc", async () => {
+    const withFinalAck = recoveryCase(true);
+    withFinalAck.record.timestamps.partnerAcceptedAtUtc =
+      withFinalAck.device.partnerAcceptedAtUtc = "2026-12-13T10:06:04.000Z";
+    withFinalAck.last.acknowledgedAtUtc = "2026-12-13T10:07:05.000Z";
+    expectRejection(
+      withFinalAck.bundle,
+      "layerB",
+      "attempt_ack_timeout_exceeded",
+    );
+
+    const withoutFinalAck = recoveryCase(true);
+    withoutFinalAck.record.timestamps.partnerAcceptedAtUtc =
+      withoutFinalAck.device.partnerAcceptedAtUtc = "2026-12-13T10:06:04.000Z";
+    expectRejection(
+      withoutFinalAck.bundle,
+      "layerB",
+      "attempt_ack_timeout_exceeded",
+    );
+
+    vi.useFakeTimers();
+    try {
+      const { record } = recoveryCase(true);
+      const rawJson = JSON.stringify({
+        ...record.ack,
+        status: "accepted",
+      });
+      const svc = new WebhookDispatchService(async () => ({
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise<string>((resolve) => {
+            setTimeout(() => resolve(rawJson), 62_000);
+          }),
+      }));
+      const pending = svc.dispatchAttempt({
+        deliveryId: record.deliveryId,
+        tenantId: record.tenantId,
+        eventType: record.wireEvent,
+        url: ENDPOINT_URL_SYNTH,
+        secretValue: "test-signing-key",
+        secretVersion: ENDPOINT_SECRET_VERSION,
+        attempt: 1,
+        payload: record.wirePayload,
+        retryPolicy: record.deliveryContext.retryPolicySnapshot,
+        partnerAckV1: {
+          mode: "partner_ack_v1",
+          expected: {
+            notificationId: record.notificationId,
+            deliveryId: record.deliveryId,
+            partnerEntrySlug: record.entrySlug,
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(62_000);
+      const result = await pending;
+      expect(result.status).toBe("queued");
+      expect(result.partnerAckV1).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const validSlowDb = recoveryCase(true);
+    validSlowDb.record.timestamps.partnerAcceptedAtUtc =
+      validSlowDb.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
+    validSlowDb.last.acknowledgedAtUtc = "2026-12-13T10:07:05.000Z";
+    validSlowDb.record.outbox.deliveredAtUtc =
+      validSlowDb.record.outbox.nextAttemptAtUtc =
+      validSlowDb.record.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:07:37.000Z";
+    validSlowDb.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    validSlowDb.dedupe.observedAtUtc = "2026-12-13T10:07:45.000Z";
+    const validRes = evaluateSyntheticLivePushBundle(validSlowDb.bundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(validRes.overallState).toBe("synthetic_valid");
+    expect(validRes.proof).toBeNull();
+  });
+
+  it("R7-F2 treats explicit placeholders in required B-1/2 correlation identifiers as unverified while preserving real IDs and single-sided mismatch rejections", () => {
+    const replaceExactString = (
+      node: unknown,
+      target: string,
+      replacement: string,
+    ): void => {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          if (node[i] === target) {
+            node[i] = replacement;
+          } else {
+            replaceExactString(node[i], target, replacement);
+          }
+        }
+        return;
+      }
+      if (node && typeof node === "object") {
+        const record = node as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+          if (record[key] === target) {
+            record[key] = replacement;
+          } else {
+            replaceExactString(record[key], target, replacement);
+          }
+        }
+      }
+    };
+
+    const baselineB = createSyntheticBundle();
+    baselineB.layerB!.deliveries = [baselineB.layerB!.deliveries![0]!];
+    delete baselineB.layerC;
+    expect(
+      evaluateSyntheticLayerBEvidence(baselineB, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).state,
+    ).toBe("synthetic_valid");
+
+    const fields = [
+      { key: "deliveryId", original: "deliv-synth-001", syncFullBundle: true },
+      { key: "outboxId", original: "outbox-synth-001", syncFullBundle: true },
+      { key: "orderId", original: "order-synth-001", syncFullBundle: true },
+      { key: "rideRef", original: "ride-ref-synth-001", syncFullBundle: true },
+      {
+        key: "partnerUserRef",
+        original: "opaque-resident-synth-a",
+        syncFullBundle: true,
+      },
+    ] as const;
+
+    for (const field of fields) {
+      const bOnly = createSyntheticBundle();
+      const d = bOnly.layerB!.deliveries![0]!;
+      bOnly.layerB!.deliveries = [d];
+      delete bOnly.layerC;
+      replaceExactString(bOnly, field.original, "TBD");
+      refreshWire(d);
+      const resB = evaluateSyntheticLayerBEvidence(bOnly, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(resB.state).toBe("unverified");
+      expect(resB.schemaValid).toBe(false);
+      expect(resB.proof).toBeNull();
+      expect(resB.summary).toBeNull();
+      expect(resB.reasons).toEqual([]);
+      expect(resB.missingRequirements).toContain(
+        "partner_endpoint_receipt_and_durable_outbox_evidence",
+      );
+
+      if (field.syncFullBundle) {
+        const full = createSyntheticBundle();
+        replaceExactString(full, field.original, "TBD");
+        for (const deliv of full.layerB!.deliveries!) {
+          refreshWire(deliv);
+        }
+        const resFull = evaluateSyntheticLivePushBundle(full, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        });
+        expect(resFull.layerB.state).toBe("unverified");
+        expect(resFull.layerB.missingRequirements).toContain(
+          "partner_endpoint_receipt_and_durable_outbox_evidence",
+        );
+        expect(resFull.overallState).toBe("unverified");
+        expect(resFull.proof).toBeNull();
+      }
+    }
+
+    const mismatchCases: Array<{
+      mutate: (d: LayerBDeliveryRecord) => void;
+    }> = [
+      {
+        mutate: (d) => {
+          d.deliveryId = "TBD";
+        },
+      },
+      {
+        mutate: (d) => {
+          d.outboxId = "TBD";
+        },
+      },
+      {
+        mutate: (d) => {
+          d.orderId = "TBD";
+        },
+      },
+      {
+        mutate: (d) => {
+          d.rideRef = "TBD";
+        },
+      },
+      {
+        mutate: (d) => {
+          d.partnerUserRef = "TBD";
+        },
+      },
+    ];
+    for (const mc of mismatchCases) {
+      const bMismatch = createSyntheticBundle();
+      const d = bMismatch.layerB!.deliveries![0]!;
+      bMismatch.layerB!.deliveries = [d];
+      delete bMismatch.layerC;
+      mc.mutate(d);
+      const resMismatch = evaluateSyntheticLayerBEvidence(bMismatch, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(resMismatch.state).toBe("rejected");
+      expect(resMismatch.proof).toBeNull();
+    }
+  });
+
+  it("R7-F3 allows post-IO unacknowledged unknown_db_failure lease recovery (e.g. 503 + commit fail) without faking automatic backoff or proving early receipt", async () => {
+    const b503Only = recoveryCase(false);
+    b503Only.first.httpStatus = 503;
+    b503Only.record.http.status = b503Only.last.httpStatus = 202;
+    b503Only.last.ackStatus = b503Only.record.ack.status = "accepted";
+    const layerBOnly = evaluateSyntheticLayerBEvidence(b503Only.bundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(layerBOnly.state).toBe("synthetic_valid");
+    expect(layerBOnly.proof).toBeNull();
+
+    b503Only.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    const full503 = evaluateSyntheticLivePushBundle(b503Only.bundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(full503.overallState).toBe("synthetic_valid");
+    expect(full503.proof).toBeNull();
+
+    const otherPostIoVariants: Array<{
+      httpStatus: number | null;
+      reason: string;
+    }> = [
+      { httpStatus: 503, reason: "http_status_not_eligible" },
+      { httpStatus: null, reason: "partner_notification_deadline" },
+      { httpStatus: 200, reason: "read_aborted" },
+    ];
+    for (const variant of otherPostIoVariants) {
+      const c = recoveryCase(false);
+      c.first.httpStatus = variant.httpStatus;
+      c.first.reason = variant.reason;
+      c.record.http.status = c.last.httpStatus = 202;
+      c.last.ackStatus = c.record.ack.status = "accepted";
+      const res = evaluateSyntheticLayerBEvidence(c.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(res.state).toBe("synthetic_valid");
+      expect(res.proof).toBeNull();
+    }
+
+    vi.useFakeTimers();
+    try {
+      const h = await harness();
+      h.row.eventType = "receipt_ready";
+      const normalFetch = h.fetch.getMockImplementation()!;
+      h.fetch.mockImplementationOnce(async () => ({
+        ok: false,
+        status: 503,
+        text: async () => "unavailable",
+      }));
+      h.repository.recordPushDeliveryOutcome.mockRejectedValueOnce(
+        new Error("commit_failed"),
+      );
+      await expect(
+        h.service.deliverPassengerNotification(h.row),
+      ).rejects.toThrow(PassengerPushPersistenceUnknownError);
+      expect(h.row.status).toBe("sending");
+      expect(h.getContext()?.retryDisposition).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(120_001);
+      h.fetch.mockImplementationOnce(normalFetch);
+      const secondOutcome = await h.service.deliverPassengerNotification(h.row);
+      expect(secondOutcome).toMatchObject({
+        result: "delivered",
+        attemptCount: 2,
+      });
+      expect(h.fetch).toHaveBeenCalledTimes(2);
+      expect(h.fetch.mock.calls[1]![1]?.body).toBe(
+        h.fetch.mock.calls[0]![1]?.body,
+      );
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+
+    const fakeAutomatic = recoveryCase(false);
+    fakeAutomatic.first.httpStatus = 503;
+    fakeAutomatic.first.retryDisposition = "automatic";
+    fakeAutomatic.record.http.status = fakeAutomatic.last.httpStatus = 202;
+    fakeAutomatic.last.ackStatus = fakeAutomatic.record.ack.status = "accepted";
+    expectRejection(
+      fakeAutomatic.bundle,
+      "layerB",
+      "retry_attempt_evidence_invalid",
+    );
+
+    const earlyReclaim = recoveryCase(false);
+    earlyReclaim.first.httpStatus = 503;
+    earlyReclaim.last.claimedAtUtc = "2026-12-13T10:07:00.999Z";
+    earlyReclaim.record.http.status = earlyReclaim.last.httpStatus = 202;
+    earlyReclaim.last.ackStatus = earlyReclaim.record.ack.status = "accepted";
+    expectRejection(
+      earlyReclaim.bundle,
+      "layerB",
+      "retry_lease_recovery_timestamp_invalid",
+    );
+
+    const badFence = recoveryCase(false);
+    badFence.first.httpStatus = 503;
+    badFence.last.fenceToken = badFence.first.fenceToken;
+    badFence.record.http.status = badFence.last.httpStatus = 202;
+    badFence.last.ackStatus = badFence.record.ack.status = "accepted";
+    expectRejection(
+      badFence.bundle,
+      "layerB",
+      "retry_fence_token_not_monotonic",
+    );
+
+    const alteredBytes = recoveryCase(false);
+    alteredBytes.first.httpStatus = 503;
+    alteredBytes.last.wirePayloadBytes =
+      alteredBytes.last.wirePayloadBytes + " ";
+    alteredBytes.record.http.status = alteredBytes.last.httpStatus = 202;
+    alteredBytes.last.ackStatus = alteredBytes.record.ack.status = "accepted";
+    expectRejection(
+      alteredBytes.bundle,
+      "layerB",
+      "retry_payload_hash_mismatch",
+    );
+
+    const earlyDeviceOn503 = recoveryCase(false);
+    earlyDeviceOn503.first.httpStatus = 503;
+    earlyDeviceOn503.record.http.status =
+      earlyDeviceOn503.last.httpStatus = 202;
+    earlyDeviceOn503.last.ackStatus = earlyDeviceOn503.record.ack.status =
+      "accepted";
+    earlyDeviceOn503.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    earlyDeviceOn503.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expectRejection(
+      earlyDeviceOn503.bundle,
+      "layerC",
+      "device_timestamp_invalid",
+    );
+
+    const preIoDup = recoveryCase(false);
+    preIoDup.last.ackStatus = preIoDup.record.ack.status = "duplicate";
+    expectRejection(
+      preIoDup.bundle,
+      "layerB",
+      "unexpected_duplicate_on_first_attempt",
+    );
+  });
+
+  it("R7-F4 compares non-wire UTC timestamps by strict parsed millisecond instant while rejecting 1ms drift, invalid timestamps, and altered retry wire bytes", () => {
+    const deviceTsBundle = createSyntheticBundle();
+    deviceTsBundle.layerC!.deviceDeliveries![0]!.partnerAcceptedAtUtc =
+      "2026-12-13T10:00:04Z";
+    const deviceTsRes = evaluateSyntheticLivePushBundle(deviceTsBundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(deviceTsRes.overallState).toBe("synthetic_valid");
+    expect(deviceTsRes.proof).toBeNull();
+
+    const ctxTsBundle = createSyntheticBundle();
+    ctxTsBundle.layerB!.deliveries![0]!.deliveryContext.deliveredAtUtc =
+      "2026-12-13T10:00:05Z";
+    const ctxTsRes = evaluateSyntheticLivePushBundle(ctxTsBundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(ctxTsRes.overallState).toBe("synthetic_valid");
+    expect(ctxTsRes.proof).toBeNull();
+
+    const routeFreezeBundle = createSyntheticBundle();
+    const d0 = routeFreezeBundle.layerB!.deliveries![0]!;
+    const d3 = routeFreezeBundle.layerB!.deliveries![2]!;
+    d3.route = structuredClone(d0.route);
+    d3.route.frozenAtUtc = "2026-12-13T09:59:50Z";
+    d3.orderId = d0.orderId;
+    d3.rideRef = d0.rideRef;
+    d3.eventSequence = 2;
+    d3.wirePayload.data.event_sequence = 2;
+    d3.wirePayload.data.ride_ref = d0.rideRef;
+    d3.wirePayload.data.navigation = {
+      type: "ride",
+      ride_ref: d0.rideRef,
+    };
+    d3.deliveryContext.orderId = d0.orderId;
+    d3.deliveryContext.eventSequence = 2;
+    refreshWire(d3);
+    routeFreezeBundle.layerC!.deviceDeliveries![1]!.orderId = d0.orderId;
+    routeFreezeBundle.layerC!.deviceDeliveries![1]!.rideRef = d0.rideRef;
+    routeFreezeBundle.layerC!.clickHandoffs![1]!.orderId = d0.orderId;
+    routeFreezeBundle.layerC!.clickHandoffs![1]!.rideRef = d0.rideRef;
+    expect(
+      evaluateSyntheticLivePushBundle(routeFreezeBundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    const priorAckShort = recoveryCase(true);
+    priorAckShort.first.acknowledgedAtUtc = "2026-12-13T10:05:04.000Z";
+    priorAckShort.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04Z";
+    expect(
+      evaluateSyntheticLivePushBundle(priorAckShort.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    const driftDevice = createSyntheticBundle();
+    driftDevice.layerC!.deviceDeliveries![0]!.partnerAcceptedAtUtc =
+      "2026-12-13T10:00:04.001Z";
+    expectRejection(driftDevice, "layerC", "device_partner_timestamp_mismatch");
+
+    const driftContext = createSyntheticBundle();
+    driftContext.layerB!.deliveries![0]!.deliveryContext.deliveredAtUtc =
+      "2026-12-13T10:00:05.001Z";
+    expectRejection(
+      driftContext,
+      "layerB",
+      "delivery_context_readback_mismatch",
+    );
+
+    const invalidDeviceTs = createSyntheticBundle();
+    invalidDeviceTs.layerC!.deviceDeliveries![0]!.partnerAcceptedAtUtc =
+      "2026-12-13T10:00:04+00:00";
+    expectRejection(
+      invalidDeviceTs,
+      "layerC",
+      "device_partner_timestamp_mismatch",
+    );
+
+    const impossibleCtxTs = createSyntheticBundle();
+    impossibleCtxTs.layerB!.deliveries![0]!.deliveryContext.deliveredAtUtc =
+      "2026-02-30T10:00:05Z";
+    expectRejection(
+      impossibleCtxTs,
+      "layerB",
+      "delivery_context_readback_mismatch",
+    );
+
+    const wireShortAttempt = retryCase();
+    wireShortAttempt.last.wirePayloadBytes =
+      wireShortAttempt.last.wirePayloadBytes.replace(
+        "2026-12-13T10:05:00.000Z",
+        "2026-12-13T10:05:00Z",
+      );
+    wireShortAttempt.last.wirePayloadHash = createHash("sha256")
+      .update(wireShortAttempt.last.wirePayloadBytes)
+      .digest("hex");
+    expectRejection(
+      wireShortAttempt.bundle,
+      "layerB",
+      "retry_payload_hash_mismatch",
+    );
+  });
+
+  it("R7-F5 enforces fixed 4096-byte platform ACK cap when maxAckBodyBytes is declared while preserving omission, 4096, and legal JSON whitespace", () => {
+    const makeBOnly = () => {
+      const b = createSyntheticBundle();
+      const d = b.layerB!.deliveries![0]!;
+      b.layerB!.deliveries = [d];
+      delete b.layerC;
+      d.http.ackBodyBytes = Buffer.byteLength(JSON.stringify(d.ack), "utf8");
+      return { b, d };
+    };
+
+    for (const badCap of [168, 1, 4097]) {
+      const { b } = makeBOnly();
+      b.layerB!.bindingSnapshot!.retryPolicySnapshot.maxAckBodyBytes = badCap;
+      const res = evaluateSyntheticLayerBEvidence(b, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(res.state).toBe("rejected");
+      expect(res.proof).toBeNull();
+      expect(res.reasons.map((r) => r.code)).toContain(
+        "retry_policy_snapshot_invalid",
+      );
+    }
+
+    const { b: badCtxCap, d: badCtxD } = makeBOnly();
+    Object.assign(badCtxD.deliveryContext.retryPolicySnapshot, {
+      maxAckBodyBytes: 168,
+    });
+    const ctxRes = evaluateSyntheticLayerBEvidence(badCtxCap, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(ctxRes.state).toBe("rejected");
+    expect(ctxRes.proof).toBeNull();
+    expect(ctxRes.reasons.map((r) => r.code)).toContain(
+      "retry_policy_snapshot_invalid",
+    );
+
+    const { b: omittedCap } = makeBOnly();
+    delete omittedCap.layerB!.bindingSnapshot!.retryPolicySnapshot
+      .maxAckBodyBytes;
+    const omittedRes = evaluateSyntheticLayerBEvidence(omittedCap, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(omittedRes.state).toBe("synthetic_valid");
+    expect(omittedRes.proof).toBeNull();
+
+    const { b: exactCap } = makeBOnly();
+    exactCap.layerB!.bindingSnapshot!.retryPolicySnapshot.maxAckBodyBytes = 4096;
+    const exactRes = evaluateSyntheticLayerBEvidence(exactCap, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(exactRes.state).toBe("synthetic_valid");
+    expect(exactRes.proof).toBeNull();
+
+    const { b: whitespaceCap, d: whitespaceD } = makeBOnly();
+    whitespaceD.http.ackBodyBytes =
+      Buffer.byteLength(JSON.stringify(whitespaceD.ack), "utf8") + 32;
+    whitespaceCap.layerB!.bindingSnapshot!.retryPolicySnapshot.maxAckBodyBytes = 4096;
+    expect(
+      evaluateSyntheticLayerBEvidence(whitespaceCap, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).state,
+    ).toBe("synthetic_valid");
+
+    delete whitespaceCap.layerB!.bindingSnapshot!.retryPolicySnapshot
+      .maxAckBodyBytes;
+    expect(
+      evaluateSyntheticLayerBEvidence(whitespaceCap, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).state,
     ).toBe("synthetic_valid");
   });
 });
