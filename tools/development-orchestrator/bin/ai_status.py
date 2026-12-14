@@ -1723,12 +1723,16 @@ def write_current_work(state: dict[str, Any], logs: list[dict[str, Any]]) -> Non
         lines.append("| _(none)_ | - | - | - | - | - |")
 
     lines.extend(["", "## Latest Checkpoints", ""])
-    if current_logs:
-        for entry in current_logs:
-            task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
-            lines.append(f"- {entry['ts']} {entry['agent']}:{task_id} {entry['message']}")
-    else:
-        lines.append("- No checkpoints yet.")
+    checkpoint_lines: list[str] = []
+    for entry in current_logs:
+        description = str(entry.get("message") or "").strip() or str(entry.get("type") or "").strip()
+        if not description:
+            continue
+        task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
+        ts = entry.get("ts") or "-"
+        agent = entry.get("agent") or "-"
+        checkpoint_lines.append(f"- {ts} {agent}:{task_id} {description}")
+    lines.extend(checkpoint_lines or ["- No checkpoints yet."])
 
     atomic_write_text(CURRENT_WORK_FILE, "\n".join(lines) + "\n")
 
