@@ -5485,4 +5485,28 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
     });
     expect(JSON.stringify(mainRun.serialized)).not.toContain("JOB-v");
   });
+
+  it("Round-5 Finding 6: rejects flat proxy { error: AUTH_SCOPE_DENIED } in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
+    const flatDenied = await runDirectForbidden({ error: "AUTH_SCOPE_DENIED" });
+    expect(flatDenied).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      httpStatus: 403,
+      errorCode: null,
+    });
+
+    const flatMain = await runMainWithViewerPreviewPayload({
+      error: "AUTH_SCOPE_DENIED",
+    });
+    expect(flatMain.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(flatMain.serialized.status).toBe("fail");
+    const checkEntry = flatMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(checkEntry).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      errorCode: null,
+    });
+  });
 });

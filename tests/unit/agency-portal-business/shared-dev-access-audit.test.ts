@@ -332,6 +332,7 @@ type SyntheticOperation = {
   expectedOutcome: string;
   expectedReasonCode?: string | null | undefined;
   denialLayer?: string | null | undefined;
+  idempotentReplay?: boolean | undefined;
   expectedResourceId: string | null;
   expectedFilter?: Record<string, unknown> | undefined;
   expectedRowCount?: number | null | undefined;
@@ -365,6 +366,9 @@ type SyntheticPersistenceJob = {
   requestId?: string | null | undefined;
   status?: string | undefined;
   createdAt?: string | undefined;
+  updatedAt?: string | undefined;
+  filters?: Record<string, unknown> | undefined;
+  multiTaxiTripExport?: Record<string, unknown> | undefined;
   [key: string]: unknown;
 };
 
@@ -3462,6 +3466,7 @@ describe("PR #3942 Codex2 round-2 Findings 1-6 regressions", () => {
   it("Round-3 Finding 1: enforces persistent queued/expired statuses, duplicate jobId rejection, and explicit job createdAt window check", () => {
     const base = buildPositiveMatrix();
     const legalQueued = structuredClone(base);
+    legalQueued.persistenceEvidence.collectedAt = "2026-11-20T04:01:25.000Z";
     legalQueued.persistenceEvidence.jobs[0] = {
       ...legalQueued.persistenceEvidence.jobs[0]!,
       status: "queued",
@@ -4316,6 +4321,377 @@ describe("PR #3950 Codex round-4 Findings 1-6 regressions", () => {
     ).toMatchObject({
       status: "fail",
       reason: "audit-outcome-mismatch",
+    });
+  });
+});
+
+describe("Codex PR #3950 Round-5 findings 1-6 regressions", () => {
+  it("Round-5 Finding 1: detects IPv6 dotted suffixes across pass/pending/fail with zero echo and rejects polyline/non-string requestId", () => {
+    const dottedAddr = "2001:db8:12:34::42";
+    const dottedAccessId = `req-${dottedAddr}.1`;
+    for (const mutate of [
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.accessId = dottedAccessId;
+      },
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.accessId = dottedAccessId;
+        (d as Record<string, unknown>).persistenceEvidence = null;
+      },
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.accessId = dottedAccessId;
+        d.auditEvidence.records[0]!.outcome = "error";
+      },
+    ]) {
+      const sample = structuredClone(buildPositiveMatrix());
+      mutate(sample);
+      expect(findSensitiveReceiptLeaks(sample).length).toBeGreaterThan(0);
+      const res = evaluateAgencyAccessAuditEvidence(sample);
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+      });
+      expect(JSON.stringify(res)).not.toContain(dottedAddr);
+    }
+
+    const preserved = structuredClone(buildPositiveMatrix());
+    preserved.auditEvidence.records[0]!.sourceIpPrefix = "2001:db8:12:34::/64";
+    preserved.auditEvidence.records[1]!.accessId = "acc-v-2";
+    expect(findSensitiveReceiptLeaks(preserved)).toEqual([]);
+    expect(evaluateAgencyAccessAuditEvidence(preserved)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    expect(() =>
+      buildViewerExportRefusalReceipt({
+        agencyId: AGENCY_ID,
+        scope: SCOPE,
+        preview: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: "req-v-preview",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:00.000Z",
+        },
+        create: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: { encodedPolyline: "SYNTHETIC_POLYLINE_MARKER" },
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:01.000Z",
+        },
+      }),
+    ).toThrow("sensitive-field-detected-in-receipt");
+
+    expect(() =>
+      buildViewerExportRefusalReceipt({
+        agencyId: AGENCY_ID,
+        scope: SCOPE,
+        preview: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: "req-v-preview",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:00.000Z",
+        },
+        create: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: { unexpected: "obj" },
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:01.000Z",
+        },
+      }),
+    ).toThrow("invalid-request-id");
+  });
+
+  it("Round-5 Finding 2: enforces non-replay export_create count, persistence scope, and uniqueness while preserving idempotent replays", () => {
+    const countMismatch = structuredClone(buildPositiveMatrix());
+    countMismatch.operations[6]!.idempotentReplay = false;
+    countMismatch.operations[6]!.expectedTotalCount = 77;
+    countMismatch.auditEvidence.records[6]!.totalCount = 77;
+    expect(evaluateAgencyAccessAuditEvidence(countMismatch)).toMatchObject({
+      status: "fail",
+      reason: "operation-same-job-record-count-mismatch",
+    });
+
+    const scopeMismatch = structuredClone(buildPositiveMatrix());
+    scopeMismatch.operations[6]!.idempotentReplay = false;
+    const job = scopeMismatch.persistenceEvidence.jobs[0]!;
+    job.multiTaxiTripExport = {
+      ...job,
+      recordCount: 1,
+      scope: {
+        ...scopeMismatch.operations[6]!.expectedFilter,
+        recordId: "mtr_other",
+      },
+    };
+    expect(evaluateAgencyAccessAuditEvidence(scopeMismatch)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-scope-mismatch",
+    });
+
+    const duplicateNonReplay = structuredClone(buildPositiveMatrix());
+    duplicateNonReplay.operations[6]!.idempotentReplay = false;
+    duplicateNonReplay.operations.push({
+      ...structuredClone(duplicateNonReplay.operations[6]!),
+      requestId: "req-e-create-dup",
+    });
+    duplicateNonReplay.auditEvidence.records.push({
+      ...structuredClone(duplicateNonReplay.auditEvidence.records[6]!),
+      accessId: "acc-e-3-dup",
+      requestId: "req-e-create-dup",
+    });
+    expect(evaluateAgencyAccessAuditEvidence(duplicateNonReplay)).toMatchObject(
+      {
+        status: "fail",
+        reason: "duplicate-non-replay-export-create-for-job",
+      },
+    );
+
+    const replayRecomputed = structuredClone(buildPositiveMatrix());
+    replayRecomputed.operations[6]!.idempotentReplay = true;
+    replayRecomputed.operations[6]!.expectedTotalCount = 77;
+    replayRecomputed.auditEvidence.records[6]!.totalCount = 77;
+    expect(evaluateAgencyAccessAuditEvidence(replayRecomputed)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-5 Finding 3: rejects missing newly-created job in complete readback and failed/queued status after download while preserving viewer-only and pre-download readbacks", () => {
+    const missingNewJob = structuredClone(buildPositiveMatrix());
+    missingNewJob.operations[6]!.idempotentReplay = false;
+    missingNewJob.persistenceEvidence.queryScope.complete = true;
+    missingNewJob.persistenceEvidence.jobs = [];
+    expect(evaluateAgencyAccessAuditEvidence(missingNewJob)).toMatchObject({
+      status: "fail",
+      reason: "persistence-readback-missing-created-export-job",
+      viewerNoJobCreatedPersistence: {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+      },
+    });
+
+    const failedAfterDownload = structuredClone(buildPositiveMatrix());
+    failedAfterDownload.persistenceEvidence.jobs[0] = {
+      ...failedAfterDownload.persistenceEvidence.jobs[0]!,
+      status: "failed",
+      createdAt: "2026-11-20T04:01:19.000Z",
+      updatedAt: "2026-11-20T04:01:25.000Z",
+    };
+    expect(
+      evaluateAgencyAccessAuditEvidence(failedAfterDownload),
+    ).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-status-contradicts-download",
+    });
+
+    const queuedAfterDownload = structuredClone(buildPositiveMatrix());
+    queuedAfterDownload.persistenceEvidence.jobs[0]!.status = "queued";
+    expect(
+      evaluateAgencyAccessAuditEvidence(queuedAfterDownload),
+    ).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-status-contradicts-download",
+    });
+
+    const viewerOnlyZero = structuredClone(buildPositiveMatrix());
+    viewerOnlyZero.operations[6]!.idempotentReplay = false;
+    viewerOnlyZero.persistenceEvidence.queryScope = {
+      source: "admin.phase1_report_jobs",
+      jobType: "multi_taxi_trip_records",
+      agencyId: AGENCY_ID,
+      requestedByActorId: VIEWER_BINDING.principalId,
+      complete: true,
+    };
+    viewerOnlyZero.persistenceEvidence.jobs = [];
+    expect(evaluateAgencyAccessAuditEvidence(viewerOnlyZero)).toMatchObject({
+      status: "pass",
+      viewerNoJobCreatedPersistence: {
+        status: "verified",
+        authoritativeNoJobCreatedVerified: true,
+      },
+    });
+  });
+
+  it("Round-5 Finding 4: keeps missing viewer refusal observedAt pending when not inverted and fails when persistence window omits known refusal", () => {
+    const missingObservedAt = structuredClone(buildPositiveMatrix());
+    delete missingObservedAt.operations[1]!.observedAt;
+    expect(evaluateAgencyAccessAuditEvidence(missingObservedAt)).toMatchObject({
+      status: "pending",
+      auditStatus: "pending",
+      persistenceStatus: "pending",
+      viewerNoJobCreatedPersistence: {
+        status: "pending",
+        reason: "persistence-refusal-timestamp-missing",
+        authoritativeNoJobCreatedVerified: false,
+      },
+    });
+
+    const nullObservedAt = structuredClone(buildPositiveMatrix());
+    nullObservedAt.operations[1]!.observedAt = null;
+    expect(evaluateAgencyAccessAuditEvidence(nullObservedAt)).toMatchObject({
+      status: "pending",
+      auditStatus: "pending",
+      persistenceStatus: "pending",
+    });
+
+    const knownInversion = structuredClone(missingObservedAt);
+    knownInversion.persistenceEvidence.collectedAt = "2026-11-20T04:00:10.000Z";
+    expect(evaluateAgencyAccessAuditEvidence(knownInversion)).toMatchObject({
+      status: "fail",
+      persistenceStatus: "fail",
+      viewerNoJobCreatedPersistence: {
+        status: "fail",
+        reason: "persistence-collected-at-before-refusal",
+      },
+    });
+
+    const uncoveredRefusal = structuredClone(buildPositiveMatrix());
+    uncoveredRefusal.operations[1]!.observedAt = "2026-11-20T04:00:01.000Z";
+    uncoveredRefusal.auditEvidence.records[1]!.occurredAt =
+      "2026-11-20T03:59:59.000Z";
+    uncoveredRefusal.auditEvidence.window = {
+      ...uncoveredRefusal.window,
+      startedAt: "2026-11-20T03:59:50.000Z",
+    };
+    expect(evaluateAgencyAccessAuditEvidence(uncoveredRefusal)).toMatchObject({
+      status: "fail",
+      reason: "persistence-window-does-not-cover-refusal",
+      viewerNoJobCreatedPersistence: {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+      },
+    });
+
+    uncoveredRefusal.persistenceEvidence.window = {
+      ...uncoveredRefusal.window,
+      startedAt: "2026-11-20T03:59:50.000Z",
+    };
+    expect(evaluateAgencyAccessAuditEvidence(uncoveredRefusal)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+      viewerNoJobCreatedPersistence: {
+        status: "verified",
+        authoritativeNoJobCreatedVerified: true,
+      },
+    });
+  });
+
+  it("Round-5 Finding 5: ignores post-window unrelated jobs/audits while failing in-window viewer jobs and refusal requestId matches", () => {
+    const postWindowJob = structuredClone(buildPositiveMatrix());
+    postWindowJob.persistenceEvidence.collectedAt = "2026-11-20T08:00:00.000Z";
+    postWindowJob.persistenceEvidence.window = {
+      ...postWindowJob.window,
+      finishedAt: "2026-11-20T08:00:00.000Z",
+    };
+    postWindowJob.persistenceEvidence.jobs.push({
+      jobId: "JOB-later",
+      agencyId: AGENCY_ID,
+      requestedByActorId: VIEWER_BINDING.principalId,
+      createdAt: "2026-11-20T07:30:00.000Z",
+      requestId: "unrelated-req",
+    });
+    expect(evaluateAgencyAccessAuditEvidence(postWindowJob)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const noOpsPostWindow = structuredClone(postWindowJob);
+    noOpsPostWindow.operations = [];
+    (noOpsPostWindow as Record<string, unknown>).auditEvidence = null;
+    expect(evaluateAgencyAccessAuditEvidence(noOpsPostWindow)).toMatchObject({
+      status: "pending",
+      persistenceStatus: "not-applicable",
+    });
+
+    const sameRefusalReqPostWindow = structuredClone(postWindowJob);
+    sameRefusalReqPostWindow.persistenceEvidence.jobs.push({
+      jobId: "JOB-later-same-req",
+      agencyId: AGENCY_ID,
+      requestedByActorId: VIEWER_BINDING.principalId,
+      createdAt: "2026-11-20T07:30:00.000Z",
+      requestId: sameRefusalReqPostWindow.operations[1]!.requestId,
+    });
+    expect(
+      evaluateAgencyAccessAuditEvidence(sameRefusalReqPostWindow),
+    ).toMatchObject({
+      status: "fail",
+      reason: "viewer-refusal-created-persistent-export-job",
+    });
+
+    const postWindowAuditCopy = structuredClone(buildPositiveMatrix());
+    postWindowAuditCopy.auditEvidence.records.push({
+      ...structuredClone(postWindowAuditCopy.auditEvidence.records[1]!),
+      accessId: "acc-v-later",
+      requestId: "req-v-later",
+      occurredAt: "2026-11-20T07:00:00.000Z",
+    });
+    postWindowAuditCopy.auditEvidence.window = {
+      ...postWindowAuditCopy.window,
+      finishedAt: "2026-11-20T07:01:00.000Z",
+    };
+    postWindowAuditCopy.auditEvidence.collectedAt = "2026-11-20T07:01:00.000Z";
+    expect(
+      evaluateAgencyAccessAuditEvidence(postWindowAuditCopy),
+    ).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-5 Finding 6: rejects flat proxy { error: AUTH_SCOPE_DENIED } in exportRecord while preserving nested API refusals", async () => {
+    const expectImpl = (() => {
+      const matcher = (target: Record<string, unknown>) => ({
+        toHaveText: async (expected: string) => {
+          const actual = (
+            target.__text as (() => string | null) | undefined
+          )?.();
+          expect(actual).toBe(expected);
+        },
+        toHaveCount: async (expected: number) => {
+          const actual = (target.__count as (() => number) | undefined)?.();
+          expect(actual).toBe(expected);
+        },
+        toHaveAttribute: async () => {},
+      });
+      return matcher;
+    })();
+
+    const flatDeniedPage = createExportPageStub({
+      role: "viewer",
+      viewerCreatePayload: { error: "AUTH_SCOPE_DENIED" },
+    });
+    const flatReceipt = await exportRecord(
+      flatDeniedPage,
+      "viewer",
+      {
+        origin: "https://fixture.invalid",
+        runtimeSha: RUNTIME_SHA,
+        fixture: { agencyId: AGENCY_ID, ...SCOPE },
+      },
+      {},
+      expectImpl,
+    );
+    expect(flatReceipt).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      observedRefusal: {
+        status: "fail",
+        reason: "bff-proxy-denial-not-api-scope-refusal",
+        create: {
+          errorCode: null,
+        },
+      },
     });
   });
 });

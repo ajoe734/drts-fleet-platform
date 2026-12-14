@@ -305,17 +305,31 @@ export async function readApiResponse(
     responseEnvelope: envelope,
     status,
   });
-  const errorCode =
-    typeof envelope?.error?.code === "string" && envelope.error.code.trim()
+  const nestedErrorCode =
+    envelope?.error &&
+    typeof envelope.error === "object" &&
+    !Array.isArray(envelope.error) &&
+    typeof envelope.error.code === "string" &&
+    envelope.error.code.trim()
       ? envelope.error.code.trim()
-      : typeof envelope?.error === "string" && envelope.error.trim()
-        ? envelope.error.trim()
-        : null;
+      : null;
+  const flatProxyErrorCode =
+    typeof envelope?.error === "string" && envelope.error.trim()
+      ? envelope.error.trim()
+      : null;
+  const errorCode = nestedErrorCode ?? flatProxyErrorCode;
+  const errorEnvelopeFormat =
+    nestedErrorCode !== null
+      ? "api-error-object"
+      : flatProxyErrorCode !== null
+        ? "flat-proxy-error-string"
+        : "missing";
   return {
     status,
     envelope,
     data: status >= 400 ? null : envelope.data,
     errorCode,
+    errorEnvelopeFormat,
     requestIdInfo,
     observedAt: new Date().toISOString(),
   };

@@ -496,7 +496,10 @@ export async function verifyViewerTripExportsForbidden(
   await expect(pageAlerts(page)).toHaveText(
     MATRIX_COPY[locale].tripExportsForbidden,
   );
-  const verdict = classifyViewerRefusalErrorCode(res.errorCode);
+  const verdict = classifyViewerRefusalErrorCode(res.errorCode, {
+    errorEnvelopeFormat: res.errorEnvelopeFormat,
+    envelope: res.envelope,
+  });
   const receipt = {
     path: "/trip-records/exports",
     locale,

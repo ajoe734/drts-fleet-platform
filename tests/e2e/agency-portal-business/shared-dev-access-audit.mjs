@@ -311,6 +311,7 @@ const FORBIDDEN_KEY_SUBSTRINGS = [
   "rawbody",
   "storagestate",
   "idempotencykey",
+  "polyline",
 ];
 
 const FORBIDDEN_NORMALIZED_KEYS = new Set([
@@ -356,6 +357,9 @@ const FORBIDDEN_NORMALIZED_KEYS = new Set([
   "idempotencykey",
   "purpose",
   "dob",
+  "polyline",
+  "encodedpolyline",
+  "routepolyline",
 ]);
 
 const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i;
@@ -368,7 +372,7 @@ const RAW_CSV_HEADER_RE = /\brecordId,orderId,tripId\b/;
 const IPV4_RE =
   /(?<![\d.])((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?![\d.])/g;
 const IPV6_TOKEN_RE =
-  /(?<![A-Za-z0-9])[0-9A-Fa-f:]+(?:\.[0-9]{1,3}){0,3}(?:\/\d{1,3})?(?![A-Za-z0-9])/g;
+  /(?<![A-Za-z0-9])[0-9A-Fa-f:]+(?:(?:\.[0-9]{1,3}){3})?(?:\/\d{1,3})?(?![A-Za-z0-9])/g;
 
 function normalizeKey(key) {
   return String(key)
@@ -451,6 +455,21 @@ function trimOuterSingleColons(value) {
   return out;
 }
 
+function isUnmaskedIpv6Candidate(rawAddr, cidr) {
+  const addr = trimOuterSingleColons(rawAddr);
+  if ((addr.match(/:/g)?.length ?? 0) < 2) return false;
+  if (isIPv6(addr)) {
+    return !isMaskedIpv6Prefix(addr, cidr);
+  }
+  if (addr.includes(".")) {
+    const beforeDot = trimOuterSingleColons(addr.slice(0, addr.indexOf(".")));
+    if ((beforeDot.match(/:/g)?.length ?? 0) >= 2 && isIPv6(beforeDot)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasUnmaskedIpv6(text) {
   IPV6_TOKEN_RE.lastIndex = 0;
   let match;
@@ -461,9 +480,11 @@ function hasUnmaskedIpv6(text) {
     const rawAddr = slashIdx >= 0 ? token.slice(0, slashIdx) : token;
     const cidr = slashIdx >= 0 ? token.slice(slashIdx + 1) : undefined;
     const addr = trimOuterSingleColons(rawAddr);
-    if (isIPv6(addr)) {
-      if (isMaskedIpv6Prefix(addr, cidr)) continue;
+    if (isUnmaskedIpv6Candidate(rawAddr, cidr)) {
       return true;
+    }
+    if (isIPv6(addr) && isMaskedIpv6Prefix(addr, cidr)) {
+      continue;
     }
     for (let i = 0; i < addr.length; i++) {
       if (addr[i] !== ":") continue;
@@ -472,9 +493,11 @@ function hasUnmaskedIpv6(text) {
       if (prevIsColon || nextIsColon) continue;
       const suffix = addr.slice(i + 1);
       if ((suffix.match(/:/g)?.length ?? 0) < 2) break;
-      if (isIPv6(suffix)) {
-        if (isMaskedIpv6Prefix(suffix, cidr)) break;
+      if (isUnmaskedIpv6Candidate(suffix, cidr)) {
         return true;
+      }
+      if (isIPv6(suffix) && isMaskedIpv6Prefix(suffix, cidr)) {
+        break;
       }
     }
   }
@@ -849,6 +872,19 @@ function projectReceiptOperation(op) {
   ) {
     throw new Error("invalid-operation-idempotent-replay");
   }
+  let projectedRequestId = null;
+  if (op.requestId !== undefined && op.requestId !== null) {
+    if (
+      typeof op.requestId !== "string" ||
+      op.requestId.trim() !== op.requestId ||
+      op.requestId.length === 0 ||
+      op.requestId.length > 100 ||
+      !SAFE_TOKEN_ID_RE.test(op.requestId)
+    ) {
+      throw new Error("invalid-operation-request-id");
+    }
+    projectedRequestId = op.requestId;
+  }
   const projected = {
     operationKey: deriveReceiptOperationLabel(op),
     role: op.role,
@@ -886,10 +922,7 @@ function projectReceiptOperation(op) {
     ...(Number.isSafeInteger(op.httpStatus)
       ? { httpStatus: op.httpStatus }
       : {}),
-    requestId:
-      typeof op.requestId === "string" && SAFE_TOKEN_ID_RE.test(op.requestId)
-        ? op.requestId
-        : null,
+    requestId: projectedRequestId,
     ...(typeof op.requestIdProvenance === "string" &&
     ALL_REQUEST_ID_PROVENANCES.has(op.requestIdProvenance)
       ? { requestIdProvenance: op.requestIdProvenance }
@@ -907,7 +940,7 @@ function projectReceiptOperation(op) {
   return projected;
 }
 
-export function classifyViewerRefusalErrorCode(errorCode) {
+export function classifyViewerRefusalErrorCode(errorCode, options = {}) {
   const normalized = readOptionalString(errorCode);
   if (normalized == null) {
     return {
@@ -921,6 +954,25 @@ export function classifyViewerRefusalErrorCode(errorCode) {
       status: "fail",
       reason: "bff-proxy-denial-not-api-scope-refusal",
       projectedErrorCode: normalized,
+    };
+  }
+  const isFlatProxyEnvelope =
+    options?.errorEnvelopeFormat === "flat-proxy-error-string" ||
+    (options?.errorEnvelopeFormat == null &&
+      typeof options?.envelope?.error === "string");
+  if (isFlatProxyEnvelope) {
+    const isKnownCode =
+      GUARD_DENIAL_CODES.has(normalized) ||
+      Object.prototype.hasOwnProperty.call(
+        FAILURE_REASON_CONTRACTS,
+        normalized,
+      );
+    return {
+      status: "fail",
+      reason: isKnownCode
+        ? "bff-proxy-denial-not-api-scope-refusal"
+        : "unexpected-viewer-refusal-error-code",
+      projectedErrorCode: null,
     };
   }
   if (GUARD_DENIAL_CODES.has(normalized)) {
@@ -939,6 +991,43 @@ export function classifyViewerRefusalErrorCode(errorCode) {
     reason: "unexpected-viewer-refusal-error-code",
     projectedErrorCode: isKnownContractCode ? normalized : null,
   };
+}
+
+function validateReceiptRequestIdInfo(reqInfo) {
+  if (
+    !isPlainObject(reqInfo) ||
+    typeof reqInfo.provenance !== "string" ||
+    !ALL_REQUEST_ID_PROVENANCES.has(reqInfo.provenance)
+  ) {
+    throw new Error("invalid-request-id-provenance");
+  }
+  const rawReqId = reqInfo.requestId;
+  if (rawReqId !== undefined && rawReqId !== null) {
+    if (
+      typeof rawReqId !== "string" ||
+      rawReqId.trim() !== rawReqId ||
+      rawReqId.length === 0 ||
+      rawReqId.length > 100 ||
+      !SAFE_TOKEN_ID_RE.test(rawReqId)
+    ) {
+      throw new Error("invalid-request-id");
+    }
+  }
+  const requestId = rawReqId ?? null;
+  if (
+    requestId !== null &&
+    (UNAVAILABLE_REQUEST_ID_PROVENANCES.has(reqInfo.provenance) ||
+      INVALID_REQUEST_ID_PROVENANCES.has(reqInfo.provenance))
+  ) {
+    throw new Error("operation-request-id-provenance-contradiction");
+  }
+  if (
+    requestId === null &&
+    reqInfo.provenance === CONFIRMED_REQUEST_ID_PROVENANCE
+  ) {
+    throw new Error("operation-request-id-provenance-contradiction");
+  }
+  return { requestId, provenance: reqInfo.provenance };
 }
 
 export function buildViewerExportRefusalReceipt(input = {}) {
@@ -966,18 +1055,8 @@ export function buildViewerExportRefusalReceipt(input = {}) {
     throw new Error("api-error-envelope-unexpected-data");
   }
   const sanitizedScope = projectExportScope(scope);
-  const previewReqId = preview.requestIdInfo;
-  const createReqId = create.requestIdInfo;
-  if (
-    !isPlainObject(previewReqId) ||
-    !isPlainObject(createReqId) ||
-    typeof previewReqId.provenance !== "string" ||
-    !ALL_REQUEST_ID_PROVENANCES.has(previewReqId.provenance) ||
-    typeof createReqId.provenance !== "string" ||
-    !ALL_REQUEST_ID_PROVENANCES.has(createReqId.provenance)
-  ) {
-    throw new Error("invalid-request-id-provenance");
-  }
+  const previewReqId = validateReceiptRequestIdInfo(preview.requestIdInfo);
+  const createReqId = validateReceiptRequestIdInfo(create.requestIdInfo);
 
   const previewStatus = preview.status;
   const createStatus = create.status;
@@ -1012,8 +1091,14 @@ export function buildViewerExportRefusalReceipt(input = {}) {
   const previewObservedAt = preview.observedAt;
   const createObservedAt = create.observedAt;
 
-  const previewVerdict = classifyViewerRefusalErrorCode(rawPreviewErrorCode);
-  const createVerdict = classifyViewerRefusalErrorCode(rawCreateErrorCode);
+  const previewVerdict = classifyViewerRefusalErrorCode(rawPreviewErrorCode, {
+    errorEnvelopeFormat: preview.errorEnvelopeFormat,
+    envelope: preview.envelope,
+  });
+  const createVerdict = classifyViewerRefusalErrorCode(rawCreateErrorCode, {
+    errorEnvelopeFormat: create.errorEnvelopeFormat,
+    envelope: create.envelope,
+  });
   const bffProxyDenial =
     previewVerdict.reason === "bff-proxy-denial-not-api-scope-refusal" ||
     createVerdict.reason === "bff-proxy-denial-not-api-scope-refusal";
@@ -2154,8 +2239,12 @@ function evaluatePersistenceEvidence({
   correlatedViewerCreateAuditRecords = [],
   correlatedViewerSuccessfulCreateAuditRecords = [],
   expectedJobRecordCounts = new Map(),
+  expectedJobScopes = new Map(),
   expectedJobOwners = new Map(),
   expectedJobEarliestMs = new Map(),
+  downloadedJobIds = new Set(),
+  expectedJobDownloadMs = new Map(),
+  nonReplayCreatedJobs = new Map(),
 }) {
   const viewerCreateDenials = operations.filter(
     (op) =>
@@ -2356,8 +2445,9 @@ function evaluatePersistenceEvidence({
         };
       }
     }
+    let updatedMs = null;
     if (job.updatedAt !== undefined && job.updatedAt !== null) {
-      const updatedMs = parseIsoMs(job.updatedAt);
+      updatedMs = parseIsoMs(job.updatedAt);
       if (updatedMs === null || (createdMs !== null && updatedMs < createdMs)) {
         return {
           status: "fail",
@@ -2373,6 +2463,33 @@ function evaluatePersistenceEvidence({
         };
       }
     }
+    if (downloadedJobIds.has(job.jobId) && job.status != null) {
+      if (job.status === "failed") {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-status-contradicts-download",
+        };
+      }
+      if (
+        job.status === "pending" ||
+        job.status === "queued" ||
+        job.status === "running"
+      ) {
+        const earliestDownloadMs = expectedJobDownloadMs.get(job.jobId) ?? null;
+        if (
+          earliestDownloadMs !== null &&
+          ((collectedAtMs !== null && collectedAtMs >= earliestDownloadMs) ||
+            (updatedMs !== null && updatedMs >= earliestDownloadMs))
+        ) {
+          return {
+            status: "fail",
+            authoritativeNoJobCreatedVerified: false,
+            reason: "persistence-job-status-contradicts-download",
+          };
+        }
+      }
+    }
     if (
       job.multiTaxiTripExport !== undefined &&
       job.multiTaxiTripExport !== null &&
@@ -2382,6 +2499,58 @@ function evaluatePersistenceEvidence({
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "invalid-persistence-job-entry",
+      };
+    }
+    let normMetaScope = null;
+    if (
+      job.multiTaxiTripExport?.scope !== undefined &&
+      job.multiTaxiTripExport?.scope !== null
+    ) {
+      const parsedMetaScope = normalizeFilterObject(
+        job.multiTaxiTripExport.scope,
+      );
+      if (!parsedMetaScope.valid) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "invalid-persistence-job-entry",
+        };
+      }
+      normMetaScope = parsedMetaScope.value;
+    }
+    let normJobFilters = null;
+    if (job.filters !== undefined && job.filters !== null) {
+      const parsedJobFilters = normalizeFilterObject(job.filters);
+      if (!parsedJobFilters.valid) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "invalid-persistence-job-entry",
+        };
+      }
+      normJobFilters = parsedJobFilters.value;
+    }
+    if (
+      normMetaScope !== null &&
+      normJobFilters !== null &&
+      !filtersMatch(normMetaScope, normJobFilters, false)
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-scope-conflict",
+      };
+    }
+    const jobScope = normMetaScope ?? normJobFilters;
+    if (
+      jobScope !== null &&
+      expectedJobScopes.has(job.jobId) &&
+      !filtersMatch(jobScope, expectedJobScopes.get(job.jobId), false)
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-scope-mismatch",
       };
     }
     const rawCountCandidates = [
@@ -2491,13 +2660,14 @@ function evaluatePersistenceEvidence({
     const matchesViewerRefusalReq = Boolean(
       jobReqId && viewerRefusalRequestIds.has(jobReqId),
     );
-    const isStrictlyPreProbe =
-      createdMs !== null && createdMs < startMs - skewMs;
+    const isOutsideProbeWindow =
+      createdMs !== null &&
+      (createdMs < startMs - skewMs || createdMs > endMs + skewMs);
     if (
       matchesViewerRefusalReq ||
       (viewerPrincipalId &&
         jobPrincipal === viewerPrincipalId &&
-        !isStrictlyPreProbe)
+        !isOutsideProbeWindow)
     ) {
       unexpectedJobs.push(job.jobId);
     }
@@ -2575,14 +2745,14 @@ function evaluatePersistenceEvidence({
   const denialObservedMs = viewerCreateDenials.map((op) =>
     parseIsoMs(op.observedAt),
   );
+  const knownDenialObservedMs = denialObservedMs.filter((ms) => ms !== null);
   const auditRefusalMs = correlatedViewerCreateAuditRecords
     .map((rec) => parseIsoMs(rec.occurredAt))
     .filter((ms) => ms !== null);
+  const knownRefusalMs = [...knownDenialObservedMs, ...auditRefusalMs];
   const allDenialsHaveObservedAt = denialObservedMs.every((ms) => ms !== null);
-  const minCollectedAtMs = allDenialsHaveObservedAt
-    ? Math.max(startMs, ...denialObservedMs, ...auditRefusalMs)
-    : Math.max(endMs, ...auditRefusalMs);
-  if (collectedAtMs < minCollectedAtMs) {
+  const knownMinCollectedAtMs = Math.max(startMs, ...knownRefusalMs);
+  if (collectedAtMs < knownMinCollectedAtMs) {
     return {
       status: "fail",
       authoritativeNoJobCreatedVerified: false,
@@ -2596,6 +2766,28 @@ function evaluatePersistenceEvidence({
       authoritativeNoJobCreatedVerified: false,
       reason: "persistence-readback-window-missing",
       missingEvidence: ["persistence-readback-window"],
+    };
+  }
+  if (
+    persistenceWindowBounds !== null &&
+    knownRefusalMs.some(
+      (ms) =>
+        ms < persistenceWindowBounds.startMs ||
+        ms > persistenceWindowBounds.endMs,
+    )
+  ) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-window-does-not-cover-refusal",
+    };
+  }
+  if (!allDenialsHaveObservedAt) {
+    return {
+      status: "pending",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "persistence-refusal-timestamp-missing",
+      missingEvidence: ["viewer-refusal-observed-at"],
     };
   }
 
@@ -2886,6 +3078,38 @@ function evaluatePersistenceEvidence({
     };
   }
 
+  for (const [jobId, info] of nonReplayCreatedJobs.entries()) {
+    if (seenJobIds.has(jobId)) continue;
+    const ownerPrincipal =
+      info.ownerPrincipalId ??
+      expectedJobOwners.get(jobId)?.principalId ??
+      null;
+    const queryCoversOwner =
+      qs.actorScope === "all-agency-actors" ||
+      (hasRequestedActorId &&
+        ownerPrincipal !== null &&
+        qs.requestedByActorId === ownerPrincipal) ||
+      (hasRequestedActorIds &&
+        ownerPrincipal !== null &&
+        qs.requestedByActorIds.includes(ownerPrincipal));
+    if (!queryCoversOwner) continue;
+    const createCommittedMs = info.observedMs ?? info.auditOccurredMs ?? endMs;
+    const createEventMs = info.auditOccurredMs ?? info.observedMs ?? startMs;
+    if (
+      collectedAtMs >= createCommittedMs &&
+      persistenceWindowBounds !== null &&
+      createEventMs >= persistenceWindowBounds.startMs &&
+      createEventMs <= persistenceWindowBounds.endMs
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-readback-missing-created-export-job",
+        missingJobIds: [jobId],
+      };
+    }
+  }
+
   return {
     status: "verified",
     authoritativeNoJobCreatedVerified: true,
@@ -3021,15 +3245,29 @@ export function evaluateAgencyAccessAuditEvidence({
   }
   const seenOpRequestIds = new Set();
   const opJobCounts = new Map();
+  const opJobScopes = new Map();
   const opJobManifests = new Map();
   const expectedJobOwners = new Map();
   const expectedJobEarliestMs = new Map();
+  const nonReplayCreateJobIds = new Set();
+  const nonReplayCreateRequestIds = new Set();
+  const nonReplayCreatedJobs = new Map();
+  const downloadedJobIds = new Set();
+  const expectedJobDownloadMs = new Map();
   const recordJobEarliestMs = (jobId, ms) => {
     if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
       return;
     const prev = expectedJobEarliestMs.get(jobId);
     if (prev === undefined || ms < prev) {
       expectedJobEarliestMs.set(jobId, ms);
+    }
+  };
+  const recordJobDownloadMs = (jobId, ms) => {
+    if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
+      return;
+    const prev = expectedJobDownloadMs.get(jobId);
+    if (prev === undefined || ms < prev) {
+      expectedJobDownloadMs.set(jobId, ms);
     }
   };
   for (const op of operations) {
@@ -3077,6 +3315,51 @@ export function evaluateAgencyAccessAuditEvidence({
           expectedJobOwners.set(op.expectedResourceId, owner);
         }
       }
+      if (op.action === "export_create") {
+        const normOpScope = normalizeFilterObject(op.expectedFilter);
+        if (!normOpScope.valid) {
+          return buildFail("invalid-operation-expected-filter");
+        }
+        if (opJobScopes.has(op.expectedResourceId)) {
+          if (
+            !filtersMatch(
+              normOpScope.value,
+              opJobScopes.get(op.expectedResourceId),
+              false,
+            )
+          ) {
+            return buildFail("operation-same-job-scope-mismatch");
+          }
+        } else {
+          opJobScopes.set(op.expectedResourceId, normOpScope.value);
+        }
+        if (op.idempotentReplay === false) {
+          if (nonReplayCreateJobIds.has(op.expectedResourceId)) {
+            return buildFail("duplicate-non-replay-export-create-for-job");
+          }
+          nonReplayCreateJobIds.add(op.expectedResourceId);
+          if (typeof op.requestId === "string" && op.requestId.length > 0) {
+            nonReplayCreateRequestIds.add(op.requestId);
+          }
+          nonReplayCreatedJobs.set(op.expectedResourceId, {
+            observedMs:
+              op.observedAt !== undefined && op.observedAt !== null
+                ? parseIsoMs(op.observedAt)
+                : null,
+            auditOccurredMs: null,
+            ownerPrincipalId: opPrincipalId ?? null,
+          });
+          if (opJobCounts.has(op.expectedResourceId)) {
+            if (
+              opJobCounts.get(op.expectedResourceId) !== op.expectedTotalCount
+            ) {
+              return buildFail("operation-same-job-record-count-mismatch");
+            }
+          } else {
+            opJobCounts.set(op.expectedResourceId, op.expectedTotalCount);
+          }
+        }
+      }
       if (op.action === "export_status" || op.action === "export_download") {
         if (opJobCounts.has(op.expectedResourceId)) {
           if (
@@ -3088,6 +3371,13 @@ export function evaluateAgencyAccessAuditEvidence({
           opJobCounts.set(op.expectedResourceId, op.expectedTotalCount);
         }
         if (op.action === "export_download") {
+          downloadedJobIds.add(op.expectedResourceId);
+          if (op.observedAt !== undefined && op.observedAt !== null) {
+            recordJobDownloadMs(
+              op.expectedResourceId,
+              parseIsoMs(op.observedAt),
+            );
+          }
           if (opJobManifests.has(op.expectedResourceId)) {
             if (
               opJobManifests.get(op.expectedResourceId) !==
@@ -3109,6 +3399,7 @@ export function evaluateAgencyAccessAuditEvidence({
   let correlatedViewerCreateAuditRecords = [];
   let correlatedViewerSuccessfulCreateAuditRecords = [];
   const expectedJobRecordCounts = new Map(opJobCounts);
+  const expectedJobScopes = new Map(opJobScopes);
 
   if (auditEvidence == null) {
     if (operations.length === 0) {
@@ -3239,6 +3530,7 @@ export function evaluateAgencyAccessAuditEvidence({
     );
     const findSameJobAuditConflict = () => {
       const recordCounts = new Map();
+      const recordScopes = new Map();
       const recordManifests = new Map();
       for (const rec of normalizedRecords) {
         if (
@@ -3267,7 +3559,49 @@ export function evaluateAgencyAccessAuditEvidence({
         }
         recordJobEarliestMs(rec.resourceId, parseIsoMs(rec.occurredAt));
         if (rec.action === "export_create") {
-          continue;
+          const normRecFilter = normalizeFilterObject(rec.filter);
+          if (!normRecFilter.valid) {
+            return "audit-same-job-scope-mismatch";
+          }
+          if (recordScopes.has(rec.resourceId)) {
+            if (
+              !filtersMatch(
+                normRecFilter.value,
+                recordScopes.get(rec.resourceId),
+                false,
+              )
+            ) {
+              return "audit-same-job-scope-mismatch";
+            }
+          } else {
+            recordScopes.set(rec.resourceId, normRecFilter.value);
+          }
+          if (
+            rec.agencyId === expectedAgencyId &&
+            opJobScopes.has(rec.resourceId) &&
+            !filtersMatch(
+              normRecFilter.value,
+              opJobScopes.get(rec.resourceId),
+              false,
+            )
+          ) {
+            return "audit-same-job-scope-mismatch";
+          }
+          if (
+            rec.agencyId === expectedAgencyId &&
+            !expectedJobScopes.has(rec.resourceId)
+          ) {
+            expectedJobScopes.set(rec.resourceId, normRecFilter.value);
+          }
+          if (
+            !(rec.requestId && nonReplayCreateRequestIds.has(rec.requestId))
+          ) {
+            continue;
+          }
+          const createdInfo = nonReplayCreatedJobs.get(rec.resourceId);
+          if (createdInfo) {
+            createdInfo.auditOccurredMs = parseIsoMs(rec.occurredAt);
+          }
         }
         if (!Number.isSafeInteger(rec.totalCount)) {
           return "audit-same-job-record-count-mismatch";
@@ -3290,6 +3624,10 @@ export function evaluateAgencyAccessAuditEvidence({
           expectedJobRecordCounts.set(rec.resourceId, rec.totalCount);
         }
         if (rec.action === "export_download") {
+          if (rec.agencyId === expectedAgencyId) {
+            downloadedJobIds.add(rec.resourceId);
+            recordJobDownloadMs(rec.resourceId, parseIsoMs(rec.occurredAt));
+          }
           if (
             rec.rowCount !== rec.totalCount ||
             typeof rec.exportManifestHash !== "string" ||
@@ -3311,25 +3649,33 @@ export function evaluateAgencyAccessAuditEvidence({
       return null;
     };
 
-    const persistenceWindowBounds = isPlainObject(persistenceEvidence?.window)
-      ? parseWindowBounds(persistenceEvidence.window)
-      : null;
-    const recordInRelevantWindow = (rec) => {
+    const recordInProbeWindow = (rec) => {
       const ms = parseIsoMs(rec.occurredAt);
-      if (ms === null || ms < startMs - skewMs) return false;
-      const inProbe = ms <= endMs + skewMs;
-      const inPersistence =
-        persistenceWindowBounds !== null && ms <= persistenceWindowBounds.endMs;
-      return inProbe || inPersistence;
+      return ms !== null && ms >= startMs - skewMs && ms <= endMs + skewMs;
     };
 
+    const viewerCreateDenialOps = operations.filter(
+      (op) =>
+        op.role === "viewer" &&
+        op.action === "export_create" &&
+        op.expectedOutcome === "denied",
+    );
     const viewerCreateReqIds = new Set(
+      viewerCreateDenialOps
+        .filter(
+          (op) => typeof op.requestId === "string" && op.requestId.length > 0,
+        )
+        .map((op) => op.requestId),
+    );
+    const hasUnidentifiedViewerCreateDenial = viewerCreateDenialOps.some(
+      (op) => typeof op.requestId !== "string" || op.requestId.length === 0,
+    );
+    const viewerExportReqIds = new Set(
       operations
         .filter(
           (op) =>
             op.role === "viewer" &&
-            op.action === "export_create" &&
-            op.expectedOutcome === "denied" &&
+            EXPORT_ACTIONS.has(op.action) &&
             typeof op.requestId === "string" &&
             op.requestId.length > 0,
         )
@@ -3341,18 +3687,22 @@ export function evaluateAgencyAccessAuditEvidence({
       (rec) =>
         (rec.requestId && viewerCreateReqIds.has(rec.requestId)) ||
         (viewerPrincipal &&
+          rec.agencyId === expectedAgencyId &&
           rec.principalId === viewerPrincipal &&
           rec.action === "export_create" &&
-          rec.outcome === "denied"),
+          rec.outcome === "denied" &&
+          recordInProbeWindow(rec) &&
+          (hasUnidentifiedViewerCreateDenial || rec.requestId === null)),
     );
     const viewerSuccessfulExportAuditRecords = normalizedRecords.filter(
       (rec) =>
-        rec.agencyId === expectedAgencyId &&
-        viewerPrincipal &&
-        rec.principalId === viewerPrincipal &&
-        EXPORT_ACTIONS.has(rec.action) &&
         rec.outcome === "success" &&
-        recordInRelevantWindow(rec),
+        ((rec.requestId && viewerExportReqIds.has(rec.requestId)) ||
+          (rec.agencyId === expectedAgencyId &&
+            viewerPrincipal &&
+            rec.principalId === viewerPrincipal &&
+            EXPORT_ACTIONS.has(rec.action) &&
+            recordInProbeWindow(rec))),
     );
     correlatedViewerSuccessfulCreateAuditRecords =
       viewerSuccessfulExportAuditRecords.filter(
@@ -3653,8 +4003,12 @@ export function evaluateAgencyAccessAuditEvidence({
     correlatedViewerCreateAuditRecords,
     correlatedViewerSuccessfulCreateAuditRecords,
     expectedJobRecordCounts,
+    expectedJobScopes,
     expectedJobOwners,
     expectedJobEarliestMs,
+    downloadedJobIds,
+    expectedJobDownloadMs,
+    nonReplayCreatedJobs,
   });
 
   const finalStatus =
