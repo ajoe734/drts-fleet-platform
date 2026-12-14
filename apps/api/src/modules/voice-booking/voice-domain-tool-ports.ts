@@ -3119,13 +3119,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         data?: Record<string, unknown>;
       }
   > {
-    const repo = this.booking!.repository;
-    const sid = context.claims.voiceSessionId;
-    const assertedCallerPhone =
-      (await this.booking?.sessionRepository
-        ?.findAssertedCallerPhone(sid)
-        .catch(() => null)) ?? null;
-
     const rebook = isRebook(proposal)
       ? (proposal.payload.rebook as RebookBinding)
       : null;
@@ -3142,6 +3135,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         message: "換車授權已失效。",
       };
     }
+    const repo = this.booking!.repository;
+    const sid = context.claims.voiceSessionId;
+    const assertedCallerPhone =
+      (await this.booking?.sessionRepository
+        ?.findAssertedCallerPhone(sid)
+        .catch(() => null)) ?? null;
+
     if (proposal.effect === "create_booking") {
       if (!this.domain?.ownedMobility) {
         return {

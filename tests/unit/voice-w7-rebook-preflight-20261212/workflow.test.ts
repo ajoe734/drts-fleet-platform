@@ -71,6 +71,59 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     expect(created.data.booking_ref).not.toBe("original");
   });
 
+  it.each(["cancel", "create"])(
+    "leaves the %s confirmation unconsumed on abort during the transaction",
+    async (step) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      if (step === "create") {
+        await h.arm(oldRef);
+        expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+        expect(h.access.links).toContainEqual(
+          expect.objectContaining({
+            resourceRef: "original",
+            ownershipSource: "grant_bound_operation",
+          }),
+        );
+      }
+      const ref = step === "create" ? newRef : oldRef;
+      const slot = await h.arm(ref);
+      const abort = new AbortController();
+      const grants = h.repo.listActiveIdentityGrants.bind(h.repo);
+      vi.spyOn(h.repo, "listActiveIdentityGrants").mockImplementationOnce(
+        async (...args) => {
+          expect(args[2]).toBeDefined();
+          abort.abort();
+          return grants(...args);
+        },
+      );
+      const result = await h.run(
+        "respond_to_confirmation",
+        { proposal_ref: ref, decision: "confirm" },
+        [step === "create" ? "utt_call-session_3" : "utt_call-session_2"],
+        abort.signal,
+      );
+      expect(result.error_code).toBe("NEWER_INPUT_PENDING");
+      expect(slot.state).toBe("awaiting_answer");
+      expect(h.proposals.get(ref)?.status).toBe("awaiting_confirmation");
+      expect(h.cancel).toHaveBeenCalledTimes(step === "create" ? 1 : 0);
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires the preflight grant when preparing cancellation", async () => {
+    const h = fixture();
+    const request = await h.change({ timing: { mode: "on_demand" } });
+    const task = request.data.task_ref;
+    expect((await h.preview(task)).outcome).toBe("ok");
+    h.access.grantRef = "different-grant";
+    const blocked = await h.cancellation(task);
+    expect(blocked.outcome).toBe("rejected");
+    expect(blocked.data.proposal_ref).toBeUndefined();
+    expect(h.proposals.size).toBe(1);
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
   it("preserves ordinary edits and standalone cancellations and isolates other orders", async () => {
     const h = fixture();
     h.order.serviceBucket = "standard_taxi";

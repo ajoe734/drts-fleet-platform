@@ -381,6 +381,7 @@ export function fixture() {
     name: string,
     args: object,
     utterances = ["utt_call-session_1"],
+    signal = new AbortController().signal,
   ) =>
     ports.executeToolCall(voiceAgentToolCallSchema.parse({ name, args }), {
       claims: {
@@ -404,7 +405,7 @@ export function fixture() {
           name === "respond_to_confirmation" ? 3 : 2,
       } as never,
       authorizedOrderIds: authorized,
-      signal: new AbortController().signal,
+      signal,
     });
   const change = async (changes: object = {}) => {
     const original = await run("get_booking", { booking_ref: "original" });
