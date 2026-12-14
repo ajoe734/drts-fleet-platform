@@ -1,0 +1,529 @@
+// Synthetic file fixtures for D1 only. No sockets, subprocess media tools,
+// credentials, hosted runs or D2 results. Mutations normally re-seal the
+// changed file to exercise the media checks independently of the digest.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { verifyNoReturnEvidence } from "./no-return-evidence.mjs";
+
+const hash = (data) => createHash("sha256").update(data).digest("hex");
+const candidate = "087da476a1594412a99c144c5063897f8ea428ee";
+const caller = "duplex media: timeout\n";
+const peer = {
+  pbx_channel_sha256: hash("test-channel"),
+  bridge_sha256: hash("test-bridge"),
+  external_media_sha256: hash("test-media"),
+  cleanup: "verified",
+};
+const pcap = "sip-rtp.pcap";
+const ingress = "pbx-ingress.wav";
+
+function tone(hz) {
+  return Array.from({ length: 160 }, (_, i) =>
+    Math.round(10000 * Math.sin((2 * Math.PI * hz * i) / 8000)),
+  );
+}
+
+function wav(...frequencies) {
+  const bytes = Buffer.alloc(44 + frequencies.length * 320);
+  bytes.write("RIFF");
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write("WAVEfmt ", 8);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8000, 24);
+  bytes.writeUInt32LE(16000, 28);
+  bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34);
+  bytes.write("data", 36);
+  bytes.writeUInt32LE(bytes.length - 44, 40);
+  frequencies
+    .flatMap(tone)
+    .forEach((sample, i) => bytes.writeInt16LE(sample, 44 + i * 2));
+  return bytes;
+}
+
+function payload(hz) {
+  return Buffer.from(
+    tone(hz).map((sample) => {
+      const biased = Math.abs(sample) + 132;
+      const exp = Math.floor(Math.log2(biased)) - 7;
+      return (
+        (sample < 0 ? 127 : 255) ^ ((exp << 4) | ((biased >> (exp + 3)) & 15))
+      );
+    }),
+  );
+}
+
+// Layout of a tcpdump classic PCAP record with a loopback Ethernet frame.
+// The checks here concern the UDP bytes, not checksum offload.
+function packet(ms, src, dst, data) {
+  const bytes = Buffer.alloc(58 + data.length);
+  bytes.writeUInt32LE(Math.floor(ms / 1000), 0);
+  bytes.writeUInt32LE((ms % 1000) * 1000, 4);
+  bytes.writeUInt32LE(bytes.length - 16, 8);
+  bytes.writeUInt32LE(bytes.length - 16, 12);
+  bytes.writeUInt16BE(0x0800, 28);
+  bytes[30] = 0x45;
+  bytes.writeUInt16BE(bytes.length - 30, 32);
+  bytes[38] = 64;
+  bytes[39] = 17;
+  bytes.writeUInt32BE(0x7f000001, 42);
+  bytes.writeUInt32BE(0x7f000001, 46);
+  bytes.writeUInt16BE(src, 50);
+  bytes.writeUInt16BE(dst, 52);
+  bytes.writeUInt16BE(bytes.length - 50, 54);
+  data.copy(bytes, 58);
+  return bytes;
+}
+
+function sip(ms, method, status, sdp = "") {
+  const start = status
+    ? "SIP/2.0 " + status
+    : method + " sip:media-spike@127.0.0.1:15060 SIP/2.0";
+  const cseq = method === "BYE" ? 13 : 12;
+  const msg = [
+    start,
+    "Call-ID: synthetic-dialog",
+    "CSeq: " + cseq + " " + method,
+    "",
+    sdp,
+  ].join("\r\n");
+  return packet(
+    ms,
+    status ? 15060 : 15061,
+    status ? 15061 : 15060,
+    Buffer.from(msg),
+  );
+}
+
+const silence = payload(0);
+const first = payload(450);
+function rtp(i, reverse = false) {
+  const bytes = Buffer.alloc(172);
+  bytes[0] = 0x80;
+  bytes[1] = i === 0 ? 128 : 0;
+  bytes.writeUInt16BE((65530 + i) & 65535, 2);
+  bytes.writeUInt32BE((2 ** 32 - 640 + i * 160) >>> 0, 4);
+  bytes.writeUInt32BE(reverse ? 42 : 41, 8);
+  (reverse || i >= 30 ? silence : first).copy(bytes, 12);
+  return packet(
+    60 + i * 20,
+    reverse ? 16012 : 16000,
+    reverse ? 16000 : 16012,
+    bytes,
+  );
+}
+
+function trace(reverse = false) {
+  const records = [
+    sip(0, "INVITE", "", "m=audio 16000 RTP/AVP 0 101\r\n"),
+    sip(20, "INVITE", "100 Trying"),
+    sip(40, "INVITE", "200 OK", "m=audio 16012 RTP/AVP 0\r\n"),
+    sip(50, "ACK"),
+  ];
+  for (let i = 0; i < 350; i++) {
+    records.push(rtp(i));
+    if (reverse) records.push(rtp(i, true));
+  }
+  records.push(sip(7060, "BYE"), sip(7080, "BYE", "200 OK"));
+  return records;
+}
+
+function snapshot(dir) {
+  return Object.fromEntries(
+    readdirSync(dir).map((name) => [name, hash(readFileSync(join(dir, name)))]),
+  );
+}
+
+function fixture(t) {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "no-return-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = {
+    candidate_sha: candidate,
+    ua_version: "2.17",
+    pbx_package_sha256:
+      "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7",
+    pbx_package_manifest_sha256:
+      "38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb",
+    timerfd_sha256:
+      "6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9",
+    mode: "no-return",
+    peer_options: ["--no-return"],
+    caller_status: 1,
+    peer_status: 0,
+    capture_status: 0,
+    file_sha256: {},
+  };
+  function write(name, bytes) {
+    writeFileSync(join(root, name), bytes);
+    run.file_sha256[name] = hash(bytes);
+  }
+  function capture(records) {
+    const header = Buffer.from(
+      "d4c3b2a10200040000000000000000000000040001000000",
+      "hex",
+    );
+    write(pcap, Buffer.concat([header, ...records]));
+    write(
+      "capture.log",
+      "tcpdump: listening on lo, link-type EN10MB (Ethernet), snapshot length 262144 bytes\n" +
+        records.length +
+        " packets captured\n" +
+        records.length * 2 +
+        " packets received by filter\n0 packets dropped by kernel\n",
+    );
+  }
+  write("caller.log", caller);
+  write("peer.json", JSON.stringify(peer));
+  write("caller-first.wav", wav(...Array(30).fill(450)));
+  write("caller-interrupt.wav", wav(...Array(30).fill(700)));
+  write(ingress, wav(0, 450, 450, 450, 450, 450, 450, 0));
+  capture(trace());
+  return {
+    root,
+    run,
+    write,
+    capture,
+    check: () => verifyNoReturnEvidence(root, candidate, run),
+  };
+}
+
+test("replays the no-return files twice, preserves all bytes and reports offline diagnostics only", (t) => {
+  const { root, check } = fixture(t);
+  const before = snapshot(root);
+  const report = check();
+  assert.deepEqual(check(), report);
+  assert.deepEqual(snapshot(root), before);
+  assert.deepEqual(report.file_sha256, before);
+  assert.equal(report.candidate_sha, candidate);
+  assert.equal(report.evidence_class, "media_only_deterministic");
+  assert.equal(report.hosted, "not_run");
+  assert.equal(report.live_d2_passes, 0);
+  assert.equal(report.ingress_first_markers, 6);
+  assert.equal(report.trace.caller_to_pbx.first, 30);
+  assert.equal(report.trace.caller_to_pbx.packets, 350);
+  assert.equal(report.trace.pbx_to_caller.packets, 0);
+  assert.deepEqual(report.pbx, peer);
+  assert.equal(report.trace.call_id_sha256, hash("synthetic-dialog"));
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /synthetic-dialog|127\.0\.0\.1|no-return-/,
+  );
+});
+
+test("permits only digital silence on reverse PCMU with sequence and timestamp wrap", (t) => {
+  const { capture, check } = fixture(t);
+  const rows = trace(true);
+  rows[5].fill(0x7f, 70);
+  capture(rows);
+  const { caller_to_pbx, pbx_to_caller } = check().trace;
+  assert.equal(pbx_to_caller.packets, 350);
+  assert.equal(caller_to_pbx.lastSeq, 343);
+  assert.equal(pbx_to_caller.lastTs, 55200);
+  assert.equal(pbx_to_caller.jitter, 0);
+});
+
+test("refuses the #3850 log-only success case, missing runner facts and empty files", (t) => {
+  const { root, run, check, write } = fixture(t);
+  assert.throws(() => verifyNoReturnEvidence(root, candidate), /candidate/);
+  for (const name of Object.keys(run.file_sha256)) {
+    const file = join(root, name);
+    const saved = readFileSync(file);
+    unlinkSync(file);
+    assert.throws(check, /Missing/);
+    write(name, "");
+    assert.throws(check, /empty/);
+    write(name, saved);
+  }
+  for (const name of readdirSync(root)) {
+    if (!name.endsWith(".log")) unlinkSync(join(root, name));
+  }
+  write("capture.log", "0 packets dropped by kernel\n");
+  assert.throws(check, /capture counters/);
+});
+
+test("rejects conflicting baseline results and linked evidence", (t) => {
+  const { root, write, check } = fixture(t);
+  for (const name of ["ua.json", "ua-return.wav", "summary.json"]) {
+    write(name, "stale");
+    assert.throws(check, /baseline/);
+    unlinkSync(join(root, name));
+  }
+  const file = join(root, ingress);
+  const original = readFileSync(file);
+  unlinkSync(file);
+  write("copy.wav", original);
+  symlinkSync("copy.wav", file);
+  assert.throws(check, /invalid evidence/);
+});
+
+test("requires the authorized full candidate, actual UA version and all #3866 pins", (t) => {
+  const { root, run } = fixture(t);
+  for (const sha of ["", "0".repeat(40), "abcdef123", "A".repeat(40)]) {
+    assert.throws(
+      () => verifyNoReturnEvidence(root, sha, { ...run, candidate_sha: sha }),
+      /candidate/,
+    );
+  }
+  for (const [key, bad] of Object.entries({
+    candidate_sha: "b".repeat(40),
+    ua_version: "2.16",
+    pbx_package_sha256: hash("old-package"),
+    pbx_package_manifest_sha256: hash("other-build"),
+    timerfd_sha256: hash("pthread"),
+  })) {
+    for (const value of [bad, undefined]) {
+      assert.throws(
+        () => verifyNoReturnEvidence(root, candidate, { ...run, [key]: value }),
+        /Missing or wrong/,
+      );
+    }
+  }
+});
+
+test("requires explicit suppression and exact numeric process statuses", (t) => {
+  const { run, root } = fixture(t);
+  for (const [key, bad] of Object.entries({
+    caller_status: [0, 2, 124, 137, "1"],
+    peer_status: [1, 124, "0"],
+    capture_status: [1, 143, false],
+    mode: ["baseline"],
+    peer_options: [[], ["--no-return", "extra"], "--no-return"],
+  })) {
+    for (const value of [...bad, undefined]) {
+      assert.throws(
+        () => verifyNoReturnEvidence(root, candidate, { ...run, [key]: value }),
+        /suppression|exit status/,
+      );
+    }
+  }
+});
+
+test("rejects every other wait stage, partial matches and contradictory output", (t) => {
+  const { write, check } = fixture(t);
+  for (const text of [
+    "timeout\n",
+    "answer and audio: timeout\n",
+    "disconnect: timeout\n",
+    "cleanup: timeout\n",
+    "duplex media: SIP dialog ended with status 503\n",
+    "X" + caller,
+    caller + "cleanup: timeout\n",
+    caller + caller,
+  ]) {
+    write("caller.log", text);
+    assert.throws(check, /Wrong caller timeout/);
+  }
+});
+
+test("does not trust the receipt instead of hashing the actual files", (t) => {
+  const { root, run, write, check } = fixture(t);
+  for (const name of Object.keys(run.file_sha256)) {
+    const path = join(root, name);
+    const before = readFileSync(path);
+    writeFileSync(path, Buffer.concat([before, Buffer.of(0)]));
+    assert.throws(check, /SHA-256/);
+    write(name, before);
+    if (!name.startsWith("caller-")) {
+      delete run.file_sha256[name];
+      assert.throws(check, /SHA-256/);
+      write(name, before);
+    }
+  }
+  write("caller-first.wav", wav(...Array(30).fill(700)));
+  assert.throws(check, /SHA-256 for caller-first/);
+});
+
+test("requires verified cleanup and three distinct PBX correlation hashes", (t) => {
+  const { write, check } = fixture(t);
+  for (const key of Object.keys(peer)) {
+    for (const bad of [undefined, "failed", hash(""), "0".repeat(64)]) {
+      write("peer.json", JSON.stringify({ ...peer, [key]: bad }));
+      assert.throws(check, /cleanup/);
+    }
+  }
+  write(
+    "peer.json",
+    JSON.stringify({ ...peer, bridge_sha256: peer.external_media_sha256 }),
+  );
+  assert.throws(check, /cleanup/);
+  write("peer.json", '{"cleanup":"failed",' + JSON.stringify(peer).slice(1));
+  assert.throws(check, /Ambiguous/);
+  write("peer.json", "{bad");
+  assert.throws(check, /Invalid evidence JSON/);
+});
+
+test("rejects missing, inconsistent or nonzero capture counters", (t) => {
+  const { root, write, check } = fixture(t);
+  const log = readFileSync(join(root, "capture.log"), "utf8");
+  for (const changed of [
+    log.replace("on lo,", "on any,"),
+    log.replace("0 packets dropped by kernel", ""),
+    log.replace("0 packets dropped", "1 packet dropped"),
+    log + "2 packets dropped by kernel\n",
+    log + "0 packets dropped by kernel\n",
+    log.replace("356 packets", "355 packets"),
+  ]) {
+    write("capture.log", changed);
+    assert.throws(check, /capture counters|Capture count/);
+  }
+});
+
+test("checks PCM16 mono framing and actual ingress even with a matching hash", (t) => {
+  const { write, check } = fixture(t);
+  const valid = wav(...Array(6).fill(450));
+  const stereo = Buffer.from(valid);
+  stereo.writeUInt16LE(2, 22);
+  const rate = Buffer.from(valid);
+  rate.writeUInt32LE(16000, 24);
+  for (const bytes of [wav(), valid.subarray(0, -1), stereo, rate]) {
+    write(ingress, bytes);
+    assert.throws(check, /Invalid PBX ingress/);
+  }
+  for (const hz of [0, 550, 450]) {
+    write(ingress, wav(...Array(5).fill(hz), 0));
+    assert.throws(check, /Missing first caller WAV in PBX/);
+  }
+  for (const hz of [700, 950]) {
+    write(ingress, wav(...Array(6).fill(450), hz));
+    assert.throws(check, /second caller WAV|return marker/);
+  }
+});
+
+test("rejects non-PCAP data, truncation, non-loopback or ambiguous flows", (t) => {
+  const { root, write, capture, check } = fixture(t);
+  const raw = readFileSync(join(root, pcap));
+  for (const bytes of [
+    Buffer.from("trace"),
+    raw.subarray(0, -1),
+    raw.subarray(0, 28),
+  ]) {
+    write(pcap, bytes);
+    assert.throws(check, /PCAP/);
+  }
+  for (const change of [
+    (p) => p.writeUInt32BE(0x7f000002, 42),
+    (p) => p.writeUInt16BE(0x2000, 36),
+    (p) => p.writeUInt16BE(16014, 52),
+    (p) => p.writeUInt16BE(16001, 50),
+  ]) {
+    const rows = trace();
+    change(rows[4]);
+    capture(rows);
+    assert.throws(check, /loopback UDP|Unexpected RTP/);
+  }
+});
+
+test("ties SIP transaction, CSeq, Call-ID, SDP, direction and BYE response to this trace", (t) => {
+  const { capture, check } = fixture(t);
+  for (const change of [
+    (rows) => rows.pop(),
+    (rows) => rows.splice(3, 1),
+    (rows) => rows[3].write("99 ACK", rows[3].indexOf("12 ACK")),
+    (rows) => rows.at(-1).write("other", rows.at(-1).indexOf("synthetic")),
+    (rows) => rows[0].write("bad", rows[0].indexOf("media-spike")),
+    (rows) => rows[2].write("16021", rows[2].indexOf("16012")),
+    (rows) => rows[2].writeUInt16BE(15061, 50),
+  ]) {
+    const rows = trace();
+    change(rows);
+    capture(rows);
+    assert.throws(check, /SIP|RTP flow|PBX port/);
+  }
+});
+
+test("rejects gaps, reorder, duplicate, timestamp, SSRC and codec drift in both directions", (t) => {
+  const { capture, check } = fixture(t);
+  for (const i of [12, 13]) {
+    for (const change of [
+      (rows) => rows.splice(i, 1),
+      (rows) => rows[i].writeUInt16BE(65533, 60),
+      (rows) => rows[i].writeUInt16BE(65532, 60),
+      (rows) => rows[i].writeUInt32BE(1, 62),
+      (rows) => rows[i].writeUInt32BE(0, 66),
+      (rows) => rows[i].writeUInt8(8, 59),
+    ]) {
+      const rows = trace(true);
+      change(rows);
+      capture(rows);
+      assert.throws(check, /RTP loss|PCMU/);
+    }
+  }
+});
+
+test("requires first markers on wire and rejects any second or return frame", (t) => {
+  const { capture, check } = fixture(t);
+  const silent = trace();
+  for (const row of silent.slice(4, 34)) silence.copy(row, 70);
+  capture(silent);
+  assert.throws(check, /first caller WAV on wire/);
+  for (const [position, hz] of [
+    [80, 700],
+    [80, 950],
+    [81, 950],
+    [81, 450],
+    [81, 300],
+  ]) {
+    const rows = trace(true);
+    payload(hz).copy(rows[position], 70);
+    capture(rows);
+    assert.throws(check, /second caller WAV|return marker|Return audio/);
+  }
+});
+
+test("refuses a short capture with a plausible log, clean teardown and valid first clip", (t) => {
+  const { capture, check } = fixture(t);
+  const rows = trace();
+  rows.splice(34, 320);
+  capture(rows);
+  assert.throws(check, /Incomplete duplex wait/);
+  rows.splice(-2, 2, sip(800, "BYE"), sip(820, "BYE", "200 OK"));
+  capture(rows);
+  assert.throws(check, /Incomplete duplex wait/);
+});
+
+test("the command uses the same verifier and fails closed without leaking file content", (t) => {
+  const { root, run, check, write } = fixture(t);
+  const receipt = join(root, "runner.json");
+  function invoke() {
+    writeFileSync(receipt, JSON.stringify(run));
+    return spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./no-return-evidence.mjs", import.meta.url)),
+        root,
+        candidate,
+        receipt,
+      ],
+      { encoding: "utf8", env: {}, timeout: 3000, killSignal: "SIGKILL" },
+    );
+  }
+  const ok = invoke();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout), check());
+  write("caller.log", caller + "private-test-data");
+  const failed = invoke();
+  assert.equal(failed.status, 1);
+  assert.equal(failed.stdout, "");
+  assert.match(failed.stderr, /Wrong caller timeout/);
+  assert.doesNotMatch(
+    failed.stderr,
+    /private-test-data|synthetic-dialog|no-return-/,
+  );
+});
