@@ -283,9 +283,11 @@ async function press(r, label) {
     b.props.onPress();
   });
 }
-// Owned completion now opens a confirm modal before submitting.
+// Owned completion now opens a confirm modal before submitting. The frozen
+// `baseline` fixture predates the modal, so it still completes on one press.
 async function pressComplete(r) {
   await press(r, "完成行程");
+  if (baseline) return;
   const confirm = button(r, "確認完成");
   assert.equal(confirm.props.disabled, false);
   await act(async () => {
