@@ -2796,6 +2796,13 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         )
         return
 
+    # An ordinary observation may have left the bus before CI failed or the
+    # owner resumed work. Only the fenced retry above can return a reviewed
+    # candidate from owner work to integration, never a delayed rollup/merge.
+    if (task.get("status") == "in_progress" and task.get("reviewed_sha") == candidate_sha
+            and not retry and ci_status not in {"failure", "merge_conflict", "closed"}):
+        return
+
     observed_branch = os.environ.get("CANDIDATE_BRANCH", "").strip()
     if observed_branch and task.get("candidate_branch") and task["candidate_branch"] != observed_branch:
         raise SystemExit("CANDIDATE_BRANCH must match the frozen handoff branch")
