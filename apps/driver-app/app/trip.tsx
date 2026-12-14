@@ -1505,16 +1505,15 @@ export default function TripScreen() {
     : requiresCompletionFare && !actualFareInput.command.fare
       ? actualFareHint
       : null;
+  const isForwardedTrip = isForwardedTask(taskDetail, taskViewDetail);
   const proofRequirements = getCompletionProofRequirements(completionOrder);
-  const proofRequirementsUnavailable = Boolean(
-    taskDetail?.orderId && !completionOrder,
-  );
+  const proofRequirementsUnavailable =
+    !isForwardedTrip && Boolean(taskDetail?.orderId && !completionOrder);
   const remainingSlots = MAX_COMPLETION_PROOF_PHOTOS - proofPhotos.length;
   const missingRequiredPhotos = Math.max(
     proofRequirements.minPhotoCount - proofPhotos.length,
     0,
   );
-  const isForwardedTrip = isForwardedTask(taskDetail);
   const shouldTrackTripHeartbeat =
     !isForwardedTrip &&
     HEARTBEAT_TRACKED_TASK_STATUSES.has(taskDetail?.status ?? "");
