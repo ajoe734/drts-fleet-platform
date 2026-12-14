@@ -17,6 +17,7 @@ import type { PbxHandoffCallbackPort } from "../handoff/pbx-handoff-worker";
 import type { VoiceApiClient } from "./voice-api-client";
 
 const MAX_NOTICE_BYTES = 1024 * 1024;
+const MAX_PENDING_DTMF = 16;
 const NOTICE_TIMEOUT_MS = 20_000;
 const ANSWER_TIMEOUT_MS = 12_000;
 const ACTIVATION_TIMEOUT_MS = 8_000;
@@ -204,18 +205,28 @@ async function runNoticeConsent(
   ]);
   let fence: PbxPlaybackFence | undefined;
   let playbackProven = false;
-  const buffered: PbxCarrierDtmfEvent[] = [];
-  let notify: (() => void) | undefined;
+  const pending: PbxCarrierDtmfEvent[] = [];
+  let overflowed = false;
+  let afterNotice: ((input: PbxCarrierDtmfEvent) => boolean) | undefined;
+  let firstAnswer: PbxCarrierDtmfEvent | undefined;
+  let notify: ((input: PbxCarrierDtmfEvent) => void) | undefined;
   const remember = (input: PbxCarrierDtmfEvent) => {
     if (
+      firstAnswer ||
+      overflowed ||
       input.sessionId !== sessionId ||
       input.carrierChannelId !== carrierChannelId ||
       input.carrierLegId !== carrierLegId
     )
       return;
-    if (buffered.length >= 16) buffered.shift();
-    buffered.push(input);
-    notify?.();
+    if (!afterNotice) {
+      // Keep the prefix intact until the PBX clock can distinguish early tones.
+      if (pending.length < MAX_PENDING_DTMF) pending.push(input);
+      else overflowed = true;
+    } else if (afterNotice(input)) {
+      firstAnswer = input;
+      notify?.(input);
+    }
   };
   gateway.on("call.carrier_dtmf", remember);
   try {
@@ -257,12 +268,25 @@ async function runNoticeConsent(
       fence,
       playbackSignal,
     );
+    const noticeAt = Date.parse(boundary.occurredAt);
     if (
+      playbackSignal.aborted ||
+      boundary.sessionId !== sessionId ||
+      boundary.connectionId !== fence.connectionId ||
+      boundary.carrierLegId !== carrierLegId ||
       boundary.carrierChannelId !== carrierChannelId ||
+      !boundary.markerId ||
+      !Number.isFinite(noticeAt) ||
       !gateway.isRecordingNoticeCurrent(sessionId, fence)
     )
       return;
     playbackProven = true;
+    // Latch the first answer, including a refusal, before awaiting storage.
+    afterNotice = (input) =>
+      input.asteriskId === boundary.asteriskId &&
+      Date.parse(input.occurredAt) - input.durationMs > noticeAt;
+    firstAnswer = pending.find(afterNotice);
+    pending.length = 0;
     const noticeSourceEventId = `asterisk-recording-notice:${boundary.markerId}`;
     const stored = await api.recordPbxRecordingEvidence(
       sessionId,
@@ -284,7 +308,10 @@ async function runNoticeConsent(
       },
       playbackSignal,
     );
+    // If the retained prefix had no answer, a dropped tone could be a refusal.
     if (
+      (overflowed && !firstAnswer) ||
+      playbackSignal.aborted ||
       stored?.gap !== false ||
       stored.session?.voiceSessionId !== sessionId ||
       stored.appliedThroughSequence !== watermark + 1 ||
@@ -292,34 +319,24 @@ async function runNoticeConsent(
     )
       return;
 
-    const answerSignal = AbortSignal.any([
-      signal,
-      AbortSignal.timeout(ANSWER_TIMEOUT_MS),
-    ]);
-    const noticeAt = Date.parse(boundary.occurredAt);
-    const find = () =>
-      buffered.find(
-        (event) =>
-          event.asteriskId === boundary.asteriskId &&
-          Date.parse(event.occurredAt) - event.durationMs > noticeAt,
-      );
     const answer =
-      find() ??
-      (await new Promise<PbxCarrierDtmfEvent>((resolve, reject) => {
-        answerSignal.throwIfAborted();
-        const abort = () => reject(answerSignal.reason);
-        answerSignal.addEventListener("abort", abort, { once: true });
-        notify = () => {
-          const event = find();
-          if (!event) return;
-          answerSignal.removeEventListener("abort", abort);
-          resolve(event);
-        };
-        notify();
+      firstAnswer ??
+      (await new Promise<PbxCarrierDtmfEvent | undefined>((resolve) => {
+        const cancel = () => finish();
+        const timer = setTimeout(cancel, ANSWER_TIMEOUT_MS).unref();
+        function finish(input?: PbxCarrierDtmfEvent) {
+          notify = undefined;
+          clearTimeout(timer);
+          signal.removeEventListener("abort", cancel);
+          resolve(input);
+        }
+        signal.addEventListener("abort", cancel, { once: true });
+        notify = finish;
       }));
     if (
-      !gateway.isRecordingNoticeCurrent(sessionId, fence) ||
-      answerSignal.aborted
+      !answer ||
+      signal.aborted ||
+      !gateway.isRecordingNoticeCurrent(sessionId, fence)
     )
       return;
     const activationSignal = AbortSignal.any([
