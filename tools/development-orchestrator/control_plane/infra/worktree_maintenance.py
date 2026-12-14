@@ -25,6 +25,7 @@ def _git_capture(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> 
         ["git", *args],
         cwd=str(repo_root),
         text=True,
+        errors="surrogateescape",
         capture_output=True,
         check=False,
         timeout=timeout,
@@ -163,26 +164,37 @@ def active_worker_workspace_roots(state: dict[str, Any]) -> set[str]:
     return roots
 
 
-def _registered_worktrees(repo_root: Path) -> list[dict[str, Any]]:
-    result = _git_capture(repo_root, ["worktree", "list", "--porcelain"], timeout=30.0)
-    if result.returncode != 0:
-        return []
-    records: list[dict[str, Any]] = []
-    current: dict[str, Any] = {}
-    for line in (result.stdout or "").splitlines():
-        if line.startswith("worktree "):
-            if current:
-                records.append(current)
-            current = {"path": line[len("worktree "):]}
-        elif line.startswith("branch "):
-            current["branch"] = line[len("branch "):]
-        elif line.startswith("HEAD "):
-            current["head"] = line[len("HEAD "):]
-        elif line.startswith("locked"):
-            current["locked"] = True
-            current["locked_reason"] = line[len("locked"):].strip() or None
-    if current:
-        records.append(current)
+def _diagnostic(message: str) -> str:
+    # Only escape at the log/state boundary. Filesystem operations and the
+    # JSON manifest need the original, reversible os.fsdecode spelling.
+    return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
+    """Map each literal worktree path to its lock reason (None if unlocked)."""
+    result = subprocess.run(
+        ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo_root,
+        capture_output=True, check=True, timeout=30.0,
+    )
+    if result.stderr or not result.stdout.endswith(b"\0\0"):
+        raise OSError(f"incomplete worktree list: {os.fsdecode(result.stderr)[:160]}")
+    records: dict[Path, str | None] = {}
+    for entry in result.stdout[:-2].split(b"\0\0"):
+        header, *fields = entry.split(b"\0")
+        key, _, name = header.partition(b" ")
+        path = Path(os.fsdecode(name))
+        if key != b"worktree" or not path.is_absolute() or path.resolve() != path or path in records:
+            raise ValueError(f"ambiguous worktree registration: {header!r}")
+        reason = None
+        for field in fields:
+            key, _, value = field.partition(b" ")
+            if key == b"worktree":
+                raise ValueError("missing worktree record separator")
+            if key == b"locked":
+                reason = os.fsdecode(value)
+        records[path] = reason
+    if repo_root not in records:
+        raise ValueError("worktree list missing canonical checkout")
     return records
 
 
@@ -193,11 +205,11 @@ def _worktree_admin_dir(repo_root: Path, worktree: Path) -> Path | None:
     """Locate git's per-worktree admin directory (.git/worktrees/<name>)."""
     pointer = worktree / ".git"
     try:
-        text = pointer.read_text(encoding="utf-8").strip()
+        text = os.fsdecode(pointer.read_bytes()).removesuffix("\n")
     except OSError:
         text = ""
-    if text.startswith("gitdir:"):
-        return Path(text[len("gitdir:"):].strip())
+    if text.startswith("gitdir: "):
+        return worktree / text[len("gitdir: "):]
     # The worktree directory may already be gone while git still lists it.
     common = _git_capture(repo_root, ["rev-parse", "--git-common-dir"], timeout=10.0)
     if common.returncode != 0:
@@ -223,7 +235,7 @@ def _initializing_lock_age_seconds(repo_root: Path, worktree: Path) -> float | N
 def _release_dead_initializing_lock(
     repo_root: Path,
     worktree: Path,
-    record: dict[str, Any],
+    reason: str,
     settings: dict[str, Any],
 ) -> tuple[bool, str | None]:
     """Unlock a worktree stranded by an interrupted `git worktree add`.
@@ -238,7 +250,6 @@ def _release_dead_initializing_lock(
 
     Returns (released, detail-for-logging).
     """
-    reason = str(record.get("locked_reason") or "").strip().lower()
     if reason != GIT_INITIALIZING_LOCK_REASON:
         return False, None
     threshold = max(0.0, float(settings.get("initializing_lock_stale_seconds", 3600.0)))
@@ -684,10 +695,7 @@ def _cleanup_registered_worktree(
         if archive_dir is None or warnings:
             # No removal, even with force enabled. Other worktrees can still be checked.
             message = " | ".join(warnings[:2]) or "incomplete archive"
-            # A failed copy can put os.fsdecode surrogates in the diagnostic.
-            # Both the activity log and supervisor state require strict UTF-8.
-            message = message.encode("utf-8", errors="backslashreplace").decode("utf-8")
-            return {"removed": False, "archived": None, "warning": None, "error": f"archive: {message}"[:240]}
+            return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(f"archive: {message}")[:240]}
 
     command = ["worktree", "remove"]
     force_remove = bool(
@@ -820,13 +828,18 @@ def _cleanup_registered_worker_worktrees(
     errors: list[str] = []
     warnings: list[str] = []
 
-    for record in sorted(_registered_worktrees(repo_root), key=lambda item: str(item.get("path") or "")):
+    try:
+        records = _registered_worktrees(repo_root)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        # Never prune Git metadata or remove a tree using a partial inventory.
+        return {
+            "checked": 0, "removed": 0, "skipped": 0, "failed": 1, "archived": 0, "unlocked": 0,
+            "errors": [_diagnostic(f"git worktree list: {exc}")[:240]],
+        }
+
+    for path, lock_reason in sorted(records.items(), key=lambda item: str(item[0])):
         if max_removed and removed >= max_removed:
             break
-        raw_path = str(record.get("path") or "").strip()
-        if not raw_path:
-            continue
-        path = Path(raw_path).expanduser().resolve()
         if _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
             continue
         checked += 1
@@ -834,9 +847,9 @@ def _cleanup_registered_worker_worktrees(
         # except for git's own `initializing` marker, which only ever means "an
         # add is in progress" and outlives the add when the supervisor is killed
         # mid-worktree-add. Reclaim those once they are far too old to be real.
-        if record.get("locked"):
+        if lock_reason is not None:
             released, detail = _release_dead_initializing_lock(
-                repo_root, path, record, cleanup_settings
+                repo_root, path, lock_reason, cleanup_settings
             )
             if released:
                 unlocked += 1
@@ -845,8 +858,7 @@ def _cleanup_registered_worker_worktrees(
             else:
                 skipped += 1
                 if len(warnings) < 10:
-                    reason = str(record.get("locked_reason") or "locked")
-                    warnings.append(f"{path}: skipped locked worktree ({reason})")
+                    warnings.append(f"{path}: skipped locked worktree ({lock_reason or 'locked'})")
                     if detail:
                         warnings[-1] += f" [{detail}]"
                 continue
@@ -883,10 +895,10 @@ def _cleanup_registered_worker_worktrees(
         # Surfaced so a reclaim that only ever unlocks (and never removes) is
         # visible in the disk-guard record instead of reading as "did nothing".
         "unlocked": unlocked,
-        "errors": errors,
+        "errors": [_diagnostic(error) for error in errors],
     }
     if warnings:
-        result["warnings"] = warnings
+        result["warnings"] = [_diagnostic(warning) for warning in warnings]
     if batch:
         # Only the stale-worktree sweep is immediately followed by pruning.
         config["_pending_worktree_archives"] = batch
