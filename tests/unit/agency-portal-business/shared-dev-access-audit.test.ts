@@ -338,6 +338,8 @@ type SyntheticOperation = {
   action: string;
   resourceType: string;
   expectedOutcome: string;
+  runtimeSha?: string | undefined;
+  definitionSha?: string | undefined;
   expectedReasonCode?: string | null | undefined;
   denialLayer?: string | null | undefined;
   idempotentReplay?: boolean | undefined;
@@ -6945,5 +6947,569 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
         ),
       ).toMatchObject({ status: "pass", correlatedOperationCount: 12 });
     }
+  });
+
+  it("Round-10 Finding 1: strips forbidden q free-text from error operation expectedFilter in receipts with zero echo while preserving auditable invalid-month, null q, and formal evaluation", () => {
+    const runBoth = (matrix: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(matrix);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r10-f1-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: matrix.auditEvidence,
+            persistenceEvidence: matrix.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          {
+            window: matrix.window,
+            roleBindings: matrix.roleBindings,
+            operations: matrix.operations,
+          },
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const freeTextQ = structuredClone(buildPositiveMatrix());
+    const j0 = freeTextQ.persistenceEvidence.jobs[0]!;
+    freeTextQ.operations[5]!.expectedFilter = {
+      q: "SYNTHETIC_PASSENGER_NAME 0900000000",
+    };
+    freeTextQ.operations[5]!.expectedReasonCode =
+      "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+    freeTextQ.auditEvidence.records[5]!.reasonCode =
+      "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+    freeTextQ.auditEvidence.records[5]!.filter = {};
+
+    const receipt = buildExporterExportReceipt({
+      agencyId: j0.agencyId,
+      jobId: j0.jobId,
+      scope: freeTextQ.operations[6]!.expectedFilter,
+      operations: [
+        freeTextQ.operations[4]!,
+        freeTextQ.operations[5]!,
+        freeTextQ.operations[6]!,
+        freeTextQ.operations[8]!,
+        freeTextQ.operations[10]!,
+      ],
+    });
+    const receiptJson = JSON.stringify(receipt);
+    expect(receiptJson).not.toContain("SYNTHETIC_PASSENGER_NAME");
+    expect(receiptJson).not.toContain("0900000000");
+    expect(receiptJson).not.toContain('"q"');
+    expect(findSensitiveReceiptLeaks(receipt)).toEqual([]);
+
+    const receiptOps = receipt.operations as SyntheticOperation[];
+    freeTextQ.operations[5] = receiptOps[1]!;
+    const { direct, admin } = runBoth(freeTextQ);
+    expect(direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+    expect(admin).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    // Preserves q: null and auditable invalid month while stripping q
+    for (const errCase of [
+      {
+        expectedFilter: { q: null },
+        auditFilter: {},
+        reasonCode: "AGENCY_QUERY_PARAMETER_UNSUPPORTED",
+      },
+      {
+        expectedFilter: {
+          month: "2099-13",
+          q: "SYNTHETIC_PASSENGER_NAME 0900000000",
+        },
+        auditFilter: { month: "2099-13" },
+        reasonCode: "AGENCY_QUERY_INVALID",
+      },
+    ]) {
+      const m = structuredClone(buildPositiveMatrix());
+      m.operations[5]!.expectedFilter = errCase.expectedFilter;
+      m.operations[5]!.expectedReasonCode = errCase.reasonCode;
+      m.auditEvidence.records[5]!.reasonCode = errCase.reasonCode;
+      m.auditEvidence.records[5]!.filter = errCase.auditFilter;
+      const rc = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: m.operations[6]!.expectedFilter,
+        operations: [
+          m.operations[4]!,
+          m.operations[5]!,
+          m.operations[6]!,
+          m.operations[8]!,
+          m.operations[10]!,
+        ],
+      });
+      expect(JSON.stringify(rc)).not.toContain("SYNTHETIC_PASSENGER_NAME");
+      expect(JSON.stringify(rc)).not.toContain("0900000000");
+      expect(JSON.stringify(rc)).not.toContain('"q"');
+      m.operations[5] = (rc.operations as SyntheticOperation[])[1]!;
+      expect(runBoth(m).direct).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+      expect(runBoth(m).admin).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+
+    // Success operations still reject forbidden filter keys
+    const base = buildPositiveMatrix();
+    for (const forbidden of [
+      { q: null },
+      { legalHold: null },
+      { q: "not-allowed" },
+    ]) {
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: base.operations[6]!.expectedFilter,
+          operations: [
+            base.operations[4]!,
+            { ...base.operations[6]!, expectedFilter: forbidden },
+            base.operations[8]!,
+            base.operations[10]!,
+          ],
+        }),
+      ).toThrow("invalid-operation-expected-filter");
+    }
+  });
+
+  it("Round-10 Finding 2: preserves explicit per-operation SHAs and missing expectedFilter through receipt projection while keeping same-SHA, empty scope, and unbound SHA passing", () => {
+    const runViaReceipt = (
+      mutate: (m: ReturnType<typeof buildPositiveMatrix>) => void,
+      receiptScope?: Record<string, unknown>,
+    ) => {
+      const m = structuredClone(buildPositiveMatrix());
+      mutate(m);
+      const j0 = m.persistenceEvidence.jobs[0]!;
+      const rc = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: receiptScope ?? m.operations[6]!.expectedFilter ?? {},
+        operations: [
+          m.operations[4]!,
+          m.operations[6]!,
+          m.operations[8]!,
+          m.operations[10]!,
+        ],
+      });
+      const rcOps = rc.operations as SyntheticOperation[];
+      m.operations[4] = rcOps[0]!;
+      m.operations[6] = rcOps[1]!;
+      m.operations[8] = rcOps[2]!;
+      m.operations[10] = rcOps[3]!;
+      const direct = evaluateAgencyAccessAuditEvidence(m);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r10-f2-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: m.auditEvidence,
+            persistenceEvidence: m.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          {
+            window: m.window,
+            roleBindings: m.roleBindings,
+            operations: m.operations,
+          },
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const badRuntime = runViaReceipt((m) => {
+      m.operations[6]!.runtimeSha = OTHER_SHA;
+    });
+    expect(badRuntime.direct).toMatchObject({
+      status: "fail",
+      reason: "operation-runtime-sha-mismatch",
+    });
+    expect(badRuntime.admin).toMatchObject({
+      status: "fail",
+      reason: "operation-runtime-sha-mismatch",
+    });
+
+    const badDef = runViaReceipt((m) => {
+      m.operations[6]!.definitionSha = OTHER_SHA;
+    });
+    expect(badDef.direct).toMatchObject({
+      status: "fail",
+      reason: "operation-definition-sha-mismatch",
+    });
+    expect(badDef.admin).toMatchObject({
+      status: "fail",
+      reason: "operation-definition-sha-mismatch",
+    });
+
+    const missingFilter = runViaReceipt((m) => {
+      delete m.operations[6]!.expectedFilter;
+      m.auditEvidence.records[6]!.filter = {};
+    }, SCOPE);
+    expect(missingFilter.direct).toMatchObject({
+      status: "fail",
+      reason: "operation-expected-filter-missing",
+    });
+    expect(missingFilter.admin).toMatchObject({
+      status: "fail",
+      reason: "operation-expected-filter-missing",
+    });
+
+    const base = buildPositiveMatrix();
+    expect(() =>
+      buildExporterExportReceipt({
+        agencyId: AGENCY_ID,
+        jobId: "JOB-synth-1",
+        scope: SCOPE,
+        operations: [{ ...base.operations[6]!, runtimeSha: "not-a-sha" }],
+      }),
+    ).toThrow("invalid-operation-runtime-sha");
+    expect(() =>
+      buildExporterExportReceipt({
+        agencyId: AGENCY_ID,
+        jobId: "JOB-synth-1",
+        scope: SCOPE,
+        operations: [{ ...base.operations[6]!, definitionSha: "not-a-sha" }],
+      }),
+    ).toThrow("invalid-operation-definition-sha");
+
+    const sameSha = runViaReceipt((m) => {
+      m.operations[6]!.runtimeSha = RUNTIME_SHA;
+      m.operations[6]!.definitionSha = DEF_SHA;
+    });
+    expect(sameSha.direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+    expect(sameSha.admin).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const legalEmptyScope = runViaReceipt((m) => {
+      m.operations[4]!.expectedFilter = {};
+      m.operations[6]!.expectedFilter = {};
+      m.auditEvidence.records[4]!.filter = {};
+      m.auditEvidence.records[6]!.filter = {};
+      m.persistenceEvidence.jobs[0]!.filters = {};
+    }, {});
+    expect(legalEmptyScope.direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+    expect(legalEmptyScope.admin).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-10 Finding 3: enforces persistence collectedAt upper bound when job is present without createdAt and checks complete readback for missing created job even without viewer refusal", () => {
+    const runBoth = (m: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(m);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r10-f3-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: m.auditEvidence,
+            persistenceEvidence: m.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          {
+            window: m.window,
+            roleBindings: m.roleBindings,
+            operations: m.operations,
+          },
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // 3a: collectedAt at 04:00:45 with job present (no createdAt/updatedAt) fails
+    const collectedBeforeNonReplay = structuredClone(buildPositiveMatrix());
+    collectedBeforeNonReplay.persistenceEvidence.queryScope.complete = true;
+    collectedBeforeNonReplay.persistenceEvidence.collectedAt =
+      "2026-11-20T04:00:45.000Z";
+    const f3a = runBoth(collectedBeforeNonReplay);
+    expect(f3a.direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-collected-at-before-job",
+      viewerNoJobCreatedPersistence: {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+      },
+    });
+    expect(f3a.admin).toMatchObject({
+      status: "fail",
+      reason: "persistence-collected-at-before-job",
+    });
+
+    // Preserves pre-create empty readback and earlier true replay with job present
+    const preCreateEmpty = structuredClone(buildPositiveMatrix());
+    preCreateEmpty.persistenceEvidence.queryScope.complete = true;
+    preCreateEmpty.persistenceEvidence.collectedAt = "2026-11-20T04:00:54.000Z";
+    preCreateEmpty.persistenceEvidence.jobs = [];
+    expect(runBoth(preCreateEmpty).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const trueReplayEarlyCollected = structuredClone(collectedBeforeNonReplay);
+    trueReplayEarlyCollected.operations[6]!.idempotentReplay = true;
+    expect(runBoth(trueReplayEarlyCollected).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    // 3b: complete all-agency-actors readback missing created job fails even when viewer create / all viewer ops are omitted
+    const missingNoViewerCreate = structuredClone(buildPositiveMatrix());
+    missingNoViewerCreate.persistenceEvidence.queryScope.complete = true;
+    missingNoViewerCreate.persistenceEvidence.jobs = [];
+    missingNoViewerCreate.operations.splice(1, 1);
+    missingNoViewerCreate.auditEvidence.records.splice(1, 1);
+    const f3bNoCreate = runBoth(missingNoViewerCreate);
+    expect(f3bNoCreate.direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-readback-missing-created-export-job",
+      viewerNoJobCreatedPersistence: {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+      },
+    });
+    expect(f3bNoCreate.admin).toMatchObject({
+      status: "fail",
+      reason: "persistence-readback-missing-created-export-job",
+    });
+
+    const missingNoViewerOps = structuredClone(buildPositiveMatrix());
+    missingNoViewerOps.persistenceEvidence.queryScope.complete = true;
+    missingNoViewerOps.persistenceEvidence.jobs = [];
+    missingNoViewerOps.operations.splice(0, 4);
+    missingNoViewerOps.auditEvidence.records.splice(0, 4);
+    const f3bNoViewer = runBoth(missingNoViewerOps);
+    expect(f3bNoViewer.direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-readback-missing-created-export-job",
+    });
+    expect(f3bNoViewer.admin).toMatchObject({
+      status: "fail",
+      reason: "persistence-readback-missing-created-export-job",
+    });
+
+    // Preserves exporter-only without persistenceEvidence and viewer-only zero-job readbacks
+    const exporterOnlyNoPersistence = structuredClone(missingNoViewerOps);
+    (exporterOnlyNoPersistence as Record<string, unknown>).persistenceEvidence =
+      null;
+    expect(runBoth(exporterOnlyNoPersistence).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 8,
+      persistenceStatus: "not-applicable",
+    });
+
+    const exporterOnlyViewerScopedZero = structuredClone(missingNoViewerOps);
+    delete exporterOnlyViewerScopedZero.persistenceEvidence.queryScope
+      .actorScope;
+    exporterOnlyViewerScopedZero.persistenceEvidence.queryScope.requestedByActorId =
+      VIEWER_BINDING.principalId;
+    expect(runBoth(exporterOnlyViewerScopedZero).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 8,
+      persistenceStatus: "not-applicable",
+    });
+
+    const fullViewerScopedZero = structuredClone(buildPositiveMatrix());
+    fullViewerScopedZero.persistenceEvidence.queryScope.complete = true;
+    delete fullViewerScopedZero.persistenceEvidence.queryScope.actorScope;
+    fullViewerScopedZero.persistenceEvidence.queryScope.requestedByActorId =
+      VIEWER_BINDING.principalId;
+    fullViewerScopedZero.persistenceEvidence.jobs = [];
+    expect(runBoth(fullViewerScopedZero).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+      persistenceStatus: "verified",
+    });
+  });
+
+  it("Round-10 Finding 4: rejects expired persistence job contradicted by subsequent status 200, download 200, or CONTENT_MISMATCH while preserving unrelated expired jobs, pre-download queued/running, and completed jobs", () => {
+    const runBoth = (m: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(m);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r10-f4-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: m.auditEvidence,
+            persistenceEvidence: m.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          {
+            window: m.window,
+            roleBindings: m.roleBindings,
+            operations: m.operations,
+          },
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const expiredBeforeDownload = structuredClone(buildPositiveMatrix());
+    expiredBeforeDownload.persistenceEvidence.jobs[0] = {
+      ...expiredBeforeDownload.persistenceEvidence.jobs[0]!,
+      status: "expired",
+      createdAt: "2026-11-20T04:01:19.000Z",
+      updatedAt: "2026-11-20T04:01:21.000Z",
+    };
+    expiredBeforeDownload.persistenceEvidence.collectedAt =
+      "2026-11-20T04:01:25.000Z";
+    const f4Res = runBoth(expiredBeforeDownload);
+    expect(f4Res.direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-status-contradicts-download",
+      viewerNoJobCreatedPersistence: {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+      },
+    });
+    expect(f4Res.admin).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-status-contradicts-download",
+    });
+
+    const expiredNoUpdatedAt = structuredClone(expiredBeforeDownload);
+    delete expiredNoUpdatedAt.persistenceEvidence.jobs[0]!.updatedAt;
+    expect(runBoth(expiredNoUpdatedAt).direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-status-contradicts-download",
+    });
+
+    // Expired job followed by 409 CONTROLLED_DOWNLOAD_CONTENT_MISMATCH
+    const expiredContentMismatch = structuredClone(buildPositiveMatrix());
+    expiredContentMismatch.operations[11] = {
+      ...expiredContentMismatch.operations[11]!,
+      operationKey: "exporter:export_download_error",
+      expectedReasonCode: "CONTROLLED_DOWNLOAD_CONTENT_MISMATCH",
+      expectedOutcome: "error",
+      denialLayer: null,
+      httpStatus: 409,
+      expectedResourceId: "JOB-expired-other",
+      observedAt: "2026-11-20T04:01:55.000Z",
+    };
+    expiredContentMismatch.auditEvidence.records[11] = {
+      ...expiredContentMismatch.auditEvidence.records[11]!,
+      outcome: "error",
+      reasonCode: "CONTROLLED_DOWNLOAD_CONTENT_MISMATCH",
+      resourceId: "JOB-expired-other",
+      occurredAt: "2026-11-20T04:01:54.800Z",
+    };
+    expiredContentMismatch.persistenceEvidence.jobs.push({
+      jobId: "JOB-expired-other",
+      agencyId: AGENCY_ID,
+      requestedByActorId: EXPORTER_BINDING.principalId,
+      status: "expired",
+      createdAt: "2026-11-20T04:01:19.000Z",
+      updatedAt: "2026-11-20T04:01:21.000Z",
+    });
+    expect(runBoth(expiredContentMismatch).direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-status-contradicts-download",
+    });
+
+    // Expired job followed by export_status 200 (even without download)
+    const expiredBeforeStatus = structuredClone(expiredBeforeDownload);
+    expiredBeforeStatus.operations.splice(10, 1);
+    expiredBeforeStatus.auditEvidence.records.splice(10, 1);
+    expect(runBoth(expiredBeforeStatus).direct).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-expired-before-status",
+    });
+
+    // Positive regressions: unrelated expired job, pre-download queued/running, normal completed, expired after download
+    const unrelatedExpired = structuredClone(buildPositiveMatrix());
+    unrelatedExpired.persistenceEvidence.jobs.push({
+      jobId: "JOB-unrelated-expired",
+      agencyId: AGENCY_ID,
+      requestedByActorId: EXPORTER_BINDING.principalId,
+      status: "expired",
+      createdAt: "2026-11-20T04:00:05.000Z",
+      updatedAt: "2026-11-20T04:00:10.000Z",
+    });
+    expect(runBoth(unrelatedExpired).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const preDownloadRunning = structuredClone(buildPositiveMatrix());
+    preDownloadRunning.persistenceEvidence.collectedAt =
+      "2026-11-20T04:01:25.000Z";
+    preDownloadRunning.persistenceEvidence.jobs[0] = {
+      ...preDownloadRunning.persistenceEvidence.jobs[0]!,
+      status: "running",
+      createdAt: "2026-11-20T04:01:20.000Z",
+      updatedAt: "2026-11-20T04:01:24.000Z",
+    };
+    expect(runBoth(preDownloadRunning).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const expiredAfterDownload = structuredClone(buildPositiveMatrix());
+    expiredAfterDownload.persistenceEvidence.jobs[0] = {
+      ...expiredAfterDownload.persistenceEvidence.jobs[0]!,
+      status: "expired",
+      createdAt: "2026-11-20T04:01:19.000Z",
+      updatedAt: "2026-11-20T04:03:00.000Z",
+    };
+    expect(runBoth(expiredAfterDownload).direct).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
   });
 });
