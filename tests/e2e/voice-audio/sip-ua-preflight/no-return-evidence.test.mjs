@@ -732,17 +732,142 @@ test("accepts the PJSUA2 stop SR and destroy RR, each with SDES and BYE", (t) =>
   assert.equal(JSON.parse(result.stdout).captured_packets, 708);
 });
 
+// The last two words of the reception block are LSR and DLSR, before SDES.
+function referencing(report, lsr, delayMs) {
+  const data = Buffer.from(report);
+  const offset = data[1] === 200 ? 44 : 24;
+  data.writeUInt32BE(lsr, offset);
+  data.writeUInt32BE(Math.floor((delayMs * 65536) / 1000), offset + 4);
+  return data;
+}
+
+const callerSenderReport = middleSr + emptyBlock + callerSdes;
+for (const [reason, at, lsr, delayMs] of [
+  ["missing caller SR", null, 0x7e850000, 10],
+  ["future caller SR", 5011, 0x7e850000, 10],
+  ["wrong LSR", 5000, 0x7e840000, 10],
+  ["excessive DLSR", 5000, 0x7e850000, 60010],
+  ["unmatched LSR even with zero delay", null, 0x7e850000, 0],
+  ["delay without a corresponding SR", 5000, 0, 10],
+]) {
+  test(`rejects a PBX RR with ${reason} in a resealed PCAP`, (t) => {
+    const { capture, invoke, run } = fixture(t);
+    const rows = withReport(referencing(rr, lsr, delayMs));
+    if (at !== null)
+      rows.splice(at < 5010 ? 252 : 253, 0, callerRtcp(at, callerSenderReport));
+    capture(rows);
+    if (at === null && delayMs === 10)
+      assert.equal(
+        run.file_sha256[pcap],
+        "799689d6e5e7b7357172f59bb879db30e7b5b4af6b17310881c7a5677c36b544",
+      );
+    expectRejected(invoke, /RTCP.*(LSR|SR reference)/);
+  });
+}
+
+test("accepts a PBX RR referencing the prior empty-block caller SR across RTP wrap", (t) => {
+  const { capture, invoke } = fixture(t);
+  const rows = withReport(referencing(rr, 0x7e850000, 10));
+  rows.splice(252, 0, callerRtcp(5000, callerSenderReport));
+  capture(rows);
+  const result = invoke();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).captured_packets, 358);
+});
+
+test("ties a PBX SR reception block to the caller SR, even with identical sender timestamps", (t) => {
+  const { capture, invoke } = fixture(t);
+  const rows = withReport(referencing(sr, 0x7e850000, 10), { reverse: true });
+  // A previous PBX SR and the current SR both have that NTP timestamp.
+  // Neither can stand in for an SR from the caller.
+  rows.splice(500, 0, packet(5000, 16013, 16001, sr));
+  capture(rows);
+  expectRejected(invoke, /RTCP.*LSR/);
+  const noBlock = middleSr.replace("81c8000c", "80c80006") + callerSdes;
+  rows[500] = callerRtcp(5000, noBlock);
+  capture(rows);
+  const result = invoke();
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("matches all 32 LSR bits and allows quantization and scheduling on the capture clock", (t) => {
+  const { capture, check } = fixture(t);
+  const data = Buffer.from(callerSenderReport, "hex");
+  for (const lsr of [0xffffabcd, 0x00001234, 0]) {
+    data.writeUInt32BE(lsr, 10);
+    for (const delayMs of [0, 10, 11]) {
+      const rows = withReport(referencing(rr, lsr, delayMs));
+      rows.splice(252, 0, packet(5000, 16001, 16013, data));
+      capture(rows);
+      assert.equal(check().captured_packets, 358);
+    }
+    const rows = withReport(referencing(rr, lsr + 1, 10));
+    rows.splice(252, 0, packet(5000, 16001, 16013, data));
+    capture(rows);
+    assert.throws(check, /RTCP.*LSR/);
+  }
+});
+
+function closing(ms, delayMs, header = callerRr) {
+  const report = Buffer.from(header + finalTail, "hex");
+  return packet(ms, 16001, 16013, referencing(report, 0x7e850000, delayMs));
+}
+
+for (const header of [callerRr, finalSr]) {
+  const type = header === callerRr ? "RR" : "SR";
+  test(`requires the PBX SR referenced by the caller's closing ${type} and RR`, (t) => {
+    const { capture, invoke, run } = fixture(t);
+    const pbx = Buffer.from(sr);
+    if (header === finalSr) {
+      pbx.writeUInt32BE(248, 20);
+      pbx.writeUInt32BE(39680, 24);
+    }
+    const rows = withReport(pbx, { reverse: true });
+    rows.splice(-2, 0, closing(7051, 2041, header), closing(7052, 2042));
+    capture(rows);
+    const result = invoke();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).captured_packets, 709);
+    rows.splice(500, 1);
+    capture(rows);
+    if (header === callerRr)
+      assert.equal(
+        run.file_sha256[pcap],
+        "b9bc686caeff5964961053170183444e8521d22207ffe003ec30c83c7eaeae16",
+      );
+    expectRejected(invoke, /RTCP.*LSR/);
+  });
+}
+
+test("bounds DLSR independently on both closing reports even if it increases", (t) => {
+  const { capture, invoke } = fixture(t);
+  for (const reports of [
+    [closing(7051, 2041, finalSr), closing(7052, 62042)],
+    [closing(7051, 62041, finalSr)],
+  ]) {
+    const rows = withReport(sr, { reverse: true });
+    rows.splice(-2, 0, ...reports);
+    capture(rows);
+    expectRejected(invoke, /RTCP.*DLSR/);
+  }
+});
+
+test("rejects a caller SR referencing a different or later PBX SR", (t) => {
+  const { capture, invoke } = fixture(t);
+  const pbx = Buffer.from(sr);
+  pbx.writeUInt32BE(0x7e850001, 10);
+  const rows = withReport(pbx, { reverse: true });
+  rows.splice(-2, 0, closing(7051, 0, finalSr));
+  capture(rows);
+  expectRejected(invoke, /RTCP.*LSR/);
+  rows.splice(-2, 0, packet(7052, 16013, 16001, sr));
+  capture(rows);
+  expectRejected(invoke, /RTCP.*LSR/);
+});
+
 test("allows only the delay since the same PBX SR to advance between PJSUA2 closing RRs", (t) => {
   const { capture, check } = fixture(t);
   const rows = withReport(sr, { reverse: true });
-  const closing = (ms, delayMs) => {
-    const data = Buffer.from(callerRr + finalTail, "hex");
-    // LSR is the middle 32 bits of the peer NTP timestamp. DLSR uses
-    // units of 1/65536 s from the SR at 5010 ms.
-    data.writeUInt32BE(sr.readUInt32BE(10), 24);
-    data.writeUInt32BE(Math.floor((delayMs * 65536) / 1000), 28);
-    return packet(ms, 16001, 16013, data);
-  };
   rows.splice(-2, 0, closing(7051, 2041), closing(7052, 2042));
   capture(rows);
   assert.equal(check().trace.pbx_to_caller.packets, 350);
