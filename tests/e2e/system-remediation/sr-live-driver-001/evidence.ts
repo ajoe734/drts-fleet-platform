@@ -1452,6 +1452,142 @@ function isSosRecipientIncidentLocationContext(
   return INCIDENT_LOCATION_SIBLING_KEYS.some((hint) => hint in containerObj);
 }
 
+const PERMISSION_LOCATION_STATE_VALUES = new Set<string>([
+  "granted",
+  "denied",
+  "always",
+  "when_in_use",
+  "while_using",
+  "foreground",
+  "background",
+  "authorized",
+  "restricted",
+  "prompt",
+  "undetermined",
+  "not_determined",
+  "regranted",
+  "denied_then_granted",
+  "denied_then_regranted",
+  "always_location_granted",
+  "location_granted",
+  "location_denied",
+  "permission_granted",
+  "permission_denied",
+  "allowed",
+  "blocked",
+  "limited",
+  "precise",
+  "approximate",
+  "ask_every_time",
+  "only_this_time",
+  "ok",
+  "confirmed",
+  "enabled",
+  "disabled",
+  "已授權",
+  "已授权",
+  "已允許",
+  "已允许",
+  "允許",
+  "允许",
+  "授權",
+  "授权",
+  "拒絕",
+  "拒绝",
+  "未授權",
+  "未授权",
+  "僅使用期間",
+  "仅使用期间",
+  "永遠允許",
+  "永远允许",
+  "始終允許",
+  "始终允许",
+  "拒絕後重新允許",
+  "拒绝后重新允许",
+  "已重新授權",
+  "已重新授权",
+]);
+
+function isPermissionLocationStateValue(value: unknown): boolean {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  return PERMISSION_LOCATION_STATE_VALUES.has(normalized);
+}
+
+const KV_PAIR_SOS_DRIVER_KEYS = new Set<string>([
+  "driver",
+  "driver_label",
+  "駕駛",
+  "駕駛人",
+  "驾驶",
+  "驾驶人",
+  "司機",
+  "司机",
+  "駕駛姓名",
+  "司機姓名",
+  "司机姓名",
+]);
+
+const KV_PAIR_SOS_PLATE_KEYS = new Set<string>([
+  "plate",
+  "plate_label",
+  "車牌",
+  "车牌",
+  "車牌號碼",
+  "車牌號",
+  "车牌号",
+  "license_plate",
+  "plate_number",
+  "plate_no",
+]);
+
+const KV_PAIR_SOS_LOCATION_KEYS = new Set<string>(["location", "位置"]);
+
+function classifyKvPairSensitiveValue(
+  node: Record<string, unknown>,
+  parentContext: Record<string, unknown> | null,
+): { valueKey: string; category: string } | null {
+  if (typeof node.k !== "string" || !("v" in node)) {
+    return null;
+  }
+  const val = node.v;
+  if (val === null || val === undefined || isAllowedRedactedValue(val)) {
+    return null;
+  }
+  const kNorm = normalizeSensitiveKeyName(node.k);
+  const ctxObj = parentContext ?? node;
+  if (KV_PAIR_SOS_DRIVER_KEYS.has(kNorm)) {
+    return isAllowedSosDriverLabelValue(val, ctxObj)
+      ? null
+      : { valueKey: "v", category: "forbidden_key:sos_driver_label" };
+  }
+  if (KV_PAIR_SOS_PLATE_KEYS.has(kNorm)) {
+    return isAllowedSosPlateLabelValue(val, ctxObj)
+      ? null
+      : { valueKey: "v", category: "forbidden_key:sos_plate_label" };
+  }
+  if (kNorm === "location_label") {
+    return isEmptyOrDashLabel(val)
+      ? null
+      : { valueKey: "v", category: "forbidden_key:sos_location_label" };
+  }
+  if (KV_PAIR_SOS_LOCATION_KEYS.has(kNorm)) {
+    if (isEmptyOrDashLabel(val) || isPermissionLocationStateValue(val)) {
+      return null;
+    }
+    return { valueKey: "v", category: "forbidden_key:sos_location_label" };
+  }
+  if (isForbiddenSensitiveKeyInContext(kNorm, null, node, val)) {
+    return { valueKey: "v", category: `forbidden_key:${kNorm}` };
+  }
+  return null;
+}
+
 function isForbiddenSensitiveKeyInContext(
   normalizedKey: string,
   parentNormalizedKey: string | null,
@@ -1755,6 +1891,42 @@ function isIndexInsideValidJsonSpan(text: string, index: number): boolean {
   return false;
 }
 
+const SYMMETRIC_LABEL_QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['\\"', '\\"'],
+  ["\\'", "\\'"],
+  ['"', '"'],
+  ["'", "'"],
+  ["“", "”"],
+  ["‘", "’"],
+  ["「", "」"],
+  ["『", "』"],
+];
+
+function shouldSkipSymmetricQuoteClosedLabelMatch(
+  text: string,
+  matchIndex: number,
+  matchText: string,
+): boolean {
+  if (
+    /[:=：＝]$/.test(matchText) ||
+    /[ \t\u00a0\u3000\r\n]$/.test(matchText) ||
+    /(?:為|为|是)$/.test(matchText)
+  ) {
+    return false;
+  }
+  const before = text.slice(0, matchIndex);
+  const after = text.slice(matchIndex + matchText.length);
+  for (const [openQuote, closeQuote] of SYMMETRIC_LABEL_QUOTE_PAIRS) {
+    if (before.endsWith(openQuote) && after.startsWith(closeQuote)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const BARE_CJK_PLATE_LABEL_PREFIX_REGEX =
+  /^(?:\\?["'“‘「『])?(?:車牌|车牌)(?:\\?["'”’」』])?[ \t\u00a0\u3000]*[:=：＝]/;
+
 function shouldSkipBareNameInlineMatch(
   text: string,
   matchIndex: number,
@@ -1795,7 +1967,10 @@ function findArrayLabeledSecretSpans(
   while (
     (match = UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.exec(text)) !== null
   ) {
-    if (shouldSkipBareNameInlineMatch(text, match.index, match[0])) {
+    if (
+      shouldSkipBareNameInlineMatch(text, match.index, match[0]) ||
+      shouldSkipSymmetricQuoteClosedLabelMatch(text, match.index, match[0])
+    ) {
       continue;
     }
     const valStart = match.index + match[0].length;
@@ -1836,7 +2011,10 @@ function findQuotedLabeledSecretSpans(
   while (
     (match = QUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.exec(text)) !== null
   ) {
-    if (shouldSkipBareNameInlineMatch(text, match.index, match[0])) {
+    if (
+      shouldSkipBareNameInlineMatch(text, match.index, match[0]) ||
+      shouldSkipSymmetricQuoteClosedLabelMatch(text, match.index, match[0])
+    ) {
       continue;
     }
     const quotePos = match.index + match[0].length;
@@ -1865,6 +2043,12 @@ function findQuotedLabeledSecretSpans(
       /^(?:null|undefined)$/i.test(trimmedInner) ||
       ALREADY_REDACTED_MULTI_VALUE_REGEX.test(trimmedInner);
     if (isRedacted) {
+      continue;
+    }
+    if (
+      BARE_CJK_PLATE_LABEL_PREFIX_REGEX.test(match[0]) &&
+      isAllowedSosPlateLabelValue(trimmedInner, {})
+    ) {
       continue;
     }
     const prev = spans[spans.length - 1];
@@ -2084,7 +2268,10 @@ function findUnquotedLabeledSecretSpans(
   while (
     (match = UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.exec(text)) !== null
   ) {
-    if (shouldSkipBareNameInlineMatch(text, match.index, match[0])) {
+    if (
+      shouldSkipBareNameInlineMatch(text, match.index, match[0]) ||
+      shouldSkipSymmetricQuoteClosedLabelMatch(text, match.index, match[0])
+    ) {
       continue;
     }
     const valStart = match.index + match[0].length;
@@ -2113,6 +2300,15 @@ function findUnquotedLabeledSecretSpans(
         isNumericCodePrefix,
       );
       for (const qSpan of quotedListSpans) {
+        if (
+          BARE_CJK_PLATE_LABEL_PREFIX_REGEX.test(match[0]) &&
+          isAllowedSosPlateLabelValue(
+            text.slice(qSpan.start, qSpan.end).trim(),
+            {},
+          )
+        ) {
+          continue;
+        }
         const prev = spans[spans.length - 1];
         if (!prev || qSpan.start >= prev.end) {
           spans.push(qSpan);
@@ -2338,13 +2534,168 @@ function findUnquotedLabeledSecretSpans(
     const rawVal = text.slice(valStart, valEnd);
     if (
       /^(?:null|undefined)$/i.test(rawVal) ||
-      ALREADY_REDACTED_MULTI_VALUE_REGEX.test(rawVal)
+      ALREADY_REDACTED_MULTI_VALUE_REGEX.test(rawVal) ||
+      (BARE_CJK_PLATE_LABEL_PREFIX_REGEX.test(match[0]) &&
+        isAllowedSosPlateLabelValue(rawVal, {}))
     ) {
       continue;
     }
     const prev = spans[spans.length - 1];
     if (!prev || valStart >= prev.end) {
       spans.push({ start: valStart, end: valEnd });
+    }
+  }
+  return spans;
+}
+
+const SOS_INLINE_DRIVER_LABEL_PATTERN =
+  "(?:driver[\\s_-]*label|driver|駕駛人|駕駛|驾驶人|驾驶|司機|司机)";
+const SOS_INLINE_PLATE_LABEL_PATTERN = "(?:plate[\\s_-]*label|plate|車牌|车牌)";
+const SOS_INLINE_LOCATION_LABEL_ONLY_PATTERN = "(?:location[\\s_-]*label)";
+const SOS_INLINE_LOCATION_PATTERN = "(?:location|位置)";
+const SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX = new RegExp(
+  `(?:${SECRET_QUOTED_OPEN})?(?:(?<![A-Za-z0-9_])(?:${SOS_INLINE_DRIVER_LABEL_PATTERN}|${SOS_INLINE_PLATE_LABEL_PATTERN}|${SOS_INLINE_LOCATION_LABEL_ONLY_PATTERN}|${SOS_INLINE_LOCATION_PATTERN})(?![A-Za-z0-9_]))(?:${SECRET_QUOTED_CLOSE})?${INLINE_HSPACE_CLASS}*[:=：＝]${INLINE_HSPACE_CLASS}*`,
+  "gi",
+);
+
+const SOS_SCOPE_ACTION_VALUE_REGEX =
+  /^(?:read|write|admin|manage|delete|list|create|update|view|all|execute|sync|\*)$/i;
+
+function findSosRecipientInlineLabelSpans(
+  text: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.exec(text)) !== null) {
+    const trimmedMatch = match[0].trimStart();
+    if (
+      (trimmedMatch.startsWith('"') || trimmedMatch.startsWith('\\"')) &&
+      isIndexInsideValidJsonSpan(text, match.index)
+    ) {
+      continue;
+    }
+    const valStart = match.index + match[0].length;
+    if (valStart >= text.length) {
+      continue;
+    }
+    const rest = text.slice(valStart);
+    if (
+      /^\\?\{/.test(rest) ||
+      (rest.startsWith("[") &&
+        !REDACTED_TOKEN_AT_START_REGEX.test(rest) &&
+        findBalancedBracketEnd(text, valStart) !== -1)
+    ) {
+      continue;
+    }
+    let spanStart = valStart;
+    let spanEnd = valStart;
+    const quotePair = matchQuotedOpenToken(rest);
+    if (quotePair) {
+      spanStart = valStart + quotePair.open.length;
+      const closeIdx = findClosingQuoteIndex(
+        text,
+        spanStart,
+        quotePair.close,
+        text.length,
+      );
+      spanEnd = closeIdx === -1 ? text.length : closeIdx;
+      SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex = Math.max(
+        SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex,
+        closeIdx === -1 ? text.length : closeIdx + quotePair.close.length,
+      );
+    } else {
+      let idx = valStart;
+      while (idx < text.length) {
+        const sliceFromIdx = text.slice(idx);
+        const redMatch = REDACTED_TOKEN_AT_START_REGEX.exec(sliceFromIdx);
+        if (redMatch) {
+          idx += redMatch[0].length;
+          continue;
+        }
+        const ch = text[idx]!;
+        if (
+          ch === "\r" ||
+          ch === "\n" ||
+          (ch === "\\" && (text[idx + 1] === "r" || text[idx + 1] === "n")) ||
+          ch === ";" ||
+          ch === "；" ||
+          ch === "}" ||
+          ch === "]" ||
+          ch === "。" ||
+          ch === "！" ||
+          ch === "？" ||
+          ch === '"' ||
+          ch === "'" ||
+          ch === "”" ||
+          ch === "」" ||
+          ch === "』"
+        ) {
+          break;
+        }
+        if (ch === "," || ch === "，") {
+          const afterComma = text.slice(idx + 1);
+          if (
+            /^\s*(?:[\]}]|$)/.test(afterComma) ||
+            NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(` ${afterComma}`)
+          ) {
+            break;
+          }
+        }
+        if (
+          /[ \t\u00a0\u3000]/.test(ch) &&
+          NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(sliceFromIdx)
+        ) {
+          break;
+        }
+        idx += 1;
+      }
+      spanEnd = idx;
+      while (spanEnd > spanStart && /\s/.test(text[spanEnd - 1]!)) {
+        spanEnd -= 1;
+      }
+    }
+    if (spanEnd <= spanStart) {
+      continue;
+    }
+    const rawVal = text.slice(spanStart, spanEnd).trim();
+    if (
+      /^(?:null|undefined)$/i.test(rawVal) ||
+      ALREADY_REDACTED_MULTI_VALUE_REGEX.test(rawVal) ||
+      isEmptyOrDashLabel(rawVal) ||
+      (text[spanStart - 1] === ":" && SOS_SCOPE_ACTION_VALUE_REGEX.test(rawVal))
+    ) {
+      continue;
+    }
+    const labelCore = match[0]
+      .replace(/\\?["'“‘「『”’」』:=：＝\s]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .toLowerCase();
+    if (
+      new RegExp(`^(?:${SOS_INLINE_DRIVER_LABEL_PATTERN})$`, "i").test(
+        labelCore,
+      ) &&
+      isAllowedSosDriverLabelValue(rawVal, {})
+    ) {
+      continue;
+    }
+    if (
+      new RegExp(`^(?:${SOS_INLINE_PLATE_LABEL_PATTERN})$`, "i").test(
+        labelCore,
+      ) &&
+      isAllowedSosPlateLabelValue(rawVal, {})
+    ) {
+      continue;
+    }
+    if (
+      new RegExp(`^(?:${SOS_INLINE_LOCATION_PATTERN})$`, "i").test(labelCore) &&
+      isPermissionLocationStateValue(rawVal)
+    ) {
+      continue;
+    }
+    const prev = spans[spans.length - 1];
+    if (!prev || spanStart >= prev.end) {
+      spans.push({ start: spanStart, end: spanEnd });
     }
   }
   return spans;
@@ -5065,7 +5416,10 @@ function extractProofPhotoArtifacts(
       const segResults: Array<{
         artifacts: ExtractedProofPhotoArtifacts;
         hasProofCarrier: boolean;
-        hasNullOrEmptyProof: boolean;
+        nullProofKind: "none" | "null_only" | "empty_or_invalid";
+        observedAtUs: bigint | null;
+        completedAtUs: bigint | null;
+        isCompletedLocal: boolean;
       }> = [];
       for (const obs of extracted.observations) {
         if (!obs.isJsonLike || !obs.valid || !isRecord(obs.payload)) {
@@ -5075,12 +5429,18 @@ function extractProofPhotoArtifacts(
           obs.payload,
           includeEmbeddedProofDetail,
         );
+        const nullProofKind = inspectNullOrEmptyProof(obs.payload);
         if (
           segArtifacts.hasInternalConflict ||
-          hasInternalPhotoPairConflict(segArtifacts)
+          hasInternalPhotoPairConflict(segArtifacts) ||
+          nullProofKind === "empty_or_invalid"
         ) {
           out.hasInternalConflict = true;
         }
+        const segTsUs = obs.hasMetaTimestamp
+          ? parseUtcTimestampUs(obs.metaTimestampRaw)
+          : null;
+        const segMeta = extractSameOrderTaskMetadata(obs.payload, segTsUs);
         const hasProofCarrier =
           segArtifacts.hasProofObject ||
           segArtifacts.photoRefs.size > 0 ||
@@ -5091,16 +5451,54 @@ function extractProofPhotoArtifacts(
         segResults.push({
           artifacts: segArtifacts,
           hasProofCarrier,
-          hasNullOrEmptyProof: hasExplicitNullOrEmptyProof(obs.payload),
+          nullProofKind,
+          observedAtUs: segMeta.observedAtUs,
+          completedAtUs: segMeta.completedAtUs,
+          isCompletedLocal:
+            segMeta.statuses.includes("completed") ||
+            segMeta.completedAtUs !== null,
         });
       }
+      const isNullProofConflictWithCarrier = (
+        nullSeg: (typeof segResults)[number],
+        carrierSeg: (typeof segResults)[number],
+      ): boolean => {
+        if (nullSeg.nullProofKind === "none") {
+          return false;
+        }
+        if (nullSeg.nullProofKind === "empty_or_invalid") {
+          return true;
+        }
+        if (nullSeg.isCompletedLocal || nullSeg.observedAtUs === null) {
+          return true;
+        }
+        if (
+          carrierSeg.completedAtUs === null &&
+          carrierSeg.observedAtUs === null
+        ) {
+          return true;
+        }
+        if (
+          carrierSeg.completedAtUs !== null &&
+          nullSeg.observedAtUs >= carrierSeg.completedAtUs
+        ) {
+          return true;
+        }
+        if (
+          carrierSeg.observedAtUs !== null &&
+          nullSeg.observedAtUs >= carrierSeg.observedAtUs
+        ) {
+          return true;
+        }
+        return false;
+      };
       for (let i = 0; i < segResults.length; i += 1) {
         for (let j = i + 1; j < segResults.length; j += 1) {
           const a = segResults[i]!;
           const b = segResults[j]!;
           if (
-            (a.hasNullOrEmptyProof && b.hasProofCarrier) ||
-            (b.hasNullOrEmptyProof && a.hasProofCarrier)
+            (b.hasProofCarrier && isNullProofConflictWithCarrier(a, b)) ||
+            (a.hasProofCarrier && isNullProofConflictWithCarrier(b, a))
           ) {
             out.hasInternalConflict = true;
           }
@@ -5131,6 +5529,47 @@ function extractProofPhotoArtifacts(
           ) {
             out.hasInternalConflict = true;
           }
+        }
+      }
+      const trimmedVal = value.trim();
+      const jsonSpans = findTopLevelJsonSpans(trimmedVal, 32);
+      let outsideText = "";
+      let cursor = 0;
+      for (const span of jsonSpans) {
+        if (span.start > cursor) {
+          outsideText += trimmedVal.slice(cursor, span.start);
+        }
+        outsideText += " ";
+        cursor = Math.max(cursor, span.end);
+      }
+      if (cursor < trimmedVal.length) {
+        outsideText += trimmedVal.slice(cursor);
+      }
+      const outsideHashes = new Set<string>();
+      const outsideHashMatches = outsideText.match(/\b[0-9a-f]{64}\b/gi) ?? [];
+      for (const h of outsideHashMatches) {
+        const lower = h.toLowerCase();
+        if (isValidSha64(lower)) {
+          outsideHashes.add(lower);
+        }
+      }
+      if (outsideHashes.size > 0) {
+        const outsideProbe = createEmptyProofArtifacts();
+        outsideProbe.photoHashes = outsideHashes;
+        for (const res of segResults) {
+          if (res.artifacts.photoHashes.size > 0) {
+            const segProofOnly: ComparableProofArtifacts = {
+              ...res.artifacts,
+              hasOrderObject: false,
+              proofRequirements: emptyProofRequirements(),
+            };
+            if (proofArtifactsConflict(outsideProbe, segProofOnly)) {
+              out.hasInternalConflict = true;
+            }
+          }
+        }
+        for (const h of outsideHashes) {
+          out.photoHashes.add(h);
         }
       }
       for (const res of segResults) {
@@ -8489,6 +8928,19 @@ function validateSosDutyAckObject(
   };
 }
 
+const NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS = new Set<string>([
+  "payload",
+  "push",
+  "push_event",
+  "notification",
+  "sos",
+  "sos_event",
+  "trip",
+  "result",
+  "record",
+  "item",
+]);
+
 function inspectStructuredPayloadObject(
   payload: unknown,
   ctx: StructuredObservationContext,
@@ -8496,6 +8948,7 @@ function inspectStructuredPayloadObject(
   options?: {
     isAttachmentServerReadback?: boolean;
     isScenarioDetailContainer?: boolean;
+    wrapperDepth?: number;
   },
 ): string | null {
   const {
@@ -8555,7 +9008,55 @@ function inspectStructuredPayloadObject(
     return "conflicting_alias_key";
   }
 
+  const definedPayloadEntries = Object.entries(payload).filter(
+    ([, v]) => v !== undefined,
+  );
+  if (
+    definedPayloadEntries.length > 0 &&
+    definedPayloadEntries.every(([k]) =>
+      PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)),
+    )
+  ) {
+    for (const [, v] of definedPayloadEntries) {
+      if (!isRecord(v) || Object.keys(v).length === 0) {
+        return "invalid_wrapped_payload";
+      }
+    }
+    const wrapperCanonicalKeys = new Set(
+      definedPayloadEntries.map(([k]) => canonicalizeKeyForComparison(k)),
+    );
+    const wrapperDepth = options?.wrapperDepth ?? 0;
+    if (wrapperCanonicalKeys.size === 1) {
+      const onlyWrapperKey = Array.from(wrapperCanonicalKeys)[0]!;
+      if (
+        NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(onlyWrapperKey) &&
+        wrapperDepth < 3
+      ) {
+        return inspectStructuredPayloadObject(
+          definedPayloadEntries[0]![1],
+          ctx,
+          metaTsUs,
+          { ...options, wrapperDepth: wrapperDepth + 1 },
+        );
+      }
+    }
+  }
+
   const targetsToInspect: Record<string, unknown>[] = [payload];
+  for (const [k, v] of Object.entries(payload)) {
+    if (
+      v !== undefined &&
+      isRecord(v) &&
+      PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k))
+    ) {
+      targetsToInspect.push(v);
+    }
+  }
+  for (const unwrapped of unwrapPureEntityWrappers(payload)) {
+    if (isRecord(unwrapped) && !targetsToInspect.includes(unwrapped)) {
+      targetsToInspect.push(unwrapped);
+    }
+  }
   if (isRecord(payload.task)) {
     targetsToInspect.push(payload.task);
   }
@@ -12754,6 +13255,16 @@ function canonicalizeKeyForComparison(key: string): string {
     .toLowerCase();
 }
 
+const COMPARISON_SYNONYM_KEY_MAP: Readonly<Record<string, string>> = {
+  received_at_utc: "received_at",
+  delivered_at_utc: "delivered_at",
+};
+
+function canonicalizeComparisonAliasKey(key: string): string {
+  const base = canonicalizeKeyForComparison(key);
+  return COMPARISON_SYNONYM_KEY_MAP[base] ?? base;
+}
+
 const ISO_CANONICAL_COMPARISON_REGEX =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 
@@ -12841,7 +13352,7 @@ function stableStringifyCanonicalKeys(
     if (v === undefined) {
       continue;
     }
-    const ck = canonicalizeKeyForComparison(k);
+    const ck = canonicalizeComparisonAliasKey(k);
     const sv = stableStringifyCanonicalKeys(
       v,
       options?.normalizePhotoSet
@@ -12896,7 +13407,7 @@ function findConflictingCanonicalAliasKey(value: unknown): string | null {
       if (v === undefined) {
         continue;
       }
-      const ck = canonicalizeKeyForComparison(k);
+      const ck = canonicalizeComparisonAliasKey(k);
       const sv = stableStringifyCanonicalKeys(v);
       const prev = seenByCanonical.get(ck);
       if (prev !== undefined && prev !== sv) {
@@ -13583,7 +14094,7 @@ function isSameStructuredClientServerContainerCopy(
     const clientCanonicalKeys = new Set<string>();
     for (const [k, v] of Object.entries(cliCand)) {
       if (v !== undefined) {
-        clientCanonicalKeys.add(canonicalizeKeyForComparison(k));
+        clientCanonicalKeys.add(canonicalizeComparisonAliasKey(k));
       }
     }
     if (clientCanonicalKeys.size === 0) {
@@ -13595,7 +14106,7 @@ function isSameStructuredClientServerContainerCopy(
       if (v === undefined) {
         continue;
       }
-      const ck = canonicalizeKeyForComparison(k);
+      const ck = canonicalizeComparisonAliasKey(k);
       if (
         ck === "meta" ||
         ck === "data" ||
@@ -13651,15 +14162,17 @@ function isQualifyingEmbeddedDedupObservation(
   if (isApiEnvelopeObservation(obs)) {
     return true;
   }
-  if (!isRecord(obs.payload)) {
+  const candidates = unwrapPureEntityWrappers(obs.payload).filter(isRecord);
+  if (candidates.length === 0) {
     return false;
   }
-  const p = obs.payload;
-  if ("requestId" in p || "request_id" in p) {
+  const anyMatches = (keys: readonly string[]) =>
+    candidates.some((p) => keys.some((k) => k in p && p[k] !== undefined));
+  if (anyMatches(["requestId", "request_id"])) {
     return true;
   }
   if (SAME_ORDER_SCENARIOS.has(scenario)) {
-    return [
+    return anyMatches([
       "orderId",
       "order_id",
       "taskId",
@@ -13668,10 +14181,10 @@ function isQualifyingEmbeddedDedupObservation(
       "order",
       "proof",
       "photos",
-    ].some((k) => k in p && p[k] !== undefined);
+    ]);
   }
   if (scenario === "auth_and_keyboard_input") {
-    return [
+    return anyMatches([
       "bindingId",
       "binding_id",
       "sessionId",
@@ -13682,22 +14195,26 @@ function isQualifyingEmbeddedDedupObservation(
       "binding",
       "deviceBinding",
       "device_binding",
-    ].some((k) => k in p && p[k] !== undefined);
+    ]);
   }
   if (scenario === "push_notification_delivery") {
-    return [
+    return anyMatches([
       "pushEventId",
       "push_event_id",
       "deliveryStatus",
       "delivery_status",
       "deliveredAt",
       "delivered_at",
+      "deliveredAtUtc",
+      "delivered_at_utc",
       "receivedAt",
       "received_at",
-    ].some((k) => k in p && p[k] !== undefined);
+      "receivedAtUtc",
+      "received_at_utc",
+    ]);
   }
   if (scenario === "offline_sos_recovery_and_settlement") {
-    return [
+    return anyMatches([
       "sosEventId",
       "sos_event_id",
       "event",
@@ -13705,21 +14222,19 @@ function isQualifyingEmbeddedDedupObservation(
       "receipt",
       "incidentId",
       "incident_id",
-    ].some((k) => k in p && p[k] !== undefined);
+    ]);
   }
   if (scenario === "post_test_cleanup") {
-    return [
+    return anyMatches([
       "deviceBindings",
       "device_bindings",
       "bindings",
       "revokedAt",
       "revoked_at",
-    ].some((k) => k in p && p[k] !== undefined);
+    ]);
   }
   if (scenario === "permissions_denied_and_regranted") {
-    return ["permissions", "location", "camera", "notifications"].some(
-      (k) => k in p && p[k] !== undefined,
-    );
+    return anyMatches(["permissions", "location", "camera", "notifications"]);
   }
   return false;
 }
@@ -14144,6 +14659,11 @@ function redactDriverEvidenceTextInternal(
     const span = unquotedSecretSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
   }
+  const sosInlineSpans = findSosRecipientInlineLabelSpans(result);
+  for (let i = sosInlineSpans.length - 1; i >= 0; i -= 1) {
+    const span = sosInlineSpans[i]!;
+    result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
+  }
   result = result.replace(
     FORBIDDEN_LABELED_GPS_COORD_GLOBAL_REGEX,
     (_m, prefix: string, _val: string, suffix: string) =>
@@ -14177,6 +14697,7 @@ function redactDriverEvidenceObjectInternal<T>(
   value: T,
   jsonDepth: number,
   parentNormalizedKey: string | null = null,
+  parentRecord: Record<string, unknown> | null = null,
 ): T {
   if (value === null || value === undefined) {
     return value;
@@ -14189,12 +14710,22 @@ function redactDriverEvidenceObjectInternal<T>(
   }
   if (Array.isArray(value)) {
     return value.map((item) =>
-      redactDriverEvidenceObjectInternal(item, jsonDepth, parentNormalizedKey),
+      redactDriverEvidenceObjectInternal(
+        item,
+        jsonDepth,
+        parentNormalizedKey,
+        parentRecord,
+      ),
     ) as unknown as T;
   }
   if (isRecord(value)) {
+    const kvHit = classifyKvPairSensitiveValue(value, parentRecord);
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value)) {
+      if (kvHit !== null && key === kvHit.valueKey) {
+        out[key] = "[REDACTED]";
+        continue;
+      }
       const normalizedKey = normalizeSensitiveKeyName(key);
       if (
         isForbiddenSensitiveKeyInContext(
@@ -14213,6 +14744,7 @@ function redactDriverEvidenceObjectInternal<T>(
           val,
           jsonDepth,
           normalizedKey,
+          value,
         );
       }
     }
@@ -14278,7 +14810,8 @@ function scanStringForLeaks(
   if (
     findArrayLabeledSecretSpans(text).length > 0 ||
     findQuotedLabeledSecretSpans(text).length > 0 ||
-    findUnquotedLabeledSecretSpans(text).length > 0
+    findUnquotedLabeledSecretSpans(text).length > 0 ||
+    findSosRecipientInlineLabelSpans(text).length > 0
   ) {
     findings.push({
       code: "SENSITIVE_DATA_LEAK",
@@ -14345,6 +14878,7 @@ export function detectSensitiveDataLeaks(
     nodePath: string,
     jsonDepth: number,
     parentNormalizedKey: string | null = null,
+    parentRecord: Record<string, unknown> | null = null,
   ): void => {
     if (node === null || node === undefined) {
       return;
@@ -14357,14 +14891,14 @@ export function detectSensitiveDataLeaks(
           try {
             const parsed: unknown = JSON.parse(trimmed);
             if (isRecord(parsed) || Array.isArray(parsed)) {
-              visit(parsed, nodePath, jsonDepth + 1, null);
+              visit(parsed, nodePath, jsonDepth + 1, null, null);
             }
           } catch {
             // Malformed JSON strings are rejected by structured observation checks.
           }
         } else if (node.includes("{") || node.includes("[")) {
           for (const span of findTopLevelJsonSpans(node)) {
-            visit(span.parsed, nodePath, jsonDepth + 1, null);
+            visit(span.parsed, nodePath, jsonDepth + 1, null, null);
           }
         }
       }
@@ -14372,11 +14906,18 @@ export function detectSensitiveDataLeaks(
     }
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i += 1) {
-        visit(node[i], `${nodePath}[${i}]`, jsonDepth, parentNormalizedKey);
+        visit(
+          node[i],
+          `${nodePath}[${i}]`,
+          jsonDepth,
+          parentNormalizedKey,
+          parentRecord,
+        );
       }
       return;
     }
     if (isRecord(node)) {
+      const kvHit = classifyKvPairSensitiveValue(node, parentRecord);
       for (const [key, val] of Object.entries(node)) {
         const keyLeaks: SensitiveLeakFinding[] = [];
         scanStringForLeaks(key, `${nodePath}.[REDACTED_KEY]`, keyLeaks);
@@ -14386,6 +14927,15 @@ export function detectSensitiveDataLeaks(
           SAFE_OBJECT_KEY_REGEX.test(key) && keyLeaks.length === 0
             ? `${nodePath}.${key}`
             : `${nodePath}.[REDACTED_KEY]`;
+
+        if (kvHit !== null && key === kvHit.valueKey) {
+          findings.push({
+            code: "SENSITIVE_DATA_LEAK",
+            path: childPath,
+            category: kvHit.category,
+          });
+          continue;
+        }
 
         const normalizedKey = normalizeSensitiveKeyName(key);
         if (
@@ -14409,7 +14959,7 @@ export function detectSensitiveDataLeaks(
           }
           continue;
         }
-        visit(val, childPath, jsonDepth, normalizedKey);
+        visit(val, childPath, jsonDepth, normalizedKey, node);
       }
     }
   };
@@ -16328,6 +16878,15 @@ export function evaluateLiveDriverEvidence(
       "Redacted buildReceipt matching lookup.cjs schema is required.",
     );
   } else {
+    const receiptAliasConflict = findConflictingCanonicalAliasKey(receiptRaw);
+    if (receiptAliasConflict !== null) {
+      pushError(
+        "CONFLICTING_BUILD_RECEIPT_ALIAS",
+        "native_build_candidate",
+        "$.buildReceipt",
+        `buildReceipt contains conflicting alias keys for "${receiptAliasConflict}".`,
+      );
+    }
     if (receiptRaw.schemaVersion !== 1) {
       pushError(
         "INVALID_BUILD_RECEIPT_SCHEMA",
