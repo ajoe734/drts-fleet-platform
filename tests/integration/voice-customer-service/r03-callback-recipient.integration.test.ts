@@ -17,7 +17,7 @@ import {
 } from "./w7-handoff-recovery/harness";
 
 const connectionString = process.env.UV_BOOKING_TEST_DATABASE_URL;
-const phoneA = "0900000111";
+const originalPhone = "0900000111";
 const phoneB = "0912000222";
 
 describe.skipIf(!connectionString)(
@@ -31,7 +31,10 @@ describe.skipIf(!connectionString)(
       if (h) await h.close();
     }, 30_000);
 
-    async function readBackB(priorConsent: boolean) {
+    async function readBackB(
+      priorConsent: boolean,
+      phoneA: string = originalPhone,
+    ) {
       const session = await h.seedSession({ callerPhone: phoneA });
       const { voiceSessionId } = session;
       const initial = await h.contactService.initializeContacts({
@@ -130,18 +133,19 @@ describe.skipIf(!connectionString)(
     }
 
     it.each([
-      ["first callback without existing consent", false],
-      ["switch from previously consented A to B", true],
+      ["first callback without existing consent", false, originalPhone],
+      ["switch from previously consented A to B", true, originalPhone],
+      ["switch from A to B with the same mask", true, "0912999222"],
     ] as const)(
       "%s seals B with this confirmation exactly once",
-      async (_, priorConsent) => {
+      async (_, priorConsent, phoneA) => {
         const {
           voiceSessionId,
           confirmationId,
           confirm,
           latestRevision,
           previousRecipient,
-        } = await readBackB(priorConsent);
+        } = await readBackB(priorConsent, phoneA);
         const result = await confirm();
         expect(result).toMatchObject({
           outcome: "ok",

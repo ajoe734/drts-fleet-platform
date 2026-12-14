@@ -401,7 +401,7 @@ export async function createCallbackFixture(options: Options) {
   });
   const execute = (call: VoiceAgentToolCall) =>
     ports.executeToolCall(call, ctx(randomUUID()));
-  const verify = () => verifyCallbackContact(execute);
+  const verify = (phone?: string) => verifyCallbackContact(execute, phone);
   async function requestHandoff() {
     const result = await execute({
       name: "request_handoff",
