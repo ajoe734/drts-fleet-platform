@@ -199,10 +199,34 @@ Codex 審查 `1a34d986cd14f04be8a07c33290b2b7339d7c697`，代次 `84951815de404e
 
 在退修版只加測試與 fixture，Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。執行 `timeout 120s pnpm exec vitest run --no-cache --maxWorkers=2 tests/unit/voice-w7-rebook-preflight-20261212/review.test.ts --reporter=verbose`，`old.log` 退出 1，原 82 過、新 6 過 12 敗，無跳過。包含審查列的 11 敗及額外普通改單播放後降容。沿用授權資料、語音、派送、交易與 DB 回應替身。新測試走正式 gateway、車型 repository、資格、訂單映射和 CAS，資料庫寫入與提交後投影由替身接收。
 
-| 觸發 | 實際重現與修正邊界 |
-| --- | --- |
-| 普通單沒帶 task_ref | 2 件可正常改單及取消。4、8 件進入 `commitVoiceOrderMutation → updateOrderWithCas`，另一條路只聽取消費便取消。3 件在覆誦後降容仍送寫入。準備與執行須看合併需求。 |
-| 只在冊 taxi | `prepareVehicleCapabilities` 未重讀 multi_purpose_taxi。預查前、取消及重訂播放後把 3 件降為 2，三案都取消且建單。兩型在冊及無降容對照通過。 |
-| 預約新版 | `hasReplacementCapacity` 漏查接送時已生效的同牌照新版，容量 2 仍建 3 件，容量 3 對照通過。 |
-| 乘客歸屬 | `createVoiceOrder → applyVoiceBookingQualification → insertVoiceOrder` 遺失原單 ID 與 passenger 角色。無 ID 對照通過。只有姓名電話的嚴格 contact 契約沒有 ID，不能用模型欄位搬運角色。 |
-| 取消成功後過期 | 重訂呈現前或回答前推進 121 秒皆只有 `PROPOSAL_EXPIRED`，查詢仍 drafting 且無事件。需要可查的未提交結果，保留回滾可重試。 |
+| 觸發                | 實際重現與修正邊界                                                                                                                                                                     |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 普通單沒帶 task_ref | 2 件可正常改單及取消。4、8 件進入 `commitVoiceOrderMutation → updateOrderWithCas`，另一條路只聽取消費便取消。3 件在覆誦後降容仍送寫入。準備與執行須看合併需求。                        |
+| 只在冊 taxi         | `prepareVehicleCapabilities` 未重讀 multi_purpose_taxi。預查前、取消及重訂播放後把 3 件降為 2，三案都取消且建單。兩型在冊及無降容對照通過。                                            |
+| 預約新版            | `hasReplacementCapacity` 漏查接送時已生效的同牌照新版，容量 2 仍建 3 件，容量 3 對照通過。                                                                                             |
+| 乘客歸屬            | `createVoiceOrder → applyVoiceBookingQualification → insertVoiceOrder` 遺失原單 ID 與 passenger 角色。無 ID 對照通過。只有姓名電話的嚴格 contact 契約沒有 ID，不能用模型欄位搬運角色。 |
+| 取消成功後過期      | 重訂呈現前或回答前推進 121 秒皆只有 `PROPOSAL_EXPIRED`，查詢仍 drafting 且無事件。需要可查的未提交結果，保留回滾可重試。                                                               |
+
+### 退修工作進度與尚缺的寫入範圍
+
+測試錨點為 `d8c978f2d`，程式錨點為 `3e0c0b2f614d43054b06752a4625df80d2bca176`，`317764844a8ab8692896ad4b9faf4c57efaf69cf` 另補同車型座位與行李測試，並修正 ESLint 未使用參數。各錨點普通推送。以下結果限離線環境，尚不可交審。沿用工作區 Git 作者 Gemini2，LLM-Agent 為 codex2，Reviewer 為 Codex。
+
+| Finding／驗收項                             | 修改及證據                                                                                                                                                                                                        | 結果與限制                                                                                                                                                                                                                                                         |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1 普通單單改行李                            | `dd1618e70` 的 `requiresReplacement` 合併原單與 typed changes。執行端在重新核資格後、寫入 CAS 前再查。沿用 `bookingRequirementFailures`，沒有固定件數上限。                                                       | `capacity` 退出 0，30 過，127 項由名稱篩掉。2 件正向、4/8 件拒絕、播放後降容都通過。`seatCapacity` 另 1 過，116 項篩掉，配置 4 件時同一牌照也須能載原來 3 人。舊測試缺車型來源，見下。                                                                             |
+| 2 局部快取                                  | `5d2785653` 在 VoiceBookingModule 註冊既有 VehicleEligibilityRepository，controller 供給工具。預查、取消準備、兩次執行和普通改單以 `readCapacity` 各讀完整 `loadAll()`。鎖單回呼依本次讀取的資料重算。            | `matrix` 退出 0，35 過，126 項篩掉。在冊只有 taxi 時，另一牌照降容會阻止取消或拒絕建單並保留兩筆操作。持久儲存替身同時提供給正式車型服務與完整讀取器。缺 reader、空矩陣、讀取失敗或缺牌照均不以快取補列。R03 新增 V0025、V0027 與正式 `replaceAll`，待 hosted PG。 |
+| 3 接送時版本                                | `dd1618e70` 的 `revisionAt` 先取該牌照在現在和接送時各自生效的最新版本，`hasBookingCapacity` 再核實兩者。                                                                                                         | `capacity` 與 `matrix` 的兩小時後預約、下一小時降容對照通過，保留尚未生效及已過期反例。                                                                                                                                                                            |
+| 4 原乘客識別                                | `3e0c0b2f6` 的 `rebookContacts` 排除租戶、合作方及特權角色，`originalConditions` 綁定合作方資料。建立時只採用核對過的聯絡資料、原 ID 及一般乘客角色，返回後檢查歸屬。                                             | `boundaries-old` 退出 1，7 敗 5 過 104 篩掉。`boundaries-new` 退出 1，20 過 1 敗 95 篩掉。拒絕情境已過。**仍未解決** 合法 ID 在正式映射遺失。原單可取消，新單被識別檢查擋下，必須修正後再交審。                                                                    |
+| 5 取消後過期                                | `14b086c06` 的兩個確認入口在 session 鎖內用 `expiredReplacement` 核實同一配對、授權、先前確認及取消成功收據。只失效本次 slot，將未綁單的 drafting 轉為 abandoned，讀回 rejected 並追加 `create_booking_expired`。 | `expiry` 首次名稱篩選包含當時尚未修正的矩陣 3 敗，36 過 123 篩掉。`expiry2` 退出 0，33 過 133 篩掉。可查兩筆參照，`submitted=false`，建議轉人工重新確認。重送、撤權、錯單、其他 slot 和事件回滾通過。R03 持久化與 #3817 待同版 hosted PG。                         |
+| voice_w7_rebook_preflight_20261212_evidence | `battle` 退出 1，六檔 227 過 1 敗，無跳過。`adjacent` 退出 1，使用當前測試及 `git show` 載入退修版 API，三檔 108 過 25 敗，兩個舊測試檔通過。                                                                     | 尚缺乘客 ID、兩個舊測試接線與新 SHA 的外部驗證。未啟動產品、瀏覽器、容器、本機 PG，未撥號、付費、部署。                                                                                                                                                            |
+| same_sha_independent_review_ci_dev_merge    | 此輪只有工作錨點，舊版 #3887 的 37 過 15 跳只屬退修 SHA。                                                                                                                                                         | 未 handoff。新候選仍需獨立 review、CI 及 dev 合併。VA-B11 未全案驗收。                                                                                                                                                                                             |
+
+### 待 Supervisor 核准的三個既有檔案
+
+1. `apps/api/src/modules/owned-mobility/voice-booking-qualification.ts` 的 `applyVoiceBookingQualification` 第 76 行將乘客替換為只含姓名電話的 contact。需在既有正式映射保留與授權原單和確認聯絡人相符的乘客歸屬，不擴充模型參數，不搬移租戶角色。
+2. `tests/unit/voice-llm-redesign-20261207/r02-domain-ports-fixes.test.ts` 的 F09 可改期實例未供給車型與預約矩陣。準備階段無可用 proposal，確認替身仍用空值取 effect。保留原資格拒絕與預約時間斷言，補正式車型服務及符合可售商品的矩陣。
+3. `tests/unit/voice-r03-history-order-auth-20261210/history-order-auth.test.ts` 的 `createGatewayHarness` 未提供車型與矩陣，案例 1 授權後 2 人改單無 proposal。需補正向車型資料。案例 10 另有排序不穩，兩張單分別取當前時間，正式授權服務依更新時間、建立時間與 ID 排序。可在 fixture 明確指定兩筆訂單時間，保留每單角色與排序斷言。
+
+`regression` 首次 405 過 11 敗，3 檔無法載入，包含工作樹缺少 @aws-sdk/client-s3。只修復本工作樹指向 pnpm 快取的連結後，`regression2` 退出 1，46 檔 434 過 3 敗，無跳過，為上述 F09、歷史授權 1 及排序 10。排序案例在首次與 `adjacent` 都通過。原始測試結果、驗證命令與執行版本見上述證據目錄。重跑 `adjacent` 與較大範圍型別檢查可將證據目錄的 `baseline.ts`、`tsconfig.json` 放回工作樹 `.local/rebook-repair/`，依 `commands.txt` 的命令執行。
+
+`317764844` 最後核對的 `finalUnit` 退出 1，八檔 243 過 3 敗，無跳過，分別是 ID 落庫、F09 改期與歷史授權 1。排序 10 此次通過。第一輪 ESLint 的四項未使用參數已改為具型別的 mock。TypeScript 5.9.3 `finalTypes`、ESLint `finalLint` 退出 0。Prettier、`git diff --check`、範圍與遠端核對結果另見 `finalFormat`、`finalDiff`、`finalScope`、`published.log`。本紀錄提交只改本文。
