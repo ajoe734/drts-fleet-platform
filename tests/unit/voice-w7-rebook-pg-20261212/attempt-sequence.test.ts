@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { assertRebookAttemptSequence } from "../../integration/voice-customer-service/w7-rebook/attempt-sequence";
 import {
   assertRebookOperations,
   type RebookKeys,
@@ -141,8 +142,8 @@ describe("VA-B11 independent rebook attempts", () => {
     retry.rows.audits[0]!.command_id = "other-command";
     for (const { rows, expected } of [draft, retry])
       assertRebookOperations(journey, rows, expected);
-    expect(draft.rows.receipts[0]!.command_id).not.toBe(
-      retry.rows.receipts[0]!.command_id,
+    expect(() => assertRebookAttemptSequence(journey, [draft, retry])).toThrow(
+      "attempt 2: receipts",
     );
   });
 
@@ -151,8 +152,8 @@ describe("VA-B11 independent rebook attempts", () => {
     const replay = attempt("committed", journey, "another");
     for (const { rows, expected } of [success, replay])
       assertRebookOperations(journey, rows, expected);
-    expect(success.rows.orders[1]!.order_id).not.toBe(
-      replay.rows.orders[1]!.order_id,
-    );
+    expect(() =>
+      assertRebookAttemptSequence(journey, [success, replay]),
+    ).toThrow("attempt 2:");
   });
 });
