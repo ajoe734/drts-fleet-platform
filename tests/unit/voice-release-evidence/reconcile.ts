@@ -1,6 +1,10 @@
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import {
+  voiceOperationReceiptViewSchema,
+  type VoiceOperationReceiptView,
+} from "../../../packages/contracts/src/voice-agent-tools";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import schema from "../../fixtures/voice-customer-service/evidence-record.schema.json";
 
@@ -13,11 +17,33 @@ const Ajv2020 = createRequire(formats)("ajv/dist/2020").default;
 const validate = load(formats)(
   new Ajv2020({ allErrors: true, strictTypes: false }),
 ).compile(schema);
-const { artifactRef, digestBytes } = load(
-  "../../e2e/voice-audio/evidence/format.mjs",
-) as {
+// Reuse the voice evidence store's strict redacted shapes and UTC clock.
+type Guard<T> = (value: T, path: string) => void;
+const {
+  artifactRef,
+  digestBytes,
+  shape,
+  list,
+  oneOf,
+  hash,
+  timestamp,
+  commitSha,
+  bool,
+  EvidenceError,
+} = load("../../e2e/voice-audio/evidence/format.mjs") as {
   artifactRef(hash: string): { uri: string };
   digestBytes(bytes: Uint8Array): string;
+  shape<T>(fields: { [K in keyof T]: Guard<T[K]> }): Guard<T>;
+  list<T>(item: Guard<T>, minimum?: number, maximum?: number): Guard<T[]>;
+  oneOf<T extends string | boolean>(...values: T[]): Guard<T>;
+  hash: Guard<string>;
+  timestamp: Guard<string>;
+  commitSha: Guard<string>;
+  bool: Guard<boolean>;
+  EvidenceError: new (
+    path: string,
+    code: string,
+  ) => Error & { path: string; code: string };
 };
 
 const owner = "VCS-RELEASE-001";
@@ -235,8 +261,9 @@ export function reconcileReleaseEvidence(
       case_id,
       source_status:
         matches.length === 1 &&
-        schema.properties.status.enum.includes(String(raw?.status))
-          ? String(raw?.status)
+        typeof raw?.status === "string" &&
+        schema.properties.status.enum.includes(raw.status)
+          ? raw.status
           : null,
       issues,
       full_acceptance_pass_credit: false as const,
@@ -274,9 +301,20 @@ export function reconcileReleaseEvidence(
       record.candidate_sha !== pins.candidate_sha
     )
       issues.push("candidate_sha");
-    if (!commit.test(pins.deployed_sha)) issues.push("deployed_sha");
-    if (!digest.test(pins.product_sha256)) issues.push("product_sha256");
-    if (!/^[1-9]\d*$/.test(pins.run_id)) issues.push("run_id");
+    if (
+      typeof pins.deployed_sha !== "string" ||
+      !commit.test(pins.deployed_sha)
+    )
+      issues.push("deployed_sha");
+    if (
+      typeof pins.product_sha256 !== "string" ||
+      !digest.test(pins.product_sha256)
+    )
+      issues.push("product_sha256");
+    if (typeof pins.run_id !== "string" || !/^[1-9]\d*$/.test(pins.run_id))
+      issues.push("run_id");
+    if (pins.scope?.tool_schema_version !== catalog.tool_contract_version)
+      issues.push("scope.tool_schema_version");
     for (const key of ["config_version", "data_version"] as const) {
       if (typeof pins[key] !== "string" || !version.test(pins[key]))
         issues.push(key);
@@ -300,7 +338,371 @@ export function reconcileReleaseEvidence(
       !effects.negative_assertions_checked.every((item) => item.trim())
     )
       issues.push("observed_effects");
-    readEvents(record, pins, store, refs, issues);
+    const [first, second] = readEvents(record, pins, store, refs, issues);
+    if (case_id === "VA-A07") {
+      if (!isDeepStrictEqual(refs, ["evt_a07_drain", "evt_a07_deploy"]))
+        issues.push("cases-86.events");
+      cutover(first, second, record, pins, issues);
+    } else {
+      if (!isDeepStrictEqual(refs, ["evt_a08_drill", "evt_a08_audit"]))
+        issues.push("cases-86.events");
+      recovery(first, second, record, pins, issues);
+    }
     return result;
   });
+}
+
+function parse<T>(
+  guard: Guard<T>,
+  value: unknown,
+  path: string,
+  issues: string[],
+) {
+  try {
+    guard(value as T, path);
+    return value as T;
+  } catch (error) {
+    if (!(error instanceof EvidenceError)) throw error;
+    issues.push(`${error.path}.${error.code}`);
+  }
+}
+
+// Only validated, opaque digests reach these diagnostics.
+function indexBy<T>(
+  rows: T[],
+  key: (row: T) => string,
+  path: string,
+  issues: string[],
+) {
+  const index = new Map<string, T>();
+  for (const row of rows) {
+    const id = key(row);
+    if (index.has(id)) issues.push(`${path}.duplicate.${id}`);
+    index.set(id, row);
+  }
+  return index;
+}
+
+function matchIds(
+  expected: string[],
+  actual: string[],
+  path: string,
+  issues: string[],
+) {
+  const before = indexBy(expected, (id) => id, path + ".expected", issues);
+  const after = indexBy(actual, (id) => id, path, issues);
+  for (const id of before.keys())
+    if (!after.has(id)) issues.push(`${path}.missing.${id}`);
+  for (const id of after.keys())
+    if (!before.has(id)) issues.push(`${path}.unexpected.${id}`);
+}
+
+const outcome = oneOf("ended", "operations_connected");
+const empty = list(hash, 0, 0);
+const entry = {
+  routes: list(
+    oneOf("POST /callcenter/voice/sessions/:sessionId/tool-executions"),
+    1,
+    1,
+  ),
+  schemas: list(oneOf(catalog.tool_contract_version), 1, 1),
+  legacy_classifier: oneOf(false),
+};
+const part = shape({
+  sha: commitSha,
+  schema: oneOf(catalog.tool_contract_version),
+  at: timestamp,
+});
+const components = shape({
+  api: part,
+  worker: part,
+  contracts: part,
+  ui: part,
+});
+
+function rollout(
+  parts: Parameters<typeof components>[0],
+  sha: string,
+  start: string,
+  end: string,
+  path: string,
+  issues: string[],
+) {
+  for (const [name, part] of Object.entries(parts)) {
+    if (part.sha !== sha || part.at <= start || part.at >= end)
+      issues.push(path + "." + name);
+  }
+}
+
+const terminal: Guard<VoiceOperationReceiptView> = (receipt, path) => {
+  if (!voiceOperationReceiptViewSchema.safeParse(receipt).success)
+    throw new EvidenceError(path, "invalid_receipt");
+  oneOf<VoiceOperationReceiptView["state"]>(
+    "succeeded",
+    "rejected",
+    "failed",
+  )(receipt.state, path + ".state");
+  hash(receipt.operationRef, path + ".operationRef");
+  hash(receipt.taskRef, path + ".taskRef");
+  hash(receipt.actionKey, path + ".actionKey");
+};
+
+const drainShape = shape({
+  stopped_at: timestamp,
+  admitted_during_pause: empty,
+  active: list(hash, 1),
+  sessions: list(shape({ session_id: hash, at: timestamp, outcome }), 1),
+  drained_at: timestamp,
+  accepted: list(
+    shape({
+      session_id: hash,
+      operation_ref: hash,
+      task_ref: hash,
+      action_key: hash,
+    }),
+    1,
+  ),
+  receipts: list(
+    shape({ session_id: hash, receipt_id: hash, receipt: terminal }),
+    1,
+  ),
+  reconciled_at: timestamp,
+});
+const deployShape = shape({
+  components,
+  ...entry,
+  active_session_versions: list(commitSha),
+  audited_at: timestamp,
+  resumed_at: timestamp,
+  first_call: shape({
+    at: timestamp,
+    session_id: hash,
+    sha: commitSha,
+    connected: oneOf(true),
+  }),
+});
+
+function cutover(
+  first: unknown,
+  second: unknown,
+  record: Evidence,
+  pins: ReleasePins,
+  issues: string[],
+) {
+  const drain = parse(drainShape, first, "evt_a07_drain", issues);
+  const deploy = parse(deployShape, second, "evt_a07_deploy", issues);
+  if (!drain || !deploy) return;
+  matchIds(
+    drain.active,
+    drain.sessions.map((s) => s.session_id),
+    "evt_a07_drain.sessions",
+    issues,
+  );
+  for (const session of drain.sessions) {
+    if (session.at <= drain.stopped_at || session.at > drain.drained_at)
+      issues.push("evt_a07_drain.sessions.at." + session.session_id);
+  }
+  if (drain.reconciled_at < drain.drained_at)
+    issues.push("evt_a07_drain.reconciled_at");
+
+  // V0147 scopes operation_ref to the session. A different task or action
+  // cannot settle an accepted operation, even if the receipt count matches.
+  const receipts = indexBy(
+    drain.receipts,
+    (r) => r.session_id + "." + r.receipt.operationRef,
+    "evt_a07_drain.receipts",
+    issues,
+  );
+  const accepted = indexBy(
+    drain.accepted,
+    (a) => a.session_id + "." + a.operation_ref,
+    "evt_a07_drain.accepted",
+    issues,
+  );
+  for (const [key, op] of accepted) {
+    const r = receipts.get(key)?.receipt;
+    if (
+      !drain.active.includes(op.session_id) ||
+      !r ||
+      r.taskRef !== op.task_ref ||
+      r.actionKey !== op.action_key ||
+      Date.parse(r.updatedAt) > Date.parse(drain.reconciled_at)
+    )
+      issues.push("evt_a07_drain.unreconciled." + key);
+  }
+  for (const key of receipts.keys())
+    if (!accepted.has(key)) issues.push("evt_a07_drain.unexpected." + key);
+  const ids = drain.receipts.map((r) => r.receipt_id);
+  if (
+    new Set(ids).size !== ids.length ||
+    !sameMembers(ids, record.observed_effects!.domain_receipts_verified)
+  )
+    issues.push("evt_a07_drain.receipt_ids");
+
+  rollout(
+    deploy.components,
+    pins.deployed_sha,
+    drain.reconciled_at,
+    deploy.audited_at,
+    "evt_a07_deploy.components",
+    issues,
+  );
+  if (deploy.active_session_versions.some((sha) => sha !== pins.deployed_sha))
+    issues.push("evt_a07_deploy.active_session_versions");
+  if (deploy.resumed_at <= deploy.audited_at)
+    issues.push("evt_a07_deploy.resumed_at");
+  const call = deploy.first_call;
+  if (
+    call.at <= deploy.resumed_at ||
+    call.sha !== pins.deployed_sha ||
+    drain.active.includes(call.session_id) ||
+    Date.parse(call.at) > Date.parse(record.executed_at!)
+  )
+    issues.push("evt_a07_deploy.first_call");
+}
+
+// Both snapshots cover the same drill cohort. Keep order links separate
+// from receipt contents so a move to another call is visible on either side.
+const operation = { session_id: hash, operation_ref: hash };
+const order = shape({ ...operation, order_id: hash });
+const receipt = shape({ ...operation, receipt_id: hash, content_sha256: hash });
+const stop = shape({
+  kind: oneOf("stop"),
+  stopped_at: timestamp,
+  operations_connected: oneOf(true),
+});
+const restore = shape({
+  kind: oneOf("restore"),
+  verified_sha: commitSha,
+  verified_at: timestamp,
+  readable_data_version: (value: string, path: string) => {
+    if (typeof value !== "string" || !version.test(value))
+      throw new EvidenceError(path, "version");
+  },
+  components,
+});
+type Strategy = Parameters<typeof stop>[0] | Parameters<typeof restore>[0];
+const strategy: Guard<Strategy> = (value, path) => {
+  if (value?.kind === "stop") stop(value, path);
+  else restore(value, path);
+};
+const drillShape = shape({
+  at: timestamp,
+  in_flight: list(hash, 1),
+  orders: list(order, 2),
+  receipts: list(receipt, 1),
+  strategy,
+});
+const auditShape = shape({
+  at: timestamp,
+  ...entry,
+  orders: list(order),
+  receipts: list(receipt),
+  unique_call_index: oneOf(false),
+  destructive_migration: oneOf(false),
+  sessions: list(
+    shape({ session_id: hash, outcome, engine: oneOf("none") }),
+    1,
+  ),
+  open_media: empty,
+  pending_transactions: empty,
+  admissions_stopped: bool,
+});
+
+function compareRows<T>(
+  before: T[],
+  after: T[],
+  key: (row: T) => string,
+  table: string,
+  issues: string[],
+) {
+  const path = "evt_a08_audit." + table;
+  const prior = indexBy(before, key, "evt_a08_drill." + table, issues);
+  const current = indexBy(after, key, path, issues);
+  for (const [id, row] of prior) {
+    if (!current.has(id)) issues.push(path + ".missing." + id);
+    else if (!isDeepStrictEqual(row, current.get(id)))
+      issues.push(path + ".changed." + id);
+  }
+  for (const id of current.keys())
+    if (!prior.has(id)) issues.push(path + ".unexpected." + id);
+}
+
+function recovery(
+  first: unknown,
+  second: unknown,
+  record: Evidence,
+  pins: ReleasePins,
+  issues: string[],
+) {
+  const drill = parse(drillShape, first, "evt_a08_drill", issues);
+  const audit = parse(auditShape, second, "evt_a08_audit", issues);
+  if (!drill || !audit) return;
+  const plan = drill.strategy;
+  if (
+    audit.at <= drill.at ||
+    Date.parse(audit.at) > Date.parse(record.executed_at!)
+  )
+    issues.push("evt_a08_audit.at");
+  if (plan.kind === "stop") {
+    if (
+      !audit.admissions_stopped ||
+      plan.stopped_at < drill.at ||
+      plan.stopped_at >= audit.at
+    )
+      issues.push("evt_a08_drill.stop");
+  } else {
+    if (plan.readable_data_version !== pins.data_version)
+      issues.push("evt_a08_drill.readable_data_version");
+    rollout(
+      plan.components,
+      plan.verified_sha,
+      plan.verified_at > drill.at ? plan.verified_at : drill.at,
+      audit.at,
+      "evt_a08_drill.components",
+      issues,
+    );
+  }
+  matchIds(
+    drill.in_flight,
+    audit.sessions.map((s) => s.session_id),
+    "evt_a08_audit.sessions",
+    issues,
+  );
+  const sessions = drill.orders.map((row) => row.session_id);
+  if (new Set(sessions).size === sessions.length)
+    issues.push("evt_a08_drill.multiple_orders_per_call");
+
+  const key = (row: { session_id: string; operation_ref: string }) =>
+    row.session_id + "." + row.operation_ref;
+  const byOperation = indexBy(
+    drill.receipts,
+    key,
+    "evt_a08_drill.receipt_operations",
+    issues,
+  );
+  const orders = indexBy(
+    drill.orders,
+    key,
+    "evt_a08_drill.order_operations",
+    issues,
+  );
+  for (const id of orders.keys())
+    if (!byOperation.has(id))
+      issues.push("evt_a08_drill.missing_receipt." + id);
+  if (
+    !sameMembers(
+      drill.receipts.map((r) => r.receipt_id),
+      record.observed_effects!.domain_receipts_verified,
+    )
+  )
+    issues.push("evt_a08_drill.receipt_ids");
+  compareRows(drill.orders, audit.orders, (r) => r.order_id, "orders", issues);
+  compareRows(
+    drill.receipts,
+    audit.receipts,
+    (r) => r.receipt_id,
+    "receipts",
+    issues,
+  );
 }
