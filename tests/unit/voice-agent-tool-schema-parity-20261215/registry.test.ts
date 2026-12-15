@@ -3,6 +3,7 @@ import {
   buildProviderToolCatalog,
   parseVoiceProviderToolCall,
   voiceAgentToolCallSchema,
+  voiceAgentToolArgsSchemas,
   VOICE_AGENT_TOOL_REGISTRY,
   type VoiceAgentToolName,
 } from "../../../packages/contracts/src/voice-agent-tools";
@@ -175,10 +176,13 @@ function probe(schema: Schema, value: unknown, variant: number, check: Check) {
   }
 }
 
-function verify(name: VoiceAgentToolName, schema: Schema) {
-  const spec = VOICE_AGENT_TOOL_REGISTRY[name];
+function verify(
+  name: VoiceAgentToolName,
+  schema: Schema,
+  validator = VOICE_AGENT_TOOL_REGISTRY[name].argSchema,
+) {
   const check: Check = (args, valid, reason) => {
-    expect(spec.argSchema.safeParse(args).success, reason).toBe(valid);
+    expect(validator.safeParse(args).success, reason).toBe(valid);
     expect(
       voiceAgentToolCallSchema.safeParse({ name, args }).success,
       reason,
@@ -263,7 +267,9 @@ function checkInventory(publicField: Schema, actual: ZodJson[]) {
   const members = branches.flatMap(
     (node) => node.enum ?? (node.const ? [node.const] : []),
   );
-  expect(unique(members)).toEqual([...(publicField.enum ?? [])].sort());
+  expect(unique(members), "enum members").toEqual(
+    [...(publicField.enum ?? [])].sort(),
+  );
   if (publicField.type === "array")
     checkInventory(
       publicField.items!,
@@ -273,7 +279,9 @@ function checkInventory(publicField: Schema, actual: ZodJson[]) {
   const keys = unique(
     branches.flatMap((node) => Object.keys(node.properties!)),
   );
-  expect(keys).toEqual(Object.keys(publicField.properties!).sort());
+  expect(keys, "declared properties").toEqual(
+    Object.keys(publicField.properties!).sort(),
+  );
   const required = keys.filter((key) =>
     branches.every((node) => node.required?.includes(key)),
   );
@@ -295,18 +303,28 @@ it.each(catalog)(
   },
 );
 
-it("detects a validator-only optional key and a validator-only enum extension", () => {
-  const spec = VOICE_AGENT_TOOL_REGISTRY.respond_to_confirmation;
-  const actual = spec.argSchema.toJSONSchema() as ZodJson;
-  actual.properties!.extra = { type: "string" };
-  expect(() => checkInventory(spec.parametersJsonSchema, [actual])).toThrow(
-    /extra/,
+it("detects validator-only changes without mutating the real registry", () => {
+  const schema = VOICE_AGENT_TOOL_REGISTRY.prepare_booking.parametersJsonSchema;
+  const booking = voiceAgentToolArgsSchemas.prepare_booking;
+  const reduced = booking.extend({
+    passenger_count: booking.shape.passenger_count.max(7),
+  });
+  expect(() => verify("prepare_booking", schema, reduced)).toThrow(
+    /passenger_count bound/,
   );
-  delete actual.properties!.extra;
-  actual.properties!.decision!.enum!.push("other");
-  expect(() => checkInventory(spec.parametersJsonSchema, [actual])).toThrow(
-    /other/,
-  );
+  const extra = booking.extend({ extra: booking.shape.task_ref });
+  expect(() =>
+    checkInventory(schema, [extra.toJSONSchema() as ZodJson]),
+  ).toThrow(/declared properties/);
+  const more = booking.extend({
+    luggage_size: booking.shape.luggage_size
+      .unwrap()
+      .or(voiceAgentToolArgsSchemas.respond_to_confirmation.shape.decision)
+      .optional(),
+  });
+  expect(() =>
+    checkInventory(schema, [more.toJSONSchema() as ZodJson]),
+  ).toThrow(/enum members/);
 });
 
 const search = { mode: "search", field: "pickup", description: "place" };
