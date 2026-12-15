@@ -89,6 +89,21 @@ Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、Zod 4.6.7。證據目錄為 `.local
 
 候選 SHA、分支及 PR head 由 handoff 記錄。交接後仍需 Claude 同 SHA 獨審、完整 CI 和受保護 dev 合併，再通知 DEV-4。離線的合成簽章和模擬連線不代表真實通話已驗收。
 
+### #4039 第 2、3 片退修
+
+Claude 已審的 `2260a410fbdd55ceef79b6b04152d3bf92851a6e` 在 [CI 49556141383](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49556141383) 有兩個失敗。原分支合併 `origin/dev` 的 `e433d1759` 後，W7、兩個 session 及工具契約與退回版相同。下列紀錄在 `.local/voice-tool-schema-parity-20261215/2260a410f-wire/repair-1853/`，各組測試有重疊。
+
+| 觸發情境                                                                                                                         | 定位與修正                                                                                                                                                                                                                                                                                                                                                                           | 重現及重驗                                                                                                                                                                                                                                                           |
+| -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [第 3 片](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49556141383/job/152750955640) 的 `dispatcher.test.ts:114`  | OpenAI `handleServerEvent` 可直接回覆參數錯誤。原測試把兩次傳送都算成業務派送。`04460f33b` 在 [dispatcher.test.ts](../voice-w7-provider-wire-20261212/dispatcher.test.ts) 同時核對 `tool_result_sent` 的呼叫雜湊與 `function_call_output`。壞 JSON 零回覆，`bad-schema` 恰一次 `INVALID_TOOL_ARGUMENTS`，`first-call` 恰一次成功。保留派送順序、重播前後不重送，以及完成後續答一次。 | 原版 W7 13 過 2 敗，`before.log` 退出 1。修正斷言後派送 5 案全過，`dispatcher.log` 退出 0。正式 route 在 `executeToolCall` 僅派送 `first-call` 一次。                                                                                                                |
+| [第 2 片](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49556141383/job/152750955668) 的 `observation.test.ts:138` | Gemini `receiveTools` 漏處理整個 `args` 為 `null` 的封包。`30c836e0b` 只在此入口恢復 `call?.args ?? {}`。省略、`null`、空物件在 19 個工具中只有 `list_bookings` 可產生空參數提案。其餘 18 個工具逐筆退件，`get_booking` 提示缺 `booking_ref`。                                                                                                                                       | `603c8c8f1` 新增 [providers.test.ts](providers.test.ts) 案例，原 session 加 W7 共 70 過 20 敗，缺 1 個提案與 18 個退件，另有原觀測失敗。`gemini-red.log` 退出 1。改入口後相同 90 案全過，`gemini-green.log` 退出 0。另跑 W7 15 過、0 敗、0 略過，`wire.log` 退出 0。 |
+
+當 Gemini 的整個 `args` 是陣列、字串、數字或布林值時，仍拒絕提案。物件中的 `status: null`、錯誤型別和未知鍵仍回參數錯誤。直接送入共用 Zod 的 `null` 在 19 項都失敗。測試沿用記憶體傳輸，W7 另替換 PBX 與執行回呼以控制完成順序。此輪未改 OpenAI 產品碼、觀測器、`observation.test.ts`、`memory.ts`、授權或共用契約。
+
+`30c836e0b` 重跑原 15 個引用測試檔，從 449 過、2 敗變為 Vitest 468 過加 node:test 3 過，含新增 20 案。專項 121 過，雙端與既有 provider 測試 96 過，均零失敗、零略過。見 `refs.log`、`node.log`、`parity.log`、`providers.log` 和 `exits.txt`。契約、worker、專項、W7 型別及 ESLint 均退出 0。
+
+#3968 交審 `fde9ab8a83f142443d10ddc07f42a03fb0d8f141` 後已核對共用檔無未提交修改。與 #3887 的 `10829b270` 及此版 #3968 分別預演，雙向比對重疊檔增刪行、載入三個預演檔跑 142 案皆通過，見 `overlap-before.log`、`lines-3887.log`、`lines-3968.log` 和 `overlap.log`。未合入其他 PR。新候選仍需同版獨審及完整 CI，包含原本失敗的兩片。
+
 ### 重跑命令
 
 ```bash
@@ -96,6 +111,13 @@ D=tests/unit/voice-agent-tool-schema-parity-20261215
 P=apps/voice-media-worker/src/providers/native-voice
 C=packages/contracts/src/voice-agent-tools.ts
 F=tests/fixtures/unattended-voice/models-profiles.json
+W=tests/unit/voice-w7-provider-wire-20261212
+timeout 120s pnpm exec vitest run --maxWorkers=2 "$W" "$D/providers.test.ts"
+timeout 120s pnpm exec tsc -p "$W/tsconfig.json" --incremental false --noEmit
+# 這份清單內的 native-tool-events.test.ts 只做離線投影，測試禁止網路呼叫。
+refs=$(git grep -lE 'OpenAiRealtimeDuplexSession|GeminiLiveDuplexSession|voice_tool_proposal_invalid|tool_result_sent' -- tests/ | grep -E '\.test\.(ts|mjs)$')
+timeout 30s node --test $(grep '\.test\.mjs$' <<< "$refs")
+timeout 240s pnpm exec vitest run --maxWorkers=2 $(grep '\.test\.ts$' <<< "$refs")
 timeout 30s pnpm exec tsx -e '
   const assert = require("node:assert/strict")
   const { createHash } = require("node:crypto")
@@ -121,9 +143,9 @@ mkdir -p .local/voice-tool-schema-parity-20261215
 T=.local/voice-tool-schema-parity-20261215/tsconfig.tests.json
 printf '{"extends":"../../tsconfig.json","compilerOptions":{"incremental":false},"include":["../../%s/*.test.ts"]}\n' "$D" > "$T"
 timeout 180s pnpm exec tsc -p "$T"
-timeout 180s pnpm exec eslint "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D/"*.test.ts --max-warnings=0
-timeout 180s pnpm exec prettier --check "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D" "$F"
+timeout 180s pnpm exec eslint "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D/"*.test.ts "$W/dispatcher.test.ts" --max-warnings=0
+timeout 180s pnpm exec prettier --check "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D" "$F" "$W/dispatcher.test.ts"
 timeout 30s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
 timeout 45s git merge-tree --write-tree HEAD 10829b270dbcc38ffc0f3d858822683b085d3b4b
-timeout 45s git merge-tree --write-tree HEAD 2c2b06e42d66ea8cdd9d33de4259c72ea054d10b
+timeout 45s git merge-tree --write-tree HEAD fde9ab8a83f142443d10ddc07f42a03fb0d8f141
 ```
