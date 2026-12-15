@@ -6317,3 +6317,160 @@ it.each([
   expect(d.proposals.size).toBe(count);
   expect(d.rows.size).toBe(1);
 });
+
+it.each([
+  "same",
+  "same direct",
+  "passengers",
+  "unissued",
+  "issued",
+  "destination",
+  "destination direct",
+  "pickup",
+  "scheduled",
+  "scheduled direct",
+  "same instant",
+  "later",
+  "missing consumed",
+  "ambiguous",
+  "missing locations",
+  "invalid timing",
+  "wrong receipt",
+  "different action",
+])(
+  "VA-R06 Y compares a trip first learned from a successful snapshot (%s)",
+  async (scenario) => {
+    const f = await setup();
+    const d = domain(f);
+    const scheduled = {
+      mode: "scheduled",
+      pickup_at: "2030-12-20T08:30:00+08:00",
+      time_zone: "Asia/Taipei",
+    } as const;
+    const timed = ["same instant", "later"].includes(scenario);
+    const initial = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: "prepare_booking",
+      args: {
+        ...booking(""),
+        task_ref: undefined,
+        ...(timed ? { timing: scheduled } : {}),
+      },
+    });
+    const first = await d.invoke(initial, 1, "prior");
+    expect(first.outcome).toBe("ok");
+    const original = [...d.proposals.values()][0]!;
+    const result = await confirmProposal(f, d, original.proposalRef);
+    const order = String(result.data.booking_ref);
+    expect(d.rows.get(original.operationRef)?.boundOrderId).toBe(order);
+    const state = new VoiceDialogueState();
+    state.recordOperationReceipt(
+      original.taskRef,
+      original.operationRef,
+      order,
+      "succeeded",
+    );
+    if (scenario === "issued") state.focusTask("issued", "booking");
+    f.store.snapshot = { ...f.snapshot, content: state.toSnapshotContent() };
+    f.store.execute = d.throughGateway;
+    f.wires[0]!.ready();
+    await tick();
+    const wire = await replaceWire(f);
+    const task = restoredProjection(wire).tasks[0]!;
+    expect(task).toMatchObject({
+      task_ref: original.taskRef,
+      operation_ref: original.operationRef,
+      status: "succeeded",
+      resource_ref: order,
+    });
+    expect(task.revalidation).toBeUndefined();
+    expect(JSON.stringify(task)).not.toMatch(
+      /pickup|dropoff|payload|timing|location|proposal_ref/,
+    );
+    if (scenario === "missing consumed") original.status = "invalidated";
+    if (scenario === "ambiguous")
+      d.proposals.set("another", { ...original, proposalRef: "another" });
+    if (scenario === "missing locations") original.locationEvidenceRefs = [];
+    if (scenario === "invalid timing")
+      original.payload.timing = { mode: "unknown" };
+    if (scenario === "wrong receipt")
+      d.state.receipt = {
+        state: "succeeded",
+        operationRef: original.operationRef,
+        taskRef: original.taskRef,
+        effect: original.effect,
+        resourceRef: "other",
+      };
+    if (scenario === "different action")
+      d.rows.get(original.operationRef)!.action = "cancel_booking";
+    const next = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: "prepare_booking",
+      args: {
+        ...booking(""),
+        task_ref:
+          scenario === "issued"
+            ? "issued"
+            : scenario === "unissued"
+              ? "unissued-ref"
+              : undefined,
+        ...(scenario === "passengers" ? { passenger_count: 2 } : {}),
+        ...(scenario === "pickup" ? { pickup_location_ref: "new-pickup" } : {}),
+        ...(scenario.startsWith("destination") ||
+        [
+          "missing consumed",
+          "ambiguous",
+          "missing locations",
+          "invalid timing",
+          "wrong receipt",
+          "different action",
+        ].includes(scenario)
+          ? { dropoff_location_ref: "new-place" }
+          : {}),
+        ...(scenario.startsWith("scheduled") ? { timing: scheduled } : {}),
+        ...(timed
+          ? {
+              timing: {
+                ...scheduled,
+                pickup_at:
+                  scenario === "later"
+                    ? "2030-12-20T01:30:00Z"
+                    : "2030-12-20T00:30:00Z",
+              },
+            }
+          : {}),
+      },
+    });
+    const allowed = [
+      "issued",
+      "pickup",
+      "later",
+      "destination",
+      "destination direct",
+      "scheduled",
+      "scheduled direct",
+    ].includes(scenario);
+    const count = d.proposals.size;
+    if (scenario.endsWith(" direct")) {
+      expect((await d.invoke(next, 2, "new")).outcome).toBe(
+        allowed ? "ok" : "rejected",
+      );
+    } else {
+      wire.propose("resumed", "new", next.name, next.args);
+      await tick();
+      expect(wire.outputs()).toEqual([["new", allowed ? "ok" : "rejected"]]);
+      expect(f.store.writes).toHaveLength(Number(allowed));
+      if (allowed)
+        expect(f.store.writes[0]?.content.tasks?.[0]).toMatchObject({
+          operationRef: original.operationRef,
+          status: "succeeded",
+          resourceRefs: [order],
+        });
+    }
+    expect(d.rows.size).toBe(1 + Number(allowed));
+    expect(d.proposals.size).toBe(count + Number(allowed));
+    expect(
+      d.query.mock.calls.filter(([q]) =>
+        q.includes("INSERT INTO voice.command_receipt"),
+      ),
+    ).toHaveLength(1);
+  },
+);
