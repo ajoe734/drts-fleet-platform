@@ -2,19 +2,24 @@
 
 `VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212` 的 VA-R06 離線驗收紀錄。基準為 `f072287ee20d275152616557a7ea83e37227d325`。首輪實作與測試的版本為 `b03227d6eae131c8a185bd0169f04bf42346e92b`。最終候選 SHA、PR 與驗證結果由同一任務的 handoff 記錄。
 
+最新退修結果見文末「PR #3968 再驗與同版交審」。下列命令以交審前的 dev 為基準，合併後重跑時可將 `origin/dev` 固定在 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。
+
 ## 重跑方式
 
 在已安裝 workspace 依賴的 repo 根目錄使用 Bash。單元測試不需要服務、網路或資料庫。
 
 ```bash
 timeout 100s pnpm --filter @drts/contracts build
+timeout 120s pnpm --filter @drts/control-plane-auth build
 timeout 140s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 tests/unit/voice-w7-provider-recovery-20261212
-timeout 120s pnpm --filter @drts/voice-media-worker typecheck
-timeout 210s pnpm exec tsc --project tests/unit/voice-w7-provider-recovery-20261212/tsconfig.json --incremental false --noEmit
-files=$(git diff --name-only f072287ee...HEAD -- apps/voice-media-worker/src tests/unit/voice-w7-provider-recovery-20261212)
-timeout 120s pnpm exec eslint --max-warnings=0 $(printf '%s\n' $files | grep '\.ts$')
-timeout 60s pnpm exec prettier --check $files
-timeout 20s git diff --check f072287ee...HEAD
+timeout 150s pnpm --filter @drts/voice-media-worker typecheck
+timeout 300s pnpm --filter @drts/api typecheck
+timeout 240s pnpm exec tsc --project tests/unit/voice-w7-provider-recovery-20261212/tsconfig.json --incremental false --noEmit
+files=$(git diff --name-only origin/dev...HEAD)
+timeout 150s pnpm exec eslint --max-warnings=0 $(printf '%s\n' $files | grep '\.ts$')
+timeout 70s pnpm exec prettier --check $files
+timeout 20s git diff --check origin/dev...HEAD
+timeout 35s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
 ```
 
 以下範圍涵蓋上述恢復測試、既有 provider、工具排程、確認證據、主程式組裝及 PBX 案例。
@@ -63,7 +68,7 @@ Codex2 審查的候選為 `ec9058436ff4e06ff60fb36d3fce3fcbdccdbc8f`。依 [VA-R
 | `voice_w7_provider_session_recovery_20261212_offline_regression` | `7480f8a584ca7c88d3c07a963600dfb1e3b3b745`                                                                                                                           | 專項 91/92，含專項 20 檔 696/697，皆僅 B 失敗。worker 和測試型別、ESLint、Prettier、diff 檢查均通過。                                                                                                            | 上列重跑方式，專項另加 `--testTimeout=20000`。見 `round2-focused.log`、`round2-suite.log`，均退出 1，無跳過。靜態檢查見 `types.log`、`round2-results.log`，均退出 0。                                  |
 | `same_sha_review_ci_dev_merge`                                   | PR #3968 退修中                                                                                                                                                      | 未交審。原候選 CI 49350552928、49350553105 查詢時均排隊。                                                                                                                                                        | 待新候選同 SHA 審查、受保護 CI 與 dev 合併。未開服務或連真 provider。F4 留給 VCS-INTEGRATION-001。                                                                                                     |
 
-### 最新離線檢查
+### 擴充 API 範圍前的離線檢查
 
 驗證版本為 `f69e9a6b1b621185ffe4d1433727b43abf6acc4e`。依上方指令執行，結果如下。此版本是退修中的工作錨點，仍未符合 `voice_w7_provider_session_recovery_20261212_offline_regression`。
 
@@ -71,6 +76,39 @@ Codex2 審查的候選為 `ec9058436ff4e06ff60fb36d3fce3fcbdccdbc8f`。依 [VA-R
 - worker、測試型別、ESLint、Prettier 和 diff 檢查均退出 0。見 `guard-results.log` 與 `guard-checks.sh`。
 - 重現 B 可在專項指令後加 `-t 'VA-R06 B revalidates'`。測試直接關閉原傳輸，透過正式 adapter、route、`createNativeToolCallExecutor`、`VoiceApiClient` 送出請求。行程內 fetch 以契約 schema 解析後呼叫正式 `VoiceDomainToolPorts.executeToolCall`，替代查詢與儲存 IO。未經實際 HTTP 授權、資料庫及外部媒體環境。
 
-### B 的修正邊界
+### 擴充 API 範圍前的 B 修正邊界
 
 `executionRef` 同時參與產生 operation 和 proposal。直接重用會再次命中同一個 `proposal_ref`，而 `VoiceBookingRepository.createProposal` 對衝突讀回舊列，不能藉此取得新的確認條件。需由 Supervisor 核對 `apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts` 的寫入範圍。應在同一授權 session 內核對 task、動作、目標資源與既有收據，僅讓未受理工作沿用原 operation 與 intent，依新的工具事件重驗 proposal。需一併檢查六個 prepare 處理函式、相同事件重送、新工作、已受理與跨通話拒絕。未改 API、未實際建單。
+
+## PR #3968 再驗與同版交審
+
+沿用 Codex2 對 `ec9058436ff4e06ff60fb36d3fce3fcbdccdbc8f` 的 A–E。保留 `f22261acc32db32d252d8c3f741a4049b3abccb8`，以一般合併 `59a8efb8b85b440198f5516bbbc2c89ef51f15dc` 同步 dev `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`（含 #3966 回撥綁定）。本輪程式與測試版為 `0ca69c99b493468f6f84cf3bf40d011ec4a2ab9c`。交審候選的完整 SHA 與 CI run 由原任務 progress／handoff 記錄。
+
+### B 的失敗與修正
+
+舊版 `f22261acc` 專項加 `-t 'VA-R06 B revalidates'`，1 項失敗、93 項未選取，退出 1。最初工作樹的 zod 連結失效，修正本工作樹指向既有 pnpm 套件的連結後才計入重現。舊版 [CI 49356070510，attempt 1，job 151899231487](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49356070510/job/151899231487#step:9:1) 第九步為單元測試第 4/4 分片。去識別首錯與本機 `old-repro.log` 一致，`recovery.test.ts:1201` 第二次 prepare 的 operation 應為 `op_book_9af464a6de57`，實得 `op_book_45d6d1d6fa98`。該分片 4819 通過、1 失敗、39 略過，退出 1。
+
+六個一般 prepare 完成各自的地點、訂單、身分、退款或回撥驗證後，交由 `VoiceDomainToolPorts.savePreparedProposal` 儲存。V0147 唯一鍵為 session 與 operation。新工作依 session、工具與 task 配置 operation。恢復時以 `VoiceSessionService.getDialogueSnapshotRestoration` 讀回原 operation，包含舊版鍵。在與 `VoiceConfirmationService` 相同的 session 列鎖內核對權限、工作、動作、目標、intent、確認及收據，並以新世代與當次工具事件產生 proposal。回傳儲存列的實際到期時間。舊提案與尚未受理的舊確認失效，新提案仍須回讀及確認。
+
+| Finding／驗收項                                                                | 原始碼依據與修改位置                                                                                                                                                                                                                         | 舊版重現與修正版結果                                                                                                                                                                                                      | 命令、版本與證據                                                                                                                                                                                               | 未驗項與限制                                                        |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| B，重驗更換 operation，或同一 callId 又取出原 proposal                         | `handlePrepareBooking`、`handlePrepareBookingChange`、`handlePrepareBookingCancellation`、`handlePrepareCustomerCase`、`handlePrepareRefund`、`handlePrepareCallback`，以及 `VoiceBookingRepository.createOrGetTaskIntent`、`createProposal` | `4e427d3f7` 選取 26 項，24 失敗、2 通過。修正 `d40e4b350` 後 26 項全過。六工具共八種 effect，過期後重新準備，新提案仍屬原 intent。第三代沿用同 operation，改人數後重做回讀。                                              | 專項加 `-t 'VA-R06 B'`，`b-more-before.log` 退出 1、`b-more-after.log` 退出 0。每次 92 項未選取。                                                                                                              | 關閉行程內傳輸觸發正式重連。另用 domain 層儲存替身測舊版鍵。        |
+| B／D，跨通話、動作或目標錯置，受理與收據間的競態                               | `savePreparedProposal`、`findSessionById`、`listSessionIntents`、`findActiveSessionConfirmation`、`findOperationReceiptByExecutionRef`、`findReceiptByActionKey`                                                                             | `b2bde746f` 在已受理確認或 pending commit 仍回 ok，32 過、2 失敗。修正 `4ba6ce685` 後 34 過。其他拒絕含不同通話、租約、訂單、effect、漏列、歧義及過期快照。允許獨立新工作。                                               | 同上篩選，`b-edge-before.log` 退出 1、`b-edge-after.log` 退出 0。                                                                                                                                              | 行程內模擬儲存時序，未驗 PostgreSQL 鎖與回滾。                      |
+| B，重送同一事件換 task 或斷線前已有收據                                        | `savePreparedProposal` 的首次 prepare 與重送檢查                                                                                                                                                                                             | `95c53abf4` 新增後 35 過、2 失敗。修正 `0ca69c99b` 後 37 過，碰撞時不留下第二筆 intent，相同事件不延展期限。                                                                                                              | 同上篩選，`replay-before.log` 退出 1、`replay-after.log` 退出 0。                                                                                                                                              | 不發送真實命令。                                                    |
+| A、C、D、E 與 `voice_w7_provider_session_recovery_20261212_offline_regression` | `native-provider-recovery.ts`、`native-voice-route.ts`、原生 main、兩種 adapter、正式 API ports 與原測試目錄                                                                                                                                 | `0ca69c99b` 已保留 PBX 雙訊號、拒絕矛盾 effect、晚到收據保護、空白通話自行寫入快照及失權／掛斷／耗盡回歸。專項 129/129，含專項 20 檔 734/734，均零略過。原 94 與 699 項均包含在內。另跑共用 ports 11 檔 129/129，零略過。 | 上列指令與文末補充指令。單元、API／worker／測試型別、ESLint、Prettier、diff 及 trailers 均退出 0。工作樹 `.local/voice-w7-provider-recovery-20261212/` 下 `repair.results`、`repair-*.log`、`edge-ports.log`。 | 專項與 20 檔有重疊，不相加。無實際 HTTP、資料庫或電信驗證。         |
+| `same_sha_review_ci_dev_merge`                                                 | PR #3968，Codex2                                                                                                                                                                                                                             | 待同一候選的受保護 CI、獨審及 dev 合併。                                                                                                                                                                                  | GitHub bus 依頭版 SHA 收證，需含原失敗分片。                                                                                                                                                                   | F4 真實通話、計費與部署均未執行，真實驗收留給 VCS-INTEGRATION-001。 |
+
+### 共用 ports 與重跑範圍
+
+僅改本分支一般 prepare。對 `0ca69c99b` 用 `git merge-tree --write-tree --name-only HEAD <sha>` 分別核對兩個候選，均退出 0。#3887 `1a34d986cd14f04be8a07c33290b2b7339d7c697` 的換車預查仍有各自的 `refs.createOp` 與 `refs.cancelOp`，沒有把兩個動作併成一般 prepare。#3972 `e1f4d3eb3745400ee197fba9992e03b9e16f6e72` 的 `readbackAddress` 仍優先採用司機看到的地址。證據為 `merge-check-*.log`。這是各別靜態合併檢查，未修改這兩個候選，也未驗證它們合併後的執行結果。
+
+本輪使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。原重跑方式的專項及 20 檔指令保持相同。另跑下列共用 ports 案例。當中 handoff 替身缺少快照讀取方法的警告來自既有單元案例。新增 B 使用正式工具處理與同一份 worker 快照，替代儲存、HTTP、授權輸入、訂單／退款外部服務與 OTP 傳輸。測試未啟動 listener、產品服務、Docker、資料庫或瀏覽器，沒有通話、真 provider 或實測收據。
+
+```bash
+timeout 280s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 \
+ tests/unit/voice-llm-redesign-20261207/{voice-llm-redesign,r02-domain-ports-fixes,f05-f06-f08-f11-fixes,w7-dryrun-replay-precheck}.test.ts \
+ tests/unit/voice-r03-{callback-recipient,history-order-auth}-20261210 \
+ tests/unit/voice-w7-rebook-receipt-20261212 \
+ tests/unit/uv-exec-020.test.ts tests/unit/voice-w7-sip-replay-prep/replay.test.ts \
+ tests/unit/audit-voice-application-regression-20261018/voice-domain-tool-ports.test.ts
+```
