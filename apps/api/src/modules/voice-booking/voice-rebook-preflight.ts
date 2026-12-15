@@ -31,7 +31,7 @@ type Changes = Extract<
 type Booking = Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"];
 
 export const rebookEvent = "booking_replacement_requested";
-export const rebookReadbackVersion = "rebook-v2";
+export const rebookReadbackVersion = "rebook-v3";
 
 // The existing task_ref is the only workflow handle exposed to the model.
 // The server derives it from the authorized order, never from caller text.
@@ -159,16 +159,16 @@ export function originalLuggageCount(order: OwnedOrderRecord) {
 }
 
 export function matchesOriginalRoute(
-  request: VoiceApplicationEventRecord,
+  request: RebookRequest,
   order: OwnedOrderRecord,
   qualification: BookingQualification,
 ) {
-  const fields = request.publicProjection.fields;
-  if (!Array.isArray(fields)) return false;
+  const fields = request.changes;
+  if (!fields) return false;
   return (["pickup", "dropoff"] as const).every((key) => {
     if (
-      fields.includes(key + "_location_ref") ||
-      (key === "pickup" && fields.includes("pickup_point_ref"))
+      fields.has(key + "_location_ref") ||
+      (key === "pickup" && fields.has("pickup_point_ref"))
     )
       return true;
     const from = order[key];
@@ -238,32 +238,32 @@ export function requestProjection(
   scopeId: string,
   scopeVersion: number,
 ) {
-  const baseline = order.bookingRequirements;
-  // An unknown passenger count, time or luggage count cannot match any
-  // concrete offer unless the caller explicitly changed that field.
-  const required = {
-    passenger_count: baseline?.passengerCount ?? null,
-    luggage_count: originalLuggageCount(order),
-    luggage_size: baseline?.luggageSize ?? "standard",
-    required_capabilities: baseline?.requiredCapabilities ?? [],
-    passenger_instructions: order.notes ?? null,
-    ...changes,
-    timing: changes.timing
-      ? normalizedTiming(changes.timing)
-      : originalTiming(order),
-  };
+  // Each append is a patch. Derive its order from the locked event sequence,
+  // not from a read before appendApplicationEvent takes the session lock.
+  const hashes = Object.fromEntries(
+    Object.entries(changes)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [
+        key,
+        computePayloadHash(
+          key === "timing" && changes.timing
+            ? normalizedTiming(changes.timing)
+            : value,
+        ),
+      ]),
+  );
   return {
     booking_ref: order.orderId,
     original_hash: originalConditions(order),
-    fields: Object.keys(required),
-    changes_hash: computePayloadHash(required),
+    field_hashes: hashes,
+    changes_hash: computePayloadHash(hashes),
     scope_hash: computePayloadHash({ callId, lease, scopeId, scopeVersion }),
     expires_at: new Date(Date.now() + 180_000).toISOString(),
   };
 }
 
 export function matchesRequest(
-  event: VoiceApplicationEventRecord,
+  event: RebookRequest,
   args: Booking,
   order: OwnedOrderRecord,
   callId: string,
@@ -272,6 +272,15 @@ export function matchesRequest(
   scopeVersion: number,
 ) {
   const p = event.publicProjection;
+  const baseline = order.bookingRequirements;
+  const original: Record<string, unknown> = {
+    passenger_count: baseline?.passengerCount ?? null,
+    luggage_count: originalLuggageCount(order),
+    luggage_size: baseline?.luggageSize ?? "standard",
+    required_capabilities: baseline?.requiredCapabilities ?? [],
+    passenger_instructions: order.notes ?? null,
+    timing: originalTiming(order),
+  };
   const offered: Record<string, unknown> = {
     luggage_count: 0,
     luggage_size: "standard",
@@ -289,18 +298,52 @@ export function matchesRequest(
     p.scope_hash ===
       computePayloadHash({ callId, lease, scopeId, scopeVersion }) &&
     Date.parse(String(p.expires_at)) > Date.now() &&
-    Array.isArray(p.fields) &&
-    p.changes_hash ===
-      computePayloadHash(
-        Object.fromEntries(p.fields.map((key) => [key, offered[key]])),
-      )
+    event.changes !== null &&
+    Object.entries(original).every(
+      ([key, value]) =>
+        event.changes?.has(key) ||
+        computePayloadHash(offered[key]) === computePayloadHash(value),
+    ) &&
+    [...event.changes].every(
+      ([key, hash]) => computePayloadHash(offered[key]) === hash,
+    )
   );
 }
 
 const preflightEvent = "booking_replacement_preflight";
 export type RebookRequest = VoiceApplicationEventRecord & {
   attemptRef: string | null;
+  changes: ReadonlyMap<string, string> | null;
 };
+
+// Newest explicit value wins, including zero or an empty array. A legacy
+// whole-request digest cannot prove which earlier fields were corrected.
+function requestedChanges(
+  request: VoiceApplicationEventRecord,
+  newestFirst: VoiceApplicationEventRecord[],
+) {
+  const changes = new Map<string, string>();
+  for (const event of newestFirst) {
+    if (event.taskRef !== request.taskRef) continue;
+    const p = event.publicProjection;
+    const hashes = p.field_hashes;
+    if (
+      p.booking_ref !== request.publicProjection.booking_ref ||
+      p.original_hash !== request.publicProjection.original_hash ||
+      p.scope_hash !== request.publicProjection.scope_hash ||
+      !hashes ||
+      typeof hashes !== "object" ||
+      Array.isArray(hashes) ||
+      p.changes_hash !== computePayloadHash(hashes)
+    )
+      return null;
+    for (const [key, hash] of Object.entries(hashes)) {
+      if (typeof hash !== "string") return null;
+      if (!changes.has(key)) changes.set(key, hash);
+    }
+  }
+  return changes;
+}
 
 export async function latestRequest(
   repo: VoiceBookingRepository,
@@ -326,7 +369,11 @@ export async function latestRequest(
       event.taskRef === request.taskRef &&
       event.causationRef === request.eventRef,
   );
-  return { ...request, attemptRef: attempt?.eventRef ?? null };
+  return {
+    ...request,
+    changes: requestedChanges(request, requests),
+    attemptRef: attempt?.eventRef ?? null,
+  };
 }
 
 // Publish the attempt before looking up locations or products. Even a failed
@@ -513,6 +560,7 @@ export function isRebook(p: VoiceProposalRecord) {
       isReplacementTask(p.taskRef)) ||
     p.payload?.rebook !== undefined ||
     p.readbackVersion === "rebook-v1" ||
+    p.readbackVersion === "rebook-v2" ||
     p.readbackVersion === rebookReadbackVersion ||
     p.proposalRef.startsWith("prop_new_rebook_") ||
     p.proposalRef.startsWith("prop_cancel_rebook_")
@@ -534,7 +582,7 @@ export async function verifiedBinding(
 ): Promise<RebookBinding | null> {
   const b = p.payload?.rebook as RebookBinding | undefined;
   const isCreate = p.effect === "create_booking";
-  if (!request.attemptRef) return null;
+  if (!request.attemptRef || !request.changes) return null;
   const refs = rebookRefs(request.attemptRef);
   if (
     !b ||
