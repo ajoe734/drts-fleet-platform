@@ -130,6 +130,7 @@ function observations() {
     recovery: {
       ...scope,
       type: "receipt_reconciled",
+      triggerId: "accepted",
       atMs: 69,
       booking: structuredClone(closed),
       commands: [
@@ -594,4 +595,176 @@ test("all seven resource counts must be observed zero after recovery and before 
   assert.equal(hangup(data, 80).reason, "cleanup_timeout");
   delete data.cleanup;
   assert.equal(hangup(data, 80).cleanup, "timeout");
+});
+
+function activeCall(kind, on, fault, recovery) {
+  const event = { ...accepted, type: on };
+  const [trigger] = scheduleFaults({ ...plan, faults: [kind] }, [event], 72);
+  const data = observations();
+  delete data.closed;
+  delete data.replay;
+  Object.assign(data.fault, fault);
+  Object.assign(
+    data.recovery,
+    { booking: structuredClone(data.before.booking) },
+    recovery,
+  );
+  return { data, check: () => assessRecovery(trigger, data, 72, readback) };
+}
+
+for (const [kind, on, fault] of [
+  [
+    "barge_in",
+    "assistant_audio_started",
+    { type: "barge_in", assistantPlaying: true, outputCleared: true },
+  ],
+  ["echo", "assistant_audio_started", { type: "echo_observed" }],
+  ["rtp_loss", "rtp_frame", { type: "packet_loss", lostPacketCount: 3 }],
+  ["rtp_jitter", "rtp_frame", { type: "packet_jitter", jitterMs: 1.25 }],
+  [
+    "rtp_reorder",
+    "rtp_frame",
+    { type: "packet_reorder", reorderedPacketCount: 2 },
+  ],
+]) {
+  test(
+    kind +
+      " requires its own observed fault and non-echo audio received afterwards",
+    () => {
+      const { data, check } = activeCall(kind, on, fault, {
+        type: "audio_resumed",
+        receivedFrameCount: 4,
+        echoAssessment: "checked_non_echo",
+      });
+      assert.equal(check().ok, true);
+      data.recovery.echoAssessment = "echo";
+      assert.equal(check().firstFailedStage, "recovery");
+      data.recovery.echoAssessment = "checked_non_echo";
+      data.recovery.receivedFrameCount = 0;
+      data.recovery.filledFrameCount = 5;
+      assert.equal(check().firstFailedStage, "recovery");
+      for (const key of Object.keys(fault)) {
+        data.fault[key] = 0;
+        assert.equal(check().firstFailedStage, "fault");
+        data.fault[key] = fault[key];
+      }
+    },
+  );
+}
+
+test("provider reconnect needs the next generation, matching restored snapshot and rejected stale confirmation", () => {
+  const snapshot = {
+    sessionIdHash: scope.sessionIdHash,
+    generation: 4,
+    operationRef: "operation",
+    orderId: "order",
+    receiptId: "receipt",
+  };
+  const staleConfirmation = {
+    ...scope,
+    atMs: 60,
+    outcome: "rejected",
+    reason: "stale_generation",
+  };
+  const { data, check } = activeCall(
+    "provider_disconnect",
+    "receipt_committed",
+    { type: "provider_disconnected" },
+    { type: "session_restored", generation: 4, snapshot, staleConfirmation },
+  );
+  assert.equal(check().ok, true);
+  const good = data.recovery;
+  for (const change of [
+    { type: "session_ready" },
+    { generation: 3 },
+    { generation: 5 },
+    { snapshot: undefined },
+    { snapshot: { ...snapshot, sessionIdHash: "other" } },
+    { snapshot: { ...snapshot, generation: 3 } },
+    { snapshot: { ...snapshot, operationRef: "other" } },
+    { snapshot: { ...snapshot, receiptId: "new" } },
+    { snapshot: { ...snapshot, orderId: "new" } },
+    { staleConfirmation: undefined },
+    { staleConfirmation: { ...staleConfirmation, generation: 4 } },
+    { staleConfirmation: { ...staleConfirmation, outcome: "accepted" } },
+    { staleConfirmation: { ...staleConfirmation, atMs: 20 } },
+  ]) {
+    data.recovery = { ...good, ...change };
+    assert.equal(check().firstFailedStage, "recovery");
+  }
+});
+
+test("timeout after commit needs the original operation status and a single durable result", () => {
+  const { data, check } = activeCall(
+    "api_timeout",
+    "receipt_committed",
+    { type: "api_timeout" },
+    {
+      type: "operation_reconciled",
+      lookup: "get_operation_status",
+      operationRef: "operation",
+    },
+  );
+  assert.equal(check().ok, true);
+  const good = data.recovery;
+  for (const change of [
+    { lookup: "create_owned_order" },
+    { operationRef: "new" },
+    { booking: null },
+    { durableCommitCount: 2 },
+    { booking: { ...good.booking, receiptId: "other" } },
+    { booking: { ...good.booking, orderId: "other" } },
+    { booking: { ...good.booking, dispatchWorkId: "another" } },
+  ]) {
+    data.recovery = { ...good, ...change };
+    assert.equal(check().ok, false);
+  }
+});
+
+test("worker recovery requires a replacement worker and retains the original booking", () => {
+  const { data, check } = activeCall(
+    "worker_restart",
+    "operation_accepted",
+    { type: "worker_stopped", workerIdHash: "original" },
+    { type: "worker_ready", workerIdHash: "replacement" },
+  );
+  assert.equal(check().ok, true);
+  data.recovery.workerIdHash = "original";
+  assert.equal(check().firstFailedStage, "recovery");
+  data.recovery.workerIdHash = "replacement";
+  data.recovery.booking.orderVersion++;
+  assert.equal(check().ok, true);
+  data.recovery.booking.receiptVersion++;
+  assert.equal(check().reason, "receipt_mismatch");
+});
+
+test("repeated evaluation never mutates observations or leaks business IDs", () => {
+  const data = observations();
+  const original = structuredClone(data);
+  assert.deepEqual(hangup(data), {
+    ok: true,
+    lastSuccessfulStage: "cleanup",
+    firstFailedStage: null,
+    failureCategory: null,
+    reason: null,
+    recoveryMs: 49,
+    cleanup: "clean",
+  });
+  assert.deepEqual(hangup(data), hangup(original));
+  assert.deepEqual(data, original);
+  data.recovery.booking.orderId = "private-business-id";
+  assert.doesNotMatch(JSON.stringify(hangup(data)), /private-business-id/u);
+});
+
+test("a different trigger in the same call cannot supply the recovery checkpoint", () => {
+  const data = observations();
+  data.recovery.triggerId = "other-event";
+  assert.equal(hangup(data).ok, false);
+});
+
+test("two equally incomplete closure observations do not prove durable cleanup", () => {
+  const data = observations();
+  delete data.closed.booking.hangup.sessionVersion;
+  delete data.recovery.booking.hangup.sessionVersion;
+  assert.equal(hangup(data).ok, false);
 });
