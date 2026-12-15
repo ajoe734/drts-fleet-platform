@@ -355,6 +355,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     );
     const started = Date.now();
     media.on("message", (msg) => {
+      if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
       if (msg.trace) trace.push(msg);
       if (msg.socket)
         report.connections = Math.max(report.connections, msg.socket);
@@ -417,7 +418,9 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     }
     report.tools = collector.events;
     report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
-    report.collector_errors = collector.failures.length;
+    report.collector_errors =
+      collector.failures.length +
+      Number(!!report.diagnostics.tool_trace_incomplete);
     report.api_sha_match =
       proxy?.getShaStatus().last_observed_api_sha === report.candidate_sha &&
       !proxy?.getShaStatus().sha_mismatch_detected;

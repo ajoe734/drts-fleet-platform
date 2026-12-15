@@ -1,3 +1,7 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
 import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
 import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
@@ -7,10 +11,6 @@ import contracts from "../../../../../packages/contracts/src/voice-agent-tools.t
 import { setImmediate as drain } from "node:timers/promises";
 
 import { observeVertex, providerDiagnostics } from "./provider-trace.mjs";
-import test from "node:test";
-import assert from "node:assert/strict";
-import { once } from "node:events";
-import { PassThrough } from "node:stream";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
   profile,
@@ -951,12 +951,12 @@ const wireCases = [
   ["same ID corrected", locationCall("first", complete), true, null, 0],
   [
     "new ID corrected",
-    locationCall("fresh", complete),
+    locationCall("f".repeat(153), complete),
     true,
     "CAPABILITY_UNAVAILABLE",
     1,
   ],
-  ["duplicate invalid", locationCall("fresh", missing), false, null, 0],
+  ["duplicate invalid", locationCall("f".repeat(153), missing), false, null, 0],
   [
     "args omitted",
     { id: "omitted", name: "list_bookings" },
@@ -1013,19 +1013,19 @@ const wireCases = [
   ],
 ];
 
-function diagnostics() {
+function diagnostics(contract = contracts) {
   const messages = [];
   return {
     messages,
     wrap: (Socket) =>
       observeVertex(Socket, {
         endpoint,
-        contracts,
+        contracts: contract,
         publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
         stop: () => messages.push({ stop: true }),
       }),
     rows(api = []) {
-      assert.ok(!messages.some((msg) => msg.stop));
+      assert.ok(!messages.some((msg) => msg.stop || msg.traceError));
       const rows = providerDiagnostics(
         messages.filter((msg) => msg.trace),
         api,
@@ -1089,6 +1089,7 @@ test("Gemini schema, actual sends and API ingress are separate observations", as
   assert.deepEqual(rows[0].issues, [
     { code: "invalid_type", path: ["args", "description"] },
   ]);
+  assert.equal(rows[2].id_shape, "valid");
   assert.equal(rows[4].args_shape, "omitted");
   assert.equal(rows[5].args_shape, "null");
   assert.deepEqual(rows[6].issues, [
@@ -1182,7 +1183,12 @@ test("Blob decoding orders observation only and never stalls another Vertex sock
   const second = JSON.stringify({
     serverContent: {
       turnComplete: true,
-      modelTurn: { parts: [{ text: privateMarker }] },
+      modelTurn: {
+        parts: [
+          { text: privateMarker },
+          { inlineData: { data: privateMarker } },
+        ],
+      },
     },
   });
   const raw = [];
@@ -1267,4 +1273,28 @@ test("Gemini unconsumed malformed envelopes cannot take a later reply or API obs
       [4, "none", "not_observed"],
     ],
   );
+});
+
+test("Vertex projection failure preserves delivery and metering, unreadable usage stops", async (t) => {
+  const trace = diagnostics({
+    ...contracts,
+    get voiceAgentToolCallSchema() {
+      throw Error(privateMarker);
+    },
+  });
+  const { normal, report } = localVertex(t, trace.wrap);
+  normal.calls(locationCall(privateMarker, complete));
+  normal.frame({
+    usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+  });
+  await drain();
+  assert.equal(report.api.length, 1);
+  assert.equal(normal.replies().length, 1);
+  assert.equal(trace.messages.filter((msg) => msg.traceError).length, 1);
+  assert.ok(trace.messages.some((msg) => msg.usage?.micros === 540));
+  assert.ok(!trace.messages.some((msg) => msg.stop));
+  assert.ok(!JSON.stringify(trace.messages).includes(privateMarker));
+  normal.frame({ usageMetadata: {} });
+  await drain();
+  assert.equal(trace.messages.at(-1).stop, true);
 });

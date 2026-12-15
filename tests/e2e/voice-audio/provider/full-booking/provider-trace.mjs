@@ -40,6 +40,7 @@ function projectCall(call, contracts) {
                   : "unknown_key",
               ),
       }));
+  // The route caps the generation-prefixed ID at 155 characters.
   const valid = typeof id === "string" && !!id && id === id.trim();
   return {
     tool,
@@ -61,7 +62,11 @@ function projectCall(call, contracts) {
         (typeof args[key] === "string" && !args[key].trim()) ||
         (Array.isArray(args[key]) && !args[key].length),
     })),
-    id_shape: !valid ? "invalid" : id.length + 2 > 155 ? "too_long" : "valid",
+    id_shape: !valid
+      ? "invalid"
+      : `1:${id}`.length > 155
+        ? "too_long"
+        : "valid",
     accepted: parsed.success,
     issues,
   };
@@ -89,30 +94,43 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
       let queue = Promise.resolve();
       let role = "unknown";
       let watchModel = false;
+      let incomplete = false;
       const enqueue = (fn) => {
-        queue = queue.then(fn).catch(stop);
+        queue = queue.then(fn).catch(() => {
+          // Projection failure invalidates the trace, not the transport.
+          // Keep metering all later frames on this socket.
+          if (!incomplete) publish({ socket, traceError: true });
+          incomplete = true;
+        });
       };
       const trace = (seq, event) =>
         publish({ socket, trace: { seq, ...event } });
       this.addEventListener("message", ({ data }) => {
         const seq = ++sequence;
         enqueue(async () => {
-          const frame = JSON.parse(
-            typeof data === "string"
-              ? data
-              : data instanceof Blob
-                ? await data.text()
-                : Buffer.from(data).toString("utf8"),
-          );
-          if (frame.setupComplete) publish({ socket, ready: true });
-          if (frame.usageMetadata) {
-            const usage = usageSample(frame.usageMetadata);
-            spend += usage.micros;
-            publish({ socket, usage });
-            if (spend >= stopMicros) stop();
+          let frame;
+          try {
+            frame = JSON.parse(
+              typeof data === "string"
+                ? data
+                : data instanceof Blob
+                  ? await data.text()
+                  : Buffer.from(data).toString("utf8"),
+            );
+            if (frame.setupComplete) publish({ socket, ready: true });
+            if (frame.usageMetadata) {
+              const usage = usageSample(frame.usageMetadata);
+              spend += usage.micros;
+              publish({ socket, usage });
+              if (spend >= stopMicros) return stop();
+            }
+          } catch {
+            // As before, unreadable inbound usage must stop billing.
+            return stop();
           }
           if (frame.serverContent?.turnComplete)
             publish({ socket, complete: true });
+          if (incomplete) return;
           const calls = frame.toolCall?.functionCalls;
           if (Array.isArray(calls) && calls.length) {
             watchModel = true;
@@ -149,6 +167,7 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
           return;
         const seq = sequence;
         enqueue(() => {
+          if (incomplete) return;
           const frame = JSON.parse(data);
           if (frame.setup) {
             const declarations = frame.setup.tools?.[0]?.functionDeclarations;
@@ -179,7 +198,9 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
       };
       this.addEventListener("close", () => {
         const seq = sequence;
-        enqueue(() => trace(seq, { closed: true }));
+        enqueue(() => {
+          if (!incomplete) trace(seq, { closed: true });
+        });
       });
     }
     send(data) {
@@ -210,9 +231,11 @@ export function providerDiagnostics(events, api) {
           ? "stopped"
           : trace.model
             ? "model_turn"
-            : calls.some((c) => c.detail.tool === row.tool)
-              ? "retry"
-              : "other_tool";
+            : row.tool === "unknown"
+              ? "unknown"
+              : calls.some((c) => c.detail.tool === row.tool)
+                ? "retry"
+                : "other_tool";
       }
       state.pending = [];
     }
