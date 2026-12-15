@@ -2021,3 +2021,210 @@ describe("Codex review of 10829b270", () => {
     },
   );
 });
+
+// Start with a real same-call creation and the domain's actual dispatch
+// projection. No grant, scope, contact, product or order ID is added to it.
+async function dispatchedVoiceTaxi(assigned = true) {
+  const h = fixture();
+  h.access.active = false;
+  h.offerReservation();
+  h.updateMatrix((row) => {
+    if (row.licenseType === "multi_purpose_taxi") {
+      row.supportedProducts = row.supportedProducts.filter(
+        (code) => code !== "taxi_realtime",
+      );
+    }
+  });
+  const { insertVoiceOrder } = attachOrderWriter(h);
+  const first = await h.preview(undefined, {
+    passenger_count: 1,
+    luggage_count: 1,
+  });
+  const ref = String(first.data.proposal_ref);
+  await h.arm(ref);
+  const created = await gatewayConfirm(h, ref, ["utt_call-session_2"]);
+  expect(created.data.receipt_status).toBe("succeeded");
+  const original = insertVoiceOrder.mock.calls[0]![1];
+  expect(original).toMatchObject({
+    orderId: created.data.booking_ref,
+    tenantId: null,
+    serviceProductCode: "taxi_realtime",
+    bookingRequirements: { passengerCount: 1, luggageCount: 1 },
+  });
+  const authorization = new VoiceBookingAuthorizationService(h.repo);
+  const authorized = await authorization.listAuthorizedOrderIds(
+    h.session.voiceSessionId,
+    h.scope.scopeId,
+  );
+  expect(authorized).toEqual([original.orderId]);
+  h.authorized.splice(0, h.authorized.length, ...authorized);
+  const dispatch: OwnedMobilityService = Object.assign(
+    Object.create(OwnedMobilityService.prototype),
+    {
+      forwarderSourceMap: new Map(),
+      dispatchAttempts: [],
+      listComplianceGatesForOrder: () => [],
+      resolveDispatchQueueState: () => ({}),
+    },
+  );
+  const bundle = await dispatch["buildDispatchAssignmentBundle"](
+    {
+      dispatchJobId: "job",
+      orderId: original.orderId,
+      mode: "auto",
+      status: "matching",
+      latestEtaMinutes: null,
+      createdAt: original.createdAt,
+      updatedAt: original.updatedAt,
+    },
+    original,
+    "taxi",
+    "driver",
+  );
+  expect(bundle.task.bookingRequirements).toEqual(original.bookingRequirements);
+  for (const key of Object.keys(h.order)) Reflect.deleteProperty(h.order, key);
+  Object.assign(h.order, assigned ? bundle.order : original);
+  const timing = {
+    mode: "scheduled",
+    pickup_at: new Date(Date.now() + 7200000).toISOString(),
+    time_zone: "Asia/Taipei",
+  };
+  const preview = (task: unknown, luggage_count = 3) =>
+    h.preview(task, {
+      timing,
+      passenger_count: 1,
+      luggage_count,
+      product_preference: "taxi_reservation",
+    });
+  return { h, original, bundle, insertVoiceOrder, timing, preview };
+}
+
+describe("10829b270 same-call source", () => {
+  it.each([
+    "replace",
+    "lost assignment",
+    "changed assignment",
+    "original now fits",
+    "target reduced",
+    "without hint",
+  ])("checks the assigned vehicle and both products (%s)", async (mode) => {
+    const { h, original, bundle, insertVoiceOrder, timing, preview } =
+      await dispatchedVoiceTaxi();
+    const assigned = {
+      assignment:bundle.assignment,task:bundle.task,dispatchJobs:[bundle.dispatchJob],
+    };
+    const writer=cancellationWriter(h,async()=>{},assigned);
+    const booking_ref = original.orderId;
+    const current = await h.run("get_booking", { booking_ref });
+    expect(current.outcome).toBe("ok");
+    const change = await h.run("prepare_booking_change", {
+      booking_ref,
+      ...(mode === "without hint"
+        ? {}
+        : { task_ref: current.data.replacement_task_ref }),
+      changes: { timing, luggage_count: 3 },
+    });
+    expect(change.data.requires_rebooking).toBe(true);
+    const task = change.data.task_ref;
+    const replacement = await preview(task);
+    expect(replacement.outcome).toBe("ok");
+    const cancel = await h.cancellation(task, booking_ref);
+    expect(cancel.outcome).toBe("ok");
+    expect(cancel.data.operation_ref).not.toBe(replacement.data.operation_ref);
+    const oldRef = String(cancel.data.proposal_ref);
+    const newRef = String(replacement.data.proposal_ref);
+    expect(h.proposals.get(oldRef)!.authoritativeReadback).toContain(
+      "行李 3 件",
+    );
+    await h.arm(oldRef, ["utt_call-session_2"]);
+    if (mode === "lost assignment") Object.assign(assigned, {assignment:null, task:null});
+    if (mode === "changed assignment") {
+      assigned.assignment.assignmentId="different";
+      assigned.task.assignmentId="different";
+    }
+    if (mode === "original now fits" || mode === "target reduced") {
+      h.updateMatrix((row) => {
+        if (mode === "original now fits" && row.licenseType === "taxi")
+          row.luggageCapacity = 3;
+        if (
+          mode === "target reduced" &&
+          row.licenseType === "multi_purpose_taxi"
+        )
+          row.luggageCapacity = 2;
+      });
+    }
+    const cancelled = await gatewayConfirm(h, oldRef, ["utt_call-session_3"]);
+    if (mode !== "replace" && mode !== "without hint") {
+      expect(cancelled.outcome).toBe("rejected");
+      expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
+      expect(h.order.status).toBe("assigned");
+      expect(writer.releaseDispatchResourceReservations).not.toHaveBeenCalled();
+      return;
+    }
+    expect(cancelled.data.status).toBe("cancelled");
+    expect(writer.persistOrderWorkflow.mock.calls[0]?.[1]).toMatchObject({
+      driverTasks: [{ taskId: bundle.task.taskId, status: "cancelled" }],
+      dispatchAssignments: [
+        { assignmentId: bundle.assignment.assignmentId, status: "cancelled" },
+      ],
+    });
+    expect(writer.releaseDispatchResourceReservations).toHaveBeenCalledOnce();
+    expect(insertVoiceOrder).toHaveBeenCalledOnce();
+    await h.arm(newRef, ["utt_call-session_3"]);
+    const result = await gatewayConfirm(h, newRef, ["utt_call-session_4"]);
+    expect(result.data.receipt_status).toBe("succeeded");
+    const second = insertVoiceOrder.mock.calls[1]![1];
+    expect(second).toMatchObject({
+      orderId: result.data.booking_ref,
+      passenger: original.passenger,
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: timing.pickup_at,
+      bookingRequirements: { luggageCount: 3 },
+    });
+    expect(second.orderId).not.toBe(booking_ref);
+    for (const [operation_ref, id] of [
+      [cancel.data.operation_ref, booking_ref],
+      [replacement.data.operation_ref, second.orderId],
+    ]) {
+      expect(
+        (await h.run("get_operation_status", { operation_ref })).data,
+      ).toMatchObject({ status: "succeeded", resource_ref: id });
+    }
+  });
+  it.each(["unassigned", "timing only", "fits original"])(
+    "does not count an ordinary change as replacement (%s)",
+    async (mode) => {
+      const { h, original, timing, preview } = await dispatchedVoiceTaxi(
+        mode !== "unassigned",
+      );
+      const booking_ref = original.orderId;
+      const luggage_count =
+        mode === "timing only" ? 1 : mode === "fits original" ? 2 : 3;
+      const changes = {
+        timing,
+        ...(mode === "timing only" ? {} : { luggage_count }),
+      };
+      if (mode === "unassigned") {
+        const edit = await h.run("prepare_booking_change", {
+          booking_ref,
+          changes,
+        });
+        expect(edit.data.effect).toBe("change_booking");
+      }
+      const current = await h.run("get_booking", { booking_ref });
+      const change = await h.run("prepare_booking_change", {
+        booking_ref,
+        task_ref: current.data.replacement_task_ref,
+        changes,
+      });
+      expect(
+        (await preview(change.data.task_ref, luggage_count)).outcome,
+      ).not.toBe("ok");
+      expect(
+        (await h.cancellation(change.data.task_ref, booking_ref)).data
+          .proposal_ref,
+      ).toBeUndefined();
+      expect(h.cancel).not.toHaveBeenCalled();
+    },
+  );
+});
