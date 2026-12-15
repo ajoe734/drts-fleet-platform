@@ -10,7 +10,7 @@ import {
   profile,
   stopMicros,
 } from "./policy.mjs";
-import { corpus } from "./media.mjs";
+import { corpus } from "./caller.mjs";
 import { exercise } from "./runtime.mjs";
 
 const env = process.env;
@@ -45,7 +45,7 @@ async function main() {
   summary.run_micros = 0;
   summary.cumulative_micros = summary.prior_micros;
   summary.stage = "synthesis";
-  const clips = await corpus();
+  const clips = await corpus(summary);
   summary.stage = "calls";
   for (const scenario of cases) {
     const report = {

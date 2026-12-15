@@ -3,15 +3,10 @@ import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { fileURLToPath } from "node:url";
 import {
-  synthesizeSpeechToUlawFrames,
   computeUlawRms,
   encodeWavPcm16,
   ulawToPcm16Le,
-  decodeWavPcm16,
-  packetizeUlaw20ms,
-  pcm16LeToUlaw,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import {
   buildSipInvite,
@@ -22,28 +17,53 @@ import {
   encodeRtpPacket,
   decodeRtpPacket,
 } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
-import { phrases } from "./policy.mjs";
 
 const host = "127.0.0.1";
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 const wav = (bytes) => encodeWavPcm16(ulawToPcm16Le(bytes));
 
-// The isolated image has espeak-ng and ffmpeg only. No Edge executable,
-// Cloud TTS token, PSTN address or stored audio.
-async function speak(text) {
-  const audio = await synthesizeSpeechToUlawFrames({ text });
-  if (audio.synthesizer !== "espeak-ng" || audio.rms < 0.01)
-    throw Error("synthesis");
-  return wav(audio.ulawBytes);
+// The worker's authoritative readback retains its dedicated local renderer.
+// It has no access to caller clips and is never a caller synthesis fallback.
+function render(program, args, input) {
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(Error("readback_synthesis"));
+    const child = execFile(
+      program,
+      args,
+      { timeout: 10000, encoding: "buffer", maxBuffer: 8 * 1024 * 1024 },
+      (error, bytes) => (error ? fail() : resolve(bytes)),
+    );
+    child.stdin.on("error", fail);
+    child.stdin.end(input);
+  });
 }
 
-export async function corpus() {
-  const clips = new Map();
-  for (const [branch, text] of Object.entries(phrases)) {
-    const { pcm16Bytes } = decodeWavPcm16(await speak(text));
-    clips.set(branch, packetizeUlaw20ms(pcm16LeToUlaw(pcm16Bytes)));
-  }
-  return clips;
+export async function renderReadback(text) {
+  const pcm = await render(
+    "espeak-ng",
+    ["-v", "cmn", "-s", "155", "-a", "95", "--stdin", "--stdout"],
+    text,
+  );
+  const bytes = await render(
+    "ffmpeg",
+    [
+      "-loglevel",
+      "error",
+      "-i",
+      "-",
+      "-ar",
+      "8000",
+      "-ac",
+      "1",
+      "-f",
+      "mulaw",
+      "-",
+    ],
+    pcm,
+  );
+  if (bytes.length < 320 || computeUlawRms(bytes) < 0.01)
+    throw Error("readback_synthesis");
+  return wav(bytes);
 }
 
 // Gemini does not provide a programmatic duplex readback. Render only the
@@ -58,7 +78,7 @@ export async function readbackSpeech(onWav) {
         input: { text },
       } = JSON.parse(Buffer.concat(chunks));
       if (typeof text !== "string" || !text || text.length > 500) throw Error();
-      const bytes = await speak(text);
+      const bytes = await renderReadback(text);
       onWav(bytes);
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ audioContent: bytes.toString("base64") }));
@@ -72,23 +92,6 @@ export async function readbackSpeech(onWav) {
     endpoint: `http://${host}:${server.address().port}/synthesize`,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
-}
-
-// Decode only completed model turns, from actual PCMU received by this UA.
-export function recognize(bytes, signal) {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      "/opt/asr/bin/python",
-      [fileURLToPath(new URL("listen.py", import.meta.url))],
-      { timeout: 12000, signal, maxBuffer: 32768 },
-      (error, stdout) => {
-        if (error) reject(Error("recognition"));
-        else resolve(stdout.trim());
-      },
-    );
-    child.stdin.on("error", () => reject(Error("recognition")));
-    child.stdin.end(ulawToPcm16Le(bytes));
-  });
 }
 
 export function capture() {

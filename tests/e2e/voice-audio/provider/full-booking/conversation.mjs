@@ -3,7 +3,7 @@ import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget
 import db from "./database.ts";
 const { readSlot, offered, publicState } = db;
 import { nextTurn } from "./policy.mjs";
-import { recognize } from "./media.mjs";
+import { recognize } from "./caller.mjs";
 
 // Back off only while the condition is false. The RTP clock, provider
 // notifications and the API background work loop are all independent.
