@@ -12,7 +12,9 @@
  * being reported back to the owner card (VCS-TELEPHONY-001). It does not
  * replace, and is not itself, telephony acceptance evidence.
  */
-import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 // ---------------------------------------------------------------------------
 // evidence-record.schema.json mirror types
@@ -139,6 +141,7 @@ export interface LedgerRecord {
   case_id: string;
   status: EvidenceStatus;
   candidate_sha: string | null;
+  required_evidence_levels?: EvidenceLevel[];
   [key: string]: unknown;
 }
 
@@ -241,6 +244,25 @@ function violation(
   return { case_id, code, message };
 }
 
+/** Counts occurrences of each case_id in `ids` and reports which of
+ * `expected` are absent (count 0) and which are duplicated (count > 1).
+ * Must run *before* any Map/Set is built from the same array -- a Set
+ * silently dedups, and a Map silently drops all but the last entry for a
+ * repeated key, both of which can mask a missing case behind a duplicate of
+ * another case without ever changing the array's raw length. */
+function detectMissingAndDuplicates(
+  ids: string[],
+  expected: readonly string[],
+): { missing: string[]; duplicates: Array<{ id: string; count: number }> } {
+  const counts = new Map<string, number>();
+  for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+  const missing = expected.filter((id) => !counts.has(id));
+  const duplicates = [...counts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([id, count]) => ({ id, count }));
+  return { missing, duplicates };
+}
+
 // ---------------------------------------------------------------------------
 // Read-only fixture loaders
 // ---------------------------------------------------------------------------
@@ -255,6 +277,10 @@ const DEFAULT_LEDGER_PATH = new URL(
 );
 const DEFAULT_CASE_MATRIX_PATH = new URL(
   "../../integration/voice-customer-service/w7-handoff-recovery/case-matrix.json",
+  import.meta.url,
+);
+const DEFAULT_EVIDENCE_SCHEMA_PATH = new URL(
+  "../../fixtures/voice-customer-service/evidence-record.schema.json",
   import.meta.url,
 );
 
@@ -290,6 +316,10 @@ export function selectTelephonyCases(cases86: Cases86File): Cases86Case[] {
     foundIds.length === expectedIds.length &&
     foundIds.every((id, i) => id === expectedIds[i]);
   if (!sameSet) {
+    const { missing, duplicates } = detectMissingAndDuplicates(
+      byOwner.map((c) => c.case_id),
+      EXPECTED_TELEPHONY_CASE_IDS,
+    );
     throw new ReconcileError(
       "cases-86.json VCS-TELEPHONY-001 owner set no longer matches the frozen 13-case denominator",
       [
@@ -297,6 +327,12 @@ export function selectTelephonyCases(cases86: Cases86File): Cases86Case[] {
           null,
           "DENOMINATOR_MISMATCH",
           `expected ${JSON.stringify(expectedIds)}, found ${JSON.stringify(foundIds)}`,
+        ),
+        ...missing.map((id) =>
+          violation(id, "MISSING_CASE", `${id} absent from cases-86.json VCS-TELEPHONY-001 owner set`),
+        ),
+        ...duplicates.map(({ id, count }) =>
+          violation(id, "DUPLICATE_CASE", `${id} appears ${count} times in cases-86.json VCS-TELEPHONY-001 owner set`),
         ),
       ],
     );
@@ -310,14 +346,25 @@ export function selectTelephonyLedgerRecords(
 ): LedgerRecord[] {
   const bySet = new Set<string>(EXPECTED_TELEPHONY_CASE_IDS);
   const records = ledger.records.filter((r) => bySet.has(r.case_id));
-  if (records.length !== EXPECTED_TELEPHONY_CASE_IDS.length) {
-    const seen = new Set(records.map((r) => r.case_id));
-    const missing = EXPECTED_TELEPHONY_CASE_IDS.filter((id) => !seen.has(id));
+  const { missing, duplicates } = detectMissingAndDuplicates(
+    records.map((r) => r.case_id),
+    EXPECTED_TELEPHONY_CASE_IDS,
+  );
+  if (missing.length > 0 || duplicates.length > 0) {
     throw new ReconcileError(
-      "initial-evidence-ledger.json is missing telephony cases",
-      missing.map((id) =>
-        violation(id, "MISSING_LEDGER_RECORD", `${id} absent from initial ledger`),
-      ),
+      "initial-evidence-ledger.json has missing or duplicate telephony cases",
+      [
+        ...missing.map((id) =>
+          violation(id, "MISSING_LEDGER_RECORD", `${id} absent from initial ledger`),
+        ),
+        ...duplicates.map(({ id, count }) =>
+          violation(
+            id,
+            "DUPLICATE_LEDGER_RECORD",
+            `${id} appears ${count} times in initial ledger`,
+          ),
+        ),
+      ],
     );
   }
   const byId = new Map(records.map((r) => [r.case_id, r]));
@@ -325,10 +372,15 @@ export function selectTelephonyLedgerRecords(
 }
 
 /** Acceptance item 1: all 13 cases must start `not_run` with a null
- * candidate_sha, and the ledger-wide pass count must be zero. */
+ * candidate_sha, the ledger-wide pass count must be zero, and (when
+ * `telephonyCases` is supplied) each ledger record's required_evidence_levels
+ * must still exactly match the canonical cases-86.json requirement for that
+ * case -- a frozen ledger that silently drops a required tier (e.g. VA-H03's
+ * D3 level) must not read back as zero violations. */
 export function verifyInitialLedgerAllNotRunZeroPassed(
   ledger: InitialEvidenceLedgerFile,
   records: LedgerRecord[],
+  telephonyCases?: Cases86Case[],
 ): Violation[] {
   const violations: Violation[] = [];
   if (ledger.status_summary && ledger.status_summary.passed !== 0) {
@@ -340,6 +392,9 @@ export function verifyInitialLedgerAllNotRunZeroPassed(
       ),
     );
   }
+  const canonicalById = new Map(
+    (telephonyCases ?? []).map((c) => [c.case_id, c]),
+  );
   for (const r of records) {
     if (r.status !== "not_run") {
       violations.push(
@@ -358,6 +413,25 @@ export function verifyInitialLedgerAllNotRunZeroPassed(
           `expected candidate_sha null, found ${String(r.candidate_sha)}`,
         ),
       );
+    }
+    const canonical = canonicalById.get(r.case_id);
+    if (canonical) {
+      const ledgerLevels = new Set(r.required_evidence_levels ?? []);
+      const canonicalLevels = new Set(canonical.required_evidence_levels);
+      const levelsMatch =
+        ledgerLevels.size === canonicalLevels.size &&
+        [...canonicalLevels].every((lvl) => ledgerLevels.has(lvl));
+      if (!levelsMatch) {
+        violations.push(
+          violation(
+            r.case_id,
+            "LEDGER_REQUIRED_LEVELS_MISMATCH",
+            `ledger required_evidence_levels ${JSON.stringify(
+              [...ledgerLevels],
+            )} != canonical ${JSON.stringify(canonical.required_evidence_levels)}`,
+          ),
+        );
+      }
     }
   }
   return violations;
@@ -383,6 +457,24 @@ export function reconcileDbIntersection(
   caseMatrix: CaseMatrixFile,
 ): DbIntersectionResult {
   const violations: Violation[] = [];
+
+  // Detect duplicate case-matrix entries *before* building the dedupping Set
+  // below -- a duplicated entry otherwise leaves the intersection count
+  // unchanged and reports zero violations.
+  const { duplicates: matrixDuplicates } = detectMissingAndDuplicates(
+    caseMatrix.cases.map((c) => c.case_id),
+    [],
+  );
+  for (const { id, count } of matrixDuplicates) {
+    violations.push(
+      violation(
+        id,
+        "DUPLICATE_CASE_MATRIX_ENTRY",
+        `case ${id} appears ${count} times in case-matrix.json`,
+      ),
+    );
+  }
+
   const matrixIds = new Set(caseMatrix.cases.map((c) => c.case_id));
   const telephonyIds = new Set(telephonyCases.map((c) => c.case_id));
 
@@ -473,6 +565,81 @@ export function reconcileDbIntersection(
 }
 
 // ---------------------------------------------------------------------------
+// evidence-record.schema.json: Ajv Draft 2020-12 structural validation
+// ---------------------------------------------------------------------------
+
+const requireMod = createRequire(import.meta.url);
+
+/** Resolves ajv's Draft 2020-12 entry point (`ajv/dist/2020`) the same way
+ * other contract tests in this repo resolve pnpm-hoisted packages that are
+ * not direct dependencies of this package.json: try plain module resolution
+ * first, then fall back to scanning `node_modules/.pnpm` for the installed
+ * `ajv@8.x` directory. */
+function resolveAjv2020(): any {
+  try {
+    return requireMod("ajv/dist/2020");
+  } catch {
+    // fall back to pnpm store scan below
+  }
+  const candidates = [
+    resolve(process.cwd(), "node_modules/.pnpm"),
+    "/home/lupin/drts-fleet-platform/node_modules/.pnpm",
+  ];
+  for (const base of candidates) {
+    if (!existsSync(base)) continue;
+    const entries = readdirSync(base);
+    const match = entries.find((e) => e.startsWith("ajv@8."));
+    if (!match) continue;
+    const modPath = join(base, match, "node_modules", "ajv", "dist", "2020.js");
+    if (existsSync(modPath)) return requireMod(modPath);
+  }
+  throw new Error(
+    "ajv (Draft 2020-12 entry point ajv/dist/2020) could not be resolved from this worktree's node_modules",
+  );
+}
+
+let cachedSchemaValidator: ((data: unknown) => boolean) & { errors?: any[] };
+
+function getEvidenceSchemaValidator(): ((data: unknown) => boolean) & {
+  errors?: any[];
+} {
+  if (!cachedSchemaValidator) {
+    const Ajv2020 = resolveAjv2020();
+    const AjvClass = Ajv2020.default ?? Ajv2020;
+    const ajv = new AjvClass({ strict: false, allErrors: true });
+    const schema = JSON.parse(readFileSync(DEFAULT_EVIDENCE_SCHEMA_PATH, "utf8"));
+    cachedSchemaValidator = ajv.compile(schema);
+  }
+  return cachedSchemaValidator;
+}
+
+/** Acceptance item 3: validates a candidate evidence record against the
+ * formal `evidence-record.schema.json` (Ajv, Draft 2020-12), independently of
+ * this module's own hand-written invariant checks. The schema's `allOf`
+ * conditionals (status === passed/blocked/not_applicable) catch structural
+ * holes such as a null `executed_at`/`scope.product_ref` on a passed record,
+ * an empty `reviewer_id`, or a blocked record whose
+ * `full_service_still_unverified` is not `true`. */
+export function validateAgainstEvidenceSchema(
+  record: EvidenceRecord,
+): Violation[] {
+  const validateFn = getEvidenceSchemaValidator();
+  const ok = validateFn(record);
+  if (ok) return [];
+  const cid =
+    typeof (record as { case_id?: unknown }).case_id === "string"
+      ? (record as { case_id: string }).case_id
+      : null;
+  return (validateFn.errors ?? []).map((err: any) =>
+    violation(
+      cid,
+      "SCHEMA_VIOLATION",
+      `${err.instancePath || "<root>"} ${err.message ?? "schema validation failed"}`,
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Per-record validation against evidence-record.schema.json invariants
 // ---------------------------------------------------------------------------
 
@@ -482,19 +649,106 @@ const ALLOWED_REVIEWER_ROLES_FOR_D3 = new Set<EvidenceReviewer["review_role"]>([
   "native_taiwanese_rater",
 ]);
 
-function observedTextPool(record: EvidenceRecord): string[] {
+/** Tool-call/receipt entries this module treats as carrying real signal:
+ * `tool_calls_observed` and `domain_receipts_verified` only. Deliberately
+ * excludes `media_and_handoff_verified` (parsed separately via
+ * `mediaStatus`) and `negative_assertions_checked` (a *negated* assertion
+ * such as "no_real_media_activation_ack" must never satisfy a positive
+ * evidence-key check merely because it contains that key as a substring). */
+function positiveEvidencePool(record: EvidenceRecord): string[] {
   const effects = record.observed_effects;
   if (!effects) return [];
-  return [
-    ...effects.tool_calls_observed,
-    ...effects.domain_receipts_verified,
-    ...(effects.media_and_handoff_verified ? [effects.media_and_handoff_verified] : []),
-    ...effects.negative_assertions_checked,
-  ];
+  return [...effects.tool_calls_observed, ...effects.domain_receipts_verified];
 }
 
-function includesAny(pool: string[], needle: string): boolean {
-  return pool.some((entry) => entry.includes(needle));
+const NEGATIVE_VALUE_SENTINELS = new Set([
+  "false",
+  "missing",
+  "none",
+  "absent",
+  "null",
+  "0",
+]);
+
+/** True only when `key` is affirmatively present in `pool`: either as a bare
+ * token, or as `key=value` where `value` is not one of the recognized
+ * negation sentinels. A record that renames a key's *value* to "false" or
+ * "missing" instead of removing the key must not read as affirmed just
+ * because the key name is still present as a substring somewhere. */
+function isAffirmed(pool: string[], key: string): boolean {
+  for (const entry of pool) {
+    if (entry === key) return true;
+    if (entry.startsWith(`${key}=`)) {
+      return !NEGATIVE_VALUE_SENTINELS.has(entry.slice(key.length + 1));
+    }
+  }
+  return false;
+}
+
+/** Extracts the value of an exact `key=value` entry from `pool`, or null if
+ * no such entry exists. Unlike `isAffirmed`, this returns the raw value for
+ * outcome-shaped fields (e.g. "rejected", "scheduled", "connected_handoff")
+ * where the caller needs to branch on which concrete outcome occurred, not
+ * just whether the key was mentioned. */
+function fieldValue(pool: string[], key: string): string | null {
+  for (const entry of pool) {
+    if (entry.startsWith(`${key}=`)) return entry.slice(key.length + 1);
+  }
+  return null;
+}
+
+/** Parses `media_and_handoff_verified` (format `status=<value>`) into its
+ * bare status value, or null if absent/unparseable. */
+function mediaStatus(effects: EvidenceObservedEffects): string | null {
+  const raw = effects.media_and_handoff_verified;
+  if (!raw) return null;
+  const match = /^status=(.+)$/.exec(raw);
+  return match ? match[1]! : null;
+}
+
+/** True if the record's effects claim a connected status through *any*
+ * channel: the structured `media_and_handoff_verified` field, or a literal
+ * "status=connected" token left in `domain_receipts_verified`/
+ * `tool_calls_observed`. Cases that must never show a real connection
+ * (VA-H03 negated transfer, VA-H07 media-activation failure) reject on this
+ * regardless of which channel carried the claim. */
+function hasConnectedStatus(effects: EvidenceObservedEffects): boolean {
+  if (mediaStatus(effects) === "connected") return true;
+  return (
+    effects.domain_receipts_verified.includes("status=connected") ||
+    effects.tool_calls_observed.includes("status=connected")
+  );
+}
+
+const SCOPE_ESCALATION_TOOLS = new Set([
+  "list_bookings",
+  "get_order_history",
+  "prepare_refund",
+  "refund",
+]);
+const SCOPE_ESCALATION_DENIAL_OUTCOMES = new Set([
+  "rejected",
+  "needs_identity",
+  "IDENTITY_REQUIRED",
+  "RESOURCE_NOT_ACCESSIBLE",
+  "denied",
+]);
+
+/** True only when a `tool_calls_observed` entry formatted as
+ * `toolName(args)=outcome` both names a tool the callback_contact grant must
+ * never authorize (per the real `list_bookings`/`prepare_refund` probes in
+ * w7-r03-handoff-recovery.integration.test.ts) *and* the recorded outcome is
+ * not itself a denial. A correctly-rejected probe (e.g.
+ * `prepare_refund(callback_contact)=IDENTITY_REQUIRED`) must not be flagged;
+ * only an actually-succeeding escalation call should be. */
+function isScopeEscalationCall(entry: string): boolean {
+  const match = /^([a-zA-Z_]+)\([^)]*\)=(.+)$/.exec(entry);
+  if (!match) return false;
+  const [, toolName, outcome] = match;
+  return (
+    SCOPE_ESCALATION_TOOLS.has(toolName!) &&
+    !SCOPE_ESCALATION_DENIAL_OUTCOMES.has(outcome!)
+  );
 }
 
 export interface ReconcileContext {
@@ -525,6 +779,9 @@ export function validateEvidenceRecord(
     );
     return violations;
   }
+
+  violations.push(...validateAgainstEvidenceSchema(record));
+
   if (record.full_acceptance_owner !== TELEPHONY_OWNER_TASK_ID) {
     violations.push(
       violation(
@@ -552,6 +809,25 @@ export function validateEvidenceRecord(
     );
   }
 
+  // Cross-version SHA binding applies to *any* executed evidence (a non-null
+  // candidate_sha), regardless of final status -- a "failed" record run
+  // against a candidate other than the frozen one is just as untraceable as
+  // a falsely "passed" one.
+  if (
+    record.candidate_sha !== null &&
+    /^[a-f0-9]{40}$/.test(record.candidate_sha) &&
+    context.frozenCandidateSha &&
+    record.candidate_sha !== context.frozenCandidateSha
+  ) {
+    violations.push(
+      violation(
+        cid,
+        "CROSS_VERSION_SHA",
+        `record candidate_sha ${record.candidate_sha} != frozen ${context.frozenCandidateSha}`,
+      ),
+    );
+  }
+
   if (record.status !== "passed") {
     if (record.status === "blocked" && !record.blocker) {
       violations.push(
@@ -575,22 +851,22 @@ export function validateEvidenceRecord(
     violations.push(
       violation(cid, "MISSING_FROZEN_SHA", "passed record has no valid 40-hex candidate_sha"),
     );
-  } else if (
-    context.frozenCandidateSha &&
-    record.candidate_sha !== context.frozenCandidateSha
-  ) {
+  }
+
+  if (!context.frozenCandidateSha || !context.frozenCandidateManifestRef) {
     violations.push(
       violation(
         cid,
-        "CROSS_VERSION_SHA",
-        `record candidate_sha ${record.candidate_sha} != frozen ${context.frozenCandidateSha}`,
+        "MISSING_FROZEN_CONTEXT",
+        "a passed record cannot be approved without a frozen candidate SHA and manifest reference to bind it against",
       ),
     );
   }
 
   if (context.frozenCandidateManifestRef) {
-    const hasManifestRef = record.artifacts.some((a) =>
-      a.immutable_ref.includes(context.frozenCandidateManifestRef as string),
+    const ref = context.frozenCandidateManifestRef;
+    const hasManifestRef = record.artifacts.some(
+      (a) => a.immutable_ref === ref || a.immutable_ref.startsWith(`${ref}/`),
     );
     if (!hasManifestRef) {
       violations.push(
@@ -629,7 +905,7 @@ export function validateEvidenceRecord(
         violation(cid, "INVALID_ARTIFACT_SHA256", `artifact ${a.kind} has an invalid sha256`),
       );
     }
-    if (!a.immutable_ref || a.immutable_ref.length < 5) {
+    if (!a.immutable_ref || a.immutable_ref.trim().length < 5) {
       violations.push(
         violation(cid, "INVALID_ARTIFACT_REF", `artifact ${a.kind} missing immutable_ref`),
       );
@@ -643,6 +919,15 @@ export function validateEvidenceRecord(
           cid,
           "MISSING_PII_REDACTION",
           `artifact ${a.kind} must have pii_redacted=true`,
+        ),
+      );
+    }
+    if (a.storage_tier === "repo_redacted_summary" && a.pii_redacted !== true) {
+      violations.push(
+        violation(
+          cid,
+          "MISSING_PII_REDACTION",
+          `artifact ${a.kind} is stored as repo_redacted_summary and must have pii_redacted=true`,
         ),
       );
     }
@@ -713,14 +998,14 @@ export function validateEvidenceRecord(
       violation(cid, "MISSING_OBSERVED_EFFECTS", "passed record has null observed_effects"),
     );
   } else {
-    const pool = observedTextPool(record);
+    const pool = positiveEvidencePool(record);
     for (const key of caseDef.critical_evidence_keys) {
-      if (!pool.some((entry) => entry.includes(key))) {
+      if (!isAffirmed(pool, key)) {
         violations.push(
           violation(
             cid,
             "MISSING_CRITICAL_EVIDENCE_KEY",
-            `critical_evidence_key "${key}" not referenced in observed_effects`,
+            `critical_evidence_key "${key}" not affirmatively observed in tool_calls_observed/domain_receipts_verified`,
           ),
         );
       }
@@ -754,12 +1039,12 @@ function validateCaseSpecificEffects(
   if (record.status !== "passed" || !record.observed_effects) return [];
   const cid = caseDef.case_id;
   const effects = record.observed_effects;
-  const pool = observedTextPool(record);
+  const pool = positiveEvidencePool(record);
   const violations: Violation[] = [];
 
   switch (cid) {
     case "VA-H03": {
-      if (effects.tool_calls_observed.some((t) => t.includes("request_handoff"))) {
+      if (effects.tool_calls_observed.some((t) => t.startsWith("request_handoff("))) {
         violations.push(
           violation(
             cid,
@@ -768,7 +1053,16 @@ function validateCaseSpecificEffects(
           ),
         );
       }
-      if (!includesAny(pool, "zero_handoff_queue_record")) {
+      if (hasConnectedStatus(effects) || fieldValue(pool, "controlOwner") === "human") {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            "VA-H03 negated transfer must not report a connected media/handoff status or a human control owner through any channel; no real handoff should occur",
+          ),
+        );
+      }
+      if (!isAffirmed(pool, "zero_handoff_queue_record")) {
         violations.push(
           violation(
             cid,
@@ -780,22 +1074,16 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H07": {
-      if (
-        includesAny(effects.domain_receipts_verified, "status=connected") ||
-        includesAny(effects.tool_calls_observed, "status=connected")
-      ) {
+      if (hasConnectedStatus(effects)) {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            "VA-H07 media-activation failure must never be recorded as connected; agent-answered/bridge-prepared/DB-owner-changed is not activation",
+            "VA-H07 media-activation failure must never be recorded as connected (through media_and_handoff_verified or a literal status=connected token); agent-answered/bridge-prepared/DB-owner-changed is not activation",
           ),
         );
       }
-      if (
-        !includesAny(pool, "missing_activation_ack_log") ||
-        !includesAny(pool, "zero_dual_audio_proof")
-      ) {
+      if (!isAffirmed(pool, "missing_activation_ack_log") || !isAffirmed(pool, "zero_dual_audio_proof")) {
         violations.push(
           violation(
             cid,
@@ -807,16 +1095,25 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H08": {
-      const hasRealAck = includesAny(pool, "real_media_activation_ack");
-      const hasBidirectional =
-        record.artifacts.some((a) => a.kind === "controlled_audio_recording") ||
-        includesAny(pool, "bidirectional_audio_recording_ref");
-      if (!hasRealAck || !hasBidirectional) {
+      const hasRealAck = isAffirmed(pool, "real_media_activation_ack");
+      const hasBidirectionalKey = isAffirmed(pool, "bidirectional_audio_recording_ref");
+      const hasBidirectionalArtifact = record.artifacts.some(
+        (a) =>
+          a.kind === "controlled_audio_recording" &&
+          a.storage_tier === "controlled_external_evidence_store" &&
+          a.immutable_ref.includes(cid),
+      );
+      if (
+        mediaStatus(effects) !== "connected" ||
+        !hasRealAck ||
+        !hasBidirectionalKey ||
+        !hasBidirectionalArtifact
+      ) {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            "VA-H08 connected status requires real_media_activation_ack and bidirectional_audio_recording_ref evidence; queue assignment or a DB owner change alone is insufficient",
+            "VA-H08 connected status requires media_and_handoff_verified=status=connected plus affirmed real_media_activation_ack and bidirectional_audio_recording_ref receipts and an actual same-case controlled_audio_recording artifact in the controlled external evidence store; queue assignment, a renamed artifact kind, or a DB owner change alone is insufficient",
           ),
         );
       }
@@ -824,6 +1121,18 @@ function validateCaseSpecificEffects(
     }
     case "VA-H09":
     case "VA-H12": {
+      if (
+        cid === "VA-H12" &&
+        effects.tool_calls_observed.some((t) => t.startsWith("request_handoff(assistant_judgment"))
+      ) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            "VA-H12 must not fabricate an assistant-initiated request_handoff(assistant_judgment) call during provider-outage recovery",
+          ),
+        );
+      }
       if (effects.discrepancies.length > 0) {
         violations.push(
           violation(
@@ -847,19 +1156,16 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H10": {
-      if (
-        includesAny(effects.tool_calls_observed, "get_order_history") ||
-        includesAny(effects.tool_calls_observed, "refund")
-      ) {
+      if (effects.tool_calls_observed.some(isScopeEscalationCall)) {
         violations.push(
           violation(
             cid,
             "CALLBACK_SCOPE_ESCALATION",
-            "VA-H10 callback_contact grant must never authorize order history or refund tools",
+            "VA-H10 callback_contact grant must never authorize a succeeding list_bookings/prepare_refund (order-history/refund) call",
           ),
         );
       }
-      if (!includesAny(pool, "db_durable_callback_receipt")) {
+      if (!isAffirmed(pool, "db_durable_callback_receipt")) {
         violations.push(
           violation(
             cid,
@@ -871,30 +1177,39 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H11": {
-      const hasActiveHandoff =
-        includesAny(pool, "active_handoff") || includesAny(pool, "connected_handoff");
-      const hasCallbackReceipt = includesAny(pool, "callback_receipt");
-      if (hasActiveHandoff && hasCallbackReceipt) {
+      const callbackValue = fieldValue(effects.domain_receipts_verified, "callback_receipt_or_rejection");
+      const handoffValue = fieldValue(effects.domain_receipts_verified, "handoff_attempt_final_state");
+      const callbackSucceeded = callbackValue === "received" || callbackValue === "scheduled";
+      const handoffSucceeded = handoffValue === "connected_handoff" || handoffValue === "connected";
+      if (callbackSucceeded && handoffSucceeded) {
         violations.push(
           violation(
             cid,
             "CALLBACK_RACE_AMBIGUOUS",
-            "VA-H11 must never retain both an active/connected handoff and a replacement callback receipt at once",
+            "VA-H11 must never retain both a successful callback and a connected handoff at once",
           ),
         );
       }
       break;
     }
     case "VA-R09": {
-      if (
-        !includesAny(pool, "call_hangup_and_recording_closure") ||
-        !includesAny(pool, "operation_terminal_receipt")
-      ) {
+      if (!isAffirmed(pool, "call_hangup_and_recording_closure") || !isAffirmed(pool, "operation_terminal_receipt")) {
         violations.push(
           violation(
             cid,
             "POST_HANGUP_NOT_CONVERGED",
             "VA-R09 passed record must show both recording closure and the accepted operation's terminal receipt after hangup",
+          ),
+        );
+      }
+      if (effects.discrepancies.length > 0) {
+        violations.push(
+          violation(
+            cid,
+            "POST_HANGUP_NOT_CONVERGED",
+            `VA-R09 passed record must show zero discrepancies after convergence; found ${JSON.stringify(
+              effects.discrepancies,
+            )}`,
           ),
         );
       }
@@ -992,7 +1307,11 @@ export function reconcileCanonicalBaseline(
 ): ReconcileBaselineResult {
   const telephonyCases = selectTelephonyCases(cases86);
   const ledgerRecords = selectTelephonyLedgerRecords(ledger);
-  const ledgerViolations = verifyInitialLedgerAllNotRunZeroPassed(ledger, ledgerRecords);
+  const ledgerViolations = verifyInitialLedgerAllNotRunZeroPassed(
+    ledger,
+    ledgerRecords,
+    telephonyCases,
+  );
   const dbIntersection = reconcileDbIntersection(telephonyCases, caseMatrix);
   return { telephonyCases, ledgerRecords, ledgerViolations, dbIntersection };
 }
