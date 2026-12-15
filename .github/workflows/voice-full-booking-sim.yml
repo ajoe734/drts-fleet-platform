@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+      actions: read
       id-token: write
     env:
       PROJECT: ${{ vars.DEV_GCP_PROJECT_ID }}
@@ -45,6 +46,9 @@ jobs:
         with:
           node-version: 22
       - name: Check immutable head, approved target and cumulative budget before authentication
+        id: budget
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
@@ -54,8 +58,15 @@ jobs:
           test "$REGISTRY_REGION" = "$REGION"
           test "$REPOSITORY" = drts
           node --input-type=module -e '
-            const {reserve}=await import("./"+process.env.FOLDER+"/policy.mjs");
-            reserve(process.env.GITHUB_RUN_NUMBER,process.env.GITHUB_RUN_ATTEMPT);
+            import { appendFileSync } from "node:fs";
+            const { checkHistory } = await import("./"+process.env.FOLDER+"/prior-spend.mjs");
+            try {
+              const spent = checkHistory(process.env);
+              appendFileSync(process.env.GITHUB_OUTPUT, "prior_micros=" + spent + "\n");
+            } catch (error) {
+              console.error(error.message === "budget_exhausted" ? "budget_exhausted" : "budget_unverified");
+              process.exitCode = 1;
+            }
           '
       - uses: docker/setup-buildx-action@v3
       - uses: google-github-actions/auth@v2
@@ -78,6 +89,7 @@ jobs:
       - name: Create a private one-task job from the image digest
         id: create
         env:
+          PRIOR_MICROS: ${{ steps.budget.outputs.prior_micros }}
           DIGEST: ${{ steps.image.outputs.digest }}
           RUNTIME_SA: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
         run: |
@@ -88,7 +100,7 @@ jobs:
             --image "us-central1-docker.pkg.dev/$PROJECT/drts/voice-full-booking@$DIGEST" \
             --service-account "$RUNTIME_SA" --tasks 1 --max-retries 0 --task-timeout 900s \
             --cpu 2 --memory 4Gi --quiet \
-            --set-env-vars "PROJECT=$PROJECT,REGION=$REGION,RUNTIME_SA=$RUNTIME_SA,CANDIDATE_SHA=$CANDIDATE_SHA,RUN_ID=$GITHUB_RUN_ID,RUN_NUMBER=$GITHUB_RUN_NUMBER,RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+            --set-env-vars "PROJECT=$PROJECT,REGION=$REGION,RUNTIME_SA=$RUNTIME_SA,CANDIDATE_SHA=$CANDIDATE_SHA,RUN_ID=$GITHUB_RUN_ID,RUN_NUMBER=$GITHUB_RUN_NUMBER,RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT,PRIOR_MICROS=$PRIOR_MICROS"
       - name: Run both calls without retry
         id: execute
         run: gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait --quiet

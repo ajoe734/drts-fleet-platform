@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { profile, reservationMicros, usageSample } from "./policy.mjs";
+import { profile, stopMicros, usageSample } from "./policy.mjs";
 const require = createRequire(import.meta.url);
 const {
   subscribeNativeProviderObservation,
@@ -47,7 +47,7 @@ globalThis.WebSocket = class extends WebSocket {
           spend += usage.micros;
           process.send({ socket, usage });
           // Reserve the remaining 40% for in-flight or delayed accounting.
-          if (spend >= reservationMicros * 0.6) stop();
+          if (spend >= stopMicros) stop();
         }
         if (frame.serverContent?.turnComplete)
           process.send({ socket, complete: true });

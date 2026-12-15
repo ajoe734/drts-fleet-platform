@@ -3,7 +3,13 @@ import { writeFileSync } from "node:fs";
 import postgres from "../../api-db/postgres-run.ts";
 import fixtures from "../../api-db/run-fixture.ts";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { cases, profile, reservationMicros, reserve } from "./policy.mjs";
+import {
+  authorizeBudget,
+  callCost,
+  cases,
+  profile,
+  stopMicros,
+} from "./policy.mjs";
 import { corpus } from "./media.mjs";
 import { exercise } from "./runtime.mjs";
 
@@ -31,7 +37,13 @@ async function main() {
     )
   )
     throw Error();
-  summary.cumulative_reserved_micros = reserve(env.RUN_NUMBER, env.RUN_ATTEMPT);
+  summary.prior_micros = authorizeBudget(
+    env.RUN_NUMBER,
+    env.RUN_ATTEMPT,
+    env.PRIOR_MICROS,
+  );
+  summary.run_micros = 0;
+  summary.cumulative_micros = summary.prior_micros;
   summary.stage = "synthesis";
   const clips = await corpus();
   summary.stage = "calls";
@@ -44,7 +56,7 @@ async function main() {
       synthetic: true,
       geo: "isolated_geocoding_fixture",
       geo_micros: 0,
-      reserved_micros: reservationMicros,
+      cost_micros: null,
       stage: "migration",
       passed: false,
       api: [],
@@ -76,14 +88,15 @@ async function main() {
       // Never serialize an exception, child output or request data.
       report.passed = false;
     }
-    report.usage_upper_micros = report.usage.length
-      ? report.usage.reduce((sum, u) => sum + u.micros, 0)
-      : null;
-    if (
-      report.budget_stop ||
-      (report.connections > 0 && !report.usage.length) ||
-      report.usage_upper_micros >= reservationMicros * 0.6
-    ) {
+    try {
+      Object.assign(report, callCost(report));
+      summary.run_micros += report.cost_micros;
+      summary.cumulative_micros += report.cost_micros;
+    } catch {
+      summary.run_micros = summary.cumulative_micros = null;
+      report.budget_stop = true;
+    }
+    if (report.budget_stop || report.cost_micros >= stopMicros) {
       report.passed = false;
       summary.stage = "budget_stop";
       return;

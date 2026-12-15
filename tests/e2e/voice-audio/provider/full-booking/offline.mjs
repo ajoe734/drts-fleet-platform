@@ -2,12 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   profile,
-  reserve,
+  authorizeBudget,
+  callCost,
   nextTurn,
   answerQuestion,
   usageSample,
   maxTurns,
 } from "./policy.mjs";
+import { priorSpend } from "./prior-spend.mjs";
 import { geocode } from "./maps.mjs";
 import { capture } from "./media.mjs";
 import { verdict, until } from "./conversation.mjs";
@@ -188,11 +190,13 @@ test("same slot, playback watermark and generation gate both decisions", () => {
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
-  assert.equal(reserve(1, "1"), 1500000);
-  assert.equal(reserve("3", "1"), 4500000);
-  for (const n of [0, -1, 4, NaN, undefined, "01"])
-    assert.throws(() => reserve(n, "1"));
-  assert.throws(() => reserve(1, 2));
+  assert.equal(authorizeBudget("4", "1", "0"), 0);
+  assert.equal(authorizeBudget("5", "1", "3000000"), 3000000);
+  for (const n of [0, -1, NaN, undefined, "01"])
+    assert.throws(() => authorizeBudget(n, "1", 0));
+  for (const cost of [3000001, 5000000, -1, "", undefined, "0.1"])
+    assert.throws(() => authorizeBudget(4, 1, cost));
+  assert.throws(() => authorizeBudget(1, 2, 0));
   assert.equal(
     usageSample({
       promptTokenCount: 100,
@@ -228,6 +232,107 @@ test("budget covers failures across runs, never retries or unpriced samples", ()
     }).reason,
     "region_mismatch",
   );
+});
+
+test("measured usage covers every socket and Geo, including calls that fail", () => {
+  const empty = { connections: 0, usage: [], geo_micros: 0 };
+  assert.deepEqual(callCost(empty), { usage_upper_micros: 0, cost_micros: 0 });
+  assert.equal(callCost({ ...empty, geo_micros: 125 }).cost_micros, 125);
+  const sample = usageSample({ promptTokenCount: 100, totalTokenCount: 120 });
+  const first = { socket: 1, ...sample };
+  const second = { socket: 2, ...sample };
+  const paid = {
+    connections: 2,
+    usage: [first, first, second],
+    geo_micros: 125,
+  };
+  assert.deepEqual(callCost(paid), {
+    usage_upper_micros: 1620,
+    cost_micros: 1745,
+  });
+  for (const change of [
+    { connections: 0 },
+    { connections: 3 },
+    { usage: [] },
+    { usage: [first] },
+    { usage: [first, { ...second, micros: 0 }] },
+    { geo_micros: -1 },
+    { geo_micros: null },
+  ])
+    assert.throws(() => callCost({ ...paid, ...change }));
+});
+
+test("history charges failed calls by measured usage and refuses gaps or unverified receipts", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "4",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "task",
+  };
+  const run = {
+    number: 1,
+    databaseId: 49442290474,
+    headSha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "task",
+    conclusion: "failure",
+  };
+  const boot = { ...run, number: 2, databaseId: 2, headSha: "a".repeat(40) };
+  const paid = { ...run, number: 3, databaseId: 3, headSha: "b".repeat(40) };
+  const history = [paid, boot, run];
+  const receipt = (r) => ({
+    sim_channel: "full_booking",
+    run_id: String(r.databaseId),
+    candidate_sha: r.headSha,
+    stage: "finished",
+    passed: false,
+    cumulative_reserved_micros: 4500000,
+    calls: ["B01", "B01-reject"].map((scenario) => ({
+      ...profile,
+      scenario,
+      candidate_sha: r.headSha,
+      geo_micros: 0,
+      connections: 0,
+      usage: [],
+    })),
+  });
+  assert.equal(priorSpend(env, history, receipt), 0);
+  const billed = receipt(paid);
+  Object.assign(billed.calls[0], {
+    connections: 1,
+    usage: [
+      {
+        socket: 1,
+        ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+      },
+    ],
+    geo_micros: 55,
+  });
+  assert.equal(
+    priorSpend(env, history, (r) => (r === paid ? billed : receipt(r))),
+    595,
+  );
+  for (const bad of [
+    { run_id: "wrong" },
+    { candidate_sha: boot.headSha },
+    { stage: "budget_stop" },
+    { calls: [] },
+    { calls: [billed.calls[0], { ...billed.calls[1], connections: 1 }] },
+  ])
+    assert.throws(() =>
+      priorSpend(env, history, (r) =>
+        r === paid ? { ...billed, ...bad } : receipt(r),
+      ),
+    );
+  for (const bad of [
+    [run, paid],
+    [run, boot, boot],
+    [run, boot, { ...paid, attempt: 2 }],
+    [run, boot, { ...paid, status: "queued" }],
+    [run, boot, { ...paid, headBranch: "other" }],
+  ])
+    assert.throws(() => priorSpend(env, bad, receipt));
 });
 
 test("RTP identity covers headers, WAV identity covers decoded audio and detects packet loss", () => {

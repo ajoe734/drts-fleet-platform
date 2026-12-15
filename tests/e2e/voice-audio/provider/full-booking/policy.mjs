@@ -17,22 +17,24 @@ export const cases = Object.freeze(["B01", "B01-reject"]);
 export const maxCallMs = 210_000;
 export const maxTurns = 10;
 
-// Burn a whole slot even on cancellation, lost logs, or a failed boot.
-// Actions run numbers are monotonically increasing for this one workflow.
-// No manual entry, reruns or retrying a Cloud Run task.
-export const reservationMicros = 750_000;
-export function reserve(number, attempt) {
-  const cumulative = Number(number) * cases.length * reservationMicros;
+// Leave room for both calls and delayed usage. This is a gate on a new
+// attempt, never a charge against the next attempt.
+export const callLimitMicros = 750_000;
+export const stopMicros = callLimitMicros * 0.6;
+export function authorizeBudget(number, attempt, prior) {
+  const spent = Number(prior);
   if (
     !/^[1-9]\d*$/.test(String(number)) ||
+    !Number.isSafeInteger(Number(number)) ||
     String(attempt) !== "1" ||
+    !/^(0|[1-9]\d*)$/.test(String(prior)) ||
+    !Number.isSafeInteger(spent) ||
     profile.region !== PRICED_JOB_REGION ||
-    !Number.isSafeInteger(cumulative) ||
-    cumulative > 4_500_000 ||
-    cumulative >= MAX_DISPATCH_BUDGET_USD * 1e6
+    spent + cases.length * callLimitMicros >
+      MAX_DISPATCH_BUDGET_USD * 1e6 - 500_000
   )
     throw Error("budget_exhausted");
-  return cumulative;
+  return spent;
 }
 
 // Vertex can report responseTokenCount or candidatesTokenCount. Count
@@ -57,6 +59,39 @@ export function usageSample(metadata) {
   if (!Number.isSafeInteger(micros) || micros <= 0)
     throw Error("pricing_invalid");
   return { input, output, total, micros };
+}
+
+// Reprice measured tokens for both the live receipt and the history gate.
+// Empty usage is conclusive only when no provider socket was opened.
+export function callCost({ connections, usage, geo_micros }) {
+  if (
+    ![0, 1, 2].includes(connections) ||
+    !Array.isArray(usage) ||
+    !Number.isSafeInteger(geo_micros) ||
+    geo_micros < 0
+  )
+    throw Error("budget_unverified");
+  const sockets = new Set();
+  let provider = 0;
+  for (const { socket, input, output, total, micros } of usage) {
+    if (
+      !Number.isInteger(socket) ||
+      socket < 1 ||
+      socket > connections ||
+      usageSample({
+        promptTokenCount: input,
+        responseTokenCount: output,
+        totalTokenCount: total,
+      }).micros !== micros
+    )
+      throw Error("budget_unverified");
+    sockets.add(socket);
+    provider += micros;
+  }
+  const cost = provider + geo_micros;
+  if (sockets.size !== connections || !Number.isSafeInteger(cost))
+    throw Error("budget_unverified");
+  return { usage_upper_micros: provider, cost_micros: cost };
 }
 
 export const phrases = Object.freeze({
