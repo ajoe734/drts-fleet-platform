@@ -611,15 +611,13 @@ const RECEIPT_AND_OUTBOX_EVIDENCE_FIELDS = [
   "serviceReadback",
 ] as const;
 
-// Per partner-entry-notification-binding.service.ts:38-44, PUT binding API currently accepts 5 internal event types;
-// `trip_cancelled` / `passenger.trip_cancelled.v1` remains a §5.2 restriction until binding API support lands.
-const CONFIGURABLE_BINDING_EVENT_TYPES = new Set<string>([
-  "assignment_disclosure_ready",
-  "assignment_replaced",
-  "eta_changed",
-  "driver_arrived",
-  "receipt_ready",
-]);
+// Per partner-entry-notification-binding.service.ts:38-40, PUT binding API's
+// `VALID_EVENT_TYPE_SET` is derived from the formal contract's
+// `PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME` keys; this mirrors that same
+// derivation rather than hard-coding a subset.
+const VALID_PARTNER_PASSENGER_EVENT_TYPES = new Set<string>(
+  Object.keys(PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME),
+);
 const ALLOWED_ENDPOINT_TEST_EVENTS = new Set<string>([
   PARTNER_NOTIFICATION_TEST_EXTERNAL_EVENT,
   "tenant.webhook.test",
@@ -2594,17 +2592,7 @@ function evaluateLayerBInternal(
           });
           continue;
         }
-        if (internalEv === "trip_cancelled") {
-          rejections.push({
-            code: "binding_event_trip_cancelled_unsupported",
-            layer: "B",
-            path: "layerB.bindingSnapshot.bindingEventTypes",
-            message:
-              "PUT binding API currently rejects trip_cancelled (SR-LIVE-PUSH-001.md §5.2 restriction)",
-          });
-          continue;
-        }
-        if (!CONFIGURABLE_BINDING_EVENT_TYPES.has(internalEv)) {
+        if (!VALID_PARTNER_PASSENGER_EVENT_TYPES.has(internalEv)) {
           rejections.push({
             code: "event_allowlist_wildcard_or_invalid",
             layer: "B",
@@ -2976,15 +2964,7 @@ function evaluateLayerBInternal(
 
     const eventType = recordRaw.eventType;
     if (isNonEmptyString(eventType)) {
-      if (eventType === "trip_cancelled") {
-        rejections.push({
-          code: "binding_event_trip_cancelled_unsupported",
-          layer: "B",
-          path: `${pathPrefix}.eventType`,
-          message:
-            "trip_cancelled delivery cannot be verified while PUT binding API rejects trip_cancelled (§5.2 restriction)",
-        });
-      } else if (!CONFIGURABLE_BINDING_EVENT_TYPES.has(eventType)) {
+      if (!VALID_PARTNER_PASSENGER_EVENT_TYPES.has(eventType)) {
         rejections.push({
           code: "invalid_event_type",
           layer: "B",
