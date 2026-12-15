@@ -74,22 +74,18 @@ import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
 
-const prepareTasks = {
-  prepare_booking: { kind: "booking", prefix: "op_book" },
-  prepare_booking_change: { kind: "booking_change", prefix: "op_chg" },
-  prepare_booking_cancellation: { kind: "booking_cancel", prefix: "op_cancel" },
-  prepare_customer_case: { kind: "customer_case", prefix: "op_case" },
-  prepare_refund: { kind: "refund", prefix: "op_refund" },
-  prepare_callback: { kind: "callback", prefix: "op_cb" },
+const prepareTaskKinds = {
+  prepare_booking: "booking",
+  prepare_booking_change: "booking_change",
+  prepare_booking_cancellation: "booking_cancel",
+  prepare_customer_case: "customer_case",
+  prepare_refund: "refund",
+  prepare_callback: "callback",
 } as const;
 
 type PrepareInput = Omit<
   Parameters<VoiceBookingRepository["createProposal"]>[0],
-  | "proposalRef"
-  | "operationRef"
-  | "voiceSessionId"
-  | "intentId"
-  | "proposalVersion"
+  "proposalRef" | "voiceSessionId" | "intentId" | "proposalVersion"
 > &
   Pick<
     Parameters<VoiceBookingRepository["createOrGetTaskIntent"]>[0],
@@ -1424,24 +1420,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   // A provider event identifies a proposal, never the durable action. An
   // existing operation may predate the current task-based allocation rule.
   private async savePreparedProposal(
-    tool: keyof typeof prepareTasks,
+    tool: keyof typeof prepareTaskKinds,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
     input: PrepareInput,
   ): Promise<VoiceProposalRecord | VoiceToolExecutionResult> {
     const { repository: repo, sessions } = this.booking!;
     const { claims, trustedContext: trusted, signal } = context;
     const { voiceSessionId: sid } = claims;
-    const { action, targetResourceType, targetResourceRef, ...details } = input;
+    const {
+      operationRef: newOperation,
+      action,
+      targetResourceType,
+      targetResourceRef,
+      ...details
+    } = input;
     const { taskRef, effect } = details;
-    const { kind, prefix } = prepareTasks[tool];
-    const generation = trusted.providerConnectionGeneration;
+    const kind = prepareTaskKinds[tool];
+    const generation = trusted.providerConnectionGeneration ?? 0;
     const proposalRef = this.deterministicRef(
       "prop",
       sid,
       tool,
       JSON.stringify([generation, trusted.executionRef]),
     );
-    const newOperation = this.deterministicRef(prefix, sid, tool, taskRef);
     const conflict = () =>
       this.rejected(
         tool,
@@ -1525,7 +1526,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           trusted.executionRef,
         );
       if (tx && prior && prior.proposalRef !== proposalRef) {
-        await repo.updateProposalStatus(prior.proposalId, "invalidated", tx);
+        if (prior.status !== "expired" && prior.status !== "invalidated") {
+          await repo.updateProposalStatus(prior.proposalId, "invalidated", tx);
+        }
         await tx.query(
           `UPDATE voice.confirmation SET state = 'invalidated'
            WHERE voice_session_id = $1 AND intent_id = $2 AND proposal_id = $3
@@ -1537,7 +1540,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return proposal;
     };
 
-    if (!(generation > 1)) return save(newOperation);
+    if (generation <= 1) return save(newOperation);
     const { session, snapshot } =
       await sessions.getDialogueSnapshotRestoration(sid);
     const tasks = snapshot?.content.tasks;
@@ -1548,6 +1551,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       session.voiceSessionId !== sid ||
       trusted.voiceSessionId !== sid ||
       session.sessionVersion !== trusted.sessionVersion ||
+      session.resourceScopeId !== claims.resourceScopeId ||
+      session.leaseEpoch !== claims.leaseEpoch ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      session.controlOwner !== "ai" ||
       snapshot.sessionVersion > session.sessionVersion ||
       snapshot.inputEpoch > session.inputEpoch ||
       !(Date.parse(snapshot.retentionExpiresAt) > Date.now())
@@ -1582,6 +1589,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         live.callId !== session.callId ||
         live.sessionVersion !== session.sessionVersion ||
         live.controlOwner !== "ai" ||
+        live.commitStatus === "pending" ||
+        live.confirmationState === "accepted" ||
+        live.inputEpoch !== trusted.inputEpoch ||
         live.dialogState === "closed" ||
         live.resourceScopeId !== claims.resourceScopeId ||
         live.routeProfileVersion !== claims.routeProfileVersion ||
@@ -1598,6 +1608,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         !(mode === "handoff_wait" && tool === "prepare_callback")
       )
         return conflict();
+      const active = await repo.findActiveSessionConfirmation(sid, tx);
+      if (active?.state === "accepted") return conflict();
       const matches = (await repo.listSessionIntents(sid, tx)).filter(
         (i) => i.taskRef === taskRef || i.operationRef === operationRef,
       );
@@ -1635,6 +1647,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           { operation_ref: operationRef },
         );
 
+      if (active?.intentId === intent.intentId && !task.activeProposalRef)
+        return conflict();
       if (!task.activeProposalRef)
         return task.status === "collecting"
           ? save(operationRef, tx, intent)
@@ -1648,6 +1662,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         prior.operationRef !== operationRef ||
         prior.effect !== effect ||
         prior.proposalRef !== task.activeProposalRef ||
+        (active?.intentId === intent.intentId &&
+          active.proposalId !== prior.proposalId) ||
         prior.payload.rebook ||
         ![
           "prepared",
@@ -1725,6 +1741,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking",
         corr,
       );
+    const operationRef = this.deterministicRef(
+      "op_book",
+      context.claims.voiceSessionId,
+      "prepare_booking",
+      taskRef,
+    );
     const timingLabel =
       args.timing.mode === "scheduled"
         ? `預約時間 ${args.timing.pickup_at} (${args.timing.time_zone})`
@@ -1764,6 +1786,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_booking",
       context,
       {
+        operationRef,
         taskRef,
         action: "create_owned_order",
         effect: "create_booking",
@@ -1882,6 +1905,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_change",
         corr,
       );
+    const operationRef = this.deterministicRef(
+      "op_chg",
+      context.claims.voiceSessionId,
+      "prepare_booking_change",
+      taskRef,
+    );
     const diffDescriptions: string[] = [];
     if (args.changes.timing) {
       diffDescriptions.push(
@@ -1929,6 +1958,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_booking_change",
       context,
       {
+        operationRef,
         taskRef,
         action: "change_booking",
         effect: "change_booking",
@@ -2050,6 +2080,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_cancellation",
         corr,
       );
+    const operationRef = this.deterministicRef(
+      "op_cancel",
+      context.claims.voiceSessionId,
+      "prepare_booking_cancellation",
+      taskRef,
+    );
     const authoritativeReadback = `請確認是否取消訂單 ${args.booking_ref}：${evaluation.policyNote}`;
     const payload = {
       bookingRef: args.booking_ref,
@@ -2064,6 +2100,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_booking_cancellation",
       context,
       {
+        operationRef,
         taskRef,
         action: "cancel_booking",
         effect: "cancel_booking",
@@ -2164,6 +2201,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_customer_case",
         corr,
       );
+    const operationRef = this.deterministicRef(
+      "op_case",
+      context.claims.voiceSessionId,
+      "prepare_customer_case",
+      taskRef,
+    );
     const categoryLabel =
       args.category === "lost_property"
         ? "遺失物協尋"
@@ -2187,6 +2230,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_customer_case",
       context,
       {
+        operationRef,
         taskRef,
         action: effect,
         effect,
@@ -2360,6 +2404,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_refund",
         corr,
       );
+    const operationRef = this.deterministicRef(
+      "op_refund",
+      context.claims.voiceSessionId,
+      "prepare_refund",
+      taskRef,
+    );
     const authoritativeReadback =
       effect === "execute_policy_refund"
         ? `此筆訂單符合自動退款條件，金額 ${eligibility.refundableAmountMinor} 元將退回原付款方式，請問確認執行嗎？`
@@ -2379,6 +2429,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_refund",
       context,
       {
+        operationRef,
         taskRef,
         action: effect,
         effect,
@@ -2501,6 +2552,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_callback",
         corr,
       );
+    const operationRef = this.deterministicRef(
+      "op_cb",
+      context.claims.voiceSessionId,
+      "prepare_callback",
+      taskRef,
+    );
     const replaceNote = args.replace_handoff_ref
       ? "並取消目前專員排隊等候"
       : "";
@@ -2520,6 +2577,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_callback",
       context,
       {
+        operationRef,
         taskRef,
         action: "schedule_callback",
         effect: "schedule_callback",
@@ -4178,9 +4236,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     prefix: string,
     voiceSessionId: string,
     toolName: string,
-    executionRef: string | undefined,
+    seed: string | undefined,
   ): string {
-    const trimmed = executionRef?.trim();
+    const trimmed = seed?.trim();
     if (!trimmed) {
       return `${prefix}_${randomUUID().slice(0, 12)}`;
     }
