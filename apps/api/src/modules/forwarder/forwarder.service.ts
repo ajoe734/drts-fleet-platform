@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -140,6 +141,10 @@ export class ForwarderService implements OnModuleInit {
       }>;
     }
   >();
+  private readonly offerEpochCapture = new AsyncLocalStorage<{
+    offerEpoch: number | undefined;
+    captured: boolean;
+  }>();
 
   private readonly orderAcceptRequestIds = new Map<
     string,
@@ -749,9 +754,17 @@ export class ForwarderService implements OnModuleInit {
 
   async getDriverTaskViewForRead(driverId: string, taskId: string) {
     this.assertNonBlank(driverId, "driverId");
+    const captureStore = this.offerEpochCapture.getStore();
+    const recordSnapshotEpoch = (epoch: number | undefined) => {
+      if (captureStore && !captureStore.captured) {
+        captureStore.offerEpoch = epoch;
+        captureStore.captured = true;
+      }
+    };
     const ownedTask =
       await this.ownedMobilityService?.findDriverTaskForRead(taskId);
     if (ownedTask) {
+      recordSnapshotEpoch(undefined);
       if (ownedTask.driverId !== driverId)
         throw this.driverTaskViewNotFound(taskId);
       const orders = await this.ownedMobilityService!.listOrdersForRead([
@@ -766,6 +779,10 @@ export class ForwarderService implements OnModuleInit {
       const forwardedOrder = this.isRepositoryReadbackEnabled()
         ? await this.refreshOrderFromRepository(taskId)
         : existingForwardedOrder;
+      // Bind offerEpoch from THIS authoritative order snapshot BEFORE
+      // awaiting presence lookup so neither an outdated local cache nor a
+      // later competing GET/re-dispatch can rebind this request's round.
+      recordSnapshotEpoch(this.resolveRestoredOfferEpoch(forwardedOrder));
       if (!this.isForwardedOrderVisibleToDriver(forwardedOrder, driverId)) {
         throw this.driverTaskViewNotFound(taskId);
       }
@@ -790,6 +807,7 @@ export class ForwarderService implements OnModuleInit {
         const cloned = this.cloneOrder(discovered);
         this.commitOrder(cloned);
         this.hydrateOrderAuditState(cloned);
+        recordSnapshotEpoch(this.resolveRestoredOfferEpoch(cloned));
         if (!this.isForwardedOrderVisibleToDriver(cloned, driverId)) {
           throw this.driverTaskViewNotFound(taskId);
         }
@@ -800,7 +818,45 @@ export class ForwarderService implements OnModuleInit {
         return this.mapForwardedOrderToView(cloned, presence);
       }
     }
+    recordSnapshotEpoch(undefined);
     throw this.driverTaskViewNotFound(taskId);
+  }
+
+  async getDriverTaskViewForReadWithOfferEpoch(
+    driverId: string,
+    taskId: string,
+    options?: { allowViewNotFoundPassthrough?: boolean },
+  ): Promise<{
+    view: UnifiedDriverTaskView | null;
+    offerEpoch: number | undefined;
+    viewNotFoundPassthrough?: boolean;
+  }> {
+    const store = {
+      offerEpoch: undefined as number | undefined,
+      captured: false,
+    };
+    return this.offerEpochCapture.run(store, async () => {
+      try {
+        const view = await this.getDriverTaskViewForRead(driverId, taskId);
+        return {
+          view,
+          offerEpoch: store.offerEpoch,
+        };
+      } catch (error) {
+        if (
+          options?.allowViewNotFoundPassthrough &&
+          error instanceof ApiRequestError &&
+          error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
+        ) {
+          return {
+            view: null,
+            offerEpoch: store.offerEpoch,
+            viewNotFoundPassthrough: true,
+          };
+        }
+        throw error;
+      }
+    });
   }
 
   private getForwardedDriverTaskView(driverId: string, taskId: string) {
@@ -1530,8 +1586,10 @@ export class ForwarderService implements OnModuleInit {
     driverId: string,
     expectedOfferEpoch: number,
   ): void {
-    const latestOfferEpoch =
-      this.orderOfferEpochs.get(order.mirrorOrderId) ?? 0;
+    const latestOfferEpoch = Math.max(
+      this.orderOfferEpochs.get(order.mirrorOrderId) ?? 0,
+      this.resolveRestoredOfferEpoch(order),
+    );
     if (latestOfferEpoch === expectedOfferEpoch) {
       return;
     }

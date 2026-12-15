@@ -510,6 +510,15 @@ export class ForwarderController {
     options?: { allowViewNotFoundPassthrough?: boolean },
   ): Promise<{ wasBroadcasted: boolean; offerEpoch: number | undefined }> {
     const serviceReads = this.forwarderService as unknown as {
+      getDriverTaskViewForReadWithOfferEpoch?: (
+        targetDriverId: string,
+        targetTaskId: string,
+        readOptions?: { allowViewNotFoundPassthrough?: boolean },
+      ) => Promise<{
+        view: UnifiedDriverTaskView | null;
+        offerEpoch: number | undefined;
+        viewNotFoundPassthrough?: boolean;
+      }>;
       getDriverTaskViewForRead?: (
         targetDriverId: string,
         targetTaskId: string,
@@ -519,53 +528,52 @@ export class ForwarderController {
         targetTaskId: string,
       ) => UnifiedDriverTaskView;
     };
-    // Captured BEFORE any await below, from THIS instance's own local cache:
-    // if the order is already known locally, this is the round the local
-    // state (hence this request) actually started from. A competing
-    // broadcast/re-dispatch racing the awaits below must not silently rebind
-    // this call to a newer round it never observed (the original cross-round
-    // landing bug) -- so for an ALREADY-known order, this pre-await value is
-    // what gets used, not whatever `this.orderOfferEpochs` says afterwards.
-    const wasLocallyKnownBeforeRead = this.hasLocallyKnownForwardedOrder(taskId);
-    const preReadOfferEpoch = this.getOrderOfferEpoch(taskId);
     let currentView: UnifiedDriverTaskView | null = null;
-    try {
-      currentView =
-        typeof serviceReads.getDriverTaskViewForRead === "function"
-          ? await serviceReads.getDriverTaskViewForRead(driverId, taskId)
-          : typeof serviceReads.getDriverTaskView === "function"
-            ? serviceReads.getDriverTaskView(driverId, taskId)
-            : null;
-    } catch (error) {
-      if (
-        options?.allowViewNotFoundPassthrough &&
-        error instanceof ApiRequestError &&
-        error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
-      ) {
-        return {
-          wasBroadcasted: false,
-          offerEpoch: wasLocallyKnownBeforeRead
-            ? preReadOfferEpoch
-            : this.getOrderOfferEpoch(taskId),
-        };
+    let offerEpoch: number | undefined;
+    if (
+      typeof serviceReads.getDriverTaskViewForReadWithOfferEpoch === "function"
+    ) {
+      const readResult =
+        await serviceReads.getDriverTaskViewForReadWithOfferEpoch(
+          driverId,
+          taskId,
+          options,
+        );
+      offerEpoch = readResult.offerEpoch;
+      if (readResult.viewNotFoundPassthrough) {
+        return { wasBroadcasted: false, offerEpoch };
       }
-      throw error;
+      currentView = readResult.view;
+    } else {
+      const wasLocallyKnownBeforeRead =
+        this.hasLocallyKnownForwardedOrder(taskId);
+      const preReadOfferEpoch = this.getOrderOfferEpoch(taskId);
+      try {
+        currentView =
+          typeof serviceReads.getDriverTaskViewForRead === "function"
+            ? await serviceReads.getDriverTaskViewForRead(driverId, taskId)
+            : typeof serviceReads.getDriverTaskView === "function"
+              ? serviceReads.getDriverTaskView(driverId, taskId)
+              : null;
+      } catch (error) {
+        if (
+          options?.allowViewNotFoundPassthrough &&
+          error instanceof ApiRequestError &&
+          error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
+        ) {
+          return {
+            wasBroadcasted: false,
+            offerEpoch: wasLocallyKnownBeforeRead
+              ? preReadOfferEpoch
+              : this.getOrderOfferEpoch(taskId),
+          };
+        }
+        throw error;
+      }
+      offerEpoch = wasLocallyKnownBeforeRead
+        ? preReadOfferEpoch
+        : this.getOrderOfferEpoch(taskId);
     }
-    // If the order was ALREADY known locally before this call, keep the
-    // pre-await snapshot above (protects against a round advancing
-    // underneath this request while it awaits `getDriverTaskViewForRead`'s
-    // own presence-backed read). If it was genuinely unknown -- a cold
-    // instance discovering it for the first time via this very call -- there
-    // is no earlier round to protect: reading the epoch only NOW (after
-    // discovery/hydration populated `this.orderOfferEpochs`) is what makes
-    // this the order's real just-discovered round instead of a never-
-    // populated local cache defaulting to 0 and falsely superseding this
-    // request. The mutating service methods below still re-validate
-    // `expectedOfferEpoch` against their own fresh canonical read under lock
-    // (`assertOfferEpochMatchesOrThrow`) either way.
-    const offerEpoch = wasLocallyKnownBeforeRead
-      ? preReadOfferEpoch
-      : this.getOrderOfferEpoch(taskId);
 
     if (currentView && currentView.localStatus !== "broadcasted") {
       return { wasBroadcasted: false, offerEpoch };
