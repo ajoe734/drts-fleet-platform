@@ -17,6 +17,7 @@ const screenMocks = vi.hoisted(() => ({
     assets: [] as Array<Record<string, unknown>>,
   })),
   setItemImpl: null as ((key: string, value: string) => Promise<void>) | null,
+  animatedSequenceDelayMs: 0,
 }));
 vi.hoisted(() => {
   (globalThis as { __DEV__?: boolean }).__DEV__ = false;
@@ -105,6 +106,7 @@ vi.mock("react-native", () => {
     Animated: {
       Value: class {
         setValue() {}
+        stopAnimation() {}
         interpolate() {
           return 0;
         }
@@ -115,11 +117,38 @@ vi.mock("react-native", () => {
           cb?.({ finished: true }),
         stop: vi.fn(),
       }),
-      sequence: () => ({
-        start: (cb?: (result: { finished: boolean }) => void) =>
-          cb?.({ finished: true }),
-        stop: vi.fn(),
-      }),
+      sequence: () => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let settled = false;
+        let finishCb: ((result: { finished: boolean }) => void) | undefined;
+        return {
+          start: (cb?: (result: { finished: boolean }) => void) => {
+            finishCb = cb;
+            if (screenMocks.animatedSequenceDelayMs > 0) {
+              timer = setTimeout(() => {
+                timer = null;
+                if (!settled) {
+                  settled = true;
+                  cb?.({ finished: true });
+                }
+              }, screenMocks.animatedSequenceDelayMs);
+              return;
+            }
+            settled = true;
+            cb?.({ finished: true });
+          },
+          stop: () => {
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (!settled) {
+              settled = true;
+              finishCb?.({ finished: false });
+            }
+          },
+        };
+      },
       spring: () => ({
         start: (cb?: (result: { finished: boolean }) => void) =>
           cb?.({ finished: true }),
@@ -824,6 +853,7 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     });
     storage.clear();
     screenMocks.params = {};
+    screenMocks.animatedSequenceDelayMs = 0;
     screenMocks.alerts.mockReset();
     screenMocks.router.push.mockReset();
     screenMocks.router.replace.mockReset();
@@ -4220,6 +4250,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     vi.setSystemTime(new Date("2026-12-14T04:10:00.000Z"));
     storage.clear();
     screenMocks.params = {};
+    screenMocks.animatedSequenceDelayMs = 0;
     screenMocks.alerts.mockReset();
     screenMocks.router.push.mockReset();
     screenMocks.router.replace.mockReset();
@@ -5554,6 +5585,244 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     }
   });
 
+  it("cancels delayed swipe accept and reject callbacks across cross-round re-broadcast, row removal, driver switch, mid-drag epoch change, and lost_race while preserving same-round swipes (R16-E)", async () => {
+    screenMocks.animatedSequenceDelayMs = 240;
+
+    type ScenarioMode =
+      | "cross_round"
+      | "row_removed"
+      | "driver_switch"
+      | "mid_drag_epoch_change"
+      | "lost_race"
+      | "same_round_ok";
+
+    const runSwipeScenario = async (
+      direction: "accept" | "reject",
+      mode: ScenarioMode,
+    ) => {
+      const postBodies: Array<{ url: string; body: Record<string, unknown> }> =
+        [];
+      let currentEpoch = 1;
+      let itemsMode: "broadcasted" | "empty" | "lost_race" = "broadcasted";
+
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          const nowIso = new Date().toISOString();
+          if (url.includes("/api/admin/flags/")) {
+            return new Response(
+              JSON.stringify({
+                data: { key: "driver-app.tasks", enabled: true },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/api/driver/task-views")) {
+            const items =
+              itemsMode === "empty"
+                ? []
+                : itemsMode === "lost_race"
+                  ? [
+                      makeForwardedBroadcastView("FWD-r16-e", {
+                        offerEpoch: currentEpoch,
+                        localStatus: "lost_race",
+                        driverActionState: "read_only",
+                        allowedActions: [],
+                        availableActions: [],
+                        refresh: {
+                          generatedAt: nowIso,
+                          staleAfterMs: 15_000,
+                          dataFreshness: "fresh",
+                          source: "live",
+                        },
+                      }),
+                    ]
+                  : [
+                      makeForwardedBroadcastView("FWD-r16-e", {
+                        offerEpoch: currentEpoch,
+                        pickupSummary: `上車點-R${currentEpoch}`,
+                        refresh: {
+                          generatedAt: nowIso,
+                          staleAfterMs: 15_000,
+                          dataFreshness: "fresh",
+                          source: "live",
+                        },
+                      }),
+                    ];
+            return new Response(
+              JSON.stringify({
+                data: {
+                  items,
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 15_000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                  opsInstructions: [],
+                  matchingSuppressions: [],
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/api/driver/forwarded-orders/FWD-r16-e/")) {
+            const parsedBody =
+              typeof init?.body === "string"
+                ? (JSON.parse(init.body) as Record<string, unknown>)
+                : {};
+            postBodies.push({ url, body: parsedBody });
+            return new Response(
+              JSON.stringify({
+                data: {
+                  action: direction,
+                  outcome:
+                    direction === "accept" ? "accept_pending" : "rejected",
+                  driverMessage:
+                    direction === "accept" ? "已送出接單" : "已婉拒",
+                  taskView: null,
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ data: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      storage.clear();
+      await clearDriverProvisioning();
+      storage.set(
+        "drts.driver.session",
+        JSON.stringify({
+          driverId: "drv-jobs-r4e",
+          deviceId: "dev-jobs-r4e",
+          accessToken: "tok-jobs-r4e",
+          refreshToken: "ref-jobs-r4e",
+          expiresAt: "2027-01-01T00:00:00.000Z",
+        }),
+      );
+      __resetDriverJobsCacheForTests();
+      await initializeDriverIdentity();
+
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      try {
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "清單檢視")!.props.onPress();
+        });
+        await flushFake();
+
+        const findSwipe = () =>
+          renderer.root.findAll(
+            (node: { props: Record<string, unknown> }) =>
+              typeof node.props.onPanResponderRelease === "function",
+          )[0];
+
+        const dx = direction === "accept" ? 120 : -120;
+
+        if (mode === "mid_drag_epoch_change") {
+          // Advance to t=4900ms, start drag on epoch 1, let 5s poll bring epoch 2, then release
+          await act(async () => {
+            vi.advanceTimersByTime(4_900);
+          });
+          await flushFake();
+          await act(async () => {
+            findSwipe()!.props.onPanResponderGrant?.({}, {});
+          });
+          currentEpoch = 2;
+          await act(async () => {
+            vi.advanceTimersByTime(100);
+          });
+          await flushFake();
+          await act(async () => {
+            findSwipe()!.props.onPanResponderRelease({}, { dx, dy: 0 });
+          });
+          await act(async () => {
+            vi.advanceTimersByTime(240);
+          });
+          await flushFake();
+        } else {
+          // Advance to t=4900ms, release swipe on epoch 1 (animation takes 240ms)
+          await act(async () => {
+            vi.advanceTimersByTime(4_900);
+          });
+          await flushFake();
+          await act(async () => {
+            const swipe = findSwipe()!;
+            swipe.props.onPanResponderGrant?.({}, {});
+            swipe.props.onPanResponderRelease({}, { dx, dy: 0 });
+          });
+
+          // At +100ms (t=5000ms), mutate state before animation finishes at +240ms
+          if (mode === "cross_round") {
+            currentEpoch = 2;
+          } else if (mode === "row_removed") {
+            itemsMode = "empty";
+          } else if (mode === "lost_race") {
+            itemsMode = "lost_race";
+          }
+          await act(async () => {
+            vi.advanceTimersByTime(100);
+          });
+          await flushFake();
+
+          if (mode === "driver_switch") {
+            await act(async () => {
+              await clearDriverProvisioning();
+            });
+            await flushFake();
+          }
+
+          await act(async () => {
+            vi.advanceTimersByTime(140);
+          });
+          await flushFake();
+        }
+
+        const confirmBtn = findButtonByText(renderer, "確認婉拒");
+        if (mode === "same_round_ok" && direction === "reject") {
+          expect(confirmBtn).toBeDefined();
+          await act(async () => {
+            confirmBtn!.props.onPress();
+          });
+          await flushFake();
+        } else {
+          expect(confirmBtn).toBeUndefined();
+        }
+        return postBodies;
+      } finally {
+        act(() => renderer.unmount());
+      }
+    };
+
+    try {
+      for (const direction of ["accept", "reject"] as const) {
+        expect(await runSwipeScenario(direction, "cross_round")).toEqual([]);
+        expect(await runSwipeScenario(direction, "row_removed")).toEqual([]);
+        expect(await runSwipeScenario(direction, "driver_switch")).toEqual([]);
+        expect(
+          await runSwipeScenario(direction, "mid_drag_epoch_change"),
+        ).toEqual([]);
+        expect(await runSwipeScenario(direction, "lost_race")).toEqual([]);
+
+        const okPosts = await runSwipeScenario(direction, "same_round_ok");
+        expect(okPosts).toHaveLength(1);
+        expect(okPosts[0]!.url).toContain(`/${direction}`);
+        expect(okPosts[0]!.body).toMatchObject({ expectedOfferEpoch: 1 });
+      }
+    } finally {
+      screenMocks.animatedSequenceDelayMs = 0;
+    }
+  });
+
   it("locks Jobs accept, reject, swipe, and confirm modal after 409 FORWARDED_OFFER_SUPERSEDED until fresh valid live reload (R7-C)", async () => {
     let phase: "superseded_409" | "cancelled" | "recovered" = "superseded_409";
     const postCalls: string[] = [];
@@ -6434,6 +6703,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     });
     storage.clear();
     screenMocks.params = {};
+    screenMocks.animatedSequenceDelayMs = 0;
     screenMocks.alerts.mockReset();
     screenMocks.router.push.mockReset();
     screenMocks.router.replace.mockReset();

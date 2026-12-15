@@ -1209,6 +1209,25 @@ function TaskCard({
   );
 }
 
+type SwipeGestureSnapshot = {
+  taskId: string;
+  offerEpoch: number | null;
+  ownerDriverId: string | null;
+  sessionEpoch: number;
+};
+
+function captureSwipeGestureSnapshot(
+  task: UnifiedDriverTaskView,
+): SwipeGestureSnapshot {
+  const scope = getDriverJobsCacheScope();
+  return {
+    taskId: task.taskId,
+    offerEpoch: task.offerEpoch ?? null,
+    ownerDriverId: scope.ownerDriverId,
+    sessionEpoch: scope.sessionEpoch,
+  };
+}
+
 function DenseTaskRow({
   task,
   order,
@@ -1222,8 +1241,8 @@ function DenseTaskRow({
   order: DriverTaskOrderSummary | null;
   busy: boolean;
   onOpen: () => void;
-  onAccept: () => void;
-  onReject: () => void;
+  onAccept: (snapshot: SwipeGestureSnapshot) => void;
+  onReject: (snapshot: SwipeGestureSnapshot) => void;
   offlineLocked: boolean;
 }) {
   useDriverLocale();
@@ -1238,6 +1257,11 @@ function DenseTaskRow({
   const deadlineLabel = formatRelativeDeadline(task.deadlineAt);
   const shortReference = formatShortReference(task.orderId);
 
+  const mountedRef = useRef(true);
+  const activeAnimationRef = useRef<Animated.CompositeAnimation | null>(null);
+  const taskRef = useRef(task);
+  taskRef.current = task;
+  const activeGestureSnapshotRef = useRef<SwipeGestureSnapshot | null>(null);
   const actionableRef = useRef(actionable);
   actionableRef.current = actionable;
   const busyRef = useRef(busy);
@@ -1246,6 +1270,38 @@ function DenseTaskRow({
   onAcceptRef.current = onAccept;
   const onRejectRef = useRef(onReject);
   onRejectRef.current = onReject;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeGestureSnapshotRef.current = null;
+      activeAnimationRef.current?.stop();
+      activeAnimationRef.current = null;
+    };
+  }, []);
+
+  const isGestureSnapshotValid = (
+    snapshot: SwipeGestureSnapshot | null,
+  ): snapshot is SwipeGestureSnapshot => {
+    if (
+      !snapshot ||
+      !mountedRef.current ||
+      !actionableRef.current ||
+      busyRef.current ||
+      !isDriverIdentityProvisioned()
+    ) {
+      return false;
+    }
+    const latestTask = taskRef.current;
+    const latestScope = getDriverJobsCacheScope();
+    return (
+      latestTask.taskId === snapshot.taskId &&
+      (latestTask.offerEpoch ?? null) === snapshot.offerEpoch &&
+      latestScope.ownerDriverId === snapshot.ownerDriverId &&
+      latestScope.sessionEpoch === snapshot.sessionEpoch
+    );
+  };
 
   const resetSwipe = () => {
     Animated.spring(translateX, {
@@ -1256,8 +1312,12 @@ function DenseTaskRow({
     }).start();
   };
 
-  const triggerAction = (direction: SwipeActionDirection) => {
-    Animated.sequence([
+  const triggerAction = (
+    direction: SwipeActionDirection,
+    snapshot: SwipeGestureSnapshot,
+  ) => {
+    activeAnimationRef.current?.stop();
+    const anim = Animated.sequence([
       Animated.timing(translateX, {
         toValue: direction === "accept" ? SWIPE_LIMIT : -SWIPE_LIMIT,
         duration: 110,
@@ -1268,14 +1328,19 @@ function DenseTaskRow({
         duration: 130,
         useNativeDriver: true,
       }),
-    ]).start(({ finished }) => {
-      if (!finished || !actionableRef.current || busyRef.current) {
+    ]);
+    activeAnimationRef.current = anim;
+    anim.start(({ finished }) => {
+      if (activeAnimationRef.current === anim) {
+        activeAnimationRef.current = null;
+      }
+      if (!finished || !isGestureSnapshotValid(snapshot)) {
         return;
       }
       if (direction === "accept") {
-        onAcceptRef.current();
+        onAcceptRef.current(snapshot);
       } else {
-        onRejectRef.current();
+        onRejectRef.current(snapshot);
       }
     });
   };
@@ -1288,9 +1353,19 @@ function DenseTaskRow({
         Math.abs(gestureState.dx) > 6 &&
         Math.abs(gestureState.dx) > Math.abs(gestureState.dy),
       onPanResponderGrant: () => {
+        activeAnimationRef.current?.stop();
+        activeAnimationRef.current = null;
         translateX.stopAnimation();
+        activeGestureSnapshotRef.current = captureSwipeGestureSnapshot(
+          taskRef.current,
+        );
       },
       onPanResponderMove: (_, gestureState) => {
+        if (!activeGestureSnapshotRef.current) {
+          activeGestureSnapshotRef.current = captureSwipeGestureSnapshot(
+            taskRef.current,
+          );
+        }
         const clamped = Math.max(
           -SWIPE_LIMIT,
           Math.min(SWIPE_LIMIT, gestureState.dx),
@@ -1298,21 +1373,28 @@ function DenseTaskRow({
         translateX.setValue(clamped);
       },
       onPanResponderRelease: (_, gestureState) => {
-        if (!actionableRef.current || busyRef.current) {
+        const snapshot =
+          activeGestureSnapshotRef.current ??
+          captureSwipeGestureSnapshot(taskRef.current);
+        activeGestureSnapshotRef.current = null;
+        if (!isGestureSnapshotValid(snapshot)) {
           resetSwipe();
           return;
         }
         if (gestureState.dx >= SWIPE_TRIGGER) {
-          triggerAction("accept");
+          triggerAction("accept", snapshot);
           return;
         }
         if (gestureState.dx <= -SWIPE_TRIGGER) {
-          triggerAction("reject");
+          triggerAction("reject", snapshot);
           return;
         }
         resetSwipe();
       },
-      onPanResponderTerminate: resetSwipe,
+      onPanResponderTerminate: () => {
+        activeGestureSnapshotRef.current = null;
+        resetSwipe();
+      },
       onPanResponderTerminationRequest: () => true,
     }),
   ).current;
@@ -2069,23 +2151,59 @@ export default function JobsScreen() {
     networkOffline,
   ]);
 
-  function requestForwardedReject(task: UnifiedDriverTaskView) {
+  function resolveSwipeActionTarget(
+    task: UnifiedDriverTaskView,
+    expectedSnapshot?: SwipeGestureSnapshot,
+  ): UnifiedDriverTaskView | null {
+    if (!jobsMountedRef.current || !isDriverIdentityProvisioned()) {
+      return null;
+    }
+    const latestScope = getDriverJobsCacheScope();
     if (
+      expectedSnapshot &&
+      (task.taskId !== expectedSnapshot.taskId ||
+        latestScope.ownerDriverId !== expectedSnapshot.ownerDriverId ||
+        latestScope.sessionEpoch !== expectedSnapshot.sessionEpoch)
+    ) {
+      return null;
+    }
+    const latestTask =
+      tasksRef.current.find((candidate) => candidate.taskId === task.taskId) ??
+      null;
+    if (!latestTask) {
+      return expectedSnapshot ? null : task;
+    }
+    const targetEpoch = expectedSnapshot
+      ? expectedSnapshot.offerEpoch
+      : (task.offerEpoch ?? null);
+    if ((latestTask.offerEpoch ?? null) !== targetEpoch) {
+      return null;
+    }
+    return latestTask;
+  }
+
+  function requestForwardedReject(
+    task: UnifiedDriverTaskView,
+    expectedSnapshot?: SwipeGestureSnapshot,
+  ) {
+    const targetTask = resolveSwipeActionTarget(task, expectedSnapshot);
+    if (
+      !targetTask ||
       pendingForwardedRejectRef.current !== null ||
       submittingTaskIdRef.current !== null ||
-      isJobsActionLocked(task, Date.now()) ||
-      !isForwardedTaskActionAuthorized(task, "reject")
+      isJobsActionLocked(targetTask, Date.now()) ||
+      !isForwardedTaskActionAuthorized(targetTask, "reject")
     ) {
       return;
     }
     const scope = getDriverJobsCacheScope();
     setPendingForwardedReject({
-      taskId: task.taskId,
-      offerEpoch: task.offerEpoch ?? null,
+      taskId: targetTask.taskId,
+      offerEpoch: targetTask.offerEpoch ?? null,
       ownerDriverId: scope.ownerDriverId,
       sessionEpoch: scope.sessionEpoch,
-      platformLabel: getTaskPlatformName(task),
-      externalOrderId: task.externalOrderId ?? null,
+      platformLabel: getTaskPlatformName(targetTask),
+      externalOrderId: targetTask.externalOrderId ?? null,
     });
   }
 
@@ -2116,12 +2234,17 @@ export default function JobsScreen() {
   async function handleSwipeAction(
     task: UnifiedDriverTaskView,
     action: SwipeActionDirection,
+    expectedSnapshot?: SwipeGestureSnapshot,
   ) {
     if (submittingTaskIdRef.current !== null) {
       return;
     }
+    const targetTask = resolveSwipeActionTarget(task, expectedSnapshot);
+    if (!targetTask) {
+      return;
+    }
 
-    if (isJobsActionLocked(task, Date.now())) {
+    if (isJobsActionLocked(targetTask, Date.now())) {
       setActiveNotice({
         tone: "warn",
         title: cacheStale ? driverMessage("m2020") : driverMessage("m2017"),
@@ -2129,7 +2252,7 @@ export default function JobsScreen() {
       return;
     }
 
-    if (!isForwardedTaskActionAuthorized(task, action)) {
+    if (!isForwardedTaskActionAuthorized(targetTask, action)) {
       setActiveNotice({
         tone: "warn",
         title: driverMessage("m2090"),
@@ -2150,9 +2273,9 @@ export default function JobsScreen() {
     };
 
     try {
-      setSubmittingTaskId(task.taskId);
+      setSubmittingTaskId(targetTask.taskId);
       setActiveNotice(null);
-      const actionOfferEpoch = task.offerEpoch ?? null;
+      const actionOfferEpoch = targetTask.offerEpoch ?? null;
       const offerEpochOption =
         typeof actionOfferEpoch === "number"
           ? { expectedOfferEpoch: actionOfferEpoch }
@@ -2160,23 +2283,26 @@ export default function JobsScreen() {
       const result =
         action === "accept"
           ? offerEpochOption
-            ? await acceptForwardedDriverOffer(task.taskId, offerEpochOption)
-            : await acceptForwardedDriverOffer(task.taskId)
+            ? await acceptForwardedDriverOffer(
+                targetTask.taskId,
+                offerEpochOption,
+              )
+            : await acceptForwardedDriverOffer(targetTask.taskId)
           : offerEpochOption
             ? await rejectForwardedDriverOffer(
-                task.taskId,
+                targetTask.taskId,
                 "driver_declined_forwarded_offer",
                 offerEpochOption,
               )
             : await rejectForwardedDriverOffer(
-                task.taskId,
+                targetTask.taskId,
                 "driver_declined_forwarded_offer",
               );
       if (!isCurrentAction()) return;
       const resultOfferEpoch = result.taskView?.offerEpoch ?? actionOfferEpoch;
       if (result.actionReceipt) {
         setScopedActionReceipt({
-          taskId: task.taskId,
+          taskId: targetTask.taskId,
           offerEpoch: resultOfferEpoch,
           receipt: result.actionReceipt,
           observedNonBroadcasted: false,
@@ -2496,8 +2622,10 @@ export default function JobsScreen() {
                 busy={submittingTaskId === task.taskId}
                 offlineLocked={isTaskActionLocked(task)}
                 onOpen={() => openTripWorkspace(task.taskId)}
-                onAccept={() => void handleSwipeAction(task, "accept")}
-                onReject={() => requestForwardedReject(task)}
+                onAccept={(snapshot) =>
+                  void handleSwipeAction(task, "accept", snapshot)
+                }
+                onReject={(snapshot) => requestForwardedReject(task, snapshot)}
               />
             ))
           )}
