@@ -1162,6 +1162,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     session: {} as Record<string, unknown>,
     receipt: null as object | null,
     command: null as object | null,
+    confirmation: null as object | null,
     eligibility: "eligible_auto",
   };
   const repository = {
@@ -1239,7 +1240,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       rows.get(ref) ?? null,
     findReceiptByActionKey: async () => state.command,
     findOperationReceiptByExecutionRef: async () => state.receipt,
-    findActiveSessionConfirmation: async () => null,
+    findActiveSessionConfirmation: async () => state.confirmation,
   };
   const sessions = {
     getDialogueSnapshotRestoration: (sid: string) =>
@@ -1342,6 +1343,29 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
     { operation_ref: intents[0]!.operationRef },
     { operation_ref: intents[0]!.operationRef },
   ]);
+  const third = f.wires[2]!;
+  third.start("again");
+  third.propose("again", "three", "prepare_booking", {
+    ...booking("next"),
+    passenger_count: 2,
+  });
+  await tick();
+  expect(third.outputs()).toEqual([["three", "ok"]]);
+  expect(rows.size).toBe(1);
+  expect(
+    [...proposals.values()].map((p) => [
+      p.operationRef,
+      p.proposalVersion,
+      p.status,
+    ]),
+  ).toEqual([
+    [intents[0]!.operationRef, 1, "invalidated"],
+    [intents[0]!.operationRef, 2, "invalidated"],
+    [intents[0]!.operationRef, 3, "prepared"],
+  ]);
+  expect([...proposals.values()][2]?.authoritativeReadback).toContain(
+    "乘客 2 位",
+  );
 });
 
 const changes = {
@@ -1394,7 +1418,9 @@ it.each([
         randomBytes(32).toString("base64"),
       );
       vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
-      onTestFinished(() => vi.unstubAllEnvs());
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
       Object.assign(args, {
         contact_ref: await verifyCallbackContact((call) =>
           d.invoke(call, 1, "verify"),
@@ -1461,6 +1487,10 @@ const prepare = (task = "next") =>
 it.each([
   "foreign session",
   "foreign intent",
+  "foreign call",
+  "accepted confirmation",
+  "pending commit",
+  "expired snapshot",
   "foreign proposal",
   "missing intent",
   "wrong task",
@@ -1482,6 +1512,20 @@ it.each([
     switch (reason) {
       case "foreign session":
         Object.assign(f.store.snapshot!, { voice_session_id: "other" });
+        break;
+      case "foreign call":
+        state.session.callId = "different";
+        break;
+      case "accepted confirmation":
+        state.confirmation = { intentId: row.intentId, state: "accepted" };
+        break;
+      case "pending commit":
+        state.session.commitStatus = "pending";
+        break;
+      case "expired snapshot":
+        Object.assign(f.store.snapshot!, {
+          retention_expires_at: new Date(0).toISOString(),
+        });
         break;
       case "foreign intent":
         row.voiceSessionId = "other";
@@ -1546,6 +1590,59 @@ it("VA-R06 B keeps same-event replay idempotent but scopes reused call IDs by ge
   expect(next.data.proposal_ref).not.toBe(proposal.proposalRef);
   expect(await invoke(prepare(), 2, "one")).toEqual(next);
   expect(rows.size).toBe(1);
+  expect(proposals.size).toBe(2);
+});
+
+it("VA-R06 B restores a legacy operation instead of recomputing a key from the new event or task", async () => {
+  const { f, rows, row, proposal, invoke } = await preparedDomain();
+  // Storage boundary only. Existing sessions may still hold pre-migration keys.
+  const ref = "op_book_9af464a6de57";
+  rows.delete(row.operationRef);
+  row.operationRef = ref;
+  rows.set(ref, row);
+  proposal.operationRef = ref;
+  const snapshot = f.store.snapshot as {
+    content: { tasks: { operationRef: string }[] };
+  };
+  snapshot.content.tasks[0]!.operationRef = ref;
+  const result = await invoke(prepare());
+  expect(result).toMatchObject({ outcome: "ok", data: { operation_ref: ref } });
+  expect(rows.size).toBe(1);
+});
+
+it.each(["order", "effect"])(
+  "VA-R06 B refuses a changed refund %s even when both bookings are accessible",
+  async (change) => {
+    const f = await setup();
+    const d = domain(f);
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", "prepare_refund", refund);
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    if (change === "effect") d.state.eligibility = "review_required";
+    const result = await d.invoke({
+      name: "prepare_refund",
+      args: { ...refund, booking_ref: change === "order" ? "other" : "order" },
+    });
+    expect(result.outcome).toBe("rejected");
+    expect(d.intents).toHaveLength(1);
+    expect(d.proposals.size).toBe(1);
+  },
+);
+
+it("VA-R06 B does not accept a changed payload on the same tool event", async () => {
+  const { invoke, proposals } = await preparedDomain();
+  const result = await invoke(prepare());
+  expect(result.outcome).toBe("ok");
+  const retry = await invoke(
+    voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: "prepare_booking",
+      args: { ...booking("next"), passenger_count: 2 },
+    }),
+  );
+  expect(retry.outcome).toBe("rejected");
   expect(proposals.size).toBe(2);
 });
 
