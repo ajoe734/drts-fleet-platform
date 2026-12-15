@@ -5218,3 +5218,167 @@ it.each([
     expect(d.intents).toHaveLength(count + Number(allowed));
   },
 );
+
+async function editTrip(generation: number, field: string, hold = true) {
+  const f = await setup();
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  let wire = f.wires[0]!;
+  wire.ready();
+  wire.start("initial");
+  wire.propose("initial", "first", "prepare_booking", {
+    ...booking(""),
+    task_ref: undefined,
+  });
+  await tick();
+  expect(wire.outputs()).toEqual([["first", "ok"]]);
+  const first = [...d.proposals.values()][0]!;
+  if (generation === 2) wire = await replaceWire(f);
+  const args = {
+    ...booking(first.taskRef),
+    ...(field === "destination" ? { dropoff_location_ref: "new-stop" } : {}),
+    ...(field === "pickup" ? { pickup_location_ref: "new-stop" } : {}),
+    ...(field === "time"
+      ? {
+          timing: {
+            mode: "scheduled",
+            pickup_at: "2030-12-20T08:30:00+08:00",
+            time_zone: "Asia/Taipei",
+          },
+        }
+      : {}),
+    ...(field === "passengers" ? { passenger_count: 2 } : {}),
+  };
+  const gate = deferred();
+  let saved: VoiceToolExecutionResult | undefined;
+  f.store.execute = async (req) => {
+    const result = await d.throughGateway(req);
+    if (req.trustedContext.providerCallId === "update") {
+      saved = result;
+      if (hold) await gate.ready;
+    }
+    return result;
+  };
+  wire.propose(
+    generation === 1 ? "initial" : "resumed",
+    "update",
+    "prepare_booking",
+    args,
+  );
+  await tick();
+  const update = [...d.proposals.values()][1]!;
+  expect(saved).toMatchObject({
+    outcome: "ok",
+    data: {
+      operation_ref: first.operationRef,
+      proposal_ref: update.proposalRef,
+    },
+  });
+  expect(f.store.writes).toHaveLength(hold ? 1 : 2);
+  const resume = async () => {
+    wire.close();
+    await tick(generation === 1 ? 250 : 500);
+    const next = f.wires[generation]!;
+    next.ready();
+    await tick();
+    return next;
+  };
+  return { f, d, first, wire, args, gate, update, resume };
+}
+
+it.each(
+  [1, 2].flatMap((generation) =>
+    ["destination", "pickup", "time", "passengers"].flatMap((field) =>
+      [false, true].map((hold) => [generation, field, hold] as const),
+    ),
+  ),
+)(
+  "VA-R06 S reconciles generation %s booking edit to %s (response held=%s)",
+  async (generation, field, hold) => {
+    const { f, d, first, wire, args, gate, update, resume } = await editTrip(
+      generation,
+      field,
+      hold,
+    );
+    const next = await resume();
+    expect(f.route.isConnected()).toBe(true);
+    const call = restoredPreparation(next);
+    expect(call.args).toMatchObject(args);
+    expect(first.status).toBe("invalidated");
+    expect(update.proposalVersion).toBe(2);
+    expect(f.store.writes).toHaveLength(2);
+    expect(f.store.writes[1]?.content.tasks).toMatchObject([
+      {
+        operationRef: first.operationRef,
+        taskRef: first.taskRef,
+        activeProposalRef: update.proposalRef,
+      },
+    ]);
+    expect(
+      f.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+    ).toHaveLength(2);
+    next.start("retry");
+    next.propose("retry", "stale", "present_confirmation", {
+      proposal_ref: update.proposalRef,
+    });
+    next.propose("retry", "split", "prepare_booking", {
+      ...args,
+      task_ref: "unissued-ref",
+    });
+    next.propose("retry", "update", call.name, call.args);
+    await tick();
+    expect(next.outputs()).toEqual([
+      ["stale", "rejected"],
+      ["split", "rejected"],
+      ["update", "ok"],
+    ]);
+    gate.release();
+    await tick();
+    expect(wire.outputs().some(([id]) => id === "update")).toBe(!hold);
+    expect(d.rows.size).toBe(1);
+    expect(d.proposals.size).toBe(3);
+    expect(f.store.writes).toHaveLength(3);
+  },
+);
+
+it.each([
+  "old goal",
+  "wrong goal",
+  "unrelated event",
+  "wrong operation",
+  "accepted",
+  "revoked",
+  "no revalidation",
+  "ordinary read",
+])("VA-R06 S fences an unverified target change with %s", async (reason) => {
+  const { f, d, first, update, gate, resume } = await editTrip(
+    2,
+    "destination",
+    reason !== "ordinary read",
+  );
+  if (reason === "revoked") d.state.session.controlOwner = "human";
+  if (reason === "accepted")
+    d.state.confirmation = { intentId: first.intentId, state: "accepted" };
+  if (reason === "wrong operation") update.operationRef = "foreign";
+  f.store.execute = async (req) => {
+    const result = await d.throughGateway(req);
+    if (reason === "unrelated event")
+      result.data.reconciled_proposal_ref = first.proposalRef;
+    if (reason === "no revalidation") delete result.data.revalidation;
+    if (["old goal", "wrong goal", "ordinary read"].includes(reason)) {
+      const call = result.data.revalidation as {
+        args: Record<string, unknown>;
+      };
+      call.args.dropoff_location_ref =
+        reason === "old goal" ? "dropoff" : "elsewhere";
+    }
+    return result;
+  };
+  const next = await resume();
+  gate.release();
+  await tick();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent.join("")).not.toContain("dialogue_restored");
+  expect(d.rows.size).toBe(1);
+  expect(f.store.writes).toHaveLength(reason === "ordinary read" ? 2 : 1);
+});
