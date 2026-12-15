@@ -71,6 +71,13 @@ function buildEffectiveOfferEpochSql(
   )`;
 }
 
+export class ForwardedOrderWriteConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ForwardedOrderWriteConflictError";
+  }
+}
+
 export type ForwarderState = {
   forwardedOrders: ForwardedOrderRecord[];
   adapterHealth: AdapterHealthRecord[];
@@ -395,6 +402,29 @@ export class ForwarderRepository {
                   )
               )
             )
+            AND NOT (
+              EXCLUDED.status <> 'broadcasted'
+              AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+              AND jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims') = 'object'
+              AND EXISTS (
+                SELECT 1
+                FROM jsonb_each(ops.phase1_forwarded_orders.record->'acceptRelayClaims') AS existing_dispatched(claim_driver_id, claim_val)
+                WHERE jsonb_typeof(claim_val) = 'object'
+                  AND (claim_val->>'state') = 'dispatched'
+                  AND jsonb_typeof(claim_val->'offerEpoch') = 'number'
+                  AND (claim_val->>'offerEpoch') ~ '^[0-9]+$'
+                  AND (claim_val->>'offerEpoch')::bigint = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+                  AND NOT (
+                    jsonb_typeof(EXCLUDED.record->'acceptRelayClaims') = 'object'
+                    AND jsonb_typeof(EXCLUDED.record->'acceptRelayClaims'->claim_driver_id) = 'object'
+                    AND (EXCLUDED.record->'acceptRelayClaims'->claim_driver_id->>'state') = 'dispatched'
+                    AND jsonb_typeof(EXCLUDED.record->'acceptRelayClaims'->claim_driver_id->'offerEpoch') = 'number'
+                    AND (EXCLUDED.record->'acceptRelayClaims'->claim_driver_id->>'offerEpoch') ~ '^[0-9]+$'
+                    AND (EXCLUDED.record->'acceptRelayClaims'->claim_driver_id->>'offerEpoch')::bigint = (claim_val->>'offerEpoch')::bigint
+                    AND (EXCLUDED.record->'acceptRelayClaims'->claim_driver_id->>'claimId') IS NOT DISTINCT FROM (claim_val->>'claimId')
+                  )
+              )
+            )
         `,
         [
           order.mirrorOrderId,
@@ -415,7 +445,7 @@ export class ForwarderRepository {
       // callers route it through honest-uncertain/markSyncFailed handling
       // instead of reporting silent success for an unapplied stale draft.
       if ((result.rowCount ?? 0) === 0) {
-        throw new Error(
+        throw new ForwardedOrderWriteConflictError(
           `forwarded order ${order.mirrorOrderId} write did not apply: canonical row already has newer timestamp, higher effective offerEpoch, or conflicting/protected driverActionAudits`,
         );
       }
@@ -483,9 +513,16 @@ export class ForwarderRepository {
             : String(failure.reason),
         )
         .join("; ");
-      throw new Error(
-        `${failures.length}/${writes.length} forwarder persistence write(s) failed: ${detail}`,
-      );
+      const message = `${failures.length}/${writes.length} forwarder persistence write(s) failed: ${detail}`;
+      if (
+        failures.every(
+          (failure) =>
+            failure.reason instanceof ForwardedOrderWriteConflictError,
+        )
+      ) {
+        throw new ForwardedOrderWriteConflictError(message);
+      }
+      throw new Error(message);
     }
   }
 
@@ -609,15 +646,27 @@ export class ForwarderRepository {
     const result = await this.databaseService!.query(
       `
         UPDATE ops.phase1_forwarded_orders
-        SET record = jsonb_set(
-          CASE
-            WHEN jsonb_typeof(record->'acceptRelayClaims') = 'object' THEN record
-            ELSE jsonb_set(record, '{acceptRelayClaims}', '{}'::jsonb, true)
-          END,
-          ARRAY['acceptRelayClaims', $4::text],
-          $2::jsonb,
-          true
-        )
+        SET
+          updated_at = GREATEST(updated_at + interval '1 millisecond', (($2::jsonb->>'claimedAt')::timestamptz)),
+          record = jsonb_set(
+            jsonb_set(
+              CASE
+                WHEN jsonb_typeof(record->'acceptRelayClaims') = 'object' THEN record
+                ELSE jsonb_set(record, '{acceptRelayClaims}', '{}'::jsonb, true)
+              END,
+              ARRAY['acceptRelayClaims', $4::text],
+              $2::jsonb,
+              true
+            ),
+            '{updatedAt}',
+            to_jsonb(
+              to_char(
+                GREATEST(updated_at + interval '1 millisecond', (($2::jsonb->>'claimedAt')::timestamptz)) AT TIME ZONE 'UTC',
+                'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+              )
+            ),
+            true
+          )
         WHERE mirror_order_id = $1
           AND status = 'broadcasted'
           AND ${buildEffectiveOfferEpochSql("record", "status")} = $3::bigint
@@ -733,15 +782,27 @@ export class ForwarderRepository {
     const result = await executor.query<JsonRecordRow>(
       `
         UPDATE ops.phase1_forwarded_orders
-        SET record = jsonb_set(
-          record,
-          ARRAY['acceptRelayClaims', $4::text],
-          (record->'acceptRelayClaims'->$4::text) || jsonb_build_object(
-            'state', 'dispatched',
-            'dispatchedAt', $6::text
-          ),
-          true
-        )
+        SET
+          updated_at = GREATEST(updated_at + interval '1 millisecond', $6::timestamptz),
+          record = jsonb_set(
+            jsonb_set(
+              record,
+              ARRAY['acceptRelayClaims', $4::text],
+              (record->'acceptRelayClaims'->$4::text) || jsonb_build_object(
+                'state', 'dispatched',
+                'dispatchedAt', $6::text
+              ),
+              true
+            ),
+            '{updatedAt}',
+            to_jsonb(
+              to_char(
+                GREATEST(updated_at + interval '1 millisecond', $6::timestamptz) AT TIME ZONE 'UTC',
+                'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+              )
+            ),
+            true
+          )
         WHERE mirror_order_id = $1
           AND status = 'broadcasted'
           AND ${buildEffectiveOfferEpochSql("record", "status")} = $3::bigint

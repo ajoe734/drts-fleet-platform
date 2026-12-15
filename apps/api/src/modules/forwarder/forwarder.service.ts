@@ -56,6 +56,7 @@ import {
   type ForwarderAdapterInterface,
 } from "./forwarder-adapter.interface";
 import {
+  ForwardedOrderWriteConflictError,
   ForwarderRepository,
   resolveEffectiveForwardedOfferEpoch,
   type PersistForwarderChanges,
@@ -932,6 +933,7 @@ export class ForwarderService implements OnModuleInit {
     order: ForwardedOrderRecord,
     driverId: string,
   ): boolean {
+    const effectiveEpoch = this.resolveRestoredOfferEpoch(order);
     switch (order.status) {
       case "received":
         return false;
@@ -942,10 +944,19 @@ export class ForwarderService implements OnModuleInit {
         return order.acceptedDriverId !== null
           ? order.acceptedDriverId === driverId
           : order.candidateDriverIds.includes(driverId);
+      case "sync_failed":
+        return (
+          order.acceptedDriverId === driverId ||
+          (order.acceptedDriverId === null &&
+            this.hasDispatchedAcceptRelayClaimForEpoch(
+              order,
+              driverId,
+              effectiveEpoch,
+            ))
+        );
       case "accept_pending":
       case "confirmed_by_platform":
       case "completed_synced":
-      case "sync_failed":
         return order.acceptedDriverId === driverId;
       default:
         return false;
@@ -1004,13 +1015,22 @@ export class ForwarderService implements OnModuleInit {
         );
         if (
           forwardedOrder.status === "sync_failed" &&
-          forwardedOrder.acceptedDriverId === driverId &&
+          (forwardedOrder.acceptedDriverId === driverId ||
+            (forwardedOrder.acceptedDriverId === null &&
+              this.hasDispatchedAcceptRelayClaimForEpoch(
+                forwardedOrder,
+                driverId,
+                initialOfferEpoch > 0
+                  ? initialOfferEpoch
+                  : this.resolveRestoredOfferEpoch(forwardedOrder),
+              ))) &&
           !this.isPersistenceUncertainError(error)
         ) {
           return this.buildForwardedDriverActionResponse(
             "accept",
             "sync_failed",
             forwardedOrder,
+            driverId,
           );
         }
         throw error;
@@ -1030,7 +1050,22 @@ export class ForwarderService implements OnModuleInit {
       );
     }
 
-    if (forwardedOrder.acceptedDriverId !== driverId) {
+    const effectiveAcceptEpoch =
+      initialOfferEpoch > 0
+        ? initialOfferEpoch
+        : this.resolveRestoredOfferEpoch(forwardedOrder);
+    const hasFailedDispatchedClaim =
+      forwardedOrder.status === "sync_failed" &&
+      forwardedOrder.acceptedDriverId === null &&
+      this.hasDispatchedAcceptRelayClaimForEpoch(
+        forwardedOrder,
+        driverId,
+        effectiveAcceptEpoch,
+      );
+    if (
+      forwardedOrder.acceptedDriverId !== driverId &&
+      !hasFailedDispatchedClaim
+    ) {
       throw this.driverTaskViewNotFound(taskId);
     }
 
@@ -1061,6 +1096,7 @@ export class ForwarderService implements OnModuleInit {
       "accept",
       this.resolveForwardedOutcomeFromStatus(forwardedOrder.status),
       forwardedOrder,
+      driverId,
     );
   }
 
@@ -1434,10 +1470,8 @@ export class ForwarderService implements OnModuleInit {
 
       // Non-transactional path: ensure presence is never older than the final
       // canonical order readback before evaluating descriptor and committing.
-      let presence: PlatformPresenceRecord | null = null;
-      let previousFingerprint: string | null = null;
-      for (let pass = 0; pass < 4; pass += 1) {
-        if (pass > 0 && this.isRepositoryReadbackEnabled()) {
+      for (let writeAttempt = 0; writeAttempt < 4; writeAttempt += 1) {
+        if (writeAttempt > 0 && this.isRepositoryReadbackEnabled()) {
           canonical = await this.refreshOrderFromRepository(taskId);
           if (expectedOfferEpoch !== undefined) {
             this.assertOfferEpochMatchesOrThrow(
@@ -1457,19 +1491,10 @@ export class ForwarderService implements OnModuleInit {
             throw this.driverTaskViewNotFound(taskId);
           }
         }
-
-        const presenceOrPromise = this.getDriverPlatformPresence(
-          driverId,
-          canonical.platformCode,
-        );
-        if (
-          presenceOrPromise &&
-          typeof (
-            presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
-          ).then === "function"
-        ) {
-          presence = await presenceOrPromise;
-          if (this.isRepositoryReadbackEnabled()) {
+        let presence: PlatformPresenceRecord | null = null;
+        let previousFingerprint: string | null = null;
+        for (let pass = 0; pass < 4; pass += 1) {
+          if (pass > 0 && this.isRepositoryReadbackEnabled()) {
             canonical = await this.refreshOrderFromRepository(taskId);
             if (expectedOfferEpoch !== undefined) {
               this.assertOfferEpochMatchesOrThrow(
@@ -1489,55 +1514,107 @@ export class ForwarderService implements OnModuleInit {
               throw this.driverTaskViewNotFound(taskId);
             }
           }
-          const syncPresence = this.getDriverPlatformPresenceSnapshotSync(
+
+          const presenceOrPromise = this.getDriverPlatformPresence(
             driverId,
             canonical.platformCode,
           );
-          if (syncPresence !== undefined) {
-            presence = syncPresence;
+          if (
+            presenceOrPromise &&
+            typeof (
+              presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
+            ).then === "function"
+          ) {
+            presence = await presenceOrPromise;
+            if (this.isRepositoryReadbackEnabled()) {
+              canonical = await this.refreshOrderFromRepository(taskId);
+              if (expectedOfferEpoch !== undefined) {
+                this.assertOfferEpochMatchesOrThrow(
+                  canonical,
+                  driverId,
+                  expectedOfferEpoch,
+                );
+              }
+              if (canonical.status !== "broadcasted") {
+                return this.resolveNonBroadcastedRejectResponse(
+                  canonical,
+                  taskId,
+                  driverId,
+                );
+              }
+              if (!canonical.candidateDriverIds.includes(driverId)) {
+                throw this.driverTaskViewNotFound(taskId);
+              }
+            }
+            const syncPresence = this.getDriverPlatformPresenceSnapshotSync(
+              driverId,
+              canonical.platformCode,
+            );
+            if (syncPresence !== undefined) {
+              presence = syncPresence;
+              break;
+            }
+            const nextFingerprint = `${canonical.updatedAt}|${this.resolveRestoredOfferEpoch(canonical)}|${presence?.status ?? ""}|${presence?.bindingState ?? ""}|${presence?.bindingEpoch ?? ""}|${String(presence?.canReceiveOrders ?? "")}|${String(this.hasDispatchedAcceptRelayClaim(canonical, driverId))}`;
+            if (previousFingerprint === nextFingerprint) {
+              break;
+            }
+            previousFingerprint = nextFingerprint;
+          } else {
+            presence = presenceOrPromise as PlatformPresenceRecord | null;
             break;
           }
-          const nextFingerprint = `${canonical.updatedAt}|${this.resolveRestoredOfferEpoch(canonical)}|${presence?.status ?? ""}|${presence?.bindingState ?? ""}|${presence?.bindingEpoch ?? ""}|${String(presence?.canReceiveOrders ?? "")}|${String(this.hasDispatchedAcceptRelayClaim(canonical, driverId))}`;
-          if (previousFingerprint === nextFingerprint) {
-            break;
-          }
-          previousFingerprint = nextFingerprint;
-        } else {
-          presence = presenceOrPromise as PlatformPresenceRecord | null;
-          break;
         }
-      }
 
-      this.assertRejectDescriptorEnabledOrThrow(canonical, presence, driverId);
-      const finalSyncPresence = this.getDriverPlatformPresenceSnapshotSync(
-        driverId,
-        canonical.platformCode,
-      );
-      if (finalSyncPresence !== undefined) {
-        this.assertRejectDescriptorEnabledOrThrow(
-          canonical,
-          finalSyncPresence,
+        this.assertRejectDescriptorEnabledOrThrow(canonical, presence, driverId);
+        const finalSyncPresence = this.getDriverPlatformPresenceSnapshotSync(
           driverId,
+          canonical.platformCode,
         );
-      }
+        if (finalSyncPresence !== undefined) {
+          this.assertRejectDescriptorEnabledOrThrow(
+            canonical,
+            finalSyncPresence,
+            driverId,
+          );
+        }
 
-      const { draft, effectiveOfferEpoch, effectiveRequestId, auditId } =
-        buildRejectDraft(canonical);
-      this.clearStaleMirrorWriteAckUncertainty(draft);
-      try {
-        await this.persistChanges(
-          { forwardedOrders: [this.cloneOrder(draft)] },
-          "reject_forwarded_order",
+        const { draft, effectiveOfferEpoch, effectiveRequestId, auditId } =
+          buildRejectDraft(canonical);
+        this.clearStaleMirrorWriteAckUncertainty(draft);
+        try {
+          await this.persistChanges(
+            { forwardedOrders: [this.cloneOrder(draft)] },
+            "reject_forwarded_order",
+          );
+        } catch (error) {
+          if (
+            writeAttempt < 3 &&
+            error instanceof ForwardedOrderWriteConflictError
+          ) {
+            const progressed = await this.readLatestConflictingOrder(
+              taskId,
+              canonical,
+            );
+            if (progressed) {
+              continue;
+            }
+          }
+          return handlePersistConflictOrFailure(draft, error, effectiveRequestId);
+        }
+        this.commitOrder(draft);
+        return finalizeCommittedReject(
+          draft,
+          effectiveOfferEpoch,
+          effectiveRequestId,
+          auditId,
         );
-      } catch (error) {
-        return handlePersistConflictOrFailure(draft, error, effectiveRequestId);
       }
-      this.commitOrder(draft);
-      return finalizeCommittedReject(
-        draft,
-        effectiveOfferEpoch,
-        effectiveRequestId,
-        auditId,
+      throw new ApiRequestError(
+        HttpStatus.BAD_GATEWAY,
+        "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        "Forwarded order mirror write was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+        { orderId: taskId, context: "reject_forwarded_order", persisted: false },
+        true,
       );
     });
   }
@@ -2453,16 +2530,53 @@ export class ForwarderService implements OnModuleInit {
     return [...byDriver.values()];
   }
 
-  private resolveDispatchedAcceptClaimForConfirmation(
+  private hasDispatchedAcceptRelayClaimForEpoch(
+    order: ForwardedOrderRecord,
+    driverId: string,
+    offerEpoch: number,
+  ): boolean {
+    if (!driverId || offerEpoch <= 0) {
+      return false;
+    }
+    const claim = this.getAcceptRelayClaimForDriver(order, driverId);
+    if (!claim) {
+      return false;
+    }
+    return (
+      claim.driverId === driverId &&
+      claim.offerEpoch === offerEpoch &&
+      claim.state === "dispatched"
+    );
+  }
+
+  private retainDispatchedAcceptRelayClaimsForEpoch(
     order: ForwardedOrderRecord,
     offerEpoch: number,
-    payload?: Record<string, unknown>,
-  ): ForwardedOrderAcceptRelayClaim | null {
-    if (order.acceptedDriverId !== null) {
-      return null;
-    }
+  ): Record<string, ForwardedOrderAcceptRelayClaim> | null {
     const dispatched = this.getDispatchedAcceptRelayClaimsForEpoch(
       order,
+      offerEpoch,
+    );
+    if (dispatched.length === 0) {
+      return null;
+    }
+    const retained: Record<string, ForwardedOrderAcceptRelayClaim> = {};
+    for (const claim of dispatched) {
+      retained[claim.driverId] = { ...claim };
+    }
+    return retained;
+  }
+
+  private resolveConfirmationAttribution(
+    canonical: ForwardedOrderRecord,
+    offerEpoch: number,
+    payload?: Record<string, unknown>,
+  ): {
+    acceptedDriverId: string | null;
+    attributedClaim: ForwardedOrderAcceptRelayClaim | null;
+  } {
+    const dispatched = this.getDispatchedAcceptRelayClaimsForEpoch(
+      canonical,
       offerEpoch,
     );
     const payloadDriverId =
@@ -2471,12 +2585,96 @@ export class ForwarderService implements OnModuleInit {
         : typeof payload?.driverId === "string"
           ? payload.driverId.trim()
           : "";
+    const alreadyPlatformConfirmed =
+      canonical.status === "confirmed_by_platform" ||
+      canonical.status === "completed_synced";
+
     if (payloadDriverId) {
-      return (
-        dispatched.find((claim) => claim.driverId === payloadDriverId) ?? null
-      );
+      const matched =
+        dispatched.find((claim) => claim.driverId === payloadDriverId) ?? null;
+      if (matched) {
+        return {
+          acceptedDriverId: matched.driverId,
+          attributedClaim: matched,
+        };
+      }
+      if (
+        dispatched.length === 0 &&
+        canonical.acceptedDriverId === payloadDriverId
+      ) {
+        return {
+          acceptedDriverId: payloadDriverId,
+          attributedClaim: null,
+        };
+      }
+      return {
+        acceptedDriverId: null,
+        attributedClaim: null,
+      };
     }
-    return dispatched.length === 1 ? dispatched[0]! : null;
+
+    if (alreadyPlatformConfirmed && canonical.acceptedDriverId !== null) {
+      return {
+        acceptedDriverId: canonical.acceptedDriverId,
+        attributedClaim: null,
+      };
+    }
+    if (dispatched.length === 1) {
+      return {
+        acceptedDriverId: dispatched[0]!.driverId,
+        attributedClaim: dispatched[0]!,
+      };
+    }
+    if (dispatched.length > 1) {
+      return {
+        acceptedDriverId: null,
+        attributedClaim: null,
+      };
+    }
+    return {
+      acceptedDriverId: canonical.acceptedDriverId,
+      attributedClaim: null,
+    };
+  }
+
+  private async readLatestConflictingOrder(
+    orderId: string,
+    previous: ForwardedOrderRecord,
+  ): Promise<ForwardedOrderRecord | null> {
+    if (!this.isRepositoryReadbackEnabled() || !this.forwarderRepository) {
+      return null;
+    }
+    const latest =
+      (await this.forwarderRepository.findOrderByMirrorId?.(orderId)) ??
+      (await this.forwarderRepository.findOrderByIdentity?.(
+        previous.platformCode,
+        previous.externalOrderId,
+      ));
+    if (!latest || latest.mirrorOrderId !== previous.mirrorOrderId) {
+      return null;
+    }
+    const prevEpoch = this.resolveRestoredOfferEpoch(previous);
+    const latestEpoch = this.resolveRestoredOfferEpoch(latest);
+    const progressed =
+      latestEpoch > prevEpoch ||
+      latest.updatedAt > previous.updatedAt ||
+      latest.status !== previous.status ||
+      latest.acceptedDriverId !== previous.acceptedDriverId ||
+      !this.areAcceptRelayClaimMapsEqual(
+        latest.acceptRelayClaims,
+        previous.acceptRelayClaims,
+      ) ||
+      (latest.driverActionAudits?.length ?? 0) !==
+        (previous.driverActionAudits?.length ?? 0);
+    if (!progressed) {
+      return null;
+    }
+    const local = this.forwardedOrders.find(
+      (order) => order.mirrorOrderId === orderId,
+    );
+    return local
+      ? this.mergePersistedOrderState(local, latest)
+      : this.cloneOrder(latest);
   }
 
   private isRepositoryReadbackEnabled(): boolean {
@@ -3659,112 +3857,169 @@ export class ForwarderService implements OnModuleInit {
       }
 
       return this.withLock(orderId, async () => {
-        if (this.isRepositoryReadbackEnabled()) {
-          await this.refreshOrderFromRepository(orderId);
-        }
-        const { fresh, earlyReturn } = this.resolveStaleRelayState(
-          orderId,
-          command.driverId,
-          currentOfferEpoch,
-        );
-        if (earlyReturn) {
-          return earlyReturn;
-        }
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          if (this.isRepositoryReadbackEnabled()) {
+            await this.refreshOrderFromRepository(orderId);
+          }
+          const current = this.requireOrder(orderId);
+          this.assertOfferEpochMatchesOrThrow(
+            current,
+            command.driverId,
+            currentOfferEpoch,
+          );
+          if (!current.candidateDriverIds.includes(command.driverId)) {
+            return {
+              status: current.status,
+              acceptedDriverId: current.acceptedDriverId,
+            };
+          }
 
-        const draft = this.cloneOrder(fresh);
-        draft.status = "accept_pending";
-        draft.acceptedDriverId = command.driverId;
-        draft.acceptRelayClaim = null;
-        draft.acceptRelayClaims = null;
-        draft.lastSyncError = null;
-        if (!draft.manualFallback.required) {
-          draft.manualFallback = {
-            ...draft.manualFallback,
-            required: false,
-          };
-        }
-        draft.updatedAt = this.nextMonotonicUpdatedAt(fresh);
-        const auditId = this.buildForwardedDriverAuditId({
-          actionName: "relay_driver_accept",
-          resourceId: draft.mirrorOrderId,
-          driverId: command.driverId,
-          offerEpoch: currentOfferEpoch,
-          requestId: effectiveRequestId,
-        });
-        draft.offerEpoch = Math.max(draft.offerEpoch ?? 0, currentOfferEpoch);
-        draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
-          draft.driverActionAudits,
-          {
-            auditId,
-            requestId: effectiveRequestId,
+          const shouldRecordCompetingAcceptPendingAudit =
+            current.status === "accept_pending" &&
+            this.hasDispatchedAcceptRelayClaimForEpoch(
+              current,
+              command.driverId,
+              currentOfferEpoch,
+            ) &&
+            !this.getDriverActionAudit(
+              orderId,
+              command.driverId,
+              "accept",
+              currentOfferEpoch,
+            );
+
+          if (
+            current.status !== "broadcasted" &&
+            !shouldRecordCompetingAcceptPendingAudit
+          ) {
+            return {
+              status: current.status,
+              acceptedDriverId: current.acceptedDriverId,
+            };
+          }
+
+          const draft = this.cloneOrder(current);
+          if (!shouldRecordCompetingAcceptPendingAudit) {
+            draft.status = "accept_pending";
+            draft.acceptedDriverId = command.driverId;
+            draft.lastSyncError = null;
+            if (!draft.manualFallback.required) {
+              draft.manualFallback = {
+                ...draft.manualFallback,
+                required: false,
+              };
+            }
+          }
+          draft.acceptRelayClaim = null;
+          draft.acceptRelayClaims =
+            this.retainDispatchedAcceptRelayClaimsForEpoch(
+              current,
+              currentOfferEpoch,
+            );
+          draft.updatedAt = this.nextMonotonicUpdatedAt(current);
+          const auditId = this.buildForwardedDriverAuditId({
             actionName: "relay_driver_accept",
+            resourceId: draft.mirrorOrderId,
             driverId: command.driverId,
             offerEpoch: currentOfferEpoch,
-            action: "accept",
-            actorType: "ops_user",
-            tenantId: null,
-            createdAt: draft.updatedAt,
-          },
-        );
-        const adapterHealth = this.updateAdapterHealth(
-          draft.platformCode,
-          this.buildHealthyAdapterHealthPatch(draft.platformCode, {
-            credentialStatus: "valid",
-            authStatus: "authenticated",
-            rateLimitStatus: "ok",
-          }),
-        );
-        const committed = await this.persistOrFail(
-          draft,
-          {
-            adapterHealth: [{ ...adapterHealth }],
-          },
-          "relay_driver_accept",
-          effectiveRequestId,
-          command.driverId,
-          currentOfferEpoch,
-        );
-        this.recordAcceptRequestId(
-          orderId,
-          currentOfferEpoch,
-          command.driverId,
-          effectiveRequestId,
-        );
-        const auditLog = this.recordAudit(
-          {
-            actorId: command.driverId,
-            actorType: "ops_user",
-            tenantId: null,
-            moduleName: "forwarder",
-            actionName: "relay_driver_accept",
-            resourceType: "forwarded_order",
-            resourceId: committed.mirrorOrderId,
-            auditId,
-            newValuesSummary: {
-              status: committed.status,
-              acceptedDriverId: committed.acceptedDriverId,
-            },
-          },
-          effectiveRequestId,
-        );
-        this.recordDriverActionAudit(
-          committed.mirrorOrderId,
-          currentOfferEpoch,
-          command.driverId,
-          "accept",
-          auditLog ?? {
-            auditId,
             requestId: effectiveRequestId,
-            actionName: "relay_driver_accept",
-            actorType: "ops_user",
-            tenantId: null,
-            createdAt: committed.updatedAt,
-          },
-        );
+          });
+          draft.offerEpoch = Math.max(draft.offerEpoch ?? 0, currentOfferEpoch);
+          draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
+            draft.driverActionAudits,
+            {
+              auditId,
+              requestId: effectiveRequestId,
+              actionName: "relay_driver_accept",
+              driverId: command.driverId,
+              offerEpoch: currentOfferEpoch,
+              action: "accept",
+              actorType: "ops_user",
+              tenantId: null,
+              createdAt: draft.updatedAt,
+            },
+          );
+          const adapterHealth = this.updateAdapterHealth(
+            draft.platformCode,
+            this.buildHealthyAdapterHealthPatch(draft.platformCode, {
+              credentialStatus: "valid",
+              authStatus: "authenticated",
+              rateLimitStatus: "ok",
+            }),
+          );
+          let committed: ForwardedOrderRecord;
+          try {
+            committed = await this.persistOrFail(
+              draft,
+              {
+                adapterHealth: [{ ...adapterHealth }],
+              },
+              "relay_driver_accept",
+              effectiveRequestId,
+              command.driverId,
+              currentOfferEpoch,
+              attempt < 3 ? current : undefined,
+            );
+          } catch (error) {
+            if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+              continue;
+            }
+            throw error;
+          }
+          if (committed.acceptedDriverId === command.driverId) {
+            this.recordAcceptRequestId(
+              orderId,
+              currentOfferEpoch,
+              command.driverId,
+              effectiveRequestId,
+            );
+          } else {
+            this.orderAcceptRequestIdsByEpoch.set(
+              `${orderId}::${currentOfferEpoch}::${command.driverId}`,
+              effectiveRequestId,
+            );
+          }
+          const auditLog = this.recordAudit(
+            {
+              actorId: command.driverId,
+              actorType: "ops_user",
+              tenantId: null,
+              moduleName: "forwarder",
+              actionName: "relay_driver_accept",
+              resourceType: "forwarded_order",
+              resourceId: committed.mirrorOrderId,
+              auditId,
+              newValuesSummary: {
+                status: committed.status,
+                acceptedDriverId: committed.acceptedDriverId,
+              },
+            },
+            effectiveRequestId,
+          );
+          this.recordDriverActionAudit(
+            committed.mirrorOrderId,
+            currentOfferEpoch,
+            command.driverId,
+            "accept",
+            auditLog ?? {
+              auditId,
+              requestId: effectiveRequestId,
+              actionName: "relay_driver_accept",
+              actorType: "ops_user",
+              tenantId: null,
+              createdAt: committed.updatedAt,
+            },
+          );
 
+          return {
+            status: committed.status,
+            acceptedDriverId: committed.acceptedDriverId,
+          };
+        }
+        const finalOrder = this.requireOrder(orderId);
         return {
-          status: committed.status,
-          acceptedDriverId: committed.acceptedDriverId,
+          status: finalOrder.status,
+          acceptedDriverId: finalOrder.acceptedDriverId,
         };
       });
     })();
@@ -3790,40 +4045,65 @@ export class ForwarderService implements OnModuleInit {
     requestId?: string,
   ) {
     return this.withLock(orderId, async () => {
-      const canonical = this.isRepositoryReadbackEnabled()
-        ? await this.refreshOrderFromRepository(orderId)
-        : this.requireOrder(orderId);
-      const draft = this.cloneOrder(canonical);
-      const restoredEpoch = Math.max(
-        draft.offerEpoch ?? 0,
-        this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
-        this.resolveRestoredOfferEpoch(canonical),
-      );
-      if (restoredEpoch > 0) {
-        draft.offerEpoch = restoredEpoch;
-      }
-      const { order, persisted } = await this.markSyncFailed(
-        draft,
-        command,
-        requestId,
-      );
-      if (!persisted) {
-        // This command's whole job is to durably record the sync-failed
-        // state. If that recording itself never landed, reporting success
-        // would hide the uncertainty from the caller; surface the same
-        // honest degraded-ACK contract persistOrFail uses elsewhere instead.
-        throw new ApiRequestError(
-          HttpStatus.BAD_GATEWAY,
-          "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
-          "Forwarded order sync-failure record was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
-          {
-            orderId,
-            context: "report_sync_failure",
-          },
-          true,
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const canonical = this.isRepositoryReadbackEnabled()
+          ? await this.refreshOrderFromRepository(orderId)
+          : this.requireOrder(orderId);
+        const draft = this.cloneOrder(canonical);
+        const restoredEpoch = Math.max(
+          draft.offerEpoch ?? 0,
+          this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
+          this.resolveRestoredOfferEpoch(canonical),
         );
+        if (restoredEpoch > 0) {
+          draft.offerEpoch = restoredEpoch;
+        }
+        let outcome: { order: ForwardedOrderRecord; persisted: boolean };
+        try {
+          outcome = await this.markSyncFailed(
+            draft,
+            command,
+            requestId,
+            undefined,
+            restoredEpoch > 0 ? restoredEpoch : undefined,
+            false,
+            attempt < 3 ? canonical : undefined,
+          );
+        } catch (error) {
+          if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+            continue;
+          }
+          throw error;
+        }
+        const { order, persisted } = outcome;
+        if (!persisted) {
+          // This command's whole job is to durably record the sync-failed
+          // state. If that recording itself never landed, reporting success
+          // would hide the uncertainty from the caller; surface the same
+          // honest degraded-ACK contract persistOrFail uses elsewhere instead.
+          throw new ApiRequestError(
+            HttpStatus.BAD_GATEWAY,
+            "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+            "Forwarded order sync-failure record was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+            {
+              orderId,
+              context: "report_sync_failure",
+            },
+            true,
+          );
+        }
+        return this.cloneOrder(order);
       }
-      return this.cloneOrder(order);
+      throw new ApiRequestError(
+        HttpStatus.BAD_GATEWAY,
+        "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        "Forwarded order sync-failure record was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+        {
+          orderId,
+          context: "report_sync_failure",
+        },
+        true,
+      );
     });
   }
 
@@ -3914,161 +4194,302 @@ export class ForwarderService implements OnModuleInit {
     requestId?: string,
   ) {
     return this.withLock(orderId, async () => {
-      const canonical = this.isRepositoryReadbackEnabled()
-        ? await this.refreshOrderFromRepository(orderId)
-        : this.requireOrder(orderId);
       const nextStatus = this.resolveNextStatus(command.nativeStatus);
 
-      const draft = this.cloneOrder(canonical);
-      const restoredEpoch = Math.max(
-        draft.offerEpoch ?? 0,
-        this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
-        this.resolveRestoredOfferEpoch(canonical),
-      );
-      if (restoredEpoch > 0) {
-        draft.offerEpoch = restoredEpoch;
-      }
-      draft.status = nextStatus;
-      let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
-      let attributedAcceptAuditId: string | null = null;
-      if (
-        (nextStatus === "confirmed_by_platform" ||
-          nextStatus === "completed_synced") &&
-        draft.acceptedDriverId === null
-      ) {
-        attributedClaim = this.resolveDispatchedAcceptClaimForConfirmation(
-          canonical,
-          restoredEpoch,
-          command.payload,
+      const buildSyncDraft = (canonical: ForwardedOrderRecord) => {
+        const draft = this.cloneOrder(canonical);
+        const restoredEpoch = Math.max(
+          draft.offerEpoch ?? 0,
+          this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
+          this.resolveRestoredOfferEpoch(canonical),
         );
-        if (attributedClaim) {
-          draft.acceptedDriverId = attributedClaim.driverId;
-          const acceptAuditId = this.buildForwardedDriverAuditId({
-            actionName: "relay_driver_accept",
-            resourceId: draft.mirrorOrderId,
-            driverId: attributedClaim.driverId,
-            offerEpoch: restoredEpoch,
-            requestId: attributedClaim.requestId,
-          });
-          attributedAcceptAuditId = acceptAuditId;
-          draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
-            draft.driverActionAudits,
-            {
-              auditId: acceptAuditId,
-              requestId: attributedClaim.requestId,
+        if (restoredEpoch > 0) {
+          draft.offerEpoch = restoredEpoch;
+        }
+        draft.status = nextStatus;
+        let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
+        let attributedAcceptAuditId: string | null = null;
+        if (
+          nextStatus === "confirmed_by_platform" ||
+          nextStatus === "completed_synced"
+        ) {
+          const attribution = this.resolveConfirmationAttribution(
+            canonical,
+            restoredEpoch,
+            command.payload,
+          );
+          draft.acceptedDriverId = attribution.acceptedDriverId;
+          attributedClaim = attribution.attributedClaim;
+          if (attributedClaim) {
+            const acceptAuditId = this.buildForwardedDriverAuditId({
               actionName: "relay_driver_accept",
+              resourceId: draft.mirrorOrderId,
               driverId: attributedClaim.driverId,
               offerEpoch: restoredEpoch,
-              action: "accept",
+              requestId: attributedClaim.requestId,
+            });
+            attributedAcceptAuditId = acceptAuditId;
+            draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
+              draft.driverActionAudits,
+              {
+                auditId: acceptAuditId,
+                requestId: attributedClaim.requestId,
+                actionName: "relay_driver_accept",
+                driverId: attributedClaim.driverId,
+                offerEpoch: restoredEpoch,
+                action: "accept",
+                actorType: "ops_user",
+                tenantId: null,
+                createdAt:
+                  attributedClaim.dispatchedAt ??
+                  this.nextMonotonicUpdatedAt(canonical),
+              },
+            );
+          }
+        }
+        draft.acceptRelayClaim = null;
+        draft.acceptRelayClaims =
+          this.retainDispatchedAcceptRelayClaimsForEpoch(
+            canonical,
+            restoredEpoch,
+          );
+        draft.lastNativeStatus = command.nativeStatus;
+        draft.authoritativeSnapshot = {
+          ...draft.authoritativeSnapshot,
+          nativeStatus: command.nativeStatus,
+          ...(command.payload ?? {}),
+        };
+        draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
+        if (draft.reconciliationJob?.status === "queued") {
+          draft.reconciliationJob = {
+            ...draft.reconciliationJob,
+            status: "completed",
+            mismatchCount: 0,
+            notes: "Resolved by native status sync.",
+            completedAt: draft.updatedAt,
+          };
+          draft.lastSyncError = null;
+          draft.manualFallback = {
+            ...draft.manualFallback,
+            required: false,
+          };
+        }
+        const adapterHealth = this.updateAdapterHealth(
+          draft.platformCode,
+          this.buildHealthyAdapterHealthPatch(draft.platformCode),
+        );
+        return {
+          draft,
+          restoredEpoch,
+          attributedClaim,
+          attributedAcceptAuditId,
+          adapterHealth,
+        };
+      };
+
+      const finalizeCommittedSync = async (
+        committed: ForwardedOrderRecord,
+        restoredEpoch: number,
+        attributedClaim: ForwardedOrderAcceptRelayClaim | null,
+        attributedAcceptAuditId: string | null,
+      ) => {
+        if (attributedClaim && attributedAcceptAuditId) {
+          this.recordAcceptRequestId(
+            committed.mirrorOrderId,
+            restoredEpoch,
+            attributedClaim.driverId,
+            attributedClaim.requestId,
+          );
+          const acceptAuditLog = this.recordAudit(
+            {
+              actorId: attributedClaim.driverId,
               actorType: "ops_user",
               tenantId: null,
-              createdAt:
-                attributedClaim.dispatchedAt ??
-                this.nextMonotonicUpdatedAt(canonical),
+              moduleName: "forwarder",
+              actionName: "relay_driver_accept",
+              resourceType: "forwarded_order",
+              resourceId: committed.mirrorOrderId,
+              auditId: attributedAcceptAuditId,
+              newValuesSummary: {
+                status: committed.status,
+                acceptedDriverId: committed.acceptedDriverId,
+              },
+            },
+            attributedClaim.requestId,
+          );
+          this.recordDriverActionAudit(
+            committed.mirrorOrderId,
+            restoredEpoch,
+            attributedClaim.driverId,
+            "accept",
+            acceptAuditLog ?? {
+              auditId: attributedAcceptAuditId,
+              requestId: attributedClaim.requestId,
+              actionName: "relay_driver_accept",
+              actorType: "ops_user",
+              tenantId: null,
+              createdAt: attributedClaim.dispatchedAt ?? committed.updatedAt,
             },
           );
         }
-      }
-      if (nextStatus !== "broadcasted") {
-        draft.acceptRelayClaim = null;
-        draft.acceptRelayClaims = null;
-      }
-      draft.lastNativeStatus = command.nativeStatus;
-      draft.authoritativeSnapshot = {
-        ...draft.authoritativeSnapshot,
-        nativeStatus: command.nativeStatus,
-        ...(command.payload ?? {}),
-      };
-      draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
-      if (draft.reconciliationJob?.status === "queued") {
-        draft.reconciliationJob = {
-          ...draft.reconciliationJob,
-          status: "completed",
-          mismatchCount: 0,
-          notes: "Resolved by native status sync.",
-          completedAt: draft.updatedAt,
-        };
-        draft.lastSyncError = null;
-        draft.manualFallback = {
-          ...draft.manualFallback,
-          required: false,
-        };
-      }
-      const adapterHealth = this.updateAdapterHealth(
-        draft.platformCode,
-        this.buildHealthyAdapterHealthPatch(draft.platformCode),
-      );
-      const committed = await this.persistOrFail(
-        draft,
-        {
-          adapterHealth: [{ ...adapterHealth }],
-        },
-        "sync_forwarded_order_status",
-        requestId,
-      );
-      if (attributedClaim && attributedAcceptAuditId) {
-        this.recordAcceptRequestId(
-          committed.mirrorOrderId,
-          restoredEpoch,
-          attributedClaim.driverId,
-          attributedClaim.requestId,
-        );
-        const acceptAuditLog = this.recordAudit(
+        this.recordAudit(
           {
-            actorId: attributedClaim.driverId,
-            actorType: "ops_user",
+            actorId: null,
+            actorType: "system",
             tenantId: null,
             moduleName: "forwarder",
-            actionName: "relay_driver_accept",
+            actionName: "sync_forwarded_order_status",
             resourceType: "forwarded_order",
             resourceId: committed.mirrorOrderId,
-            auditId: attributedAcceptAuditId,
             newValuesSummary: {
               status: committed.status,
+              nativeStatus: committed.lastNativeStatus,
               acceptedDriverId: committed.acceptedDriverId,
             },
           },
-          attributedClaim.requestId,
+          requestId,
         );
-        this.recordDriverActionAudit(
-          committed.mirrorOrderId,
-          restoredEpoch,
-          attributedClaim.driverId,
-          "accept",
-          acceptAuditLog ?? {
-            auditId: attributedAcceptAuditId,
-            requestId: attributedClaim.requestId,
-            actionName: "relay_driver_accept",
-            actorType: "ops_user",
-            tenantId: null,
-            createdAt: attributedClaim.dispatchedAt ?? committed.updatedAt,
-          },
+
+        await this.closeDriverTasksOnTerminalState(committed, requestId);
+
+        return {
+          status: committed.status,
+          authoritativeSnapshot: { ...committed.authoritativeSnapshot },
+        };
+      };
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const canonical = this.isRepositoryReadbackEnabled()
+          ? await this.refreshOrderFromRepository(orderId)
+          : this.requireOrder(orderId);
+
+        if (typeof this.forwarderRepository?.withTransaction === "function") {
+          let txDraft: ForwardedOrderRecord | null = null;
+          let txPersistAttempted = false;
+          try {
+            const txOutcome = await this.forwarderRepository.withTransaction(
+              async (executor) => {
+                const txRow = await this.forwarderRepository!.findOrderByMirrorId(
+                  orderId,
+                  executor,
+                  true,
+                );
+                const effectiveCanonical = txRow
+                  ? this.mergePersistedOrderState(
+                      this.cloneOrder(canonical),
+                      txRow,
+                    )
+                  : canonical;
+                const built = buildSyncDraft(effectiveCanonical);
+                this.clearStaleMirrorWriteAckUncertainty(built.draft);
+                txDraft = built.draft;
+                txPersistAttempted = true;
+                await this.forwarderRepository!.persistChanges(
+                  {
+                    forwardedOrders: [this.cloneOrder(built.draft)],
+                    adapterHealth: [{ ...built.adapterHealth }],
+                  },
+                  executor,
+                );
+                return built;
+              },
+            );
+            if (txOutcome.executed) {
+              this.commitOrder(txOutcome.value.draft);
+              this.hydrateOrderAuditState(txOutcome.value.draft);
+              return finalizeCommittedSync(
+                txOutcome.value.draft,
+                txOutcome.value.restoredEpoch,
+                txOutcome.value.attributedClaim,
+                txOutcome.value.attributedAcceptAuditId,
+              );
+            }
+          } catch (error) {
+            if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+              const progressed = await this.readLatestConflictingOrder(
+                orderId,
+                canonical,
+              );
+              if (progressed) {
+                continue;
+              }
+            }
+            if (txPersistAttempted && txDraft) {
+              const detail =
+                error instanceof Error ? error.message : String(error);
+              this.forwarderRepository.reportPersistenceFailure(
+                error,
+                "sync_forwarded_order_status",
+              );
+              const { persisted } = await this.markSyncFailed(
+                txDraft,
+                {
+                  errorCode: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+                  errorMessage: `Durable persistence ACK was not received for sync_forwarded_order_status: ${detail}`,
+                  retryable: true,
+                  manualFallbackReason:
+                    "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
+                },
+                requestId,
+              );
+              throw new ApiRequestError(
+                HttpStatus.BAD_GATEWAY,
+                "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+                "Forwarded order mirror write was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+                {
+                  orderId: (txDraft as ForwardedOrderRecord).mirrorOrderId,
+                  context: "sync_forwarded_order_status",
+                  persisted,
+                },
+                true,
+              );
+            }
+            throw error;
+          }
+        }
+
+        const built = buildSyncDraft(canonical);
+        let committed: ForwardedOrderRecord;
+        try {
+          committed = await this.persistOrFail(
+            built.draft,
+            {
+              adapterHealth: [{ ...built.adapterHealth }],
+            },
+            "sync_forwarded_order_status",
+            requestId,
+            undefined,
+            undefined,
+            attempt < 3 ? canonical : undefined,
+          );
+        } catch (error) {
+          if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+            continue;
+          }
+          throw error;
+        }
+        return finalizeCommittedSync(
+          committed,
+          built.restoredEpoch,
+          built.attributedClaim,
+          built.attributedAcceptAuditId,
         );
       }
-      this.recordAudit(
-        {
-          actorId: null,
-          actorType: "system",
-          tenantId: null,
-          moduleName: "forwarder",
-          actionName: "sync_forwarded_order_status",
-          resourceType: "forwarded_order",
-          resourceId: committed.mirrorOrderId,
-          newValuesSummary: {
-            status: committed.status,
-            nativeStatus: committed.lastNativeStatus,
-            acceptedDriverId: committed.acceptedDriverId,
-          },
-        },
+
+      const fallbackCanonical = this.requireOrder(orderId);
+      const finalBuilt = buildSyncDraft(fallbackCanonical);
+      const finalCommitted = await this.persistOrFail(
+        finalBuilt.draft,
+        { adapterHealth: [{ ...finalBuilt.adapterHealth }] },
+        "sync_forwarded_order_status",
         requestId,
       );
-
-      await this.closeDriverTasksOnTerminalState(committed, requestId);
-
-      return {
-        status: committed.status,
-        authoritativeSnapshot: { ...committed.authoritativeSnapshot },
-      };
+      return finalizeCommittedSync(
+        finalCommitted,
+        finalBuilt.restoredEpoch,
+        finalBuilt.attributedClaim,
+        finalBuilt.attributedAcceptAuditId,
+      );
     });
   }
 
@@ -4078,167 +4499,309 @@ export class ForwarderService implements OnModuleInit {
     requestId?: string,
   ) {
     return this.withLock(orderId, async () => {
-      const canonical = this.isRepositoryReadbackEnabled()
-        ? await this.refreshOrderFromRepository(orderId)
-        : this.requireOrder(orderId);
-      if (!canonical.reconciliationJob) {
-        throw new ApiRequestError(
-          HttpStatus.CONFLICT,
-          "FORWARDER_RECONCILIATION_NOT_FOUND",
-          "Reconciliation job was not found for the forwarded order.",
-          {
-            orderId,
-          },
-        );
-      }
-
       const nextStatus = this.resolveNextStatus(command.nativeStatus);
-      const completedAt = this.nextMonotonicUpdatedAt(canonical);
-      const draft = this.cloneOrder(canonical);
-      const restoredEpoch = Math.max(
-        draft.offerEpoch ?? 0,
-        this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
-        this.resolveRestoredOfferEpoch(canonical),
-      );
-      if (restoredEpoch > 0) {
-        draft.offerEpoch = restoredEpoch;
-      }
-      draft.status = nextStatus;
-      let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
-      let attributedAcceptAuditId: string | null = null;
-      if (
-        (nextStatus === "confirmed_by_platform" ||
-          nextStatus === "completed_synced") &&
-        draft.acceptedDriverId === null
-      ) {
-        attributedClaim = this.resolveDispatchedAcceptClaimForConfirmation(
-          canonical,
-          restoredEpoch,
-          command.payload,
-        );
-        if (attributedClaim) {
-          draft.acceptedDriverId = attributedClaim.driverId;
-          const acceptAuditId = this.buildForwardedDriverAuditId({
-            actionName: "relay_driver_accept",
-            resourceId: draft.mirrorOrderId,
-            driverId: attributedClaim.driverId,
-            offerEpoch: restoredEpoch,
-            requestId: attributedClaim.requestId,
-          });
-          attributedAcceptAuditId = acceptAuditId;
-          draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
-            draft.driverActionAudits,
+
+      const buildReconciliationDraft = (canonical: ForwardedOrderRecord) => {
+        if (!canonical.reconciliationJob) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "FORWARDER_RECONCILIATION_NOT_FOUND",
+            "Reconciliation job was not found for the forwarded order.",
             {
-              auditId: acceptAuditId,
-              requestId: attributedClaim.requestId,
-              actionName: "relay_driver_accept",
-              driverId: attributedClaim.driverId,
-              offerEpoch: restoredEpoch,
-              action: "accept",
-              actorType: "ops_user",
-              tenantId: null,
-              createdAt: attributedClaim.dispatchedAt ?? completedAt,
+              orderId,
             },
           );
         }
-      }
-      if (nextStatus !== "broadcasted") {
+
+        const completedAt = this.nextMonotonicUpdatedAt(canonical);
+        const draft = this.cloneOrder(canonical);
+        const restoredEpoch = Math.max(
+          draft.offerEpoch ?? 0,
+          this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
+          this.resolveRestoredOfferEpoch(canonical),
+        );
+        if (restoredEpoch > 0) {
+          draft.offerEpoch = restoredEpoch;
+        }
+        draft.status = nextStatus;
+        let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
+        let attributedAcceptAuditId: string | null = null;
+        if (
+          nextStatus === "confirmed_by_platform" ||
+          nextStatus === "completed_synced"
+        ) {
+          const attribution = this.resolveConfirmationAttribution(
+            canonical,
+            restoredEpoch,
+            command.payload,
+          );
+          draft.acceptedDriverId = attribution.acceptedDriverId;
+          attributedClaim = attribution.attributedClaim;
+          if (attributedClaim) {
+            const acceptAuditId = this.buildForwardedDriverAuditId({
+              actionName: "relay_driver_accept",
+              resourceId: draft.mirrorOrderId,
+              driverId: attributedClaim.driverId,
+              offerEpoch: restoredEpoch,
+              requestId: attributedClaim.requestId,
+            });
+            attributedAcceptAuditId = acceptAuditId;
+            draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
+              draft.driverActionAudits,
+              {
+                auditId: acceptAuditId,
+                requestId: attributedClaim.requestId,
+                actionName: "relay_driver_accept",
+                driverId: attributedClaim.driverId,
+                offerEpoch: restoredEpoch,
+                action: "accept",
+                actorType: "ops_user",
+                tenantId: null,
+                createdAt: attributedClaim.dispatchedAt ?? completedAt,
+              },
+            );
+          }
+        }
         draft.acceptRelayClaim = null;
-        draft.acceptRelayClaims = null;
+        draft.acceptRelayClaims =
+          this.retainDispatchedAcceptRelayClaimsForEpoch(
+            canonical,
+            restoredEpoch,
+          );
+        draft.lastNativeStatus = command.nativeStatus;
+        draft.authoritativeSnapshot = {
+          ...draft.authoritativeSnapshot,
+          nativeStatus: command.nativeStatus,
+          ...(command.payload ?? {}),
+        };
+        draft.lastSyncError = null;
+        draft.manualFallback = {
+          ...draft.manualFallback,
+          required: false,
+          notes: command.notes?.trim() ?? draft.manualFallback.notes,
+        };
+        draft.reconciliationJob = {
+          ...draft.reconciliationJob!,
+          status: "completed",
+          mismatchCount: command.mismatchCount,
+          notes: command.notes?.trim() || null,
+          completedAt,
+        };
+        draft.updatedAt = completedAt;
+        const adapterHealth = this.updateAdapterHealth(
+          draft.platformCode,
+          this.buildHealthyAdapterHealthPatch(draft.platformCode),
+        );
+        return {
+          draft,
+          restoredEpoch,
+          attributedClaim,
+          attributedAcceptAuditId,
+          adapterHealth,
+        };
+      };
+
+      const finalizeCommittedReconciliation = async (
+        committed: ForwardedOrderRecord,
+        restoredEpoch: number,
+        attributedClaim: ForwardedOrderAcceptRelayClaim | null,
+        attributedAcceptAuditId: string | null,
+      ) => {
+        if (attributedClaim && attributedAcceptAuditId) {
+          this.recordAcceptRequestId(
+            committed.mirrorOrderId,
+            restoredEpoch,
+            attributedClaim.driverId,
+            attributedClaim.requestId,
+          );
+          const acceptAuditLog = this.recordAudit(
+            {
+              actorId: attributedClaim.driverId,
+              actorType: "ops_user",
+              tenantId: null,
+              moduleName: "forwarder",
+              actionName: "relay_driver_accept",
+              resourceType: "forwarded_order",
+              resourceId: committed.mirrorOrderId,
+              auditId: attributedAcceptAuditId,
+              newValuesSummary: {
+                status: committed.status,
+                acceptedDriverId: committed.acceptedDriverId,
+              },
+            },
+            attributedClaim.requestId,
+          );
+          this.recordDriverActionAudit(
+            committed.mirrorOrderId,
+            restoredEpoch,
+            attributedClaim.driverId,
+            "accept",
+            acceptAuditLog ?? {
+              auditId: attributedAcceptAuditId,
+              requestId: attributedClaim.requestId,
+              actionName: "relay_driver_accept",
+              actorType: "ops_user",
+              tenantId: null,
+              createdAt: attributedClaim.dispatchedAt ?? committed.updatedAt,
+            },
+          );
+        }
+        this.recordAudit(
+          {
+            actorId: null,
+            actorType: "system",
+            tenantId: null,
+            moduleName: "forwarder",
+            actionName: "complete_forwarder_reconciliation",
+            resourceType: "forwarded_order",
+            resourceId: committed.mirrorOrderId,
+            newValuesSummary: {
+              status: committed.status,
+              nativeStatus: committed.lastNativeStatus,
+              reconciliationJobId:
+                committed.reconciliationJob!.reconciliationJobId,
+            },
+          },
+          requestId,
+        );
+
+        await this.closeDriverTasksOnTerminalState(committed, requestId);
+
+        return this.cloneOrder(committed);
+      };
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const canonical = this.isRepositoryReadbackEnabled()
+          ? await this.refreshOrderFromRepository(orderId)
+          : this.requireOrder(orderId);
+
+        if (typeof this.forwarderRepository?.withTransaction === "function") {
+          let txDraft: ForwardedOrderRecord | null = null;
+          let txPersistAttempted = false;
+          try {
+            const txOutcome = await this.forwarderRepository.withTransaction(
+              async (executor) => {
+                const txRow = await this.forwarderRepository!.findOrderByMirrorId(
+                  orderId,
+                  executor,
+                  true,
+                );
+                const effectiveCanonical = txRow
+                  ? this.mergePersistedOrderState(
+                      this.cloneOrder(canonical),
+                      txRow,
+                    )
+                  : canonical;
+                const built = buildReconciliationDraft(effectiveCanonical);
+                this.clearStaleMirrorWriteAckUncertainty(built.draft);
+                txDraft = built.draft;
+                txPersistAttempted = true;
+                await this.forwarderRepository!.persistChanges(
+                  {
+                    forwardedOrders: [this.cloneOrder(built.draft)],
+                    adapterHealth: [{ ...built.adapterHealth }],
+                  },
+                  executor,
+                );
+                return built;
+              },
+            );
+            if (txOutcome.executed) {
+              this.commitOrder(txOutcome.value.draft);
+              this.hydrateOrderAuditState(txOutcome.value.draft);
+              return finalizeCommittedReconciliation(
+                txOutcome.value.draft,
+                txOutcome.value.restoredEpoch,
+                txOutcome.value.attributedClaim,
+                txOutcome.value.attributedAcceptAuditId,
+              );
+            }
+          } catch (error) {
+            if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+              const progressed = await this.readLatestConflictingOrder(
+                orderId,
+                canonical,
+              );
+              if (progressed) {
+                continue;
+              }
+            }
+            if (txPersistAttempted && txDraft) {
+              const detail =
+                error instanceof Error ? error.message : String(error);
+              this.forwarderRepository.reportPersistenceFailure(
+                error,
+                "complete_forwarder_reconciliation",
+              );
+              const { persisted } = await this.markSyncFailed(
+                txDraft,
+                {
+                  errorCode: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+                  errorMessage: `Durable persistence ACK was not received for complete_forwarder_reconciliation: ${detail}`,
+                  retryable: true,
+                  manualFallbackReason:
+                    "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
+                },
+                requestId,
+              );
+              throw new ApiRequestError(
+                HttpStatus.BAD_GATEWAY,
+                "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+                "Forwarded order mirror write was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+                {
+                  orderId: (txDraft as ForwardedOrderRecord).mirrorOrderId,
+                  context: "complete_forwarder_reconciliation",
+                  persisted,
+                },
+                true,
+              );
+            }
+            throw error;
+          }
+        }
+
+        const built = buildReconciliationDraft(canonical);
+        let committed: ForwardedOrderRecord;
+        try {
+          committed = await this.persistOrFail(
+            built.draft,
+            {
+              adapterHealth: [{ ...built.adapterHealth }],
+            },
+            "complete_forwarder_reconciliation",
+            requestId,
+            undefined,
+            undefined,
+            attempt < 3 ? canonical : undefined,
+          );
+        } catch (error) {
+          if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+            continue;
+          }
+          throw error;
+        }
+        return finalizeCommittedReconciliation(
+          committed,
+          built.restoredEpoch,
+          built.attributedClaim,
+          built.attributedAcceptAuditId,
+        );
       }
-      draft.lastNativeStatus = command.nativeStatus;
-      draft.authoritativeSnapshot = {
-        ...draft.authoritativeSnapshot,
-        nativeStatus: command.nativeStatus,
-        ...(command.payload ?? {}),
-      };
-      draft.lastSyncError = null;
-      draft.manualFallback = {
-        ...draft.manualFallback,
-        required: false,
-        notes: command.notes?.trim() ?? draft.manualFallback.notes,
-      };
-      draft.reconciliationJob = {
-        ...draft.reconciliationJob!,
-        status: "completed",
-        mismatchCount: command.mismatchCount,
-        notes: command.notes?.trim() || null,
-        completedAt,
-      };
-      draft.updatedAt = completedAt;
-      const adapterHealth = this.updateAdapterHealth(
-        draft.platformCode,
-        this.buildHealthyAdapterHealthPatch(draft.platformCode),
-      );
-      const committed = await this.persistOrFail(
-        draft,
-        {
-          adapterHealth: [{ ...adapterHealth }],
-        },
+
+      const fallbackCanonical = this.requireOrder(orderId);
+      const finalBuilt = buildReconciliationDraft(fallbackCanonical);
+      const finalCommitted = await this.persistOrFail(
+        finalBuilt.draft,
+        { adapterHealth: [{ ...finalBuilt.adapterHealth }] },
         "complete_forwarder_reconciliation",
         requestId,
       );
-      if (attributedClaim && attributedAcceptAuditId) {
-        this.recordAcceptRequestId(
-          committed.mirrorOrderId,
-          restoredEpoch,
-          attributedClaim.driverId,
-          attributedClaim.requestId,
-        );
-        const acceptAuditLog = this.recordAudit(
-          {
-            actorId: attributedClaim.driverId,
-            actorType: "ops_user",
-            tenantId: null,
-            moduleName: "forwarder",
-            actionName: "relay_driver_accept",
-            resourceType: "forwarded_order",
-            resourceId: committed.mirrorOrderId,
-            auditId: attributedAcceptAuditId,
-            newValuesSummary: {
-              status: committed.status,
-              acceptedDriverId: committed.acceptedDriverId,
-            },
-          },
-          attributedClaim.requestId,
-        );
-        this.recordDriverActionAudit(
-          committed.mirrorOrderId,
-          restoredEpoch,
-          attributedClaim.driverId,
-          "accept",
-          acceptAuditLog ?? {
-            auditId: attributedAcceptAuditId,
-            requestId: attributedClaim.requestId,
-            actionName: "relay_driver_accept",
-            actorType: "ops_user",
-            tenantId: null,
-            createdAt: attributedClaim.dispatchedAt ?? committed.updatedAt,
-          },
-        );
-      }
-      this.recordAudit(
-        {
-          actorId: null,
-          actorType: "system",
-          tenantId: null,
-          moduleName: "forwarder",
-          actionName: "complete_forwarder_reconciliation",
-          resourceType: "forwarded_order",
-          resourceId: committed.mirrorOrderId,
-          newValuesSummary: {
-            status: committed.status,
-            nativeStatus: committed.lastNativeStatus,
-            reconciliationJobId:
-              committed.reconciliationJob!.reconciliationJobId,
-          },
-        },
-        requestId,
+      return finalizeCommittedReconciliation(
+        finalCommitted,
+        finalBuilt.restoredEpoch,
+        finalBuilt.attributedClaim,
+        finalBuilt.attributedAcceptAuditId,
       );
-
-      await this.closeDriverTasksOnTerminalState(committed, requestId);
-
-      return this.cloneOrder(committed);
     });
   }
 
@@ -4474,6 +5037,7 @@ export class ForwarderService implements OnModuleInit {
     acceptedDriverId?: string,
     offerEpoch?: number,
     preserveManualFallbackQueuedJob = false,
+    conflictBaseline?: ForwardedOrderRecord,
   ): Promise<{ order: ForwardedOrderRecord; persisted: boolean }> {
     const failedAt = this.nextMonotonicUpdatedAt(draft);
     let lastSyncError: ForwarderSyncErrorRecord = {
@@ -4485,10 +5049,18 @@ export class ForwarderService implements OnModuleInit {
       payload: { ...(command.payload ?? {}) },
     };
 
+    const effectiveClaimEpoch = Math.max(
+      offerEpoch ?? 0,
+      draft.offerEpoch ?? 0,
+      this.resolveRestoredOfferEpoch(draft),
+    );
     draft.status = "sync_failed";
     draft.acceptedDriverId = acceptedDriverId ?? draft.acceptedDriverId;
     draft.acceptRelayClaim = null;
-    draft.acceptRelayClaims = null;
+    draft.acceptRelayClaims = this.retainDispatchedAcceptRelayClaimsForEpoch(
+      draft,
+      effectiveClaimEpoch,
+    );
     draft.lastSyncError = lastSyncError;
     if (!draft.manualFallback.required) {
       draft.manualFallback = {
@@ -4560,6 +5132,18 @@ export class ForwarderService implements OnModuleInit {
         "mark_forwarder_sync_failed",
       );
     } catch (error) {
+      if (
+        conflictBaseline &&
+        error instanceof ForwardedOrderWriteConflictError
+      ) {
+        const progressed = await this.readLatestConflictingOrder(
+          draft.mirrorOrderId,
+          conflictBaseline,
+        );
+        if (progressed) {
+          throw error;
+        }
+      }
       persisted = false;
       const detail = error instanceof Error ? error.message : String(error);
       lastSyncError = {
@@ -5565,13 +6149,16 @@ export class ForwarderService implements OnModuleInit {
     action: Extract<DriverTaskAction, "accept" | "reject">,
     outcome: ForwardedDriverActionOutcome,
     order: ForwardedOrderRecord,
+    driverId?: string,
   ): ForwardedDriverActionResponse {
     return {
       action,
       outcome,
       driverMessage: this.resolveForwardedDriverActionMessage(outcome),
       taskView:
-        outcome === "rejected" ? null : this.mapForwardedOrderToView(order),
+        outcome === "rejected"
+          ? null
+          : this.mapForwardedOrderToView(order, undefined, driverId),
       managementCorrelationIds: {
         mirrorOrderId: order.mirrorOrderId,
         reconciliationJobId:
@@ -5812,6 +6399,7 @@ export class ForwarderService implements OnModuleInit {
     requestId?: string,
     acceptedDriverId?: string,
     offerEpoch?: number,
+    conflictBaseline?: ForwardedOrderRecord,
   ): Promise<ForwardedOrderRecord> {
     this.clearStaleMirrorWriteAckUncertainty(draft);
     const changes: PersistForwarderChanges = {
@@ -5821,6 +6409,18 @@ export class ForwarderService implements OnModuleInit {
     try {
       await this.persistChanges(changes, context);
     } catch (error) {
+      if (
+        conflictBaseline &&
+        error instanceof ForwardedOrderWriteConflictError
+      ) {
+        const progressed = await this.readLatestConflictingOrder(
+          draft.mirrorOrderId,
+          conflictBaseline,
+        );
+        if (progressed) {
+          throw error;
+        }
+      }
       const detail = error instanceof Error ? error.message : String(error);
       const { persisted } = await this.markSyncFailed(
         draft,

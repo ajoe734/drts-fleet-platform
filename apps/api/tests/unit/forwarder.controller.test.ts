@@ -162,6 +162,16 @@ function handleForwardedOrderClaimAndReadbackQuery(
         dispatchedAt,
       };
       updated.acceptRelayClaims = nextClaims;
+      const prevMs =
+        typeof existing.updatedAt === "string"
+          ? Date.parse(existing.updatedAt)
+          : Number.NaN;
+      const dispMs = Date.parse(dispatchedAt);
+      const nextMs = Math.max(
+        Number.isFinite(prevMs) ? prevMs + 1 : 0,
+        Number.isFinite(dispMs) ? dispMs : 0,
+      );
+      updated.updatedAt = new Date(nextMs).toISOString();
       store.set(mirrorOrderId, updated);
       return {
         rows: [{ record: JSON.parse(JSON.stringify(updated)) }],
@@ -303,6 +313,19 @@ function handleForwardedOrderClaimAndReadbackQuery(
         : {};
     nextClaims[driverId] = claim;
     updated.acceptRelayClaims = nextClaims;
+    const prevMs =
+      typeof existing.updatedAt === "string"
+        ? Date.parse(existing.updatedAt)
+        : Number.NaN;
+    const claimedMs =
+      typeof claim.claimedAt === "string"
+        ? Date.parse(claim.claimedAt)
+        : Number.NaN;
+    const nextMs = Math.max(
+      Number.isFinite(prevMs) ? prevMs + 1 : 0,
+      Number.isFinite(claimedMs) ? claimedMs : 0,
+    );
+    updated.updatedAt = new Date(nextMs).toISOString();
     store.set(mirrorOrderId, updated);
     return { rows: [], rowCount: 1 };
   }
@@ -5412,6 +5435,57 @@ describe("ForwarderController", () => {
               }
             }
             if (
+              incoming.status !== "broadcasted" &&
+              incomingEpoch === existingEpoch &&
+              existing.acceptRelayClaims &&
+              typeof existing.acceptRelayClaims === "object" &&
+              !Array.isArray(existing.acceptRelayClaims)
+            ) {
+              const incomingClaims =
+                incoming.acceptRelayClaims &&
+                typeof incoming.acceptRelayClaims === "object" &&
+                !Array.isArray(incoming.acceptRelayClaims)
+                  ? (incoming.acceptRelayClaims as Record<
+                      string,
+                      {
+                        state?: string;
+                        offerEpoch?: unknown;
+                        claimId?: unknown;
+                      }
+                    >)
+                  : {};
+              const dropsOrMutatesDispatchedClaim = Object.entries(
+                existing.acceptRelayClaims as Record<
+                  string,
+                  {
+                    state?: string;
+                    offerEpoch?: unknown;
+                    claimId?: unknown;
+                  }
+                >,
+              ).some(([claimDriverId, claimVal]) => {
+                if (
+                  !claimVal ||
+                  typeof claimVal !== "object" ||
+                  claimVal.state !== "dispatched" ||
+                  Number(claimVal.offerEpoch) !== existingEpoch
+                ) {
+                  return false;
+                }
+                const nextClaim = incomingClaims[claimDriverId];
+                return (
+                  !nextClaim ||
+                  typeof nextClaim !== "object" ||
+                  nextClaim.state !== "dispatched" ||
+                  Number(nextClaim.offerEpoch) !== existingEpoch ||
+                  (nextClaim.claimId ?? null) !== (claimVal.claimId ?? null)
+                );
+              });
+              if (dropsOrMutatesDispatchedClaim) {
+                return { rows: [], rowCount: 0 };
+              }
+            }
+            if (
               incoming.status === "broadcasted" &&
               incomingEpoch === existingEpoch
             ) {
@@ -5640,6 +5714,57 @@ describe("ForwarderController", () => {
               }
             }
             if (
+              incoming.status !== "broadcasted" &&
+              incomingEpoch === existingEpoch &&
+              existing.acceptRelayClaims &&
+              typeof existing.acceptRelayClaims === "object" &&
+              !Array.isArray(existing.acceptRelayClaims)
+            ) {
+              const incomingClaims =
+                incoming.acceptRelayClaims &&
+                typeof incoming.acceptRelayClaims === "object" &&
+                !Array.isArray(incoming.acceptRelayClaims)
+                  ? (incoming.acceptRelayClaims as Record<
+                      string,
+                      {
+                        state?: string;
+                        offerEpoch?: unknown;
+                        claimId?: unknown;
+                      }
+                    >)
+                  : {};
+              const dropsOrMutatesDispatchedClaim = Object.entries(
+                existing.acceptRelayClaims as Record<
+                  string,
+                  {
+                    state?: string;
+                    offerEpoch?: unknown;
+                    claimId?: unknown;
+                  }
+                >,
+              ).some(([claimDriverId, claimVal]) => {
+                if (
+                  !claimVal ||
+                  typeof claimVal !== "object" ||
+                  claimVal.state !== "dispatched" ||
+                  Number(claimVal.offerEpoch) !== existingEpoch
+                ) {
+                  return false;
+                }
+                const nextClaim = incomingClaims[claimDriverId];
+                return (
+                  !nextClaim ||
+                  typeof nextClaim !== "object" ||
+                  nextClaim.state !== "dispatched" ||
+                  Number(nextClaim.offerEpoch) !== existingEpoch ||
+                  (nextClaim.claimId ?? null) !== (claimVal.claimId ?? null)
+                );
+              });
+              if (dropsOrMutatesDispatchedClaim) {
+                return { rows: [], rowCount: 0 };
+              }
+            }
+            if (
               incoming.status === "broadcasted" &&
               incomingEpoch === existingEpoch
             ) {
@@ -5847,6 +5972,57 @@ describe("ForwarderController", () => {
                     )),
               );
               if (violatesDispatchedClaim) {
+                return { rows: [], rowCount: 0 };
+              }
+            }
+            if (
+              incoming.status !== "broadcasted" &&
+              incomingEpoch === existingEpoch &&
+              existing.acceptRelayClaims &&
+              typeof existing.acceptRelayClaims === "object" &&
+              !Array.isArray(existing.acceptRelayClaims)
+            ) {
+              const incomingClaims =
+                incoming.acceptRelayClaims &&
+                typeof incoming.acceptRelayClaims === "object" &&
+                !Array.isArray(incoming.acceptRelayClaims)
+                  ? (incoming.acceptRelayClaims as Record<
+                      string,
+                      {
+                        state?: string;
+                        offerEpoch?: unknown;
+                        claimId?: unknown;
+                      }
+                    >)
+                  : {};
+              const dropsOrMutatesDispatchedClaim = Object.entries(
+                existing.acceptRelayClaims as Record<
+                  string,
+                  {
+                    state?: string;
+                    offerEpoch?: unknown;
+                    claimId?: unknown;
+                  }
+                >,
+              ).some(([claimDriverId, claimVal]) => {
+                if (
+                  !claimVal ||
+                  typeof claimVal !== "object" ||
+                  claimVal.state !== "dispatched" ||
+                  Number(claimVal.offerEpoch) !== existingEpoch
+                ) {
+                  return false;
+                }
+                const nextClaim = incomingClaims[claimDriverId];
+                return (
+                  !nextClaim ||
+                  typeof nextClaim !== "object" ||
+                  nextClaim.state !== "dispatched" ||
+                  Number(nextClaim.offerEpoch) !== existingEpoch ||
+                  (nextClaim.claimId ?? null) !== (claimVal.claimId ?? null)
+                );
+              });
+              if (dropsOrMutatesDispatchedClaim) {
                 return { rows: [], rowCount: 0 };
               }
             }
@@ -12644,6 +12820,629 @@ describe("ForwarderController", () => {
       const resA = await acceptAPromise;
       expect(resA.data.outcome).toBe("accept_pending");
       expect(resA.data.taskView?.localStatus).toBe("accept_pending");
+    }
+  });
+
+  it("attributes competing business_dispatch accepts exclusively to explicit platform winner across ACK orderings and ID-less confirmation (R17-C1)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const idB: BootstrapRequestIdentity = {
+      ...driverIdentity(driverB),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    const installDriverBlockedAdapter = (
+      adapter: SandboxAdapter,
+    ): {
+      entered: Record<string, Promise<void>>;
+      release: Record<string, () => void>;
+    } => {
+      const origAccept = adapter.accept.bind(adapter);
+      const entered: Record<string, Promise<void>> = {};
+      const release: Record<string, () => void> = {};
+      const enteredResolve: Record<string, () => void> = {};
+      for (const id of [driverA, driverB]) {
+        entered[id] = new Promise<void>((r) => {
+          enteredResolve[id] = r;
+        });
+      }
+      vi.spyOn(adapter, "accept").mockImplementation(async (input) => {
+        const res = await origAccept(input);
+        enteredResolve[input.driverId]?.();
+        await new Promise<void>((r) => {
+          release[input.driverId] = r;
+        });
+        return res;
+      });
+      return { entered, release };
+    };
+
+    // Subcase 1: A ACKs first -> confirm B -> release B
+    {
+      const h = await setupR16MultiInstanceHarness(
+        "r17c1-a-ack-confirm-b",
+        [driverA, driverB],
+        "business_dispatch",
+      );
+      const wGate = installDriverBlockedAdapter(h.writer.sandboxAdapter);
+      const pGate = installDriverBlockedAdapter(h.peer.sandboxAdapter);
+
+      const accA = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-1-accA",
+      );
+      await wGate.entered[driverA];
+      const accB = h.peer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-1-accB",
+      );
+      await pGate.entered[driverB];
+
+      wGate.release[driverA]!();
+      await accA;
+
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { acceptedDriverId: driverB },
+        },
+        "req-r17c1-1-sync",
+      );
+
+      pGate.release[driverB]!();
+      const resB = await accB;
+      expect(resB.data.outcome).toBe("confirmed_by_platform");
+      expect(resB.data.actionReceipt?.status).toBe("completed");
+      expect(resB.data.actionReceipt?.auditId).toBeTruthy();
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        status?: string;
+        acceptedDriverId?: string | null;
+        authoritativeSnapshot?: { acceptedDriverId?: string };
+        driverActionAudits?: Array<{ driverId?: string; action?: string }>;
+      };
+      expect(persisted.status).toBe("confirmed_by_platform");
+      expect(persisted.acceptedDriverId).toBe(driverB);
+      expect(persisted.authoritativeSnapshot?.acceptedDriverId).toBe(driverB);
+      expect(persisted.driverActionAudits).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ driverId: driverB, action: "accept" }),
+        ]),
+      );
+
+      const detB = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idB,
+        undefined,
+        "req-r17c1-1-detB",
+      );
+      expect(detB.data.localStatus).toBe("confirmed_by_platform");
+      expect(detB.data.driverActionState).toBe("in_progress");
+
+      await expect(
+        h.writer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r17c1-1-detA",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+    }
+
+    // Subcase 2: Reverse (B ACKs first -> confirm A -> release A)
+    {
+      const h = await setupR16MultiInstanceHarness(
+        "r17c1-b-ack-confirm-a",
+        [driverA, driverB],
+        "business_dispatch",
+      );
+      const wGate = installDriverBlockedAdapter(h.writer.sandboxAdapter);
+      const pGate = installDriverBlockedAdapter(h.peer.sandboxAdapter);
+
+      const accA = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-2-accA",
+      );
+      await wGate.entered[driverA];
+      const accB = h.peer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-2-accB",
+      );
+      await pGate.entered[driverB];
+
+      pGate.release[driverB]!();
+      await accB;
+
+      await h.writer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { acceptedDriverId: driverA },
+        },
+        "req-r17c1-2-sync",
+      );
+
+      wGate.release[driverA]!();
+      const resA = await accA;
+      expect(resA.data.outcome).toBe("confirmed_by_platform");
+      expect(resA.data.actionReceipt?.status).toBe("completed");
+      expect(resA.data.actionReceipt?.auditId).toBeTruthy();
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptedDriverId?: string | null;
+      };
+      expect(persisted.acceptedDriverId).toBe(driverA);
+
+      const detA = await h.peer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-r17c1-2-detA",
+      );
+      expect(detA.data.localStatus).toBe("confirmed_by_platform");
+      expect(detA.data.driverActionState).toBe("in_progress");
+
+      await expect(
+        h.peer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idB,
+          undefined,
+          "req-r17c1-2-detB",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+    }
+
+    // Subcase 3: Both A and B ACK first -> confirm B
+    {
+      const h = await setupR16MultiInstanceHarness(
+        "r17c1-both-ack-confirm-b",
+        [driverA, driverB],
+        "business_dispatch",
+      );
+      const wGate = installDriverBlockedAdapter(h.writer.sandboxAdapter);
+      const pGate = installDriverBlockedAdapter(h.peer.sandboxAdapter);
+
+      const accA = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-3-accA",
+      );
+      await wGate.entered[driverA];
+      const accB = h.peer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-3-accB",
+      );
+      await pGate.entered[driverB];
+
+      wGate.release[driverA]!();
+      await accA;
+      pGate.release[driverB]!();
+      await expect(accB).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { acceptedDriverId: driverB },
+        },
+        "req-r17c1-3-sync",
+      );
+
+      const retryB = await h.peer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-3-accB-retry",
+      );
+      expect(retryB.data.outcome).toBe("confirmed_by_platform");
+      expect(retryB.data.actionReceipt?.status).toBe("completed");
+      expect(retryB.data.actionReceipt?.auditId).toBeTruthy();
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptedDriverId?: string | null;
+        driverActionAudits?: Array<{ driverId?: string; action?: string }>;
+      };
+      expect(persisted.acceptedDriverId).toBe(driverB);
+      expect(persisted.driverActionAudits).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ driverId: driverB, action: "accept" }),
+        ]),
+      );
+
+      const detB = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idB,
+        undefined,
+        "req-r17c1-3-detB",
+      );
+      expect(detB.data.driverActionState).toBe("in_progress");
+      await expect(
+        h.writer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r17c1-3-detA",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+    }
+
+    // Subcase 4: ID-less confirm first -> named confirm B second -> follow-up completed without ID preserves B
+    {
+      const h = await setupR16MultiInstanceHarness(
+        "r17c1-idless-then-named-b",
+        [driverA, driverB],
+        "business_dispatch",
+      );
+      const wGate = installDriverBlockedAdapter(h.writer.sandboxAdapter);
+      const pGate = installDriverBlockedAdapter(h.peer.sandboxAdapter);
+
+      const accA = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-4-accA",
+      );
+      await wGate.entered[driverA];
+      const accB = h.peer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-4-accB",
+      );
+      await pGate.entered[driverB];
+
+      wGate.release[driverA]!();
+      await accA;
+
+      // ID-less confirm with 2 dispatched claims must NOT prematurely award A
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        "req-r17c1-4-sync-idless",
+      );
+      const afterIdless = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptedDriverId?: string | null;
+      };
+      expect(afterIdless.acceptedDriverId).toBeNull();
+      await expect(
+        h.writer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r17c1-4-detA-mid",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      await expect(
+        h.peer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idB,
+          undefined,
+          "req-r17c1-4-detB-mid",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+
+      // Follow-up named confirm B must find B's preserved dispatched claim and award B
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { acceptedDriverId: driverB },
+        },
+        "req-r17c1-4-sync-b",
+      );
+      pGate.release[driverB]!();
+      const resB = await accB;
+      expect(resB.data.outcome).toBe("confirmed_by_platform");
+      expect(resB.data.actionReceipt?.status).toBe("completed");
+      expect(resB.data.actionReceipt?.auditId).toBeTruthy();
+
+      const detB = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idB,
+        undefined,
+        "req-r17c1-4-detB-final",
+      );
+      expect(detB.data.localStatus).toBe("confirmed_by_platform");
+      expect(detB.data.driverActionState).toBe("in_progress");
+      await expect(
+        h.writer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r17c1-4-detA-final",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+
+      // Positive control: follow-up completed sync without acceptedDriverId preserves B
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "completed" },
+        "req-r17c1-4-sync-done",
+      );
+      const detBDone = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idB,
+        undefined,
+        "req-r17c1-4-detB-done",
+      );
+      expect(detBDone.data.localStatus).toBe("completed_synced");
+    }
+
+    // Subcase 4b: Both A & B waiting -> ID-less confirm -> both 404 -> named confirm B -> B wins & A 404
+    {
+      const h = await setupR16MultiInstanceHarness(
+        "r17c1-both-waiting-idless-then-b",
+        [driverA, driverB],
+        "business_dispatch",
+      );
+      const wGate = installDriverBlockedAdapter(h.writer.sandboxAdapter);
+      const pGate = installDriverBlockedAdapter(h.peer.sandboxAdapter);
+
+      const accA = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-4b-accA",
+      );
+      await wGate.entered[driverA];
+      const accB = h.peer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c1-4b-accB",
+      );
+      await pGate.entered[driverB];
+
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        "req-r17c1-4b-sync-idless",
+      );
+      await expect(
+        h.writer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r17c1-4b-detA-mid",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      await expect(
+        h.peer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idB,
+          undefined,
+          "req-r17c1-4b-detB-mid",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { acceptedDriverId: driverB },
+        },
+        "req-r17c1-4b-sync-b",
+      );
+      wGate.release[driverA]!();
+      pGate.release[driverB]!();
+      await expect(accA).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      const resB = await accB;
+      expect(resB.data.outcome).toBe("confirmed_by_platform");
+      expect(resB.data.actionReceipt?.status).toBe("completed");
+      expect(resB.data.actionReceipt?.auditId).toBeTruthy();
+
+      const detB = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idB,
+        undefined,
+        "req-r17c1-4b-detB-final",
+      );
+      expect(detB.data.localStatus).toBe("confirmed_by_platform");
+      expect(detB.data.driverActionState).toBe("in_progress");
+      await expect(
+        h.writer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r17c1-4b-detA-final",
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+    }
+  });
+
+  it("preserves dispatched accept claim across reportSyncFailure and stale cold-peer read before sync/reconciliation confirmation (R17-C2)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    const installBlockedAccept = (adapter: SandboxAdapter) => {
+      const origAccept = adapter.accept.bind(adapter);
+      let enteredResolve!: () => void;
+      const entered = new Promise<void>((r) => {
+        enteredResolve = r;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      vi.spyOn(adapter, "accept").mockImplementation(async (input) => {
+        const res = await origAccept(input);
+        enteredResolve();
+        await gate;
+        return res;
+      });
+      return { entered, release };
+    };
+
+    // Subcase 1 & 2: reportSyncFailure(ACK_TIMEOUT) -> visible sync_failed/blocked -> syncNativeStatus or completeReconciliation confirms A
+    for (const resolver of ["syncNativeStatus", "completeReconciliation"] as const) {
+      const h = await setupR16MultiInstanceHarness(`r17c2-fail-${resolver}`);
+      const gate = installBlockedAccept(h.writer.sandboxAdapter);
+
+      const accPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        `req-r17c2-${resolver}-acc`,
+      );
+      await gate.entered;
+
+      await h.peer.forwarderService.reportSyncFailure(
+        h.ingested.mirrorOrderId,
+        {
+          errorCode: "ACK_TIMEOUT",
+          errorMessage: "ack timeout",
+          retryable: true,
+        },
+        `req-r17c2-${resolver}-fail`,
+      );
+
+      // While sync_failed, A still sees the failed task with guidance
+      const detDuringFail = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        `req-r17c2-${resolver}-det-fail`,
+      );
+      expect(detDuringFail.data.localStatus).toBe("sync_failed");
+      expect(detDuringFail.data.driverActionState).toBe("blocked");
+      expect(detDuringFail.data.opsInstructions?.length).toBeGreaterThan(0);
+
+      if (resolver === "syncNativeStatus") {
+        await h.peer.controller.syncNativeStatus(
+          h.ingested.mirrorOrderId,
+          {
+            nativeStatus: "confirmed_by_platform",
+            payload: { acceptedDriverId: driverA },
+          },
+          `req-r17c2-${resolver}-resolve`,
+        );
+      } else {
+        await h.peer.forwarderService.completeReconciliation(
+          h.ingested.mirrorOrderId,
+          {
+            nativeStatus: "confirmed_by_platform",
+            mismatchCount: 0,
+            payload: { acceptedDriverId: driverA },
+          },
+          `req-r17c2-${resolver}-resolve`,
+        );
+      }
+
+      gate.release();
+      const accRes = await accPromise;
+      expect(accRes.data.outcome).toBe("confirmed_by_platform");
+      expect(accRes.data.actionReceipt?.status).toBe("completed");
+      expect(accRes.data.actionReceipt?.auditId).toBeTruthy();
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        status?: string;
+        acceptedDriverId?: string | null;
+      };
+      expect(persisted.status).toBe("confirmed_by_platform");
+      expect(persisted.acceptedDriverId).toBe(driverA);
+
+      const detAfter = await h.peer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        `req-r17c2-${resolver}-det-after`,
+      );
+      expect(detAfter.data.localStatus).toBe("confirmed_by_platform");
+      expect(detAfter.data.driverActionState).toBe("in_progress");
+    }
+
+    // Subcase 3: Cold peer's findOrderByMirrorId returns pre-dispatch snapshot, paused while writer dispatches A -> peer syncNativeStatus retries against fresh DB and attributes A
+    {
+      const h = await setupR16MultiInstanceHarness("r17c2-cold-stale-read");
+      const gate = installBlockedAccept(h.writer.sandboxAdapter);
+
+      const origFindByMirrorId = h.forwarderRepository.findOrderByMirrorId.bind(
+        h.forwarderRepository,
+      );
+      let readCapturedResolve!: () => void;
+      const readCaptured = new Promise<void>((r) => {
+        readCapturedResolve = r;
+      });
+      let releaseStaleRead!: () => void;
+      const staleReadGate = new Promise<void>((r) => {
+        releaseStaleRead = r;
+      });
+      let firstCall = true;
+      vi.spyOn(h.forwarderRepository, "findOrderByMirrorId").mockImplementation(
+        async (...args) => {
+          const result = await origFindByMirrorId(...args);
+          if (firstCall) {
+            firstCall = false;
+            readCapturedResolve();
+            await staleReadGate;
+          }
+          return result;
+        },
+      );
+
+      const syncPromise = h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        "req-r17c2-stale-sync",
+      );
+      await readCaptured;
+
+      const accPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17c2-stale-acc",
+      );
+      await gate.entered;
+
+      releaseStaleRead();
+      const syncRes = await syncPromise;
+      expect(syncRes.data.status).toBe("confirmed_by_platform");
+
+      gate.release();
+      const accRes = await accPromise;
+      expect(accRes.data.outcome).toBe("confirmed_by_platform");
+      expect(accRes.data.actionReceipt?.status).toBe("completed");
+      expect(accRes.data.actionReceipt?.auditId).toBeTruthy();
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptedDriverId?: string | null;
+      };
+      expect(persisted.acceptedDriverId).toBe(driverA);
+
+      const detAfter = await h.peer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-r17c2-stale-det",
+      );
+      expect(detAfter.data.localStatus).toBe("confirmed_by_platform");
+      expect(detAfter.data.driverActionState).toBe("in_progress");
     }
   });
 });
