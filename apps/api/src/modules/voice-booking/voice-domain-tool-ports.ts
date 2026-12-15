@@ -1890,7 +1890,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           (i) => i.operationRef && (i.action === action || i.effect === effect),
         );
       if (!existing && !priorTrip && !priorCase) {
-        if (!stops) return save(newOperation);
+        // Only the persistent location store has task rows and a call lock.
+        if (!stops || !repo.isEnabled?.()) return save(newOperation);
         initialLocation = true;
       }
     }
@@ -1993,99 +1994,116 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       )
         return conflict();
       const sameTask = owners.every((row) => row.taskRef === taskRef);
-      if (!sameTask && (task || stops?.task_ref || tool !== "prepare_booking"))
+      if (
+        !sameTask &&
+        (tool !== "prepare_booking" ||
+          (task
+            ? !task.operationRef || !task.activeProposalRef
+            : !!stops?.task_ref))
+      )
         return conflict();
+      if (
+        tool === "prepare_booking" &&
+        (!task || !sameTask || (!task.operationRef && owners.length))
+      ) {
+        // Two independently issued searches may describe the same trip.
+        // The very same evidence must never issue a second action, even
+        // for a snapshot written before task ownership was enforced.
+        const separate = (prior: VoiceProposalRecord) =>
+          (sameTask &&
+            task &&
+            prior.locationEvidenceRefs.some(
+              (ref, i) => ref !== details.locationEvidenceRefs[i],
+            )) ||
+          distinctTrip(prior, input);
+        const compared = new Set<string>();
+        for (const saved of tasks) {
+          if (saved.kind !== "booking" || !saved.operationRef || saved === task)
+            continue;
+          const intent = intents.find(
+            (i) => i.operationRef === saved.operationRef,
+          );
+          if (
+            !intent ||
+            intent.voiceSessionId !== sid ||
+            intent.taskRef !== saved.taskRef ||
+            intent.action !== action ||
+            intent.effect !== effect
+          )
+            return conflict();
+          // A receipt can arrive before the snapshot advances. Verify
+          // committed work below against the consumed proposal instead.
+          if (!isDraftIntent(intent)) continue;
+          const proposal =
+            saved.activeProposalRef &&
+            (await repo.findProposalByRef(saved.activeProposalRef, tx));
+          if (
+            !["collecting", "prepared", "awaiting_confirmation"].includes(
+              saved.status,
+            ) ||
+            !isUnboundBooking(intent) ||
+            !proposal ||
+            proposal.voiceSessionId !== sid ||
+            proposal.intentId !== intent.intentId ||
+            proposal.taskRef !== saved.taskRef ||
+            proposal.operationRef !== saved.operationRef ||
+            proposal.proposalRef !== saved.activeProposalRef ||
+            proposal.effect !== effect ||
+            !separate(proposal)
+          )
+            return conflict();
+          compared.add(saved.taskRef);
+        }
+        for (const intent of intents) {
+          if (
+            isDraftIntent(intent) ||
+            (!intent.operationRef && !intent.effect) ||
+            (intent.effect !== effect && intent.action !== action)
+          )
+            continue;
+          if (
+            intent.voiceSessionId !== sid ||
+            intent.action !== action ||
+            intent.effect !== effect ||
+            !intent.operationRef ||
+            !intent.taskRef
+          )
+            return conflict();
+          const receipt = await repo.findOperationReceiptByExecutionRef(
+            sid,
+            intent.operationRef,
+            tx,
+          );
+          const consumed = await this.consumedProposal(intent, receipt, tx);
+          const saved = tasks.find(
+            (t) => t.operationRef === intent.operationRef,
+          );
+          if (
+            !consumed ||
+            !receipt?.resourceRef ||
+            (intent.boundOrderId &&
+              intent.boundOrderId !== receipt.resourceRef) ||
+            (saved &&
+              (saved.kind !== kind ||
+                saved.taskRef !== intent.taskRef ||
+                (saved.status === "succeeded" &&
+                  saved.resourceRefs?.length &&
+                  !saved.resourceRefs.includes(receipt.resourceRef)))) ||
+            !separate(consumed)
+          )
+            return conflict();
+          compared.add(intent.taskRef);
+        }
+        // Only a proven different journey can reuse a stop from a
+        // prior booking. Unrelated receipts cannot split collecting work.
+        if (!sameTask && !owners.some((row) => compared.has(row.taskRef)))
+          return conflict();
+      }
       if (!task?.operationRef && !waitingEdit && !firstGenerationReplay) {
         // A provider event that already belongs to another task must not
         // leave an orphan intent on a proposal_ref conflict.
         if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
           return conflict();
-        // A collecting task already present in the snapshot has its own
-        // identity. For unbound requests, including arbitrary task_ref,
-        // require evidence of a different trip before allocating an intent.
-        if (tool === "prepare_booking" && !task) {
-          const compared = new Set<string>();
-          for (const saved of tasks) {
-            if (saved.kind !== "booking" || !saved.operationRef) continue;
-            const intent = intents.find(
-              (i) => i.operationRef === saved.operationRef,
-            );
-            if (
-              !intent ||
-              intent.voiceSessionId !== sid ||
-              intent.taskRef !== saved.taskRef ||
-              intent.action !== action ||
-              intent.effect !== effect
-            )
-              return conflict();
-            // A receipt can arrive before the snapshot advances. Verify
-            // committed work below against the consumed proposal instead.
-            if (!isDraftIntent(intent)) continue;
-            const proposal =
-              saved.activeProposalRef &&
-              (await repo.findProposalByRef(saved.activeProposalRef, tx));
-            if (
-              !["collecting", "prepared", "awaiting_confirmation"].includes(
-                saved.status,
-              ) ||
-              !isUnboundBooking(intent) ||
-              !proposal ||
-              proposal.voiceSessionId !== sid ||
-              proposal.intentId !== intent.intentId ||
-              proposal.taskRef !== saved.taskRef ||
-              proposal.operationRef !== saved.operationRef ||
-              proposal.proposalRef !== saved.activeProposalRef ||
-              proposal.effect !== effect ||
-              !distinctTrip(proposal, input)
-            )
-              return conflict();
-            compared.add(saved.taskRef);
-          }
-          for (const intent of intents) {
-            if (
-              isDraftIntent(intent) ||
-              (!intent.operationRef && !intent.effect) ||
-              (intent.effect !== effect && intent.action !== action)
-            )
-              continue;
-            if (
-              intent.voiceSessionId !== sid ||
-              intent.action !== action ||
-              intent.effect !== effect ||
-              !intent.operationRef ||
-              !intent.taskRef
-            )
-              return conflict();
-            const receipt = await repo.findOperationReceiptByExecutionRef(
-              sid,
-              intent.operationRef,
-              tx,
-            );
-            const consumed = await this.consumedProposal(intent, receipt, tx);
-            const saved = tasks.find(
-              (t) => t.operationRef === intent.operationRef,
-            );
-            if (
-              !consumed ||
-              !receipt?.resourceRef ||
-              (intent.boundOrderId &&
-                intent.boundOrderId !== receipt.resourceRef) ||
-              (saved &&
-                (saved.kind !== kind ||
-                  saved.taskRef !== intent.taskRef ||
-                  (saved.status === "succeeded" &&
-                    saved.resourceRefs?.length &&
-                    !saved.resourceRefs.includes(receipt.resourceRef)))) ||
-              !distinctTrip(consumed, input)
-            )
-              return conflict();
-            compared.add(intent.taskRef);
-          }
-          // Only a proven different journey can reuse a stop from a
-          // prior booking. Unrelated receipts cannot split collecting work.
-          if (!sameTask && !owners.some((row) => compared.has(row.taskRef)))
-            return conflict();
-        }
         if (tool === "prepare_customer_case") {
           // Never key a create by the resulting case number. Compare its
           // original order, or the actual case for an append, even when
@@ -2287,6 +2305,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (active?.intentId === intent.intentId &&
           active.proposalId !== prior.proposalId) ||
         prior.payload.rebook ||
+        // A distinct departure which reused a stop can renew the proven
+        // journey, but cannot borrow different selections or time.
+        (!sameTask &&
+          (prior.locationEvidenceRefs.length !==
+            details.locationEvidenceRefs.length ||
+            prior.locationEvidenceRefs.some(
+              (ref, i) => ref !== details.locationEvidenceRefs[i],
+            ) ||
+            computePayloadHash(prior.payload.timing) !==
+              computePayloadHash(details.payload.timing))) ||
         prior.confirmationPurpose !== details.confirmationPurpose ||
         (prior.identityGrantRef ?? null) !==
           (details.identityGrantRef ?? null) ||

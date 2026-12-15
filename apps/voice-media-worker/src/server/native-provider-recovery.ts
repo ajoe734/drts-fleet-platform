@@ -570,6 +570,8 @@ class NativeTasks {
     let complete = true;
     for (const field of fields) {
       const key = field + "_location_ref";
+      // Resolving another stop does not authorize adding it to a change.
+      if (call.name === "prepare_booking_change" && !stops[key]) continue;
       const matches = locations.filter((l) => l.field === field);
       const match = matches.length === 1 ? matches[0] : undefined;
       const current =
