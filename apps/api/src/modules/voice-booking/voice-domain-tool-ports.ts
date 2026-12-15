@@ -1576,7 +1576,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       (tool === "prepare_booking"
         ? isUnboundBooking(intent)
         : !intent.boundOrderId &&
-          (intent.targetResourceType ?? null) === (targetResourceType ?? null) &&
+          (intent.targetResourceType ?? null) ===
+            (targetResourceType ?? null) &&
           (intent.targetResourceRef ?? null) === (targetResourceRef ?? null));
     const save = async (
       operationRef: string,
@@ -4436,6 +4437,74 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return call;
   }
 
+  private async refundTarget(
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    intent: VoiceIntentRecord,
+    receipt: VoiceOperationReceiptView | null,
+  ) {
+    const { voiceSessionId, intentId, operationRef, taskRef, effect } = intent;
+    if (
+      !operationRef ||
+      !taskRef ||
+      intent.action !== effect ||
+      intent.targetResourceType !== "refund" ||
+      !context.claims.scopes?.includes("order_read_bound")
+    )
+      return;
+    const repo = this.booking!.repository;
+    let order: unknown;
+    if (isDraftIntent(intent)) {
+      order = intent.targetResourceRef;
+    } else {
+      // Both refund effects replace target_resource_ref with the result
+      // (refund or case). The consumed proposal retains the original order.
+      if (
+        intent.status !== "committed" ||
+        receipt?.state !== "succeeded" ||
+        receipt.operationRef !== operationRef ||
+        receipt.taskRef !== taskRef ||
+        receipt.effect !== effect ||
+        receipt.resourceRef !== intent.targetResourceRef
+      )
+        return;
+      const proposal = await repo.withTransaction(async (tx) => {
+        const { rows } = await tx.query<{ proposal_ref: string }>(
+          `SELECT proposal_ref FROM voice.proposal
+           WHERE voice_session_id = $1 AND intent_id = $2 AND operation_ref = $3
+             AND status = 'consumed'
+           LIMIT 2`,
+          [voiceSessionId, intentId, operationRef],
+        );
+        if (rows.length !== 1) return;
+        return repo.findProposalByRef(rows[0]!.proposal_ref, tx);
+      });
+      if (
+        !proposal ||
+        proposal.voiceSessionId !== voiceSessionId ||
+        proposal.intentId !== intentId ||
+        proposal.operationRef !== operationRef ||
+        proposal.taskRef !== taskRef ||
+        proposal.effect !== effect ||
+        proposal.status !== "consumed" ||
+        proposal.resourceRefs.length !== 1 ||
+        proposal.resourceRefs[0] !== proposal.payload.bookingRef
+      )
+        return;
+      order = proposal.resourceRefs[0];
+    }
+    if (
+      typeof order !== "string" ||
+      !context.authorizedOrderIds.includes(order)
+    )
+      return;
+    const grants = await repo.listActiveIdentityGrants(
+      voiceSessionId,
+      "refund_access",
+    );
+    if (grants.some((g) => this.isRefundGrantAuthorizedForOrder(g, order)))
+      return order;
+  }
+
   private async handleGetOperationStatus(
     operationRef: string,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -4491,21 +4560,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? await this.readDraftPreparation(context, intent, session)
         : undefined;
 
-    // Receipt resources can change as an operation progresses. Preserve
-    // the original target only while this session may still read the order.
-    const targetBooking =
+    let targetBooking: string | undefined;
+    if (
       intent.voiceSessionId === context.claims.voiceSessionId &&
-      intent.operationRef === operationRef &&
-      [
-        "change_booking",
-        "cancel_booking",
-        "execute_policy_refund",
-        "submit_refund_review",
-      ].includes(intent.effect ?? "") &&
-      intent.targetResourceRef &&
-      context.authorizedOrderIds.includes(intent.targetResourceRef)
-        ? intent.targetResourceRef
-        : undefined;
+      intent.operationRef === operationRef
+    ) {
+      if (
+        intent.effect === "execute_policy_refund" ||
+        intent.effect === "submit_refund_review"
+      ) {
+        targetBooking = await this.refundTarget(
+          context,
+          intent,
+          executionReceipt,
+        );
+      } else if (
+        (intent.effect === "change_booking" ||
+          intent.effect === "cancel_booking") &&
+        intent.targetResourceRef &&
+        context.authorizedOrderIds.includes(intent.targetResourceRef)
+      ) {
+        targetBooking = intent.targetResourceRef;
+      }
+    }
     return this.ok(
       "get_operation_status",
       {
