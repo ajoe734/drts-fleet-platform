@@ -26,6 +26,8 @@ RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loa
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs \
     tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs
+# Load the compiled worker observer without opening a provider connection.
+RUN node --import ./tests/e2e/voice-audio/provider/full-booking/provider-observation.mjs -e ''
 # Only the built API child loads the Nest observer. No listener or database.
 RUN SYNTHETIC_STOPS='{}' node --import ./tests/e2e/voice-audio/provider/full-booking/api-preload.mjs -e ''
 
