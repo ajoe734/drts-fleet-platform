@@ -27,6 +27,7 @@ const run = { runId: randomUUID(), connectionString: "isolated" };
 const principal = "worker@unit.invalid";
 const audience = workloadAudience(run);
 const session = randomUUID();
+const confirmation = randomUUID();
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
 });
@@ -64,13 +65,16 @@ async function requestFor(handlerName, token, send) {
   await assert.rejects(send(client), { code: "VOICE_API_UNREACHABLE" });
   assert.ok(request);
   const handler = VoiceBookingController.prototype[handlerName];
-  const path = Reflect.getMetadata("path", handler).replace(
-    ":sessionId",
-    session,
-  );
-  assert.equal(
-    request.originalUrl,
-    "/api/" + Reflect.getMetadata("path", VoiceBookingController) + "/" + path,
+  const path = Reflect.getMetadata("path", handler)
+    .replace(":sessionId", session)
+    .replace(":confirmationId", confirmation);
+  assert.ok(
+    request.originalUrl ===
+      "/api/" +
+        Reflect.getMetadata("path", VoiceBookingController) +
+        "/" +
+        path,
+    "worker and controller route must match",
   );
   assert.equal(
     request.method,
@@ -145,14 +149,18 @@ test("full booking authorization through the production Nest guard", async (t) =
     ],
   ];
   const requests = [];
-  async function checkGuard({ request, context }) {
+  async function activate({ request, context }) {
     let forwarded = false;
     await middleware.use(request, {}, () => {
       forwarded = true;
     });
     assert.ok(forwarded);
+    return guard.canActivate(context);
+  }
+
+  async function checkGuard(entry) {
     try {
-      assert.equal(await guard.canActivate(context), true);
+      assert.equal(await activate(entry), true);
     } catch (error) {
       if (!(error instanceof Error) || !error.getStatus) throw error;
       assert.fail("BootstrapAuthGuard " + error.getStatus() + " " + error.code);
@@ -182,6 +190,12 @@ test("full booking authorization through the production Nest guard", async (t) =
     });
   }
   t.diagnostic("Workload guard JWKS requests = " + reads);
+  await t.test("admission denies a foreign workload audience", async () => {
+    const [name, send] = routes[0];
+    const entry = await requestFor(name, sign({ aud: "other" }), send);
+    await assert.rejects(activate(entry), { code: "JWT_INVALID" });
+    assert.ok(!entry.request.identity);
+  });
 
   // Separate real in-memory ledgers isolate route admission from assertion
   // reuse. No replay setting is overridden on either path.
@@ -240,26 +254,48 @@ test("full booking authorization through the production Nest guard", async (t) =
       });
     },
   );
-  await t.test(
-    "executeToolCall uses a signed session capability through OpenRoute",
-    async () => {
-      const capabilities = new auth.VoiceCapabilityService();
-      const { token: capability } = capabilities.issue(
-        { ...verified, actorType: "system" },
-        {
-          voiceSessionId: session,
-          resourceScopeId: randomUUID(),
-          routeProfileVersion: 1,
-          leaseEpoch: 1,
-          scopes: ["session_execute"],
-        },
-      );
-      const entry = await requestFor("executeToolCall", token, (c) =>
-        c.executeToolCall(session, capability),
-      );
-      assert.ok(entry.request.headers.authorization === "Bearer " + capability);
-      assert.equal(capabilities.verify(capability).voiceSessionId, session);
-      await checkGuard(entry);
+  const capabilities = new auth.VoiceCapabilityService();
+  const { token: capability } = capabilities.issue(
+    { ...verified, actorType: "system" },
+    {
+      voiceSessionId: session,
+      resourceScopeId: randomUUID(),
+      routeProfileVersion: 1,
+      leaseEpoch: 1,
+      scopes: ["session_execute"],
     },
   );
+  await t.test(
+    "the dedicated verifier accepts the signed session capability",
+    () => {
+      assert.equal(capabilities.verify(capability).voiceSessionId, session);
+      assert.throws(() => capabilities.verify(token), {
+        code: "VOICE_CAPABILITY_REJECTED",
+      });
+    },
+  );
+  for (const [name, send] of [
+    ["executeToolCall", (c) => c.executeToolCall(session, capability)],
+    [
+      "markConfirmationReadbackCompleted",
+      (c) =>
+        c.markConfirmationReadbackCompleted(session, capability, confirmation, {
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+    ],
+  ]) {
+    await t.test(name, async () => {
+      const entry = await requestFor(name, token, send);
+      assert.ok(entry.request.headers.authorization === "Bearer " + capability);
+      assert.equal(
+        Reflect.getMetadata(
+          auth.AUTH_OPEN_ROUTE_KEY,
+          entry.context.getHandler(),
+        ),
+        true,
+      );
+      await checkGuard(entry);
+    });
+  }
 });

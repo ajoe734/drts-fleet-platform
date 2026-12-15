@@ -122,6 +122,8 @@ test("child diagnostics keep complete reason codes without log context", async (
   stream.write("son=UNKNOWN_ERR");
   stream.write("OR route=POST /private/unit?reason=PATH_VALUE\r\n");
   stream.write("reason=UNKNOWN_ERROR email=private@example.invalid\n");
+  stream.write("message=private reason=PRIVATE_MESSAGE\n");
+  stream.write("reason=WORKLOAD_ISSUER_MISMATCH\u001b[0m\n");
   stream.write("reason=WORKLOAD_ISSUER_MISMATCH route=GET /private\n");
   stream.write("reason=PRIVATE");
   stream.write(

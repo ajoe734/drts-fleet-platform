@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
+import { stripVTControlCharacters } from "node:util";
 import { startSipAriBridge } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
 import {
   classifyVoiceApiEndpoint,
@@ -106,7 +107,10 @@ export function observeChild(stream, diagnostics) {
   return createInterface({ input: stream, crlfDelay: Infinity }).on(
     "line",
     (line) => {
-      const reason = /(?:^|\s)reason=(\S+)/.exec(line)?.[1];
+      const reason =
+        /(?:^|\[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED\]\s+)reason=(\S+)/.exec(
+          stripVTControlCharacters(line),
+        )?.[1];
       recordCode(diagnostics, errorCode(reason));
       for (const name of [
         "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED",
