@@ -17,7 +17,7 @@
 | [#3818](https://github.com/ajoe734/drts-fleet-platform/pull/3818) 實際合併 | `e8ea9d15d968cb8d2334d0dbe62234053d4b519d` | 10／198    | 10              | 98                         | 無                 | 無                        |
 | B 本次 dev 核對基準                                                        | `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d` | 12／223    | 10              | 98                         | 9                  | 16                        |
 
-- A 與原 head 各九檔，差在通話額度與確認發話互換。M 的兩親本依序為 `9a6cd06880da7dddfb2ba5689400dd4b17a3e670` 和原 head，tree 為 `242c41b33829a3d2f2bd8107d1c4fbd5d63dc917`。2026-12-14 14:51:58 UTC 合併的 #3818 採用最後 head。M 的 run 不能移作最後 head 或合併版的結果。
+- A 與原 head 各九檔，差在通話額度與確認發話互換。M 的兩親本依序為 `9a6cd06880da7dddfb2ba5689400dd4b17a3e670` 和原 head，tree 為 `242c41b33829a3d2f2bd8107d1c4fbd5d63dc917`。2026-12-14 14:51:58 UTC 合併的 #3818 只有一個親本。以該親本為基準，最後 head 的三點差異和合併提交的差異經 `git patch-id --stable` 核對，均為 `c2ca9bce2a57c2fe24b20d72f797af99077d6a0d`。M 的 run 不能移作最後 head 或合併版的結果。
 - M 到 B 保留原 172 個檔案與案名組合。確認發話增加 24 個抵消回聲組合、2 個重複回讀案例，另加回撥 9 案及錄音 16 案，合計增加 51 案。A 到 B 補列三檔共 123 案，另有 TX、歷史授權、資格、轉接復原、旅程地理和 DBQA 六檔內容改變。例見 #3886 的歷史九案，#3818 改用 `captureR03CallerEvidence`，案名相同仍需重跑。
 - B 的 tree 為 `07a87840f260f0f7829b337aed945790403813f1`。六版 [ci-integ.yml 的 integration job](https://github.com/ajoe734/drts-fleet-platform/blob/e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d/.github/workflows/ci-integ.yml#L1441-L1691) 自 job 起至 `Apply migrations` 前的收集與驗證段一致（L1441–1691 的 SHA256 為 `804300ab8500befef250a7bb1dc86bb3b5d08af6b58ab8f551f7a12701c326a3`）。PR head 和 M 所用 workflow 與 B 的差異在其他 job。
 
@@ -142,6 +142,8 @@ B 的 `infra/migrations/V0147__voice_continuous_llm_multi_task.sql` SHA256 仍�
 | 實跑證據           | 原稿未確認 M。§2 的四份 ZIP 下載雜湊符合 Actions metadata，§5 逐名配對 M 177 筆及 B 228 筆 | `gh api` 讀取 run 的 jobs、artifacts、`actions/jobs/{job_id}/logs` 及 `actions/artifacts/{artifact_id}/zip`，解壓與比對退出 0。尚無最終 F4 報告 |
 | 合併與產品差異     | §3 由 8 筆祖先、296 檔更新至 10 筆、336 檔                                                 | §3 的 Git 檢查依表列結果，三組 diff 退出 0。尚缺第 6、7、9、10、15 項                                                                           |
 | 文件與審查         | 本卡僅修改此文件，產品缺陷的修前／修後實測不適用本卡                                       | `git diff --check`、Prettier 3.8.2 `--check` 退出 0。候選 SHA 與最終檢查結果見本卡 handoff。待 Claude 獨審、同候選 CI 與正常合併                |
+
+**回覆稿引用修正。** [#4017 的 Canonical consistency](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49488390163/job/152348698747) 在 `5345b7f8de1c3c601fd144dd43169dec319de062` 報告一項 `cited-paths`。本節和附錄都以本地路徑引用尚未合併的回覆稿，檢查也會讀取程式碼區塊。以 `python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD` 在舊版重現，退出 1。修正提交 `d0be7f5a8d1a736fadf6855bf1756d026097d964` 將兩處連至 #3743 的固定版本，同一命令退出 0，零項缺失。以 `git show` 確認回覆稿第 7 行為 §1。用 Node 22、Marked 18.0.5 和 parse5 8.0.1 取附錄 `pre` 的文字逐位元組比對，4,235 位元組與 §1 原件完全一致，退出 0。
 
 母卡 `VOICE-R03-F4-CANDIDATE-REFREEZE-20261211` 接回時依序處理下列事項。
 
