@@ -108,7 +108,7 @@ describe("platform subsidy rules", () => {
   });
 });
 
-// Hosted API unit shards apply the formal migrations including V0149.
+// Hosted API unit shards apply the formal migrations including V0150.
 // Keep fixtures and append-only audit records inside one rollback boundary.
 it.skipIf(!process.env.DATABASE_URL)(
   "publishes disjoint immutable versions and the matching audit atomically",

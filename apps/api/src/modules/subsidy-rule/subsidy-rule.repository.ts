@@ -34,7 +34,7 @@ function readRule(row: RuleRow): SubsidyRuleRecord {
     effectiveTo: row.effective_to?.toISOString() ?? null,
   };
   if (!row.published_at) return { ...period, status: "draft" };
-  // The publication fields are all present or all null (V0149).
+  // The publication fields are all present or all null (V0150).
   return {
     ...period,
     status: "published",
