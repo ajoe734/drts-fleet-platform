@@ -12,7 +12,10 @@ import {
   resolveOrderOwnershipRoleForPhone,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
-import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
+import {
+  applyVoiceBookingQualification,
+  verifiedRebookPassengerHash,
+} from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { VehicleEligibilityRepository } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
 import { bookingRequirementFailures } from "../../../apps/api/src/modules/vehicle-eligibility/booking-requirements";
 import { fixture } from "./fixture";
@@ -1273,12 +1276,32 @@ describe("Codex review of 1a34d986c", () => {
       ).toBe("cancelled");
       await h.arm(newRef);
       const result = await gatewayConfirm(h, newRef, ["utt_call-session_3"]);
-      expect
-        .soft(insertVoiceOrder.mock.calls[0]?.[1].passenger)
-        .toEqual(h.order.passenger);
+      const inserted = insertVoiceOrder.mock.calls[0]![1];
+      expect.soft(inserted.passenger).toEqual(h.order.passenger);
+      expect(verifiedRebookPassengerHash in inserted).toBe(false);
       expect(result.data.receipt_status).toBe("succeeded");
     },
   );
+
+  it("rejects changed contact details at the final qualification mapping", async () => {
+    const h = fixture();
+    Object.assign(h.order.passenger, {
+      passengerId: "passenger-p",
+      roles: ["passenger"],
+    });
+    const { oldRef, newRef } = await h.pair();
+    const order = await confirmPair(h, oldRef, newRef);
+    const bookingRequirements = structuredClone(order.bookingRequirements!);
+    bookingRequirements.passengerContact.phone = "0988888888";
+    expect(() =>
+      applyVoiceBookingQualification(order, {
+        bookingRequirements,
+        bookingQualification: order.bookingQualification!,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ code: "VOICE_PRODUCT_HANDOFF_REQUIRED" }),
+    );
+  });
 
   it.each(["name", "phone"] as const)(
     "does not cancel for an identified passenger with a different confirmed %s",
