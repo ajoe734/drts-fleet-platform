@@ -4492,3 +4492,55 @@ it.each([
   expect(d.proposals.size).toBe(count);
   expect(f.store.writes).toHaveLength(1);
 });
+
+it("VA-R06 M never treats a receipt carried forward from an existing snapshot as an unwritten read", async () => {
+  const { f, d, proposal, resultRef } = await completedRefund("eligible_auto");
+  f.store.execute = d.throughGateway;
+  // The first native write also preserves work already in API storage.
+  f.store.snapshot = {
+    ...f.snapshot,
+    content: {
+      ...f.snapshot.content,
+      active_task_ref: proposal.taskRef,
+      tasks: [
+        {
+          task_ref: proposal.taskRef,
+          operation_ref: proposal.operationRef,
+          kind: "refund",
+          status: "succeeded",
+          resource_refs: [resultRef],
+        },
+      ],
+    },
+  };
+  const wire = f.wires[0]!;
+  wire.ready();
+  wire.start("initial");
+  wire.propose("initial", "trip", "prepare_booking", {
+    ...booking(""),
+    task_ref: undefined,
+  });
+  wire.propose("initial", "lookup", "get_operation_status", {
+    operation_ref: proposal.operationRef,
+  });
+  await tick();
+  expect(wire.outputs()).toEqual([
+    ["trip", "ok"],
+    ["lookup", "ok"],
+  ]);
+  expect(f.store.writes[0]!.content.tasks?.map((t) => t.kind)).toEqual([
+    "refund",
+    "booking",
+  ]);
+  const saved = f.store.snapshot as {
+    content: PersistDialogueSnapshotCommand["content"];
+  };
+  saved.content = {
+    ...saved.content,
+    tasks: saved.content.tasks!.filter((t) => t.kind === "booking"),
+  };
+  const next = await replaceWire(f);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent).toHaveLength(1);
+  expect(f.store.writes).toHaveLength(1);
+});
