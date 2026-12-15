@@ -174,6 +174,37 @@ function canPrepare(task: Task) {
   );
 }
 
+type LocationBinding = {
+  taskRef: string;
+  field: "pickup" | "dropoff";
+  version: number;
+  locationRef?: string;
+};
+
+function locationBinding(
+  data: Record<string, unknown>,
+): LocationBinding | undefined {
+  const { task_ref, field, resolution_version, location_ref, expires_at } =
+    data;
+  if (
+    !validRef(task_ref) ||
+    (field !== "pickup" && field !== "dropoff") ||
+    typeof resolution_version !== "number" ||
+    !Number.isSafeInteger(resolution_version) ||
+    resolution_version < 1 ||
+    typeof expires_at !== "string" ||
+    !(Date.parse(expires_at) > Date.now()) ||
+    (location_ref != null && !validRef(location_ref))
+  )
+    return;
+  return {
+    taskRef: task_ref,
+    field,
+    version: resolution_version,
+    ...(location_ref ? { locationRef: location_ref } : {}),
+  };
+}
+
 /** Receipt protection lasts for the call. Only confirmation eligibility
  * is discarded when replacing a provider connection. */
 class NativeTasks {
@@ -183,6 +214,7 @@ class NativeTasks {
   private readonly effects = new Map<string, string>();
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Set<Task>();
+  private readonly locations = new Map<string, LocationBinding>();
   private readonly collectingBookings = new Set<string>();
   private readonly deferredReceipts = new Set<Task>();
   private readonly retiredPreviews = new Map<string, Task>();
@@ -382,6 +414,103 @@ class NativeTasks {
     return receipt;
   }
 
+  // Only search without a task can mint a collecting booking. A supplied
+  // string must never turn into a second server-issued task via a geo edit.
+  private recordLocation(
+    args: Extract<VoiceAgentToolCall, { name: "resolve_location" }>["args"],
+    result: VoiceToolExecutionResult,
+    executionRef: string,
+  ): Task | undefined {
+    if (result.outcome !== "needs_input" && result.outcome !== "ok") return;
+    const binding = locationBinding(result.data);
+    const ref = result.data.location_task_ref;
+    if (!binding || !validRef(ref)) return;
+    const { taskRef, version, field } = binding;
+    const prior = this.locations.get(ref);
+    if (
+      result.tool !== "resolve_location" ||
+      result.correlation_ref !== executionRef ||
+      field !== args.field ||
+      this.known.has(taskRef) ||
+      (prior &&
+        (taskRef !== prior.taskRef ||
+          field !== prior.field ||
+          version <= prior.version))
+    )
+      return;
+    if (args.mode === "search") {
+      if (
+        args.task_ref
+          ? args.task_ref !== taskRef || !this.collectingBookings.has(taskRef)
+          : prior || this.collectingBookings.has(taskRef)
+      )
+        return;
+    } else if (
+      !this.collectingBookings.has(taskRef) ||
+      ref !== args.location_task_ref ||
+      version !== args.expected_resolution_version + 1 ||
+      (prior && prior.version !== args.expected_resolution_version)
+    )
+      return;
+    this.locations.set(ref, binding);
+    this.collectingBookings.add(taskRef);
+    return { taskRef, kind: "booking", status: "collecting" };
+  }
+
+  restoreLocation(ref: string, data: Record<string, unknown>, tasks: Task[]) {
+    const binding = locationBinding(data);
+    const prior = this.locations.get(ref);
+    if (
+      !binding ||
+      data.location_task_ref !== ref ||
+      (prior && !isDeepStrictEqual(prior, binding)) ||
+      !tasks.some(
+        (t) =>
+          t.taskRef === binding.taskRef &&
+          t.kind === "booking" &&
+          t.status === "collecting" &&
+          !t.operationRef &&
+          !t.activeProposalRef,
+      )
+    )
+      return;
+    this.locations.set(ref, binding);
+    const candidates = Array.isArray(data.candidates)
+      ? data.candidates.flatMap((c) => {
+          if (!validRef(c?.candidate_ref)) return [];
+          const points = Array.isArray(c.pickup_point_options)
+            ? c.pickup_point_options.flatMap((p: Record<string, unknown>) =>
+                validRef(p?.pickup_point_ref)
+                  ? [
+                      {
+                        pickup_point_ref: p.pickup_point_ref,
+                        ...(validRef(p.label) ? { label: p.label } : {}),
+                      },
+                    ]
+                  : [],
+              )
+            : [];
+          return [
+            {
+              candidate_ref: c.candidate_ref,
+              ...(validRef(c.label) ? { label: c.label } : {}),
+              ...(points.length ? { pickup_point_options: points } : {}),
+            },
+          ];
+        })
+      : [];
+    return {
+      task_ref: binding.taskRef,
+      field: binding.field,
+      location_task_ref: ref,
+      resolution_version: binding.version,
+      expires_at: String(data.expires_at),
+      ...(binding.locationRef && data.operational_status === "eligible"
+        ? { location_ref: binding.locationRef }
+        : { candidates }),
+    };
+  }
+
   record(
     call: VoiceAgentToolCall,
     callId: string,
@@ -389,6 +518,10 @@ class NativeTasks {
     waiting: boolean,
   ): Task | undefined {
     const executionRef = `exec_${callId}`;
+    if (call.name === "resolve_location") {
+      if (!waiting) return this.recordLocation(call.args, result, executionRef);
+      return;
+    }
     const { operation_ref, task_ref, proposal_ref, effect } = result.data;
     if (
       call.name === "respond_to_confirmation" &&
@@ -494,7 +627,20 @@ class NativeTasks {
   }
 
   merge(content: VoiceDialogueSnapshotContent, changed: Task) {
+    const locating = changed.status === "collecting" && !changed.operationRef;
+    const refs = new Set(content.locationTaskRefs);
+    if (locating) {
+      for (const [ref, binding] of this.locations)
+        if (binding.taskRef === changed.taskRef) refs.add(ref);
+    }
     const tasks = (content.tasks ?? []).map((stored) => {
+      if (locating && stored.taskRef === changed.taskRef)
+        requireValid(
+          stored.kind === "booking" &&
+            stored.status === "collecting" &&
+            !stored.operationRef &&
+            !stored.activeProposalRef,
+        );
       const current = this.known.get(stored.taskRef);
       if (!current) return stored;
       requireValid(
@@ -523,6 +669,7 @@ class NativeTasks {
     return voiceDialogueSnapshotContentSchema.parse({
       ...content,
       tasks,
+      ...(locating ? { locationTaskRefs: [...refs] } : {}),
       activeTaskRef: changed.taskRef,
       activeConfirmationSlot: null,
       confirmationId: null,
@@ -1182,23 +1329,19 @@ export class NativeProviderRecovery {
     }
     if (content.activeConfirmationSlot)
       this.tasks.retire(content.activeConfirmationSlot.proposalRef);
-    const projection = [];
+    const locationRefs = tasks.some(
+      (t) =>
+        t.kind === "booking" && t.status === "collecting" && !t.operationRef,
+    )
+      ? [...new Set(content.locationTaskRefs)]
+      : [];
     let readToken: string | undefined;
-    for (const task of tasks) {
-      const { taskRef, kind, operationRef } = task;
-      if (task.activeProposalRef) this.tasks.retire(task.activeProposalRef);
-      const details = {
-        task_ref: taskRef,
-        kind,
-        missing_fields: task.missingFields,
-      };
-      if (operationRef == null) {
-        requireValid(
-          task.status === "collecting" || task.status === "abandoned",
-        );
-        projection.push({ ...details, status: task.status });
-        continue;
-      }
+    const readStatus = async (
+      operationRef: string,
+      mode: "location" | "interrupted" | "operation",
+    ) => {
+      const location = mode === "location";
+      const interrupted = mode === "interrupted";
       if (!readToken) {
         readToken = (
           await api.issueCapability(
@@ -1207,6 +1350,9 @@ export class NativeProviderRecovery {
               scopes: [
                 "session_execute",
                 scopeForVoiceTool("get_operation_status"),
+                ...(locationRefs.length
+                  ? [scopeForVoiceTool("resolve_location")]
+                  : []),
               ],
             },
             signal,
@@ -1221,9 +1367,10 @@ export class NativeProviderRecovery {
         lastProcessedInputSequence: session.lastAppliedControlSequence,
         providerConnectionGeneration: generation,
         providerCallId: `recovery_${randomUUID()}`,
-        // Native provider calls always use exec_<callId>. This private read
-        // correlation lets the API check the exact event missing from storage.
-        ...(task === repair && pending
+        ...(location
+          ? { executionRef: `reconcile_location_${randomUUID()}` }
+          : {}),
+        ...(interrupted && pending
           ? {
               executionRef: `reconcile_${pending.proposalRef}_${randomUUID()}`,
             }
@@ -1244,6 +1391,54 @@ export class NativeProviderRecovery {
         ),
       );
       check();
+      requireValid(
+        result.tool === "get_operation_status" &&
+          result.correlation_ref === trustedContext.executionRef,
+      );
+      return { trustedContext, result };
+    };
+    const verified = [];
+    for (const ref of locationRefs) {
+      if (!validRef(ref)) continue;
+      const { result } = await readStatus(ref, "location");
+      if (
+        result.outcome === "rejected" &&
+        result.error_code === "RESOURCE_NOT_ACCESSIBLE"
+      )
+        continue;
+      requireValid(result.outcome === "ok");
+      const location = this.tasks.restoreLocation(ref, result.data, tasks);
+      if (location) verified.push(location);
+    }
+    const projection = [];
+
+    for (const task of tasks) {
+      const { taskRef, kind, operationRef } = task;
+      if (task.activeProposalRef) this.tasks.retire(task.activeProposalRef);
+      const details = {
+        task_ref: taskRef,
+        kind,
+        missing_fields: task.missingFields,
+      };
+      if (operationRef == null) {
+        requireValid(
+          task.status === "collecting" || task.status === "abandoned",
+        );
+        const locations = verified.filter(
+          (l) =>
+            l.task_ref === taskRef && Date.parse(l.expires_at) > Date.now(),
+        );
+        projection.push({
+          ...details,
+          status: task.status,
+          ...(locations.length ? { locations } : {}),
+        });
+        continue;
+      }
+      const { trustedContext, result } = await readStatus(
+        operationRef,
+        task === repair ? "interrupted" : "operation",
+      );
       const { status, resource_ref, draft, revalidation } =
         this.tasks.reconcile(
           task,

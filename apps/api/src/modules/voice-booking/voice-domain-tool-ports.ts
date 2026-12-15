@@ -5120,6 +5120,93 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return order;
   }
 
+  // An unfinished location has a durable location_task_ref but no intent
+  // or operation yet. Only the worker's reconciliation read may look up
+  // that reference. Never replay search/select or manufacture a receipt.
+  private async readCollectingLocation(
+    ref: string,
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ) {
+    const { claims, trustedContext: trusted } = context;
+    const denied = () =>
+      this.rejected(
+        "get_operation_status",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Location requires a new search.",
+        trusted.executionRef,
+      );
+    if (
+      trusted.providerConnectionGeneration <= 1 ||
+      !claims.scopes?.includes("session_execute") ||
+      !claims.scopes.includes("address_resolve") ||
+      !claims.scopes.includes("order_read_bound")
+    )
+      return denied();
+    const restored = await this.readSessionTasks(context);
+    if (
+      !restored ||
+      !restored.snapshot.content.locationTaskRefs?.includes(ref) ||
+      resolveSessionConversationMode(restored.session) !== "active" ||
+      restored.snapshot.content.handoff
+    )
+      return denied();
+    const row = await this.booking!.repository.findLocationTaskByRef(ref);
+    if (
+      !row ||
+      row.voiceSessionId !== claims.voiceSessionId ||
+      row.locationTaskRef !== ref ||
+      !row.expiresAt ||
+      !(Date.parse(row.expiresAt) > Date.now()) ||
+      !restored.tasks.some(
+        (t) =>
+          t.taskRef === row.taskRef &&
+          t.kind === "booking" &&
+          t.status === "collecting" &&
+          !t.operationRef &&
+          !t.activeProposalRef,
+      ) ||
+      !["eligible", "needs_input", "not_checked"].includes(
+        row.operationalStatus,
+      ) ||
+      (row.operationalStatus === "eligible" &&
+        (!row.locationRef ||
+          row.locationRef !== row.resolvedLocation?.locationRef ||
+          row.resolutionState !== "operationally_validated" ||
+          !row.selectedCandidateRef ||
+          !row.candidates.some(
+            (c) => c.candidate_ref === row.selectedCandidateRef,
+          )))
+    )
+      return denied();
+    return this.ok(
+      "get_operation_status",
+      {
+        task_ref: row.taskRef,
+        location_task_ref: ref,
+        field: row.field,
+        resolution_version: row.resolutionVersion,
+        expires_at: row.expiresAt,
+        operational_status: row.operationalStatus,
+        location_ref: row.locationRef,
+        candidates: row.candidates
+          .filter(
+            (c) => !row.rejectedCandidateRefs.includes(String(c.candidate_ref)),
+          )
+          .map((c) => ({
+            candidate_ref: c.candidate_ref,
+            label: c.label,
+            pickup_point_options: Array.isArray(c.pickup_point_options)
+              ? c.pickup_point_options.map((p) => ({
+                  pickup_point_ref: p.pickup_point_ref,
+                  label: p.label,
+                }))
+              : [],
+          })),
+      },
+      trusted.executionRef,
+    );
+  }
+
   private async handleGetOperationStatus(
     operationRef: string,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -5133,6 +5220,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    if (/^reconcile_location_[a-f0-9-]{36}$/.test(corr))
+      return this.readCollectingLocation(operationRef, context);
     const intent = await repo.findIntentByOperationRef(
       context.claims.voiceSessionId,
       operationRef,
