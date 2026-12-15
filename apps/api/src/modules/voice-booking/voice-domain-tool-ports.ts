@@ -44,6 +44,7 @@ import {
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
   VoiceBookingRepository,
+  type VoiceIntentRecord,
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
   type VoiceSessionRecord,
@@ -72,6 +73,32 @@ import { readFinalizedCallRecording } from "./voice-recording-context";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
+
+const prepareTasks = {
+  prepare_booking: { kind: "booking", prefix: "op_book" },
+  prepare_booking_change: { kind: "booking_change", prefix: "op_chg" },
+  prepare_booking_cancellation: { kind: "booking_cancel", prefix: "op_cancel" },
+  prepare_customer_case: { kind: "customer_case", prefix: "op_case" },
+  prepare_refund: { kind: "refund", prefix: "op_refund" },
+  prepare_callback: { kind: "callback", prefix: "op_cb" },
+} as const;
+
+type PrepareInput = Omit<
+  Parameters<VoiceBookingRepository["createProposal"]>[0],
+  | "proposalRef"
+  | "operationRef"
+  | "voiceSessionId"
+  | "intentId"
+  | "proposalVersion"
+> &
+  Pick<
+    Parameters<VoiceBookingRepository["createOrGetTaskIntent"]>[0],
+    "action" | "targetResourceType" | "targetResourceRef"
+  >;
+
+function isDraftIntent(intent: VoiceIntentRecord) {
+  return ["drafting", "collecting", "qualified"].includes(intent.status);
+}
 
 export type VoicePickupHints = (
   voiceSessionId: string,
@@ -1394,6 +1421,252 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
+  // A provider event identifies a proposal, never the durable action. An
+  // existing operation may predate the current task-based allocation rule.
+  private async savePreparedProposal(
+    tool: keyof typeof prepareTasks,
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    input: PrepareInput,
+  ): Promise<VoiceProposalRecord | VoiceToolExecutionResult> {
+    const { repository: repo, sessions } = this.booking!;
+    const { claims, trustedContext: trusted, signal } = context;
+    const { voiceSessionId: sid } = claims;
+    const { action, targetResourceType, targetResourceRef, ...details } = input;
+    const { taskRef, effect } = details;
+    const { kind, prefix } = prepareTasks[tool];
+    const generation = trusted.providerConnectionGeneration;
+    const proposalRef = this.deterministicRef(
+      "prop",
+      sid,
+      tool,
+      JSON.stringify([generation, trusted.executionRef]),
+    );
+    const newOperation = this.deterministicRef(prefix, sid, tool, taskRef);
+    const conflict = () =>
+      this.rejected(
+        tool,
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Cannot bind the proposal to an unsubmitted action in this session.",
+        trusted.executionRef,
+      );
+    const matchesIntent = (intent: VoiceIntentRecord, operationRef: string) =>
+      intent.voiceSessionId === sid &&
+      intent.taskRef === taskRef &&
+      intent.operationRef === operationRef &&
+      intent.action === action &&
+      intent.effect === effect &&
+      !intent.boundOrderId &&
+      (intent.targetResourceType ?? null) === (targetResourceType ?? null) &&
+      (intent.targetResourceRef ?? null) === (targetResourceRef ?? null);
+    const save = async (
+      operationRef: string,
+      tx?: VoiceQueryExecutor,
+      existing?: VoiceIntentRecord,
+      prior?: VoiceProposalRecord,
+    ) => {
+      signal.throwIfAborted();
+      const intent = await repo.createOrGetTaskIntent(
+        {
+          voiceSessionId: sid,
+          taskRef,
+          operationRef,
+          action,
+          effect,
+          targetResourceType: targetResourceType ?? null,
+          targetResourceRef: targetResourceRef ?? null,
+        },
+        tx,
+      );
+      if (
+        !matchesIntent(intent, operationRef) ||
+        (existing && existing.intentId !== intent.intentId) ||
+        (tx && !isDraftIntent(intent))
+      )
+        return conflict();
+
+      signal.throwIfAborted();
+      const proposal = await repo.createProposal(
+        {
+          ...details,
+          proposalRef,
+          voiceSessionId: sid,
+          intentId: intent.intentId,
+          operationRef,
+          proposalVersion: (prior?.proposalVersion ?? 0) + 1,
+        },
+        tx,
+      );
+      // ON CONFLICT reads the stored proposal. A retry cannot extend its
+      // deadline, alter its payload or make a retired confirmation current.
+      if (
+        proposal.voiceSessionId !== sid ||
+        proposal.intentId !== intent.intentId ||
+        proposal.taskRef !== taskRef ||
+        proposal.operationRef !== operationRef ||
+        proposal.effect !== effect ||
+        proposal.proposalRef !== proposalRef ||
+        proposal.payloadHash !== details.payloadHash ||
+        proposal.authoritativeReadback !== details.authoritativeReadback ||
+        proposal.policyVersion !== details.policyVersion ||
+        (proposal.identityGrantRef ?? null) !==
+          (details.identityGrantRef ?? null)
+      )
+        return conflict();
+      if (
+        !(Date.parse(proposal.expiresAt) > Date.now()) ||
+        ["expired", "invalidated", "consumed", "confirmed"].includes(
+          proposal.status,
+        )
+      )
+        return this.rejected(
+          tool,
+          "PROPOSAL_EXPIRED",
+          "Prepare again with a fresh tool event.",
+          trusted.executionRef,
+        );
+      if (tx && prior && prior.proposalRef !== proposalRef) {
+        await repo.updateProposalStatus(prior.proposalId, "invalidated", tx);
+        await tx.query(
+          `UPDATE voice.confirmation SET state = 'invalidated'
+           WHERE voice_session_id = $1 AND intent_id = $2 AND proposal_id = $3
+             AND state IN ('readback_playing', 'awaiting_answer')`,
+          [sid, intent.intentId, prior.proposalId],
+        );
+      }
+      signal.throwIfAborted();
+      return proposal;
+    };
+
+    if (!(generation > 1)) return save(newOperation);
+    const { session, snapshot } =
+      await sessions.getDialogueSnapshotRestoration(sid);
+    const tasks = snapshot?.content.tasks;
+    if (
+      !snapshot ||
+      !tasks?.length ||
+      snapshot.voiceSessionId !== sid ||
+      session.voiceSessionId !== sid ||
+      trusted.voiceSessionId !== sid ||
+      session.sessionVersion !== trusted.sessionVersion ||
+      snapshot.sessionVersion > session.sessionVersion ||
+      snapshot.inputEpoch > session.inputEpoch ||
+      !(Date.parse(snapshot.retentionExpiresAt) > Date.now())
+    )
+      return conflict();
+
+    const task = tasks.find((t) => t.taskRef === taskRef);
+    const operationRef = task?.operationRef ?? newOperation;
+    if (
+      (task &&
+        (task.kind !== kind ||
+          !["collecting", "prepared", "awaiting_confirmation"].includes(
+            task.status,
+          ) ||
+          (!task.operationRef &&
+            (task.status !== "collecting" || task.activeProposalRef)))) ||
+      tasks.some(
+        (t) =>
+          t !== task &&
+          (t.taskRef === taskRef || t.operationRef === operationRef),
+      )
+    )
+      return conflict();
+
+    // Serialize with present/respond. A confirmation may have crossed the
+    // acceptance boundary since the worker read get_operation_status.
+    return repo.withTransaction(async (tx) => {
+      const live = await repo.findSessionById(sid, tx, true);
+      if (
+        !live ||
+        live.voiceSessionId !== sid ||
+        live.callId !== session.callId ||
+        live.sessionVersion !== session.sessionVersion ||
+        live.controlOwner !== "ai" ||
+        live.dialogState === "closed" ||
+        live.resourceScopeId !== claims.resourceScopeId ||
+        live.routeProfileVersion !== claims.routeProfileVersion ||
+        live.leaseEpoch !== claims.leaseEpoch ||
+        live.leaseEpoch !== trusted.leaseEpoch ||
+        live.resourceScopeId !== trusted.resourceScopeId ||
+        live.routeProfileVersion !== trusted.routeProfileVersion ||
+        !(Date.parse(snapshot.retentionExpiresAt) > Date.now())
+      )
+        return conflict();
+      const mode = resolveSessionConversationMode(live);
+      if (
+        mode !== "active" &&
+        !(mode === "handoff_wait" && tool === "prepare_callback")
+      )
+        return conflict();
+      const matches = (await repo.listSessionIntents(sid, tx)).filter(
+        (i) => i.taskRef === taskRef || i.operationRef === operationRef,
+      );
+      if (!task?.operationRef)
+        return matches.length ? conflict() : save(operationRef, tx);
+      const [intent] = matches;
+      if (
+        matches.length !== 1 ||
+        !intent ||
+        !matchesIntent(intent, operationRef) ||
+        !isDraftIntent(intent)
+      )
+        return conflict();
+      const brandId = context.verifiedCallScope?.resourceScope.brandId;
+      if (!brandId) return conflict();
+      if (
+        (await repo.findOperationReceiptByExecutionRef(
+          sid,
+          operationRef,
+          tx,
+        )) ||
+        (await repo.findReceiptByActionKey(
+          brandId,
+          live.callId,
+          intent.intentId,
+          action,
+          tx,
+        ))
+      )
+        return this.rejected(
+          tool,
+          "OPERATION_PENDING",
+          "Reconcile the existing operation before proceeding.",
+          trusted.executionRef,
+          { operation_ref: operationRef },
+        );
+
+      if (!task.activeProposalRef)
+        return task.status === "collecting"
+          ? save(operationRef, tx, intent)
+          : conflict();
+      const prior = await repo.findProposalByRef(task.activeProposalRef, tx);
+      if (
+        !prior ||
+        prior.voiceSessionId !== sid ||
+        prior.intentId !== intent.intentId ||
+        prior.taskRef !== taskRef ||
+        prior.operationRef !== operationRef ||
+        prior.effect !== effect ||
+        prior.proposalRef !== task.activeProposalRef ||
+        prior.payload.rebook ||
+        ![
+          "prepared",
+          "presenting",
+          "awaiting_confirmation",
+          "expired",
+          "invalidated",
+        ].includes(prior.status) ||
+        prior.resourceRefs.length !== details.resourceRefs.length ||
+        prior.resourceRefs.some(
+          (ref, index) => ref !== details.resourceRefs[index],
+        ) ||
+        prior.payload.contactRef !== details.payload.contactRef
+      )
+        return conflict();
+      return save(operationRef, tx, intent, prior);
+    });
+  }
+
   private async handlePrepareBooking(
     args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -1452,18 +1725,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking",
         corr,
       );
-    const operationRef = this.deterministicRef(
-      "op_book",
-      context.claims.voiceSessionId,
-      "prepare_booking",
-      corr,
-    );
-    const proposalRef = this.deterministicRef(
-      "prop",
-      context.claims.voiceSessionId,
-      "prepare_booking",
-      corr,
-    );
     const timingLabel =
       args.timing.mode === "scheduled"
         ? `預約時間 ${args.timing.pickup_at} (${args.timing.time_zone})`
@@ -1499,47 +1760,40 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const payloadHash = hashPayload(payload);
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
-    const intent = await repo.createOrGetTaskIntent({
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef,
-      operationRef,
-      action: "create_owned_order",
-      effect: "create_booking",
-    });
-
-    const proposal = await repo.createProposal({
-      proposalRef,
-      voiceSessionId: context.claims.voiceSessionId,
-      intentId: intent.intentId,
-      taskRef,
-      operationRef,
-      proposalVersion: 1,
-      effect: "create_booking",
-      resourceRefs: [],
-      payload,
-      payloadHash,
-      resourceVersions: {},
-      policyVersion: `scope-v${scope.version}`,
-      locationEvidenceRefs: [
-        args.pickup_location_ref,
-        args.dropoff_location_ref,
-      ],
-      authoritativeReadback,
-      readbackVersion: "v1",
-      confirmationPurpose: "create_booking",
-      expiresAt,
-    });
+    const proposal = await this.savePreparedProposal(
+      "prepare_booking",
+      context,
+      {
+        taskRef,
+        action: "create_owned_order",
+        effect: "create_booking",
+        resourceRefs: [],
+        payload,
+        payloadHash,
+        resourceVersions: {},
+        policyVersion: `scope-v${scope.version}`,
+        locationEvidenceRefs: [
+          args.pickup_location_ref,
+          args.dropoff_location_ref,
+        ],
+        authoritativeReadback,
+        readbackVersion: "v1",
+        confirmationPurpose: "create_booking",
+        expiresAt,
+      },
+    );
+    if ("outcome" in proposal) return proposal;
 
     return this.ok(
       "prepare_booking",
       {
         task_ref: taskRef,
-        operation_ref: operationRef,
+        operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         effect: "create_booking",
         timing_mode: args.timing.mode,
         authoritative_readback: authoritativeReadback,
-        expires_at: expiresAt,
+        expires_at: proposal.expiresAt,
       },
       corr,
       ["present_confirmation"],
@@ -1628,18 +1882,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_change",
         corr,
       );
-    const operationRef = this.deterministicRef(
-      "op_chg",
-      context.claims.voiceSessionId,
-      "prepare_booking_change",
-      corr,
-    );
-    const proposalRef = this.deterministicRef(
-      "prop",
-      context.claims.voiceSessionId,
-      "prepare_booking_change",
-      corr,
-    );
     const diffDescriptions: string[] = [];
     if (args.changes.timing) {
       diffDescriptions.push(
@@ -1683,56 +1925,50 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
-    const intent = await repo.createOrGetTaskIntent({
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef,
-      operationRef,
-      action: "change_booking",
-      effect: "change_booking",
-      targetResourceType: "order",
-      targetResourceRef: args.booking_ref,
-    });
-    const proposal = await repo.createProposal({
-      proposalRef,
-      voiceSessionId: context.claims.voiceSessionId,
-      intentId: intent.intentId,
-      taskRef,
-      operationRef,
-      proposalVersion: 1,
-      effect: "change_booking",
-      resourceRefs: [args.booking_ref],
-      payload,
-      payloadHash: hashPayload(payload),
-      resourceVersions: {
-        [args.booking_ref]: String(order.aggregateVersion ?? 1),
+    const proposal = await this.savePreparedProposal(
+      "prepare_booking_change",
+      context,
+      {
+        taskRef,
+        action: "change_booking",
+        effect: "change_booking",
+        targetResourceType: "order",
+        targetResourceRef: args.booking_ref,
+        resourceRefs: [args.booking_ref],
+        payload,
+        payloadHash: hashPayload(payload),
+        resourceVersions: {
+          [args.booking_ref]: String(order.aggregateVersion ?? 1),
+        },
+        policyVersion: `order-v${order.aggregateVersion ?? 1}`,
+        identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
+        locationEvidenceRefs: [
+          ...(args.changes.pickup_location_ref
+            ? [args.changes.pickup_location_ref]
+            : []),
+          ...(args.changes.dropoff_location_ref
+            ? [args.changes.dropoff_location_ref]
+            : []),
+        ],
+        authoritativeReadback,
+        readbackVersion: "v1",
+        confirmationPurpose: "change_booking",
+        expiresAt,
       },
-      policyVersion: `order-v${order.aggregateVersion ?? 1}`,
-      identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
-      locationEvidenceRefs: [
-        ...(args.changes.pickup_location_ref
-          ? [args.changes.pickup_location_ref]
-          : []),
-        ...(args.changes.dropoff_location_ref
-          ? [args.changes.dropoff_location_ref]
-          : []),
-      ],
-      authoritativeReadback,
-      readbackVersion: "v1",
-      confirmationPurpose: "change_booking",
-      expiresAt,
-    });
+    );
+    if ("outcome" in proposal) return proposal;
 
     return this.ok(
       "prepare_booking_change",
       {
         task_ref: taskRef,
-        operation_ref: operationRef,
+        operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         effect: "change_booking",
         booking_ref: args.booking_ref,
         diff_summary: diffDescriptions.join("、"),
         authoritative_readback: authoritativeReadback,
-        expires_at: expiresAt,
+        expires_at: proposal.expiresAt,
       },
       corr,
       ["present_confirmation"],
@@ -1814,18 +2050,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_cancellation",
         corr,
       );
-    const operationRef = this.deterministicRef(
-      "op_cancel",
-      context.claims.voiceSessionId,
-      "prepare_booking_cancellation",
-      corr,
-    );
-    const proposalRef = this.deterministicRef(
-      "prop",
-      context.claims.voiceSessionId,
-      "prepare_booking_cancellation",
-      corr,
-    );
     const authoritativeReadback = `請確認是否取消訂單 ${args.booking_ref}：${evaluation.policyNote}`;
     const payload = {
       bookingRef: args.booking_ref,
@@ -1836,46 +2060,40 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
-    const intent = await repo.createOrGetTaskIntent({
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef,
-      operationRef,
-      action: "cancel_booking",
-      effect: "cancel_booking",
-      targetResourceType: "order",
-      targetResourceRef: args.booking_ref,
-    });
-    const proposal = await repo.createProposal({
-      proposalRef,
-      voiceSessionId: context.claims.voiceSessionId,
-      intentId: intent.intentId,
-      taskRef,
-      operationRef,
-      proposalVersion: 1,
-      effect: "cancel_booking",
-      resourceRefs: [args.booking_ref],
-      payload,
-      payloadHash: hashPayload(payload),
-      resourceVersions: {
-        [args.booking_ref]: String(order.aggregateVersion ?? 1),
+    const proposal = await this.savePreparedProposal(
+      "prepare_booking_cancellation",
+      context,
+      {
+        taskRef,
+        action: "cancel_booking",
+        effect: "cancel_booking",
+        targetResourceType: "order",
+        targetResourceRef: args.booking_ref,
+        resourceRefs: [args.booking_ref],
+        payload,
+        payloadHash: hashPayload(payload),
+        resourceVersions: {
+          [args.booking_ref]: String(order.aggregateVersion ?? 1),
+        },
+        policyVersion: `cancel-policy-v1:${order.runtimeProfileCode}`,
+        identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
+        locationEvidenceRefs: [],
+        amountMinor: evaluation.feeMinor,
+        currency: "TWD",
+        amountBasis: evaluation.feeKnown ? "fixed" : "estimate",
+        authoritativeReadback,
+        readbackVersion: "v1",
+        confirmationPurpose: "cancel_booking",
+        expiresAt,
       },
-      policyVersion: `cancel-policy-v1:${order.runtimeProfileCode}`,
-      identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
-      locationEvidenceRefs: [],
-      amountMinor: evaluation.feeMinor,
-      currency: "TWD",
-      amountBasis: evaluation.feeKnown ? "fixed" : "estimate",
-      authoritativeReadback,
-      readbackVersion: "v1",
-      confirmationPurpose: "cancel_booking",
-      expiresAt,
-    });
+    );
+    if ("outcome" in proposal) return proposal;
 
     return this.ok(
       "prepare_booking_cancellation",
       {
         task_ref: taskRef,
-        operation_ref: operationRef,
+        operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         effect: "cancel_booking",
         booking_ref: args.booking_ref,
@@ -1884,7 +2102,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         currency: "TWD",
         policy_note: evaluation.policyNote,
         authoritative_readback: authoritativeReadback,
-        expires_at: expiresAt,
+        expires_at: proposal.expiresAt,
       },
       corr,
       ["present_confirmation"],
@@ -1946,18 +2164,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_customer_case",
         corr,
       );
-    const operationRef = this.deterministicRef(
-      "op_case",
-      context.claims.voiceSessionId,
-      "prepare_customer_case",
-      corr,
-    );
-    const proposalRef = this.deterministicRef(
-      "prop",
-      context.claims.voiceSessionId,
-      "prepare_customer_case",
-      corr,
-    );
     const categoryLabel =
       args.category === "lost_property"
         ? "遺失物協尋"
@@ -1977,47 +2183,42 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       contactRef: args.contact_ref ?? null,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
-    const intent = await repo.createOrGetTaskIntent({
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef,
-      operationRef,
-      action: effect,
-      effect,
-      targetResourceType: "customer_case",
-      targetResourceRef: args.case_ref ?? null,
-    });
-    const proposal = await repo.createProposal({
-      proposalRef,
-      voiceSessionId: context.claims.voiceSessionId,
-      intentId: intent.intentId,
-      taskRef,
-      operationRef,
-      proposalVersion: 1,
-      effect,
-      resourceRefs: [
-        ...(args.booking_ref ? [args.booking_ref] : []),
-        ...(args.case_ref ? [args.case_ref] : []),
-      ],
-      payload,
-      payloadHash: hashPayload(payload),
-      resourceVersions: {},
-      policyVersion: "case-intake-v1",
-      locationEvidenceRefs: [],
-      authoritativeReadback,
-      readbackVersion: "v1",
-      confirmationPurpose: effect,
-      expiresAt,
-    });
+    const proposal = await this.savePreparedProposal(
+      "prepare_customer_case",
+      context,
+      {
+        taskRef,
+        action: effect,
+        effect,
+        targetResourceType: "customer_case",
+        targetResourceRef: args.case_ref ?? null,
+        resourceRefs: [
+          ...(args.booking_ref ? [args.booking_ref] : []),
+          ...(args.case_ref ? [args.case_ref] : []),
+        ],
+        payload,
+        payloadHash: hashPayload(payload),
+        resourceVersions: {},
+        policyVersion: "case-intake-v1",
+        locationEvidenceRefs: [],
+        authoritativeReadback,
+        readbackVersion: "v1",
+        confirmationPurpose: effect,
+        expiresAt,
+      },
+    );
+    if ("outcome" in proposal) return proposal;
+
     return this.ok(
       "prepare_customer_case",
       {
         task_ref: taskRef,
-        operation_ref: operationRef,
+        operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         effect,
         category: args.category,
         authoritative_readback: authoritativeReadback,
-        expires_at: expiresAt,
+        expires_at: proposal.expiresAt,
       },
       corr,
       ["present_confirmation"],
@@ -2159,18 +2360,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_refund",
         corr,
       );
-    const operationRef = this.deterministicRef(
-      "op_refund",
-      context.claims.voiceSessionId,
-      "prepare_refund",
-      corr,
-    );
-    const proposalRef = this.deterministicRef(
-      "prop",
-      context.claims.voiceSessionId,
-      "prepare_refund",
-      corr,
-    );
     const authoritativeReadback =
       effect === "execute_policy_refund"
         ? `此筆訂單符合自動退款條件，金額 ${eligibility.refundableAmountMinor} 元將退回原付款方式，請問確認執行嗎？`
@@ -2186,51 +2375,45 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       grantRef: activeGrantRef,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
-    const intent = await repo.createOrGetTaskIntent({
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef,
-      operationRef,
-      action: effect,
-      effect,
-      targetResourceType: "refund",
-      targetResourceRef: args.booking_ref,
-    });
-    const proposal = await repo.createProposal({
-      proposalRef,
-      voiceSessionId: context.claims.voiceSessionId,
-      intentId: intent.intentId,
-      taskRef,
-      operationRef,
-      proposalVersion: 1,
-      effect,
-      resourceRefs: [args.booking_ref],
-      payload,
-      payloadHash: hashPayload(payload),
-      resourceVersions: {},
-      policyVersion: `refund-policy-v1:auto-${policyAutoMaxMinor}`,
-      identityGrantRef: activeGrantRef,
-      locationEvidenceRefs: [],
-      amountMinor: eligibility.refundableAmountMinor,
-      currency: eligibility.currency,
-      amountBasis: effect === "execute_policy_refund" ? "fixed" : "estimate",
-      authoritativeReadback,
-      readbackVersion: "v1",
-      confirmationPurpose: effect,
-      expiresAt,
-    });
+    const proposal = await this.savePreparedProposal(
+      "prepare_refund",
+      context,
+      {
+        taskRef,
+        action: effect,
+        effect,
+        targetResourceType: "refund",
+        targetResourceRef: args.booking_ref,
+        resourceRefs: [args.booking_ref],
+        payload,
+        payloadHash: hashPayload(payload),
+        resourceVersions: {},
+        policyVersion: `refund-policy-v1:auto-${policyAutoMaxMinor}`,
+        identityGrantRef: activeGrantRef,
+        locationEvidenceRefs: [],
+        amountMinor: eligibility.refundableAmountMinor,
+        currency: eligibility.currency,
+        amountBasis: effect === "execute_policy_refund" ? "fixed" : "estimate",
+        authoritativeReadback,
+        readbackVersion: "v1",
+        confirmationPurpose: effect,
+        expiresAt,
+      },
+    );
+    if ("outcome" in proposal) return proposal;
 
     return this.ok(
       "prepare_refund",
       {
         task_ref: taskRef,
-        operation_ref: operationRef,
+        operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         eligibility: eligibility.eligibility,
         effect,
         amount_minor: eligibility.refundableAmountMinor,
         currency: eligibility.currency,
         authoritative_readback: authoritativeReadback,
-        expires_at: expiresAt,
+        expires_at: proposal.expiresAt,
       },
       corr,
       ["present_confirmation"],
@@ -2318,18 +2501,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_callback",
         corr,
       );
-    const operationRef = this.deterministicRef(
-      "op_cb",
-      context.claims.voiceSessionId,
-      "prepare_callback",
-      corr,
-    );
-    const proposalRef = this.deterministicRef(
-      "prop",
-      context.claims.voiceSessionId,
-      "prepare_callback",
-      corr,
-    );
     const replaceNote = args.replace_handoff_ref
       ? "並取消目前專員排隊等候"
       : "";
@@ -2345,43 +2516,40 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       replaceHandoffRef: args.replace_handoff_ref ?? null,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
-    const intent = await repo.createOrGetTaskIntent({
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef,
-      operationRef,
-      action: "schedule_callback",
-      effect: "schedule_callback",
-      targetResourceType: "callback",
-    });
-    const proposal = await repo.createProposal({
-      proposalRef,
-      voiceSessionId: context.claims.voiceSessionId,
-      intentId: intent.intentId,
-      taskRef,
-      operationRef,
-      proposalVersion: 1,
-      effect: "schedule_callback",
-      resourceRefs: args.replace_handoff_ref ? [args.replace_handoff_ref] : [],
-      payload,
-      payloadHash: computePayloadHash(payload),
-      resourceVersions: {},
-      policyVersion: "callback-v1",
-      identityGrantRef: destination.grantRef,
-      locationEvidenceRefs: [],
-      authoritativeReadback,
-      readbackVersion: "v1",
-      confirmationPurpose: "schedule_callback",
-      expiresAt,
-    });
+    const proposal = await this.savePreparedProposal(
+      "prepare_callback",
+      context,
+      {
+        taskRef,
+        action: "schedule_callback",
+        effect: "schedule_callback",
+        targetResourceType: "callback",
+        resourceRefs: args.replace_handoff_ref
+          ? [args.replace_handoff_ref]
+          : [],
+        payload,
+        payloadHash: computePayloadHash(payload),
+        resourceVersions: {},
+        policyVersion: "callback-v1",
+        identityGrantRef: destination.grantRef,
+        locationEvidenceRefs: [],
+        authoritativeReadback,
+        readbackVersion: "v1",
+        confirmationPurpose: "schedule_callback",
+        expiresAt,
+      },
+    );
+    if ("outcome" in proposal) return proposal;
+
     return this.ok(
       "prepare_callback",
       {
         task_ref: taskRef,
-        operation_ref: operationRef,
+        operation_ref: proposal.operationRef,
         proposal_ref: proposal.proposalRef,
         effect: "schedule_callback",
         authoritative_readback: authoritativeReadback,
-        expires_at: expiresAt,
+        expires_at: proposal.expiresAt,
       },
       corr,
       ["present_confirmation"],
