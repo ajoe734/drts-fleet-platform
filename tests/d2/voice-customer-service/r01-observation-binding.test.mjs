@@ -1165,6 +1165,341 @@ test("two argument_delta chunks sharing the identical sequence number (not stric
   );
 });
 
+// --- Codex round-5 reopen, finding 1: a call group with no provider-wire
+// row at all (only tool_dispatched/api_response_received + apiObservations)
+// must still be judged, not silently dropped by the byCall grouping. ---
+
+test("duplicated apiObservations for a call with no provider-wire row at all fails, not not_run (finding 1, round 5)", () => {
+  const [d, , p, r] = fullCall();
+  const result = run(
+    [d, p, r, { ...p, elapsed_ms: 1 }, { ...r, elapsed_ms: 1 }],
+    {
+      apiObservations: [apiObservationFor(), apiObservationFor()],
+    },
+  );
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a duplicated apiObservations entry with no D/C/S at all fails and is not masked by adding a clean call B (finding 1, round 5)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [
+    p,
+    r,
+    { ...p, elapsed_ms: 1 },
+    { ...r, elapsed_ms: 1 },
+    ...cleanCall,
+  ];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("api_response_received before tool_dispatched with no D/C/S at all fails, not not_run (finding 1, round 5)", () => {
+  const [, , p, r] = fullCall();
+  const result = run([r, p], { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("api_response_received before tool_dispatched with no D/C/S at all is not masked by adding a clean call B (finding 1, round 5)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [r, p, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a single clean [tool_dispatched, api_response_received] with no D/C/S stays not_run, and unrelated noise does not block a clean call B (finding 1, round 5)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [p, r, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex round-5 reopen, finding 2: a row missing ONLY `sequence` (but
+// still carrying its own tool_name/connection/turn) must not hide an
+// already-witnessed failed dispatch or cross-connection conflict. ---
+
+test("a genuine error_code is a witnessed dispatch failure even when the complete row is missing only `sequence` (finding 2a, round 5)", () => {
+  const events = fullCall().slice(0, 4); // [D, C, P, R], no S
+  const completeIdx = events.findIndex(
+    (e) => e.event_type === "arguments_complete",
+  );
+  events[completeIdx] = omit(events[completeIdx], "sequence");
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a genuine error_code with the complete row missing `sequence` is not masked by adding a clean call B (finding 2a, round 5)", () => {
+  const violatingCall = fullCall({
+    callId: CALL_A,
+    connectionId: CONN_A,
+  }).slice(0, 4);
+  const completeIdx = violatingCall.findIndex(
+    (e) => e.event_type === "arguments_complete",
+  );
+  violatingCall[completeIdx] = omit(violatingCall[completeIdx], "sequence");
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [...violatingCall, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({
+        callId: CALL_A,
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a tool_result_sent from a different connection (cross-connection conflict) fails even though it lacks tool_name/turn (finding 2b, round 5)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const crossConnS = { ...s, connection_sha256: CONN_B };
+  const brokenCrossConnS = omit(
+    crossConnS,
+    "tool_name",
+    "provider_turn_sha256",
+  );
+  const result = run([d, c, p, r, brokenCrossConnS], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("a tool_result_sent from a different connection is a conflict even at a sequence number that would otherwise look mis-ordered (finding 2b, round 5)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const crossConnS = omit(
+    { ...s, connection_sha256: CONN_B, sequence: 2 },
+    "tool_name",
+    "provider_turn_sha256",
+  );
+  const result = run([d, c, p, r, crossConnS], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+// --- Codex round-5 reopen, finding 3: invalid (zero) sequence values must
+// never be compared as if they were real ordering signals, and the
+// session-scoped correlation fallback must never be treated as proof of
+// binding to a same-named call. ---
+
+test("C.sequence=0 (invalid, not missing) stays not_run instead of a false order-violation fail (finding 3a, round 5)", () => {
+  const events = fullCall();
+  const completeIdx = events.findIndex(
+    (e) => e.event_type === "arguments_complete",
+  );
+  events[completeIdx] = { ...events[completeIdx], sequence: 0 };
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("S.sequence=0 (invalid, not missing) stays not_run instead of a false order-violation fail (finding 3a, round 5)", () => {
+  const events = fullCall();
+  const resultIdx = events.findIndex(
+    (e) => e.event_type === "tool_result_sent",
+  );
+  events[resultIdx] = { ...events[resultIdx], sequence: 0 };
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("C.sequence=0 with a clean call B added: no false fail propagates, B's own pass stands (finding 3a, round 5)", () => {
+  const violatingCall = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const completeIdx = violatingCall.findIndex(
+    (e) => e.event_type === "arguments_complete",
+  );
+  violatingCall[completeIdx] = { ...violatingCall[completeIdx], sequence: 0 };
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [...violatingCall, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("a request/response pair whose correlation falls back to a session id that coincidentally equals a same-named call's digest, with no genuine apiObservations call_id_sha256, stays not_run (finding 3b, round 5)", () => {
+  // Mirrors live-observation-bridge.mjs's onApiRequest/onApiObservation
+  // fallback: `corr = reqMeta.call_id_sha256 ?? reqMeta.session_sha256`. A
+  // request with no call id hashes the SESSION id into correlation_sha256;
+  // when that session id happens to be the literal string "CALL_A" (the
+  // same raw string native-provider-observation.ts hashes into call-A's
+  // own call_id_sha256), the two digests are bit-identical by coincidence,
+  // even though the backend never dispatched call-A itself. The
+  // apiObservations entry for such a request never carries call_id_sha256
+  // (api-observer-proxy.mjs only sets it from a genuine providerCallId), so
+  // it must never land in this call's callScopedApi group.
+  const sessionFallbackCorrelation = CALL_A;
+  const fallbackObs = {
+    kind: "tool_execution",
+    case_id,
+    // No call_id_sha256 -- the request carried no providerCallId.
+    tool_name: TOOL,
+    status_code: 400,
+    outcome: "unknown",
+  };
+  const [d, c, , , s] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const pFallback = {
+    case_id,
+    event_type: "tool_dispatched",
+    correlation_sha256: sessionFallbackCorrelation,
+    generation: 1,
+  };
+  const rFallback = {
+    case_id,
+    event_type: "api_response_received",
+    correlation_sha256: sessionFallbackCorrelation,
+    generation: 1,
+  };
+  const result = run([d, pFallback, c, rFallback, s], {
+    apiObservations: [fallbackObs],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("[D,P,C] with a genuine bound apiObservations entry still fails the dispatch-order invariant (finding 3b, round 5 regression guard)", () => {
+  const [d, c, p] = fullCall();
+  const result = run([d, p, c], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a second genuinely bound dispatch under a different generation still fails as a duplicate (finding 3b, round 5 regression guard)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const extraDispatch = { ...p, generation: 2 };
+  const result = run([d, extraDispatch, c, p, r, s], {
+    apiObservations: [apiObservationFor({ generation: 1 })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[C,D] (delta after complete) with no apiObservations at all still fails on provider-wire ordering alone (finding 3b, round 5 regression guard)", () => {
+  const [d, c] = fullCall();
+  const result = run([c, d]);
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
 test("Gemini Live stays not_run with the original protocol-boundary reason regardless of event shape", () => {
   const result = run(fullCall(), { provider: "gemini_live" });
   assert.equal(result.status, "not_run");

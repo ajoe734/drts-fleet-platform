@@ -59,16 +59,31 @@ const isHexDigest = (value) =>
 // no matching apiObservations entry (or only a failed/duplicated one, or
 // duplicated bridge markers) must never pass.
 //
+// A call group is formed the moment EITHER side independently names it: a
+// call id that appears only in apiObservations -- with no provider-wire row
+// at all -- still forms a group, so a formally dispatched call the provider
+// wire never streamed so much as a delta for can still surface an ambiguous,
+// duplicated, or misordered dispatch/response as a witnessed violation, not
+// silence. Conversely, tool_dispatched/api_response_received markers are
+// trusted as evidence for a call ONLY when that call's apiObservations group
+// is unambiguous (exactly one entry); when it is empty, every
+// correlation_sha256 match on those two markers is ignored entirely -- not
+// just for a pass -- because the session-scoped fallback above can
+// coincidentally equal a genuine call's digest (same raw string, same hash
+// function) without the backend ever having dispatched THAT call, so an
+// apparent ordering or duplication among such untrusted markers must never
+// be reported as a violation either.
+//
 // A global findIndex across the whole case let four unrelated calls splice
-// into a fake pass; this groups provider-wire events by call identity first,
-// and now additionally requires at least one argument_delta actually be
-// present in the group (not just absent-from-a-`.some()` check) before it
-// can ever be considered for a pass. That delta requirement -- like a
-// sibling row's missing fields -- only blocks a PASS for the group; it must
-// never short-circuit the duplicate-dispatch, ordering, or API-outcome
-// checks below, since a call missing its delta (or missing a field on one
-// row) can still carry a fully witnessed violation on the rows that ARE
-// present.
+// into a fake pass; this groups provider-wire events AND apiObservations by
+// call identity first, and now additionally requires at least one
+// argument_delta actually be present in the group (not just
+// absent-from-a-`.some()` check) before it can ever be considered for a
+// pass. That delta requirement -- like a sibling row's missing fields --
+// only blocks a PASS for the group; it must never short-circuit the
+// duplicate-dispatch, ordering, or API-outcome checks below, since a call
+// missing its delta (or missing a field on one row) can still carry a fully
+// witnessed violation on the rows that ARE present.
 //
 // Every pairwise ordering constraint between whatever stages ARE present
 // (argument_delta < arguments_complete < tool_dispatched <
@@ -152,40 +167,61 @@ function hasValidProviderTurn(obs) {
   return isHexDigest(obs.provider_turn_sha256);
 }
 
-// Each provider-wire event must carry its OWN required fields; a Set across
-// the whole call group would let one event's value paper over a sibling
-// event that never actually carried it. `connection_sha256` and
+// Per-FIELD validity (not per-ROW validity): `connection_sha256` and
 // `provider_turn_sha256` must be genuine sha256 hex digests (never merely
 // non-empty -- a value like " " or "turn-1" was never produced by
 // native-provider-observation.ts's `digest()`), and `sequence` must be a
 // positive safe integer (the real per-connection counter starts at 1, never
-// 0 or negative).
+// 0 or negative). These are checked per FIELD, independently of each other
+// and of any sibling row in the same call group, so a row failing just ONE
+// field (e.g. `sequence`) never hides a genuine conflict, or a genuine tool
+// match for the API-outcome check, on a DIFFERENT field that row still
+// genuinely carries (e.g. a MAX_BINDINGS-evicted tool_result_sent with no
+// bound tool_name/turn still carries its own real connection_sha256, and a
+// row missing only `sequence` still proves its own real tool_name).
+function hasValidSequence(event) {
+  return Number.isSafeInteger(event.sequence) && event.sequence > 0;
+}
+function hasValidConnection(event) {
+  return isHexDigest(event.connection_sha256);
+}
+function hasValidWireTurn(event) {
+  return isHexDigest(event.provider_turn_sha256);
+}
+function hasValidToolNameField(event) {
+  return typeof event.tool_name === "string" && event.tool_name.length > 0;
+}
+
+// Composite "fully bound" checks -- used ONLY to gate a PASS (every field a
+// stage is contractually required to carry must be genuinely present), never
+// for identity/contamination comparisons or for resolving `toolName`, which
+// use the decoupled per-field checks above so a missing field on one row can
+// never mask an already-witnessed conflict or dispatch outcome on another.
 function hasRequiredDeltaFields(event) {
   return (
-    isHexDigest(event.connection_sha256) &&
-    Number.isSafeInteger(event.sequence) &&
-    event.sequence > 0 &&
-    isHexDigest(event.provider_turn_sha256)
+    hasValidConnection(event) &&
+    hasValidSequence(event) &&
+    hasValidWireTurn(event)
   );
 }
 function hasRequiredBoundFields(event) {
-  return (
-    hasRequiredDeltaFields(event) &&
-    typeof event.tool_name === "string" &&
-    event.tool_name.length > 0
-  );
+  return hasRequiredDeltaFields(event) && hasValidToolNameField(event);
 }
 
 // `sequence` is the authoritative per-connection ordering signal from the
 // real transport; array position (`index`) is only the order the caller
-// happened to list events in. An ordering is honest only when both agree
-// wherever `sequence` is present on both sides.
+// happened to list events in. The sequence cross-check is skipped entirely
+// -- never counted as a violation, nor as proof of correctness -- unless
+// BOTH sides carry a genuine positive safe integer sequence; a zero,
+// negative, or missing value on either side is not a real ordering signal
+// (e.g. a corrupted 0 must never be compared as if it legitimately preceded
+// a real sequence number). Array position alone remains authoritative
+// regardless of whether the sequence check runs.
 function sequenceDisagreesWithIndex(earlier, later) {
-  return (
-    typeof earlier.event.sequence === "number" &&
-    typeof later.event.sequence === "number" &&
-    !(earlier.event.sequence < later.event.sequence)
-  );
+  if (!hasValidSequence(earlier.event) || !hasValidSequence(later.event)) {
+    return false;
+  }
+  return !(earlier.event.sequence < later.event.sequence);
 }
 function violatesOrder(before, after) {
   if (!(before.index < after.index)) return true;
@@ -208,25 +244,50 @@ function evaluateArgumentDispatchBinding(
     };
   }
 
-  const byCall = new Map();
-  caseEvents.forEach((event, index) => {
-    if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
-    if (!isHexDigest(event.call_id_sha256)) return;
-    const bucket = byCall.get(event.call_id_sha256) ?? [];
-    bucket.push({ event, index });
-    byCall.set(event.call_id_sha256, bucket);
-  });
-
   const indexedEvents = caseEvents.map((event, index) => ({ event, index }));
 
-  const anyCorrelatedEvidence = byCall.size > 0;
+  // Provider-wire rows (argument_delta / arguments_complete /
+  // tool_result_sent), grouped by the call id THEY genuinely carry.
+  const providerRowsByCall = new Map();
+  indexedEvents.forEach(({ event, index }) => {
+    if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
+    if (!isHexDigest(event.call_id_sha256)) return;
+    const bucket = providerRowsByCall.get(event.call_id_sha256) ?? [];
+    bucket.push({ event, index });
+    providerRowsByCall.set(event.call_id_sha256, bucket);
+  });
+
+  // Genuine apiObservations tool_execution entries, grouped by the call id
+  // THEY genuinely carry on their OWN `call_id_sha256` -- never derived from
+  // a bridge marker's `correlation_sha256`, which can be a session-scoped
+  // fallback that coincidentally equals a call's digest without the backend
+  // ever having dispatched that call.
+  const apiRowsByCall = new Map();
+  for (const obs of apiObservations) {
+    if (!obs || obs.kind !== "tool_execution") continue;
+    if (obs.case_id !== caseId) continue;
+    if (!isHexDigest(obs.call_id_sha256)) continue;
+    const bucket = apiRowsByCall.get(obs.call_id_sha256) ?? [];
+    bucket.push(obs);
+    apiRowsByCall.set(obs.call_id_sha256, bucket);
+  }
+
+  const callIds = new Set([
+    ...providerRowsByCall.keys(),
+    ...apiRowsByCall.keys(),
+  ]);
+
+  const anyCorrelatedEvidence = callIds.size > 0;
   let sawOrderViolation = false;
   let sawContamination = false;
   let sawApiDispatchViolation = false;
   let validPassGroup = false;
   let anyBoundSuccessfulDispatchWitnessed = false;
 
-  for (const [callId, rows] of byCall.entries()) {
+  for (const callId of callIds) {
+    const rows = providerRowsByCall.get(callId) ?? [];
+    const callScopedApi = apiRowsByCall.get(callId) ?? [];
+
     const stageCounts = new Map();
     for (const { event } of rows) {
       stageCounts.set(
@@ -242,33 +303,30 @@ function evaluateArgumentDispatchBinding(
       continue;
     }
 
-    // Per-event field presence (not a group-wide Set that ignores
-    // `undefined`): a call whose own fields were never genuinely emitted
-    // stays unverified -- but ONLY blocks a pass, it must never short-
-    // circuit the violation checks below, which must still fire on
-    // whatever rows ARE present even when a sibling row in this same group
-    // is missing fields or was evicted (e.g. a MAX_BINDINGS tool_result_sent
-    // with no bound tool_name/turn must never swallow an already-witnessed
-    // dispatch-before-complete reordering among the OTHER rows).
-    const fieldValidRows = rows.filter(({ event }) =>
-      event.event_type === "argument_delta"
-        ? hasRequiredDeltaFields(event)
-        : hasRequiredBoundFields(event),
-    );
-    const allRowsFieldValid = fieldValidRows.length === rows.length;
-
-    // Context consistency is only meaningful across rows that actually
-    // carry their own required fields -- a row missing a field must never
-    // be read as "a different value" from a sibling that genuinely has one.
+    // Per-FIELD identity checks (not per-ROW validity): a row failing one
+    // field (e.g. `sequence`) must never hide a genuine conflict on a
+    // DIFFERENT field that row still genuinely carries -- e.g. a
+    // tool_result_sent from a different connection that never saw this
+    // call's arguments_complete still carries its own real
+    // connection_sha256 (even though it lacks tool_name/turn), and that
+    // must still be compared against this call's other rows.
     const connectionIds = new Set(
-      fieldValidRows.map(({ event }) => event.connection_sha256),
+      rows
+        .filter(({ event }) => hasValidConnection(event))
+        .map(({ event }) => event.connection_sha256),
     );
     const turnIds = new Set(
-      fieldValidRows.map(({ event }) => event.provider_turn_sha256),
+      rows
+        .filter(({ event }) => hasValidWireTurn(event))
+        .map(({ event }) => event.provider_turn_sha256),
     );
     const toolNames = new Set(
-      fieldValidRows
-        .filter(({ event }) => event.event_type !== "argument_delta")
+      rows
+        .filter(
+          ({ event }) =>
+            event.event_type !== "argument_delta" &&
+            hasValidToolNameField(event),
+        )
         .map(({ event }) => event.tool_name),
     );
     const inconsistentContext =
@@ -295,19 +353,44 @@ function evaluateArgumentDispatchBinding(
     // outcome is conclusive evidence on its own and must never be gated
     // behind "is this call's evidence otherwise complete enough to pass".
 
-    // Duplicate bridge markers for this call's correlation -- checked
-    // BEFORE any generation filtering, so a second dispatch/response for
-    // the same call can never be dropped by a generation mismatch filter.
-    const allDispatchForCall = indexedEvents.filter(
-      ({ event }) =>
-        event.event_type === "tool_dispatched" &&
-        event.correlation_sha256 === callId,
-    );
-    const allResponseForCall = indexedEvents.filter(
-      ({ event }) =>
-        event.event_type === "api_response_received" &&
-        event.correlation_sha256 === callId,
-    );
+    // Duplicate/ambiguous apiObservations for this call's case+call identity
+    // -- checked by identity alone, BEFORE filtering by tool_name or
+    // generation, and BEFORE trusting any bridge marker, so a second
+    // dispatch for the same call (even under a different tool_name) can
+    // never be skipped by a later filter, and a call group with no
+    // provider-wire rows at all can still be judged on apiObservations
+    // alone.
+    if (callScopedApi.length > 1) {
+      sawApiDispatchViolation = true;
+      continue;
+    }
+
+    // tool_dispatched/api_response_received markers are trusted as evidence
+    // for THIS call only once a single genuine apiObservations entry has
+    // already proved the backend formally dispatched for this exact call
+    // id. A bare correlation_sha256 match is not sufficient on its own: when
+    // a request carried no call id, live-observation-bridge.mjs falls back
+    // to a session-scoped hash that can coincidentally equal this call's
+    // digest (the same raw string, hashed the same way) without the backend
+    // ever having dispatched THIS call -- an apiObservations entry with no
+    // call_id_sha256 of its own never lands in callScopedApi, so such a
+    // marker's correlation is never trusted here, for either a pass or a
+    // violation.
+    const trustBridgeMarkers = callScopedApi.length === 1;
+    const allDispatchForCall = trustBridgeMarkers
+      ? indexedEvents.filter(
+          ({ event }) =>
+            event.event_type === "tool_dispatched" &&
+            event.correlation_sha256 === callId,
+        )
+      : [];
+    const allResponseForCall = trustBridgeMarkers
+      ? indexedEvents.filter(
+          ({ event }) =>
+            event.event_type === "api_response_received" &&
+            event.correlation_sha256 === callId,
+        )
+      : [];
     if (allDispatchForCall.length > 1 || allResponseForCall.length > 1) {
       sawApiDispatchViolation = true;
       continue;
@@ -315,30 +398,14 @@ function evaluateArgumentDispatchBinding(
     const dispatchRow = allDispatchForCall[0];
     const responseRow = allResponseForCall[0];
 
-    // Duplicate/ambiguous apiObservations for this call's case+call identity
-    // -- checked by identity alone, BEFORE filtering by tool_name, so a
-    // second dispatch for the same call (even under a different tool_name)
-    // can never be skipped by that filter.
-    const callScopedApi = apiObservations.filter(
-      (obs) =>
-        obs &&
-        obs.kind === "tool_execution" &&
-        obs.case_id === caseId &&
-        obs.call_id_sha256 === callId,
-    );
-    if (callScopedApi.length > 1) {
-      sawApiDispatchViolation = true;
-      continue;
-    }
-
     // Every pairwise ordering constraint among whatever stages are already
     // present, checked before gating on completeness -- a witnessed
     // reordering must never be hidden behind a stage that never arrived
-    // (or a stage whose fields were never genuinely bound). Same-rank rows
-    // (multiple argument_delta chunks) are compared too: their own
-    // `sequence` numbers must still agree with the order they were
-    // witnessed in, even though neither one is "required" to precede the
-    // other by stage.
+    // (or a stage whose fields were never genuinely bound, or an untrusted
+    // bridge marker). Same-rank rows (multiple argument_delta chunks) are
+    // compared too: their own `sequence` numbers must still agree with the
+    // order they were witnessed in, even though neither one is "required"
+    // to precede the other by stage.
     const slots = [
       ...deltaRows.map((row) => ({ rank: -1, row })),
       completeRow && { rank: 0, row: completeRow },
@@ -371,9 +438,13 @@ function evaluateArgumentDispatchBinding(
 
     // Resolve the single candidate apiObservations entry for this call
     // (identity already deduped above) and validate it against THIS call's
-    // own tool, independent of whether the provider-side timeline is itself
-    // fully bracketed -- a witnessed dispatch failure must never be masked
-    // merely because e.g. tool_result_sent never arrived for this call.
+    // own tool -- `toolName` was resolved above from whichever row
+    // genuinely carries it (decoupled per-field check), independent of
+    // whether that row is otherwise fully bound or the provider-side
+    // timeline is itself fully bracketed, so a witnessed dispatch failure
+    // can never be masked merely because e.g. tool_result_sent never
+    // arrived, or a sibling row is missing an unrelated field like
+    // `sequence`.
     const obs = callScopedApi[0];
     const validDispatchObs =
       obs !== undefined &&
@@ -392,8 +463,16 @@ function evaluateArgumentDispatchBinding(
 
     // ---- Soft gates: missing delta / missing own fields / incomplete
     // binding only block a PASS for this group (stays unverified) -- no
-    // violation was witnessed above, so there is nothing to fail on.
-    if (!allRowsFieldValid) continue;
+    // violation was witnessed above, so there is nothing to fail on. This
+    // is the ONLY place the composite "fully bound" field check is used --
+    // a PASS requires every stage to genuinely carry every field it is
+    // contractually required to carry.
+    const fieldValidRows = rows.filter(({ event }) =>
+      event.event_type === "argument_delta"
+        ? hasRequiredDeltaFields(event)
+        : hasRequiredBoundFields(event),
+    );
+    if (fieldValidRows.length !== rows.length) continue;
     if (deltaRows.length === 0) continue;
     if (!toolName || !completeRow || !resultRow) continue;
     if (!validDispatchObs) continue;
