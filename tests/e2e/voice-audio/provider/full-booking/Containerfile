@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1.7
+FROM node:22-bookworm-slim AS build
+ENV CI=1 HUSKY=0
+WORKDIR /workspace
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig*.json ./
+COPY patches/ patches/
+COPY packages/ packages/
+COPY apps/api/package.json apps/api/
+COPY apps/voice-media-worker/package.json apps/voice-media-worker/
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+COPY apps/api/ apps/api/
+COPY apps/voice-media-worker/ apps/voice-media-worker/
+RUN pnpm --filter @drts/contracts build && pnpm --filter @drts/control-plane-auth build && \
+    pnpm --filter @drts/api build && pnpm --filter @drts/voice-media-worker build
+COPY tools/voice-d2-live-provider/ tools/voice-d2-live-provider/
+COPY tests/fixtures/voice-customer-service/cases-86.json tests/fixtures/voice-customer-service/
+COPY tests/e2e/voice-audio/ tests/e2e/voice-audio/
+COPY infra/migrations/ infra/migrations/
+COPY operations/database/ operations/database/
+# Load the same modules as the job without starting any process or socket.
+RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
+    node --import tsx --input-type=module -e 'import "./tests/e2e/voice-audio/provider/full-booking/runtime.mjs"; import "./tests/e2e/voice-audio/api-db/run-fixture.ts"; import "./tests/e2e/voice-audio/api-db/postgres-run.ts"'
+
+# Verify both worker credential paths before provisioning a billable call.
+RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
+    node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs \
+    tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs
+# Load the compiled worker observer without opening a provider connection.
+RUN node --import ./tests/e2e/voice-audio/provider/full-booking/provider-observation.mjs -e ''
+# Only the built API child loads the Nest observer. No listener or database.
+RUN SYNTHETIC_STOPS='{}' node --import ./tests/e2e/voice-audio/provider/full-booking/api-preload.mjs -e ''
+
+# The 16-3.4 image uses the retired bullseye-pgdg repository. Keep PG 16
+# on Bookworm with the Node build and Python's audioop used by listen.py.
+FROM postgres:16-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      postgresql-16-postgis-3 postgresql-16-postgis-3-scripts \
+      ca-certificates curl unzip bzip2 python3-venv ffmpeg espeak-ng libatomic1 libgomp1 && \
+    python3 -m venv /opt/asr && /opt/asr/bin/pip install --no-cache-dir vosk==0.3.45 && \
+    curl --fail --location --proto-redir =https --retry 2 --max-time 120 -o /tmp/model.zip https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip && \
+    echo "3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba  /tmp/model.zip" | sha256sum -c - && \
+    unzip -q /tmp/model.zip -d /opt && mv /opt/vosk-model-small-cn-0.22 /opt/mandarin && \
+    rm -rf /tmp/model.zip /var/lib/apt/lists/*
+# The archive includes the MyShell MIT notice. Keep it alongside the model.
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+RUN /opt/asr/bin/pip install --no-cache-dir sherpa-onnx==1.12.40 numpy==2.2.6 opencc-python-reimplemented==0.1.7 && \
+    curl --fail --location --proto-redir =https --retry 2 --max-time 240 -o /tmp/melo.tar.bz2 \
+      https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2 && \
+    echo "e58351ed7149f290a54534538badd4077cdbe6fddc964b24d0bee870415d1514  /tmp/melo.tar.bz2" | sha256sum -c - && \
+    tar -xjf /tmp/melo.tar.bz2 -C /opt --no-same-owner && \
+    test -s /opt/vits-melo-tts-zh_en/LICENSE && rm /tmp/melo.tar.bz2
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+WORKDIR /workspace
+COPY --from=build /workspace/ ./
+USER postgres
+# Check the actual runtime image before provisioning a job. No database or call.
+RUN test -s "/usr/share/postgresql/$PG_MAJOR/extension/postgis.control" && \
+    test -s "/usr/lib/postgresql/$PG_MAJOR/lib/postgis-3.so" && \
+    node --version && \
+    /opt/asr/bin/python -c 'import numpy, sherpa_onnx, opencc' && \
+    /opt/asr/bin/python tests/e2e/voice-audio/provider/full-booking/listen.py </dev/null >/dev/null
+ENTRYPOINT ["bash", "tests/e2e/voice-audio/provider/full-booking/entry.sh"]

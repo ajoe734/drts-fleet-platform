@@ -1,0 +1,48 @@
+"""Fetch only this unique job's structured report, never unfiltered output."""
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+env = os.environ
+query = (
+    'resource.type="cloud_run_job" AND '
+    f'resource.labels.job_name="{env["JOB"]}" AND '
+    f'resource.labels.location="{env["REGION"]}" AND '
+    'jsonPayload.sim_channel="full_booking"'
+)
+for attempt in range(7):
+    result = subprocess.run(
+        ["gcloud", "logging", "read", query, "--project", env["PROJECT"],
+         "--format=json", "--limit=2", "--freshness=1h"],
+        stdout=subprocess.PIPE, check=True, timeout=30,
+    )
+    entries = json.loads(result.stdout)
+    if entries:
+        break
+    # Bounded backoff for Cloud Logging ingestion after job termination.
+    time.sleep(2 ** attempt)
+if len(entries) != 1:
+    sys.exit("Missing or duplicate full booking receipt")
+report = entries[0]["jsonPayload"]
+if (report.get("candidate_sha") != env["CANDIDATE_SHA"]
+        or report.get("run_id") != env["GITHUB_RUN_ID"]):
+    sys.exit("Receipt identity mismatch")
+Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
+caller = report.get("caller", {})
+checks = caller.get("checks", {})
+branches = {"request", "pickup", "dropoff", "route", "party", "timing",
+            "contact", "repeat", "confirm", "reject"}
+if (caller.get("synthesizer") != "sherpa-onnx-melo-tts-zh_en"
+        or not re.fullmatch(r"[a-f0-9]{64}", caller.get("model_sha256", ""))
+        or set(checks) != branches or not all(value is True for value in checks.values())):
+    sys.exit("Caller verification failed. See sanitized receipt.")
+calls = report.get("calls", [])
+if (report.get("passed") is not True
+        or [c.get("scenario") for c in calls] != ["B01", "B01-reject"]
+        or any(c.get("passed") is not True or c.get("media_path") != "ari_loopback"
+               or c.get("candidate_sha") != env["CANDIDATE_SHA"] for c in calls)):
+    sys.exit("Booking or refusal verification failed. See sanitized receipt.")
