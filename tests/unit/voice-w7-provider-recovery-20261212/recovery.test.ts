@@ -1642,6 +1642,44 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     isEnabled: () => true,
     query,
   } as never);
+  type LocationWrite = Parameters<
+    VoiceBookingRepository["upsertLocationTask"]
+  >[0];
+  const locations = new Map<
+    string,
+    LocationWrite & { resolutionVersion: number }
+  >();
+  const geo = {
+    health: () => ({ status: "healthy", mode: "external", failClosed: false }),
+    search: async ({ q }: { q: string }) => ({
+      provider: "google",
+      generatedAt: new Date().toISOString(),
+      candidates: [
+        {
+          candidateId: q,
+          placeId: q,
+          provider: "google",
+          displayName: q,
+          address: q,
+          confidence: "exact",
+        },
+      ],
+    }),
+    resolve: async ({ placeId }: { placeId: string }) => ({
+      provider: "google",
+      resolvedAt: new Date().toISOString(),
+      address: {
+        address: placeId,
+        normalizedAddress: placeId,
+        lat: placeId === "Start" ? 25.03 : placeId === "End" ? 25.06 : 25.08,
+        lng: 121.56,
+        placeId,
+        coordinateSource: "provider_candidate",
+        geocodeConfidence: "exact",
+        resolvedAt: new Date().toISOString(),
+      },
+    }),
+  };
   const repository = {
     isEnabled: () => true,
     withTransaction: async (run: (tx: object) => Promise<unknown>) =>
@@ -1664,10 +1702,53 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
       status: "active",
     }),
-    findResolvedLocationByRef: async (
-      _session: string,
-      locationRef: string,
-    ) => ({ locationRef }),
+    findLocationTaskByRef: async (ref: string) => locations.get(ref) ?? null,
+    upsertLocationTask: async (input: LocationWrite) => {
+      const prior = [...locations.values()].find(
+        (l) =>
+          l.voiceSessionId === input.voiceSessionId &&
+          l.taskRef === input.taskRef &&
+          l.field === input.field,
+      );
+      if (
+        input.expectedVersion !== undefined &&
+        (prior?.locationTaskRef !== input.locationTaskRef ||
+          prior.resolutionVersion !== input.expectedVersion)
+      )
+        return null;
+      const next = {
+        ...input,
+        locationTaskRef: prior?.locationTaskRef ?? input.locationTaskRef,
+        resolutionVersion: (prior?.resolutionVersion ?? 0) + 1,
+      };
+      locations.set(next.locationTaskRef, next);
+      return next;
+    },
+    findResolvedLocationByRef: async (sid: string, locationRef: string) => {
+      if (!locationRef.startsWith("locref_")) {
+        // Non-geo cases use named stops instead of calling search and select.
+        return {
+          locationRef,
+          placeId: locationRef,
+          entranceId: null,
+          address: { normalizedAddress: locationRef },
+        };
+      }
+      const row = [...locations.values()].find(
+        (l) => l.voiceSessionId === sid && l.locationRef === locationRef,
+      );
+      if (
+        !row?.expiresAt ||
+        Date.parse(row.expiresAt) <= Date.now() ||
+        row.operationalStatus !== "eligible"
+      )
+        return null;
+      return {
+        ...row.resolvedLocation,
+        pickupPlan: row.pickupPlan,
+        operationalStatus: row.operationalStatus,
+      };
+    },
     listCallResourceLinks: async (_sid: string, type: string) => [
       { resourceRef: type === "order" ? "order" : "case" },
     ],
@@ -1741,7 +1822,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   const submitReview = vi.fn(() => ({ caseNo: "review-result" }));
   const ports = new VoiceDomainToolPorts(
     {} as never,
-    undefined,
+    geo as never,
     undefined,
     {
       repository,
@@ -1830,6 +1911,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     });
   return {
     intents,
+    locations,
     confirmations,
     throughGateway,
     grants,
@@ -6472,5 +6554,158 @@ it.each([
         q.includes("INSERT INTO voice.command_receipt"),
       ),
     ).toHaveLength(1);
+  },
+);
+
+type GeoResult = {
+  task_ref: string;
+  field: "pickup" | "dropoff";
+  location_task_ref: string;
+  resolution_version: number;
+  candidates: { candidate_ref: string }[];
+  location_ref: string;
+};
+
+async function locationCall() {
+  const f = await setup();
+  const d = domain(f);
+  let last: VoiceToolExecutionResult;
+  f.store.execute = async (req) => (last = await d.throughGateway(req));
+  let wire = f.wires[0]!;
+  let response = "initial";
+  wire.ready();
+  wire.start(response);
+  let sequence = 0;
+  async function locate(args: Record<string, unknown>) {
+    const id = "location-" + ++sequence;
+    wire.propose(response, id, "resolve_location", args);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual([
+      id,
+      args.mode === "select" ? "ok" : "needs_input",
+    ]);
+    return last.data as GeoResult;
+  }
+  const search = (
+    field: GeoResult["field"],
+    description: string,
+    task_ref?: string,
+  ) => locate({ mode: "search", field, description, task_ref });
+  const select = (s: GeoResult, version = s.resolution_version) =>
+    locate({
+      mode: "select",
+      field: s.field,
+      location_task_ref: s.location_task_ref,
+      expected_resolution_version: version,
+      candidate_ref: s.candidates[0]!.candidate_ref,
+    });
+  async function reconnect() {
+    wire = await replaceWire(f);
+    response = "resumed";
+    return wire;
+  }
+  return { f, d, first: wire, search, select, reconnect, locate };
+}
+
+it.each(
+  [true, false].flatMap((committed) =>
+    [
+      "same",
+      "direct",
+      "same search",
+      "new stop",
+      "new time",
+      "original",
+      "unknown stop",
+      "entrance",
+      "meeting point",
+    ].map((mode) => ({ committed, mode })),
+  ),
+)(
+  "VA-R06 Z compares verified stops after a new resolution ($committed, $mode)",
+  async ({ committed, mode }) => {
+    const { f, d, first, search, select, reconnect } = await locationCall();
+    const pickup = await select(await search("pickup", "Start"));
+    const choice = await search("dropoff", "End", pickup.task_ref);
+    const end = await select(choice);
+    const args = {
+      ...booking(pickup.task_ref),
+      pickup_location_ref: pickup.location_ref,
+      dropoff_location_ref: end.location_ref,
+    };
+    first.propose("initial", "prior", "prepare_booking", args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["prior", "ok"]);
+    const original = [...d.proposals.values()][0]!;
+    expect(original.payload.dropoffLocation).toMatchObject({ placeId: "End" });
+    if (committed) await confirmProposal(f, d, original.proposalRef);
+    const wire = await reconnect();
+    expect(restoredProjection(wire).tasks[0]).toMatchObject({
+      status: committed ? "succeeded" : "drafting",
+    });
+    const next =
+      mode === "new stop" || mode === "same search"
+        ? await select(
+            await search("dropoff", mode === "new stop" ? "Elsewhere" : "End"),
+          )
+        : await select(choice, end.resolution_version);
+    expect(next.location_ref).not.toBe(end.location_ref);
+    const row = d.locations.get(next.location_task_ref)!;
+    if (mode === "unknown stop")
+      row.resolvedLocation = { locationRef: next.location_ref };
+    if (mode === "entrance") {
+      Object.assign(original.payload.dropoffLocation as object, {
+        entranceId: "A",
+      });
+      row.resolvedLocation!.entranceId = "B";
+    }
+    if (mode === "meeting point") {
+      (
+        original.payload.dropoffLocation as {
+          pickupPlan: Record<string, unknown>;
+        }
+      ).pickupPlan.pickupPointRef = "p1";
+      row.pickupPlan = { ...row.pickupPlan, pickupPointRef: "p2" };
+    }
+    const retry = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: "prepare_booking",
+      args: {
+        ...args,
+        dropoff_location_ref: next.location_ref,
+        task_ref: mode === "original" ? original.taskRef : undefined,
+        ...(mode === "new time"
+          ? {
+              timing: {
+                mode: "scheduled",
+                time_zone: "Asia/Taipei",
+                pickup_at: new Date(Date.now() + 86400000).toISOString(),
+              },
+            }
+          : {}),
+      },
+    });
+    const distinct = [
+      "new time",
+      "new stop",
+      "entrance",
+      "meeting point",
+    ].includes(mode);
+    const allowed = distinct || (!committed && mode === "original");
+    if (mode === "direct")
+      expect((await d.invoke(retry, 2, "next")).outcome).toBe("rejected");
+    else {
+      wire.propose("resumed", "next", retry.name, retry.args);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual([
+        "next",
+        allowed ? "ok" : "rejected",
+      ]);
+    }
+    expect(d.rows.size).toBe(1 + Number(distinct));
+    expect(d.proposals.size).toBe(1 + Number(allowed));
+    if (!distinct)
+      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+        original.operationRef,
+      );
   },
 );
