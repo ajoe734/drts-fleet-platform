@@ -434,7 +434,9 @@ class NativeTasks {
       else this.targets.delete(ref);
     }
     this.waitingCallbacks.clear();
-    return receipt;
+    // No turn advances in handoff_wait. persistTask reloads the active
+    // session and verifies the lease before merging every deferred field.
+    return receipt ?? this.pendingLocations.values().next().value;
   }
 
   // Only search without a task can mint a collecting booking. A supplied
@@ -599,10 +601,8 @@ class NativeTasks {
     waiting: boolean,
   ): Task | undefined {
     const executionRef = `exec_${callId}`;
-    if (call.name === "resolve_location") {
-      if (!waiting) return this.recordLocation(call.args, result, executionRef);
-      return;
-    }
+    if (call.name === "resolve_location")
+      return this.recordLocation(call.args, result, executionRef);
     const { operation_ref, task_ref, proposal_ref, effect } = result.data;
     if (
       call.name === "respond_to_confirmation" &&

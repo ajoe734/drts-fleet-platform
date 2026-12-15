@@ -7496,7 +7496,10 @@ it.each(
     if (mode === "wrong session") row.voiceSessionId = "foreign";
     if (mode === "missing") d.locations.delete(latest.location_task_ref);
     if (mode === "removed")
-      f.store.writes.at(-1)!.content.locationTaskRefs = [];
+      f.store.snapshot = {
+        ...f.store.snapshot,
+        content: { ...f.store.writes.at(-1)!.content, locationTaskRefs: [] },
+      };
     if (mode === "withdrawn")
       row.rejectedCandidateRefs.push(row.selectedCandidateRef!);
     if (mode === "stale") row.resolutionVersion--;
