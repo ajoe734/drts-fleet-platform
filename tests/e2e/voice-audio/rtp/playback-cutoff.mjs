@@ -86,8 +86,14 @@ function validateSelector(selector) {
     selector.newPlaybackGeneration > selector.oldPlaybackGeneration,
     "invalid_selector",
   );
-  requireValue(isNonEmptyString(selector.oldPlaybackIdHash), "invalid_selector");
-  requireValue(isNonEmptyString(selector.newPlaybackIdHash), "invalid_selector");
+  requireValue(
+    isNonEmptyString(selector.oldPlaybackIdHash),
+    "invalid_selector",
+  );
+  requireValue(
+    isNonEmptyString(selector.newPlaybackIdHash),
+    "invalid_selector",
+  );
   requireValue(
     selector.oldPlaybackIdHash !== selector.newPlaybackIdHash,
     "invalid_selector",
@@ -114,7 +120,17 @@ function validateSelector(selector) {
 // contract's `nat` requires to be a safe integer). It is also capped well
 // below `Number.MAX_SAFE_INTEGER` so this module's own ms arithmetic below
 // can never silently lose precision.
-function requireValidPacketEnvelope(packets, selector) {
+//
+// `payload` must be an actual byte buffer of the canonical frame length --
+// `instanceof Uint8Array` (which `Buffer` also satisfies) -- not merely an
+// object that happens to report the right `.length`. `track-analysis.mjs`'s
+// own `prepareTrack` only checks `payload?.length`, and `Uint8Array.from`
+// on a plain `{ length: 160 }` silently reads 160 `undefined` elements,
+// coercing every one to the mu-law byte `0x00` (a clipped-magnitude code,
+// not silence) with no real audio behind it; this module's own silence and
+// speech-evidence decisions depend on every accepted payload actually
+// carrying 160 real bytes on both legs.
+function requireValidPacketEnvelope(packets, selector, profile) {
   for (let index = 0; index < packets.length; index += 1) {
     const packet = packets[index];
     const arrivalMs = packet.arrivalMs;
@@ -132,7 +148,15 @@ function requireValidPacketEnvelope(packets, selector) {
       );
     }
     requireValue(isNonEmptyString(packet.callIdHash), "invalid_packet_call_id");
-    requireValue(packet.callIdHash === selector.callIdHash, "cross_call_packet");
+    requireValue(
+      packet.callIdHash === selector.callIdHash,
+      "cross_call_packet",
+    );
+    requireValue(
+      packet.payload instanceof Uint8Array &&
+        packet.payload.length === profile.samplesPerPacket,
+      "invalid_payload_bytes",
+    );
   }
 }
 
@@ -289,20 +313,26 @@ function buildFirstArrivalIndexBySeq(packets, unwrappedSeq, onDuplicate) {
  *   that exact frame. "caller" records must carry no `attribution` at all
  *   -- the caller leg is never itself a playback.
  *
- * The caller's own first *non-echo speech* frame -- not the callee's first
- * new-generation frame, and not merely the first frame that happens to
- * decode as audible -- is what actually defines "the barge-in happened"
- * (the production route only clears its output fence and starts a new
- * generation in reaction to `assessment.speechCandidate && !assessment.
- * likelyEcho`; see `apps/voice-media-worker/src/server/native-voice-route.ts`'s
- * `handleBargeIn()` call site). That frame must also arrive no earlier than
- * the selected old generation's own first observed frame: caller speech
- * that precedes the old playback's first arrival cannot be a reaction to
- * it, so it cannot establish *this* cutoff's barge-in (when no old frame
- * was observed at all there is nothing to bound against, and
- * `NO_OLD_GENERATION_FRAMES` already flags that gap on its own). A capture
- * with no qualifying caller frame at all cannot support a cutoff claim, no
- * matter what the callee track shows.
+ * The caller's own first *onset* of non-echo speech -- the instant speech
+ * actually resumes from a non-speech state, not merely any frame that
+ * happens to decode as a speech candidate -- is what actually defines "the
+ * barge-in happened" (the production route only clears its output fence
+ * and starts a new generation in reaction to that exact transition; see
+ * `apps/voice-media-worker/src/server/native-voice-route.ts`'s
+ * `handleBargeIn()` call site, guarded there by `!this.inSpeech`). An
+ * unbroken run of further non-echo speech frames after that onset is a
+ * continuation of the same utterance, not a second barge-in, and is not
+ * independently eligible. That onset must also arrive no earlier than the
+ * selected old generation's own first observed frame: caller speech that
+ * precedes the old playback's first arrival cannot be a reaction to it, so
+ * it cannot establish *this* cutoff's barge-in (when no old frame was
+ * observed at all there is nothing to bound against, and
+ * `NO_OLD_GENERATION_FRAMES` already flags that gap on its own). Nor can an
+ * onset landing strictly inside the new generation's own already-observed
+ * span establish it: by then the system is independently known to have
+ * already moved on from the old generation, well before this speech. A
+ * capture with no qualifying onset at all cannot support a cutoff claim,
+ * no matter what the callee track shows.
  *
  * `selector` declares which call and which two specific playback attempts
  * (not just generations -- a generation may be re-presented under more
@@ -322,7 +352,7 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
   const profile = mergeProfile(options);
   validateSelector(selector);
   requireValue(Array.isArray(packets), "invalid_packets");
-  requireValidPacketEnvelope(packets, selector);
+  requireValidPacketEnvelope(packets, selector, profile);
 
   const byRole = splitByDirection(packets);
   const callerPackets = byRole.get("caller");
@@ -391,7 +421,8 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
         const { playbackIdHash, playbackGeneration } = attribution;
         const knownGeneration = generationByPlaybackId.get(playbackIdHash);
         requireValue(
-          knownGeneration === undefined || knownGeneration === playbackGeneration,
+          knownGeneration === undefined ||
+            knownGeneration === playbackGeneration,
           "inconsistent_generation_for_playback_id",
         );
         generationByPlaybackId.set(playbackIdHash, playbackGeneration);
@@ -421,7 +452,8 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
   // a genuinely different (chained) generation, or a different playback
   // attempt (retry) within either selected generation.
   const otherPlaybackFrameCount = frames.filter(
-    (frame) => frame.attribution !== null && !isOldFrame(frame) && !isNewFrame(frame),
+    (frame) =>
+      frame.attribution !== null && !isOldFrame(frame) && !isNewFrame(frame),
   ).length;
   const unattributedFrameCount = frames.filter(
     (frame) => frame.attribution === null,
@@ -431,7 +463,10 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
   if (otherPlaybackFrameCount > 0) {
     reasons.push(CUTOFF_REASONS.OTHER_PLAYBACK_PRESENT);
   }
-  if (trackStats.caller.lostPacketCount > 0 || trackStats.callee.lostPacketCount > 0) {
+  if (
+    trackStats.caller.lostPacketCount > 0 ||
+    trackStats.callee.lostPacketCount > 0
+  ) {
     reasons.push(CUTOFF_REASONS.PACKET_LOSS_PRESENT);
   }
 
@@ -481,28 +516,86 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       );
     },
   );
-  const callerFrames = [...callerFirstArrivalIndexBySeq.values()].map((index) => {
-    const packet = callerPackets[index];
-    return {
-      arrivalMs: packet.arrivalMs,
-      speech: validateCallerSpeech(packet.speech),
-    };
-  });
+  const callerFrames = [...callerFirstArrivalIndexBySeq.values()].map(
+    (index) => {
+      const packet = callerPackets[index];
+      const speech = validateCallerSpeech(packet.speech);
+      // A claimed positive speech candidate must be backed by the payload
+      // this module can itself decode -- an externally-supplied `speech`
+      // object that was computed for different bytes than the ones actually
+      // carried on this frame (e.g. a fixture mutated after its evidence was
+      // derived) is a contradiction this module can catch without
+      // re-deriving VAD: the same decode-after-silence check already used
+      // for the callee leg (`isAudibleFrame`) applies equally to any single
+      // frame regardless of direction.
+      requireValue(
+        !speech.speechCandidate || isAudibleFrame(packet, profile),
+        "speech_evidence_contradicts_silent_payload",
+      );
+      return { arrivalMs: packet.arrivalMs, speech };
+    },
+  );
+
+  // Reproduces `native-voice-route.ts:491-516`'s own onset gate: only the
+  // *transition* from not-in-speech to a genuine non-echo speech frame
+  // actually calls `handleBargeIn()` -- an unbroken run of further
+  // non-echo speech frames is a continuation of the same utterance, not a
+  // second barge-in. Without this, any speech frame arriving after the old
+  // generation's own first observed frame (not just the onset that
+  // actually triggered the production route) is wrongly eligible.
+  const callerOnsetMs = [];
+  let inSpeech = false;
+  for (const frame of callerFrames) {
+    if (isNonEchoSpeechFrame(frame.speech)) {
+      if (!inSpeech) callerOnsetMs.push(frame.arrivalMs);
+      inSpeech = true;
+    } else {
+      inSpeech = false;
+    }
+  }
 
   const firstOldFrameArrivalMs =
-    oldFrames.length === 0 ? null : Math.min(...oldFrames.map((frame) => frame.arrivalMs));
-  const bargeInCandidates = callerFrames.filter(
-    (frame) =>
-      isNonEchoSpeechFrame(frame.speech) &&
-      (firstOldFrameArrivalMs === null || frame.arrivalMs >= firstOldFrameArrivalMs),
-  );
-  const bargeInFrame =
-    bargeInCandidates.length === 0
+    oldFrames.length === 0
       ? null
-      : bargeInCandidates.reduce((earliest, frame) =>
-          frame.arrivalMs < earliest.arrivalMs ? frame : earliest,
-        );
-  const bargeInStartMs = bargeInFrame === null ? null : bargeInFrame.arrivalMs;
+      : Math.min(...oldFrames.map((frame) => frame.arrivalMs));
+  const firstNewFrameArrivalMs =
+    firstNewFrame === null ? null : firstNewFrame.arrivalMs;
+  const lastNewFrameArrivalMs =
+    newFrames.length === 0
+      ? null
+      : Math.max(...newFrames.map((frame) => frame.arrivalMs));
+  const bargeInCandidateMs = callerOnsetMs.filter((onsetMs) => {
+    // Speech preceding the selected old generation's own first observed
+    // frame cannot be a reaction to it (see the module doc comment above).
+    if (firstOldFrameArrivalMs !== null && onsetMs < firstOldFrameArrivalMs) {
+      return false;
+    }
+    // An onset that lands strictly inside the new generation's own
+    // observed span (after it is already known to have started, and
+    // before the last frame that confirms it was still being observed) is
+    // evidence the system had already moved on from the old generation
+    // well before this speech -- it cannot be *this* pair's barge-in. This
+    // only applies when an old generation was actually observed at all
+    // (`NO_OLD_GENERATION_FRAMES` already covers the alternative on its
+    // own, and without any old-generation evidence there is nothing for
+    // "already moved on" to mean). An onset at or before the new
+    // generation's first observed frame is not excluded by this (that is
+    // the ordinary, expected case); nor is one after the new generation's
+    // observed span has already ended (there is then no evidence either
+    // way that the new generation was still active at the onset, and
+    // `NO_OBSERVATION_AFTER_BARGE_IN` already covers that gap on its own).
+    if (
+      firstOldFrameArrivalMs !== null &&
+      firstNewFrameArrivalMs !== null &&
+      onsetMs > firstNewFrameArrivalMs &&
+      onsetMs <= lastNewFrameArrivalMs
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const bargeInStartMs =
+    bargeInCandidateMs.length === 0 ? null : Math.min(...bargeInCandidateMs);
   if (bargeInStartMs === null) {
     reasons.push(CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED);
   }
@@ -548,7 +641,9 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     // `cutoffDelayMs` arithmetic below is still computed and reported (it
     // only depends on the two anchors, both already observed), but this
     // withholds it from `determinable`.
-    const windowEndAfterBargeIn = Math.max(...frames.map((frame) => frame.arrivalMs));
+    const windowEndAfterBargeIn = Math.max(
+      ...frames.map((frame) => frame.arrivalMs),
+    );
     if (windowEndAfterBargeIn < bargeInStartMs) {
       reasons.push(CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN);
     }
