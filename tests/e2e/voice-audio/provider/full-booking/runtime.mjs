@@ -285,6 +285,10 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       abort,
       report,
     );
+    apiChild.on("message", (message) => {
+      if (message?.handoff_failure)
+        report.diagnostics.handoff_failure ??= message.handoff_failure;
+    });
     await healthy(api + "/api/health", signal, report.candidate_sha);
     if (Object.values(await effects(run)).some((n) => n !== 0))
       throw Error("dirty_fixture");

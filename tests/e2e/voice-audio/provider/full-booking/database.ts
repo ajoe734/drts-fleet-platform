@@ -37,6 +37,7 @@ interface Slot {
   confirmation_state: string;
   session_version: number;
   caller_present: boolean;
+  handoff_queued: boolean;
   active_confirmation_id: string | null;
   confirmation_id: string | null;
   state: string | null;
@@ -68,6 +69,9 @@ export async function readSlot(
     SELECT s.voice_session_id, s.dialog_state, s.media_state, s.control_owner,
            s.confirmation_state, s.session_version, s.active_confirmation_id,
            coalesce(crm.record->>'callerPhone','') NOT IN ('','unknown') AS caller_present,
+           EXISTS (SELECT FROM voice.handoff h WHERE h.voice_session_id=s.voice_session_id
+             AND h.call_id=s.call_id AND h.resource_scope_id=s.resource_scope_id
+             AND h.state IN ('queued','claimed','active')) AS handoff_queued,
            c.confirmation_id,c.state,c.decision,c.armed_after_playback_seq,c.playback_generation,
            p.effect,p.payload#>>'{timing,mode}' AS timing,
            (p.payload#>>'{pickupLocation,address,placeId}'='audio-pickup' AND
@@ -108,6 +112,7 @@ export function publicState(s?: Slot) {
     owner: s.control_owner,
     version: s.session_version,
     caller_present: s.caller_present,
+    handoff_queued: s.handoff_queued,
     confirmation: s.confirmation_state,
     slot: s.state,
     decision:
