@@ -340,6 +340,12 @@ describe("ForwarderController", () => {
   });
 
   it("emits formal refresh, opsInstructions, matchingSuppressions, availableActions, and actionReceipt when registry and audit services are wired", async () => {
+    const suppressionCreatedAt = new Date(
+      Date.now() - 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const suppressionExpiresAt = new Date(
+      Date.now() + 24 * 60 * 60 * 1000,
+    ).toISOString();
     const activeSuppression: DriverMatchingSuppression = {
       suppressionId: "incident:INC-FWD-001",
       driverId: "driver-suppressed-001",
@@ -348,10 +354,10 @@ describe("ForwarderController", () => {
       reason: "incident_hold",
       reasonMessage: "Active incident hold",
       status: "active",
-      createdAt: "2026-12-14T00:00:00.000Z",
+      createdAt: suppressionCreatedAt,
       releasedAt: null,
       createdByActorId: "ops-01",
-      expiresAt: "2026-12-15T00:00:00.000Z",
+      expiresAt: suppressionExpiresAt,
       releaseAction: null,
       auditId: "aud-sup-001",
     };
@@ -452,8 +458,8 @@ describe("ForwarderController", () => {
                 message: "Active incident hold",
                 driverId: "driver-suppressed-001",
                 platformCode: null,
-                effectiveAt: "2026-12-14T00:00:00.000Z",
-                expiresAt: "2026-12-15T00:00:00.000Z",
+                effectiveAt: suppressionCreatedAt,
+                expiresAt: suppressionExpiresAt,
                 availableActions: [],
               },
             ],
@@ -474,8 +480,8 @@ describe("ForwarderController", () => {
             message: "Active incident hold",
             driverId: "driver-suppressed-001",
             platformCode: null,
-            effectiveAt: "2026-12-14T00:00:00.000Z",
-            expiresAt: "2026-12-15T00:00:00.000Z",
+            effectiveAt: suppressionCreatedAt,
+            expiresAt: suppressionExpiresAt,
             availableActions: [],
           },
         ],
