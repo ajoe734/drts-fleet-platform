@@ -1,0 +1,162 @@
+import type { Page, Request, Response, TestInfo } from "@playwright/test";
+
+type Sample = { orderId: string; text: string } | null;
+
+// Passed directly to the submit locator's evaluateHandle. Everything used by
+// the capture listener must live in the page, including the allowlist.
+export function observeRatingClick(button: Element, orderId: string) {
+  const visible = (el: HTMLElement) =>
+    el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  const sample = (phase: "click" | "confirmation") => {
+    const ids = document.querySelectorAll<HTMLElement>(
+      '[data-testid="review-order-id"]',
+    );
+    const id = ids[0];
+    if (ids.length !== 1 || !id || !visible(id) || id.innerText !== orderId)
+      return null;
+    const section = id.closest("section");
+    const ride = section?.nextElementSibling;
+    const messages = section?.querySelectorAll<HTMLElement>('p[role="status"]');
+    const status = messages?.[0];
+    if (
+      !ride?.matches("main") ||
+      !ride.querySelector(
+        `a[href="/rides/${encodeURIComponent(orderId)}/receipt"]`,
+      ) ||
+      messages?.length !== 1 ||
+      !status ||
+      !visible(status)
+    )
+      return null;
+    if (phase === "click") {
+      if (!ride.contains(button) || button.textContent !== "送出評分")
+        return null;
+    } else {
+      const submitted = [...ride.querySelectorAll<HTMLElement>("div")].some(
+        (el) =>
+          (el.textContent === "評分已送出" ||
+            el.textContent === "感謝您的評價") &&
+          visible(el),
+      );
+      if (!submitted) return null;
+    }
+    const text = status.innerText.trim();
+    // Never serialize unrelated DOM content, even on a failed assertion.
+    return [
+      "付款完成",
+      "正在確認付款狀態",
+      "扣款失敗",
+      "付款已授權，尚未扣款",
+      "款項待客服處理",
+      "已退款",
+      "尚未選擇付款方式",
+      "目前無法確認付款狀態",
+      "補繳未完成，請確認登入與付款配置後重試。",
+    ].includes(text)
+      ? { orderId, text }
+      : null;
+  };
+  let click: Sample = null;
+  const capture = () => {
+    click = sample("click");
+  };
+  button.addEventListener("click", capture, { capture: true, once: true });
+  return {
+    atClick: () => click,
+    atConfirmation: () => sample("confirmation"),
+    dispose: () => button.removeEventListener("click", capture, true),
+  };
+}
+
+// Scope the listeners to the single real click through owned score readback.
+// No routing, extra HTTP requests or access to headers, body or query values.
+export function observeRatingPost(page: Page, orderId: string) {
+  if (
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(orderId) ||
+    new URL(page.url()).pathname !== `/rides/${orderId}`
+  )
+    throw new Error("UC11: expected the original B ride");
+  const path = `/api/passenger-app/rides/${orderId}/ratings`;
+  const target = new URL(path, page.url()).href;
+  let count = 0;
+  let post: Request | undefined;
+  let status: number | null = null;
+  const request = (req: Request) => {
+    if (req.method() !== "POST" || req.url() !== target) return;
+    count++;
+    post = req;
+  };
+  const response = (res: Response) => {
+    if (post && res.request() === post) status = res.status();
+  };
+  page.on("request", request);
+  page.on("response", response);
+  return () => {
+    page.off("request", request);
+    page.off("response", response);
+    return { method: "POST", path, count, status };
+  };
+}
+
+// PG bigint amounts are decimal strings. The shared owned API returns numbers.
+type PaymentRow = {
+  order_id: string;
+  payment_id: string;
+  payment_status: string;
+  attempt_count: number;
+  amount_minor: number | string;
+  score?: number | null;
+};
+
+// Run after attaching both samples and the original frames. A later success
+// must never erase a failed click, a missing observation or a second POST.
+export function verifyRatingEvidence(
+  orderId: string,
+  click: Sample,
+  post: ReturnType<ReturnType<typeof observeRatingPost>>,
+  confirmation: Sample,
+  first: PaymentRow | undefined,
+  second: PaymentRow | undefined,
+  attachments: TestInfo["attachments"],
+) {
+  if (
+    click?.orderId !== orderId ||
+    !["付款完成", "正在確認付款狀態"].includes(click.text)
+  )
+    throw new Error("UC11: missing or inconsistent payment at rating click");
+  if (
+    post.path !== `/api/passenger-app/rides/${orderId}/ratings` ||
+    post.method !== "POST" ||
+    post.count !== 1 ||
+    post.status !== 201
+  )
+    throw new Error("UC11: expected one successful same-order rating POST");
+  if (confirmation?.orderId !== orderId || confirmation.text !== "付款完成")
+    throw new Error("UC11: payment not confirmed with the rating");
+  if (
+    first?.order_id !== orderId ||
+    second?.order_id !== orderId ||
+    first.payment_id !== `pax-payment:${orderId}` ||
+    first.payment_id !== second.payment_id ||
+    first.payment_status !== "failed" ||
+    first.attempt_count !== 1 ||
+    second.payment_status !== "captured" ||
+    second.attempt_count !== 2 ||
+    second.score !== 1 ||
+    !/^[1-9]\d*$/.test(String(first.amount_minor)) ||
+    String(first.amount_minor) !== String(second.amount_minor)
+  )
+    throw new Error("UC11: inconsistent payment or rating readback");
+  for (const name of [
+    "B-before-rating-click-pax",
+    "B-captured-low-rating-case-pax",
+  ]) {
+    const frames = attachments.filter((item) => item.name === name);
+    if (
+      frames.length !== 1 ||
+      frames[0]?.contentType !== "image/png" ||
+      !frames[0].body?.length
+    )
+      throw new Error(`UC11: missing or ambiguous ${name}`);
+  }
+}
