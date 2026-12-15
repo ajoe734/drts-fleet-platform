@@ -9,6 +9,7 @@ import {
   REJECTIONS,
   TEARDOWN_STEPS,
   applyEvent,
+  beginWait,
   compileAllCases,
   compileCase,
   compileCasePlan,
@@ -371,6 +372,79 @@ test("the clock never runs backward: an earlier atMs is rejected", () => {
   assert.equal(result.outcome.code, REJECTIONS.NON_MONOTONIC_CLOCK);
   assert.equal(result.state.atMs, 100);
   assert.equal(result.state, afterInvite);
+});
+
+test("empty input and ticks alone cannot satisfy a bounded event wait", () => {
+  const clock = createMonotonicClock();
+  const target = { type: "sip_answer", callIdHash: "call-a" };
+  const initial = beginWait(createTimelineState(), target, 100);
+  assert.deepEqual(runTimeline([]).gaps, [{ reason: "no_events" }]);
+  assert.deepEqual(runTimeline([], initial).gaps, [
+    { reason: "missing_event", target },
+  ]);
+  const tick = { type: "tick", atMs: clock.advance(100) };
+  const { state, gaps } = runTimeline([tick], initial);
+  assert.deepEqual(gaps, [{ reason: "event_timeout", target }]);
+  assert.deepEqual(state.waits[0], {
+    target,
+    status: "timeout",
+    startedAtMs: 0,
+    deadlineMs: 100,
+    endedAtMs: 100,
+    lastObserved: null,
+  });
+  assert.equal(initial.waits[0].status, "waiting");
+  for (const timeout of [0, -1, Infinity, NaN]) {
+    assert.throws(() => beginWait(initial, target, timeout), TypeError);
+  }
+});
+
+test("waits retain the last accepted observation for their call and exclude the deadline", () => {
+  const clock = createMonotonicClock(40);
+  const callIdHash = "call-a";
+  const target = {
+    type: "tool_call_completed",
+    callIdHash,
+    toolCallIdHash: "tool-1",
+  };
+  const initial = beginWait(readyCallState(), target, 60);
+  const tool = {
+    type: "tool_call_started",
+    callIdHash,
+    toolCallIdHash: "tool-1",
+    name: "resolve_location",
+    atMs: clock.advance(10),
+  };
+  const other = {
+    type: "sip_invite",
+    callIdHash: "call-b",
+    atMs: clock.advance(5),
+  };
+  const wrong = {
+    ...target,
+    toolCallIdHash: "other",
+    atMs: clock.advance(5),
+    outcome: "succeeded",
+  };
+  const { state, rejections } = runTimeline([tool, other, wrong], initial);
+  assert.equal(rejections[0].code, REJECTIONS.UNKNOWN_TOOL_CALL);
+  assert.deepEqual(state.waits[0].lastObserved, tool);
+
+  const completed = {
+    ...target,
+    outcome: "succeeded",
+    atMs: clock.advance(39),
+  };
+  const observed = runTimeline([completed], state);
+  assert.deepEqual(observed.gaps, []);
+  assert.equal(observed.state.waits[0].status, "observed");
+  assert.equal(observed.state.waits[0].startedAtMs, 40);
+  assert.equal(observed.state.waits[0].endedAtMs, 99);
+  assert.deepEqual(observed.state.waits[0].lastObserved, completed);
+  const late = runTimeline([{ ...completed, atMs: clock.advance(1) }], state);
+  assert.deepEqual(late.gaps, [{ reason: "event_timeout", target }]);
+  assert.deepEqual(late.state.waits[0].lastObserved, tool);
+  assert.equal(late.state.waits[0].endedAtMs, 100);
 });
 
 // ---------------------------------------------------------------------------

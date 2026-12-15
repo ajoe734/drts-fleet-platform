@@ -180,7 +180,7 @@ export function compileAllCases(playbackIndex) {
 // ---------------------------------------------------------------------------
 
 export function createMonotonicClock(startMs = 0) {
-  if (!Number.isInteger(startMs) || startMs < 0) {
+  if (!Number.isSafeInteger(startMs) || startMs < 0) {
     throw new TypeError(
       "createMonotonicClock requires a non-negative integer startMs",
     );
@@ -189,7 +189,11 @@ export function createMonotonicClock(startMs = 0) {
   return {
     now: () => now,
     advance(ms) {
-      if (!Number.isInteger(ms) || ms < 0) {
+      if (
+        !Number.isSafeInteger(ms) ||
+        ms < 0 ||
+        !Number.isSafeInteger(now + ms)
+      ) {
         throw new TypeError("advance requires a non-negative integer ms");
       }
       now += ms;
@@ -206,10 +210,57 @@ export function createMonotonicClock(startMs = 0) {
 // ---------------------------------------------------------------------------
 
 export function createTimelineState() {
-  return { atMs: 0, calls: {}, handoffs: {} };
+  return { atMs: 0, calls: {}, handoffs: {}, waits: [] };
 }
 
+/** Wait for a correlated observation. Time advances only via input events. */
+export function beginWait(state, target, timeoutMs) {
+  if (!target?.callIdHash || !target.type || target.type === "tick") {
+    throw new TypeError("beginWait requires a call and a business event type");
+  }
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs <= 0 ||
+    !Number.isSafeInteger(state.atMs + timeoutMs)
+  ) {
+    throw new TypeError("beginWait requires a bounded positive timeoutMs");
+  }
+  const wait = {
+    target: structuredClone(target),
+    startedAtMs: state.atMs,
+    deadlineMs: state.atMs + timeoutMs,
+    endedAtMs: null,
+    status: "waiting",
+    lastObserved: null,
+  };
+  return { ...state, waits: [...state.waits, wait] };
+}
+
+// Each handler passes a private copy here. An event at the deadline is too
+// late even if no separate clock tick was delivered first.
 function accept(state, event) {
+  state.atMs = event.atMs;
+  expirePending(state, event.atMs);
+  for (const wait of state.waits) {
+    if (wait.status !== "waiting") continue;
+    if (event.atMs >= wait.deadlineMs) {
+      wait.status = "timeout";
+      wait.endedAtMs = wait.deadlineMs;
+    } else if (
+      event.type !== "tick" &&
+      event.callIdHash === wait.target.callIdHash
+    ) {
+      wait.lastObserved = structuredClone(event);
+      if (
+        Object.entries(wait.target).every(
+          ([key, value]) => event[key] === value,
+        )
+      ) {
+        wait.status = "observed";
+        wait.endedAtMs = event.atMs;
+      }
+    }
+  }
   return { state, outcome: { accepted: true, code: null, event } };
 }
 
@@ -229,28 +280,25 @@ function callActive(call) {
   );
 }
 
-function applyTick(state, event) {
-  const next = structuredClone(state);
-  next.atMs = event.atMs;
-  for (const attempt of Object.values(next.handoffs)) {
-    if (attempt.state === "wait" && event.atMs >= attempt.deadlineMs) {
+function expirePending(state, atMs) {
+  for (const attempt of Object.values(state.handoffs)) {
+    if (attempt.state === "wait" && atMs >= attempt.deadlineMs) {
       attempt.state = "expired";
-      attempt.expiredAtMs = event.atMs;
+      attempt.expiredAtMs = attempt.deadlineMs;
     }
   }
-  for (const call of Object.values(next.calls)) {
+  for (const call of Object.values(state.calls)) {
     for (const proposal of Object.values(call.proposals)) {
       if (
         !proposal.decided &&
         !proposal.expired &&
-        event.atMs >= proposal.expiresMs
+        atMs >= proposal.expiresMs
       ) {
         proposal.expired = true;
-        proposal.expiredAtMs = event.atMs;
+        proposal.expiredAtMs = proposal.expiresMs;
       }
     }
   }
-  return accept(next, event);
 }
 
 function applySipInvite(state, event) {
@@ -258,7 +306,6 @@ function applySipInvite(state, event) {
     return reject(state, REJECTIONS.DUPLICATE_CALL, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   next.calls[event.callIdHash] = {
     stage: "invited",
     bridgeIdHash: null,
@@ -279,7 +326,6 @@ function applySipAnswer(state, event) {
     return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextCall = next.calls[event.callIdHash];
   nextCall.stage = "answered";
   nextCall.answeredAtMs = event.atMs;
@@ -293,7 +339,6 @@ function applyBridgeJoin(state, event) {
     return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextCall = next.calls[event.callIdHash];
   nextCall.stage = "bridged";
   nextCall.bridgeIdHash = event.bridgeIdHash;
@@ -308,7 +353,6 @@ function applyRtpFirstFrame(state, event) {
     return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextCall = next.calls[event.callIdHash];
   nextCall.stage = "rtp_active";
   if (!nextCall.rtpDirections.includes(event.direction)) {
@@ -324,7 +368,6 @@ function applySessionReady(state, event) {
     return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextCall = next.calls[event.callIdHash];
   nextCall.stage = "session_ready";
   nextCall.sessionIdHash = event.sessionIdHash;
@@ -339,7 +382,6 @@ function applyToolStarted(state, event) {
     return reject(state, REJECTIONS.DUPLICATE_TOOL_CALL, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   next.calls[event.callIdHash].tools[event.toolCallIdHash] = {
     name: event.name,
     status: "started",
@@ -357,7 +399,6 @@ function applyToolCompleted(state, event) {
     return reject(state, REJECTIONS.TOOL_CALL_NOT_STARTED, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextTool = next.calls[event.callIdHash].tools[event.toolCallIdHash];
   nextTool.status = "completed";
   nextTool.outcome = event.outcome;
@@ -376,7 +417,6 @@ function applyProposalPresented(state, event) {
     return reject(state, REJECTIONS.INVALID_DEADLINE, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   next.calls[event.callIdHash].proposals[event.proposalIdHash] = {
     lastVersion: event.proposalVersion,
     playbackIdHash: event.playbackIdHash,
@@ -401,7 +441,6 @@ function applyConfirmationDecided(state, event) {
     return reject(state, REJECTIONS.EXPIRED_PROPOSAL, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextProposal =
     next.calls[event.callIdHash].proposals[event.proposalIdHash];
   nextProposal.decided = true;
@@ -423,7 +462,6 @@ function applyReceiptCommitted(state, event) {
     return reject(state, REJECTIONS.DUPLICATE_RECEIPT, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   next.calls[event.callIdHash].receipts[event.operationIdHash] = {
     receiptIdHash: event.receiptIdHash,
     committedAtMs: event.atMs,
@@ -448,7 +486,6 @@ function applyHandoffRequested(state, event) {
     return reject(state, REJECTIONS.HANDOFF_BINDING_MISMATCH, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   next.handoffs[event.attemptIdHash] = {
     callIdHash: event.callIdHash,
     queueIdHash: event.queueIdHash,
@@ -510,7 +547,6 @@ function applyHandoffProgress(state, event) {
     return reject(state, REJECTIONS.HANDOFF_BINDING_MISMATCH, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextAttempt = next.handoffs[event.attemptIdHash];
   // An answered agent leg alone is insufficient evidence of bridged media.
   if (isAck) {
@@ -534,7 +570,6 @@ function applyHandoffWithdrawn(state, event) {
     return reject(state, REJECTIONS.HANDOFF_ALREADY_TERMINAL, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextAttempt = next.handoffs[event.attemptIdHash];
   nextAttempt.state = "cancelled";
   nextAttempt.cancelledAtMs = event.atMs;
@@ -549,7 +584,6 @@ function applySipBye(state, event) {
     return reject(state, REJECTIONS.CALL_ALREADY_ENDED, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   const nextCall = next.calls[event.callIdHash];
   nextCall.stage = "ended";
   nextCall.endedAtMs = event.atMs;
@@ -569,13 +603,14 @@ function applyTeardownComplete(state, event) {
     return reject(state, REJECTIONS.OPEN_TOOL_CALL_AT_TEARDOWN, event);
   const openHandoff = Object.values(state.handoffs).some(
     (attempt) =>
-      attempt.callIdHash === event.callIdHash && attempt.state === "wait",
+      attempt.callIdHash === event.callIdHash &&
+      attempt.state === "wait" &&
+      event.atMs < attempt.deadlineMs,
   );
   if (openHandoff) {
     return reject(state, REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN, event);
   }
   const next = structuredClone(state);
-  next.atMs = event.atMs;
   next.calls[event.callIdHash].tornDownAtMs = event.atMs;
   return accept(next, event);
 }
@@ -584,7 +619,7 @@ export function applyEvent(state, event) {
   if (!event || typeof event.type !== "string") {
     throw new TypeError("applyEvent requires an event with a string type");
   }
-  if (!Number.isInteger(event.atMs) || event.atMs < 0) {
+  if (!Number.isSafeInteger(event.atMs) || event.atMs < 0) {
     throw new TypeError("applyEvent requires a non-negative integer atMs");
   }
   if (event.atMs < state.atMs) {
@@ -592,7 +627,7 @@ export function applyEvent(state, event) {
   }
   switch (event.type) {
     case "tick":
-      return applyTick(state, event);
+      return accept(structuredClone(state), event);
     case "sip_invite":
       return applySipInvite(state, event);
     case "sip_answer":
@@ -637,9 +672,22 @@ export function runTimeline(events, initial = createTimelineState()) {
     state = result.state;
     outcomes.push(result.outcome);
   }
+  const gaps = state.waits
+    .filter((wait) => wait.status !== "observed")
+    .map((wait) => ({
+      reason: wait.status === "timeout" ? "event_timeout" : "missing_event",
+      target: wait.target,
+    }));
+  if (
+    state.waits.length === 0 &&
+    !outcomes.some(({ event }) => event.type !== "tick")
+  ) {
+    gaps.push({ reason: "no_events" });
+  }
   return {
     state,
     outcomes,
+    gaps,
     rejections: outcomes.filter((outcome) => !outcome.accepted),
   };
 }
