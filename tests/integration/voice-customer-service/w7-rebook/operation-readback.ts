@@ -1,3 +1,5 @@
+import { deepStrictEqual } from "node:assert/strict";
+
 /** VOICE-W7-REBOOK-PG-20261212: read after each attempt on a fresh journey
  * call (original booking, cancellation, replacement). Pass h.read() and the
  * proposal identities captured before confirmation. Keep the returned rows
@@ -142,4 +144,236 @@ export async function readRebookOperations(
     throw new Error(`Expected one rebook snapshot, received ${rows.length}`);
   }
   return rows[0];
+}
+
+type RebookOutcome =
+  | { state: "succeeded"; orderId: string }
+  | {
+      state: "failed";
+      source: "command_receipt" | "application_event";
+      errorCode: string;
+    }
+  | { state: "drafting" };
+
+function insufficient(reason: string) {
+  return { state: "insufficient", reason } as const;
+}
+
+function only<T>(rows: T[], matches: (row: T) => boolean) {
+  const found = rows.filter(matches);
+  return found.length === 1 ? found[0] : undefined;
+}
+
+function distinctIds(ids: string[]) {
+  return ids.every((id) => id?.trim()) && new Set(ids).size === ids.length;
+}
+
+/** The cancellation upsert preserves the original create intent on the link
+ * (VoiceBookingRepository.upsertCallResourceLink). Neither the original order
+ * nor its physical receipt belongs to the cancellation intent. */
+function matchesCreation(
+  rows: RebookRows,
+  intent: IntentRow,
+  orderId: string,
+  cancelled: boolean,
+) {
+  const receipt = only(rows.receipts, (r) => r.intent_id === intent.intent_id);
+  const order = only(
+    rows.orders,
+    (o) => o.voice_intent_id === intent.intent_id,
+  );
+  const link = only(rows.links, (l) => l.intent_id === intent.intent_id);
+  const audit = only(rows.audits, (a) => a.intent_id === intent.intent_id);
+  return (
+    intent.status === "committed" &&
+    intent.bound_order_id === orderId &&
+    intent.target_resource_ref === orderId &&
+    (intent.target_resource_type === null ||
+      intent.target_resource_type === "order") &&
+    receipt?.status === "succeeded" &&
+    receipt.order_id === orderId &&
+    receipt.error_code === null &&
+    order?.order_id === orderId &&
+    order.status === (cancelled ? "cancelled" : "created") &&
+    order.aggregate_version === (cancelled ? 2 : 1) &&
+    link?.resource_type === "order" &&
+    link.resource_ref === orderId &&
+    link.ownership_source === "receipt_bound" &&
+    audit?.command_id === receipt.command_id &&
+    audit.order_id === orderId &&
+    audit.operation_ref === intent.operation_ref
+  );
+}
+
+/** Examine the whole isolated call, including effects under a different intent
+ * on retry. A clean draft describes durable state only. The caller must still
+ * demonstrate the failed attempt and rollback in the hosted test. */
+export function classifyRebookOperations(
+  keys: RebookKeys,
+  rows: RebookRows,
+): RebookOutcome | ReturnType<typeof insufficient> {
+  const {
+    session: { sid, callId, brandId },
+    originalOrderId,
+    replacement,
+  } = keys;
+  const ops = [keys.original, keys.cancellation, replacement];
+  if (
+    !distinctIds(ops.map((op) => op.operationRef)) ||
+    !distinctIds(ops.map((op) => op.intentId)) ||
+    !originalOrderId?.trim() ||
+    rows.sessions.length !== 1 ||
+    !rows.sessions.every(
+      (s) =>
+        s.voice_session_id === sid &&
+        s.call_id === callId &&
+        s.brand_id === brandId,
+    )
+  )
+    return insufficient("session or operation identities");
+
+  function intentFor(op: Operation, action: string, effect: string) {
+    return only(
+      rows.intents,
+      (i) =>
+        i.voice_session_id === sid &&
+        i.intent_id === op.intentId &&
+        i.operation_ref === op.operationRef &&
+        i.action === action &&
+        i.effect === effect,
+    );
+  }
+  const original = intentFor(
+    keys.original,
+    "create_owned_order",
+    "create_booking",
+  );
+  const cancel = intentFor(
+    keys.cancellation,
+    "cancel_booking",
+    "cancel_booking",
+  );
+  const create = intentFor(replacement, "create_owned_order", "create_booking");
+  if (rows.intents.length !== 3 || !original || !cancel || !create)
+    return insufficient("missing, duplicate or mismatched intent");
+  if (
+    cancel.status !== "committed" ||
+    cancel.target_resource_type !== "order" ||
+    cancel.target_resource_ref !== originalOrderId ||
+    cancel.bound_order_id !== originalOrderId
+  )
+    return insufficient("unconfirmed cancellation or wrong target");
+
+  if (
+    !rows.receipts.every(
+      (r) =>
+        r.call_id === callId &&
+        r.brand_id === brandId &&
+        r.action === "create_owned_order" &&
+        r.result_version > 0,
+    ) ||
+    !rows.orders.every((o) => o.call_id === callId) ||
+    !rows.links.every(
+      (l) => l.voice_session_id === sid && l.call_id === callId,
+    ) ||
+    !rows.audits.every((a) => a.call_id === callId) ||
+    !rows.events.every(
+      (e) =>
+        e.voice_session_id === sid &&
+        e.operation_ref === replacement.operationRef,
+    ) ||
+    !distinctIds(rows.receipts.map((r) => r.command_id)) ||
+    !distinctIds(rows.orders.map((o) => o.order_id)) ||
+    !distinctIds(rows.links.map((l) => l.link_id))
+  )
+    return insufficient("duplicate identity or unrelated effect");
+
+  if (!matchesCreation(rows, original, originalOrderId, true))
+    return insufficient("original booking or cancellation did not persist");
+
+  const created = create.status === "committed";
+  const count = created ? 2 : 1;
+  const receipt = only(rows.receipts, (r) => r.intent_id === create.intent_id);
+  if (
+    rows.orders.length !== count ||
+    rows.links.length !== count ||
+    rows.audits.length !== count ||
+    rows.receipts.length !== (receipt ? 2 : 1) ||
+    rows.events.length > 1
+  )
+    return insufficient("missing or extra effects on the call");
+
+  const [event] = rows.events;
+  const projection = event?.public_projection;
+  if (
+    event &&
+    (projection?.effect !== "create_booking" ||
+      projection.operation_ref !== replacement.operationRef)
+  )
+    return insufficient("mismatched replacement event");
+
+  if (created) {
+    const orderId = create.bound_order_id;
+    if (
+      !orderId ||
+      orderId === originalOrderId ||
+      !matchesCreation(rows, create, orderId, false) ||
+      event?.event_type !== "create_booking_completed" ||
+      projection?.booking_ref !== orderId ||
+      projection.receipt_status !== "succeeded"
+    )
+      return insufficient("incomplete replacement commit");
+    return { state: "succeeded", orderId };
+  }
+
+  if (
+    create.bound_order_id !== null ||
+    create.target_resource_ref !== null ||
+    create.target_resource_type !== null
+  )
+    return insufficient("uncommitted replacement has a resource");
+
+  // The command runner rejects an accepted command. A confirmed proposal
+  // rejected by VoiceDomainToolPorts instead records a failed intent and
+  // application event outside the rolled-back transaction. Both writes are
+  // best effort, so a lone failed intent/event cannot prove this outcome.
+  if (
+    create.status === "rejected" &&
+    receipt?.status === "rejected" &&
+    receipt.order_id === null &&
+    receipt.error_code?.trim() &&
+    !event
+  )
+    return {
+      state: "failed",
+      source: "command_receipt",
+      errorCode: receipt.error_code,
+    };
+  if (
+    create.status === "failed" &&
+    !receipt &&
+    event?.event_type === "create_booking_failed" &&
+    projection?.receipt_status === "failed" &&
+    typeof projection.error_code === "string" &&
+    projection.error_code.trim() &&
+    projection.booking_ref == null
+  )
+    return {
+      state: "failed",
+      source: "application_event",
+      errorCode: projection.error_code,
+    };
+  if (create.status === "drafting" && !receipt && !event)
+    return { state: "drafting" };
+  return insufficient("indeterminate replacement outcome");
+}
+
+/** Compare to the independently observed response (including booking_ref on
+ * success). An insufficient snapshot is never an acceptable assertion. */
+export function assertRebookOperations(
+  keys: RebookKeys,
+  rows: RebookRows,
+  expected: RebookOutcome,
+) {
+  deepStrictEqual(classifyRebookOperations(keys, rows), expected);
 }
