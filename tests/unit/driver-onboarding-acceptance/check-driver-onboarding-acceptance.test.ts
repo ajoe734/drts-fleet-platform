@@ -11,8 +11,10 @@ import {
   exactFields,
   isFullSha,
   isOpaqueId,
+  isCaseIdentifier,
   isHttpsUrl,
   isGithubActionsRunUrl,
+  isStrictFormatValue,
   resolveExpectedSha,
   SCENARIOS,
 } from "../../../operations/verification/check-driver-onboarding-acceptance.mjs";
@@ -28,37 +30,58 @@ const SCRIPT_PATH = path.resolve(
 const CANDIDATE_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
 
-function channel(overrides: Record<string, unknown> = {}) {
+// De-identified correlation indices (DRV-ONB-012-DEV finding #1): tying a
+// channel receipt or a completed bind to the specific invitation_ref it
+// belongs to, so swapping invitation_ref (or copying one invitation's
+// receipt/bind into another's case) becomes internally detectable without
+// ever needing the real recipient/session data behind either.
+function receiptRef(invitationRef: string, channelName: string) {
+  return `${invitationRef}__${channelName}__receipt`;
+}
+function bindingRef(invitationRef: string) {
+  return `${invitationRef}__bind__token`;
+}
+
+function channel(
+  invitationRef: string,
+  channelName: string,
+  overrides: Record<string, unknown> = {},
+) {
   return {
     attempted: true,
     masked_status: "masked",
     provider_status: "delivered",
     actual_receipt: true,
+    receipt_ref: receiptRef(invitationRef, channelName),
     ...overrides,
   };
 }
 
 function baseCase(overrides: Record<string, unknown> = {}) {
+  const invitationRef = (overrides.invitation_ref as string) ?? "inv-base";
   return {
     case_id: `case-${Math.random().toString(36).slice(2)}`,
-    invitation_ref: "inv-base",
+    invitation_ref: invitationRef,
     scenario: "android_sms_cold_start",
     test_type: "real",
     platform: "android",
     app_version_sha: CANDIDATE_SHA,
+    expected_build_ref: "android-release-42",
     cold_start: null,
     background_return: null,
     signing_relation_verified: true,
     channel_used: null,
     channels: {
-      sms: channel({ actual_receipt: null }),
-      email: channel({ actual_receipt: null }),
+      sms: channel(invitationRef, "sms", { actual_receipt: null }),
+      email: channel(invitationRef, "email", { actual_receipt: null }),
     },
     binding_outcome: {
       bound: false,
       one_time_enforced: true,
       replay_rejected: null,
       existing_session_preserved: null,
+      binding_ref: null,
+      replay_of_binding_ref: null,
     },
     wrong_invitation_attempted: false,
     duplicate_receipt_observed: false,
@@ -79,17 +102,20 @@ function androidSmsColdStart(invitationRef: string) {
     invitation_ref: invitationRef,
     scenario: "android_sms_cold_start",
     platform: "android",
+    expected_build_ref: "android-release-42",
     cold_start: true,
     channel_used: "sms",
     channels: {
-      sms: channel(),
-      email: channel(),
+      sms: channel(invitationRef, "sms"),
+      email: channel(invitationRef, "email"),
     },
     binding_outcome: {
       bound: true,
       one_time_enforced: true,
       replay_rejected: null,
       existing_session_preserved: null,
+      binding_ref: bindingRef(invitationRef),
+      replay_of_binding_ref: null,
     },
   });
 }
@@ -100,17 +126,20 @@ function iosEmailColdStart(invitationRef: string) {
     invitation_ref: invitationRef,
     scenario: "ios_email_cold_start",
     platform: "ios",
+    expected_build_ref: "ios-release-42",
     cold_start: true,
     channel_used: "email",
     channels: {
-      sms: channel(),
-      email: channel(),
+      sms: channel(invitationRef, "sms"),
+      email: channel(invitationRef, "email"),
     },
     binding_outcome: {
       bound: true,
       one_time_enforced: true,
       replay_rejected: null,
       existing_session_preserved: null,
+      binding_ref: bindingRef(invitationRef),
+      replay_of_binding_ref: null,
     },
   });
 }
@@ -121,17 +150,20 @@ function iosEmailBackgroundReturn(invitationRef: string) {
     invitation_ref: invitationRef,
     scenario: "ios_email_background_return",
     platform: "ios",
+    expected_build_ref: "ios-release-42",
     background_return: true,
     channel_used: "email",
     channels: {
-      sms: channel(),
-      email: channel(),
+      sms: channel(invitationRef, "sms"),
+      email: channel(invitationRef, "email"),
     },
     binding_outcome: {
       bound: true,
       one_time_enforced: true,
       replay_rejected: null,
       existing_session_preserved: null,
+      binding_ref: bindingRef(invitationRef),
+      replay_of_binding_ref: null,
     },
   });
 }
@@ -142,16 +174,22 @@ function replayRejection(invitationRef: string) {
     invitation_ref: invitationRef,
     scenario: "replay_rejection",
     platform: "ios",
+    expected_build_ref: "ios-release-42",
     channel_used: "email",
     channels: {
-      sms: channel(),
-      email: channel(),
+      sms: channel(invitationRef, "sms"),
+      email: channel(invitationRef, "email"),
     },
     binding_outcome: {
       bound: false,
       one_time_enforced: true,
       replay_rejected: true,
       existing_session_preserved: null,
+      binding_ref: null,
+      // The dual-channel UAT contract's inv-001 fixture is first bound by
+      // androidSmsColdStart; this replay legitimately references *that*
+      // bind's own evidence.
+      replay_of_binding_ref: bindingRef(invitationRef),
     },
   });
 }
@@ -162,16 +200,19 @@ function existingSessionNotReplaced(invitationRef: string) {
     invitation_ref: invitationRef,
     scenario: "existing_session_not_replaced",
     platform: "android",
+    expected_build_ref: "android-release-42",
     channel_used: "sms",
     channels: {
-      sms: channel(),
-      email: channel(),
+      sms: channel(invitationRef, "sms"),
+      email: channel(invitationRef, "email"),
     },
     binding_outcome: {
       bound: false,
       one_time_enforced: true,
       replay_rejected: null,
       existing_session_preserved: true,
+      binding_ref: null,
+      replay_of_binding_ref: null,
     },
   });
 }
@@ -255,6 +296,17 @@ describe("DRV-ONB-012-DEV: structural helpers", () => {
     ).toBe(false);
   });
 
+  it("isStrictFormatValue recognizes only a full SHA or a real GitHub Actions run URL", () => {
+    expect(isStrictFormatValue(CANDIDATE_SHA)).toBe(true);
+    expect(
+      isStrictFormatValue(
+        "https://github.com/example-org/drts-fleet-platform/actions/runs/1001",
+      ),
+    ).toBe(true);
+    expect(isStrictFormatValue("case-001")).toBe(false);
+    expect(isStrictFormatValue("0912345678")).toBe(false);
+  });
+
   it("resolveExpectedSha returns null when git cannot resolve HEAD in the given root", () => {
     const nonGitDir = fs.mkdtempSync(
       path.join(os.tmpdir(), "drv-onb-012-dev-no-git-"),
@@ -322,6 +374,26 @@ describe("DRV-ONB-012-DEV: validateProvenance", () => {
     const failures = validateProvenance(bundle);
     expect(failures).toContain("SHARED_DEV_DEPLOY_RUN_URL_INVALID");
     expect(failures).toContain("OPERATIONAL_ACCEPTANCE_RUN_URL_INVALID");
+  });
+
+  it("flags an operational acceptance run pointing at a different repository than the shared dev deploy run, even though both are individually valid run URLs", () => {
+    const bundle = buildValidBundle();
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1002";
+    expect(validateProvenance(bundle)).toContain(
+      "OPERATIONAL_ACCEPTANCE_REPO_MISMATCH",
+    );
+  });
+
+  it("does not flag the same repository referenced via the same run but a different job", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/1";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/2";
+    expect(validateProvenance(bundle)).not.toContain(
+      "OPERATIONAL_ACCEPTANCE_REPO_MISMATCH",
+    );
   });
 });
 
@@ -494,6 +566,7 @@ describe("DRV-ONB-012-DEV: cases that must not be counted as complete", () => {
   it("excludes a case missing its device platform", () => {
     const bundle = buildValidBundle();
     (bundle.cases[0] as any).platform = null;
+    (bundle.cases[0] as any).expected_build_ref = null;
     const result = evaluateBundle(bundle);
     const caseReport = result.report?.cases.find(
       (c: any) => c.case_id === "android-inv-001",
@@ -710,7 +783,20 @@ describe("DRV-ONB-012-DEV: replay rejection must reference a real prior bind", (
     const replayCase = bundle.cases.find(
       (c: any) => c.scenario === "replay_rejection",
     ) as any;
-    replayCase.invitation_ref = "inv-with-no-original-bind";
+    // Retag every correlation index consistently with the new
+    // invitation_ref, so this stays an isolated "no sibling proves the
+    // original bind" case rather than also tripping the (separate)
+    // RECEIPT_REF_INVITATION_MISMATCH/REPLAY_ORIGINAL_BINDING_REF_MISMATCH
+    // contradictions that a merely-relabeled invitation_ref would trigger.
+    const newInvitationRef = "inv-with-no-original-bind";
+    replayCase.invitation_ref = newInvitationRef;
+    replayCase.channels.sms.receipt_ref = receiptRef(newInvitationRef, "sms");
+    replayCase.channels.email.receipt_ref = receiptRef(
+      newInvitationRef,
+      "email",
+    );
+    replayCase.binding_outcome.replay_of_binding_ref =
+      bindingRef(newInvitationRef);
     const result = evaluateBundle(bundle);
     const caseReport = result.report?.cases.find(
       (c: any) => c.scenario === "replay_rejection",
@@ -782,6 +868,103 @@ describe("DRV-ONB-012-DEV: replay rejection must reference a real prior bind", (
     );
     expect(caseReport?.missing).toContain("REPLAY_NOT_ATTEMPTED");
     expect(result.ok).toBe(false);
+  });
+});
+
+describe("DRV-ONB-012-DEV: de-identified correlation indices catch cross-invitation misappropriation, receipt reuse and wrong artifacts", () => {
+  it("accepts the baseline bundle, where every receipt_ref/binding_ref/expected_build_ref already correctly correlates to its own invitation and platform", () => {
+    const result = evaluateBundle(buildValidBundle());
+    expect(result.ok).toBe(true);
+  });
+
+  it("flags both cases when their invitation_ref labels are swapped, even though every other field stays internally self-reported as before", () => {
+    // Only the top-level invitation_ref labels move; each case's own
+    // channels.*.receipt_ref and binding_outcome.binding_ref still carry the
+    // *original* invitation's prefix, so the swap becomes internally
+    // detectable without any external ground truth.
+    const bundle = buildValidBundle();
+    const tmp = (bundle.cases[1] as any).invitation_ref;
+    (bundle.cases[1] as any).invitation_ref = (
+      bundle.cases[2] as any
+    ).invitation_ref;
+    (bundle.cases[2] as any).invitation_ref = tmp;
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    const swapped = result.report?.cases.filter((c: any) =>
+      c.contradictions.some((reason: string) =>
+        reason.startsWith("RECEIPT_REF_INVITATION_MISMATCH"),
+      ),
+    );
+    expect(swapped?.length).toBe(2);
+  });
+
+  it("flags a channel whose receipt_ref was copied from a different invitation's receipt (receipt reuse)", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[1] as any).channels.sms.receipt_ref = receiptRef(
+      "inv-001",
+      "sms",
+    );
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "ios-cold-inv-002",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "RECEIPT_REF_INVITATION_MISMATCH:sms",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags every case when the Android and iOS signing artifact build_ref values are swapped at the top level", () => {
+    // signing_relation_verified alone (a self-reported boolean) cannot
+    // detect this; expected_build_ref cross-references the specific
+    // top-level artifact for the case's own platform.
+    const bundle = buildValidBundle();
+    const tmp = (bundle.signing_artifacts as any).android.build_ref;
+    (bundle.signing_artifacts as any).android.build_ref = (
+      bundle.signing_artifacts as any
+    ).ios.build_ref;
+    (bundle.signing_artifacts as any).ios.build_ref = tmp;
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    expect(
+      result.report?.cases.every((c: any) =>
+        c.contradictions.includes("SIGNING_ARTIFACT_BUILD_REF_MISMATCH"),
+      ),
+    ).toBe(true);
+  });
+
+  it("flags a replay case whose replay_of_binding_ref does not match the actual original bind's binding_ref", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    ) as any;
+    // Point the replay at a different (unrelated, but correctly-shaped)
+    // binding_ref instead of the real original bind's own.
+    replayCase.binding_outcome.replay_of_binding_ref = bindingRef("inv-004");
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("accepts a legitimate same-invitation replay that correctly references the original bind's own binding_ref", () => {
+    // Sanity check isolating exactly the field the previous test corrupts:
+    // the baseline fixture's replay_rejection case already does this
+    // correctly (replayRejection() sets replay_of_binding_ref to
+    // bindingRef(invitationRef), matching androidSmsColdStart's binding_ref
+    // for the same inv-001).
+    const result = evaluateBundle(buildValidBundle());
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
+    );
+    expect(caseReport?.status).toBe("verified");
   });
 });
 
@@ -1062,6 +1245,65 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     ]);
   });
 
+  it("rejects a phone number disguised with 4-3-3 hyphen grouping, without echoing it back", () => {
+    // apps/api/src/common/driver-onboarding-contact.ts's
+    // normalizeDriverOnboardingMobile strips the same `[ -]` separators
+    // before matching, so this grouped display form is the same raw number.
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).invitation_ref = "0912-345-678";
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      "SENSITIVE_CONTENT_REJECTED:PHONE_NUMBER",
+    ]);
+    for (const failure of result.failures) {
+      expect(failure).not.toContain("0912-345-678");
+    }
+  });
+
+  it("does not false-positive-reject a full candidate SHA whose hex digits incidentally contain a phone-shaped run", () => {
+    // 129c477d9a5257bfd49511c4f09619121590cb51 contains "0961912159" at
+    // position 25, which standing alone matches PHONE_NUMBER - a strict,
+    // already-validated 40-hex-character SHA must not be rejected for it.
+    const collidingSha = "129c477d9a5257bfd49511c4f09619121590cb51";
+    expect(isFullSha(collidingSha)).toBe(true);
+    const bundle = JSON.parse(
+      JSON.stringify(buildValidBundle())
+        .split(CANDIDATE_SHA)
+        .join(collidingSha),
+    );
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: collidingSha,
+    });
+    expect(result.failures).not.toContain(
+      "SENSITIVE_CONTENT_REJECTED:PHONE_NUMBER",
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("does not false-positive-reject a GitHub Actions run URL whose run id incidentally contains a phone-shaped digit run", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/drts-fleet-platform/actions/runs/0988888888";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/drts-fleet-platform/actions/runs/0988888888";
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.failures).not.toContain(
+      "SENSITIVE_CONTENT_REJECTED:PHONE_NUMBER",
+    );
+    expect(result.ok).toBe(true);
+  });
+
   it("fails closed on invalid JSON", () => {
     const evidencePath = writeEvidence("{ not valid json");
     const result = runDriverOnboardingAcceptanceGate({
@@ -1080,6 +1322,90 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     });
     expect(result.ok).toBe(false);
     expect(result.failures).toContain("EVIDENCE_EMPTY");
+  });
+});
+
+describe("DRV-ONB-012-DEV: identifier fields cannot embed a disguised token/session shape behind a prefix", () => {
+  // A boundary-anchored regex alone cannot tell a 43-character activation
+  // token (or a `drvrefresh_<32-hex>` session token shape) apart from one
+  // with a "case-" prefix glued on, since "-" is itself part of both
+  // alphabets: the prefix just extends the same unbroken run. Capping
+  // case_id/invitation_ref strictly below 43 characters (isCaseIdentifier)
+  // makes embedding either shape structurally impossible regardless of
+  // prefix length, instead of relying on that regex.
+  const tempDir = path.join(
+    os.tmpdir(),
+    "drv-onb-012-dev-identifier-cli-tests",
+  );
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function assertRejectedAndNotEchoed(disguisedCaseId: string) {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).case_id = disguisedCaseId;
+    const evidencePath = path.join(
+      tempDir,
+      `evidence-${Date.now()}-${Math.random()}.json`,
+    );
+    fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+    const directResult = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(directResult.ok).toBe(false);
+    expect(directResult.failures).toContain("CASE_SHAPE_INVALID:0");
+    const caseReport = directResult.report?.cases[0];
+    expect(caseReport?.case_id).toBeNull();
+
+    let threw = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--evidence",
+          evidencePath,
+          "--expected-sha",
+          CANDIDATE_SHA,
+        ],
+        { encoding: "utf-8" },
+      );
+    } catch (err: any) {
+      threw = true;
+      expect(err.status).toBe(1);
+      expect(err.stdout).not.toContain(disguisedCaseId);
+      expect(err.stderr).not.toContain(disguisedCaseId);
+    }
+    expect(threw).toBe(true);
+  }
+
+  it("rejects a case_id built from a 'case-' prefix plus a full 43-character activation-token-shaped run", () => {
+    assertRejectedAndNotEchoed("case-" + "A".repeat(43));
+  });
+
+  it("rejects a case_id built from a 'case-' prefix plus a drvrefresh_<32-hex> session-token-shaped run", () => {
+    // Mirrors the literal shape produced by
+    // driver-device-session.service.ts's createOpaqueToken("drvrefresh"):
+    // `drvrefresh_` + a 32-hex-character (UUID-without-dashes) suffix.
+    assertRejectedAndNotEchoed(
+      "case-drvrefresh_" + "3fa85f6457174562b3fc2c963f66afa",
+    );
+  });
+
+  it("still accepts a realistic, short opaque case_id", () => {
+    expect(isCaseIdentifier("android-inv-001")).toBe(true);
+  });
+
+  it("rejects an identifier at or beyond the 43-character activation-token length, even without any prefix", () => {
+    expect(isCaseIdentifier("A".repeat(42))).toBe(true);
+    expect(isCaseIdentifier("A".repeat(43))).toBe(false);
   });
 });
 

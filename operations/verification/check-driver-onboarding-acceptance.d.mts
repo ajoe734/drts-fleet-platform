@@ -19,6 +19,10 @@ export interface ChannelEvidence {
   masked_status: "masked" | "not_applicable";
   provider_status: string | null;
   actual_receipt: boolean | null;
+  // De-identified index tying this channel's own delivery/receipt event to
+  // the case's invitation_ref: `${invitation_ref}__${channel}__<suffix>`.
+  // Required (non-null) exactly when attempted is true.
+  receipt_ref: string | null;
 }
 
 export interface BindingOutcome {
@@ -26,6 +30,12 @@ export interface BindingOutcome {
   one_time_enforced: boolean;
   replay_rejected: boolean | null;
   existing_session_preserved: boolean | null;
+  // De-identified index for a completed bind: `${invitation_ref}__bind__<suffix>`.
+  // Required (non-null) exactly when bound is true.
+  binding_ref: string | null;
+  // Only meaningful on a replay_rejection case: must equal the sibling
+  // original bind's own binding_ref. Null on every other scenario.
+  replay_of_binding_ref: string | null;
 }
 
 export interface OnboardingCase {
@@ -35,6 +45,10 @@ export interface OnboardingCase {
   test_type: "real" | "drill";
   platform: string | null;
   app_version_sha: string | null;
+  // The case's own claim of which platform signing artifact it ran
+  // against; must equal signing_artifacts[platform].build_ref. Null exactly
+  // when platform is null.
+  expected_build_ref: string | null;
   cold_start: boolean | null;
   background_return: boolean | null;
   signing_relation_verified: boolean;
@@ -108,8 +122,10 @@ export interface GateOptions {
 export function exactFields(value: unknown, keys: string[]): boolean;
 export function isFullSha(value: unknown): boolean;
 export function isOpaqueId(value: unknown): boolean;
+export function isCaseIdentifier(value: unknown): boolean;
 export function isHttpsUrl(value: unknown): boolean;
 export function isGithubActionsRunUrl(value: unknown): boolean;
+export function isStrictFormatValue(value: unknown): boolean;
 export function resolveExpectedSha(
   explicitSha?: string | null,
   repoRoot?: string,
@@ -118,6 +134,7 @@ export function validateProvenance(bundle: unknown): string[];
 export function evaluateCases(
   cases: unknown[],
   candidateSha: string,
+  signingArtifacts?: Record<string, SigningArtifact>,
 ): EvaluateCasesResult;
 export function buildScenarioCoverage(
   evaluatedCases: CaseReport[],

@@ -49,7 +49,40 @@ export const HTTPS_URL_PATTERN = /^https:\/\/[^\s"'<>]+$/;
 // never required to be byte-identical, only each independently shaped like
 // a real run.
 export const GITHUB_ACTIONS_RUN_URL_PATTERN =
-  /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/actions\/runs\/[0-9]+(?:\/(?:job\/[0-9]+|attempts\/[0-9]+))?$/;
+  /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\/actions\/runs\/[0-9]+(?:\/(?:job\/[0-9]+|attempts\/[0-9]+))?$/;
+
+// Free-form identifier fields (case_id, invitation_ref) are capped strictly
+// below the 43-character length of a real activation token
+// (driver-device-session.service.ts's randomBytes(32).toString("base64url")),
+// so one can never embed a full token - with or without a same-alphabet
+// prefix such as "case-", which a boundary-anchored regex cannot tell apart
+// from the token itself, since "-" is part of the token's own alphabet too.
+const MAX_IDENTIFIER_LENGTH = 42;
+const CASE_IDENTIFIER_PATTERN = new RegExp(
+  `^[A-Za-z0-9_-]{1,${MAX_IDENTIFIER_LENGTH}}$`,
+);
+export function isCaseIdentifier(value) {
+  return typeof value === "string" && CASE_IDENTIFIER_PATTERN.test(value);
+}
+
+// Composite correlation refs (channel receipt_ref, binding_ref,
+// replay_of_binding_ref) are `${invitationRef}__${middle}__${suffix}`, so
+// they are necessarily longer than a bare identifier; only their suffix is
+// capped the same way.
+const COMPOSITE_REF_PATTERN = /^[A-Za-z0-9_-]{1,160}$/;
+function isCompositeRefShape(value) {
+  return (
+    value === null ||
+    (typeof value === "string" && COMPOSITE_REF_PATTERN.test(value))
+  );
+}
+function matchesCaseRef(value, invitationRef, middle) {
+  if (typeof value !== "string") return false;
+  const prefix = `${invitationRef}__${middle}__`;
+  return (
+    value.startsWith(prefix) && isCaseIdentifier(value.slice(prefix.length))
+  );
+}
 
 export const PLATFORMS = ["android", "ios"];
 export const CHANNEL_NAMES = ["sms", "email"];
@@ -88,26 +121,56 @@ const PLATFORM_FOR_SCENARIO = {
 };
 
 // Patterns that, by themselves, indicate the raw original (not a masked or
-// opaque reference) leaked into the bundle. Checked as substrings anywhere
-// in the raw file text and again on every parsed string value, so a
-// malformed-JSON bundle cannot bypass the scan by breaking JSON.parse.
+// opaque reference) leaked into the bundle. PHONE_NUMBER is a loose
+// substring heuristic (see isStrictFormatValue below) and is therefore only
+// ever checked per already-parsed string value, never against the raw file
+// blob - a 40-hex-char SHA or a numeric run id can coincidentally contain a
+// matching digit run, and the raw blob has no field boundaries to exempt
+// those from.
+const PHONE_NUMBER_PATTERN = /(?:\+?886-?|0)9\d{8}/;
+// apps/api/src/common/driver-onboarding-contact.ts's normalizeDriverOnboardingMobile
+// strips the same `[ -]` separators before matching a phone number, so a
+// "4-3-3" grouped display form (e.g. "0912-345-678") is still the same raw
+// phone number as far as the product is concerned; the scanner has to strip
+// them too, or that grouping alone defeats the check.
+function stripPhoneSeparators(value) {
+  return value.replace(/[ -]/g, "");
+}
+
+const EMAIL_ADDRESS_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+// apps/api/src/modules/driver-onboarding/driver-onboarding-transport.ts
+// puts the activation token in a URL *fragment* (`#token=...`), not a query
+// string, specifically so ordinary mail/link scanners that only follow
+// `?`/`&` don't see it. The scanner has to recognize that same shape, or a
+// real activation link leaks straight through as "just an opaque https URL".
+const ACTIVATION_LINK_PATTERN =
+  /driver[-_]?(?:activate|device)[^\s"']{0,160}[?&#][^\s"']+/i;
+
+// Checked as substrings both against the raw file text (so a malformed-JSON
+// bundle cannot bypass the scan by breaking JSON.parse) and again on every
+// parsed string value - unconditionally, regardless of whether that value
+// otherwise matches a strict, already-validated field shape, since neither
+// pattern can plausibly collide with a full SHA (no "@") or a GitHub Actions
+// run URL that doesn't itself contain "driver-activate"/"driver-device".
 const SENSITIVE_SUBSTRING_PATTERNS = [
-  { code: "PHONE_NUMBER", re: /(?:\+?886-?|0)9\d{8}/ },
-  {
-    code: "EMAIL_ADDRESS",
-    re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
-  },
-  {
-    // apps/api/src/modules/driver-onboarding/driver-onboarding-transport.ts
-    // puts the activation token in a URL *fragment* (`#token=...`), not a
-    // query string, specifically so ordinary mail/link scanners that only
-    // follow `?`/`&` don't see it. The scanner has to recognize that same
-    // shape, or a real activation link leaks straight through as "just an
-    // opaque https URL".
-    code: "ACTIVATION_LINK",
-    re: /driver[-_]?(?:activate|device)[^\s"']{0,160}[?&#][^\s"']+/i,
-  },
+  { code: "EMAIL_ADDRESS", re: EMAIL_ADDRESS_PATTERN },
+  { code: "ACTIVATION_LINK", re: ACTIVATION_LINK_PATTERN },
 ];
+
+// A value that is itself a full candidate SHA or a real GitHub Actions run
+// URL is already fully constrained by its own strict pattern elsewhere
+// (isFullSha / isGithubActionsRunUrl); it cannot carry free-form PII beyond
+// what that strict shape already permits. PHONE_NUMBER and SIX_DIGIT_CODE
+// are loose substring/boundary heuristics meant for free-form fields
+// (case_id, invitation_ref) - applying them to a 40-hex-char SHA or a run
+// URL whose numeric run id happens to contain a matching digit run is a
+// false positive, not a real detection, so those two fields are exempted
+// from exactly those two loose checks (but still scanned for
+// EMAIL_ADDRESS/ACTIVATION_LINK/ACTIVATION_TOKEN above/below, which cannot
+// collide with their shape).
+export function isStrictFormatValue(value) {
+  return isFullSha(value) || isGithubActionsRunUrl(value);
+}
 // Whole-value / boundary patterns: a field containing a six-digit
 // registration code or a 43-character base64url activation token (the
 // exact shapes issued by DriverDeviceSessionService) is rejected even
@@ -150,8 +213,16 @@ function scanParsedTree(root) {
     for (const { code, re } of SENSITIVE_SUBSTRING_PATTERNS) {
       if (re.test(str)) found.add(code);
     }
-    if (SIX_DIGIT_CODE_PATTERN.test(str)) found.add("SIX_DIGIT_CODE");
     if (ACTIVATION_TOKEN_PATTERN.test(str)) found.add("ACTIVATION_TOKEN");
+    // Loose, boundary/substring heuristics only - skipped for a value that
+    // is itself already a strictly-validated full SHA or GitHub Actions run
+    // URL, since a run id's or hex SHA's incidental digit run can otherwise
+    // false-positive-match a phone number or six-digit code.
+    if (!isStrictFormatValue(str)) {
+      if (PHONE_NUMBER_PATTERN.test(stripPhoneSeparators(str)))
+        found.add("PHONE_NUMBER");
+      if (SIX_DIGIT_CODE_PATTERN.test(str)) found.add("SIX_DIGIT_CODE");
+    }
   });
   return [...found];
 }
@@ -224,6 +295,15 @@ export function isGithubActionsRunUrl(value) {
   return isHttpsUrl(value) && GITHUB_ACTIONS_RUN_URL_PATTERN.test(value);
 }
 
+// Extracts "owner/repo" (lower-cased) from an already-validated GitHub
+// Actions run URL, for comparing that the shared-dev-deploy and
+// operational-acceptance references point at the same repository.
+function extractGithubRepo(value) {
+  if (typeof value !== "string") return null;
+  const match = GITHUB_ACTIONS_RUN_URL_PATTERN.exec(value);
+  return match ? `${match[1]}/${match[2]}`.toLowerCase() : null;
+}
+
 function isBooleanOrNull(value) {
   return value === null || typeof value === "boolean";
 }
@@ -276,6 +356,23 @@ export function validateProvenance(bundle) {
   checkRun("SHARED_DEV_DEPLOY", bundle.shared_dev_deploy);
   checkRun("OPERATIONAL_ACCEPTANCE", bundle.operational_acceptance);
 
+  // deploy-dev.yml's deploy and operational-candidate-acceptance jobs run in
+  // the same workflow run of the *same* repository - matching run-URL shape
+  // alone does not establish that; an operator typo or a substituted
+  // reference to a different repository's run must not silently pass.
+  const sharedRunUrl = bundle.shared_dev_deploy?.run_url;
+  const operationalRunUrl = bundle.operational_acceptance?.run_url;
+  if (
+    isGithubActionsRunUrl(sharedRunUrl) &&
+    isGithubActionsRunUrl(operationalRunUrl)
+  ) {
+    const sharedRepo = extractGithubRepo(sharedRunUrl);
+    const operationalRepo = extractGithubRepo(operationalRunUrl);
+    if (sharedRepo !== operationalRepo) {
+      failures.push("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
+    }
+  }
+
   const signing = bundle.signing_artifacts;
   if (!exactFields(signing, PLATFORMS)) {
     failures.push("SIGNING_ARTIFACTS_SHAPE_INVALID");
@@ -308,6 +405,7 @@ const CASE_FIELDS = [
   "test_type",
   "platform",
   "app_version_sha",
+  "expected_build_ref",
   "cold_start",
   "background_return",
   "signing_relation_verified",
@@ -322,12 +420,15 @@ const CHANNEL_FIELDS = [
   "masked_status",
   "provider_status",
   "actual_receipt",
+  "receipt_ref",
 ];
 const BINDING_FIELDS = [
   "bound",
   "one_time_enforced",
   "replay_rejected",
   "existing_session_preserved",
+  "binding_ref",
+  "replay_of_binding_ref",
 ];
 
 function validateChannelShape(channel) {
@@ -338,13 +439,17 @@ function validateChannelShape(channel) {
       channel.masked_status === "not_applicable") &&
     (channel.provider_status === null ||
       PROVIDER_STATUSES.includes(channel.provider_status)) &&
-    isBooleanOrNull(channel.actual_receipt)
+    isBooleanOrNull(channel.actual_receipt) &&
+    isCompositeRefShape(channel.receipt_ref)
   );
 }
 
 function validateCaseShape(entry) {
   if (!exactFields(entry, CASE_FIELDS)) return false;
-  if (!isOpaqueId(entry.case_id) || !isOpaqueId(entry.invitation_ref))
+  if (
+    !isCaseIdentifier(entry.case_id) ||
+    !isCaseIdentifier(entry.invitation_ref)
+  )
     return false;
   if (!SCENARIOS.includes(entry.scenario)) return false;
   if (entry.test_type !== "real" && entry.test_type !== "drill") return false;
@@ -352,6 +457,14 @@ function validateCaseShape(entry) {
     return false;
   if (entry.app_version_sha !== null && !isFullSha(entry.app_version_sha))
     return false;
+  // A case can only declare which platform's signed artifact it ran against
+  // when it actually has a platform; otherwise there is nothing to
+  // cross-reference against signing_artifacts.
+  if (entry.platform === null) {
+    if (entry.expected_build_ref !== null) return false;
+  } else if (!isOpaqueId(entry.expected_build_ref)) {
+    return false;
+  }
   if (
     !isBooleanOrNull(entry.cold_start) ||
     !isBooleanOrNull(entry.background_return)
@@ -377,7 +490,9 @@ function validateCaseShape(entry) {
     typeof binding.bound !== "boolean" ||
     typeof binding.one_time_enforced !== "boolean" ||
     !isBooleanOrNull(binding.replay_rejected) ||
-    !isBooleanOrNull(binding.existing_session_preserved)
+    !isBooleanOrNull(binding.existing_session_preserved) ||
+    !isCompositeRefShape(binding.binding_ref) ||
+    !isCompositeRefShape(binding.replay_of_binding_ref)
   ) {
     return false;
   }
@@ -403,7 +518,14 @@ const NON_DELIVERY_PROVIDER_STATUSES = new Set(
  * notifications for the same controlled invitation and operations must
  * independently prove both sides, not just the one that ended up bound.
  */
-function evaluateChannelReceipt(name, channel, exclusions, contradictions) {
+function evaluateChannelReceipt(
+  name,
+  channel,
+  invitationRef,
+  exclusions,
+  contradictions,
+  missing,
+) {
   const expectedMaskedStatus = channel.attempted ? "masked" : "not_applicable";
   if (channel.masked_status !== expectedMaskedStatus) {
     contradictions.push(`MASKED_STATUS_INVALID:${name}`);
@@ -429,6 +551,23 @@ function evaluateChannelReceipt(name, channel, exclusions, contradictions) {
   if (!channel.attempted && channel.actual_receipt === true) {
     contradictions.push(`RECEIPT_WITHOUT_ATTEMPT:${name}`);
   }
+
+  // The de-identified receipt index ties this channel's own delivery event
+  // to the invitation this case claims - driver-onboarding-delivery.service.ts
+  // enqueues one outbox row (one real receipt) per (submission, channel) for
+  // the single shared invitation. Without this, two cases can freely swap
+  // invitation_ref labels (or copy one invitation's receipt into another's
+  // case) and nothing here would ever notice, since neither the receipt nor
+  // the binding would otherwise reference anything case-specific.
+  if (channel.attempted) {
+    if (channel.receipt_ref === null) {
+      missing.push(`RECEIPT_REF_MISSING:${name}`);
+    } else if (!matchesCaseRef(channel.receipt_ref, invitationRef, name)) {
+      contradictions.push(`RECEIPT_REF_INVITATION_MISMATCH:${name}`);
+    }
+  } else if (channel.receipt_ref !== null) {
+    contradictions.push(`RECEIPT_REF_WITHOUT_ATTEMPT:${name}`);
+  }
 }
 
 // replay_rejection and existing_session_not_replaced both describe an
@@ -452,7 +591,7 @@ function requireAttemptedChannelUsed(entry, missing, prefix) {
  * (internally inconsistent claims) independently, since a case can be both
  * excluded for one reason and contradictory for another.
  */
-function evaluateCaseOwnFields(entry, candidateSha) {
+function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
   const exclusions = [];
   const contradictions = [];
   const missing = [];
@@ -470,13 +609,33 @@ function evaluateCaseOwnFields(entry, candidateSha) {
   if (!entry.signing_relation_verified)
     exclusions.push("SIGNING_RELATION_UNVERIFIED");
 
+  // Cross-references this case's own claimed platform artifact against the
+  // bundle's single top-level signing_artifacts record for that platform -
+  // signing_relation_verified alone is a self-reported boolean that cannot
+  // detect the Android/iOS build_ref values being swapped wholesale at the
+  // top level, since nothing before this tied any individual case to either
+  // one specifically.
+  if (entry.platform !== null) {
+    const expectedArtifact = signingArtifacts?.[entry.platform];
+    if (
+      !expectedArtifact ||
+      entry.expected_build_ref !== expectedArtifact.build_ref
+    ) {
+      contradictions.push("SIGNING_ARTIFACT_BUILD_REF_MISMATCH");
+    }
+  } else if (entry.expected_build_ref !== null) {
+    contradictions.push("SIGNING_ARTIFACT_BUILD_REF_MISMATCH");
+  }
+
   const relevantChannel = CHANNEL_FOR_SCENARIO[entry.scenario];
   for (const name of CHANNEL_NAMES) {
     evaluateChannelReceipt(
       name,
       entry.channels[name],
+      entry.invitation_ref,
       exclusions,
       contradictions,
+      missing,
     );
   }
 
@@ -513,6 +672,40 @@ function evaluateCaseOwnFields(entry, candidateSha) {
     // does not demonstrate the UAT contract's core "一次性" guarantee, even
     // though the bind happened.
     missing.push("ONE_TIME_ENFORCEMENT_NOT_CONFIRMED");
+  }
+
+  // The de-identified binding index ties a completed bind to this case's own
+  // invitation, the same way receipt_ref ties a channel receipt to it - a
+  // bound case whose binding_ref actually names a different invitation
+  // cannot be the one-time consumption it claims to be for *this* one.
+  if (entry.binding_outcome.bound) {
+    if (entry.binding_outcome.binding_ref === null) {
+      missing.push("BINDING_REF_MISSING");
+    } else if (
+      !matchesCaseRef(
+        entry.binding_outcome.binding_ref,
+        entry.invitation_ref,
+        "bind",
+      )
+    ) {
+      contradictions.push("BINDING_REF_INVITATION_MISMATCH");
+    }
+  } else if (entry.binding_outcome.binding_ref !== null) {
+    contradictions.push("BINDING_REF_WITHOUT_BINDING");
+  }
+
+  // replay_of_binding_ref only makes sense on the replay_rejection case
+  // itself (cross-checked against the sibling original bind's own
+  // binding_ref below, in evaluateCases); every other scenario must leave
+  // it null, or a non-replay case could otherwise claim to "replay" an
+  // arbitrary binding without that claim ever being checked against
+  // anything.
+  if (entry.scenario === "replay_rejection") {
+    if (entry.binding_outcome.replay_of_binding_ref === null) {
+      missing.push("REPLAY_ORIGINAL_BINDING_REF_MISSING");
+    }
+  } else if (entry.binding_outcome.replay_of_binding_ref !== null) {
+    contradictions.push("REPLAY_ORIGINAL_BINDING_REF_NOT_APPLICABLE");
   }
 
   // Scenario-specific required fields, only meaningful once the case is not
@@ -581,7 +774,7 @@ function deriveStatus({ exclusions, contradictions, missing }) {
  * other order let a replay stay marked "verified" against a sibling binding
  * that pass 2 was about to invalidate.
  */
-export function evaluateCases(cases, candidateSha) {
+export function evaluateCases(cases, candidateSha, signingArtifacts) {
   const seenCaseIds = new Set();
   const evaluated = [];
   const failures = [];
@@ -604,13 +797,15 @@ export function evaluateCases(cases, candidateSha) {
     }
     seenCaseIds.add(entry.case_id);
 
-    const own = evaluateCaseOwnFields(entry, candidateSha);
+    const own = evaluateCaseOwnFields(entry, candidateSha, signingArtifacts);
     evaluated.push({
       case_id: entry.case_id,
       invitation_ref: entry.invitation_ref,
       scenario: entry.scenario,
       channel_used: entry.channel_used,
       bound: entry.binding_outcome.bound,
+      bindingRef: entry.binding_outcome.binding_ref,
+      replayOfBindingRef: entry.binding_outcome.replay_of_binding_ref,
       exclusions: own.exclusions,
       contradictions: own.contradictions,
       missing: own.missing,
@@ -643,15 +838,21 @@ export function evaluateCases(cases, candidateSha) {
   // invalidated can never still read back as "verified" here.
   for (const item of evaluated) {
     if (item.scenario !== "replay_rejection") continue;
-    const originalBound = evaluated.some(
+    const original = evaluated.find(
       (other) =>
         other.case_id !== item.case_id &&
         other.invitation_ref === item.invitation_ref &&
         other.bound === true &&
         deriveStatus(other) === "verified",
     );
-    if (!originalBound)
+    if (!original) {
       item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
+    } else if (item.replayOfBindingRef !== original.bindingRef) {
+      // The replay must reference the *specific* evidence of the original
+      // bind it is replaying, not merely any verified sibling that happens
+      // to share the same invitation_ref.
+      item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
+    }
   }
 
   const report = evaluated.map((item) => ({
@@ -724,6 +925,7 @@ export function evaluateBundle(bundle, options = {}) {
   const { cases, failures: caseFailures } = evaluateCases(
     bundle.cases,
     bundle.candidate_sha,
+    bundle.signing_artifacts,
   );
   failures.push(...caseFailures);
 
