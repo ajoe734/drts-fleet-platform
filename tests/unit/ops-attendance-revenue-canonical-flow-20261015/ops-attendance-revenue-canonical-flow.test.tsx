@@ -626,31 +626,35 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(channelRevSum).toBe(all30d.totalRevenueMinor);
     });
 
+    const quoted = ["tenant-a", "TASK-A", "300.00", "quoted"];
+    const zero = ["tenant-b", "TASK-ZERO", "0.00", "actual"];
+    const earlier = ["tenant-a", "TASK-OCT-EARLY", "520.00", "actual"];
     it.each([
-      ["today", "ops_finance_reviewer", ["TASK-A", "TASK-ZERO"]],
-      ["yesterday", "ops_manager", []],
-      ["7d", "ops_manager", ["TASK-A", "TASK-ZERO"]],
-      [
-        "30d",
-        "ops_finance_reviewer",
-        ["TASK-A", "TASK-OCT-EARLY", "TASK-ZERO"],
-      ],
+      ["today", "all", "ops_finance_reviewer", [quoted, zero]],
+      ["yesterday", "all", "ops_manager", []],
+      ["7d", "all", "ops_manager", [quoted, zero]],
+      ["30d", "all", "ops_finance_reviewer", [quoted, earlier, zero]],
+      ["30d", "VEH-A", "ops_finance_reviewer", [quoted, zero]],
+      ["30d", "VEH-A", "ops_manager", [quoted, zero]],
     ] as const)(
-      "matches the %s page query, trips and amount to the CSV downloaded by %s",
-      async (period, role, taskIds) => {
+      "matches the %s page for vehicle %s to the CSV downloaded by %s",
+      async (period, vehicleId, role, expectedTrips) => {
         const reference = new Date(FIXED_NOW_ISO);
         const filters = resolveRevenueFilters({
           period,
           serviceBucket: "standard_taxi",
-          vehicleId: "VEH-A",
+          vehicleId,
         });
         const orders = controlledOrders.map((order) => ({
           ...order,
           tenantId: order.orderId === "ORD-ZERO" ? "tenant-b" : "tenant-a",
         }));
-        const tasks = controlledTasks.map((task) =>
-          task.taskId === "TASK-A" ? { ...task, fare: null } : task,
-        );
+        const tasks = controlledTasks.map((task) => {
+          if (task.taskId === "TASK-A") return { ...task, fare: null };
+          if (task.taskId === "TASK-OCT-EARLY")
+            return { ...task, vehicleId: "VEH-C" };
+          return task;
+        });
         const page = buildRevenueInsights(
           orders,
           tasks,
@@ -693,18 +697,12 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
         expect(lines).toHaveLength(page.completedTrips);
         // These fixture fields contain no quotes or separators.
         const rows = lines.map((line) => line.slice(1, -1).split('","'));
-        expect(rows.map((row) => row[3])).toEqual(taskIds);
+        expect(rows.map((row) => [row[1], row[3], row[7], row[9]])).toEqual(
+          expectedTrips,
+        );
         expect(
           rows.reduce((sum, row) => sum + Math.round(Number(row[7]) * 100), 0),
         ).toBe(page.totalRevenueMinor);
-        if (taskIds.length) {
-          expect(rows[0]).toEqual(
-            expect.arrayContaining(["tenant-a", "300.00", "quoted"]),
-          );
-          expect(rows.at(-1)).toEqual(
-            expect.arrayContaining(["tenant-b", "0.00", "actual"]),
-          );
-        }
       },
     );
 
