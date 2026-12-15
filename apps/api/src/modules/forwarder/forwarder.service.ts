@@ -1396,7 +1396,7 @@ export class ForwarderService implements OnModuleInit {
               "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
               [driverId],
             );
-            const txPresence = await this.getDriverPlatformPresence(
+            await this.getDriverPlatformPresence(
               driverId,
               canonical.platformCode,
               { executor, lock: true },
@@ -1420,9 +1420,14 @@ export class ForwarderService implements OnModuleInit {
             if (!txOrder.candidateDriverIds.includes(driverId)) {
               return { kind: "notFound" };
             }
+            const postLockPresence = await this.getDriverPlatformPresence(
+              driverId,
+              txOrder.platformCode,
+              { executor, lock: false },
+            );
             this.assertRejectDescriptorEnabledOrThrow(
               txOrder,
-              txPresence,
+              postLockPresence,
               driverId,
             );
             const built = buildRejectDraft(txOrder);
@@ -1993,9 +1998,72 @@ export class ForwarderService implements OnModuleInit {
                 executor,
                 true,
               )) ?? canonical;
-            const finalDrivers = candidateDriverIds.filter((driverId) =>
-              txEligibleSet.has(driverId),
-            );
+            const postLockEligibleDrivers: string[] = [];
+            for (const driverId of candidateDriverIds) {
+              if (!txEligibleSet.has(driverId)) {
+                continue;
+              }
+              let stillSuppressed = false;
+              if (
+                typeof this.regulatoryRegistryService
+                  .assertCurrentMatchingSuppressionClear === "function"
+              ) {
+                try {
+                  const res =
+                    this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
+                      driverId,
+                      executor,
+                      suppressionTarget,
+                    );
+                  if (
+                    res &&
+                    typeof (res as PromiseLike<unknown>).then === "function"
+                  ) {
+                    await res;
+                  }
+                } catch (error) {
+                  if (
+                    error instanceof ApiRequestError &&
+                    error.code === "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT"
+                  ) {
+                    stillSuppressed = true;
+                  } else {
+                    throw error;
+                  }
+                }
+              } else {
+                stillSuppressed =
+                  this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+                    driverId,
+                    Date.now(),
+                    suppressionTarget,
+                  ) ?? false;
+              }
+              if (stillSuppressed) {
+                continue;
+              }
+              const postLockPresenceOrPromise = this.getDriverPlatformPresence(
+                driverId,
+                txOrder.platformCode,
+                { executor, lock: false },
+              );
+              const postLockPresence =
+                postLockPresenceOrPromise &&
+                typeof (
+                  postLockPresenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
+                ).then === "function"
+                  ? await postLockPresenceOrPromise
+                  : (postLockPresenceOrPromise as PlatformPresenceRecord | null);
+              const postLockMeta = this.resolvePresenceBlockMeta(
+                postLockPresence,
+                txOrder.platformCode,
+                hasPresenceAuthority,
+              );
+              if (!postLockMeta.cannotReceiveOrders) {
+                postLockEligibleDrivers.push(driverId);
+              }
+            }
+            const finalDrivers = postLockEligibleDrivers;
             if (finalDrivers.length === 0) {
               return { kind: "no_candidates" };
             }
@@ -3490,7 +3558,7 @@ export class ForwarderService implements OnModuleInit {
               "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
               [command.driverId],
             );
-            const txPresence = await this.getDriverPlatformPresence(
+            await this.getDriverPlatformPresence(
               command.driverId,
               forwardedOrder.platformCode,
               { executor, lock: true },
@@ -3584,10 +3652,15 @@ export class ForwarderService implements OnModuleInit {
               ) {
                 await suppressionCheck;
               }
+              const postLockPresence = await this.getDriverPlatformPresence(
+                command.driverId,
+                txOrder.platformCode,
+                { executor, lock: false },
+              );
               this.assertAcceptDescriptorEnabledOrThrow(
                 txOrder,
                 command.driverId,
-                txPresence,
+                postLockPresence,
               );
             } catch (validationError) {
               await releaseOwnClaim(executor);
