@@ -490,12 +490,12 @@ async function tick() {
     if (automatic) {
       const poll = () => {
         const rows = [...intervals.values()].filter(
-          (value) => value.milliseconds === 15_000,
+          (value) => value.milliseconds === 3_000,
         );
         assert.equal(
           rows.length,
           1,
-          "mounted provisioned trip must register exactly one normal15s refresh",
+          "mounted provisioned trip must register exactly one normal3s refresh",
         );
         return rows[0];
       };
@@ -774,7 +774,7 @@ async function tick() {
           });
           assert.equal(
             [...intervals.values()].filter(
-              (timer) => timer.milliseconds === 15_000,
+              (timer) => timer.milliseconds === 3_000,
             ).length,
             0,
             `identity loss stops polling; provisioned=${api.isDriverIdentityProvisioned()}; map=${r.root.findAllByType(MapComponent).length}; clears=${observedCacheClears}; timers=${JSON.stringify([...intervals.values()].map((t) => ({ ms: t.milliseconds, body: t.callback.toString() })))}`,

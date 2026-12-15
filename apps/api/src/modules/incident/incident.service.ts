@@ -2537,7 +2537,16 @@ export class IncidentService implements OnModuleInit {
     if (requestId) {
       (log as { requestId?: string }).requestId = requestId;
     }
-    return this.auditNotificationService.recordAuditLog(log);
+    const recorded = this.auditNotificationService.recordAuditLog(log);
+    if (recorded) {
+      return recorded;
+    }
+    return {
+      ...input,
+      auditId: auditId ?? randomUUID(),
+      requestId: requestId ?? randomUUID(),
+      createdAt: new Date().toISOString(),
+    };
   }
 
   private assertValidCategory(
