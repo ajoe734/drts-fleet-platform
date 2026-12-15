@@ -87,18 +87,22 @@ export function capacityForLicense(
 ) {
   const code = trip.serviceProductCode;
   const product = snapshot.vehicles.getRuntimeServiceProductDefinition(code);
-  if (!product?.active || !product.allowedLicenseTypes.includes(license)) return null;
+  if (!product?.active || !product.allowedLicenseTypes.includes(license))
+    return null;
   const now = Date.now();
   const pickup = Math.max(now, Date.parse(trip.requestedAt));
   const rows = snapshot.matrix.filter((row) => row.licenseType === license);
   const revisions = [revisionAt(rows, now), revisionAt(rows, pickup)];
-  return revisions.every((row) =>
-    !!row &&
-    row.supportedProducts.includes(code) &&
-    (!product.meterRequired || row.taxiMeterRequired) &&
-    (!product.fixedFareAllowed || row.fixedFareAllowed) &&
-    bookingRequirementFailures(bookingRequirements, row).length === 0
-  ) ? revisions : null;
+  return revisions.every(
+    (row) =>
+      !!row &&
+      row.supportedProducts.includes(code) &&
+      (!product.meterRequired || row.taxiMeterRequired) &&
+      (!product.fixedFareAllowed || row.fixedFareAllowed) &&
+      bookingRequirementFailures(bookingRequirements, row).length === 0,
+  )
+    ? revisions
+    : null;
 }
 
 export function hasBookingCapacity(

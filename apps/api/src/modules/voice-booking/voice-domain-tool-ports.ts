@@ -18,7 +18,10 @@ import {
   beginPreflight,
   bookingCommand,
   changesVehicleNeeds,
-  exceedsDispatchedProduct,
+  assessChange,
+  assignedChangeHash,
+  isDispatched,
+  lockAssignedChange,
   replacementDispatchHash,
   isRebook,
   latestRequest,
@@ -36,7 +39,6 @@ import {
   rebookRefs,
   rebookSeal,
   requestProjection,
-  requiresReplacement,
   verifiedBinding,
   type RebookBinding,
   type RebookRequest,
@@ -1734,6 +1736,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const capacity = await readCapacity(this.domain, tx);
       if (tx) await lockRebookProducts(tx);
+      if (taxi && locked?.assignment && original.bookingQualification) {
+        await capacity?.vehicles.prepareVehicleCapabilities([
+          locked.assignment.vehicleId,
+        ]);
+        await this.domain.products?.prepareRuntimeProfileServiceProduct(
+          "ordinary_taxi",
+          original.bookingQualification.serviceProductCode,
+        );
+      }
       const command = bookingCommand(
         payload,
         pickup,
@@ -1768,7 +1779,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             )
           : null;
       if (taxi && !dispatchHash) return null;
-      return { ...result, callerPhone: phone, capacity, dispatchHash };
+      return { ...result, callerPhone: phone, capacity, dispatchHash, locked };
     } catch (err) {
       if (err instanceof ApiRequestError) return null;
       throw err;
@@ -2204,12 +2215,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // A correction to this order supersedes its pending replacement even
     // if the model drops task_ref or changes only an ordinary field.
     const sid = context.claims.voiceSessionId;
-    if (
+    const assessment =
       isReplacementTask(args.task_ref) ||
-      (await requiresReplacement(order, args.changes, this.domain)) ||
       (typeof repo.listApplicationEvents === "function" &&
         (await latestRequest(repo, sid, { bookingRef: args.booking_ref })))
-    ) {
+        ? { kind: "replace" as const }
+        : await assessChange(order, args.changes, this.domain, repo);
+    if (assessment.kind === "handoff") {
+      return this.unavailable(
+        "prepare_booking_change",
+        "無法確認原派車能承接變更，原單保留，請轉人工協助。",
+        corr,
+      );
+    }
+    if (assessment.kind === "replace") {
       const session = await repo.findSessionById(sid);
       if (
         !session ||
@@ -2317,6 +2336,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const payload = {
       bookingRef: args.booking_ref,
       changes: args.changes,
+      ...(assessment.dispatchHash
+        ? { dispatchHash: assessment.dispatchHash }
+        : {}),
       qualificationScope: {
         resourceScopeId: scope.scopeId,
         scopeVersion: scope.version,
@@ -2344,7 +2366,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       effect: "change_booking",
       resourceRefs: [args.booking_ref],
       payload,
-      payloadHash: hashPayload(payload),
+      payloadHash: computePayloadHash(payload),
       resourceVersions: {
         [args.booking_ref]: String(order.aggregateVersion ?? 1),
       },
@@ -3972,6 +3994,31 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         changedTimingInput?.mode === "on_demand"
           ? changedTimingInput.mode
           : existingQualification.timingMode;
+      const dispatched = isDispatched(currentOrder);
+      const dispatchHash = proposal.payload.dispatchHash;
+      const invalidVehicle = {
+        ok: false,
+        errorCode: "CAPABILITY_UNAVAILABLE",
+        message: "原派車或資格已變更，原單保留，請重新核對或轉人工。",
+      } as const;
+      if (
+        dispatched !== (typeof dispatchHash === "string") ||
+        (dispatched &&
+          computePayloadHash(proposal.payload) !== proposal.payloadHash)
+      )
+        return invalidVehicle;
+      const assigned =
+        dispatched && tx
+          ? await lockAssignedChange(
+              currentOrder,
+              mergedTimingMode === "scheduled"
+                ? "taxi_reservation"
+                : "taxi_realtime",
+              this.domain,
+              tx,
+            )
+          : null;
+      if (dispatched && !assigned) return invalidVehicle;
       const mergedRequestedAtIso =
         mergedTimingMode === "on_demand"
           ? new Date().toISOString()
@@ -4004,15 +4051,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         if (mapped) return mapped;
         throw err;
       }
-      if (changesVehicleNeeds(changes) || changedTimingInput) {
-        const capacity = await readCapacity(this.domain);
+      if (assigned) {
         if (
-          !hasBookingCapacity(capacity, qualifyResult) ||
-          exceedsDispatchedProduct(
-            currentOrder,
-            qualifyResult.bookingRequirements,
-            capacity,
-          )
+          !this.stillQualified(qualifyResult) ||
+          assignedChangeHash(currentOrder, assigned, qualifyResult) !==
+            dispatchHash
+        )
+          return invalidVehicle;
+      } else if (changesVehicleNeeds(changes) || changedTimingInput) {
+        if (
+          !hasBookingCapacity(await readCapacity(this.domain), qualifyResult)
         ) {
           return {
             ok: false,
@@ -4042,7 +4090,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           bookingRef,
           "voice-domain-tool-ports:change_booking",
           (current, currentVersion) => {
-            if (currentVersion !== expectedVersion) {
+            if (
+              currentVersion !== expectedVersion ||
+              isDispatched(current) !== dispatched ||
+              (assigned &&
+                (!this.stillQualified(qualifyResult) ||
+                  assignedChangeHash(current, assigned, qualifyResult) !==
+                    dispatchHash))
+            ) {
               throw new ApiRequestError(
                 409,
                 "ORDER_VERSION_CHANGED",
@@ -4303,11 +4358,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               replacementQualification,
             ) ||
             (rebook.dispatchHash !== null &&
-              !exceedsDispatchedProduct(
-                lockedOrder,
-                replacementQualification.bookingRequirements,
-                replacementQualification.capacity,
-              )) ||
+              (!replacementQualification.locked ||
+                replacementDispatchHash(
+                  lockedOrder,
+                  replacementQualification.locked,
+                  replacementQualification.bookingRequirements,
+                  replacementQualification.capacity,
+                ) !== rebook.dispatchHash)) ||
             originalConditions(lockedOrder) !== rebook.originalHash ||
             !(Date.parse(rebook.expiresAt) > Date.now()))
         ) {
