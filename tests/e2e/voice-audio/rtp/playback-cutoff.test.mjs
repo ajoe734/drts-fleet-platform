@@ -1420,6 +1420,126 @@ test("W3: an isolated, reordered, silent old frame landing just before the onset
   ]);
 });
 
+test("X1: three consecutive late old-generation frames cannot each independently re-spend the jitter tolerance to bridge a cumulative gap no single hop actually covers", () => {
+  // Each hop (0->60->120->180ms arrival) is only 40ms later than its own
+  // 20ms media-time advance -- within the single-hop jitter tolerance in
+  // isolation -- but the *cumulative* drift from the first observation
+  // (0ms) to the last (180ms) is 120ms against only 60ms of real media
+  // advance. Comparing every candidate only against the immediately
+  // preceding accepted frame (rather than a single fixed reference) would
+  // let each of these three hops spend its own fresh 40ms allowance,
+  // wrongly certifying the old generation as observed right up to 180ms
+  // (and, from there, within the ordinary 40ms gap of the 200ms onset).
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3, 4],
+    arrivals: [0, 60, 120, 180, 220],
+    attributionFor: (pos) => attribution(pos < 4 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, 0);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("X2: a single residual old-generation frame reached only via the same unbounded cumulative drift as X1 cannot certify the onset interrupted a still-playing generation", () => {
+  // Same cumulative-drift shape as X1 (four hops, each individually within
+  // the single-hop jitter tolerance, but 110ms of cumulative drift against
+  // only 60ms of real media advance by the fourth old frame at 220ms --
+  // which, being at/after the 200ms onset, is also the one residual
+  // frame). Receiving that one residual frame is not, by itself, evidence
+  // the onset interrupted a generation that was still genuinely playing.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3, 4, 5],
+    arrivals: [0, 55, 110, 165, 220, 240],
+    attributionFor: (pos) => attribution(pos < 5 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 40);
+  assert.equal(result.bargeInCutoffMs, 40);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("X3: the same unbounded cumulative drift as X1/X2, with every late frame silent, still cannot certify continuity even though no residual frame is left to misreport as audible", () => {
+  // Same arrival shape as X2 (minus the final new-generation frame moving
+  // from 240ms to 220ms, so there is no residual frame at all -- the only
+  // genuinely audible old frame is the very first one, at 0ms), but the
+  // three late frames (55/110/165ms) are near-silent (0x7f) rather than
+  // the ordinary 0x3c. Even with zero residual frames to misreport as
+  // audible, the same per-hop tolerance reset would still wrongly certify
+  // the old generation as observed right up to the onset.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3, 4],
+    arrivals: [0, 55, 110, 165, 220],
+    attributionFor: (pos) => attribution(pos < 4 ? 1 : 2),
+    payloadByte: (pos) => (pos > 0 && pos < 4 ? 0x7f : 0x3c),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, -15);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("X4: the continuity check's boundary judgement must not depend on the capture's arbitrary base RTP timestamp", () => {
+  // A single hop (0->60ms arrival, one sequence step = 20ms media advance)
+  // sits exactly on the 40ms jitter-tolerance boundary (40ms arrival delta
+  // minus 20ms media delta equals the 2*packetizationMs bound). Deriving
+  // each frame's media-time-in-ms by dividing its own absolute tick count
+  // by sampleRateHz, then subtracting two already-rounded results, can
+  // land a hair's-width on the wrong side of that boundary purely because
+  // of which base RTP timestamp the capture happened to start from -- even
+  // though the *sequence-number* offset between the two frames (and thus
+  // the real media-time advance) is identical either way. Both base
+  // timestamps below must agree.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 5 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 4 ? 0xff : 0x31),
+  });
+  const results = [500000, 841].map((baseTs) => {
+    const callee = buildCalleeTrack({
+      baseTs,
+      positions: [0, 1, 2],
+      arrivals: [0, 60, 100],
+      attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+    });
+    return measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  });
+  for (const result of results) {
+    assert.equal(result.bargeInStartMs, 80);
+    assert.equal(result.residualAudibleFrameCount, 0);
+    assert.equal(result.cutoffDelayMs, 0);
+    assert.equal(result.bargeInCutoffMs, 0);
+    assert.equal(result.determinable, true);
+    assert.deepEqual(result.reasons, []);
+  }
+});
+
 test("source identity: callIdHash and both playbackIdHash selector fields must be real 64-character hex digests, the same format every other *Hash field in this evidence contract already requires", () => {
   // `h`/`o`/`n` are each a valid 64-char lowercase-hex digest (made of
   // repeated hex digits, but still structurally valid) -- a legitimate

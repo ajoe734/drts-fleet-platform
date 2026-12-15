@@ -717,30 +717,47 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       // A frame only certifies that the old generation was still being
       // observed right up to it when *reaching* it is itself consistent
       // with real-time delivery -- not merely because it happens to land
-      // close to the onset. Picking the single latest-arriving old frame
-      // at or before the onset (the previous approach) lets one isolated,
-      // delayed frame -- whose own arrival lagged far behind how little
-      // its media time actually advanced since the last trustworthy
-      // observation, or whose media time actually regressed (a reordered
-      // straggler) -- stand in for a span that was never really observed
-      // at all. Walking these frames in arrival order, a frame only
-      // extends the trustworthy anchor when its arrival gap from the
-      // current anchor tracks its own media-time advance within ordinary
-      // jitter; otherwise the anchor stays where it was and later frames
-      // are still checked against it.
+      // close to the onset. Comparing each candidate only against the
+      // *previously accepted* frame (rather than a single fixed reference)
+      // re-grants a full packetization-interval's worth of tolerance at
+      // every hop, with no bound on how many hops can each independently
+      // "spend" it -- a handful of frames that are each only one ordinary
+      // jitter-step later than strict real-time delivery would be can
+      // still, in aggregate, stretch a span whose media only advanced a
+      // few packets into one many times longer, all while every individual
+      // step still looks like ordinary jitter. The tolerance is for a
+      // single bounded amount of total drift across the whole span, not a
+      // per-hop allowance, so every candidate is instead measured against
+      // the one frame earliest known to have been observed at or before
+      // the onset (a fixed reference for this computation, never replaced
+      // once chosen): the frame only extends the trustworthy anchor when
+      // its *cumulative* arrival gap from that fixed reference still
+      // tracks its *cumulative* media-time advance within one ordinary
+      // jitter step; otherwise the anchor stays where it was and later
+      // frames are still checked against the same fixed reference. Media
+      // time advance is computed from the unwrapped sequence-number
+      // offset multiplied by the exact (integer) `packetizationMs`, not by
+      // subtracting two already-rounded `mediaTimeMs` floating-point
+      // values -- `mediaTimeMs` is derived from dividing a tick count by
+      // `sampleRateHz`, which (unlike the sequence-number offset itself)
+      // is not guaranteed to round-trip exactly for every possible base
+      // RTP timestamp, so a difference of two such values can land a
+      // hair's-width on the wrong side of this boundary for a span that is
+      // actually exactly on it, flipping the result based solely on an
+      // arbitrary base timestamp the capture happened to start from.
       const oldFramesAtOrBeforeBargeIn = oldFrames
         .filter((frame) => frame.arrivalMs <= bargeInStartMs)
         .sort((a, b) => a.arrivalMs - b.arrivalMs);
-      let lastOldFrameAtOrBeforeBargeIn = null;
+      const [earliestOldFrameAtOrBeforeBargeIn = null] =
+        oldFramesAtOrBeforeBargeIn;
+      let lastOldFrameAtOrBeforeBargeIn = earliestOldFrameAtOrBeforeBargeIn;
       for (const frame of oldFramesAtOrBeforeBargeIn) {
-        if (lastOldFrameAtOrBeforeBargeIn === null) {
-          lastOldFrameAtOrBeforeBargeIn = frame;
-          continue;
-        }
+        if (frame === earliestOldFrameAtOrBeforeBargeIn) continue;
         const arrivalDeltaMs =
-          frame.arrivalMs - lastOldFrameAtOrBeforeBargeIn.arrivalMs;
+          frame.arrivalMs - earliestOldFrameAtOrBeforeBargeIn.arrivalMs;
         const mediaDeltaMs =
-          frame.mediaTimeMs - lastOldFrameAtOrBeforeBargeIn.mediaTimeMs;
+          (frame.sequence - earliestOldFrameAtOrBeforeBargeIn.sequence) *
+          profile.packetizationMs;
         if (
           mediaDeltaMs >= 0 &&
           arrivalDeltaMs - mediaDeltaMs <= profile.packetizationMs * 2
