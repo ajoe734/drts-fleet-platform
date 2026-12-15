@@ -8,31 +8,57 @@ const isCallDigest = (value) =>
   typeof value === "string" && CALL_DIGEST.test(value);
 
 // VA-R01 (OpenAI) requires honest, single-call evidence: argument_delta ->
-// arguments_complete -> tool_dispatched -> tool_result_sent, all tied to the
-// SAME provider call (call_id_sha256), on the SAME connection+generation,
-// tool_name AND provider_turn_sha256 when those fields are present, AND a
-// bound, successful, non-duplicated `apiObservations` tool_execution record
-// (case_id + call_id_sha256 + generation + tool_name match exactly; a 2xx
-// status_code with a non-failure outcome). The timeline alone is never
-// sufficient: a "tool_dispatched" timeline event is a claim, not proof that
-// the call actually reached the backend, so a call group with no matching
-// apiObservations entry (or only a failed/duplicated one) must never pass.
+// arguments_complete -> tool_dispatched -> api_response_received ->
+// tool_result_sent, all tied to the SAME provider call.
+//
+// The provider's own wire-level stages (argument_delta, arguments_complete,
+// tool_result_sent -- native-provider-observation.ts) carry call_id_sha256,
+// connection_sha256, and (on arguments_complete/tool_result_sent) tool_name
+// and provider_turn_sha256 directly; those three stages are grouped and
+// cross-checked on those fields.
+//
+// tool_dispatched and api_response_received are a DIFFERENT source
+// (live-observation-bridge.mjs onApiRequest/onApiObservation) and NEVER
+// carry call_id_sha256, connection_sha256 or tool_name -- only a
+// correlation_sha256 (the request's call_id_sha256, or a session-scoped
+// fallback when no call id was present) and a generation number. Treating
+// that correlation as call proof on its own would let a session-scoped
+// fallback masquerade as a specific call, so these two markers are bound to
+// a call ONLY through the apiObservations entry that already proved the
+// formal backend dispatch: correlation_sha256 must equal that entry's own
+// call_id_sha256, and generation must match it too.
+//
+// The apiObservations tool_execution record itself (case_id + call_id_sha256
+// + tool_name match exactly; a 2xx status_code with a non-failure outcome)
+// is the sole authority that the call was actually dispatched -- the
+// timeline's tool_dispatched/api_response_received markers only prove WHEN,
+// relative to the provider wire stages, that dispatch was witnessed. A call
+// group with no matching apiObservations entry (or only a failed/duplicated
+// one, or duplicated bridge markers) must never pass.
+//
 // A global findIndex across the whole case let four unrelated calls splice
-// into a fake pass; this groups events by call identity first. Unlike the
-// previous version, it scans ALL call groups before deciding: a witnessed
-// violation (contamination, order violation or a failed/duplicated API
+// into a fake pass; this groups provider-wire events by call identity first.
+// It scans ALL call groups before deciding: a witnessed violation
+// (contamination, order violation, or a failed/duplicated/unbound API
 // dispatch) in ANY group fails the whole case even when a different call in
 // the same case has a clean, bound pass -- a parallel successful call must
-// never mask a witnessed violation. This is a dedicated algorithm for
-// VA-R01's single-call lifecycle and must not be confused with
+// never mask a witnessed violation, and a violation is checked (and can fail
+// the case) even when that call's provider-side timeline is otherwise
+// incomplete (e.g. missing tool_result_sent), so a missing final stage can
+// never mask an already-witnessed dispatch failure. This is a dedicated
+// algorithm for VA-R01's single-call lifecycle and must not be confused with
 // evaluateSameTurnResults' VA-R03 cross-call same-turn match, which compares
 // provider_turn_sha256 only within the provider's own wire events -- not
 // against apiObservations' provider_turn_sha256, which the backend API hashes
 // from a different raw input and is never byte-comparable to the provider's
 // connection-scoped turn digest.
-const DEDUPE_SENSITIVE_STAGES = [
+const PROVIDER_CALL_STAGES = new Set([
+  "argument_delta",
   "arguments_complete",
-  "tool_dispatched",
+  "tool_result_sent",
+]);
+const DEDUPE_SENSITIVE_PROVIDER_STAGES = [
+  "arguments_complete",
   "tool_result_sent",
 ];
 
@@ -54,19 +80,37 @@ function isSuccessfulDispatchObservation(obs) {
   );
 }
 
-// Strict equality on every field: a dispatch observation only proves THIS
-// call was formally sent when it names the same case, call, connection
-// generation AND tool. Treating an undefined field on either side as a
-// wildcard would let an API observation for a different generation or tool
-// silently satisfy the binding.
-function matchesCallGroup(obs, { caseId, callId, generation, toolName }) {
+// Strict equality on every field: an apiObservations tool_execution record
+// only proves THIS call was formally dispatched when it names the same case,
+// call AND tool. Treating an undefined field on either side as a wildcard
+// would let an API observation for a different tool silently satisfy the
+// binding.
+function matchesApiObservation(obs, { caseId, callId, toolName }) {
   return (
     obs &&
     obs.kind === "tool_execution" &&
     obs.case_id === caseId &&
     obs.call_id_sha256 === callId &&
-    obs.generation === generation &&
     obs.tool_name === toolName
+  );
+}
+
+function sameOptionalGeneration(a, b) {
+  if (a === undefined && b === undefined) return true;
+  return typeof a === "number" && typeof b === "number" && a === b;
+}
+
+// live-observation-bridge.mjs's onApiRequest/onApiObservation only ever stamp
+// `correlation_sha256` and `generation` on tool_dispatched/api_response_received
+// -- never call_id_sha256. A bridge marker is bound to the call ONLY when its
+// correlation_sha256 equals the apiObservations entry's own call_id_sha256
+// (the authoritative identity) and its generation matches that entry's
+// generation.
+function matchesBridgeMarker(event, eventType, { callId, generation }) {
+  return (
+    event.event_type === eventType &&
+    event.correlation_sha256 === callId &&
+    sameOptionalGeneration(event.generation, generation)
   );
 }
 
@@ -88,19 +132,14 @@ function evaluateArgumentDispatchBinding(
 
   const byCall = new Map();
   caseEvents.forEach((event, index) => {
-    if (
-      event.event_type !== "argument_delta" &&
-      event.event_type !== "arguments_complete" &&
-      event.event_type !== "tool_dispatched" &&
-      event.event_type !== "tool_result_sent"
-    ) {
-      return;
-    }
+    if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
     if (!isCallDigest(event.call_id_sha256)) return;
     const bucket = byCall.get(event.call_id_sha256) ?? [];
     bucket.push({ event, index });
     byCall.set(event.call_id_sha256, bucket);
   });
+
+  const indexedEvents = caseEvents.map((event, index) => ({ event, index }));
 
   const anyCorrelatedEvidence = byCall.size > 0;
   let sawOrderViolation = false;
@@ -116,7 +155,7 @@ function evaluateArgumentDispatchBinding(
         (stageCounts.get(event.event_type) ?? 0) + 1,
       );
     }
-    const hasDuplicateStage = DEDUPE_SENSITIVE_STAGES.some(
+    const hasDuplicateStage = DEDUPE_SENSITIVE_PROVIDER_STAGES.some(
       (stage) => (stageCounts.get(stage) ?? 0) > 1,
     );
 
@@ -124,9 +163,6 @@ function evaluateArgumentDispatchBinding(
       rows
         .map(({ event }) => event.connection_sha256)
         .filter((v) => v !== undefined),
-    );
-    const generations = new Set(
-      rows.map(({ event }) => event.generation).filter((v) => v !== undefined),
     );
     const toolNames = new Set(
       rows.map(({ event }) => event.tool_name).filter((v) => v !== undefined),
@@ -137,24 +173,18 @@ function evaluateArgumentDispatchBinding(
         .filter((v) => v !== undefined),
     );
     const inconsistentContext =
-      connectionIds.size > 1 ||
-      generations.size > 1 ||
-      toolNames.size > 1 ||
-      turnIds.size > 1;
+      connectionIds.size > 1 || toolNames.size > 1 || turnIds.size > 1;
 
     if (hasDuplicateStage || inconsistentContext) {
       sawContamination = true;
       continue;
     }
 
-    // Stripping connection/generation/tool/turn down to nothing but the
-    // shared call digest is not honest correlation -- it stays unverified
-    // rather than passing on bare call-identity alone.
+    // Stripping connection/tool/turn down to nothing but the shared call
+    // digest is not honest correlation -- it stays unverified rather than
+    // passing on bare call-identity alone.
     const missingRequiredContext =
-      connectionIds.size === 0 ||
-      generations.size === 0 ||
-      toolNames.size === 0 ||
-      turnIds.size === 0;
+      connectionIds.size === 0 || toolNames.size === 0 || turnIds.size === 0;
     if (missingRequiredContext) continue;
 
     const deltaIndexes = rows
@@ -163,46 +193,38 @@ function evaluateArgumentDispatchBinding(
     const completeRow = rows.find(
       ({ event }) => event.event_type === "arguments_complete",
     );
-    const dispatchRow = rows.find(
-      ({ event }) => event.event_type === "tool_dispatched",
-    );
     const resultRow = rows.find(
       ({ event }) => event.event_type === "tool_result_sent",
     );
 
-    if (
-      deltaIndexes.length === 0 ||
-      !completeRow ||
-      !dispatchRow ||
-      !resultRow
-    ) {
-      continue;
-    }
-
     // Every delta chunk must precede arguments_complete, not just the
-    // earliest one -- a delta that arrives again after dispatch is a
-    // witnessed re-ordering, not harmless streaming noise.
-    const orderedOk =
-      deltaIndexes.every((index) => index < completeRow.index) &&
-      completeRow.index < dispatchRow.index &&
-      dispatchRow.index < resultRow.index;
-
-    if (!orderedOk) {
+    // earliest one -- a delta that arrives again later is a witnessed
+    // re-ordering, not harmless streaming noise. Checked as soon as
+    // arguments_complete is known, independent of whether the dispatch/
+    // response/result stages ever arrive.
+    if (
+      completeRow &&
+      deltaIndexes.some((index) => index >= completeRow.index)
+    ) {
       sawOrderViolation = true;
       continue;
     }
 
-    const [generation] = generations;
     const [toolName] = toolNames;
-    const matched = apiObservations.filter((obs) =>
-      matchesCallGroup(obs, { caseId, callId, generation, toolName }),
+
+    // Bind to the authoritative apiObservations record first, independent of
+    // whether this call's provider-side timeline is otherwise complete, so a
+    // witnessed dispatch failure/duplicate is never masked by a missing
+    // tool_result_sent.
+    const matchedApi = apiObservations.filter((obs) =>
+      matchesApiObservation(obs, { caseId, callId, toolName }),
     );
-    const successfulMatched = matched.filter(isSuccessfulDispatchObservation);
-    const failedMatched = matched.filter(
+    const successfulApi = matchedApi.filter(isSuccessfulDispatchObservation);
+    const failedApi = matchedApi.filter(
       (obs) => !isSuccessfulDispatchObservation(obs),
     );
 
-    if (failedMatched.length > 0 || successfulMatched.length > 1) {
+    if (failedApi.length > 0 || successfulApi.length > 1) {
       // A failed/rejected dispatch for this exact call contradicts a
       // timeline that claims tool_result_sent, and a duplicated successful
       // dispatch for one call is itself a witnessed violation -- neither may
@@ -210,20 +232,67 @@ function evaluateArgumentDispatchBinding(
       sawApiDispatchViolation = true;
       continue;
     }
-    if (successfulMatched.length === 1) {
-      validPassGroup = true;
+    if (successfulApi.length !== 1) {
+      // Zero matches: no bound API dispatch evidence for this call yet. Not
+      // a witnessed violation by itself -- falls through to not_run unless
+      // another group in this case supplies one.
+      continue;
     }
-    // Zero matches: no bound API dispatch evidence for this call yet. Not a
-    // witnessed violation by itself -- falls through to not_run unless
-    // another group in this case supplies one.
+    const obs = successfulApi[0];
+
+    // Bind the bridge's own tool_dispatched/api_response_received timeline
+    // markers to this exact apiObservations entry via correlation_sha256 +
+    // generation (see matchesBridgeMarker). Duplicated markers for the same
+    // call are themselves a witnessed violation; zero of either just means
+    // the formal dispatch is bound but not yet witnessed on the timeline.
+    const dispatchMatches = indexedEvents.filter(({ event }) =>
+      matchesBridgeMarker(event, "tool_dispatched", {
+        callId,
+        generation: obs.generation,
+      }),
+    );
+    const responseMatches = indexedEvents.filter(({ event }) =>
+      matchesBridgeMarker(event, "api_response_received", {
+        callId,
+        generation: obs.generation,
+      }),
+    );
+
+    if (dispatchMatches.length > 1 || responseMatches.length > 1) {
+      sawApiDispatchViolation = true;
+      continue;
+    }
+    if (dispatchMatches.length === 0 || responseMatches.length === 0) {
+      continue;
+    }
+    const dispatchRow = dispatchMatches[0];
+    const responseRow = responseMatches[0];
+
+    if (!completeRow || !resultRow) {
+      // Dispatch is bound and witnessed, but the provider side of this call
+      // is not yet fully bracketed -- stays unverified for now.
+      continue;
+    }
+
+    const orderedOk =
+      completeRow.index < dispatchRow.index &&
+      dispatchRow.index < responseRow.index &&
+      responseRow.index < resultRow.index;
+
+    if (!orderedOk) {
+      sawOrderViolation = true;
+      continue;
+    }
+
+    validPassGroup = true;
   }
 
   if (sawContamination || sawOrderViolation || sawApiDispatchViolation) {
     const reason = sawContamination
-      ? "cross_connection_generation_or_tool_call_identity_conflict"
+      ? "cross_connection_or_tool_call_identity_conflict"
       : sawOrderViolation
         ? "tool_dispatched_before_arguments_complete_or_result_before_dispatch"
-        : "api_dispatch_observation_failed_or_duplicated_for_call";
+        : "api_dispatch_observation_failed_duplicated_or_unbound_for_call";
     return verdict("fail", reason, [
       { name: "same_call_identity_across_stages", passed: !sawContamination },
       { name: "correct_dispatch_order", passed: !sawOrderViolation },
@@ -240,10 +309,11 @@ function evaluateArgumentDispatchBinding(
       "verified_single_call_argument_delta_gate_before_dispatch_and_result",
       [
         { name: "same_call_identity_across_stages", passed: true },
-        { name: "consistent_connection_generation_and_tool", passed: true },
+        { name: "consistent_connection_and_tool", passed: true },
         { name: "argument_delta_precedes_complete", passed: true },
         { name: "arguments_complete_precedes_dispatch", passed: true },
-        { name: "tool_dispatched_precedes_result", passed: true },
+        { name: "tool_dispatched_precedes_api_response", passed: true },
+        { name: "api_response_precedes_result", passed: true },
         {
           name: "bound_successful_api_dispatch_observation",
           passed: true,
