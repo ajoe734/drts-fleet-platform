@@ -178,24 +178,65 @@ function scopeIdentity(candidateSha, profile, scopeSha256) {
 // `verifyBundleArtifacts` uses to size its `verifiedArtifactCount` (every
 // distinct `{ uri, sha256 }` controlled-artifact reference reachable from
 // `run`/`cases`). This performs no I/O and checks no bytes -- it is not a
-// second verifier, only a structural recount -- but it closes the specific
-// gap where a caller could attach any self-declared positive integer as
-// `verifiedArtifactCount` with no tie at all to the bundle it claims to
-// describe. A caller that never actually resolved and hashed the referenced
-// bytes still cannot be told apart from one that did; this only rejects a
-// claim that is not even internally consistent with its own bundle.
-function countArtifactReferences(bundle) {
-  const seen = new Set();
+// second verifier, only a structural recount.
+//
+// IMPORTANT, DOCUMENTED LIMITATION (tracked against this milestone's review
+// history): every field this walk -- or `verifyBundleArtifacts`'s own
+// return value -- produces is a pure function of the bundle's own public
+// JSON (which already carries each artifact's declared `sha256`). Binding a
+// caller's `artifactVerification` claim to this walk's exact output (see
+// `recordAttempt` below) can therefore only catch a claim that is
+// internally inconsistent with the bundle it describes (wrong count, wrong
+// reference identity, mismatched summary hashes); it cannot, and
+// structurally never can, prove that the caller actually resolved and
+// hashed the referenced bytes rather than recomputing these same public
+// fields. Reconcile.mjs is deliberately I/O-free and reuses
+// `evidence/validate.mjs`/`evidence/store.mjs` rather than re-implementing
+// a byte verifier, so closing that residual gap requires a trusted,
+// out-of-band caller discipline (always pass through the literal return of
+// `verifyBundleArtifacts`, never a hand-assembled lookalike), not more
+// structural recomputation here.
+function collectArtifactReferences(bundle) {
+  const seen = new Map();
   function collect(value) {
     if (value === null || typeof value !== "object") return;
     if (Object.hasOwn(value, "uri")) {
-      seen.add(value.sha256);
+      seen.set(value.sha256, value.uri);
       return;
     }
     for (const child of Object.values(value)) collect(child);
   }
   collect({ run: bundle.run, cases: bundle.cases });
-  return seen.size;
+  return seen;
+}
+
+function countArtifactReferences(bundle) {
+  return collectArtifactReferences(bundle).size;
+}
+
+// Binds a claimed `verifiedReferences` list to the bundle's own exact set of
+// controlled-artifact references (by `sha256`+`uri` identity, not just
+// cardinality). This closes the narrower gap where a claim could carry the
+// right count but a different, substituted set of references than the
+// bundle it is attached to.
+function sameArtifactReferenceSet(declared, bundle) {
+  if (!Array.isArray(declared)) return false;
+  const actual = collectArtifactReferences(bundle);
+  if (declared.length !== actual.size) return false;
+  const seen = new Set();
+  for (const reference of declared) {
+    if (
+      !plainObject(reference) ||
+      typeof reference.sha256 !== "string" ||
+      typeof reference.uri !== "string" ||
+      actual.get(reference.sha256) !== reference.uri ||
+      seen.has(reference.sha256)
+    ) {
+      return false;
+    }
+    seen.add(reference.sha256);
+  }
+  return true;
 }
 
 function groupCounts(cases) {
@@ -249,12 +290,20 @@ function sameApprovalTiers(declared, canonical) {
 // denominator, e.g. by passing `{...loadCaseMap(), cases: cases.slice(0, 1)}`
 // through unchecked. The case map's own declared `coverage` is cross-checked
 // against its actual `cases` array first (catching any caller that forgets
-// to recompute it), and when the case map claims to come from the canonical
-// 86-case fixture (it carries a `fixture.sha256`), it is additionally
-// cross-checked against the real `loadCaseMap()` output so a caller cannot
-// claim the canonical fixture while actually supplying fewer or different
-// cases.
-function validateCaseMapDenominator(caseMap) {
+// to recompute it).
+//
+// Dropping `fixture` entirely must never be an escape hatch from that
+// cross-check: the formal, public `reconcileMilestoneEvidence` entry point
+// below always passes `requireCanonicalFixture: true`, which rejects any
+// case map that does not carry (and match) the real canonical
+// `loadCaseMap()` fixture -- a caller cannot substitute an arbitrary
+// self-made map, canonical-derived or not, for the real 86-case milestone
+// denominator. Only the separate, test-only
+// `reconcileMilestoneEvidenceForTesting` entry point (never used by the
+// formal path) passes `requireCanonicalFixture: false`, so unit tests can
+// exercise non-denominator behavior against small synthetic case maps
+// without ever letting that lenient branch be mistaken for a formal report.
+function validateCaseMapDenominator(caseMap, requireCanonicalFixture) {
   check(
     plainObject(caseMap.coverage) &&
       Number.isInteger(caseMap.coverage.total_cases) &&
@@ -267,7 +316,14 @@ function validateCaseMapDenominator(caseMap) {
     "caseMap.coverage",
     "case_map_coverage_mismatch",
   );
-  if (caseMap.fixture === undefined) return;
+  if (caseMap.fixture === undefined) {
+    check(
+      !requireCanonicalFixture,
+      "caseMap.fixture",
+      "missing_case_map_fixture",
+    );
+    return;
+  }
   check(
     plainObject(caseMap.fixture) &&
       typeof caseMap.fixture.sha256 === "string",
@@ -346,9 +402,15 @@ function recordAttempt(attempt, path, state) {
   // bytes; `artifactVerification` below is how a caller that separately ran
   // `evidence/store.mjs`'s `verifyBundleArtifacts` can hand over that real
   // result. It is bound to this exact bundle's own `validateBundle` summary
-  // (same run/scope/plan hashes and live-pass count) instead of being an
-  // arbitrary caller-settable boolean; its absence is treated as unverified
-  // rather than as a pass.
+  // (same run/scope/plan hashes and live-pass count) and to the bundle's
+  // own exact set of controlled-artifact references (not just their count,
+  // which could otherwise be satisfied by a different, substituted set of
+  // the same size) instead of being an arbitrary caller-settable boolean;
+  // its absence is treated as unverified rather than as a pass. As
+  // documented on `collectArtifactReferences` above, this binding still
+  // cannot prove the caller actually performed the byte-level verification
+  // `verifyBundleArtifacts` does -- that is an out-of-band caller-discipline
+  // requirement this pure, I/O-free function cannot enforce by itself.
   const summary = validateBundle(bundle, pins);
   check(
     artifactVerification === undefined ||
@@ -356,6 +418,10 @@ function recordAttempt(attempt, path, state) {
         Number.isInteger(artifactVerification.verifiedArtifactCount) &&
         artifactVerification.verifiedArtifactCount ===
           countArtifactReferences(bundle) &&
+        sameArtifactReferenceSet(
+          artifactVerification.verifiedReferences,
+          bundle,
+        ) &&
         artifactVerification.runSha256 === summary.runSha256 &&
         artifactVerification.scopeSha256 === summary.scopeSha256 &&
         artifactVerification.planSha256 === summary.planSha256 &&
@@ -403,11 +469,25 @@ function recordAttempt(attempt, path, state) {
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const formalStatus = deriveFormalStatus(record, requiresD2Report);
     const gaps = [];
+    // A later pass can only ever be a credible *retest of a remediation*
+    // (see `withRetestVerification` below) when this failure itself carried
+    // a verifiable remediation claim at the time it was recorded. A failure
+    // that never named a real owner/fix task/retest scope has nothing for
+    // any later attempt to be a retest *of*; `hasValidRemediation` records
+    // that fact once, here, so it cannot be bypassed by an unrelated later
+    // pass that merely happens to share the case and profile.
+    let hasValidRemediation = null;
     if (record.status === "fail" || record.status === "blocked") {
       if (correlationGaps(record).length > 0) {
         gaps.push("missing_deidentified_correlation");
       }
-      gaps.push(...remediationGaps(remediation?.[caseId], caseId, state));
+      const remediationIssues = remediationGaps(
+        remediation?.[caseId],
+        caseId,
+        state,
+      );
+      gaps.push(...remediationIssues);
+      hasValidRemediation = remediationIssues.length === 0;
     }
 
     pendingEntries.push({
@@ -427,6 +507,7 @@ function recordAttempt(attempt, path, state) {
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
         artifactsVerified,
+        hasValidRemediation,
         gaps: [...new Set(gaps)],
         bundleSummary: {
           evidenceClass: summary.evidenceClass,
@@ -462,17 +543,28 @@ function recordAttempt(attempt, path, state) {
 // first pass. This keeps "no evidence yet" and "retested and actually
 // passed" distinguishable instead of collapsing both into an empty gap list
 // as soon as a remediation record, or any unrelated later pass, is attached.
+//
+// Crucially, a later pass is only ever a credible *retest of this specific
+// failure's remediation* when the failure itself actually carried a
+// verifiable remediation claim (`entry.hasValidRemediation`, set once in
+// `recordAttempt` from the same-case/same-profile/known-owner checks in
+// `remediationGaps`). A failure that never named a real fix task, owner or
+// retest scope has no remediation for any later attempt to be a retest of;
+// an unrelated later pass under the same case/profile must not be credited
+// as if it resolved a failure nobody ever claimed to have fixed.
 function withRetestVerification(history, requiresD2Report) {
   return history.map((entry, index) => {
     if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
       return entry;
     }
-    const laterPass = history.slice(index + 1).some(
-      (later) =>
-        later.formalStatus === "passed" &&
-        later.profile === entry.profile &&
-        (!requiresD2Report || later.artifactsVerified === true),
-    );
+    const laterPass =
+      entry.hasValidRemediation === true &&
+      history.slice(index + 1).some(
+        (later) =>
+          later.formalStatus === "passed" &&
+          later.profile === entry.profile &&
+          (!requiresD2Report || later.artifactsVerified === true),
+      );
     if (laterPass) return entry;
     return {
       ...entry,
@@ -644,8 +736,31 @@ function scopeReports(cases) {
  * canonical case-map fixture (via `loadCaseMap()`, for denominator
  * cross-checking), and performs no scheduling, self assignment or self
  * approval.
+ *
+ * This is the only entry point a formal report may use. `caseMap` must
+ * always be (or exactly match) the real canonical 86-case fixture from
+ * `loadCaseMap()`; dropping `fixture` or supplying any other self-made map
+ * is always rejected, never silently accepted as a narrower denominator.
  */
 export function reconcileMilestoneEvidence(caseMap, attempts) {
+  return reconcile(caseMap, attempts, true);
+}
+
+/**
+ * Test-only variant of `reconcileMilestoneEvidence` that skips the
+ * canonical-fixture requirement (a case map still has its own aggregate
+ * `coverage` self-consistency checked, and any `fixture` it does supply is
+ * still cross-checked against `loadCaseMap()`). This exists solely so unit
+ * tests can exercise non-denominator reconciliation behavior -- outcome
+ * mapping, per-scope grouping, remediation/retest verification, artifact
+ * binding -- against small synthetic case maps. No formal-report call site
+ * may use this function; only `reconcileMilestoneEvidence` above may.
+ */
+export function reconcileMilestoneEvidenceForTesting(caseMap, attempts) {
+  return reconcile(caseMap, attempts, false);
+}
+
+function reconcile(caseMap, attempts, requireCanonicalFixture) {
   check(
     plainObject(caseMap) &&
       Array.isArray(caseMap.cases) &&
@@ -654,7 +769,7 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
     "invalid_case_map",
   );
   check(Array.isArray(attempts), "attempts", "invalid_attempts_list");
-  validateCaseMapDenominator(caseMap);
+  validateCaseMapDenominator(caseMap, requireCanonicalFixture);
 
   const state = {
     caseEntries: new Map(caseMap.cases.map((entry) => [entry.case_id, entry])),
