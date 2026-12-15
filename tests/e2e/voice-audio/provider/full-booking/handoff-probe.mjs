@@ -51,6 +51,10 @@ test("the Nest 500 response is unmodified and only known handoff symbols leave t
   req.body.toolCall.name = "list_bookings";
   target.catch(exception, host);
   assert.equal(results[0].status, 500);
+  for (const { body } of results) {
+    assert.match(body.error.trace_id, /^[a-f0-9-]{36}$/);
+    delete body.error.trace_id;
+  }
   assert.deepEqual(results[1], results[0]);
   assert.deepEqual(results[2], results[0]);
   assert.deepEqual(JSON.parse(formatSafeStructuredLog(observations)), [
