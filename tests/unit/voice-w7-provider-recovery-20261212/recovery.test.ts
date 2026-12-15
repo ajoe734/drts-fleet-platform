@@ -3746,13 +3746,32 @@ it.each([false, true, "lookup", "edited"] as const)(
   },
 );
 
-it.each([false, true])(
+it.each([false, true, "pending"] as const)(
   "VA-R06 K keeps a non-replacing receipt queued until direct cancellation (cancel=%s)",
   async (cancel) => {
     const { f, h, wire, confirm, handoffRef, operationRef } =
       await queuedCallback("connecting", { replace: false });
+    if (cancel === "pending") {
+      // The API committed. Suppress the result at the HTTP boundary until
+      // the worker looks up the operation, as for an interrupted decision.
+      const execute = f.store.execute!;
+      f.store.execute = async (request) => {
+        const result = await execute(request);
+        if (request.toolCall.name !== "respond_to_confirmation") return result;
+        return {
+          tool: result.tool,
+          correlation_ref: result.correlation_ref,
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+          data: { status: "unknown" },
+        };
+      };
+    }
     const callbackRef = await confirm();
-    expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
+    expect(wire.outputs().at(-1)).toEqual([
+      "confirm",
+      cancel === "pending" ? "pending" : "ok",
+    ]);
     expect(f.session.conversation_mode).toBe("handoff_wait");
     expect(f.store.writes).toHaveLength(1);
     if (cancel) {
