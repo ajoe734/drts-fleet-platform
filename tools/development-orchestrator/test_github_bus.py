@@ -215,6 +215,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                     # Failure is not cached as success; ordinary next call retries.
                     self.failure = None
                     self.observation = {
+                        "url": self.task["pr_url"],
                         "state": "OPEN", "isDraft": True,
                         "headRefOid": self.task["candidate_sha"],
                         "headRefName": self.task["candidate_branch"],
@@ -2308,6 +2309,33 @@ class GitHubBusCommandTests(unittest.TestCase):
             with self.assertRaises(github_bus.GitHubBusError):
                 github_bus.candidate_pr_observation("ajoe734/pantheon", 1)
 
+    def test_candidate_pr_observation_rejects_a_missing_or_invalid_url(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): a `url` that is missing,
+        blank/whitespace-only, or the wrong JSON type (e.g. a list) used to
+        collapse through `str(... or "").strip()` into an empty string, and
+        the mismatch check below only fired when `url` was truthy -- so an
+        invalid url silently skipped the check instead of being isolated
+        exactly like a url naming the wrong PR. A single `pr view` call
+        whose every other field (`headRefOid`/`headRefName`/`state`/
+        `isDraft`) still reported an apparently-correct, unbound candidate
+        then let `upsert_review_pr` send `pr edit`/`--add-reviewer`/
+        `pr ready`/`pr merge` for a PR this function never actually
+        confirmed the identity of."""
+        base = {
+            "state": "OPEN",
+            "headRefName": "codex/fail-001",
+            "headRefOid": "a" * 40,
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+            "statusCheckRollup": [],
+        }
+        for bad_url in (None, "", "   ", [], ["https://github.com/ajoe734/pantheon/pull/1"]):
+            with self.subTest(bad_url=bad_url):
+                observation = dict(base, url=bad_url)
+                with mock.patch.object(github_bus, "gh_json", return_value=observation):
+                    with self.assertRaises(github_bus.GitHubBusError):
+                        github_bus.candidate_pr_observation("ajoe734/pantheon", 1)
+
     def test_auto_merge_write_offline_is_not_swallowed(self) -> None:
         """DEV-FIX-1992273A4B060926 F2: an offline failure while requesting
         the merge itself must still reach the caller's backoff, not be
@@ -3247,6 +3275,34 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertNotIn("example.com", failed_logs[0].args[1]["message"])
         self.assertIn("github_http_404", failed_logs[0].args[1]["message"])
 
+    def test_sync_outbound_review_pr_failure_marks_task_unverified(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1: a `pr ready` write that fails inside
+        `upsert_review_pr` (e.g. rejected with HTTP 422 while genuinely
+        still a draft) must mark that task in `unverified_candidates` so the
+        same cycle's later `request_candidate_auto_merge` pass never treats
+        this round's possibly-stale board fields as a freshly-confirmed
+        green light to merge. A second, unrelated candidate whose own
+        `upsert_review_pr` call succeeds must not be marked."""
+        failing = {"id": "FAIL-001", "status": "review", "candidate_sha": "a" * 40}
+        ok = {"id": "OK-002", "status": "integrating", "candidate_sha": "b" * 40}
+        status = {"tasks": [failing, ok], "blockers": []}
+
+        def upsert_side_effect(_config, _bus_state, _status, _repo, task):
+            if task["id"] == "FAIL-001":
+                raise github_bus.GitHubBusError("gh: Unprocessable Entity (HTTP 422)")
+            return False
+
+        unverified: set[str] = set()
+        with (
+            mock.patch.object(github_bus, "upsert_review_pr", side_effect=upsert_side_effect),
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            github_bus.sync_outbound(
+                self.config, {"tasks": {}}, status, {}, "ajoe734/pantheon",
+                unverified_candidates=unverified,
+            )
+        self.assertEqual(unverified, {"FAIL-001"})
+
     def test_candidate_read_error_diagnostics_are_deidentified(self) -> None:
         """DEV-FIX-1992273A4B060926 F3: the classification never carries the
         raw `gh` text, which can embed account/email detail picked up from a
@@ -3793,6 +3849,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.view_scripts: dict[int, list[Any]] = {}
         self.list_scripts: dict[str, list[Any]] = {}
         self.review_scripts: dict[int, list[Any]] = {}
+        self.ready_scripts: dict[int, list[Any]] = {}
         self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
         self.enterContext(mock.patch.object(github_bus, "upsert_review_pr", return_value=False))
         self.enterContext(
@@ -3857,6 +3914,10 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self._assert_exhausted(self.review_scripts, number, "`gh .../reviews` for #")
         self.review_scripts[number] = list(payloads)
 
+    def queue_ready(self, number: int, *payloads: Any) -> None:
+        self._assert_exhausted(self.ready_scripts, number, "`gh pr ready` for #")
+        self.ready_scripts[number] = list(payloads)
+
     def _respond(self, args: list[str], payload: Any) -> subprocess.CompletedProcess[str]:
         if isinstance(payload, BaseException):
             raise payload
@@ -3884,6 +3945,17 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         if args[0] == "pr" and args[1] == "merge":
             self.merge_calls.append(list(args))
             return self._respond(args, None)
+        if args[0] == "pr" and args[1] == "ready":
+            number = int(args[2])
+            script = self.ready_scripts.get(number)
+            if not script:
+                # Unscripted `pr ready` calls default to success, so tests
+                # that never exercise the draft->ready transition (almost
+                # every test in this class keeps `isDraft: False` from the
+                # observation helper) never need to queue a response.
+                return self._respond(args, None)
+            payload = script.pop(0)
+            return self._respond(args, payload)
         if args[0] == "api" and "/reviews" in args[1]:
             number = int(args[1].split("pulls/", 1)[1].split("/", 1)[0])
             script = self.review_scripts.get(number)
@@ -4092,6 +4164,67 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.queue_view(602, obs2, obs2)
         self.assertTrue(self.sync())
         self.assertEqual(self.merge_calls, [merge602, merge601])
+
+    def test_real_ready_write_failure_this_round_is_not_overridden_by_a_later_read(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1: this round's real `upsert_review_pr`
+        observes the bound PR still a draft and sends `pr ready`, which
+        GitHub rejects (HTTP 422). The two reconciliation passes that run
+        later in the same cycle each take their own fresh `pr view` read,
+        which (as GitHub can genuinely disagree with a write that just
+        failed) reports `isDraft: False` -- that later read must not be
+        trusted as proof the failed write no longer matters. Only once a
+        later round's own `upsert_review_pr` call observes `isDraft: False`
+        with no failed write of its own does the candidate merge."""
+        self.enterContext(
+            mock.patch.object(github_bus, "upsert_review_pr", side_effect=self._REAL_UPSERT_REVIEW_PR)
+        )
+        pr1 = f"https://github.com/{self.REPO}/pull/1"
+        t1 = {
+            "id": "READY-WRITE-FAILS", "title": "t", "phase": "test", "summary_zh": "t",
+            "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+            "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+            "candidate_generation": "gen-1",
+            "candidate_sha": self.SHA1, "candidate_branch": "claude/t1",
+            "reviewed_sha": self.SHA1, "pr_url": pr1,
+        }
+        self.write_tasks([t1])
+
+        def obs(draft: bool) -> dict[str, Any]:
+            observation = self.observation(url=pr1, branch="claude/t1", head=self.SHA1, ci="success")
+            observation["isDraft"] = draft
+            return observation
+
+        merge1 = ["pr", "merge", "1", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: outbound's own view sees the PR still a draft and tries
+        # `pr ready`, which GitHub rejects. The two reconciliation passes
+        # each re-read it afterward as no longer a draft (3 `pr view` calls
+        # total) -- auto-merge never reaches its own read because the
+        # failed `pr ready` already marked this candidate unverified.
+        self.queue_view(1, obs(True), obs(False), obs(False))
+        self.queue_ready(1, subprocess.CompletedProcess(
+            ["gh", "pr", "ready", "1", "--repo", self.REPO], 1, "",
+            "gh: Unprocessable Entity (HTTP 422)",
+        ))
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("READY-WRITE-FAILS")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [])
+        failed_logs = [row for row in self.read_logs() if row["type"] == "github_review_pr_failed"]
+        self.assertEqual([row["task_id"] for row in failed_logs], ["READY-WRITE-FAILS"])
+        auto_merge_logs = [
+            row for row in self.read_logs()
+            if row["task_id"] == "READY-WRITE-FAILS" and str(row["type"]).startswith("candidate_auto_merge")
+        ]
+        self.assertEqual(auto_merge_logs, [], "an unverified candidate must not reach the auto-merge stage at all")
+
+        # Round 2: the PR is genuinely no longer a draft and outbound's own
+        # observation confirms it without any failed write of its own, so
+        # the candidate is no longer unverified and now merges (outbound +
+        # 2 reconciliation passes + auto-merge's own re-check = 4 reads).
+        self.queue_view(1, obs(False), obs(False), obs(False), obs(False))
+        self.assertTrue(self.sync())
+        self.assertEqual(self.merge_calls, [merge1])
 
     def test_review_fetch_malformed_shape_isolates_the_candidate_from_merge_and_recovers_next_round(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 regression: `gh` exits 0 for the
@@ -5378,7 +5511,8 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
     def observation(self):
         # The replacement aggregate job has no CheckRun yet. Its earlier jobs
         # have passed, while the canceled run's aggregate reported FAILURE.
-        return {"state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+        return {"url": "https://github.com/example/repo/pull/1916",
+                "state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
                 "statusCheckRollup": [self.check(1, "Smoke acceptance", conclusion="FAILURE"),
                                       self.check(2, "Change scope")],
                 "workflowRuns": [self.run_record(1, conclusion="cancelled"),
@@ -5553,7 +5687,7 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         self.assertEqual(result["workflowRuns"], runs)
         self.assertEqual(gh.call_count, 2)
         self.assertEqual(gh.call_args.args[0], ["api", f"repos/example/repo/actions/runs?head_sha={self.HEAD}&per_page=100", "--paginate", "--slurp"])
-        with mock.patch.object(github_bus, "gh_json", return_value={"state": "OPEN", "statusCheckRollup": [{"name": "external", "detailsUrl": "https://ci.example.invalid/1"}]}) as gh:
+        with mock.patch.object(github_bus, "gh_json", return_value={"url": "https://github.com/example/repo/pull/1916", "state": "OPEN", "statusCheckRollup": [{"name": "external", "detailsUrl": "https://ci.example.invalid/1"}]}) as gh:
             github_bus.candidate_pr_observation("example/repo", 1916)
         self.assertEqual(gh.call_count, 1)
 
@@ -5568,6 +5702,7 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         SUCCESS. Normalizing the url on read keeps the lookup -- and the
         real failure it surfaces -- intact."""
         observation = {
+            "url": "https://github.com/example/repo/pull/1916",
             "state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
             "statusCheckRollup": [
                 self.check(1, "Smoke acceptance",
@@ -5595,6 +5730,7 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         at the read boundary isolates only this one candidate's read, with
         zero Actions queries -- not a false success."""
         observation = {
+            "url": "https://github.com/example/repo/pull/1916",
             "state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
             "statusCheckRollup": [
                 self.check(1, "ci-integ", conclusion="FAILURE",

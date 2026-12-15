@@ -1102,14 +1102,27 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     )
     if not isinstance(data, dict):
         raise GitHubBusError(f"GitHub did not return PR #{number} metadata")
-    url = str(data.get("url") or "").strip()
+    raw_url = data.get("url")
+    # A missing, blank, or wrongly-typed `url` (None, "", whitespace-only, or
+    # a list) previously collapsed through `str(... or "").strip()` into an
+    # empty string, and the mismatch check below only fired when `url` was
+    # truthy -- so an invalid url silently skipped the check entirely instead
+    # of being isolated like any other malformed response. That let every
+    # caller of this function (`upsert_review_pr`'s bound-PR, cache-hit, and
+    # cold-search branches) keep treating the rest of a single bad read as
+    # trustworthy and send `pr edit`/`--add-reviewer`/`pr ready`/`pr merge`
+    # for a PR this function never actually confirmed the identity of
+    # (DEV-FIX-1992273A4B060926 F1).
+    if not isinstance(raw_url, str):
+        raise GitHubBusError(f"GitHub did not return a url for PR #{number}")
+    url = raw_url.strip()
     # A present `url` that does not name the exact PR just requested is not
     # this PR's metadata at all -- e.g. a malformed/foreign response for
     # `pr view <number>` reporting some other PR's url. Trusting it let a
     # caller rewrite the task's bound `pr_url` to point at the wrong PR and
     # keep reading/merging that PR for every later round, since the board
     # cache has no other way to notice the switch (DEV-FIX-1992273A4B060926).
-    if url and url != f"https://github.com/{repo}/pull/{number}":
+    if url != f"https://github.com/{repo}/pull/{number}":
         raise GitHubBusError(f"GitHub returned PR #{number} metadata with a mismatched url")
     # Only the stripped `url` above was ever validated -- returning the raw,
     # un-normalized field left incidental whitespace (observed from GitHub on
@@ -3117,7 +3130,27 @@ def poll_pr_reviews(
     return changed
 
 
-def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], runtime_state: dict[str, Any], repo: str) -> bool:
+def sync_outbound(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    runtime_state: dict[str, Any],
+    repo: str,
+    *,
+    unverified_candidates: set[str] | None = None,
+) -> bool:
+    """`unverified_candidates`: see `reconcile_candidate_lifecycle`. A PR edit/
+    ready write that fails here (e.g. `pr ready` rejected with HTTP 422 while
+    genuinely still a draft) leaves no cache update behind, but the later
+    reconciliation/review/auto-merge passes this same cycle each take their
+    own fresh `candidate_pr_observation` read independently -- that read can
+    legitimately disagree with the failed write (GitHub lagging, a retry
+    racing this one, etc). Trusting that later read as proof the write's
+    failure no longer matters let a round whose own `pr ready` call this
+    task just failed still request `pr merge --auto --squash` for it
+    (DEV-FIX-1992273A4B060926 F1). Marking the task unverified instead defers
+    the merge decision to the next ordinary round, once a read is not
+    following this round's own failed write."""
     changed = False
     blocked_tasks = {task.get("id"): task for task in status.get("tasks", []) if task.get("status") == "blocked"}
     candidate_tasks = [
@@ -3136,6 +3169,8 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
             # candidate as reachable this round (DEV-FIX-1992273A4B060926).
             raise
         except GitHubBusError as exc:
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             write_activity_log(
                 config,
                 {
@@ -3368,7 +3403,10 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         # auto-merge pass below never acts on their possibly-stale board
         # fields as if they had just been reconfirmed (DEV-FIX-1992273A4B060926).
         unverified_candidates: set[str] = set()
-        changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
+        changed = sync_outbound(
+            config, bus_state, status, runtime_state, repo,
+            unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(
             config, bus_state, status, repo, runtime_state=runtime_state,
