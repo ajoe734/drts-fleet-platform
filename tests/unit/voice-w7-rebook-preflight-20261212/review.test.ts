@@ -897,3 +897,102 @@ describe("replacement capacity", () => {
     expect(h.create).not.toHaveBeenCalled();
   });
 });
+
+describe("replacement contact integrity", () => {
+  it("keeps the driver contact role without disclosing phone numbers on either proposal", async () => {
+    const h = fixture();
+    const req = h.order.bookingRequirements!;
+    req.driverContactRole = "booker";
+    req.bookerContact = { name: "代訂人", phone: "0922222222" };
+    const { oldRef, newRef } = await h.pair();
+    const created = await confirmPair(h, oldRef, newRef);
+    expect(created.passenger).toEqual(h.order.passenger);
+    expect(created.bookingRequirements).toMatchObject({
+      driverContactRole: "booker",
+      bookerContact: req.bookerContact,
+      passengerContact: req.passengerContact,
+    });
+    for (const p of h.proposals.values()) {
+      expect(p.authoritativeReadback).toContain("聯絡代訂人");
+      for (const phone of [
+        req.bookerContact.phone,
+        req.passengerContact.phone,
+        h.caller.phone,
+      ]) {
+        expect(JSON.stringify(p)).not.toContain(phone);
+        expect(JSON.stringify(h.events)).not.toContain(phone);
+      }
+    }
+  });
+
+  it.each(["passenger", "booker", "role", "caller"])(
+    "preserves the original on %s drift at cancellation",
+    async (change) => {
+      const h = fixture();
+      const { oldRef } = await h.pair();
+      await h.arm(oldRef);
+      const req = structuredClone(h.order.bookingRequirements!);
+      if (change === "caller") h.caller.phone = "0900000001";
+      else if (change === "passenger")
+        h.locked.override = {
+          passenger: { ...h.order.passenger, phone: "0988888888" },
+        };
+      else {
+        if (change === "booker") req.bookerContact.phone = "0988888888";
+        if (change === "role") req.driverContactRole = "booker";
+        h.locked.override = { bookingRequirements: req };
+      }
+      expect(
+        (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).outcome,
+      ).toBe("rejected");
+      expect(h.order.status).toBe("created");
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "conflict",
+    "missing role",
+    "missing passenger",
+    "missing booker",
+    "no snapshot",
+  ])("requires verifiable original contacts (%s)", async (mode) => {
+    const h = fixture();
+    if (mode === "conflict") h.order.passenger.phone = "0988888888";
+    if (mode === "missing role")
+      Reflect.deleteProperty(h.order.bookingRequirements!, "driverContactRole");
+    if (mode === "missing passenger")
+      Reflect.deleteProperty(h.order, "passenger");
+    if (mode === "missing booker")
+      h.order.bookingRequirements!.bookerContact.phone = " ";
+    if (mode === "no snapshot") h.order.bookingRequirements = undefined;
+    const change = await h.change({ timing: { mode: "on_demand" } });
+    const preview = await h.preview(change.data.task_ref);
+    expect(preview.outcome).toBe("unavailable");
+    expect(preview.error_message).toContain("人工");
+    expect(
+      (await h.cancellation(change.data.task_ref)).data.proposal_ref,
+    ).toBeUndefined();
+    expect(h.order.status).toBe("created");
+  });
+
+  it.each(["caller", "passenger", "role"])(
+    "stops a new booking on %s drift after cancellation",
+    async (mode) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+      await h.arm(newRef);
+      if (mode === "caller") h.caller.phone = "0900000001";
+      if (mode === "passenger") h.order.passenger.phone = "0988888888";
+      if (mode === "role")
+        h.order.bookingRequirements!.driverContactRole = "booker";
+      expect(
+        (await gatewayConfirm(h, newRef, ["utt_call-session_3"])).data
+          .receipt_status,
+      ).toBe("failed");
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+});

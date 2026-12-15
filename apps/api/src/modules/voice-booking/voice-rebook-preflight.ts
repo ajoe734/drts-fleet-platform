@@ -5,7 +5,11 @@ import type {
   VoiceAgentToolCall,
   VoiceResolvedLocation,
 } from "@drts/contracts";
-import { voiceAbsoluteTimeSchema } from "@drts/contracts";
+import {
+  bookingRequirementsSchema,
+  voiceAbsoluteTimeSchema,
+} from "@drts/contracts";
+import { normalizePhoneForOwnershipMatch } from "../owned-mobility/owned-mobility.repository";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
   VoiceApplicationEventRecord,
@@ -145,7 +149,13 @@ export function matchesOriginalRoute(
   });
 }
 
-export function originalConditions(order: OwnedOrderRecord) {
+export function originalConditions(
+  order: OwnedOrderRecord & {
+    brandId?: string;
+    resourceScopeId?: string;
+    operatingUnitId?: string;
+  },
+) {
   return computePayloadHash({
     booking: order.orderId,
     version: order.aggregateVersion,
@@ -154,6 +164,15 @@ export function originalConditions(order: OwnedOrderRecord) {
     status: order.status,
     deadline: order.cancelableUntil,
     dispatch: order.dispatchSemantics,
+    scope: [
+      order.brandId,
+      order.resourceScopeId,
+      order.operatingUnitId,
+      order.tenantId,
+    ],
+    passenger: order.passenger,
+    bookedBy: order.bookedBy,
+    onsiteContact: order.onsiteContact,
     requirements: order.bookingRequirements,
     qualification: order.bookingQualification,
     timingMode: order.timingMode,
@@ -319,31 +338,46 @@ export async function beginPreflight(
   });
 }
 
-export type OriginalRebookContact = {
-  bookerContact: BookingRequirements["bookerContact"];
-  passengerContact: BookingRequirements["passengerContact"];
-  driverContactRole: BookingRequirements["driverContactRole"];
-};
+type BookingContacts = Pick<
+  BookingRequirements,
+  "bookerContact" | "passengerContact" | "driverContactRole"
+>;
+
+// A grant authorizes the action. Neither the caller's number nor a legacy
+// passenger-only record establishes who booked or whom the driver should call.
+export function rebookContacts(
+  order: OwnedOrderRecord,
+): BookingContacts | null {
+  const parsed = bookingRequirementsSchema.safeParse(order.bookingRequirements);
+  if (!parsed.success || !order.passenger?.phone?.trim()) return null;
+  const { bookerContact, passengerContact, driverContactRole } = parsed.data;
+  if (
+    !bookerContact.phone.trim() ||
+    !passengerContact.phone.trim() ||
+    normalizePhoneForOwnershipMatch(passengerContact.phone) !==
+      normalizePhoneForOwnershipMatch(order.passenger.phone) ||
+    passengerContact.name !== order.passenger.name
+  )
+    return null;
+  return { bookerContact, passengerContact, driverContactRole };
+}
 
 export function bookingCommand(
   payload: Record<string, unknown>,
   pickup: Record<string, unknown>,
   dropoff: Record<string, unknown>,
-  phone: string,
+  contact: string | BookingContacts,
   requestedAt: string,
 ): QualifyResolvedVoiceBookingCommand {
   const timing = payload.timing as Booking["timing"];
-  // A caller cannot change who the original order's passenger/booker is
-  // through a cross-product replacement without an explicit contact_ref
-  // request (rejected before this point, see `prepareReplacement`). The
-  // sealed `originalContact` -- captured once from the original order at
-  // preflight time, never re-derived from whichever phone this call
-  // happens to be on -- must survive both the preview and the later
-  // commit unchanged; only a genuinely new, contact-less booking falls
-  // back to the caller's own asserted phone.
-  const original = payload.originalContact as
-    | OriginalRebookContact
-    | undefined;
+  const contacts: BookingContacts =
+    typeof contact === "string"
+      ? {
+          bookerContact: { name: "Voice Caller", phone: contact },
+          passengerContact: { name: "Voice Caller", phone: contact },
+          driverContactRole: "passenger",
+        }
+      : contact;
   return {
     pickup: pickup as unknown as VoiceResolvedLocation,
     dropoff: dropoff as unknown as VoiceResolvedLocation,
@@ -362,12 +396,7 @@ export function bookingCommand(
       requiredCapabilities:
         (payload.requiredCapabilities as BookingRequirements["requiredCapabilities"]) ??
         [],
-      bookerContact: original?.bookerContact ?? { name: "Voice Caller", phone },
-      passengerContact: original?.passengerContact ?? {
-        name: "Voice Caller",
-        phone,
-      },
-      driverContactRole: original?.driverContactRole ?? "passenger",
+      ...contacts,
     },
     productPreference:
       (payload.productPreference as string | null | undefined) ?? null,
@@ -377,12 +406,14 @@ export function bookingCommand(
 // Re-evaluation generates new timestamps and a validation UUID. Compare the
 // actual eligibility inputs and decisions, including policy and geometry.
 export function qualificationHash(result: {
+  callerPhone: string;
   bookingQualification: BookingQualification;
   bookingRequirements: BookingRequirements;
 }) {
   const q = result.bookingQualification;
   return computePayloadHash({
     ...q,
+    callerPhone: result.callerPhone,
     validatedAt: undefined,
     validUntil: undefined,
     requestedAt: q.timingMode === "scheduled" ? q.requestedAt : undefined,

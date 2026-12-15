@@ -27,6 +27,7 @@ import {
   replacementTaskRef,
   originalConditions,
   qualificationHash,
+  rebookContacts,
   rebookEvent,
   rebookReadbackVersion,
   rebookRefs,
@@ -72,10 +73,13 @@ import {
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
   type VoiceSessionRecord,
+  type VoiceResourceScopeRecord,
 } from "./voice-booking.repository";
 import {
   CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
   VoiceBookingAuthorizationService,
+  isOrderWithinVoiceScope,
+  extractTenantIdFromRuntimeMapping,
   resolveSessionConversationMode,
 } from "./voice-booking-authorization.service";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
@@ -1560,6 +1564,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         args,
         context,
         session.callId,
+        scope,
         payload,
         `${timingLabel}，上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位，行李 ${payload.luggageCount} 件`,
       );
@@ -1655,6 +1660,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   private async qualifyReplacement(
+    original: OwnedOrderRecord,
     payload: Record<string, unknown>,
     locations: string[],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -1662,7 +1668,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   ) {
     const sid = context.claims.voiceSessionId;
     const [pickupRef, dropoffRef] = locations;
+    const contacts = rebookContacts(original);
     if (
+      !contacts ||
       !pickupRef ||
       !dropoffRef ||
       !this.booking?.commands?.enqueue ||
@@ -1676,7 +1684,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       this.findLocationByLocationRef(sid, dropoffRef, tx),
     ]);
     if (
-      !phone ||
+      !phone?.trim() ||
       !pickup ||
       !dropoff ||
       computePayloadHash([pickup, dropoff]) !==
@@ -1695,7 +1703,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       payload,
       pickup,
       dropoff,
-      phone,
+      contacts,
       timing.mode === "scheduled" ? timing.pickup_at : new Date().toISOString(),
     );
     try {
@@ -1707,7 +1715,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       await this.domain.vehicleEligibility?.prepareVehicleCapabilities(
         "standard_taxi",
       );
-      return this.hasReplacementCapacity(result) ? result : null;
+      return this.hasReplacementCapacity(result)
+        ? { ...result, callerPhone: phone }
+        : null;
     } catch (err) {
       if (err instanceof ApiRequestError) return null;
       throw err;
@@ -1719,6 +1729,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
     callId: string,
+    voiceScope: VoiceResourceScopeRecord,
     booking: Record<string, unknown>,
     trip: string,
   ) {
@@ -1766,6 +1777,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (
       !order?.aggregateVersion ||
       order.orderId !== bookingRef ||
+      !isOrderWithinVoiceScope(order, {
+        brandId: voiceScope.brandId,
+        resourceScopeId: voiceScope.scopeId,
+        operatingUnitId: voiceScope.operatingUnitId,
+        tenantId: extractTenantIdFromRuntimeMapping(voiceScope.runtimeMapping),
+      }) ||
       !order.serviceProductCode ||
       !args.product_preference ||
       !isOrderCancelableWindow(order).cancelable ||
@@ -1786,24 +1803,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    // Without an explicit contact_ref request (already rejected above, see
-    // `args.booker_contact_ref || args.passenger_contact_ref`), the
-    // replacement must keep the original order's own passenger, booker and
-    // driver-contact role -- never substitute whichever phone this
-    // particular call happens to be on. When the original order carries no
-    // verifiable contact snapshot, that identity cannot be proven to carry
-    // over, so the replacement must not proceed (the caller keeps the
-    // original order and is routed to a human for the identity check).
-    const originalContact = order.bookingRequirements
-      ? {
-          bookerContact: order.bookingRequirements.bookerContact,
-          passengerContact: order.bookingRequirements.passengerContact,
-          driverContactRole: order.bookingRequirements.driverContactRole,
-        }
-      : null;
     if (
-      !originalContact?.bookerContact?.phone ||
-      !originalContact.passengerContact?.phone
+      args.booker_contact_ref ||
+      args.passenger_contact_ref ||
+      !rebookContacts(order)
     ) {
       return this.unavailable(
         "prepare_booking",
@@ -1816,9 +1819,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ...booking,
       taskRef: request.taskRef,
       pickupPointRef: args.pickup_point_ref ?? null,
-      originalContact,
     };
-    const result = await this.qualifyReplacement(payload, locations, context);
+    const result = await this.qualifyReplacement(
+      order,
+      payload,
+      locations,
+      context,
+    );
     if (
       !result ||
       !matchesOriginalRoute(request, order, result.bookingQualification) ||
@@ -1830,9 +1837,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (order.serviceProductCode === "taxi_realtime" ||
           order.serviceProductCode === "taxi_reservation")) ||
       result.bookingQualification.serviceProductCode ===
-        order.serviceProductCode ||
-      args.booker_contact_ref ||
-      args.passenger_contact_ref
+        order.serviceProductCode
     ) {
       return this.unavailable(
         "prepare_booking",
@@ -1861,7 +1866,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       expiresAt,
     };
     const refs = rebookRefs(request.attemptRef);
-    const summary = `一般計程車，${trip}`;
+    const driverContact =
+      result.bookingRequirements.driverContactRole === "booker"
+        ? "代訂人"
+        : "乘客";
+    const summary = `一般計程車，${trip}。沿用原單乘客及代訂資料，司機聯絡${driverContact}`;
     const readback = `原訂單 ${bookingRef} 的取消與重訂分開處理。請另行確認是否建立新訂單：${summary}。新單與派車都不保證成功。`;
     const sealed = {
       ...payload,
@@ -1967,6 +1976,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
     const result = await this.qualifyReplacement(
+      order,
       replacement.payload,
       replacement.locationEvidenceRefs,
       context,
@@ -3311,7 +3321,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (await this.booking?.sessionRepository
           ?.findAssertedCallerPhone(sid)
           .catch(() => null)) ?? null;
-      if (!assertedCallerPhone) {
+      if (!assertedCallerPhone?.trim()) {
         return {
           ok: false,
           errorCode: "IDENTITY_REQUIRED",
@@ -3320,12 +3330,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             : "Verified or asserted caller phone number is required to create a booking.",
         };
       }
+      let originalContacts;
+      let originalPassenger;
       if (rebook) {
         const original = await this.domain.ownedMobility
           .getOrderForRead(rebook.bookingRef)
           .catch(() => null);
+        originalContacts = original && rebookContacts(original);
         if (
           !original ||
+          !originalContacts ||
           original.orderId !== rebook.bookingRef ||
           original.status !== "cancelled" ||
           original.aggregateVersion !== rebook.originalVersion + 1 ||
@@ -3343,6 +3357,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             message: "請查詢原單的取消收據與最新狀態，未建立新單。",
           };
         }
+        originalPassenger = original.passenger;
       }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
@@ -3367,7 +3382,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const timing = payload.timing as
         | { mode: "on_demand" }
         | { mode: "scheduled"; pickup_at: string; time_zone: string };
-      const dialPhone = assertedCallerPhone;
       const isScheduled = timing.mode === "scheduled";
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -3405,7 +3419,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             payload,
             pickupLoc,
             dropoffLoc,
-            dialPhone,
+            originalContacts ?? assertedCallerPhone,
             requestedAtIso,
           ),
           tx,
@@ -3425,7 +3439,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (
         rebook &&
         (!this.hasReplacementCapacity(qualifyResult) ||
-          qualificationHash(qualifyResult) !== rebook.qualificationHash ||
+          qualificationHash({
+            ...qualifyResult,
+            callerPhone: assertedCallerPhone,
+          }) !== rebook.qualificationHash ||
           !(Date.parse(rebook.expiresAt) > Date.now()))
       ) {
         return {
@@ -3501,7 +3518,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           : {}),
         pickup: qualification.pickup.address,
         dropoff: qualification.dropoff.address,
-        passenger: requirements.passengerContact,
+        passenger: originalPassenger ?? requirements.passengerContact,
         luggageCount: requirements.luggageCount,
         notes:
           typeof payload.passengerInstructions === "string"
@@ -4133,6 +4150,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           replacement.status === "prepared" &&
           replacement.payloadHash === proposal.payload.replacementHash &&
           (await this.qualifyReplacement(
+            currentOrder,
             replacement.payload,
             replacement.locationEvidenceRefs,
             context,
