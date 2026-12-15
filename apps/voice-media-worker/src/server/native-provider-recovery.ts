@@ -444,6 +444,7 @@ export class NativeProviderRecovery {
   private readonly admittedLeg: boolean;
   private cancelledWaitVersion: number | undefined;
   private waitingRef: string | undefined;
+  private readonly replacements = new Map<Task, string>();
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
@@ -539,6 +540,15 @@ export class NativeProviderRecovery {
     }
   }
 
+  private endWait() {
+    this.cancelledWaitVersion = this.binding.sessionVersion;
+    this.waitingRef = undefined;
+    this.replacements.clear();
+    this.tasks.invalidateConfirmations();
+  }
+
+  // Return only work that can be persisted on the active leg. A confirmed
+  // callback can itself end the wait within the API transaction.
   recordToolResult(
     call: VoiceAgentToolCall,
     callId: string,
@@ -557,7 +567,14 @@ export class NativeProviderRecovery {
         result.correlation_ref === `exec_${callId}`;
       if (call.name === "request_handoff") {
         this.waitingRef =
-          correlated && validRef(handoff_ref) ? handoff_ref : undefined;
+          correlated &&
+          validRef(handoff_ref) &&
+          conversation_mode === "handoff_wait" &&
+          (status === "requested" ||
+            status === "queued" ||
+            status === "ringing")
+            ? handoff_ref
+            : undefined;
         this.cancelledWaitVersion = undefined;
       } else {
         requireValid(
@@ -567,13 +584,35 @@ export class NativeProviderRecovery {
         );
         if (waiting && conversation_mode === "active") {
           requireValid(!this.waitingRef || this.waitingRef === handoff_ref);
-          this.cancelledWaitVersion = this.binding.sessionVersion;
-          this.waitingRef = undefined;
+          this.endWait();
+          return;
         }
       }
       this.tasks.invalidateConfirmations();
     }
-    return this.tasks.record(call, callId, result);
+    const changed = this.tasks.record(call, callId, result);
+    if (!waiting) return changed;
+    if (changed?.kind !== "callback") return;
+    if (call.name === "prepare_callback") {
+      if (call.args.replace_handoff_ref)
+        this.replacements.set(changed, call.args.replace_handoff_ref);
+      return;
+    }
+    // NativeTasks.record has already matched this exact fresh proposal,
+    // execution, effect and operation. A non-replacing callback leaves the
+    // queue intact, even with a successful receipt.
+    if (changed.status !== "succeeded") return;
+    const expected = this.replacements.get(changed);
+    const { callback_ref, replaced_handoff_ref } = result.data;
+    requireValid(
+      validRef(callback_ref) &&
+        changed.resourceRefs?.[0] === callback_ref &&
+        (replaced_handoff_ref ?? undefined) === expected,
+    );
+    if (!expected) return;
+    requireValid(expected === this.waitingRef);
+    this.endWait();
+    return changed;
   }
 
   private verifyBinding(session: Session) {
@@ -618,6 +657,8 @@ export class NativeProviderRecovery {
       session.sessionVersion > this.cancelledWaitVersion &&
       session.conversationMode === "active" &&
       session.dialogState === "collecting";
+    if (this.binding.conversationMode === "handoff_wait")
+      requireValid(resumedAfterCancel);
     requireValid(
       (session.mediaState === "active" ||
         (this.attachedAdmission(session) &&
@@ -999,7 +1040,10 @@ function checkOperation(
   if (draft) requireValid(canPrepare(task));
   if (task.status === "succeeded") {
     requireValid(status === "succeeded");
-    if (task.kind === "booking" && task.resourceRefs?.length)
+    if (
+      (task.kind === "booking" || task.kind === "callback") &&
+      task.resourceRefs?.length
+    )
       requireValid(
         validRef(resource_ref) && task.resourceRefs.includes(resource_ref),
       );
