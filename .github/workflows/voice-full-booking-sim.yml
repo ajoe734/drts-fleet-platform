@@ -1,0 +1,110 @@
+name: Voice full booking simulation
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize]
+    paths:
+      - "tests/e2e/voice-audio/provider/full-booking/**"
+      - ".github/workflows/voice-full-booking-sim.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-full-booking-001-dev-4
+  cancel-in-progress: false
+
+env:
+  FOLDER: tests/e2e/voice-audio/provider/full-booking
+  CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  isolated-call:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/voice-e2e-live-provider-001-dev-4'
+    name: B01 and refusal (ARI loopback, Vertex and private PostGIS)
+    runs-on: ubuntu-24.04
+    environment: dev
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: ${{ vars.DEV_GCP_PROJECT_ID }}
+      REGION: ${{ vars.DEV_GCP_REGION }}
+      REGISTRY_PROJECT: ${{ vars.DEV_ARTIFACT_PROJECT_ID }}
+      REGISTRY_REGION: ${{ vars.DEV_ARTIFACT_REGION }}
+      REPOSITORY: ${{ vars.DEV_ARTIFACT_REPOSITORY }}
+      JOB: voice-booking-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check immutable head, approved target and cumulative budget before authentication
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$PROJECT" = drts-dev-devcc-20260825
+          test "$REGION" = us-central1
+          test "$REGISTRY_PROJECT" = "$PROJECT"
+          test "$REGISTRY_REGION" = "$REGION"
+          test "$REPOSITORY" = drts
+          node --input-type=module -e '
+            const {reserve}=await import("./"+process.env.FOLDER+"/policy.mjs");
+            reserve(process.env.GITHUB_RUN_NUMBER,process.env.GITHUB_RUN_ATTEMPT);
+          '
+      - uses: docker/setup-buildx-action@v3
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ env.PROJECT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Configure dev artifact registry
+        run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+      - uses: docker/build-push-action@v5
+        id: image
+        with:
+          context: .
+          file: tests/e2e/voice-audio/provider/full-booking/Containerfile
+          tags: us-central1-docker.pkg.dev/${{ env.PROJECT }}/drts/voice-full-booking:${{ env.CANDIDATE_SHA }}-${{ github.run_id }}
+          push: true
+          cache-from: type=gha,scope=voice-full-booking
+          cache-to: type=gha,scope=voice-full-booking,mode=min
+      - name: Create a private one-task job from the image digest
+        id: create
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          RUNTIME_SA: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$RUNTIME_SA" == *"@$PROJECT.iam.gserviceaccount.com" ]]
+          gcloud run jobs create "$JOB" --project "$PROJECT" --region "$REGION" \
+            --image "us-central1-docker.pkg.dev/$PROJECT/drts/voice-full-booking@$DIGEST" \
+            --service-account "$RUNTIME_SA" --tasks 1 --max-retries 0 --task-timeout 900s \
+            --cpu 2 --memory 4Gi --quiet \
+            --set-env-vars "PROJECT=$PROJECT,REGION=$REGION,RUNTIME_SA=$RUNTIME_SA,CANDIDATE_SHA=$CANDIDATE_SHA,RUN_ID=$GITHUB_RUN_ID,RUN_NUMBER=$GITHUB_RUN_NUMBER,RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+      - name: Run both calls without retry
+        id: execute
+        run: gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait --quiet
+      - name: Collect only the structured receipt, including on failure
+        if: always() && steps.create.outcome == 'success'
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 "$FOLDER/collect.py" "$RUNNER_TEMP/receipt.json"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.create.outcome == 'success'
+        with:
+          name: full-booking-${{ github.run_id }}-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove this job
+        if: always() && steps.create.outcome == 'success'
+        run: gcloud run jobs delete "$JOB" --project "$PROJECT" --region "$REGION" --quiet
