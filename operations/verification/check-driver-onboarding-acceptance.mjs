@@ -1059,16 +1059,24 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
           ? entry.channels.email.receipt_ref
           : null,
       },
-      // Only an attempted channel's provider_status is a real read of its
-      // outbox row's settled outcome; an unattempted channel's status (if
-      // any) describes nothing to cross-check against a sibling's.
+      // Unlike receipt_ref (gated above by attempted, since validateChannelShape
+      // forbids a non-null receipt_ref on an unattempted channel outright, so
+      // own-field contradictions already cover that case), provider_status
+      // carries no such shape restriction: driver-onboarding-delivery.service.ts
+      // enqueues an outbox row - and therefore a real terminal provider_status -
+      // for an invitation+channel even when the evidence bundle's own
+      // `attempted` flag is false (e.g. a missing-Email case still queues with
+      // an empty payload and settles "skipped"). Gating this on `attempted`
+      // let an unattempted channel's genuine settled read-back silently drop
+      // out of pass 5's cross-case mutual-exclusivity check below, so a
+      // fabricated case could claim "skipped" for the same invitation+channel
+      // another case had already proven "accepted"/"delivered" for, merely by
+      // also marking itself unattempted (DRV-ONB-012-DEV finding #8). The raw
+      // value is used as-is; pass 5 already excludes null/indeterminate
+      // statuses on its own.
       channelProviderStatuses: {
-        sms: entry.channels.sms.attempted
-          ? entry.channels.sms.provider_status
-          : null,
-        email: entry.channels.email.attempted
-          ? entry.channels.email.provider_status
-          : null,
+        sms: entry.channels.sms.provider_status,
+        email: entry.channels.email.provider_status,
       },
       exclusions: own.exclusions,
       contradictions: own.contradictions,

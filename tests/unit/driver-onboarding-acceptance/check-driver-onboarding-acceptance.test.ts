@@ -2125,6 +2125,270 @@ describe("DRV-ONB-012-DEV: the same invitation+channel's provider-reported outco
   });
 });
 
+// DRV-ONB-012-DEV finding #8 (Codex re-review, 2026-12-15): an unattempted
+// channel's own provider_status is still a real terminal read of its single
+// outbox row - driver-onboarding-delivery.service.ts enqueues a row (and
+// therefore a real settled provider_status) for an invitation+channel even
+// when the evidence bundle's own `attempted` flag is false (e.g. a
+// missing-Email case still queues with an empty payload and settles
+// "skipped"). evaluateCases previously nulled out an unattempted channel's
+// provider_status before pass 5's cross-case mutual-exclusivity check,
+// letting a fabricated unattempted+"skipped" case for an invitation+channel
+// another case had already proven "accepted"/"delivered" for pass straight
+// through as merely excluded, instead of contradicting both.
+describe("DRV-ONB-012-DEV: an unattempted channel's settled provider_status still conflicts across cases for the same invitation+channel (finding #8)", () => {
+  function buildBundleWithUnattemptedSkipConflict(
+    channelName: "sms" | "email",
+    actualReceiptOverride: boolean | null,
+  ) {
+    const bundle = buildValidBundle();
+    // Every case independently settles to "accepted" on the channel under
+    // test, so the fix is proven against a provider_status value other than
+    // the fixture's "delivered" default, not merely by coincidence.
+    for (const c of bundle.cases as any[]) {
+      c.channels[channelName].provider_status = "accepted";
+    }
+    const usedChannel = channelName === "email" ? "sms" : "email";
+    const extra = existingSessionNotReplaced("inv-001");
+    (extra as any).case_id = `existing-inv-001-unattempted-skip-${channelName}`;
+    (extra as any).channel_used = usedChannel;
+    (extra as any).channels[channelName] = {
+      attempted: false,
+      masked_status: "not_applicable",
+      provider_status: "skipped",
+      actual_receipt: actualReceiptOverride,
+      receipt_ref: null,
+    };
+    bundle.cases.push(extra as any);
+    return bundle;
+  }
+
+  function assertUnattemptedSkipConflictDetected(
+    channelName: "sms" | "email",
+    order: "append" | "prepend",
+    actualReceiptOverride: boolean | null,
+  ) {
+    const bundle = buildBundleWithUnattemptedSkipConflict(
+      channelName,
+      actualReceiptOverride,
+    );
+    if (order === "prepend") {
+      const extra = bundle.cases.pop();
+      bundle.cases.unshift(extra as any);
+    }
+    const result = evaluateBundle(bundle, {
+      expectedRepo: REAL_REPO,
+      expectedSha: CANDIDATE_SHA,
+    });
+    const flagged = new Set(
+      result.report?.cases
+        .filter((c: any) =>
+          c.contradictions.includes(
+            `PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL:${channelName}`,
+          ),
+        )
+        .map((c: any) => c.case_id),
+    );
+    // The original first bind, its legitimate cross-channel replay, and the
+    // newly-added unattempted-but-settled case all share invitation_ref
+    // "inv-001" and must all three be invalidated - not just the one
+    // newly-added case.
+    expect(flagged).toEqual(
+      new Set([
+        "android-inv-001",
+        "replay-inv-001",
+        `existing-inv-001-unattempted-skip-${channelName}`,
+      ]),
+    );
+    for (const caseId of ["android-inv-001", "replay-inv-001"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(caseReport?.status).not.toBe("verified");
+    }
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([]);
+  }
+
+  it("detects the conflict on email when the unattempted sibling's actual_receipt is false", () => {
+    assertUnattemptedSkipConflictDetected("email", "append", false);
+  });
+
+  it("detects the conflict on email in reverse case order", () => {
+    assertUnattemptedSkipConflictDetected("email", "prepend", false);
+  });
+
+  it("detects the conflict on email even when the unattempted sibling's actual_receipt is null", () => {
+    assertUnattemptedSkipConflictDetected("email", "append", null);
+  });
+
+  it("detects the symmetric conflict when it is sms (the other channel) that is unattempted and skipped", () => {
+    assertUnattemptedSkipConflictDetected("sms", "append", false);
+  });
+
+  it("detects the symmetric sms conflict in reverse case order", () => {
+    assertUnattemptedSkipConflictDetected("sms", "prepend", false);
+  });
+
+  it("still flags the matching control where the conflicting sibling is actually attempted", () => {
+    const bundle = buildValidBundle();
+    for (const c of bundle.cases as any[]) {
+      c.channels.email.provider_status = "accepted";
+    }
+    const extra = existingSessionNotReplaced("inv-001");
+    (extra as any).case_id = "existing-inv-001-attempted-skip-conflict";
+    (extra as any).channel_used = "sms";
+    (extra as any).channels.email = {
+      attempted: true,
+      masked_status: "masked",
+      provider_status: "skipped",
+      actual_receipt: false,
+      receipt_ref: receiptRef("inv-001", "email"),
+    };
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle, {
+      expectedRepo: REAL_REPO,
+      expectedSha: CANDIDATE_SHA,
+    });
+    const flagged = new Set(
+      result.report?.cases
+        .filter((c: any) =>
+          c.contradictions.includes(
+            "PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL:email",
+          ),
+        )
+        .map((c: any) => c.case_id),
+    );
+    expect(flagged).toEqual(
+      new Set([
+        "android-inv-001",
+        "replay-inv-001",
+        "existing-inv-001-attempted-skip-conflict",
+      ]),
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("does not let an independent invitation's own unattempted-and-skipped channel affect unrelated cases", () => {
+    const bundle = buildValidBundle();
+    const extra = existingSessionNotReplaced("inv-005");
+    (extra as any).case_id = "existing-inv-005-unattempted-skip-independent";
+    (extra as any).channel_used = "sms";
+    (extra as any).channels.email = {
+      attempted: false,
+      masked_status: "not_applicable",
+      provider_status: "skipped",
+      actual_receipt: false,
+      receipt_ref: null,
+    };
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle, {
+      expectedRepo: REAL_REPO,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.some((reason: string) =>
+          reason.startsWith(
+            "PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL",
+          ),
+        ),
+      ),
+    ).toBe(false);
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.status).toBe("verified");
+  });
+
+  it("does not treat an unattempted transitional/unknown provider_status as conflicting with an already-settled one", () => {
+    const bundle = buildValidBundle();
+    const extra = existingSessionNotReplaced("inv-001");
+    (extra as any).case_id = "existing-inv-001-unattempted-indeterminate";
+    (extra as any).channel_used = "sms";
+    (extra as any).channels.email = {
+      attempted: false,
+      masked_status: "not_applicable",
+      provider_status: "sending",
+      actual_receipt: null,
+      receipt_ref: null,
+    };
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle, {
+      expectedRepo: REAL_REPO,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.some((reason: string) =>
+          reason.startsWith(
+            "PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL",
+          ),
+        ),
+      ),
+    ).toBe(false);
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.status).toBe("verified");
+  });
+
+  it("the baseline bundle with every case's email settled to accepted still passes", () => {
+    const bundle = buildValidBundle();
+    for (const c of bundle.cases as any[]) {
+      c.channels.email.provider_status = "accepted";
+    }
+    const result = evaluateBundle(bundle, {
+      expectedRepo: REAL_REPO,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.failures).toEqual([]);
+  });
+
+  it("rejects end-to-end through the CLI", () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-finding-8-cli-"),
+    );
+    try {
+      const bundle = buildBundleWithUnattemptedSkipConflict("email", false);
+      const evidencePath = path.join(tempDir, "evidence.json");
+      fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+      const directResult = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        expectedRepo: REAL_REPO,
+      });
+      expect(directResult.ok).toBe(false);
+
+      let threw = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            SCRIPT_PATH,
+            "--evidence",
+            evidencePath,
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--expected-repo",
+            REAL_REPO,
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      } catch (err: any) {
+        threw = true;
+        expect(err.status).toBe(1);
+      }
+      expect(threw).toBe(true);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("DRV-ONB-012-DEV: real-device scenario fields cannot be swapped or dropped", () => {
   it("flags a background-return case whose channel_used does not match the scenario's channel", () => {
     const bundle = buildValidBundle();
