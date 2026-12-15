@@ -880,6 +880,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
     });
 
     it("supports legacy broadcasted rows without offerEpoch/audits/claims and isolates per-driver claims across concurrent same-round persistChanges on real PostgreSQL (R14-L & R14-E)", async () => {
+      const { repoA, repoB } = createDualConnections();
       const driverA = "drv-demo-001";
       const driverB = "drv-demo-004";
 
@@ -1233,7 +1234,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           const auditNotificationService = new AuditNotificationService();
           const registryRepo = new RegulatoryRegistryRepository(db);
           const regulatoryRegistryService = new RegulatoryRegistryService(
-            undefined,
+            new OpsDispatchEventsService(new EventEmitter() as never),
             auditNotificationService,
             new DriverProfileService(auditNotificationService),
             registryRepo,
@@ -1291,7 +1292,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             platformCode: "forwarder_sandbox",
             tokenExpiresAt: validExpiry,
             expectedAccountId: bound.data.accountId,
-            expectedBindingEpoch: bound.data.bindingEpoch,
+            expectedBindingEpoch: bound.data.bindingEpoch ?? null,
           },
           undefined,
           `req-pg-r16a-on-${testDriverId}`,
@@ -1356,7 +1357,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             {
               platformCode: "forwarder_sandbox",
               expectedAccountId: bound.data.accountId,
-              expectedBindingEpoch: bound.data.bindingEpoch,
+              expectedBindingEpoch: bound.data.bindingEpoch ?? null,
             },
             undefined,
             "req-pg-r16a-race-off",

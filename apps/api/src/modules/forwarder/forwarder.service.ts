@@ -1176,10 +1176,7 @@ export class ForwarderService implements OnModuleInit {
           offerEpoch: effectiveOfferEpoch,
           requestId: effectiveRequestId,
         });
-        draft.offerEpoch = Math.max(
-          draft.offerEpoch ?? 0,
-          effectiveOfferEpoch,
-        );
+        draft.offerEpoch = Math.max(draft.offerEpoch ?? 0, effectiveOfferEpoch);
         draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
           draft.driverActionAudits,
           {
@@ -1533,11 +1530,7 @@ export class ForwarderService implements OnModuleInit {
           "reject_forwarded_order",
         );
       } catch (error) {
-        return handlePersistConflictOrFailure(
-          draft,
-          error,
-          effectiveRequestId,
-        );
+        return handlePersistConflictOrFailure(draft, error, effectiveRequestId);
       }
       this.commitOrder(draft);
       return finalizeCommittedReject(
@@ -1952,8 +1945,8 @@ export class ForwarderService implements OnModuleInit {
       }
 
       if (txOutcome.executed) {
-        if (txOutcome.value.kind === "no_candidates") {
-          throwNoEligibleCandidates();
+        if (txOutcome.value.kind !== "committed") {
+          return throwNoEligibleCandidates();
         }
         const committedTx = txOutcome.value.draft;
         this.commitOrder(committedTx);
@@ -3138,7 +3131,9 @@ export class ForwarderService implements OnModuleInit {
           acceptedDriverId: finalOrderState.acceptedDriverId,
         };
       }
-      if (!this.hasDispatchedAcceptRelayClaim(finalOrderState, command.driverId)) {
+      if (
+        !this.hasDispatchedAcceptRelayClaim(finalOrderState, command.driverId)
+      ) {
         this.assertAcceptDescriptorEnabledOrThrow(
           finalOrderState,
           command.driverId,
@@ -5394,7 +5389,10 @@ export class ForwarderService implements OnModuleInit {
           : null);
 
     const effectiveOfferEpoch = this.resolveRestoredOfferEpoch(order);
-    const acceptDispatched = this.hasDispatchedAcceptRelayClaim(order, driverId);
+    const acceptDispatched = this.hasDispatchedAcceptRelayClaim(
+      order,
+      driverId,
+    );
 
     return {
       taskId: order.mirrorOrderId,

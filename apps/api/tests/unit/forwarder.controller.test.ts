@@ -11281,15 +11281,11 @@ describe("ForwarderController", () => {
         ) {
           txLog.push("lock:order");
         }
-        const handled = handleForwardedOrderClaimAndReadbackQuery(
-          sql,
-          params,
-          {
-            get: (id) => storedOrders.get(id),
-            set: (id, rec) => storedOrders.set(id, rec),
-            values: () => storedOrders.values(),
-          },
-        );
+        const handled = handleForwardedOrderClaimAndReadbackQuery(sql, params, {
+          get: (id) => storedOrders.get(id),
+          set: (id, rec) => storedOrders.set(id, rec),
+          values: () => storedOrders.values(),
+        });
         return handled ?? { rows: [], rowCount: 0 };
       };
       const dbStub = {
@@ -11490,7 +11486,9 @@ describe("ForwarderController", () => {
               `${pDriverId}:${pPlatformCode}`,
             );
             if (
-              sql.includes("WHERE ops.phase1_platform_presence.account_id IS NULL") &&
+              sql.includes(
+                "WHERE ops.phase1_platform_presence.account_id IS NULL",
+              ) &&
               existing &&
               typeof existing.account_id === "string" &&
               existing.account_id.trim() !== ""
@@ -11600,15 +11598,11 @@ describe("ForwarderController", () => {
         } else if (sql.includes("'state', 'dispatched'")) {
           txLog.push("cas:dispatched");
         }
-        const handled = handleForwardedOrderClaimAndReadbackQuery(
-          sql,
-          params,
-          {
-            get: (id) => storedOrders.get(id),
-            set: (id, rec) => storedOrders.set(id, rec),
-            values: () => storedOrders.values(),
-          },
-        );
+        const handled = handleForwardedOrderClaimAndReadbackQuery(sql, params, {
+          get: (id) => storedOrders.get(id),
+          set: (id, rec) => storedOrders.set(id, rec),
+          values: () => storedOrders.values(),
+        });
         return handled ?? { rows: [], rowCount: 0 };
       };
 
@@ -11628,8 +11622,7 @@ describe("ForwarderController", () => {
             : typeof textOrConfig === "object"
               ? textOrConfig.values
               : undefined;
-          const cb =
-            typeof valuesOrCb === "function" ? valuesOrCb : maybeCb;
+          const cb = typeof valuesOrCb === "function" ? valuesOrCb : maybeCb;
           const promise = new Promise((resolve) => {
             setImmediate(() => {
               resolve(executeSql(sql, values));
@@ -11665,7 +11658,9 @@ describe("ForwarderController", () => {
       }, 5);
       const databaseService = new DatabaseService(pool);
       const forwarderRepository = new ForwarderRepository(databaseService);
-      const presenceRepository = new PlatformPresenceRepository(databaseService);
+      const presenceRepository = new PlatformPresenceRepository(
+        databaseService,
+      );
       const driverLeaveRepository = new DriverLeaveRepository(databaseService);
       const driverLeaveService = new DriverLeaveService(driverLeaveRepository);
       const auditNotificationService = new AuditNotificationService();
@@ -12100,11 +12095,7 @@ describe("ForwarderController", () => {
       scopes: ["dispatch:read", "driver:read", "driver:write"],
     };
 
-    for (const syncCaller of [
-      "writer",
-      "warm_peer",
-      "cold_peer",
-    ] as const) {
+    for (const syncCaller of ["writer", "warm_peer", "cold_peer"] as const) {
       const h = await setupR16MultiInstanceHarness(
         `r16c-confirm-${syncCaller}`,
       );
@@ -12236,7 +12227,10 @@ describe("ForwarderController", () => {
     }
 
     // Control 2: lost_race and cancelled_by_platform during blocked adapter.accept keep acceptedDriverId: null & remain read-only visible
-    for (const terminalStatus of ["lost_race", "cancelled_by_platform"] as const) {
+    for (const terminalStatus of [
+      "lost_race",
+      "cancelled_by_platform",
+    ] as const) {
       const h = await setupR16MultiInstanceHarness(`r16c-${terminalStatus}`);
       let adapterExecutedResolve!: () => void;
       const adapterExecuted = new Promise<void>((r) => {
@@ -12312,27 +12306,27 @@ describe("ForwarderController", () => {
     {
       const h = await setupR16MultiInstanceHarness("r16b1-3rd-find");
       let findIdentityCalls = 0;
-      const origFindByIdentity =
-        h.forwarderRepository.findOrderByIdentity.bind(h.forwarderRepository);
-      vi.spyOn(
+      const origFindByIdentity = h.forwarderRepository.findOrderByIdentity.bind(
         h.forwarderRepository,
-        "findOrderByIdentity",
-      ).mockImplementation(async (platformCode, externalOrderId) => {
-        findIdentityCalls += 1;
-        if (findIdentityCalls === 3) {
-          await h.writer.presenceController.setOffline(
-            idA,
-            {
-              platformCode: "forwarder_sandbox",
-              expectedAccountId: h.bound.data.accountId,
-              expectedBindingEpoch: h.bound.data.bindingEpoch,
-            },
-            undefined,
-            "req-r16b1-setoff-3rd",
-          );
-        }
-        return origFindByIdentity(platformCode, externalOrderId);
-      });
+      );
+      vi.spyOn(h.forwarderRepository, "findOrderByIdentity").mockImplementation(
+        async (platformCode, externalOrderId) => {
+          findIdentityCalls += 1;
+          if (findIdentityCalls === 3) {
+            await h.writer.presenceController.setOffline(
+              idA,
+              {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: h.bound.data.accountId,
+                expectedBindingEpoch: h.bound.data.bindingEpoch,
+              },
+              undefined,
+              "req-r16b1-setoff-3rd",
+            );
+          }
+          return origFindByIdentity(platformCode, externalOrderId);
+        },
+      );
 
       await expect(
         h.writer.controller.rejectForwardedOrder(
@@ -12366,27 +12360,27 @@ describe("ForwarderController", () => {
     {
       const h = await setupR16MultiInstanceHarness("r16b1-2nd-find");
       let findIdentityCalls = 0;
-      const origFindByIdentity =
-        h.forwarderRepository.findOrderByIdentity.bind(h.forwarderRepository);
-      vi.spyOn(
+      const origFindByIdentity = h.forwarderRepository.findOrderByIdentity.bind(
         h.forwarderRepository,
-        "findOrderByIdentity",
-      ).mockImplementation(async (platformCode, externalOrderId) => {
-        findIdentityCalls += 1;
-        if (findIdentityCalls === 2) {
-          await h.writer.presenceController.setOffline(
-            idA,
-            {
-              platformCode: "forwarder_sandbox",
-              expectedAccountId: h.bound.data.accountId,
-              expectedBindingEpoch: h.bound.data.bindingEpoch,
-            },
-            undefined,
-            "req-r16b1-setoff-2nd",
-          );
-        }
-        return origFindByIdentity(platformCode, externalOrderId);
-      });
+      );
+      vi.spyOn(h.forwarderRepository, "findOrderByIdentity").mockImplementation(
+        async (platformCode, externalOrderId) => {
+          findIdentityCalls += 1;
+          if (findIdentityCalls === 2) {
+            await h.writer.presenceController.setOffline(
+              idA,
+              {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: h.bound.data.accountId,
+                expectedBindingEpoch: h.bound.data.bindingEpoch,
+              },
+              undefined,
+              "req-r16b1-setoff-2nd",
+            );
+          }
+          return origFindByIdentity(platformCode, externalOrderId);
+        },
+      );
 
       await expect(
         h.writer.controller.rejectForwardedOrder(
