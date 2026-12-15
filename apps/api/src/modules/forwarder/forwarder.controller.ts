@@ -68,7 +68,10 @@ export class ForwarderController {
       getDriverPlatformPresenceForForwarder?: (
         driverId: string,
         platformCode: PlatformCode,
-      ) => Promise<PlatformPresenceRecord | null> | PlatformPresenceRecord | null;
+      ) =>
+        | Promise<PlatformPresenceRecord | null>
+        | PlatformPresenceRecord
+        | null;
     },
   ) {}
 
@@ -216,13 +219,11 @@ export class ForwarderController {
     orderId: string,
     view?: UnifiedDriverTaskView | null,
   ): { platformCode: string | null; serviceBucket: string | null } {
-    let order:
-      | {
-          platformCode?: string;
-          payload?: Record<string, unknown>;
-          authoritativeSnapshot?: Record<string, unknown>;
-        }
-      | null = null;
+    let order: {
+      platformCode?: string;
+      payload?: Record<string, unknown>;
+      authoritativeSnapshot?: Record<string, unknown>;
+    } | null = null;
     const serviceReads = this.forwarderService as unknown as {
       getOrder?: (id: string) => {
         platformCode?: string;
@@ -747,7 +748,10 @@ export class ForwarderController {
       ) {
         presenceByPlatform.set(
           item.sourcePlatform,
-          await this.resolveDriverPlatformPresence(driverId, item.sourcePlatform),
+          await this.resolveDriverPlatformPresence(
+            driverId,
+            item.sourcePlatform,
+          ),
         );
       }
     }
@@ -799,7 +803,10 @@ export class ForwarderController {
     ]);
     const presence =
       view.orderDomain === "forwarded"
-        ? await this.resolveDriverPlatformPresence(driverId, view.sourcePlatform)
+        ? await this.resolveDriverPlatformPresence(
+            driverId,
+            view.sourcePlatform,
+          )
         : null;
     const enriched = this.enrichTaskView(
       view,
@@ -1120,11 +1127,7 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     return toApiSuccessEnvelope(
-      await this.forwarderService.syncNativeStatus(
-        orderId,
-        command,
-        requestId,
-      ),
+      await this.forwarderService.syncNativeStatus(orderId, command, requestId),
       requestId,
     );
   }

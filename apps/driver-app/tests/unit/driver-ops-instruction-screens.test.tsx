@@ -12,7 +12,10 @@ const screenMocks = vi.hoisted(() => ({
     canDismiss: () => false,
   },
   alerts: vi.fn(),
-  pickImages: vi.fn(async () => ({ canceled: true, assets: [] as Array<Record<string, unknown>> })),
+  pickImages: vi.fn(async () => ({
+    canceled: true,
+    assets: [] as Array<Record<string, unknown>>,
+  })),
   setItemImpl: null as ((key: string, value: string) => Promise<void>) | null,
 }));
 vi.hoisted(() => {
@@ -167,7 +170,10 @@ import {
   getDriverJobsSnapshot,
 } from "../../lib/driver-jobs-cache";
 import { syncDriverLocationHeartbeat } from "../../lib/driver-location-heartbeat";
-import { resetDriverLocale, setDriverLocaleOwner } from "../../lib/driver-locale";
+import {
+  resetDriverLocale,
+  setDriverLocaleOwner,
+} from "../../lib/driver-locale";
 import type { DriverOpsInstruction } from "@drts/contracts";
 
 type ScreenTestNode = {
@@ -363,7 +369,10 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+      if (
+        url.includes("/api/driver/task-views") ||
+        url.includes("/api/driver/tasks")
+      ) {
         if (tasksOffline) {
           throw new Error("network offline");
         }
@@ -427,7 +436,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
       rendererA = createScreen(<Jobs />);
     });
     await flush();
-    expect(JSON.stringify(rendererA.toJSON())).toContain("Proxy metadata hold active");
+    expect(JSON.stringify(rendererA.toJSON())).toContain(
+      "Proxy metadata hold active",
+    );
     expect(getDriverJobsSnapshot()).not.toBeNull();
 
     // Same-session offline read-only remains preserved before logout/switch
@@ -438,7 +449,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
       rendererASameSessionOffline = createScreen(<Jobs />);
     });
     await flush();
-    const sameSessionText = JSON.stringify(rendererASameSessionOffline.toJSON());
+    const sameSessionText = JSON.stringify(
+      rendererASameSessionOffline.toJSON(),
+    );
     expect(sameSessionText).toContain("Proxy metadata hold active");
     expect(sameSessionText).toContain("Proxy metadata instruction visible");
     expect(sameSessionText).toContain("aud-proxy-1");
@@ -833,7 +846,7 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     setDriverLocaleOwner("drv-first");
   });
 
-    afterEach(async () => {
+  afterEach(async () => {
     screenMocks.setItemImpl = null;
     vi.useRealTimers();
     await clearDriverProvisioning();
@@ -850,7 +863,10 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
       if (url.includes("/api/auth/driver/device/register")) {
         return makeRegisterSessionResponse("drv-next", "dev-next");
       }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+      if (
+        url.includes("/api/driver/task-views") ||
+        url.includes("/api/driver/tasks")
+      ) {
         return new Response(JSON.stringify({ data: { items: [] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -968,7 +984,10 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
       if (url.includes("/api/auth/driver/device/register")) {
         return makeRegisterSessionResponse("drv-first", "dev-first");
       }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+      if (
+        url.includes("/api/driver/task-views") ||
+        url.includes("/api/driver/tasks")
+      ) {
         return new Response(JSON.stringify({ data: { items: [] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -1054,7 +1073,10 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
       if (url.includes("/api/auth/driver/device/register")) {
         return makeRegisterSessionResponse("drv-next", "dev-next");
       }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+      if (
+        url.includes("/api/driver/task-views") ||
+        url.includes("/api/driver/tasks")
+      ) {
         return new Response(JSON.stringify({ data: { items: [] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -1211,56 +1233,61 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     let failWith401 = true;
     const submittedKeys: string[] = [];
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/auth/driver/device/refresh")) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              code: "DRIVER_DEVICE_REFRESH_INVALID",
-              message: "Refresh expired",
-            },
-          }),
-          { status: 401, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/auth/driver/device/register")) {
-        return makeRegisterSessionResponse("drv-first", "dev-first");
-      }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        const headers = new Headers(init?.headers);
-        const key = headers.get("idempotency-key");
-        if (key) submittedKeys.push(key);
-        if (failWith401) {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/auth/driver/device/refresh")) {
           return new Response(
             JSON.stringify({
               error: {
-                code: "DRIVER_DEVICE_SESSION_INVALID",
-                message: "Session expired",
+                code: "DRIVER_DEVICE_REFRESH_INVALID",
+                message: "Refresh expired",
               },
             }),
             { status: 401, headers: { "content-type": "application/json" } },
           );
         }
-        return makeSosSubmitResponse({
-          driverId: "drv-first",
-          sosEventId: "sos-same-1",
-          eventNo: "SOS-SAME-1",
-          auditId: "aud-sos-same-1",
-          clientEventId: key ?? "cli-same",
+        if (url.includes("/api/auth/driver/device/register")) {
+          return makeRegisterSessionResponse("drv-first", "dev-first");
+        }
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          const headers = new Headers(init?.headers);
+          const key = headers.get("idempotency-key");
+          if (key) submittedKeys.push(key);
+          if (failWith401) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "DRIVER_DEVICE_SESSION_INVALID",
+                  message: "Session expired",
+                },
+              }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            );
+          }
+          return makeSosSubmitResponse({
+            driverId: "drv-first",
+            sosEventId: "sos-same-1",
+            eventNo: "SOS-SAME-1",
+            auditId: "aud-sos-same-1",
+            clientEventId: key ?? "cli-same",
+          });
+        }
+        return new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
         });
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
@@ -1301,37 +1328,45 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     let postCount = 0;
     let firstClientEventId: string | null = null;
     screenMocks.setItemImpl = async (key, value) => {
-      if (key === "drts.driver.sos.activeCase" && value.includes('"syncState":"sending"')) {
+      if (
+        key === "drts.driver.sos.activeCase" &&
+        value.includes('"syncState":"sending"')
+      ) {
         await delayedSendingWrite.promise;
       }
       storage.set(key, value);
     };
 
-    const fetchMock1 = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock1 = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          postCount += 1;
+          const headers = new Headers(init?.headers);
+          firstClientEventId = headers.get("idempotency-key");
+          return makeSosSubmitResponse({
+            driverId: "drv-first",
+            sosEventId: "sos-unmount-1",
+            eventNo: "SOS-UNMOUNT-1",
+            auditId: "aud-unmount-1",
+            clientEventId: firstClientEventId ?? "cli-1",
+          });
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        postCount += 1;
-        const headers = new Headers(init?.headers);
-        firstClientEventId = headers.get("idempotency-key");
-        return makeSosSubmitResponse({
-          driverId: "drv-first",
-          sosEventId: "sos-unmount-1",
-          eventNo: "SOS-UNMOUNT-1",
-          auditId: "aud-unmount-1",
-          clientEventId: firstClientEventId ?? "cli-1",
-        });
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock1);
 
     await initializeDriverIdentity();
@@ -1354,7 +1389,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     await flush();
 
     expect(postCount).toBe(1);
-    const storedAfter1 = JSON.parse(storage.get("drts.driver.sos.activeCase") ?? "null");
+    const storedAfter1 = JSON.parse(
+      storage.get("drts.driver.sos.activeCase") ?? "null",
+    );
     expect(storedAfter1).not.toBeNull();
     expect(storedAfter1.receipt?.eventNo).toBe("SOS-UNMOUNT-1");
     expect(storedAfter1.syncState).not.toBe("sending");
@@ -1378,43 +1415,48 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     const delayedPost = deferred<Response>();
     let postCount2 = 0;
     const postKeys2: string[] = [];
-    const fetchMock2 = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock2 = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          postCount2 += 1;
+          const headers = new Headers(init?.headers);
+          const key = headers.get("idempotency-key");
+          if (key) postKeys2.push(key);
+          return delayedPost.promise;
+        }
+        if (url.includes("/api/driver/sos-events/sos-unmount-2")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  status: "submitted",
+                  dutyAcknowledgement: {
+                    acknowledgedByActorId: null,
+                    acknowledgedAt: null,
+                    channel: null,
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        postCount2 += 1;
-        const headers = new Headers(init?.headers);
-        const key = headers.get("idempotency-key");
-        if (key) postKeys2.push(key);
-        return delayedPost.promise;
-      }
-      if (url.includes("/api/driver/sos-events/sos-unmount-2")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              event: {
-                status: "submitted",
-                dutyAcknowledgement: {
-                  acknowledgedByActorId: null,
-                  acknowledgedAt: null,
-                  channel: null,
-                },
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock2);
 
     let renderer2!: ScreenTestRenderer;
@@ -1451,7 +1493,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     await flush();
     await flush();
 
-    const storedAfter2 = JSON.parse(storage.get("drts.driver.sos.activeCase") ?? "null");
+    const storedAfter2 = JSON.parse(
+      storage.get("drts.driver.sos.activeCase") ?? "null",
+    );
     expect(storedAfter2?.receipt?.eventNo).toBe("SOS-UNMOUNT-2");
     expect(storedAfter2?.syncState).not.toBe("sending");
 
@@ -1471,7 +1515,10 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     let failStage = true;
     const fetchMock3 = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+      if (
+        url.includes("/api/driver/task-views") ||
+        url.includes("/api/driver/tasks")
+      ) {
         return new Response(JSON.stringify({ data: { items: [] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -1499,15 +1546,20 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     act(() => renderer3.unmount());
 
     delayedFailPost.resolve(
-      new Response(JSON.stringify({ error: { code: "INTERNAL", message: "boom" } }), {
-        status: 500,
-        headers: { "content-type": "application/json" },
-      }),
+      new Response(
+        JSON.stringify({ error: { code: "INTERNAL", message: "boom" } }),
+        {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        },
+      ),
     );
     await flush();
     await flush();
 
-    const storedAfterFail = JSON.parse(storage.get("drts.driver.sos.activeCase") ?? "null");
+    const storedAfterFail = JSON.parse(
+      storage.get("drts.driver.sos.activeCase") ?? "null",
+    );
     expect(storedAfterFail?.receipt).toBeNull();
     expect(storedAfterFail?.syncState).toBe("failed_retryable");
     expect(failStage).toBe(true);
@@ -1520,7 +1572,10 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
           return new Response(JSON.stringify({ data: { items: [] } }), {
             status: 200,
             headers: { "content-type": "application/json" },
@@ -1563,39 +1618,47 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
   });
 
   it("discards delayed ImagePicker attachment and clears SOS draft fields across driver switch (R4-B1)", async () => {
-    const delayedPick = deferred<{ canceled: boolean; assets: Array<Record<string, unknown>> }>();
+    const delayedPick = deferred<{
+      canceled: boolean;
+      assets: Array<Record<string, unknown>>;
+    }>();
     screenMocks.pickImages.mockImplementationOnce(() => delayedPick.promise);
     const fetchedUrls: string[] = [];
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      fetchedUrls.push(url);
-      if (url.includes("/api/auth/driver/device/register")) {
-        return makeRegisterSessionResponse("drv-next", "dev-next");
-      }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        fetchedUrls.push(url);
+        if (url.includes("/api/auth/driver/device/register")) {
+          return makeRegisterSessionResponse("drv-next", "dev-next");
+        }
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          const headers = new Headers(init?.headers);
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          expect(body.description ?? "").not.toContain("A-secret-details");
+          return makeSosSubmitResponse({
+            driverId: "drv-next",
+            sosEventId: "sos-b-1",
+            eventNo: "SOS-B-1",
+            auditId: "aud-b-1",
+            clientEventId: headers.get("idempotency-key") ?? "cli-b",
+          });
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        const headers = new Headers(init?.headers);
-        const body = init?.body ? JSON.parse(String(init.body)) : {};
-        expect(body.description ?? "").not.toContain("A-secret-details");
-        return makeSosSubmitResponse({
-          driverId: "drv-next",
-          sosEventId: "sos-b-1",
-          eventNo: "SOS-B-1",
-          auditId: "aud-b-1",
-          clientEventId: headers.get("idempotency-key") ?? "cli-b",
-        });
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
@@ -1647,11 +1710,17 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     });
     await flush();
 
-    const storedCase = JSON.parse(storage.get("drts.driver.sos.activeCase") ?? "null");
+    const storedCase = JSON.parse(
+      storage.get("drts.driver.sos.activeCase") ?? "null",
+    );
     expect(storedCase?.ownerDriverId).toBe("drv-next");
     expect(storedCase?.attachments).toEqual([]);
-    expect(fetchedUrls.some((u) => u.includes("driver-a-private.jpg"))).toBe(false);
-    expect(fetchedUrls.some((u) => u.includes("/attachments/upload-intents"))).toBe(false);
+    expect(fetchedUrls.some((u) => u.includes("driver-a-private.jpg"))).toBe(
+      false,
+    );
+    expect(
+      fetchedUrls.some((u) => u.includes("/attachments/upload-intents")),
+    ).toBe(false);
 
     act(() => renderer.unmount());
   });
@@ -1661,86 +1730,93 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     const delayedSecondPost = deferred<Response>();
     let failSecond = false;
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          submitCount += 1;
+          const headers = new Headers(init?.headers);
+          const key = headers.get("idempotency-key") ?? `cli-${submitCount}`;
+          if (submitCount === 1) {
+            return makeSosSubmitResponse({
+              driverId: "drv-first",
+              sosEventId: "sos-1",
+              eventNo: "SOS-FIRST-R4C",
+              auditId: "aud-done",
+              clientEventId: key,
+            });
+          }
+          if (failSecond) {
+            return new Response(
+              JSON.stringify({
+                error: { code: "BAD_GATEWAY", message: "retry" },
+              }),
+              { status: 502, headers: { "content-type": "application/json" } },
+            );
+          }
+          return delayedSecondPost.promise;
+        }
+        if (url.includes("/api/driver/sos-events/sos-1")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  status: "acknowledged",
+                  dutyAcknowledgement: {
+                    acknowledgedByActorId: "duty-1",
+                    acknowledgedAt: "2026-12-14T04:10:05.000Z",
+                    channel: "ops_console",
+                  },
+                },
+                refresh: {
+                  generatedAt: "2026-12-14T04:10:05.000Z",
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/sos-events/sos-2")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  status: "submitted",
+                  dutyAcknowledgement: {
+                    acknowledgedByActorId: null,
+                    acknowledgedAt: null,
+                    channel: null,
+                  },
+                },
+                refresh: {
+                  generatedAt: "2026-12-14T04:25:00.000Z",
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        submitCount += 1;
-        const headers = new Headers(init?.headers);
-        const key = headers.get("idempotency-key") ?? `cli-${submitCount}`;
-        if (submitCount === 1) {
-          return makeSosSubmitResponse({
-            driverId: "drv-first",
-            sosEventId: "sos-1",
-            eventNo: "SOS-FIRST-R4C",
-            auditId: "aud-done",
-            clientEventId: key,
-          });
-        }
-        if (failSecond) {
-          return new Response(
-            JSON.stringify({ error: { code: "BAD_GATEWAY", message: "retry" } }),
-            { status: 502, headers: { "content-type": "application/json" } },
-          );
-        }
-        return delayedSecondPost.promise;
-      }
-      if (url.includes("/api/driver/sos-events/sos-1")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              event: {
-                status: "acknowledged",
-                dutyAcknowledgement: {
-                  acknowledgedByActorId: "duty-1",
-                  acknowledgedAt: "2026-12-14T04:10:05.000Z",
-                  channel: "ops_console",
-                },
-              },
-              refresh: {
-                generatedAt: "2026-12-14T04:10:05.000Z",
-                staleAfterMs: 5000,
-                dataFreshness: "fresh",
-                source: "live",
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/driver/sos-events/sos-2")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              event: {
-                status: "submitted",
-                dutyAcknowledgement: {
-                  acknowledgedByActorId: null,
-                  acknowledgedAt: null,
-                  channel: null,
-                },
-              },
-              refresh: {
-                generatedAt: "2026-12-14T04:25:00.000Z",
-                staleAfterMs: 5000,
-                dataFreshness: "fresh",
-                source: "live",
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
@@ -1759,7 +1835,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     const afterFirstText = visibleScreenText(renderer);
     expect(afterFirstText).toContain("SOS-FIRST-R4C");
     expect(afterFirstText).toContain("aud-done");
-    const firstRefreshTag = new Date("2026-12-14T04:10:05.000Z").toLocaleString("zh-TW");
+    const firstRefreshTag = new Date("2026-12-14T04:10:05.000Z").toLocaleString(
+      "zh-TW",
+    );
     expect(afterFirstText).toContain(firstRefreshTag);
 
     // Operate FalseAlarmSlider (layout 300, dx 248, release, confirm Alert)
@@ -1786,9 +1864,11 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     });
 
     const lastAlertArgs = screenMocks.alerts.mock.calls.at(-1);
-    const confirmBtn = (lastAlertArgs?.[2] as Array<{ text?: string; onPress?: () => void }> | undefined)?.find(
-      (b) => typeof b.onPress === "function",
-    );
+    const confirmBtn = (
+      lastAlertArgs?.[2] as
+        | Array<{ text?: string; onPress?: () => void }>
+        | undefined
+    )?.find((b) => typeof b.onPress === "function");
     expect(confirmBtn).toBeDefined();
     await act(async () => {
       confirmBtn!.onPress!();
@@ -1825,13 +1905,15 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     failSecond = false;
     const delayedRetryPost = deferred<Response>();
     const prevImpl = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/api/driver/sos-events")) {
-        return delayedRetryPost.promise;
-      }
-      return prevImpl(input, init);
-    });
+    fetchMock.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/driver/sos-events")) {
+          return delayedRetryPost.promise;
+        }
+        return prevImpl(input, init);
+      },
+    );
     const resendBtn = findButtonByText(renderer, "重新送出");
     expect(resendBtn).toBeDefined();
     await act(async () => {
@@ -1875,34 +1957,40 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
       storage.set(key, value);
     };
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/auth/driver/device/register")) {
-        currentSessionDriver = "drv-next";
-        return makeRegisterSessionResponse("drv-next", "dev-next");
-      }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/auth/driver/device/register")) {
+          currentSessionDriver = "drv-next";
+          return makeRegisterSessionResponse("drv-next", "dev-next");
+        }
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          const headers = new Headers(init?.headers);
+          const key =
+            headers.get("idempotency-key") ?? `cli-${currentSessionDriver}`;
+          return makeSosSubmitResponse({
+            driverId: currentSessionDriver,
+            sosEventId: `sos-${currentSessionDriver}`,
+            eventNo: `SOS-${currentSessionDriver}`,
+            auditId: `aud-${currentSessionDriver}`,
+            clientEventId: key,
+          });
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        const headers = new Headers(init?.headers);
-        const key = headers.get("idempotency-key") ?? `cli-${currentSessionDriver}`;
-        return makeSosSubmitResponse({
-          driverId: currentSessionDriver,
-          sosEventId: `sos-${currentSessionDriver}`,
-          eventNo: `SOS-${currentSessionDriver}`,
-          auditId: `aud-${currentSessionDriver}`,
-          clientEventId: key,
-        });
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
@@ -1999,7 +2087,13 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       configurable: true,
     });
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
     });
     vi.setSystemTime(new Date("2026-12-14T04:10:00.000Z"));
     storage.clear();
@@ -2023,7 +2117,7 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     setDriverLocaleOwner("drv-trip-001");
   });
 
-    afterEach(async () => {
+  afterEach(async () => {
     screenMocks.setItemImpl = null;
     vi.useRealTimers();
     await clearDriverProvisioning();
@@ -2168,7 +2262,8 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
   );
 
   it("unlocks forwarded actions after reconnect with live broadcasted view, and stays locked if platform cancelled during outage (R3-B)", async () => {
-    let mode: "online_offer" | "offline" | "platform_cancelled" = "online_offer";
+    let mode: "online_offer" | "offline" | "platform_cancelled" =
+      "online_offer";
     const postedActions: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -2304,8 +2399,8 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     });
     await flushFake();
     expect(
-      findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })?.props
-        .disabled,
+      findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })
+        ?.props.disabled,
     ).toBe(true);
 
     // Reconnect with platform_cancelled -> stays locked and shows cancelled
@@ -2431,7 +2526,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
           JSON.stringify({
             data: {
               action: url.endsWith("/accept") ? "accept" : "reject",
-              outcome: url.endsWith("/accept") ? "confirmed_by_platform" : "rejected",
+              outcome: url.endsWith("/accept")
+                ? "confirmed_by_platform"
+                : "rejected",
               driverMessage: "OK",
               taskView: null,
               actionReceipt: {
@@ -2655,9 +2752,7 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
           JSON.stringify({
             data: {
               action: url.endsWith("/accept") ? "accept" : "reject",
-              outcome: url.endsWith("/accept")
-                ? "accept_pending"
-                : "rejected",
+              outcome: url.endsWith("/accept") ? "accept_pending" : "rejected",
               driverMessage: "OK",
               taskView: makeForwardedBroadcastView("FWD-rej-001", {
                 localStatus: url.endsWith("/accept")
@@ -2719,8 +2814,12 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       await act(async () => {
         lockedAccept?.props.onPress?.();
         lockedReject?.props.onPress?.();
-        findButtonByText(renderer, "accept", { includeDisabled: true })?.props.onPress?.();
-        findButtonByText(renderer, "reject", { includeDisabled: true })?.props.onPress?.();
+        findButtonByText(renderer, "accept", {
+          includeDisabled: true,
+        })?.props.onPress?.();
+        findButtonByText(renderer, "reject", {
+          includeDisabled: true,
+        })?.props.onPress?.();
       });
       await flushFake();
       expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
@@ -2757,7 +2856,8 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
   });
 
   it("invalidates pre-error in-flight Trip /task-views reads on 409 so deferred GETs never unlock accept, reject, instructions, or confirm modal (R8-C)", async () => {
-    let phase: "superseded_409" | "stale_cache" | "recovered" = "superseded_409";
+    let phase: "superseded_409" | "stale_cache" | "recovered" =
+      "superseded_409";
     let taskViewsCallCount = 0;
     let releaseDeferredGet!: () => void;
     const deferredGetPromise = new Promise<void>((resolve) => {
@@ -2967,8 +3067,12 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       await act(async () => {
         lockedAccept?.props.onPress?.();
         lockedReject?.props.onPress?.();
-        findButtonByText(renderer, "accept", { includeDisabled: true })?.props.onPress?.();
-        findButtonByText(renderer, "reject", { includeDisabled: true })?.props.onPress?.();
+        findButtonByText(renderer, "accept", {
+          includeDisabled: true,
+        })?.props.onPress?.();
+        findButtonByText(renderer, "reject", {
+          includeDisabled: true,
+        })?.props.onPress?.();
       });
       await flushFake();
       expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
@@ -2992,9 +3096,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
         findButtonByText(renderer, "重新整理")!.props.onPress();
       });
       await flushFake();
-      expect(
-        findButtonByText(renderer, "接受平台訂單")?.props.disabled,
-      ).toBe(false);
+      expect(findButtonByText(renderer, "接受平台訂單")?.props.disabled).toBe(
+        false,
+      );
       await act(async () => {
         findButtonByText(renderer, "接受平台訂單")!.props.onPress();
       });
@@ -4035,12 +4139,12 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
         expect.stringContaining("Network request failed"),
       );
       expect(
-        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })?.props
-          .disabled,
+        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })
+          ?.props.disabled,
       ).toBe(true);
       expect(
-        findButtonByText(renderer, "婉拒平台訂單", { includeDisabled: true })?.props
-          .disabled,
+        findButtonByText(renderer, "婉拒平台訂單", { includeDisabled: true })
+          ?.props.disabled,
       ).toBe(true);
 
       // 2) Live online reload unlocks -> API 409 error on /reject also clears modal, alerts, and locks until reload
@@ -4067,12 +4171,12 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
         expect.stringContaining("Reject blocked until live refresh"),
       );
       expect(
-        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })?.props
-          .disabled,
+        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })
+          ?.props.disabled,
       ).toBe(true);
       expect(
-        findButtonByText(renderer, "婉拒平台訂單", { includeDisabled: true })?.props
-          .disabled,
+        findButtonByText(renderer, "婉拒平台訂單", { includeDisabled: true })
+          ?.props.disabled,
       ).toBe(true);
 
       // 3) Live online reload unlocks -> confirm succeeds
@@ -4105,7 +4209,13 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
       configurable: true,
     });
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
     });
     vi.setSystemTime(new Date("2026-12-14T04:10:00.000Z"));
     storage.clear();
@@ -4200,7 +4310,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
           JSON.stringify({
             data: {
               action: url.endsWith("/accept") ? "accept" : "reject",
-              outcome: url.endsWith("/accept") ? "confirmed_by_platform" : "rejected",
+              outcome: url.endsWith("/accept")
+                ? "confirmed_by_platform"
+                : "rejected",
               driverMessage: "OK",
               taskView: null,
               actionReceipt: {
@@ -4697,9 +4809,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
           JSON.stringify({
             data: {
               action: url.endsWith("/accept") ? "accept" : "reject",
-              outcome: url.endsWith("/accept")
-                ? "accept_pending"
-                : "rejected",
+              outcome: url.endsWith("/accept") ? "accept_pending" : "rejected",
               driverMessage: "OK",
               taskView: null,
               actionReceipt: {
@@ -5272,7 +5382,8 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
   });
 
   it("renders read-only terminal cancelled_by_platform / lost_race instructions on Trip and Jobs without missing-task error, and applies forwarded orderSummary.serviceBucket suppression on Trip (R4-F & R4-G)", async () => {
-    let phase: "cancelled" | "lost_race" | "bucket_std" | "bucket_biz" = "cancelled";
+    let phase: "cancelled" | "lost_race" | "bucket_std" | "bucket_biz" =
+      "cancelled";
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/api/admin/flags/")) {
@@ -5567,98 +5678,109 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       ],
     });
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "file:///tmp/sos-photo-r5c.jpg") {
-        return new Response(new Blob(["abc"], { type: "image/jpeg" }), {
-          status: 200,
-        });
-      }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "file:///tmp/sos-photo-r5c.jpg") {
+          return new Response(new Blob(["abc"], { type: "image/jpeg" }), {
+            status: 200,
+          });
+        }
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          return makeSosSubmitResponse({
+            driverId: "drv-first",
+            sosEventId: "sos-att-1",
+            eventNo: "SOS-ATT-1",
+            auditId: "aud-sos-init-r5c",
+          });
+        }
+        if (
+          url.includes(
+            "/api/driver/sos-events/sos-att-1/attachments/upload-intents",
+          )
+        ) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                objectKey: "sos/sos-att-1/photo.jpg",
+                uploadUrl: "https://upload.example.test/r5c-photo.jpg",
+                method: "PUT",
+                headers: {},
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://upload.example.test/r5c-photo.jpg") {
+          if ((init?.method ?? "GET").toUpperCase() === "PUT") {
+            putCount += 1;
+          }
+          return new Response(null, { status: 200 });
+        }
+        if (
+          url.includes("/api/driver/sos-events/sos-att-1/attachments/confirm")
+        ) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                attachment: {
+                  attachmentId: "att-r5c-1",
+                  sosEventId: "sos-att-1",
+                  objectKey: "sos/sos-att-1/photo.jpg",
+                  attachmentType: "photo",
+                  originalFileName: "sos-photo-r5c.jpg",
+                  mimeType: "image/jpeg",
+                  fileSize: 1024,
+                  scanStatus: "pending",
+                  uploadedAt: "2026-12-14T04:10:02.000Z",
+                  createdAt: "2026-12-14T04:10:02.000Z",
+                  updatedAt: "2026-12-14T04:10:02.000Z",
+                },
+                actionReceipt: {
+                  actionId: "act-sos-att-r5c",
+                  auditId: "aud-sos-att-r5c",
+                  resourceType: "sos_attachment",
+                  resourceId: "att-r5c-1",
+                  status: "completed",
+                  message: "Attachment confirmed.",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/sos-events/sos-att-1")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  status: "acknowledged",
+                  dutyAcknowledgement: {
+                    acknowledgedByActorId: "ops-duty-r5c",
+                    acknowledgedAt: "2026-12-14T04:10:01.000Z",
+                    channel: "console",
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        return makeSosSubmitResponse({
-          driverId: "drv-first",
-          sosEventId: "sos-att-1",
-          eventNo: "SOS-ATT-1",
-          auditId: "aud-sos-init-r5c",
-        });
-      }
-      if (url.includes("/api/driver/sos-events/sos-att-1/attachments/upload-intents")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              objectKey: "sos/sos-att-1/photo.jpg",
-              uploadUrl: "https://upload.example.test/r5c-photo.jpg",
-              method: "PUT",
-              headers: {},
-            },
-          }),
-          { status: 201, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url === "https://upload.example.test/r5c-photo.jpg") {
-        if ((init?.method ?? "GET").toUpperCase() === "PUT") {
-          putCount += 1;
-        }
-        return new Response(null, { status: 200 });
-      }
-      if (url.includes("/api/driver/sos-events/sos-att-1/attachments/confirm")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              attachment: {
-                attachmentId: "att-r5c-1",
-                sosEventId: "sos-att-1",
-                objectKey: "sos/sos-att-1/photo.jpg",
-                attachmentType: "photo",
-                originalFileName: "sos-photo-r5c.jpg",
-                mimeType: "image/jpeg",
-                fileSize: 1024,
-                scanStatus: "pending",
-                uploadedAt: "2026-12-14T04:10:02.000Z",
-                createdAt: "2026-12-14T04:10:02.000Z",
-                updatedAt: "2026-12-14T04:10:02.000Z",
-              },
-              actionReceipt: {
-                actionId: "act-sos-att-r5c",
-                auditId: "aud-sos-att-r5c",
-                resourceType: "sos_attachment",
-                resourceId: "att-r5c-1",
-                status: "completed",
-                message: "Attachment confirmed.",
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/driver/sos-events/sos-att-1")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              event: {
-                status: "acknowledged",
-                dutyAcknowledgement: {
-                  acknowledgedByActorId: "ops-duty-r5c",
-                  acknowledgedAt: "2026-12-14T04:10:01.000Z",
-                  channel: "console",
-                },
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
@@ -5773,138 +5895,149 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       ],
     });
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "file:///tmp/sos-photo-r6d.jpg") {
-        return new Response(new Blob(["abc"], { type: "image/jpeg" }), {
-          status: 200,
-        });
-      }
-      if (url.includes("/api/auth/driver/device/register")) {
-        return makeRegisterSessionResponse("drv-next-r6d", "dev-next-r6d");
-      }
-      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
-        return new Response(JSON.stringify({ data: { items: [] } }), {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "file:///tmp/sos-photo-r6d.jpg") {
+          return new Response(new Blob(["abc"], { type: "image/jpeg" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/api/auth/driver/device/register")) {
+          return makeRegisterSessionResponse("drv-next-r6d", "dev-next-r6d");
+        }
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            clientEventId?: string;
+          };
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  sosEventId: "sos-r6d-1",
+                  incidentId: "INC-sos-r6d-1",
+                  eventNo: "SOS-R6D-1",
+                  clientEventId: body.clientEventId ?? "cli-r6d",
+                  driverId: "drv-first",
+                  status: "submitted",
+                  dutyAcknowledgement: {
+                    acknowledgedAt: null,
+                    acknowledgedByActorId: null,
+                  },
+                  createdAt: "2026-12-14T04:10:00.000Z",
+                  updatedAt: "2026-12-14T04:10:00.000Z",
+                },
+                receipt: {
+                  sosEventId: "sos-r6d-1",
+                  incidentId: "INC-sos-r6d-1",
+                  eventNo: "SOS-R6D-1",
+                  clientEventId: body.clientEventId ?? "cli-r6d",
+                  fleetReportConfirmedAt: "2026-12-14T04:10:00.000Z",
+                  duplicate: false,
+                  serverReceivedAt: "2026-12-14T04:10:00.000Z",
+                },
+                actionReceipt: {
+                  actionId: "act-sos-r6d",
+                  auditId: "aud-sos-init-r6d",
+                  resourceType: "sos_event",
+                  resourceId: "sos-r6d-1",
+                  status: "completed",
+                  message: "SOS SOS-R6D-1 recorded.",
+                },
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (
+          url.includes(
+            "/api/driver/sos-events/sos-r6d-1/attachments/upload-intents",
+          )
+        ) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                objectKey: "sos/sos-r6d-1/photo.jpg",
+                uploadUrl: "https://upload.example.test/r6d-photo.jpg",
+                method: "PUT",
+                headers: {},
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://upload.example.test/r6d-photo.jpg") {
+          // Wait for the concurrent duty write to start before PUT proceeds
+          await dutyWriteReached.promise;
+          if ((init?.method ?? "GET").toUpperCase() === "PUT") {
+            putCount += 1;
+          }
+          return new Response(null, { status: 200 });
+        }
+        if (
+          url.includes("/api/driver/sos-events/sos-r6d-1/attachments/confirm")
+        ) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                attachment: {
+                  attachmentId: "att-r5c-1",
+                  sosEventId: "sos-r6d-1",
+                  objectKey: "sos/sos-r6d-1/photo.jpg",
+                  attachmentType: "photo",
+                  originalFileName: "sos-photo-r6d.jpg",
+                  mimeType: "image/jpeg",
+                  fileSize: 1024,
+                  scanStatus: "pending",
+                  uploadedAt: "2026-12-14T04:10:02.000Z",
+                  createdAt: "2026-12-14T04:10:02.000Z",
+                  updatedAt: "2026-12-14T04:10:02.000Z",
+                },
+                actionReceipt: {
+                  actionId: "act-sos-att-r5c",
+                  auditId: "aud-sos-att-r5c",
+                  resourceType: "sos_attachment",
+                  resourceId: "att-r5c-1",
+                  status: "completed",
+                  message: "Attachment confirmed.",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/sos-events/sos-r6d-1")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  status: "acknowledged",
+                  dutyAcknowledgement: {
+                    acknowledgedByActorId: "ops-duty-r5c",
+                    acknowledgedAt: "2026-12-14T04:10:01.000Z",
+                    channel: "console",
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }
-      if (url.endsWith("/api/driver/sos-events")) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as {
-          clientEventId?: string;
-        };
-        return new Response(
-          JSON.stringify({
-            data: {
-              event: {
-                sosEventId: "sos-r6d-1",
-                incidentId: "INC-sos-r6d-1",
-                eventNo: "SOS-R6D-1",
-                clientEventId: body.clientEventId ?? "cli-r6d",
-                driverId: "drv-first",
-                status: "submitted",
-                dutyAcknowledgement: {
-                  acknowledgedAt: null,
-                  acknowledgedByActorId: null,
-                },
-                createdAt: "2026-12-14T04:10:00.000Z",
-                updatedAt: "2026-12-14T04:10:00.000Z",
-              },
-              receipt: {
-                sosEventId: "sos-r6d-1",
-                incidentId: "INC-sos-r6d-1",
-                eventNo: "SOS-R6D-1",
-                clientEventId: body.clientEventId ?? "cli-r6d",
-                fleetReportConfirmedAt: "2026-12-14T04:10:00.000Z",
-                duplicate: false,
-                serverReceivedAt: "2026-12-14T04:10:00.000Z",
-              },
-              actionReceipt: {
-                actionId: "act-sos-r6d",
-                auditId: "aud-sos-init-r6d",
-                resourceType: "sos_event",
-                resourceId: "sos-r6d-1",
-                status: "completed",
-                message: "SOS SOS-R6D-1 recorded.",
-              },
-            },
-          }),
-          { status: 201, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/driver/sos-events/sos-r6d-1/attachments/upload-intents")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              objectKey: "sos/sos-r6d-1/photo.jpg",
-              uploadUrl: "https://upload.example.test/r6d-photo.jpg",
-              method: "PUT",
-              headers: {},
-            },
-          }),
-          { status: 201, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url === "https://upload.example.test/r6d-photo.jpg") {
-        // Wait for the concurrent duty write to start before PUT proceeds
-        await dutyWriteReached.promise;
-        if ((init?.method ?? "GET").toUpperCase() === "PUT") {
-          putCount += 1;
-        }
-        return new Response(null, { status: 200 });
-      }
-      if (url.includes("/api/driver/sos-events/sos-r6d-1/attachments/confirm")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              attachment: {
-                attachmentId: "att-r5c-1",
-                sosEventId: "sos-r6d-1",
-                objectKey: "sos/sos-r6d-1/photo.jpg",
-                attachmentType: "photo",
-                originalFileName: "sos-photo-r6d.jpg",
-                mimeType: "image/jpeg",
-                fileSize: 1024,
-                scanStatus: "pending",
-                uploadedAt: "2026-12-14T04:10:02.000Z",
-                createdAt: "2026-12-14T04:10:02.000Z",
-                updatedAt: "2026-12-14T04:10:02.000Z",
-              },
-              actionReceipt: {
-                actionId: "act-sos-att-r5c",
-                auditId: "aud-sos-att-r5c",
-                resourceType: "sos_attachment",
-                resourceId: "att-r5c-1",
-                status: "completed",
-                message: "Attachment confirmed.",
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/driver/sos-events/sos-r6d-1")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              event: {
-                status: "acknowledged",
-                dutyAcknowledgement: {
-                  acknowledgedByActorId: "ops-duty-r5c",
-                  acknowledgedAt: "2026-12-14T04:10:01.000Z",
-                  channel: "console",
-                },
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ data: {} }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
+      },
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
@@ -5952,7 +6085,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
 
     expect(putCount).toBe(1);
     expect(visibleScreenText(renderer)).toContain("aud-sos-att-r5c");
-    const finalStored = JSON.parse(storage.get("drts.driver.sos.activeCase")!) as {
+    const finalStored = JSON.parse(
+      storage.get("drts.driver.sos.activeCase")!,
+    ) as {
       syncState: string;
       status: string | null;
       receipt: { eventNo: string } | null;
@@ -6553,7 +6688,10 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     expect(confirmCount).toBe(0);
 
     // Case 1: Remount from exact captured snapshot -> must show SOS-R7D-1 and "重新送出", and complete on press
-    storage.set("drts.driver.sos.activeCase", capturedFirstReceiptLocalSnapshot!);
+    storage.set(
+      "drts.driver.sos.activeCase",
+      capturedFirstReceiptLocalSnapshot!,
+    );
     let remounted!: ScreenTestRenderer;
     await act(async () => {
       remounted = createScreen(<Sos />);
@@ -6712,7 +6850,10 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
                     message: "503 on unexpected main re-POST",
                   },
                 }),
-                { status: 503, headers: { "content-type": "application/json" } },
+                {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                },
               );
             }
             const body = JSON.parse(String(init?.body ?? "{}")) as {
@@ -6773,9 +6914,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
             return new Response(null, { status: 200 });
           }
           if (
-            url.includes(
-              "/api/driver/sos-events/sos-r9c-1/attachments/confirm",
-            )
+            url.includes("/api/driver/sos-events/sos-r9c-1/attachments/confirm")
           ) {
             confirmCount += 1;
             return new Response(
@@ -6857,10 +6996,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       expect(putCount).toBe(0);
       expect(confirmCount).toBe(0);
 
-      storage.set(
-        "drts.driver.sos.activeCase",
-        capturedReceiptLocalSnapshot!,
-      );
+      storage.set("drts.driver.sos.activeCase", capturedReceiptLocalSnapshot!);
       let remounted!: ScreenTestRenderer;
       await act(async () => {
         remounted = createScreen(<Sos />);
@@ -6996,7 +7132,10 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
                     message: "503 on unexpected main re-POST",
                   },
                 }),
-                { status: 503, headers: { "content-type": "application/json" } },
+                {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                },
               );
             }
             const body = JSON.parse(String(init?.body ?? "{}")) as {
@@ -7062,10 +7201,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
             url === `https://upload.example.test/r9c-init-${orderMode}.jpg` ||
             url === `https://upload.example.test/r9c-supp-${orderMode}.jpg`
           ) {
-            if (
-              orderMode === "reverse" &&
-              url.includes("r9c-init")
-            ) {
+            if (orderMode === "reverse" && url.includes("r9c-init")) {
               await dutyWriteReached.promise;
             }
             if ((init?.method ?? "GET").toUpperCase() === "PUT") {
@@ -7231,7 +7367,10 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         attachments: Array<{ scanStatus: string | null }>;
         supplements: Array<{
           state: string;
-          attachments: Array<{ uploadState: string; scanStatus: string | null }>;
+          attachments: Array<{
+            uploadState: string;
+            scanStatus: string | null;
+          }>;
         }>;
       };
       expect(persistedAfterSupp.syncState).toBe("complete");
@@ -7386,7 +7525,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       }
       if (url.includes("/api/admin/flags/")) {
         return new Response(
-          JSON.stringify({ data: { key: "driver-app.earnings", enabled: true } }),
+          JSON.stringify({
+            data: { key: "driver-app.earnings", enabled: true },
+          }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -7400,7 +7541,10 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
                       {
                         platformCode: "drts",
                         tripCount: 1,
-                        grossEarning: { currency: "TWD", amountMinor: 98765400 },
+                        grossEarning: {
+                          currency: "TWD",
+                          amountMinor: 98765400,
+                        },
                         serviceFee: { currency: "TWD", amountMinor: 0 },
                         subsidy: { currency: "TWD", amountMinor: 0 },
                         netAmount: { currency: "TWD", amountMinor: 98765400 },
@@ -7677,7 +7821,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
               outcome: url.endsWith("/accept") ? "accept_pending" : "rejected",
               driverMessage: "已送出。",
               taskView: makeForwardedBroadcastView("FWD-rej-001", {
-                localStatus: url.endsWith("/accept") ? "accept_pending" : "rejected",
+                localStatus: url.endsWith("/accept")
+                  ? "accept_pending"
+                  : "rejected",
                 driverActionState: "awaiting_platform",
                 allowedActions: [],
                 availableActions: [],
@@ -7720,7 +7866,11 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
       onlineFlag = false;
-      (globalThis as unknown as { window: { dispatchEvent: (e: { type: string }) => void } }).window.dispatchEvent({ type: "offline" });
+      (
+        globalThis as unknown as {
+          window: { dispatchEvent: (e: { type: string }) => void };
+        }
+      ).window.dispatchEvent({ type: "offline" });
     });
     await flushFake();
 
@@ -7747,7 +7897,11 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
       onlineFlag = false;
-      (globalThis as unknown as { window: { dispatchEvent: (e: { type: string }) => void } }).window.dispatchEvent({ type: "offline" });
+      (
+        globalThis as unknown as {
+          window: { dispatchEvent: (e: { type: string }) => void };
+        }
+      ).window.dispatchEvent({ type: "offline" });
     });
     await flushFake();
 
@@ -7760,12 +7914,20 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     // Dispatching "online" without a live reload must STILL keep actions locked
     onlineFlag = true;
     await act(async () => {
-      (globalThis as unknown as { window: { dispatchEvent: (e: { type: string }) => void } }).window.dispatchEvent({ type: "online" });
+      (
+        globalThis as unknown as {
+          window: { dispatchEvent: (e: { type: string }) => void };
+        }
+      ).window.dispatchEvent({ type: "online" });
     });
     await flushFake();
-    const lockedAfterOnlineEvent = findButtonByText(jobsRenderer, "接受平台訂單", {
-      includeDisabled: true,
-    });
+    const lockedAfterOnlineEvent = findButtonByText(
+      jobsRenderer,
+      "接受平台訂單",
+      {
+        includeDisabled: true,
+      },
+    );
     expect(lockedAfterOnlineEvent).toBeUndefined();
 
     // Online reload control on Jobs restores accepting -> 1 POST
@@ -8019,12 +8181,20 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     taskViewsGate.resolve();
     await flushFake();
 
-    const tripAcceptPreOffline = findButtonByText(tripRenderer, "接受平台訂單", {
-      includeDisabled: true,
-    });
-    const tripRejectPreOffline = findButtonByText(tripRenderer, "婉拒平台訂單", {
-      includeDisabled: true,
-    });
+    const tripAcceptPreOffline = findButtonByText(
+      tripRenderer,
+      "接受平台訂單",
+      {
+        includeDisabled: true,
+      },
+    );
+    const tripRejectPreOffline = findButtonByText(
+      tripRenderer,
+      "婉拒平台訂單",
+      {
+        includeDisabled: true,
+      },
+    );
     expect(tripAcceptPreOffline?.props.disabled).toBe(true);
     expect(tripRejectPreOffline?.props.disabled).toBe(true);
     await act(async () => {
@@ -8039,9 +8209,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       findButtonByText(tripRenderer, "重新整理")!.props.onPress();
     });
     await flushFake();
-    expect(
-      findButtonByText(tripRenderer, "接受平台訂單")?.props.disabled,
-    ).toBe(false);
+    expect(findButtonByText(tripRenderer, "接受平台訂單")?.props.disabled).toBe(
+      false,
+    );
     act(() => tripRenderer.unmount());
 
     // 2) Jobs: pause /task-views after nowIso captured -> offline -> +1s -> online -> resolve original 5s fresh/live
@@ -8109,12 +8279,20 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     });
     await flushFake();
 
-    const expiredAccept = findButtonByText(earliestTripRenderer, "接受平台訂單", {
-      includeDisabled: true,
-    });
-    const expiredReject = findButtonByText(earliestTripRenderer, "婉拒平台訂單", {
-      includeDisabled: true,
-    });
+    const expiredAccept = findButtonByText(
+      earliestTripRenderer,
+      "接受平台訂單",
+      {
+        includeDisabled: true,
+      },
+    );
+    const expiredReject = findButtonByText(
+      earliestTripRenderer,
+      "婉拒平台訂單",
+      {
+        includeDisabled: true,
+      },
+    );
     expect(expiredAccept?.props.disabled).toBe(true);
     expect(expiredReject?.props.disabled).toBe(true);
     expect(visibleScreenText(earliestTripRenderer)).toContain("已過期");
@@ -8376,7 +8554,8 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     expect(
       renderer.root
         .findAllByType("TextInput")
-        .find((node) => node.props.autoCapitalize === "characters")?.props.value,
+        .find((node) => node.props.autoCapitalize === "characters")?.props
+        .value,
     ).toBe("DRAFT-SIG-KEEP");
 
     // 2) proof_required instruction's `complete` button MUST open the same Modal (0 extra POSTs before confirm)
@@ -8428,8 +8607,8 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     expect(
       renderer.root
         .findAllByType("TextInput")
-        .find((node) => node.props.autoCapitalize === "characters")?.props.value ??
-        "",
+        .find((node) => node.props.autoCapitalize === "characters")?.props
+        .value ?? "",
     ).toBe("");
     act(() => renderer.unmount());
 
@@ -8473,7 +8652,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       otherTaskRenderer = createScreen(<Trip />);
     });
     await flush();
-    expect(visibleScreenText(otherTaskRenderer)).not.toContain("aud-proof-done");
+    expect(visibleScreenText(otherTaskRenderer)).not.toContain(
+      "aud-proof-done",
+    );
     act(() => otherTaskRenderer.unmount());
   });
 
@@ -8688,9 +8869,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     await flush();
     expect(postCalls).toEqual([]);
     const tripModals = tripRenderer.root.findAllByType("Modal");
-    expect(tripModals.some((m) => collectNodeText(m).includes("EXT-ORD-002"))).toBe(
-      true,
-    );
+    expect(
+      tripModals.some((m) => collectNodeText(m).includes("EXT-ORD-002")),
+    ).toBe(true);
     await act(async () => {
       findButtonByText(tripRenderer, "確認婉拒")!.props.onPress();
     });
@@ -8887,7 +9068,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
                   localStatus: isPendingAcc
                     ? "pending_acceptance"
                     : "proof_pending",
-                  driverActionState: isPendingAcc ? "action_required" : "blocked",
+                  driverActionState: isPendingAcc
+                    ? "action_required"
+                    : "blocked",
                   allowedActions:
                     scenario === "enabled_proof_pending" ? ["complete"] : [],
                   availableActions:
@@ -9186,7 +9369,13 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
                       { action: "accept", enabled: true, riskLevel: "low" },
                       { action: "reject", enabled: true, riskLevel: "medium" },
                     ]
-                  : [{ action: "complete", enabled: true, riskLevel: "medium" }];
+                  : [
+                      {
+                        action: "complete",
+                        enabled: true,
+                        riskLevel: "medium",
+                      },
+                    ];
         return new Response(
           JSON.stringify({
             data: {
@@ -9317,7 +9506,13 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
 
   it("blocks background pendingTaskCompletion replay when complete action is disabled (read-only), and replays with receipt once authorized (R9-D)", async () => {
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
     });
     vi.setSystemTime(new Date("2026-12-14T09:30:00.000Z"));
     const nowIso = new Date().toISOString();
@@ -9537,7 +9732,13 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
 
   it("aborts background pendingTaskCompletion replay with zero POST and preserves draft when Trip switches to read-only during final storage read (R10-D)", async () => {
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
     });
     vi.setSystemTime(new Date("2026-12-14T09:40:00.000Z"));
     const nowIso = new Date().toISOString();

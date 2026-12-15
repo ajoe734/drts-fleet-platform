@@ -1962,10 +1962,7 @@ export class ForwarderService implements OnModuleInit {
     }
     for (const [driverId, leftClaim] of leftEntries) {
       if (
-        !this.areAcceptRelayClaimsEqual(
-          leftClaim,
-          right?.[driverId] ?? null,
-        )
+        !this.areAcceptRelayClaimsEqual(leftClaim, right?.[driverId] ?? null)
       ) {
         return false;
       }

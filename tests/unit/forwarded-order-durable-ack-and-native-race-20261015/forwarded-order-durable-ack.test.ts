@@ -70,7 +70,10 @@ function handleForwardedOrderClaimAndReadbackSql(
   if (!text.includes("ops.phase1_forwarded_orders")) {
     return null;
   }
-  if (text.includes("UPDATE") && text.includes("#- ARRAY['acceptRelayClaims'")) {
+  if (
+    text.includes("UPDATE") &&
+    text.includes("#- ARRAY['acceptRelayClaims'")
+  ) {
     const mirrorOrderId = String(values?.[0]);
     const instanceId = String(values?.[1]);
     const offerEpoch = Number(values?.[2]);

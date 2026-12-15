@@ -83,10 +83,7 @@ import {
   useDriverLocale,
   useDriverStringResources,
 } from "@/lib/driver-locale-context";
-import {
-  driverMessage,
-  localizeDriverText,
-} from "@/lib/locale-presentation";
+import { driverMessage, localizeDriverText } from "@/lib/locale-presentation";
 import { getDriverStringResources } from "@/lib/strings";
 
 type TaskFilterValue =
@@ -164,9 +161,8 @@ function formatStatusLabel(status: string | null) {
     return driverMessage("m0949");
   }
 
-  const { driverForwardedTaskStatusLabels } = getDriverStringResources(
-    getDriverLocale(),
-  );
+  const { driverForwardedTaskStatusLabels } =
+    getDriverStringResources(getDriverLocale());
   return (
     driverForwardedTaskStatusLabels[
       status as keyof typeof driverForwardedTaskStatusLabels
@@ -347,9 +343,8 @@ function buildAllowedActionSummary(task: UnifiedDriverTaskView) {
   }
 
   if (task.allowedActions.length > 0) {
-    const { driverTaskActionLabels } = getDriverStringResources(
-      getDriverLocale(),
-    );
+    const { driverTaskActionLabels } =
+      getDriverStringResources(getDriverLocale());
     return task.allowedActions
       .map((action) => driverTaskActionLabels[action])
       .join(" / ");
@@ -1327,11 +1322,15 @@ function DenseTaskRow({
         <View style={styles.swipeActionLayer}>
           <View style={[styles.swipeActionPanel, styles.swipeActionAccept]}>
             <Ionicons name="checkmark" size={18} color="#FFFFFF" />
-            <Text style={styles.swipeActionLabel}>{driverMessage("m1169")}</Text>
+            <Text style={styles.swipeActionLabel}>
+              {driverMessage("m1169")}
+            </Text>
           </View>
           <View style={[styles.swipeActionPanel, styles.swipeActionReject]}>
             <Ionicons name="close" size={18} color="#FFFFFF" />
-            <Text style={styles.swipeActionLabel}>{driverMessage("m1143")}</Text>
+            <Text style={styles.swipeActionLabel}>
+              {driverMessage("m1143")}
+            </Text>
           </View>
         </View>
       ) : null}
@@ -1402,7 +1401,9 @@ function DenseTaskRow({
                 {driverMessage("m2021")}
               </Text>
             ) : actionable && !busy ? (
-              <Text style={styles.denseSwipeHint}>{driverMessage("m0271")}</Text>
+              <Text style={styles.denseSwipeHint}>
+                {driverMessage("m0271")}
+              </Text>
             ) : null}
           </View>
           <View style={styles.denseAside}>
@@ -1526,9 +1527,12 @@ export default function JobsScreen() {
   };
   const [pendingForwardedReject, setPendingForwardedRejectState] =
     useState<PendingForwardedRejectTarget | null>(null);
-  const pendingForwardedRejectRef =
-    useRef<PendingForwardedRejectTarget | null>(null);
-  function setPendingForwardedReject(next: PendingForwardedRejectTarget | null) {
+  const pendingForwardedRejectRef = useRef<PendingForwardedRejectTarget | null>(
+    null,
+  );
+  function setPendingForwardedReject(
+    next: PendingForwardedRejectTarget | null,
+  ) {
     pendingForwardedRejectRef.current = next;
     setPendingForwardedRejectState(next);
   }
@@ -1625,8 +1629,7 @@ export default function JobsScreen() {
   const loadTasks = async () => {
     const generation = ++jobsLoadGenerationRef.current;
     const startNetworkEpoch = networkEpochRef.current;
-    const startedOnline =
-      readNavigatorOnline() && !networkOfflineRef.current;
+    const startedOnline = readNavigatorOnline() && !networkOfflineRef.current;
     if (!isDriverIdentityProvisioned()) {
       setTasks([]);
       setOrderMap({});
@@ -1702,7 +1705,9 @@ export default function JobsScreen() {
           listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
         };
         let legacyTasks: DriverTaskRecord[];
-        if (typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function") {
+        if (
+          typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function"
+        ) {
           const legacyResponse =
             await clientWithLegacyMeta.listDriverTasksWithMeta();
           if (!isCurrentLoad()) return;
@@ -1732,10 +1737,7 @@ export default function JobsScreen() {
       const pendingCompletion = await pendingCompletionPromise;
       if (!isCurrentLoad()) return;
 
-      const nextOrderMap = await loadDriverOrderSummaries(
-        client,
-        fetchedTasks,
-      );
+      const nextOrderMap = await loadDriverOrderSummaries(client, fetchedTasks);
       if (!isCurrentLoad()) return;
 
       const completedWithoutDisconnect =
@@ -1840,7 +1842,9 @@ export default function JobsScreen() {
       setFallbackMode(false);
       setUsingCachedSnapshot(false);
       setJobsRefreshOfflineLocked(false);
-      setError(() => () => getErrorMessage(nextError) || driverMessage("m0563"));
+      setError(
+        () => () => getErrorMessage(nextError) || driverMessage("m0563"),
+      );
     }
   };
 

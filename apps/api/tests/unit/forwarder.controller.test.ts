@@ -6451,9 +6451,9 @@ describe("ForwarderController", () => {
     );
     // Expire Claim #1 on the stored row
     const row2 = storedOrders.get(order2.mirrorOrderId)!;
-    (
-      row2.acceptRelayClaims as Record<string, { claimedAt: string }>
-    )[driverA].claimedAt = new Date(Date.now() - 60_000).toISOString();
+    (row2.acceptRelayClaims as Record<string, { claimedAt: string }>)[
+      driverA
+    ].claimedAt = new Date(Date.now() - 60_000).toISOString();
 
     expect(await forwarderRepository.claimAcceptRelay(newClaim)).toBe(
       "acquired",
@@ -7790,7 +7790,8 @@ describe("ForwarderController", () => {
       externalOrderId: string;
       suppressionBucket: "standard_taxi" | "business_dispatch";
     }) => {
-      const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
       let suppressionActive = false;
       const registryRepoStub = {
         isEnabled: () => true,
@@ -8469,7 +8470,8 @@ describe("ForwarderController", () => {
     // All 3 entrypoints must reject with 409 FORWARDED_OFFER_SUPERSEDED, 0 adapter calls,
     // no candidate removal, and no epoch-2 audit entry for the stale requestId.
     for (const entrypoint of ["accept", "reject", "relay"] as const) {
-      const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
       const auditNotificationService = new AuditNotificationService();
       const regulatoryRegistryService = new RegulatoryRegistryService(
         undefined,
@@ -8479,10 +8481,6 @@ describe("ForwarderController", () => {
           isEnabled: () => true,
           loadDriverMatchingSuppressions: async () => [],
         } as never,
-      );
-      const vehicleEligibilityService = new VehicleEligibilityService(
-        regulatoryRegistryService,
-        auditNotificationService,
       );
       const presenceRecords = new Map<
         string,
@@ -8633,7 +8631,8 @@ describe("ForwarderController", () => {
 
     // Case ②-removed: driverA removed in round 2 -> 404 DRIVER_TASK_VIEW_NOT_FOUND with no side effects
     {
-      const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
       const auditNotificationService = new AuditNotificationService();
       const regulatoryRegistryService = new RegulatoryRegistryService(
         undefined,
@@ -8643,10 +8642,6 @@ describe("ForwarderController", () => {
           isEnabled: () => true,
           loadDriverMatchingSuppressions: async () => [],
         } as never,
-      );
-      const vehicleEligibilityService = new VehicleEligibilityService(
-        regulatoryRegistryService,
-        auditNotificationService,
       );
       const presenceRecords = new Map<
         string,
@@ -8774,7 +8769,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r14b2-rem-get",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
 
       releasePresenceGate();
       await expect(stalePromise).rejects.toMatchObject({
@@ -8784,9 +8782,11 @@ describe("ForwarderController", () => {
       expect(cold.acceptSpy).toHaveBeenCalledTimes(0);
       expect(
         (
-          (storedOrders.get(ingested.mirrorOrderId) as {
-            driverActionAudits?: Array<{ requestId?: string }>;
-          })?.driverActionAudits ?? []
+          (
+            storedOrders.get(ingested.mirrorOrderId) as {
+              driverActionAudits?: Array<{ requestId?: string }>;
+            }
+          )?.driverActionAudits ?? []
         ).some((audit) => audit.requestId === "req-r14b2-rem-stale"),
       ).toBe(false);
     }
@@ -8899,7 +8899,8 @@ describe("ForwarderController", () => {
     };
 
     const makeThreeInstanceHarness = async () => {
-      const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
       const auditNotificationService = new AuditNotificationService();
       const regulatoryRegistryService = new RegulatoryRegistryService(
         undefined,
@@ -8976,7 +8977,10 @@ describe("ForwarderController", () => {
       });
 
       const sentByDriver: string[] = [];
-      const wrapAdapter = (adapter: SandboxAdapter, onSend?: () => Promise<void>) => {
+      const wrapAdapter = (
+        adapter: SandboxAdapter,
+        onSend?: () => Promise<void>,
+      ) => {
         const orig = adapter.accept.bind(adapter);
         vi.spyOn(adapter, "accept").mockImplementation(async (input) => {
           sentByDriver.push(input.driverId);
@@ -9048,7 +9052,9 @@ describe("ForwarderController", () => {
       expect(sentByDriver.filter((d) => d === driverB)).toHaveLength(1);
       expect(r1.data.outcome).toBe("accept_pending");
       expect(r3.data.outcome).toBe("accept_pending");
-      expect(r3.data.actionReceipt?.auditId).toBe(r1.data.actionReceipt?.auditId);
+      expect(r3.data.actionReceipt?.auditId).toBe(
+        r1.data.actionReceipt?.auditId,
+      );
     }
 
     // Case ②: inst2(B) rejects and pauses right before repo.persistChanges;
@@ -9086,8 +9092,9 @@ describe("ForwarderController", () => {
       const rejectPersistGate = new Promise<void>((r) => {
         releaseRejectPersist = r;
       });
-      const origPersist =
-        h.forwarderRepository.persistChanges.bind(h.forwarderRepository);
+      const origPersist = h.forwarderRepository.persistChanges.bind(
+        h.forwarderRepository,
+      );
       let pausedBRejectPersist = false;
       vi.spyOn(h.forwarderRepository, "persistChanges").mockImplementation(
         async (changes) => {
@@ -9115,7 +9122,10 @@ describe("ForwarderController", () => {
         aReturnRelease = r;
       });
       const sentByDriver: string[] = [];
-      const wrapAdapter = (adapter: SandboxAdapter, onSend?: () => Promise<void>) => {
+      const wrapAdapter = (
+        adapter: SandboxAdapter,
+        onSend?: () => Promise<void>,
+      ) => {
         const orig = adapter.accept.bind(adapter);
         vi.spyOn(adapter, "accept").mockImplementation(async (input) => {
           sentByDriver.push(input.driverId);
