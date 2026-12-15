@@ -1170,13 +1170,10 @@ test("two argument_delta chunks sharing the identical sequence number (not stric
 // must still be judged, not silently dropped by the byCall grouping. ---
 
 test("duplicated apiObservations for a call with no provider-wire row at all fails, not not_run (finding 1, round 5)", () => {
-  const [d, , p, r] = fullCall();
-  const result = run(
-    [d, p, r, { ...p, elapsed_ms: 1 }, { ...r, elapsed_ms: 1 }],
-    {
-      apiObservations: [apiObservationFor(), apiObservationFor()],
-    },
-  );
+  const [, , p, r] = fullCall();
+  const result = run([p, r, { ...p, elapsed_ms: 1 }, { ...r, elapsed_ms: 1 }], {
+    apiObservations: [apiObservationFor(), apiObservationFor()],
+  });
   assert.equal(result.status, "fail");
   assert.equal(
     result.reason,
@@ -1498,6 +1495,238 @@ test("[C,D] (delta after complete) with no apiObservations at all still fails on
     result.reason,
     "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
   );
+});
+
+// --- Codex round-6 reopen, finding 1: a witnessed API dispatch failure
+// recorded directly on the apiObservations entry itself (case/call/
+// generation/turn already proved by apiRowsByCall) must fail the call
+// regardless of whether the provider-wire side also carries a tool_name to
+// match against it -- toolName matching is required only for a PASS, never
+// to recognize a failure the API alone already proved. ---
+
+test("a genuine error_code fails even when `C` is missing its own tool_name (finding 1, round 6)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const result = run([d, omit(c, "tool_name"), p, r, s], {
+    apiObservations: [
+      apiObservationFor({
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[D,P,R] with no arguments_complete or tool_result_sent: a genuine error_code fails instead of staying not_run (finding 1, round 6)", () => {
+  const [d, , p, r] = fullCall();
+  const result = run([d, p, r], {
+    apiObservations: [
+      apiObservationFor({
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[P,R] alone (no D, C or S at all): a genuine error_code fails instead of staying not_run, and is not masked by adding a clean call B (finding 1, round 6)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [p, r, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({
+        callId: CALL_A,
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a 200/rejected apiObservations outcome fails even with no provider-wire evidence beyond [P,R] (finding 1, round 6)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A });
+  const result = run([p, r], {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A, outcome: "rejected" }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("an HTTP 500/unknown apiObservations outcome fails even with no provider-wire evidence beyond [P,R] (finding 1, round 6)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A });
+  const result = run([p, r], {
+    apiObservations: [
+      apiObservationFor({
+        callId: CALL_A,
+        statusCode: 500,
+        outcome: "unknown",
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[P,R] alone with a SUCCESSFUL apiObservations entry stays not_run, and does not block a clean call B's pass (finding 1, round 6 regression guard)", () => {
+  const [, , p, r] = fullCall({ callId: CALL_A });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [p, r, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex round-6 reopen, finding 2: native-provider-observation.ts's
+// `sequence` counter is only ever comparable WITHIN the same socket -- a row
+// from a different (or unidentifiable) connection must never have its
+// `sequence` compared against this call's other rows, even when the raw
+// number happens to look valid. ---
+
+test("a tool_result_sent from a brand-new socket with no connection_sha256 at all is not a false order violation, even when its own sequence number collides with this call's other rows (finding 2, round 6)", () => {
+  const d = delta({ sequence: 2 });
+  const c = complete({ sequence: 3 });
+  const p = dispatched();
+  const r = apiResponseReceived();
+  const s2 = omit(
+    resultSent({ sequence: 2 }),
+    "connection_sha256",
+    "tool_name",
+    "provider_turn_sha256",
+  );
+  const result = run([d, c, p, r, s2], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("the same unidentifiable-socket tool_result_sent, with its own sequence number corrected to fit array order, still stays not_run -- and a clean call B still passes (finding 2, round 6)", () => {
+  const d = delta({ sequence: 2 });
+  const c = complete({ sequence: 3 });
+  const p = dispatched();
+  const r = apiResponseReceived();
+  const s2 = omit(
+    resultSent({ sequence: 4 }),
+    "connection_sha256",
+    "tool_name",
+    "provider_turn_sha256",
+  );
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const result = run([d, c, p, r, s2, ...cleanCall], {
+    apiObservations: [
+      apiObservationFor(),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex round-6 reopen, finding 3: a tool_dispatched/api_response_received
+// marker whose correlation_sha256 coincidentally matches this call's digest
+// (e.g. a session-scoped fallback) but whose OWN `generation` does not match
+// the bound apiObservations entry's genuine generation must never be trusted
+// for cross-side ordering -- its array position proves nothing about this
+// call's real order, so it must not manufacture an "early dispatch" fail. ---
+
+test("a dispatch marker correlating to this call under a DIFFERENT generation than the bound apiObservations entry stays not_run instead of reporting a false early-dispatch violation (finding 3, round 6)", () => {
+  const [d, c, , r, s] = fullCall();
+  const unboundDispatch = dispatched({ generation: 2 });
+  // unboundDispatch appears BEFORE arguments_complete -- if it were trusted
+  // as this call's real dispatch marker, this would look like an early
+  // dispatch. It is not genuinely bound to this call's generation (1), so it
+  // must not be treated as evidence of this call's order at all.
+  const result = run([d, unboundDispatch, c, r, s], {
+    apiObservations: [apiObservationFor({ generation: 1 })],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("the same generation-unbound dispatch marker does not block a clean call B's pass (finding 3, round 6)", () => {
+  const [d, c, , r, s] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const unboundDispatch = dispatched({ callId: CALL_A, generation: 2 });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const result = run([d, unboundDispatch, c, r, s, ...cleanCall], {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A, generation: 1 }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("a generation-unbound dispatch marker placed AFTER arguments_complete also stays not_run (finding 3, round 6 regression guard)", () => {
+  const [d, c, , r, s] = fullCall();
+  const unboundDispatch = dispatched({ generation: 2 });
+  const result = run([d, c, unboundDispatch, r, s], {
+    apiObservations: [apiObservationFor({ generation: 1 })],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
 });
 
 test("Gemini Live stays not_run with the original protocol-boundary reason regardless of event shape", () => {

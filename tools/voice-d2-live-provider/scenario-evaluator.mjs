@@ -167,6 +167,25 @@ function hasValidProviderTurn(obs) {
   return isHexDigest(obs.provider_turn_sha256);
 }
 
+// A tool_dispatched/api_response_received marker's correlation_sha256 can
+// coincidentally equal this call's digest via live-observation-bridge.mjs's
+// session-scoped fallback for a request from an ENTIRELY DIFFERENT
+// connection generation than the one the bound apiObservations entry
+// witnessed. Such a marker is not proof of THIS call's order or binding --
+// it must only participate in cross-side ordering/binding once its OWN
+// `generation` genuinely equals obs's own genuine generation; otherwise it
+// is simply absent for this call's purposes (never itself a violation).
+function isGenerationBoundToObservation(row, obs) {
+  return (
+    row !== undefined &&
+    obs !== undefined &&
+    hasValidGeneration(obs) &&
+    typeof row.event.generation === "number" &&
+    Number.isSafeInteger(row.event.generation) &&
+    row.event.generation === obs.generation
+  );
+}
+
 // Per-FIELD validity (not per-ROW validity): `connection_sha256` and
 // `provider_turn_sha256` must be genuine sha256 hex digests (never merely
 // non-empty -- a value like " " or "turn-1" was never produced by
@@ -209,16 +228,29 @@ function hasRequiredBoundFields(event) {
 }
 
 // `sequence` is the authoritative per-connection ordering signal from the
-// real transport; array position (`index`) is only the order the caller
-// happened to list events in. The sequence cross-check is skipped entirely
-// -- never counted as a violation, nor as proof of correctness -- unless
-// BOTH sides carry a genuine positive safe integer sequence; a zero,
-// negative, or missing value on either side is not a real ordering signal
-// (e.g. a corrupted 0 must never be compared as if it legitimately preceded
-// a real sequence number). Array position alone remains authoritative
-// regardless of whether the sequence check runs.
+// real transport, but native-provider-observation.ts's counter is only ever
+// comparable WITHIN the same socket -- a value from a different connection
+// is a different counter entirely, so two rows can only be sequence-compared
+// when BOTH carry a genuine, EQUAL, valid connection_sha256 (never merely
+// "both have some valid connection"). Array position (`index`) is only the
+// order the caller happened to list events in. The sequence cross-check is
+// skipped entirely -- never counted as a violation, nor as proof of
+// correctness -- unless both the connection and sequence preconditions hold;
+// a zero, negative, or missing sequence, or a missing/mismatched connection,
+// on either side is not a real ordering signal (e.g. a corrupted 0, or a
+// second socket's own restarted counter, must never be compared as if it
+// legitimately preceded a real sequence number on a DIFFERENT connection).
+// Array position alone remains authoritative regardless of whether the
+// sequence check runs.
 function sequenceDisagreesWithIndex(earlier, later) {
   if (!hasValidSequence(earlier.event) || !hasValidSequence(later.event)) {
+    return false;
+  }
+  if (
+    !hasValidConnection(earlier.event) ||
+    !hasValidConnection(later.event) ||
+    earlier.event.connection_sha256 !== later.event.connection_sha256
+  ) {
     return false;
   }
   return !(earlier.event.sequence < later.event.sequence);
@@ -391,12 +423,35 @@ function evaluateArgumentDispatchBinding(
             event.correlation_sha256 === callId,
         )
       : [];
+    // Ambiguity (more than one marker of the same kind correlating to this
+    // call) is checked by correlation identity ALONE, before any generation
+    // filtering, so a second dispatch/response for the same call can never
+    // be dropped by the generation-binding step below.
     if (allDispatchForCall.length > 1 || allResponseForCall.length > 1) {
       sawApiDispatchViolation = true;
       continue;
     }
-    const dispatchRow = allDispatchForCall[0];
-    const responseRow = allResponseForCall[0];
+
+    // Resolve the single candidate apiObservations entry for this call
+    // (identity already deduped above) up front -- both the order check and
+    // the API-outcome check below need it.
+    const obs = callScopedApi[0];
+
+    // A correlating marker is only trusted for cross-side ordering/binding
+    // once its OWN `generation` genuinely equals the bound apiObservations
+    // entry's genuine generation; a correlation that cannot be bound to that
+    // generation (e.g. a session-scoped fallback that coincidentally matches
+    // this call's digest from a DIFFERENT generation's request) is simply
+    // absent for this call's purposes -- never proof of this call's order,
+    // and never itself a violation.
+    const rawDispatchRow = allDispatchForCall[0];
+    const rawResponseRow = allResponseForCall[0];
+    const dispatchRow = isGenerationBoundToObservation(rawDispatchRow, obs)
+      ? rawDispatchRow
+      : undefined;
+    const responseRow = isGenerationBoundToObservation(rawResponseRow, obs)
+      ? rawResponseRow
+      : undefined;
 
     // Every pairwise ordering constraint among whatever stages are already
     // present, checked before gating on completeness -- a witnessed
@@ -436,30 +491,34 @@ function evaluateArgumentDispatchBinding(
       continue;
     }
 
-    // Resolve the single candidate apiObservations entry for this call
-    // (identity already deduped above) and validate it against THIS call's
-    // own tool -- `toolName` was resolved above from whichever row
-    // genuinely carries it (decoupled per-field check), independent of
-    // whether that row is otherwise fully bound or the provider-side
-    // timeline is itself fully bracketed, so a witnessed dispatch failure
-    // can never be masked merely because e.g. tool_result_sent never
-    // arrived, or a sibling row is missing an unrelated field like
-    // `sequence`.
-    const obs = callScopedApi[0];
-    const validDispatchObs =
-      obs !== undefined &&
-      toolName !== undefined &&
-      obs.tool_name === toolName &&
-      hasValidGeneration(obs) &&
-      hasValidProviderTurn(obs);
+    // The apiObservations entry's OWN fields (case_id + call_id_sha256
+    // identity already proved by apiRowsByCall; a genuine generation and
+    // provider_turn_sha256) are sufficient on their own to confirm whether
+    // the backend's formal dispatch for this exact call failed -- this is
+    // independent of whether the provider wire separately names a matching
+    // tool_name. Matching `toolName` against the provider side is required
+    // only for a PASS (full bidirectional binding), never to recognize a
+    // failure the API already independently recorded for this call.
+    const obsIsGenuine =
+      obs !== undefined && hasValidGeneration(obs) && hasValidProviderTurn(obs);
 
-    if (validDispatchObs && !isSuccessfulDispatchObservation(obs)) {
+    if (obsIsGenuine && !isSuccessfulDispatchObservation(obs)) {
       // A failed/rejected/error-coded dispatch for this exact call
       // contradicts a timeline that claims tool_result_sent -- never masked
-      // as "not_run".
+      // as "not_run", and never gated behind the provider side also naming
+      // this call's tool.
       sawApiDispatchViolation = true;
       continue;
     }
+
+    // `toolName` was resolved above from whichever row genuinely carries it
+    // (decoupled per-field check). A PASS requires the provider side to
+    // independently name the SAME tool the apiObservations entry recorded --
+    // this full bidirectional binding is the one place toolName gates
+    // anything, now that a failure confirmed by the API alone can never be
+    // masked by its absence.
+    const validDispatchObs =
+      obsIsGenuine && toolName !== undefined && obs.tool_name === toolName;
 
     // ---- Soft gates: missing delta / missing own fields / incomplete
     // binding only block a PASS for this group (stays unverified) -- no
@@ -477,15 +536,6 @@ function evaluateArgumentDispatchBinding(
     if (!toolName || !completeRow || !resultRow) continue;
     if (!validDispatchObs) continue;
     if (!dispatchRow || !responseRow) continue;
-    if (
-      dispatchRow.event.generation !== obs.generation ||
-      responseRow.event.generation !== obs.generation
-    ) {
-      // The bridge markers' own generation must equal the bound
-      // apiObservations entry's generation -- never a wildcard match on
-      // "both sides omitted it".
-      continue;
-    }
 
     anyBoundSuccessfulDispatchWitnessed = true;
     validPassGroup = true;
