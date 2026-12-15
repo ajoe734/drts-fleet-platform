@@ -2443,6 +2443,10 @@ describe("Codex review of 29162cf4c", () => {
     "canonical license",
     "stale task",
     "enroute pickup",
+    "arrived_pickup",
+    "on_trip",
+    "proof_pending",
+    "departed after readback",
     "accepted",
     "during lock",
   ])("actual dispatched vehicle %s", async (mode) => {
@@ -2462,6 +2466,7 @@ describe("Codex review of 29162cf4c", () => {
       "reassigned",
       "version",
       "registration drift",
+      "departed after readback",
       "during lock",
     ].includes(mode);
     const capacity = (count: number) =>
@@ -2488,6 +2493,15 @@ describe("Codex review of 29162cf4c", () => {
       bundle.task.status = mode === "accepted" ? "accepted" : "enroute_pickup";
       h.order.status =
         mode === "accepted" ? "driver_accepted" : "enroute_pickup";
+    }
+    if (
+      mode === "arrived_pickup" ||
+      mode === "on_trip" ||
+      mode === "proof_pending"
+    ) {
+      bundle.assignment.status = "accepted";
+      bundle.task.status = mode;
+      h.order.status = mode;
     }
     if (mode === "unknown vehicle")
       Object.assign(h.vehicleEligibility, {
@@ -2524,6 +2538,11 @@ describe("Codex review of 29162cf4c", () => {
       await h.arm(ref, ["utt_call-session_2"]);
       if (mode === "reduced") capacity(2);
       if (mode === "reassigned") assigned.assignmentVersion++;
+      if (mode === "departed after readback") {
+        bundle.assignment.status = "accepted";
+        bundle.task.status = "enroute_pickup";
+        h.order.status = "enroute_pickup";
+      }
       if (mode === "registration drift")
         h.registration.licenseType = "multi_purpose_taxi";
       if (mode === "version")
