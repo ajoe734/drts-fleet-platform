@@ -225,6 +225,11 @@ def run_gh_process(args: list[str], *, timeout_seconds: float) -> subprocess.Com
 # every candidate in this round, not just the one being read when `gh`
 # reported them. They must reach the caller's offline backoff rather than
 # being isolated as a single candidate's bad read (DEV-FIX-1992273A4B060926).
+# Prior rounds only matched specific `gh` phrasings for these failures, which
+# missed other equally-valid wordings for the exact same condition (e.g.
+# "HTTP 401: Unauthorized" with no "bad credentials"/"requires authentication"
+# text at all). Detecting the HTTP status code itself, not just one vendor's
+# chosen phrase for it, covers every wording of the same global condition.
 _GLOBAL_GITHUB_FAILURE_MARKERS = (
     "error connecting to api.github.com",
     "check your internet connection",
@@ -236,6 +241,28 @@ _GLOBAL_GITHUB_FAILURE_MARKERS = (
     "too many requests",
     "exceeded a secondary rate limit",
 )
+# 401 (auth failure) and 429 (rate limited) are unconditionally global: no
+# wording of either ever describes a single candidate's own state. 403 is
+# ambiguous -- it is also returned for an ordinary single-resource permission
+# denial -- so it only counts as global alongside an explicit rate-limit or
+# abuse-detection signal in the same message.
+_UNCONDITIONAL_GLOBAL_HTTP_STATUS = frozenset({"401", "429"})
+_RATE_LIMIT_SIGNAL_RE = re.compile(r"rate limit|abuse detection", re.IGNORECASE)
+
+
+def _is_global_github_failure(combined: str) -> bool:
+    lowered = combined.lower()
+    if any(marker in lowered for marker in _GLOBAL_GITHUB_FAILURE_MARKERS):
+        return True
+    status_match = _HTTP_STATUS_IN_TEXT_RE.search(combined)
+    if not status_match:
+        return False
+    status = status_match.group(1)
+    if status in _UNCONDITIONAL_GLOBAL_HTTP_STATUS:
+        return True
+    if status == "403" and _RATE_LIMIT_SIGNAL_RE.search(combined):
+        return True
+    return False
 
 
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
@@ -257,8 +284,7 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
     if proc.returncode == 0:
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-    lowered = combined.lower()
-    if allow_offline and any(marker in lowered for marker in _GLOBAL_GITHUB_FAILURE_MARKERS):
+    if allow_offline and _is_global_github_failure(combined):
         raise GitHubBusOffline(trim_text(combined, 600))
     raise GitHubBusError(trim_text(combined, 600))
 
@@ -266,7 +292,17 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
 def gh_json(args: list[str]) -> Any:
     proc = run_gh(args)
     text = (proc.stdout or "").strip()
-    return json.loads(text) if text else None
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        # A single candidate's response being truncated/invalid JSON is that
+        # candidate's own bad read, not a global outage -- it must isolate
+        # like any other malformed response, never propagate past the
+        # per-candidate catch as a raw, unclassified exception
+        # (DEV-FIX-1992273A4B060926).
+        raise GitHubBusError(f"GitHub did not return parseable JSON ({exc.__class__.__name__})") from exc
 
 
 def ensure_temp_body(text: str) -> Path:
@@ -349,6 +385,10 @@ def repair_missing_label(
 
     try:
         run_gh(["label", "create", label, "--repo", repo])
+    except GitHubBusOffline:
+        # A global outage is not this label's problem to isolate; let the
+        # caller apply the usual backoff (DEV-FIX-1992273A4B060926).
+        raise
     except GitHubBusError as create_exc:
         _LABELS_UNAVAILABLE.setdefault(repo, set()).add(label)
         write_activity_log(
@@ -427,7 +467,13 @@ def find_existing_pr(repo: str, branch: str, base: str) -> dict[str, Any] | None
         "number,title,url,headRefName,headRefOid,state",
     ]
     data = gh_json(args)
-    if isinstance(data, list) and data:
+    if not isinstance(data, list):
+        # `null`/non-array JSON is a malformed read, not evidence the PR
+        # doesn't exist -- treating it as "no PR" sent the caller to create
+        # a duplicate PR instead of isolating this candidate's bad read
+        # (DEV-FIX-1992273A4B060926).
+        raise GitHubBusError("GitHub did not return pr list as a JSON array")
+    if data:
         return data[0]
     return None
 
@@ -473,11 +519,20 @@ def sync_optional_pr_metadata(
         return
     try:
         run_gh(args)
+    except GitHubBusOffline:
+        # A global outage is not this PR's optional metadata to isolate;
+        # let the caller apply the usual backoff instead of logging and
+        # swallowing it as an ordinary label/reviewer failure
+        # (DEV-FIX-1992273A4B060926). `GitHubBusOffline` is a subclass of
+        # `GitHubBusError`, so this must be caught first.
+        raise
     except GitHubBusError as exc:
         if repair_missing_label(config, repo, effective_labels, exc):
             try:
                 run_gh(args)
                 return
+            except GitHubBusOffline:
+                raise
             except GitHubBusError as retry_exc:
                 exc = retry_exc
         write_activity_log(
@@ -511,11 +566,17 @@ def sync_optional_issue_metadata(
         return
     try:
         run_gh(args)
+    except GitHubBusOffline:
+        # Same reasoning as `sync_optional_pr_metadata`
+        # (DEV-FIX-1992273A4B060926).
+        raise
     except GitHubBusError as exc:
         if repair_missing_label(config, repo, effective_labels, exc):
             try:
                 run_gh(args)
                 return
+            except GitHubBusOffline:
+                raise
             except GitHubBusError as retry_exc:
                 exc = retry_exc
         write_activity_log(
@@ -1050,6 +1111,12 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     checks = observation.get("statusCheckRollup") or []
     if not isinstance(checks, list) or not checks:
         return "queued", ""
+    if any(not isinstance(check, dict) for check in checks):
+        # A malformed rollup entry is not "no check for that job" -- the
+        # dict-only filtering below would otherwise silently drop it and let
+        # an empty remaining rollup read as a false "success" instead of
+        # unresolved CI (DEV-FIX-1992273A4B060926).
+        return "running", ""
     details_url = ""
     failures: dict[int | None, str] = {}
     pending = False
@@ -1945,7 +2012,23 @@ def poll_pr_reviews(
                 },
             )
             continue
-        if not isinstance(reviews, list):
+        if not isinstance(reviews, list) or any(not isinstance(review, dict) for review in reviews):
+            # `gh` exited 0 but returned a shape that is not a valid reviews
+            # list (e.g. `null`/`{}`, or a list with a malformed entry). This
+            # is not "no reviews yet" -- it is an unverified read that must
+            # not let the next stage trust this round's cached board fields
+            # (DEV-FIX-1992273A4B060926).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            write_activity_log(
+                config,
+                {
+                    "type": "github_pr_reviews_sync_deferred",
+                    "task_id": task.get("id"),
+                    "message": "Cannot fetch PR reviews: malformed_response",
+                    "github_pr": number,
+                },
+            )
             continue
         allowed = allowed_logins(config, task)
         for review in reviews:
