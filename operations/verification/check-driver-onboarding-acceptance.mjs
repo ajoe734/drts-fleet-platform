@@ -57,9 +57,18 @@ export const GITHUB_ACTIONS_RUN_URL_PATTERN =
 // so one can never embed a full token - with or without a same-alphabet
 // prefix such as "case-", which a boundary-anchored regex cannot tell apart
 // from the token itself, since "-" is part of the token's own alphabet too.
+//
+// "__" is additionally reserved and banned here: it is the composite-ref
+// delimiter (`${invitationRef}__${middle}__${suffix}`, see matchesCaseRef
+// below). Without this ban, an invitation_ref (or any other identifier
+// checked by this same pattern) could itself embed a full
+// "__<middle>__<suffix>" sequence that happens to make matchesCaseRef's
+// naive prefix match succeed against a *different*, shorter invitation_ref
+// too - letting one case's receipt_ref/binding_ref be silently copied into
+// a sibling case for a different invitation (DRV-ONB-012-DEV finding #3).
 const MAX_IDENTIFIER_LENGTH = 42;
 const CASE_IDENTIFIER_PATTERN = new RegExp(
-  `^[A-Za-z0-9_-]{1,${MAX_IDENTIFIER_LENGTH}}$`,
+  `^(?!.*__)[A-Za-z0-9_-]{1,${MAX_IDENTIFIER_LENGTH}}$`,
 );
 export function isCaseIdentifier(value) {
   return typeof value === "string" && CASE_IDENTIFIER_PATTERN.test(value);
@@ -374,6 +383,41 @@ function extractGithubRepo(value) {
   return match ? `${match[1]}/${match[2]}`.toLowerCase() : null;
 }
 
+// Matches a `git remote get-url origin` value in either the HTTPS or SSH
+// form GitHub issues, with or without a trailing ".git" - purely offline
+// (reads this checkout's own local git config; never contacts the network).
+const GIT_REMOTE_GITHUB_PATTERN =
+  /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\.git)?\/?$/;
+function extractGithubRepoFromRemoteUrl(remoteUrl) {
+  if (typeof remoteUrl !== "string") return null;
+  const match = GIT_REMOTE_GITHUB_PATTERN.exec(remoteUrl.trim());
+  return match ? `${match[1]}/${match[2]}`.toLowerCase() : null;
+}
+
+/**
+ * Resolves the repository that the bundle's shared-dev-deploy and
+ * operational-acceptance run URLs are expected to belong to - an
+ * offline-verifiable value independent of what the two run URLs merely
+ * agree with each other on. Without this, an evidence bundle can have both
+ * references consistently point at an unrelated/substituted repository and
+ * still pass the (purely relative) mutual-match check in validateProvenance.
+ * repoRoot is overridable the same way as resolveExpectedSha's, purely for
+ * test determinism.
+ */
+export function resolveExpectedGithubRepo(explicitRepo, repoRoot = REPO_ROOT) {
+  if (explicitRepo) return explicitRepo.toLowerCase();
+  try {
+    const remoteUrl = execSync("git remote get-url origin", {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return extractGithubRepoFromRemoteUrl(remoteUrl);
+  } catch {
+    return null;
+  }
+}
+
 function isBooleanOrNull(value) {
   return value === null || typeof value === "boolean";
 }
@@ -403,7 +447,7 @@ export function resolveExpectedSha(explicitSha, repoRoot = REPO_ROOT) {
  * all trace back to the same full candidate source SHA - never a separate,
  * un-cross-checked SHA per field.
  */
-export function validateProvenance(bundle) {
+export function validateProvenance(bundle, options = {}) {
   const failures = [];
   if (!isFullSha(bundle?.candidate_sha)) {
     failures.push("CANDIDATE_SHA_INVALID");
@@ -430,6 +474,12 @@ export function validateProvenance(bundle) {
   // the same workflow run of the *same* repository - matching run-URL shape
   // alone does not establish that; an operator typo or a substituted
   // reference to a different repository's run must not silently pass.
+  //
+  // Checking the two run URLs only against *each other* is not enough
+  // either: both can be consistently substituted with the same unrelated
+  // repository and still "agree". When an offline-verifiable expected
+  // repository is available (options.expectedRepo), both run URLs are
+  // checked against it directly instead of merely against each other.
   const sharedRunUrl = bundle.shared_dev_deploy?.run_url;
   const operationalRunUrl = bundle.operational_acceptance?.run_url;
   if (
@@ -438,7 +488,15 @@ export function validateProvenance(bundle) {
   ) {
     const sharedRepo = extractGithubRepo(sharedRunUrl);
     const operationalRepo = extractGithubRepo(operationalRunUrl);
-    if (sharedRepo !== operationalRepo) {
+    const expectedRepo = options.expectedRepo ?? null;
+    if (expectedRepo) {
+      if (sharedRepo !== expectedRepo) {
+        failures.push("SHARED_DEV_DEPLOY_REPO_MISMATCH");
+      }
+      if (operationalRepo !== expectedRepo) {
+        failures.push("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
+      }
+    } else if (sharedRepo !== operationalRepo) {
       failures.push("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
     }
   }
@@ -738,27 +796,38 @@ function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
   if (entry.binding_outcome.bound && !entry.signing_relation_verified) {
     contradictions.push("BOUND_WITHOUT_SIGNING_RELATION");
   }
-  // A replay_rejection-scenario case describes the rejected replay attempt
-  // itself; it can never show bound === true, no matter what it separately
-  // claims replay_rejected to be. A replay that actually succeeded in
-  // binding is itself the one-time-use violation - an explicit failure of
-  // the guarantee, not merely missing evidence that a sibling's own
-  // successful first-use bind could ever offset. The original successful
-  // bind is a separate sibling case, cross-checked below via invitation_ref.
-  if (entry.scenario === "replay_rejection" && entry.binding_outcome.bound) {
+  // A case can never show bound === true at the same time as claiming
+  // replay_rejected === true: "this attempt was a rejected replay" and
+  // "this attempt actually completed a fresh bind" are mutually exclusive
+  // outcomes for the *same* attempt, regardless of which scenario label the
+  // case carries. This used to be checked only via the case's own
+  // `scenario` field (`scenario === "replay_rejection"`), which let a case
+  // mislabeled under a different scenario (e.g. android_sms_cold_start)
+  // self-report both bound: true and replay_rejected: true at once with no
+  // check ever firing. A replay_rejection-scenario case must still never
+  // show bound === true even when it leaves replay_rejected unset/null (the
+  // scenario label alone already promises a rejected replay, not a bind).
+  // The original successful bind is a separate sibling case, cross-checked
+  // below via invitation_ref.
+  if (
+    entry.binding_outcome.bound &&
+    (entry.scenario === "replay_rejection" ||
+      entry.binding_outcome.replay_rejected === true)
+  ) {
     contradictions.push("REPLAY_REJECTED_BUT_ALSO_BOUND");
   }
   if (entry.wrong_invitation_attempted && entry.binding_outcome.bound) {
     contradictions.push("WRONG_INVITATION_BOUND");
   }
-  // Likewise, an existing_session_not_replaced-scenario case can never show
-  // bound === true, no matter what it separately claims
-  // existing_session_preserved to be - an attempt that replaced the
-  // existing session is itself the violation, not just an unconfirmed
-  // claim that could be offset by another case.
+  // Likewise, a case can never show bound === true at the same time as
+  // claiming existing_session_preserved === true, regardless of scenario
+  // label, for the same reason as above: an attempt that replaced the
+  // existing session is itself the violation, not just an unconfirmed claim
+  // that could be offset by another case.
   if (
-    entry.scenario === "existing_session_not_replaced" &&
-    entry.binding_outcome.bound
+    entry.binding_outcome.bound &&
+    (entry.scenario === "existing_session_not_replaced" ||
+      entry.binding_outcome.existing_session_preserved === true)
   ) {
     contradictions.push("EXISTING_SESSION_REPLACED");
   }
@@ -830,15 +899,33 @@ function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
       // NOT have bound (checked as a contradiction above if it did). The
       // separate, successful original bind is cross-checked against a
       // sibling case below, not against this case's own `bound` field.
-      if (entry.binding_outcome.replay_rejected !== true)
+      //
+      // An explicit replay_rejected === false is itself a demonstrated
+      // failure of the UAT contract's one-time-use guarantee (UAT:16/18) -
+      // it must be a contradiction, not merely "missing" evidence that a
+      // successful sibling case elsewhere could silently offset. Only a
+      // genuinely unknown/untested outcome (null) is "missing".
+      if (entry.binding_outcome.replay_rejected === false) {
+        contradictions.push("REPLAY_NOT_REJECTED");
+      } else if (entry.binding_outcome.replay_rejected !== true) {
         missing.push("REPLAY_REJECTION_NOT_CONFIRMED");
+      }
       requireAttemptedChannelUsed(entry, missing, "REPLAY");
       break;
     }
     case "existing_session_not_replaced": {
       // A `bound === true` claim here is already flagged as the
       // EXISTING_SESSION_REPLACED contradiction above.
-      if (entry.binding_outcome.existing_session_preserved !== true) {
+      //
+      // Same reasoning as replay_rejected above: an explicit
+      // existing_session_preserved === false is a demonstrated failure
+      // (UAT:16/18 - the original session was not preserved, even without
+      // a new device ever getting bound) and must be a contradiction, never
+      // just "missing" evidence a sibling success could offset. Only null
+      // (genuinely untested) is "missing".
+      if (entry.binding_outcome.existing_session_preserved === false) {
+        contradictions.push("EXISTING_SESSION_NOT_PRESERVED");
+      } else if (entry.binding_outcome.existing_session_preserved !== true) {
         missing.push("EXISTING_SESSION_PRESERVATION_NOT_CONFIRMED");
       }
       requireAttemptedChannelUsed(entry, missing, "EXISTING_SESSION");
@@ -902,6 +989,8 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       bound: entry.binding_outcome.bound,
       bindingRef: entry.binding_outcome.binding_ref,
       replayOfBindingRef: entry.binding_outcome.replay_of_binding_ref,
+      duplicateReceiptObserved: entry.duplicate_receipt_observed,
+      originalChannelUsed: null,
       // Only an attempted channel's receipt_ref is a real delivery claim;
       // an unattempted channel's null receipt_ref must never be compared
       // against a sibling's actual receipt for the same invitation+channel.
@@ -920,14 +1009,18 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
   });
 
   // Cross-case pass 1: the same invitation cannot be the first-use bind
-  // consumption for more than one non-replay case, regardless of which
-  // channel each case used - driver-device-session.service.ts consumes a
-  // one-time bind per *invitation*, not per invitation+channel, so the same
-  // invitation being bound once via sms and once via email is just as much
-  // a double consumption as binding it twice via the same channel.
+  // consumption for more than one case, regardless of which channel each
+  // case used - driver-device-session.service.ts consumes a one-time bind
+  // per *invitation*, not per invitation+channel, so the same invitation
+  // being bound once via sms and once via email is just as much a double
+  // consumption as binding it twice via the same channel. This includes a
+  // replay_rejection-scenario case that itself reports bound: true (an
+  // erroneous replay that actually succeeded in binding is itself a second
+  // consumption of the same invitation, not something to quietly exempt by
+  // scenario label); only a case that genuinely never bound is excluded.
   const consumptionKeys = new Map();
   for (const item of evaluated) {
-    if (item.scenario === "replay_rejection" || !item.bound) continue;
+    if (!item.bound) continue;
     const key = item.invitation_ref;
     if (!consumptionKeys.has(key)) consumptionKeys.set(key, []);
     consumptionKeys.get(key).push(item);
@@ -959,16 +1052,19 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       // bind it is replaying, not merely any verified sibling that happens
       // to share the same invitation_ref.
       item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
-    } else if (
-      original.channel_used &&
-      item.channel_used === original.channel_used
-    ) {
-      // docs/04-uat/driver-onboarding-dual-channel-acceptance.md's replay
-      // row specifically requires a *cross-channel* replay (e.g. Android
-      // SMS first-bind, then replay via Email) - a same-channel retry
-      // against the same original bind does not demonstrate that, even
-      // though it correctly references the right original binding_ref.
-      item.missing.push("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
+    } else {
+      item.originalChannelUsed = original.channel_used;
+      if (
+        original.channel_used &&
+        item.channel_used === original.channel_used
+      ) {
+        // docs/04-uat/driver-onboarding-dual-channel-acceptance.md's replay
+        // row specifically requires a *cross-channel* replay (e.g. Android
+        // SMS first-bind, then replay via Email) - a same-channel retry
+        // against the same original bind does not demonstrate that, even
+        // though it correctly references the right original binding_ref.
+        item.missing.push("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
+      }
     }
   }
 
@@ -999,6 +1095,93 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     }
   }
 
+  // Cross-case pass 4: the exact same complete receipt_ref/binding_ref
+  // *value* must never be claimed under more than one distinct
+  // invitation_ref. Pass 3 above only ever compares within a single
+  // invitation_ref's own group (keyed by `${invitation_ref}::${channel}`),
+  // so it cannot see two *different* invitation_ref labels that each
+  // independently reference the exact same ref string - e.g. invitation A
+  // copying invitation B's own complete receipt/binding evidence wholesale.
+  // A legitimate same-invitation replay reusing its own original evidence
+  // shares the same invitation_ref and is therefore never flagged here.
+  const receiptRefOwners = new Map();
+  for (const item of evaluated) {
+    for (const name of CHANNEL_NAMES) {
+      const ref = item.channelReceipts[name];
+      if (ref === null) continue;
+      if (!receiptRefOwners.has(ref)) receiptRefOwners.set(ref, new Set());
+      receiptRefOwners.get(ref).add(item.invitation_ref);
+    }
+  }
+  for (const item of evaluated) {
+    for (const name of CHANNEL_NAMES) {
+      const ref = item.channelReceipts[name];
+      if (ref === null) continue;
+      if (receiptRefOwners.get(ref).size > 1) {
+        item.contradictions.push(
+          `RECEIPT_REF_MULTIPLE_INVITATION_OWNERS:${name}`,
+        );
+      }
+    }
+  }
+  const bindingRefOwners = new Map();
+  for (const item of evaluated) {
+    if (item.bindingRef === null) continue;
+    if (!bindingRefOwners.has(item.bindingRef))
+      bindingRefOwners.set(item.bindingRef, new Set());
+    bindingRefOwners.get(item.bindingRef).add(item.invitation_ref);
+  }
+  for (const item of evaluated) {
+    if (item.bindingRef === null) continue;
+    if (bindingRefOwners.get(item.bindingRef).size > 1) {
+      item.contradictions.push("BINDING_REF_MULTIPLE_INVITATION_OWNERS");
+    }
+  }
+
+  // Cross-case pass 5: a duplicate_receipt_observed flag on any case for an
+  // invitation taints every sibling case claiming evidence for that same
+  // invitation - a duplicated receipt means the invitation's own outbox row
+  // was not cleanly single, so a sibling cannot still read back as a
+  // trustworthy, independently-verified receipt for the same invitation
+  // merely because its own duplicate_receipt_observed field happens to be
+  // false. Without this, only the one flagged case was ever excluded while
+  // other cases for the exact same invitation stayed "verified" and
+  // silently offset it at the bundle level.
+  const duplicateReceiptInvitations = new Set();
+  for (const item of evaluated) {
+    if (item.duplicateReceiptObserved) {
+      duplicateReceiptInvitations.add(item.invitation_ref);
+    }
+  }
+  for (const item of evaluated) {
+    if (
+      duplicateReceiptInvitations.has(item.invitation_ref) &&
+      !item.duplicateReceiptObserved
+    ) {
+      item.contradictions.push("DUPLICATE_RECEIPT_OBSERVED_FOR_INVITATION");
+    }
+  }
+
+  // Replay direction coverage: docs/04-uat/driver-onboarding-dual-channel-
+  // acceptance.md requires *both* cross-channel replay directions to be
+  // demonstrated somewhere in the bundle - Android SMS first-bind replayed
+  // via Email (UAT's "簡訊點擊" row), and iOS Email first-bind/background-
+  // return replayed via SMS (UAT's "Email點擊" row). These are two distinct
+  // proofs, not one proof that merely needs "some" channel difference;
+  // computed after every pass above so only a case that is actually still
+  // "verified" at the end contributes a direction.
+  const replayDirections = new Set();
+  for (const item of evaluated) {
+    if (
+      item.scenario === "replay_rejection" &&
+      item.originalChannelUsed &&
+      item.channel_used &&
+      deriveStatus(item) === "verified"
+    ) {
+      replayDirections.add(`${item.originalChannelUsed}->${item.channel_used}`);
+    }
+  }
+
   const report = evaluated.map((item) => ({
     case_id: item.case_id,
     scenario: item.scenario,
@@ -1008,10 +1191,20 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     missing: item.missing,
   }));
 
-  return { cases: report, failures };
+  return { cases: report, failures, replayDirections };
 }
 
-export function buildScenarioCoverage(evaluatedCases) {
+// The two cross-channel replay proofs docs/04-uat/driver-onboarding-dual-
+// channel-acceptance.md requires: Android SMS first-bind replayed via Email
+// ("簡訊點擊" row), and iOS Email first-bind/background-return replayed via
+// SMS ("Email點擊" row). A bundle whose only replay_rejection case(s) all
+// demonstrate the same single direction has not proven both rows.
+const REQUIRED_REPLAY_DIRECTIONS = ["sms->email", "email->sms"];
+
+export function buildScenarioCoverage(
+  evaluatedCases,
+  replayDirections = new Set(),
+) {
   const coverage = Object.fromEntries(
     SCENARIOS.map((scenario) => [scenario, false]),
   );
@@ -1019,6 +1212,11 @@ export function buildScenarioCoverage(evaluatedCases) {
     if (item.status === "verified" && REQUIRED_SCENARIOS.has(item.scenario)) {
       coverage[item.scenario] = true;
     }
+  }
+  if (coverage.replay_rejection) {
+    coverage.replay_rejection = REQUIRED_REPLAY_DIRECTIONS.every((direction) =>
+      replayDirections.has(direction),
+    );
   }
   return coverage;
 }
@@ -1051,7 +1249,9 @@ export function evaluateBundle(bundle, options = {}) {
     failures.push("CASES_EMPTY");
   }
 
-  const provenanceFailures = validateProvenance(bundle);
+  const provenanceFailures = validateProvenance(bundle, {
+    expectedRepo: options.expectedRepo ?? null,
+  });
   failures.push(...provenanceFailures);
 
   if (!isFullSha(bundle.candidate_sha) || !Array.isArray(bundle.cases)) {
@@ -1066,14 +1266,18 @@ export function evaluateBundle(bundle, options = {}) {
     failures.push("CANDIDATE_SHA_DOES_NOT_MATCH_EXPECTED_SHA");
   }
 
-  const { cases, failures: caseFailures } = evaluateCases(
+  const {
+    cases,
+    failures: caseFailures,
+    replayDirections,
+  } = evaluateCases(
     bundle.cases,
     bundle.candidate_sha,
     bundle.signing_artifacts,
   );
   failures.push(...caseFailures);
 
-  const scenarioCoverage = buildScenarioCoverage(cases);
+  const scenarioCoverage = buildScenarioCoverage(cases, replayDirections);
   const missingScenarios = SCENARIOS.filter(
     (scenario) => !scenarioCoverage[scenario],
   );
@@ -1149,7 +1353,16 @@ export function runDriverOnboardingAcceptanceGate(options = {}) {
     // is a failure to verify, not an implicit pass.
     return { ok: false, failures: ["EXPECTED_SHA_UNRESOLVABLE"], report: null };
   }
-  return evaluateBundle(parsed, { expectedSha });
+  // Best-effort, offline-only: resolved from this checkout's own
+  // `git remote get-url origin` (or an explicit --expected-repo override).
+  // Unlike expectedSha, this does not fail closed when unresolvable -
+  // validateProvenance simply falls back to its weaker mutual-match-only
+  // check in that case, same as before this option existed.
+  const expectedRepo = resolveExpectedGithubRepo(
+    options.expectedRepo,
+    options.repoRoot,
+  );
+  return evaluateBundle(parsed, { expectedSha, expectedRepo });
 }
 
 function parseArgs(argv) {
@@ -1160,6 +1373,8 @@ function parseArgs(argv) {
       options.evidencePath = path.resolve(argv[++i]);
     } else if (arg === "--expected-sha" && i + 1 < argv.length) {
       options.expectedSha = argv[++i];
+    } else if (arg === "--expected-repo" && i + 1 < argv.length) {
+      options.expectedRepo = argv[++i];
     } else if (arg === "--output" && i + 1 < argv.length) {
       options.output = path.resolve(argv[++i]);
     } else if (arg === "--help" || arg === "-h") {
@@ -1183,6 +1398,10 @@ Run with a timeout, e.g.: timeout 30s node check-driver-onboarding-acceptance.mj
 Options:
   --evidence <path>      Path to the de-identified evidence JSON bundle (required)
   --expected-sha <sha>   Candidate SHA to validate against (default: git rev-parse HEAD)
+  --expected-repo <owner/repo>
+                         Repository the shared-dev-deploy/operational-
+                         acceptance run URLs must point at (default:
+                         git remote get-url origin, offline only)
   --output <path>        Optional path to write the JSON aggregate report.
                          Refuses to overwrite an existing file (this gate is
                          read-only: it never mutates evidence or any other

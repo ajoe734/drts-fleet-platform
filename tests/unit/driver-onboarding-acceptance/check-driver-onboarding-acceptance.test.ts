@@ -16,6 +16,7 @@ import {
   isGithubActionsRunUrl,
   isStrictFormatValue,
   resolveExpectedSha,
+  resolveExpectedGithubRepo,
   SCENARIOS,
 } from "../../../operations/verification/check-driver-onboarding-acceptance.mjs";
 
@@ -23,12 +24,23 @@ const SCRIPT_PATH = path.resolve(
   __dirname,
   "../../../operations/verification/check-driver-onboarding-acceptance.mjs",
 );
+const REPO_ROOT = path.resolve(__dirname, "../../..");
 
 // No digits at all, so it can never accidentally match the PHONE_NUMBER or
 // SIX_DIGIT_CODE sensitive-content patterns the way a realistic-looking
 // numeric SHA could.
 const CANDIDATE_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
+
+// The real repository this checkout's own `git remote get-url origin`
+// resolves to - computed once, the same way the gate itself resolves its
+// offline-verifiable expected repo (DRV-ONB-012-DEV finding #5), so bundle
+// fixtures stay correct regardless of which fork/clone the suite runs from.
+// Falls back to a fixed placeholder only if this checkout has no resolvable
+// origin remote at all.
+const REAL_REPO =
+  resolveExpectedGithubRepo(undefined, REPO_ROOT) ??
+  "example-org/drts-fleet-platform";
 
 // De-identified correlation indices (DRV-ONB-012-DEV finding #1): tying a
 // channel receipt or a completed bind to the specific invitation_ref it
@@ -168,7 +180,10 @@ function iosEmailBackgroundReturn(invitationRef: string) {
   });
 }
 
-function replayRejection(invitationRef: string) {
+function replayRejection(
+  invitationRef: string,
+  overrides: Record<string, unknown> = {},
+) {
   return baseCase({
     case_id: `replay-${invitationRef}`,
     invitation_ref: invitationRef,
@@ -191,6 +206,7 @@ function replayRejection(invitationRef: string) {
       // bind's own evidence.
       replay_of_binding_ref: bindingRef(invitationRef),
     },
+    ...overrides,
   });
 }
 
@@ -222,13 +238,11 @@ function buildValidBundle(overrides: Record<string, unknown> = {}) {
     schema_version: 1,
     candidate_sha: CANDIDATE_SHA,
     shared_dev_deploy: {
-      run_url:
-        "https://github.com/example-org/drts-fleet-platform/actions/runs/1001",
+      run_url: `https://github.com/${REAL_REPO}/actions/runs/1001`,
       sha: CANDIDATE_SHA,
     },
     operational_acceptance: {
-      run_url:
-        "https://github.com/example-org/drts-fleet-platform/actions/runs/1002",
+      run_url: `https://github.com/${REAL_REPO}/actions/runs/1002`,
       sha: CANDIDATE_SHA,
     },
     signing_artifacts: {
@@ -241,6 +255,17 @@ function buildValidBundle(overrides: Record<string, unknown> = {}) {
       iosEmailBackgroundReturn("inv-003"),
       replayRejection("inv-001"),
       existingSessionNotReplaced("inv-004"),
+      // docs/04-uat/driver-onboarding-dual-channel-acceptance.md requires
+      // *both* cross-channel replay directions to be demonstrated: Android
+      // SMS first-bind replayed via Email ("簡訊點擊" row - the replay
+      // case above) AND iOS Email first-bind replayed via SMS ("Email點擊"
+      // row - this one, replaying iosEmailColdStart("inv-002")'s own
+      // bind). Appended last so existing cases[0..4] index references in
+      // other tests are unaffected.
+      replayRejection("inv-002", {
+        case_id: "replay-inv-002-email-to-sms",
+        channel_used: "sms",
+      }),
     ],
     ...overrides,
   };
@@ -789,7 +814,14 @@ describe("DRV-ONB-012-DEV: internal contradictions", () => {
 // bundle as a whole: the five required scenarios' own cases stayed
 // "verified" and silently offset it.
 describe("DRV-ONB-012-DEV: a successful sibling case cannot offset an explicit replay-bind or session-replacement violation", () => {
-  it("flags an added case that is itself a replay which actually bound, even though the original replay_rejection case still verifies", () => {
+  it("flags an added case that is itself a replay which actually bound, and also invalidates the original first-bind and its legitimate sibling replay for the same invitation (DRV-ONB-012-DEV finding #2)", () => {
+    // Previously (reviewed-and-unresolved bug): the extra replay-that-bound
+    // case was excluded from the duplicate-binding-consumption cross-check
+    // purely because its scenario label was "replay_rejection" - so the
+    // original first-bind (android-inv-001) and the legitimate original
+    // replay (replay-inv-001) both kept reading back as "verified" even
+    // though driver-device-session.service.ts's one-time-use guarantee for
+    // inv-001 was actually violated by this second, erroneous consumption.
     const bundle = buildValidBundle();
     const extra = replayRejection("inv-001");
     (extra as any).case_id = "replay-inv-001-extra";
@@ -806,6 +838,17 @@ describe("DRV-ONB-012-DEV: a successful sibling case cannot offset an explicit r
     expect(extraReport?.contradictions).toContain(
       "REPLAY_REJECTED_BUT_ALSO_BOUND",
     );
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.contradictions).toContain(
+      "DUPLICATE_BINDING_CONSUMPTION",
+    );
+    expect(originalBind?.status).not.toBe("verified");
+    const legitimateReplay = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(legitimateReplay?.status).not.toBe("verified");
     expect(result.ok).toBe(false);
   });
 
@@ -841,6 +884,308 @@ describe("DRV-ONB-012-DEV: a successful sibling case cannot offset an explicit r
     expect(caseReport?.missing).toContain("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
     expect(result.report?.missing_scenarios).toContain("replay_rejection");
     expect(result.ok).toBe(false);
+  });
+});
+
+// DRV-ONB-012-DEV finding #1 (Codex review, 2026-12-15): an explicit false
+// result must be a contradiction, not merely "missing" evidence a sibling
+// success could silently offset, and a duplicate-receipt observation on one
+// case must taint every sibling sharing the same invitation, not just the
+// one flagged case.
+describe("DRV-ONB-012-DEV: an explicit failure cannot be offset by an unrelated successful case for the same scenario (finding #1)", () => {
+  it("flags an explicit existing_session_preserved: false as a contradiction, not merely missing evidence, even without a new bind", () => {
+    const bundle = buildValidBundle();
+    const extra = existingSessionNotReplaced("inv-005");
+    (extra as any).case_id = "existing-inv-005-extra";
+    (extra as any).binding_outcome.existing_session_preserved = false;
+    // bound stays false and binding_ref stays null: per UAT rows 16/18 and
+    // apps/driver-app/lib/api-client.ts:851-858, an explicit record that the
+    // original session was NOT preserved is itself a failure, even though no
+    // new device ever got bound.
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle);
+    const extraReport = result.report?.cases.find(
+      (c: any) => c.case_id === "existing-inv-005-extra",
+    );
+    expect(extraReport?.contradictions).toContain(
+      "EXISTING_SESSION_NOT_PRESERVED",
+    );
+    expect(extraReport?.status).toBe("contradictory");
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags an explicit replay_rejected: false as a contradiction, not merely missing evidence, even without a successful bind", () => {
+    const bundle = buildValidBundle();
+    const extra = replayRejection("inv-001");
+    (extra as any).case_id = "replay-inv-001-extra-not-rejected";
+    (extra as any).binding_outcome.replay_rejected = false;
+    // bound stays false - distinct from finding #2's "replay that actually
+    // bound" case: here the attempt never completed a bind at all, it just
+    // explicitly reports the rejection itself failed.
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle);
+    const extraReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001-extra-not-rejected",
+    );
+    expect(extraReport?.contradictions).toContain("REPLAY_NOT_REJECTED");
+    expect(extraReport?.status).toBe("contradictory");
+    expect(result.ok).toBe(false);
+  });
+
+  it("propagates a duplicate_receipt_observed flag to every sibling case sharing the same invitation, instead of excluding only the flagged case", () => {
+    const bundle = buildValidBundle();
+    const extra = replayRejection("inv-001");
+    (extra as any).case_id = "replay-inv-001-duplicate-receipt";
+    (extra as any).duplicate_receipt_observed = true;
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle);
+    const extraReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001-duplicate-receipt",
+    );
+    expect(extraReport?.exclusions).toContain("DUPLICATE_RECEIPT");
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.contradictions).toContain(
+      "DUPLICATE_RECEIPT_OBSERVED_FOR_INVITATION",
+    );
+    const legitimateReplay = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(legitimateReplay?.contradictions).toContain(
+      "DUPLICATE_RECEIPT_OBSERVED_FOR_INVITATION",
+    );
+    expect(result.ok).toBe(false);
+  });
+});
+
+// DRV-ONB-012-DEV finding #2 (Codex review, 2026-12-15): bound: true is
+// mutually exclusive with replay_rejected: true / existing_session_preserved:
+// true for the *same* attempt, regardless of which scenario label the case
+// happens to carry - not only when the case's own scenario is
+// replay_rejection / existing_session_not_replaced.
+describe("DRV-ONB-012-DEV: bound and replay-rejected/existing-session-preserved are mutually exclusive regardless of scenario label (finding #2)", () => {
+  it("flags a first-bind case that also self-reports replay_rejected: true for the very same attempt", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).binding_outcome.replay_rejected = true;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_REJECTED_BUT_ALSO_BOUND",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags a first-bind case that also self-reports existing_session_preserved: true for the very same attempt", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).binding_outcome.existing_session_preserved = true;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain("EXISTING_SESSION_REPLACED");
+    expect(result.ok).toBe(false);
+  });
+
+  it("still accepts a first-bind case that leaves replay_rejected/existing_session_preserved null (baseline positive case)", () => {
+    const result = evaluateBundle(buildValidBundle());
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "REPLAY_REJECTED_BUT_ALSO_BOUND",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "EXISTING_SESSION_REPLACED",
+    );
+    expect(caseReport?.status).toBe("verified");
+  });
+});
+
+// DRV-ONB-012-DEV finding #3 (Codex review, 2026-12-15): a complete
+// receipt_ref/binding_ref value must belong to exactly one invitation - an
+// invitation_ref that itself embeds a fake "__<middle>__<suffix>" sequence
+// used to let matchesCaseRef's naive prefix match also succeed against a
+// different, shorter invitation_ref must be rejected outright.
+describe("DRV-ONB-012-DEV: a composite correlation ref cannot be engineered to match a different, shorter invitation too (finding #3)", () => {
+  it("rejects an invitation_ref that embeds a fake '__channel__suffix' sequence, used to smuggle a receipt_ref into a different invitation's case", () => {
+    const bundle = buildValidBundle();
+    const craftedInvitationRef = "inv-002__email__part";
+    bundle.cases[2] = iosEmailBackgroundReturn(craftedInvitationRef);
+    // Copy case[2]'s own (ambiguously-shaped) email receipt_ref onto
+    // case[1] (invitation_ref: "inv-002"): the full string
+    // "inv-002__email__part__email__receipt" both starts with case[1]'s own
+    // "inv-002__email__" prefix AND is case[2]'s own correctly-prefixed ref
+    // for its own (crafted) invitation_ref - matchesCaseRef's naive prefix
+    // match could not previously tell these apart.
+    (bundle.cases[1] as any).channels.email.receipt_ref = (
+      bundle.cases[2] as any
+    ).channels.email.receipt_ref;
+    const { failures } = evaluateCases(bundle.cases as any, CANDIDATE_SHA);
+    expect(failures).toContain("CASE_SHAPE_INVALID:2");
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects the same ambiguous invitation_ref shape when used to smuggle a shared binding_ref instead of a receipt_ref", () => {
+    const bundle = buildValidBundle();
+    const craftedInvitationRef = "inv-002__bind__part";
+    bundle.cases[2] = iosEmailBackgroundReturn(craftedInvitationRef);
+    (bundle.cases[1] as any).binding_outcome.binding_ref = (
+      bundle.cases[2] as any
+    ).binding_outcome.binding_ref;
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+  });
+
+  it("still accepts a complete receipt/binding ref legitimately shared only within the same invitation (a legitimate replay reusing its own original evidence)", () => {
+    // Sanity check: the baseline fixture's own replay cases intentionally
+    // reuse their own invitation's receipt_ref/binding_ref evidence, which
+    // must stay accepted - this finding is about *cross*-invitation sharing.
+    const result = evaluateBundle(buildValidBundle());
+    expect(result.ok).toBe(true);
+  });
+});
+
+// DRV-ONB-012-DEV finding #4 (Codex review, 2026-12-15): UAT rows 16 and 17
+// require *both* cross-channel replay directions (Android SMS first-bind
+// replayed via Email, AND iOS Email first-bind replayed via SMS) to be
+// demonstrated somewhere in the bundle - not merely "some" channel
+// difference on whichever single replay case happens to be present.
+describe("DRV-ONB-012-DEV: both cross-channel replay directions (UAT rows 16 and 17) must each be demonstrated (finding #4)", () => {
+  it("does not credit replay_rejection coverage when only the iOS-Email-then-SMS direction is present, with no Android-SMS-then-Email replay anywhere", () => {
+    const bundle = buildValidBundle();
+    bundle.cases = bundle.cases.filter(
+      (c: any) => c.scenario !== "replay_rejection",
+    );
+    bundle.cases.push(
+      replayRejection("inv-002", {
+        case_id: "replay-inv-002-only",
+        channel_used: "sms",
+      }) as any,
+    );
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    expect(result.report?.missing_scenarios).toContain("replay_rejection");
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-002-only",
+    );
+    // The individual case is internally fine (a legitimate email->sms
+    // replay) - it is bundle-level *coverage* that must still fail, because
+    // the other required direction (sms->email) was never shown anywhere.
+    expect(caseReport?.status).toBe("verified");
+  });
+
+  it("credits replay_rejection coverage once both directions are each demonstrated by a verified case (the baseline fixture)", () => {
+    const result = evaluateBundle(buildValidBundle());
+    expect(result.ok).toBe(true);
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(true);
+  });
+});
+
+describe("DRV-ONB-012-DEV: resolveExpectedGithubRepo", () => {
+  it("returns null when git cannot resolve an origin remote in the given root", () => {
+    const nonGitDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-no-origin-"),
+    );
+    try {
+      expect(resolveExpectedGithubRepo(undefined, nonGitDir)).toBeNull();
+      expect(resolveExpectedGithubRepo("Owner/Repo", nonGitDir)).toBe(
+        "owner/repo",
+      );
+    } finally {
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves this checkout's own real origin remote", () => {
+    expect(resolveExpectedGithubRepo(undefined, REPO_ROOT)).toBe(REAL_REPO);
+  });
+});
+
+// DRV-ONB-012-DEV finding #5 (Codex review, 2026-12-15): the shared-dev-
+// deploy and operational-acceptance run URLs must each be checked against an
+// offline-verifiable expected repository, not merely against each other -
+// both can otherwise be consistently substituted with the same unrelated
+// repository and still pass a purely relative mutual-match check.
+describe("DRV-ONB-012-DEV: provenance must verify against an offline-known expected repository, not just mutual agreement (finding #5)", () => {
+  const tempDir = path.join(os.tmpdir(), "drv-onb-012-dev-expected-repo-tests");
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeEvidence(value: unknown) {
+    const evidencePath = path.join(
+      tempDir,
+      `evidence-${Date.now()}-${Math.random()}.json`,
+    );
+    fs.writeFileSync(evidencePath, JSON.stringify(value), "utf-8");
+    return evidencePath;
+  }
+
+  it("rejects both run URLs pointing at the same wrong repository, even though they mutually agree with each other", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1001";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1002";
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(
+      expect.arrayContaining([
+        "SHARED_DEV_DEPLOY_REPO_MISMATCH",
+        "OPERATIONAL_ACCEPTANCE_REPO_MISMATCH",
+      ]),
+    );
+  });
+
+  it("still accepts the real repository referenced via the same run but different jobs, through the CLI", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      `https://github.com/${REAL_REPO}/actions/runs/9001/job/1`;
+    (bundle.operational_acceptance as any).run_url =
+      `https://github.com/${REAL_REPO}/actions/runs/9001/job/2`;
+    const evidencePath = writeEvidence(bundle);
+    const output = execFileSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        "--evidence",
+        evidencePath,
+        "--expected-sha",
+        CANDIDATE_SHA,
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(output).toContain(
+      "[PASS] Driver onboarding dual-channel acceptance gate passed.",
+    );
+  });
+
+  it("accepts an explicit --expected-repo override even when it differs from this checkout's own git origin", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/some-other-org/some-other-repo/actions/runs/1001";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/some-other-org/some-other-repo/actions/runs/1002";
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+      expectedRepo: "some-other-org/some-other-repo",
+    });
+    expect(result.ok).toBe(true);
   });
 });
 
@@ -1430,9 +1775,9 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
   it("does not false-positive-reject a GitHub Actions run URL whose run id incidentally contains a phone-shaped digit run", () => {
     const bundle = buildValidBundle();
     (bundle.shared_dev_deploy as any).run_url =
-      "https://github.com/example-org/drts-fleet-platform/actions/runs/0988888888";
+      `https://github.com/${REAL_REPO}/actions/runs/0988888888`;
     (bundle.operational_acceptance as any).run_url =
-      "https://github.com/example-org/drts-fleet-platform/actions/runs/0988888888";
+      `https://github.com/${REAL_REPO}/actions/runs/0988888888`;
     const evidencePath = writeEvidence(bundle);
     const result = runDriverOnboardingAcceptanceGate({
       evidencePath,
@@ -1519,9 +1864,16 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     // token. This must not be misread as a smuggled token.
     const bundle = buildValidBundle();
     const suffix = "x".repeat(27);
-    expect(`inv-002__email__${suffix}`).toHaveLength(43);
-    (bundle.cases[1] as any).channels.email.receipt_ref =
-      `inv-002__email__${suffix}`;
+    const sharedRef = `inv-002__email__${suffix}`;
+    expect(sharedRef).toHaveLength(43);
+    // cases[1] (iosEmailColdStart) and cases[5] (the inv-002 email->sms
+    // replay) both attempt inv-002's email channel and must therefore share
+    // the exact same receipt_ref (one outbox row per invitation+channel) -
+    // update both, or the mismatch would itself be flagged as
+    // DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL, unrelated to what this test
+    // is actually exercising.
+    (bundle.cases[1] as any).channels.email.receipt_ref = sharedRef;
+    (bundle.cases[5] as any).channels.email.receipt_ref = sharedRef;
     const evidencePath = writeEvidence(bundle);
     const result = runDriverOnboardingAcceptanceGate({
       evidencePath,

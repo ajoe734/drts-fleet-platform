@@ -90,6 +90,7 @@ export interface CaseReport {
 export interface EvaluateCasesResult {
   cases: CaseReport[];
   failures: string[];
+  replayDirections: Set<string>;
 }
 
 export interface BundleReport {
@@ -108,14 +109,16 @@ export interface GateResult {
 
 export interface EvaluateBundleOptions {
   expectedSha?: string | null;
+  expectedRepo?: string | null;
 }
 
 export interface GateOptions {
   evidencePath?: string;
   expectedSha?: string | null;
+  expectedRepo?: string | null;
   output?: string;
-  // Test-only override for where resolveExpectedSha runs `git rev-parse
-  // HEAD`; not a CLI flag.
+  // Test-only override for where resolveExpectedSha/resolveExpectedGithubRepo
+  // run their `git` commands; not a CLI flag.
   repoRoot?: string;
 }
 
@@ -130,7 +133,14 @@ export function resolveExpectedSha(
   explicitSha?: string | null,
   repoRoot?: string,
 ): string | null;
-export function validateProvenance(bundle: unknown): string[];
+export function resolveExpectedGithubRepo(
+  explicitRepo?: string | null,
+  repoRoot?: string,
+): string | null;
+export function validateProvenance(
+  bundle: unknown,
+  options?: { expectedRepo?: string | null },
+): string[];
 export function evaluateCases(
   cases: unknown[],
   candidateSha: string,
@@ -138,6 +148,7 @@ export function evaluateCases(
 ): EvaluateCasesResult;
 export function buildScenarioCoverage(
   evaluatedCases: CaseReport[],
+  replayDirections?: Set<string>,
 ): Record<string, boolean>;
 export function evaluateBundle(
   bundle: unknown,
