@@ -2047,14 +2047,14 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       };
     }
 
-    it("does not revive a rejected driver when the adapter resolves after a concurrent reject already landed (late success)", async () => {
+    it("blocks same-driver reject once dispatched and does not revive a dropped driver when the adapter resolves after a concurrent candidate replacement (late success)", async () => {
       const { repository } = createControllableRepository();
       const { adapter, acceptInvoked, resolveLate } =
         createDeferredAcceptAdapter();
       const { service, controller } = createHarness({
         repository,
         adapter,
-        eligibleDriverIds: ["driver-f3-001"],
+        eligibleDriverIds: ["driver-f3-001", "driver-f3-replacement"],
       });
 
       const order = await service.ingestExternalOrder({
@@ -2073,14 +2073,26 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       );
       await acceptInvoked;
 
-      // A legitimate opt-out already lands durably while the adapter call
-      // above is still in flight; status stays "broadcasted" throughout.
-      const rejectResponse = await controller.rejectForwardedOrder(
-        order.mirrorOrderId,
-        driverIdentity("driver-f3-001"),
-        {},
-      );
-      expect(rejectResponse.data.outcome).toBe("rejected");
+      // Under R16-B / R17-DBC ②, once accept is dispatched even without DB readback,
+      // same-driver reject is blocked 403 ACTION_NOT_AUTHORIZED and keeps candidates intact.
+      await expect(
+        controller.rejectForwardedOrder(
+          order.mirrorOrderId,
+          driverIdentity("driver-f3-001"),
+          {},
+        ),
+      ).rejects.toMatchObject({
+        response: { error: { code: "ACTION_NOT_AUTHORIZED" } },
+      });
+      expect(
+        service.getOrder(order.mirrorOrderId).candidateDriverIds,
+      ).toContain("driver-f3-001");
+
+      // A concurrent durable candidate replacement drops driver-f3-001 while
+      // keeping status "broadcasted" throughout the in-flight adapter call.
+      await service.broadcastOrder(order.mirrorOrderId, {
+        candidateDriverIds: ["driver-f3-replacement"],
+      });
       expect(
         service.getOrder(order.mirrorOrderId).candidateDriverIds,
       ).not.toContain("driver-f3-001");
@@ -2099,17 +2111,17 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       const finalOrder = service.getOrder(order.mirrorOrderId);
       expect(finalOrder.status).toBe("broadcasted");
       expect(finalOrder.acceptedDriverId).toBeNull();
-      expect(finalOrder.candidateDriverIds).not.toContain("driver-f3-001");
+      expect(finalOrder.candidateDriverIds).toEqual(["driver-f3-replacement"]);
     });
 
-    it("does not record a stale sync_failed for a rejected driver when the adapter rejects after a concurrent reject already landed (late failure)", async () => {
+    it("blocks same-driver reject once dispatched and does not record a stale sync_failed for a dropped driver when the adapter rejects after a concurrent candidate replacement (late failure)", async () => {
       const { repository } = createControllableRepository();
       const { adapter, acceptInvoked, rejectLate } =
         createDeferredAcceptAdapter();
       const { service, controller } = createHarness({
         repository,
         adapter,
-        eligibleDriverIds: ["driver-f3-002"],
+        eligibleDriverIds: ["driver-f3-002", "driver-f3-replacement"],
       });
 
       const order = await service.ingestExternalOrder({
@@ -2128,11 +2140,23 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       );
       await acceptInvoked;
 
-      await controller.rejectForwardedOrder(
-        order.mirrorOrderId,
-        driverIdentity("driver-f3-002"),
-        {},
-      );
+      await expect(
+        controller.rejectForwardedOrder(
+          order.mirrorOrderId,
+          driverIdentity("driver-f3-002"),
+          {},
+        ),
+      ).rejects.toMatchObject({
+        response: { error: { code: "ACTION_NOT_AUTHORIZED" } },
+      });
+
+      await service.broadcastOrder(order.mirrorOrderId, {
+        candidateDriverIds: ["driver-f3-replacement"],
+      });
+      expect(
+        service.getOrder(order.mirrorOrderId).candidateDriverIds,
+      ).not.toContain("driver-f3-002");
+      expect(service.getOrder(order.mirrorOrderId).status).toBe("broadcasted");
 
       rejectLate(new Error("adapter timed out"));
 
@@ -2146,6 +2170,7 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       const finalOrder = service.getOrder(order.mirrorOrderId);
       expect(finalOrder.status).toBe("broadcasted");
       expect(finalOrder.acceptedDriverId).toBeNull();
+      expect(finalOrder.candidateDriverIds).toEqual(["driver-f3-replacement"]);
       expect(finalOrder.lastSyncError).toBeNull();
     });
 

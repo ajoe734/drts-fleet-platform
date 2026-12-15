@@ -1610,7 +1610,7 @@ export class ForwarderService implements OnModuleInit {
         const { draft, effectiveOfferEpoch, effectiveRequestId, auditId } =
           buildRejectDraft(canonical);
         this.clearStaleMirrorWriteAckUncertainty(draft);
-        if (!this.forwarderRepository?.isEnabled()) {
+        if (!this.isRepositoryPersistenceEnabled()) {
           this.commitOrder(draft);
           return finalizeCommittedReject(
             draft,
@@ -2264,7 +2264,7 @@ export class ForwarderService implements OnModuleInit {
         candidateDriverIds,
       );
       let committed: ForwardedOrderRecord;
-      if (!this.forwarderRepository?.isEnabled()) {
+      if (!this.isRepositoryPersistenceEnabled()) {
         this.clearStaleMirrorWriteAckUncertainty(draft);
         this.commitOrder(draft);
         committed = draft;
@@ -2791,6 +2791,16 @@ export class ForwarderService implements OnModuleInit {
     return local
       ? this.mergePersistedOrderState(local, latest)
       : this.cloneOrder(latest);
+  }
+
+  private isRepositoryPersistenceEnabled(): boolean {
+    if (!this.forwarderRepository) {
+      return false;
+    }
+    if (typeof this.forwarderRepository.isEnabled === "function") {
+      return this.forwarderRepository.isEnabled();
+    }
+    return typeof this.forwarderRepository.persistChanges === "function";
   }
 
   private isRepositoryReadbackEnabled(): boolean {
