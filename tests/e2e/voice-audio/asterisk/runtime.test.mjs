@@ -121,10 +121,28 @@ function virtualClock() {
   };
 }
 
+// Binds `environment`/`runNamespaceHash`/`candidateSha` onto a legitimate
+// process double from the `authorizedIdentity` snapshot `driver.spawn()`
+// itself receives as its own argument (see `startRuntime`'s call site) — see
+// the round-11 F1 fix: `foreignAtSpawn` is now fail-closed, and refuses to
+// adopt any object handle that does not explicitly self-report all three
+// fields matching this round's own authorized target, so every legitimate
+// double in this file must bind them itself rather than relying on an
+// absent self-report to pass by default, as a prior round's `foreignAtSpawn`
+// let it do.
+function adoptable(process) {
+  return (authorizedIdentity) => {
+    if (process !== null && typeof process === "object") {
+      Object.assign(process, authorizedIdentity);
+    }
+    return process;
+  };
+}
+
 function driverFor(process, overrides = {}) {
   const clock = virtualClock();
   return {
-    spawn: () => process,
+    spawn: adoptable(process),
     probePreStart: () => undefined,
     now: clock.now,
     sleep: clock.sleep,
@@ -266,9 +284,9 @@ test("startRuntime refuses a second start under a namespace that already reached
   let spawnCalls = 0;
   const driver = driverFor(new FakeProcess(), {
     probePreStart: () => preStart(ns),
-    spawn: () => {
+    spawn: (identity) => {
       spawnCalls += 1;
-      return new FakeProcess();
+      return Object.assign(new FakeProcess(), identity);
     },
   });
   const first = await startRuntime({
@@ -730,7 +748,7 @@ test("a probe that resolves only after the deadline has already passed is a time
   const clock = virtualClock();
   let probeCalls = 0;
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => {
       probeCalls += 1;
       // The first call alone takes longer than the whole deadline to settle.
@@ -871,7 +889,8 @@ test("startRuntime rejects a differently-wrapped handle that aliases an already-
   const nsB = freshNamespace();
   const shared = new EventEmitter();
   shared.calls = [];
-  const wrap = () => ({
+  const wrap = (identity) => ({
+    ...identity,
     pid: 424242,
     once: (event, cb) => shared.once(event, cb),
     on: (event, cb) => shared.on(event, cb),
@@ -923,7 +942,8 @@ test("startRuntime rejects a process handle lacking a verifiable pid, without si
   const ns = freshNamespace();
   const calls = [];
   const driver = driverFor(null, {
-    spawn: () => ({
+    spawn: (identity) => ({
+      ...identity,
       once: () => {},
       removeListener: () => {},
       kill: (signal) => calls.push(signal),
@@ -1007,7 +1027,7 @@ test("cancelRuntime interrupts a startRuntime waiting on its own poll-cadence sl
   const ns = freshNamespace();
   const process_ = new FakeProcess();
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => undefined,
     pollIntervalMs: 250,
   };
@@ -1093,9 +1113,9 @@ test("a driver that reentrantly cancels from inside spawn() still signals the pr
   const process_ = new FakeProcess();
   let pendingCancel;
   const driver = driverFor(process_, {
-    spawn: () => {
+    spawn: (identity) => {
       pendingCancel = cancelRuntime(ns);
-      return process_;
+      return Object.assign(process_, identity);
     },
     probePreStart: () => undefined,
   });
@@ -1207,7 +1227,7 @@ test("an exit observed after a passing probe's value is already decided internal
   const ns = freshNamespace();
   const process_ = new FakeProcess();
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => preStart(ns),
     pollIntervalMs: 1,
     // A generous real-timer margin: this round's process already exited
@@ -1253,7 +1273,7 @@ test("a cancellation landing after a passing probe's value is already decided in
   const ns = freshNamespace();
   const process_ = new FakeProcess();
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => preStart(ns),
     pollIntervalMs: 1,
     // A generous real-timer margin: terminate()'s grace wait races a real
@@ -1291,7 +1311,7 @@ test("the deadline passing after a passing probe's value is already decided inte
   const process_ = new FakeProcess();
   let t = 0;
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => preStart(ns),
     now: () => t,
     pollIntervalMs: 1,
@@ -1330,7 +1350,7 @@ test("the poll loop stops entirely once this round's bounded wait has concluded,
     resolveFirstProbe = resolve;
   });
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => {
       probeCalls += 1;
       return probeCalls === 1 ? firstProbe : Promise.resolve(undefined);
@@ -1425,7 +1445,7 @@ test("startRuntime settles as a bounded process_monitoring_unavailable failure, 
     },
   };
   const driver = driverFor(null, {
-    spawn: () => child,
+    spawn: adoptable(child),
     probePreStart: () => preStart(ns),
   });
   const result = await startRuntime({
@@ -1473,7 +1493,7 @@ test("stopRuntime still resolves to a bounded result when detaching exit trackin
     },
   };
   const driver = driverFor(null, {
-    spawn: () => child,
+    spawn: adoptable(child),
     probePreStart: () => preStart(ns),
   });
   await startRuntime({
@@ -1525,7 +1545,8 @@ test("a rejected handle lacking a verifiable pid does not crash the process if i
   const ns = freshNamespace();
   const emitter = new EventEmitter();
   const driver = driverFor(null, {
-    spawn: () => ({
+    spawn: (identity) => ({
+      ...identity,
       once: (event, cb) => emitter.once(event, cb),
       removeListener: (event, cb) => emitter.removeListener(event, cb),
       kill: () => {},
@@ -1555,7 +1576,7 @@ test("cancelRuntime clears the poll-cadence sleep's own real timer instead of le
     .getActiveResourcesInfo()
     .filter((resource) => resource === "Timeout").length;
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => undefined,
     pollIntervalMs: 250,
   };
@@ -1889,7 +1910,7 @@ test("startRuntime settles as a bounded driver_error, never an unhandled throw, 
     throw new Error("now() blew up on the final pre-commit check");
   });
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => preStart(ns),
     ...clock,
     pollIntervalMs: 5,
@@ -1917,7 +1938,7 @@ test("a cancellation triggered reentrantly from inside the driver's final pre-co
     return t;
   });
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => preStart(ns),
     ...clock,
     pollIntervalMs: 5,
@@ -1942,7 +1963,7 @@ test("an exit emitted reentrantly from inside the driver's final pre-commit now(
     return t;
   });
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => preStart(ns),
     ...clock,
     pollIntervalMs: 5,
@@ -1975,7 +1996,7 @@ test("a poll loop spinning on an unadvancing driver clock and an immediately-res
   const realStartedAtMs = Date.now();
   let probeCalls = 0;
   const driver = {
-    spawn: () => process_,
+    spawn: adoptable(process_),
     probePreStart: () => {
       probeCalls += 1;
       // Only a real elapsed wall-clock duration — never the driver's own
@@ -2029,7 +2050,7 @@ test("a never-before-seen handle whose only observed evidence claims a different
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => preStart(foreign),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2056,7 +2077,7 @@ test("startRuntime still reaches ready and signals normally once observed eviden
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2089,7 +2110,7 @@ test("cancelRuntime still signals a process whose pre-start probe never resolved
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => new Promise(() => {}),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2122,7 +2143,7 @@ test("startRuntime settles as a bounded process_identity_missing failure, never 
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2309,7 +2330,7 @@ test("the default real clock bounds an unresolving probe by the caller's own rea
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => new Promise(() => {}),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2342,7 +2363,7 @@ test("a stuck driver clock paired with a probe resolving just inside the old bac
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () =>
         new Promise((resolve) => setTimeout(() => resolve(preStart(ns)), 20)),
       now: () => 0,
@@ -2383,7 +2404,7 @@ test("an exit emitted as a side effect of reading pre-start evidence still fails
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => evidence,
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2422,7 +2443,7 @@ test("a cancellation triggered as a side effect of reading pre-start evidence wi
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => evidence,
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2454,7 +2475,7 @@ test("a throwing pre-start evidence getter settles as a bounded driver_error wit
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => evidence,
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2493,7 +2514,7 @@ test("a reentrant startRuntime call for the same namespace from inside checkBuil
           isolation: isolation(ns),
           build: build(ns),
           driver: {
-            spawn: () => innerProcess,
+            spawn: adoptable(innerProcess),
             probePreStart: () => preStart(ns),
             pollIntervalMs: 1,
             stopGraceMs: 40,
@@ -2509,7 +2530,7 @@ test("a reentrant startRuntime call for the same namespace from inside checkBuil
     isolation: isolation(ns),
     build: buildEvidence,
     driver: {
-      spawn: () => outerProcess,
+      spawn: adoptable(outerProcess),
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2595,7 +2616,7 @@ for (const [label, driverOverrides, expected] of [
       isolation: isolation(ns),
       build: build(ns),
       driver: {
-        spawn: () => process_,
+        spawn: adoptable(process_),
         probePreStart: () => preStart(foreign),
         pollIntervalMs: 1,
         stopGraceMs: 40,
@@ -2633,7 +2654,7 @@ test("a never-before-seen handle whose evidence claims a different execution is 
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => preStart(foreign),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2704,7 +2725,8 @@ test("a rejected handle lacking a verifiable pid does not crash the process on a
   const ns = freshNamespace();
   const emitter = new EventEmitter();
   const driver = driverFor(null, {
-    spawn: () => ({
+    spawn: (identity) => ({
+      ...identity,
       once: (event, cb) => emitter.once(event, cb),
       removeListener: (event, cb) => emitter.removeListener(event, cb),
       kill: () => {},
@@ -2825,7 +2847,7 @@ test("a pre-start evidence getter that blocks synchronously for longer than read
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => observed,
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2857,7 +2879,7 @@ test("a driver clock that blocks synchronously on its final pre-commit call stil
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -2904,7 +2926,7 @@ test("a reentrant startRuntime call for the same namespace from inside driver.no
   let reads = 0;
   let innerResultPromise;
   const driverObj = {
-    spawn: () => outerProcess,
+    spawn: adoptable(outerProcess),
     probePreStart: () => preStart(ns),
     pollIntervalMs: 1,
     stopGraceMs: 40,
@@ -2917,7 +2939,7 @@ test("a reentrant startRuntime call for the same namespace from inside driver.no
           isolation: isolation(ns),
           build: build(ns),
           driver: {
-            spawn: () => innerProcess,
+            spawn: adoptable(innerProcess),
             probePreStart: () => preStart(ns),
             pollIntervalMs: 1,
             stopGraceMs: 40,
@@ -3147,16 +3169,21 @@ for (const [label, propertyName] of [
 }
 
 // F1 (positive control): a handle that self-reports *matching* authorized
-// identity — the same `environment`/`runNamespaceHash` this round's own
-// `isolation` claim already declared — is never rejected by this check; it
-// reaches `ready` and is signalled normally, exactly like a handle that
-// reports no such fields at all (see the round-6-era positive controls
-// above).
-test("startRuntime does not reject a handle that self-reports this round's own authorized environment and namespace", async () => {
+// identity — all three of `environment`/`runNamespaceHash`/`candidateSha`
+// this round's own `isolation` claim already declared — is never rejected
+// by this check; it reaches `ready` and is signalled normally. Round-11 F1:
+// a prior round's own version of this positive control omitted
+// `candidateSha` (only `environment`/`runNamespaceHash` were required to
+// pass at the time); under the now-fail-closed `foreignAtSpawn`, a handle
+// omitting any one of the three is no longer "makes no claim" but an
+// outright rejection, so every legitimate self-report in this file —
+// including this one — must now bind all three.
+test("startRuntime does not reject a handle that self-reports this round's own authorized environment, namespace and candidateSha", async () => {
   const ns = freshNamespace();
   const process_ = new FakeProcess();
   process_.environment = "isolated_hosted";
   process_.runNamespaceHash = ns;
+  process_.candidateSha = isolation(ns).candidateSha;
   const result = await startRuntime({
     isolation: isolation(ns),
     build: build(ns),
@@ -3245,7 +3272,7 @@ test("startRuntime settles as a bounded pre_start_probe_error, never an unhandle
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => Promise.reject(Object.create(null)),
       pollIntervalMs: 1,
       stopGraceMs: 40,
@@ -3286,7 +3313,7 @@ for (const [label, probeFor] of [
         isolation: isolation(ns),
         build: build(ns),
         driver: {
-          spawn: () => process_,
+          spawn: adoptable(process_),
           probePreStart: () => probeFor(ns, foreign),
           now: () => process_.spawnTime ?? Date.now(),
           pollIntervalMs: 1,
@@ -3332,7 +3359,7 @@ test("a readiness wait whose first injected now() call itself blocks past readyT
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => preStart(ns),
       now: () => {
         calls += 1;
@@ -3417,7 +3444,7 @@ test("cancelRuntime reports a bounded cancel_timeout, never a false cancelled, w
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => new Promise(() => {}),
       pollIntervalMs: 1,
       stopGraceMs: 10,
@@ -3590,6 +3617,9 @@ test("startRuntime does not reject a handle that self-reports this round's own a
     get runNamespaceHash() {
       return ns;
     }
+    get candidateSha() {
+      return isolation(ns).candidateSha;
+    }
   }
   const process_ = new Matching();
   const result = await startRuntime({
@@ -3761,9 +3791,7 @@ test("rejecting a handle via process_authorization_mismatch does not stack an ex
   const nsOwner = freshNamespace();
   const nsOther = freshNamespace();
   const ownerIsolation = isolation(nsOwner);
-  const process_ = Object.assign(new FakeProcess(), {
-    runNamespaceHash: ownerIsolation.runNamespaceHash,
-  });
+  const process_ = Object.assign(new FakeProcess(), ownerIsolation);
 
   const ownerResult = await startRuntime({
     isolation: ownerIsolation,
@@ -3834,7 +3862,7 @@ test("a probe rejection's own error, and anything it carries as cause, becomes c
       isolation: isolation(ns),
       build: build(ns),
       driver: {
-        spawn: () => process_,
+        spawn: adoptable(process_),
         probePreStart: () => {
           throw probeError;
         },
@@ -3889,7 +3917,7 @@ test("a ready-then-stopped attempt's own pre-start evidence becomes collectible 
       isolation: isolation(ns),
       build: build(ns),
       driver: {
-        spawn: () => process_,
+        spawn: adoptable(process_),
         probePreStart: () => evidence,
         pollIntervalMs: 1,
         stopGraceMs: 40,
@@ -4011,7 +4039,7 @@ test("a readiness wait whose first injected now() call partially consumes the bu
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => process_,
+      spawn: adoptable(process_),
       probePreStart: () => new Promise(() => {}), // never resolves
       now: () => {
         calls += 1;
@@ -4065,7 +4093,7 @@ test("cancelRuntime reports a bounded cancel_timeout, never a false cancelled, w
     isolation: isolation(ns),
     build: build(ns),
     driver: {
-      spawn: () => {
+      spawn: (identity) => {
         // Reentrant: fires before this call ever returns, synchronously
         // setting entry.cancelRequested and starting release()'s own
         // deadline — well before this busy-wait below ever finishes.
@@ -4074,7 +4102,7 @@ test("cancelRuntime reports a bounded cancel_timeout, never a false cancelled, w
         while (Date.now() < until) {
           // Simulate a slow spawn.
         }
-        return process_;
+        return Object.assign(process_, identity);
       },
       probePreStart: () => new Promise(() => {}),
       pollIntervalMs: 1,
@@ -4125,6 +4153,141 @@ test("startRuntime never calls driver.spawn() when build's own getter reentrantl
   assert.equal(result.status, "cancelled");
   assert.equal(spawnCalls, 0);
   assert.deepEqual(process_.calls, []);
+});
+
+// --- Round-11 retained-rejection fixes (Gemini2 review on
+// 9bceefdda6698f26bf69033ec36e451309a0afe8, round-11 return of PR #4032) ---
+//
+// F1 (round-11): a prior round's own `foreignAtSpawn` returned `false`
+// ("no claim, judge solely by the reuse checks below") for a handle that
+// simply exposed none of `environment`/`runNamespaceHash`/`candidateSha` at
+// all — but that silence is exactly what an existing, foreign production
+// process a driver wrongly hands back under an unused `pid` would also
+// produce. Fixed by making the check fail-closed: an object handle must now
+// explicitly self-report all three, each matching this round's own
+// authorized target, or it is rejected `process_authorization_mismatch` the
+// same zero-probe, zero-signal way as a proven-foreign handle.
+
+test("startRuntime rejects a bare handle exposing none of environment/runNamespaceHash/candidateSha, without ever probing or signalling it", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  let probeCalls = 0;
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => {
+        probeCalls += 1;
+        return preStart(ns);
+      },
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.equal(probeCalls, 0, "a bare handle is rejected before any probe");
+  assert.deepEqual(process_.calls, []);
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped, result);
+});
+
+test("startRuntime rejects a handle exposing only a partial self-report (environment alone), without ever probing or signalling it", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  process_.environment = "isolated_hosted";
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.deepEqual(process_.calls, []);
+});
+
+test("startRuntime passes driver.spawn() a frozen authorizedIdentity snapshot it cannot mutate", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  let received;
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: (identity) => {
+        received = identity;
+        return Object.assign(process_, identity);
+      },
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "ready");
+  assert.deepEqual(received, isolation(ns));
+  assert.ok(Object.isFrozen(received), "authorizedIdentity must be frozen");
+  assert.throws(() => {
+    received.environment = "production";
+  });
+  await stopRuntime(ns);
+});
+
+// F3(b) (round-11): `terminate()`'s own first line returned
+// `{ confirmed: true, exitInfo }` for *any* already-set `entry.exitInfo`,
+// unconditionally — including one recorded only *after* `release()` was
+// first called (a natural exit racing this round's own stop/cancel request),
+// with no check against `realDeadlineAtMs` at all. A process that does not
+// actually confirm its exit until well past `stopTimeoutMs` was still read
+// back as a false `stopped`, directly violating this file's own "never a
+// false cancelled/stopped" invariant. Fixed: `release()` now snapshots
+// whether `entry.exitInfo` was already recorded *before* it was ever called
+// (`exitedBeforeRelease`); only that case is unconditionally confirmed, and
+// a later exit is held to the same `withinDeadline` check every other
+// `terminate()` branch already uses.
+test("stopRuntime reports a bounded stop_timeout, never a false stopped, when the process's exit is observed only after this round's own stop deadline has already passed", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess({ exitOn: [] });
+  const driver = driverFor(process_, {
+    probePreStart: () => preStart(ns),
+    stopGraceMs: 5,
+  });
+  await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+    stopTimeoutMs: 20,
+  });
+  const stopPromise = stopRuntime(ns);
+  // A synchronous busy-wait past stopTimeoutMs, simulating a process whose
+  // exit is only observed well after this round's own deadline — before
+  // release()'s own async continuation (awaiting entry.spawnOutcome) has
+  // had a single microtask turn to run.
+  const until = Date.now() + 45;
+  while (Date.now() < until) {
+    // Simulate a slow, late exit observation.
+  }
+  process_.emit("exit", null, null);
+  const result = await stopPromise;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "stop_timeout");
+  assert.deepEqual(
+    process_.calls,
+    [],
+    "a process whose exit is already (late) confirmed is never signalled",
+  );
 });
 
 // --- inspectRuntime -----------------------------------------------------

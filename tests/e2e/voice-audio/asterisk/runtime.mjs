@@ -149,18 +149,25 @@ function claimedProcessIdentity(child) {
 // no later timing, cancellation, exit, or probe-evidence race can ever
 // cause a signal to reach a handle this check has already rejected.
 //
-// A handle makes no claim either way by simply not exposing `environment`/
-// `runNamespaceHash`/`candidateSha` anywhere — own-property or inherited —
-// at all (every ordinary test double in this file, and any real driver that
-// does not choose to self-report these — see runtime.md); in that case this
-// function returns `false` and ownership is judged solely by the existing
-// pid/object-identity checks below, exactly as before. A handle that *does*
-// expose any of the three is held to the same authorized target this
-// round's own `isolation` claim already declared: a mismatch — or a throw
-// while reading any of the three, which is exactly as unverifiable as a
-// mismatch — is "unclear or foreign ownership", rejected the same
+// Fail-closed (see the round-11 F1 fix): a handle that is an object at all
+// must *explicitly* expose all three of `environment`/`runNamespaceHash`/
+// `candidateSha` — own-property or inherited, checked with `in` — each
+// exactly matching this round's own authorized target. A prior round's own
+// version of this check returned `false` ("no claim, judge solely by the
+// pid/object-identity checks below") the instant any of the three was
+// simply absent — but every ordinary test double in this file (and any real
+// driver that happens not to self-report these) is exactly such a handle,
+// and nothing about an *absent* self-report distinguishes "this module's
+// own, genuinely new process, which just doesn't bother to self-report" from
+// "an existing, foreign, production process the driver wrongly hands back
+// under an unused `pid`, which also doesn't bother to self-report" — the
+// same ambiguity a mismatching self-report already resolves against the
+// handle. Missing any one of the three fields, a mismatch on any of them,
+// or a throw while reading any of them (exactly as unverifiable as a
+// mismatch) are now all "unclear or foreign ownership", rejected the same
 // zero-signal way as a proven-foreign handle. See `isolation`'s own
-// `environment`/`runNamespaceHash`/`candidateSha` fields this mirrors.
+// `environment`/`runNamespaceHash`/`candidateSha` fields this mirrors, and
+// runtime.md's own updated statement of this boundary.
 //
 // Checked via the `in` operator (round-9 F1 fix), not `Object.hasOwn` — the
 // round-8 fix's own `Object.hasOwn` check only ever matched a literal own
@@ -195,19 +202,19 @@ function foreignAtSpawn(child, authorized) {
   if (child === null || typeof child !== "object") return false;
   try {
     if (
-      "environment" in child &&
+      !("environment" in child) ||
       child.environment !== authorized.environment
     ) {
       return true;
     }
     if (
-      "runNamespaceHash" in child &&
+      !("runNamespaceHash" in child) ||
       child.runNamespaceHash !== authorized.runNamespaceHash
     ) {
       return true;
     }
     if (
-      "candidateSha" in child &&
+      !("candidateSha" in child) ||
       child.candidateSha !== authorized.candidateSha
     ) {
       return true;
@@ -833,8 +840,41 @@ function safeKill(child, signal) {
 // exactly like a real timeout. See runtime.md's own "If the process does
 // not confirm its exit within this round's `stopTimeoutMs`... never a false
 // `cancelled`/`stopped`" invariant.
-async function terminate(entry, realDeadlineAtMs) {
-  if (entry.exitInfo) return { confirmed: true, exitInfo: entry.exitInfo };
+//
+// `exitedBeforeRelease` (round-11 F3(b) fix) is `release()`'s own
+// synchronous snapshot of whether `entry.exitInfo` was *already* recorded
+// the instant this round's stop/cancel was first requested — before this
+// function, or anything it awaits, ever ran. Only that case is unconditional
+// confirmation: the process was already known gone before anyone asked it to
+// stop, so there is nothing to bound against a deadline. A prior round's own
+// version of this function's very first line instead treated *any*
+// already-set `entry.exitInfo` the same way, including one set only *after*
+// `release()` was called (e.g. a natural exit racing this round's own grace
+// wait, observed via an "exit" event that fires before `terminate()`'s own
+// continuation ever gets to run) — silently exempting that exit from
+// `stopTimeoutMs` entirely, even once real time had already run well past
+// the deadline by the time this function finally read `entry.exitInfo` back.
+// Routing that case through the same `withinDeadline` check every other
+// branch below already uses closes that gap without weakening the
+// already-exited-before-release case this early return exists for.
+async function terminate(entry, realDeadlineAtMs, exitedBeforeRelease) {
+  // A confirmed-but-late exit is reported as a timeout, never backfilled
+  // into success (`confirmed: false`) — but `exitInfo` travels with it
+  // regardless: the process genuinely *is* gone, this module knows it, and
+  // `release()` below still treats that knowledge as grounds to finish its
+  // own cleanup (detach tracking, drop `entry.process`) immediately, rather
+  // than flagging it `lateCleanupPending` for an `onExit` that already fired
+  // and will never fire again. See the round-8 F3 fix.
+  const withinDeadline = (result) =>
+    Date.now() <= realDeadlineAtMs
+      ? result
+      : { confirmed: false, exitInfo: result.exitInfo };
+
+  if (entry.exitInfo) {
+    return exitedBeforeRelease
+      ? { confirmed: true, exitInfo: entry.exitInfo }
+      : withinDeadline({ confirmed: true, exitInfo: entry.exitInfo });
+  }
   const child = entry.process;
   const exited = waitForExit(entry);
   const stopTimeoutMs = entry.stopTimeoutMs;
@@ -847,18 +887,6 @@ async function terminate(entry, realDeadlineAtMs) {
       Math.max(realDeadlineAtMs - Date.now(), 0) + BACKSTOP_HEADROOM_MS,
     );
   });
-
-  // A confirmed-but-late exit is reported as a timeout, never backfilled
-  // into success (`confirmed: false`) — but `exitInfo` travels with it
-  // regardless: the process genuinely *is* gone, this module knows it, and
-  // `release()` below still treats that knowledge as grounds to finish its
-  // own cleanup (detach tracking, drop `entry.process`) immediately, rather
-  // than flagging it `lateCleanupPending` for an `onExit` that already fired
-  // and will never fire again. See the round-8 F3 fix.
-  const withinDeadline = (result) =>
-    Date.now() <= realDeadlineAtMs
-      ? result
-      : { confirmed: false, exitInfo: result.exitInfo };
 
   try {
     safeKill(child, "SIGTERM");
@@ -925,9 +953,18 @@ async function terminate(entry, realDeadlineAtMs) {
 // — would silently grant extra, unaccounted-for real time to whatever
 // caused that wait, the same "treat an external call's own latency as free
 // time" gap the round-8 F3 fix already closed for `boundedWait`.
+//
+// `exitedBeforeRelease` (round-11 F3(b) fix) is captured in this same
+// synchronous instant, for the same reason: whether `entry.exitInfo` was
+// already recorded *before* this stop/cancel was ever requested is a fact
+// about this exact moment, not about whenever `terminate()` eventually gets
+// around to running — which may be arbitrarily later, after `await
+// entry.spawnOutcome` below, and after whatever natural exit or grace-wait
+// racing happens in between.
 function release(entry) {
   if (entry.releasePromise) return entry.releasePromise;
   const realDeadlineAtMs = Date.now() + entry.stopTimeoutMs;
+  const exitedBeforeRelease = Boolean(entry.exitInfo);
   let resolveRelease;
   entry.releasePromise = new Promise((resolve) => {
     resolveRelease = resolve;
@@ -958,7 +995,11 @@ function release(entry) {
         resolveRelease({ confirmed: true });
         return;
       }
-      const result = await terminate(entry, realDeadlineAtMs);
+      const result = await terminate(
+        entry,
+        realDeadlineAtMs,
+        exitedBeforeRelease,
+      );
       // Only detach exit/error tracking, and drop this entry's own process
       // reference, once this module actually *knows* the process exited —
       // see the round-5 F2/F4 fix: doing either while that is still
@@ -1072,9 +1113,11 @@ function outcome(status, extra = {}) {
  * checkPreStart). Never registers a second process under a namespace hash
  * that has already been used, so one round can never adopt, double-start, or
  * clean up a process that belongs to a different round. Also never adopts a
- * process handle that self-reports (via optional `environment`/
- * `runNamespaceHash` own-properties) a different authorized target than
- * this round's own `isolation` claim (`foreignAtSpawn`), one whose shape
+ * process handle that does not explicitly self-report (via `environment`/
+ * `runNamespaceHash`/`candidateSha`, own-property or inherited) this exact
+ * round's own authorized target — fail-closed: missing any one of the
+ * three, a mismatch on any of them, or a throw while reading any of them is
+ * rejected the same zero-signal way (`foreignAtSpawn`) — one whose shape
  * doesn't expose a stable `pid` identity, one this module has already been
  * shown before under any namespace regardless of what it currently
  * self-reports, or one whose `pid` (or JS object
