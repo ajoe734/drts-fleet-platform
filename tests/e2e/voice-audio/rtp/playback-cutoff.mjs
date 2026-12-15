@@ -22,6 +22,7 @@ export const CUTOFF_REASONS = Object.freeze({
   NO_OBSERVATION_AFTER_BARGE_IN: "no_callee_observation_after_barge_in",
   OLD_FRAME_AFTER_NEW_GENERATION_ENDED: "old_frame_after_new_generation_ended",
   NO_OBSERVATION_BEFORE_BARGE_IN: "no_callee_observation_before_barge_in",
+  EARLIER_ONSET_NOT_RULED_OUT: "earlier_onset_not_ruled_out",
 });
 
 const ROLES = Object.freeze(["caller", "callee"]);
@@ -207,6 +208,22 @@ function sameAttribution(a, b) {
 // `native-voice-route.ts:491,504`). This module never re-derives that
 // evidence from the raw payload -- it only validates the shape of what the
 // capture already supplied, exactly as it does for `attribution`.
+// `audio-codec.ts`'s `VoiceVadEchoGate.assessPcm16()` only ever reports
+// `likelyEcho: true` after it has actually run the echo check
+// (`echoChecked: true`), and only ever runs that check on a frame it has
+// already classified as a speech candidate (`speechCandidate: true`) -- so
+// `likelyEcho` implies `echoChecked`, and `echoChecked` implies
+// `speechCandidate`. Checking only that the three fields are booleans (as
+// opposed to also checking these two implications) would accept a
+// capture-supplied `speech` object the production gate could never actually
+// produce for any input, e.g. `likelyEcho: true` with `echoChecked: false`.
+function hasConsistentSpeechEchoShape(speech) {
+  return (
+    (!speech.likelyEcho || speech.echoChecked) &&
+    (!speech.echoChecked || speech.speechCandidate)
+  );
+}
+
 function validateCallerSpeech(speech) {
   requireValue(
     speech && typeof speech === "object",
@@ -216,6 +233,10 @@ function validateCallerSpeech(speech) {
     typeof speech.speechCandidate === "boolean" &&
       typeof speech.likelyEcho === "boolean" &&
       typeof speech.echoChecked === "boolean",
+    "invalid_caller_speech_evidence",
+  );
+  requireValue(
+    hasConsistentSpeechEchoShape(speech),
     "invalid_caller_speech_evidence",
   );
   return speech;
@@ -419,9 +440,19 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
   // re-presented under more than one `playbackIdHash` (a retried readback),
   // so that is not treated as a contradiction.
   const generationByPlaybackId = new Map();
-  const frames = [...calleeFirstArrivalIndexBySeq.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([seq, index]) => {
+  // `calleeFirstArrivalIndexBySeq` was built by scanning `calleePackets` --
+  // already arrival-ordered (`requireValidPacketEnvelope`'s own monotonicity
+  // check) -- in order, recording each sequence's index the first time it is
+  // encountered. A `Map`'s own iteration order is its insertion order, so
+  // `.entries()` here already yields every frame in first-arrival order, with
+  // same-millisecond ties broken by actual capture order -- exactly
+  // `track-analysis.mjs`'s own dedup-by-first-arrival convention. Re-sorting
+  // these entries by sequence number instead (the previous approach) would
+  // discard that real arrival-order tie-break in favor of an arbitrary
+  // media-sequence one, silently feeding the wrong frame into the
+  // same-millisecond ties the endpoint selection below depends on.
+  const frames = [...calleeFirstArrivalIndexBySeq.entries()].map(
+    ([seq, index]) => {
       const packet = calleePackets[index];
       const attribution = validateCalleeAttribution(
         packet.attribution,
@@ -447,7 +478,8 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
         silent: !isAudibleFrame(packet, profile),
         attribution,
       };
-    });
+    },
+  );
 
   const isOldFrame = (frame) =>
     frame.attribution?.playbackGeneration === selector.oldPlaybackGeneration &&
@@ -479,17 +511,41 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
   ) {
     reasons.push(CUTOFF_REASONS.PACKET_LOSS_PRESENT);
   }
+  // Checked unconditionally -- not only when both `bargeInStartMs` and
+  // `lastOldFrame` are already known -- because an unattributed callee frame
+  // is itself evidence of a capture-wide gap, independent of whether either
+  // anchor could be computed at all: a capture with no caller barge-in
+  // evidence (`bargeInStartMs === null`) or no old-generation frames
+  // (`lastOldFrame === null`) can just as easily hide a missed old-generation
+  // observation behind an unattributed frame, and withholding this reason
+  // until both anchors exist would silently drop it from exactly the captures
+  // least able to otherwise explain their own gaps.
+  if (unattributedFrameCount > 0) {
+    reasons.push(CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW);
+  }
 
   // Endpoints are picked by arrival-time extreme, not by media-sequence
   // extreme: a reordered frame can have the highest/lowest sequence number
   // in its generation while arriving earlier/later than that; the question
   // this module answers ("when did we last/first actually receive this
   // generation's audio") is about arrival, not media order.
+  //
+  // `oldFrames`/`newFrames` are now in real first-arrival order (see the
+  // `frames` comment above), so a same-millisecond tie's relative order
+  // already reflects actual capture order, not media sequence. The two
+  // reduces below must each resolve such a tie the same way `frames` already
+  // orders it: `lastOldFrame` wants the *later*-arriving of two tied frames,
+  // so it uses `>=` (the later array element overrides an equal-arrivalMs
+  // predecessor); `firstNewFrame` wants the *earlier*-arriving one, so it
+  // keeps strict `<` (the earlier array element is never overridden by an
+  // equal-arrivalMs successor). Using strict `>` for `lastOldFrame` would
+  // silently keep whichever tied frame happened to be encountered first,
+  // which is the wrong side of the tie for "last".
   const lastOldFrame =
     oldFrames.length === 0
       ? null
       : oldFrames.reduce((latest, frame) =>
-          frame.arrivalMs > latest.arrivalMs ? frame : latest,
+          frame.arrivalMs >= latest.arrivalMs ? frame : latest,
         );
   const firstNewFrame =
     newFrames.length === 0
@@ -623,6 +679,35 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     reasons.push(CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED);
   }
 
+  // An onset excluded above only because it precedes the selected old
+  // generation's own first observed frame is excluded for lack of evidence,
+  // not because it is known to be unrelated -- that very first old-generation
+  // frame could just as plausibly have already been in transit (sent before,
+  // delivered after) that excluded onset as it could have been triggered by
+  // the later onset this module goes on to accept. Two capture narratives
+  // that differ only in *which* of those two onsets is the real trigger --
+  // one where the later onset genuinely is this pair's own cutover, another
+  // where the real cutover is the earlier, excluded one, and the later onset
+  // instead belongs to a *subsequent* cutover this selector does not cover --
+  // can produce byte-identical packets for this pair either way, so neither
+  // can be confirmed from this evidence alone. This is only actually in doubt
+  // when the excluded onset is close enough to the old generation's own first
+  // observed frame to still be explained by the same ordinary single-hop
+  // network delay the continuity chain below already tolerates (reusing that
+  // same `2 * packetizationMs` bound, not a newly-invented one): once the gap
+  // is wide enough that it could not plausibly explain that very frame's
+  // arrival, the later onset stands on its own and this does not apply.
+  if (bargeInStartMs !== null && firstOldFrameArrivalMs !== null) {
+    const hasUnresolvedEarlierOnset = callerOnsetMs.some(
+      (onsetMs) =>
+        onsetMs < firstOldFrameArrivalMs &&
+        firstOldFrameArrivalMs - onsetMs < profile.packetizationMs * 2,
+    );
+    if (hasUnresolvedEarlierOnset) {
+      reasons.push(CUTOFF_REASONS.EARLIER_ONSET_NOT_RULED_OUT);
+    }
+  }
+
   let residualFrameCount = null;
   let residualAudibleFrameCount = null;
   let residualSilentFrameCount = null;
@@ -663,30 +748,6 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       lastNewFrameArrivalMs < bargeInStartMs;
     if (newGenerationAlreadyClosedBeforeBargeIn) {
       reasons.push(CUTOFF_REASONS.OLD_FRAME_AFTER_NEW_GENERATION_ENDED);
-    }
-
-    // The unattributed-gap check covers every callee observation in this
-    // capture -- not just the span between the two anchors, nor only the
-    // remainder after them. An unattributed frame can hide a missed
-    // old-generation observation anywhere the continuity chain below
-    // depends on: after both anchors (an unidentified tail), but just as
-    // much *before* `bargeInStartMs` -- including one reordered to arrive
-    // earlier than any known old-generation frame, or one that used to
-    // carry old-generation attribution before that attribution went
-    // missing. Narrowing the start of this window to `lastOldFrame` (itself
-    // computed only from *attributed* old frames) would let exactly that
-    // last case through: dropping a single known old frame's attribution
-    // removes it from `lastOldFrame`'s own candidate set, which can also
-    // move `lastOldFrame` itself earlier and silently shrink this window
-    // past the very gap that frame's disappearance created -- turning a
-    // previously-unexplained observation gap into a falsely confirmed
-    // clean result simply by making that one frame's evidence invisible to
-    // both this check and the continuity chain below.
-    const hasUnattributedInWindow = frames.some(
-      (frame) => frame.attribution === null,
-    );
-    if (hasUnattributedInWindow) {
-      reasons.push(CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW);
     }
 
     // Signed: negative means the old generation had already stopped

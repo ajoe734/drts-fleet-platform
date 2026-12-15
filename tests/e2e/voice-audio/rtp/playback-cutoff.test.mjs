@@ -1893,6 +1893,265 @@ test("Z3: a dropped frame reordered in before every other known old frame cannot
   assert.deepEqual(dropped.reasons, [CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW]);
 });
 
+test("AA1: an onset excluded only for preceding the old generation's own first observed frame cannot be ruled out when that frame's arrival is itself consistent with ordinary single-hop delay from that onset", () => {
+  // Caller speaks at 40ms, falls silent, then speaks again at 80ms -- only
+  // the second onset survives the "not before the old generation's own
+  // first observed frame" filter, because that first old frame does not
+  // arrive until 60ms, only one ordinary packetization interval (20ms)
+  // after the 40ms onset. That gap is exactly consistent with the old
+  // generation having actually been triggered *at* 40ms, with its own
+  // audio simply delayed in transit -- in which case the accepted 80ms
+  // onset would actually belong to a later, different cutover this
+  // selector does not cover, not to this pair's own. A capture recorded
+  // this way cannot tell the two narratives apart.
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4],
+    payloadByte: (pos) => (pos === 2 || pos === 4 ? 0x31 : 0xff),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [60, 80, 100],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.EARLIER_ONSET_NOT_RULED_OUT,
+  ]);
+  // The diagnostic values this module would otherwise have reported as a
+  // confirmed clean result are still reported -- only `determinable` and
+  // `reasons` change.
+  assert.equal(result.bargeInStartMs, 80);
+  assert.equal(result.lastOldFrame.arrivalMs, 80);
+  assert.equal(result.residualFrameCount, 1);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 20);
+  assert.equal(result.bargeInCutoffMs, 20);
+});
+
+test("AA2: the same unresolved-earlier-onset ambiguity, with the accepted onset landing after the old generation's own last observed frame instead of coinciding with it", () => {
+  // Identical shape to AA1, except the caller's second onset moves from
+  // 80ms to 100ms -- strictly after the old generation's own last observed
+  // frame (80ms) rather than coinciding with it, so there is zero residual
+  // instead of one. The ambiguity is unchanged: the excluded 40ms onset is
+  // still only 20ms before the old generation's own first observed frame
+  // (60ms).
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4, 5],
+    payloadByte: (pos) => (pos === 2 || pos === 5 ? 0x31 : 0xff),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [60, 80, 120],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.EARLIER_ONSET_NOT_RULED_OUT,
+  ]);
+  assert.equal(result.bargeInStartMs, 100);
+  assert.equal(result.lastOldFrame.arrivalMs, 80);
+  assert.equal(result.residualFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, 0);
+  assert.equal(result.bargeInCutoffMs, 0);
+});
+
+test("AA (control): once the excluded onset is far enough from the old generation's own first observed frame that it could not plausibly explain that frame's arrival, the later onset is accepted without qualification", () => {
+  // Same two-onset caller shape as AA1/AA2 (speaks at 40ms, falls silent,
+  // speaks again at 80ms), but the old generation's own first observed
+  // frame now arrives at 80ms -- a 40ms gap from the excluded 40ms onset,
+  // twice the ordinary single-hop packetization interval and (by this
+  // module's own existing jitter-tolerance bound, reused rather than
+  // guessed at) too wide to still be explained by that onset having
+  // triggered it. This is the positive counterpart to AA1/AA2: a clear,
+  // unambiguous correspondence between the accepted onset and this old
+  // generation's own observed presence, with no unresolved earlier
+  // candidate competing for it.
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4],
+    payloadByte: (pos) => (pos === 2 || pos === 4 ? 0x31 : 0xff),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [80, 100, 120],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, []);
+  assert.equal(result.bargeInStartMs, 80);
+  assert.equal(result.lastOldFrame.arrivalMs, 100);
+  assert.equal(result.residualFrameCount, 2);
+  assert.equal(result.cutoffDelayMs, 40);
+  assert.equal(result.bargeInCutoffMs, 40);
+});
+
+test("caller speech evidence combinations the production VoiceVadEchoGate could never actually produce are rejected, not just checked for the right field types", () => {
+  // `VoiceVadEchoGate.assessPcm16()` only reports `likelyEcho: true` after
+  // actually running the echo check (`echoChecked: true`), and only ever
+  // runs that check on a frame already classified as a speech candidate
+  // (`speechCandidate: true`): `likelyEcho` implies `echoChecked`, and
+  // `echoChecked` implies `speechCandidate`. The four combinations below
+  // (ordered `speechCandidate`/`likelyEcho`/`echoChecked`) each violate one
+  // of those two implications and must all be rejected.
+  const impossibleCombos = [
+    [false, false, true], // echoChecked without speechCandidate
+    [false, true, false], // likelyEcho without echoChecked
+    [false, true, true], // echoChecked+likelyEcho without speechCandidate
+    [true, true, false], // likelyEcho without echoChecked
+  ];
+  const callee = buildCalleeTrack({
+    positions: [0, 1],
+    attributionFor: (pos) => attribution(pos < 1 ? 1 : 2),
+  });
+  for (const [speechCandidate, likelyEcho, echoChecked] of impossibleCombos) {
+    const caller = callerBargeInAt(0);
+    caller[0].speech = { speechCandidate, likelyEcho, echoChecked };
+    assert.throws(
+      () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+      /invalid_caller_speech_evidence/,
+    );
+  }
+  // The four combinations `VoiceVadEchoGate` *can* actually produce must
+  // still be accepted -- this validation only rejects the impossible
+  // shapes above, not any particular narrower subset of the possible ones.
+  const possibleCombos = [
+    [false, false, false],
+    [true, false, false],
+    [true, false, true],
+    [true, true, true],
+  ];
+  for (const [speechCandidate, likelyEcho, echoChecked] of possibleCombos) {
+    const caller = callerBargeInAt(0);
+    caller[0].speech = { speechCandidate, likelyEcho, echoChecked };
+    caller[0].payload.fill(speechCandidate ? 0x31 : 0xff);
+    assert.doesNotThrow(() =>
+      measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    );
+  }
+});
+
+test("S1 (regression): mutating only one mid-utterance frame's likelyEcho to true without also setting echoChecked must be rejected, not silently treated as a new speech onset", () => {
+  // Same continuous-speech-then-silence shape as the original S1 case, but
+  // the frame at 60ms has its `likelyEcho` flipped to `true` without also
+  // setting `echoChecked` -- a shape `VoiceVadEchoGate` could never
+  // actually produce. Before this module rejected that shape, treating
+  // `likelyEcho` as reliable on its own without checking `echoChecked`
+  // would clear `inSpeech` at that frame and conjure a spurious second
+  // onset at 80ms out of what the production gate would have reported as
+  // one unbroken utterance, exactly reproducing the behavior the finding
+  // this test guards against would otherwise reach.
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4, 5],
+    payloadByte: (pos) => (pos === 5 ? 0xff : 0x31),
+  });
+  caller[3].speech.likelyEcho = true; // arrival 60ms; echoChecked stays false
+  const callee = buildCalleeTrack({
+    baseArrivalMs: 40,
+    positions: [0, 1, 2, 3],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  assert.throws(
+    () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    /invalid_caller_speech_evidence/,
+  );
+});
+
+test("same-millisecond callee arrivals are ordered by actual first-arrival index, not by media sequence, when selecting lastOldFrame/firstNewFrame", () => {
+  // Old p1 (seq 1001), p2 (seq 1002) both arrive at 40ms, in that literal
+  // capture order; new p4 (seq 1004), p3 (seq 1003) both arrive at 80ms,
+  // also in that literal capture order (p4 before the lower-sequence p3 --
+  // a genuine reorder). Sorting by sequence number before picking endpoints
+  // (the previous approach) would place p1 before p2 (already the real
+  // order here) but p3 before p4 (the wrong order), and then pick ties by
+  // whichever element a strict `>`/`<` comparison happened to see first --
+  // silently preferring the lower-sequence frame on every tie regardless of
+  // which one actually arrived later. The real capture order makes p2 (not
+  // p1) the actual last-arriving old frame, and p4 (not p3) the actual
+  // first-arriving new frame.
+  const caller = callerBargeInAt(40);
+  const callee = buildCalleeTrack({
+    positions: [1, 2, 4, 3],
+    arrivals: [40, 40, 80, 80],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.lastOldFrame.sequence, 1002);
+  assert.equal(result.lastOldFrame.arrivalMs, 40);
+  assert.equal(result.firstNewFrame.sequence, 1004);
+  assert.equal(result.firstNewFrame.arrivalMs, 80);
+  // The delay and distinct-frame-count values this capture would report
+  // regardless of which tied frame is selected are unaffected.
+  assert.equal(result.residualFrameCount, 2);
+  assert.equal(result.cutoffDelayMs, 20); // 40 + 20 - 40, via lastOldFrame
+});
+
+test("same-millisecond tie-break (reverse order): a lower-sequence old frame that arrives second at the tied instant still wins as lastOldFrame", () => {
+  // p2 (seq 1002) arrives first, at 40ms; p1 (seq 1001) arrives second, at
+  // the same 40ms -- the reverse of the usual sequence/arrival-index
+  // correspondence. The lower-sequence frame (p1) is still the one that
+  // actually arrived last in this capture, so it must still win the tie,
+  // exactly as the forward-order case does.
+  const caller = callerBargeInAt(40);
+  const callee = buildCalleeTrack({
+    positions: [2, 1, 3],
+    arrivals: [40, 40, 60],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.lastOldFrame.sequence, 1001);
+  assert.equal(result.lastOldFrame.arrivalMs, 40);
+  assert.equal(result.firstNewFrame.sequence, 1003);
+});
+
+test("same-millisecond tie-break (16-bit wraparound): the first-arrival tie-break still applies when the tied sequences straddle the wraparound boundary", () => {
+  // Sequence 65535 (p1, unwrapped) arrives first, at 40ms; sequence 65534
+  // (p0, unwrapped) arrives second, also at 40ms -- a reordered, tied pair
+  // whose raw sequence numbers sit right at the 16-bit wraparound boundary.
+  // p0's lower unwrapped sequence does not change that it is the one that
+  // actually arrived second in this capture.
+  const caller = callerBargeInAt(40);
+  const callee = buildCalleeTrack({
+    baseSeq: 65534,
+    positions: [1, 0, 2],
+    arrivals: [40, 40, 60],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.lastOldFrame.sequence, 65534);
+  assert.equal(result.lastOldFrame.arrivalMs, 40);
+  assert.equal(result.firstNewFrame.sequence, 65536);
+});
+
+test("unattributed_frames_in_window is reported even when neither bargeInStartMs nor lastOldFrame could be computed at all", () => {
+  // The caller leg is entirely silent (no barge-in evidence at all, so
+  // `bargeInStartMs` stays `null`) and every callee frame is attributed to
+  // the *new* generation only, with the selected old generation entirely
+  // unobserved (`lastOldFrame` stays `null` too) -- the two-anchor block
+  // that used to be the only place `unattributed_frames_in_window` could be
+  // pushed from never runs in this capture at all, yet one of the two
+  // callee frames still has no attribution whatsoever.
+  const caller = buildCallerTrack({
+    positions: [0, 1],
+    payloadByte: () => PCMU_SILENCE_BYTE,
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    attributionFor: (pos) => (pos === 2 ? null : attribution(2)),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW,
+    CUTOFF_REASONS.NO_OLD_GENERATION_FRAMES,
+    CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED,
+  ]);
+  assert.equal(result.counts.unattributedFrameCount, 1);
+  assert.equal(result.bargeInStartMs, null);
+  assert.equal(result.lastOldFrame, null);
+});
+
 test("source identity: callIdHash and both playbackIdHash selector fields must be real 64-character hex digests, the same format every other *Hash field in this evidence contract already requires", () => {
   // `h`/`o`/`n` are each a valid 64-char lowercase-hex digest (made of
   // repeated hex digits, but still structurally valid) -- a legitimate
