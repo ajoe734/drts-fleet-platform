@@ -1124,6 +1124,32 @@ describe.skipIf(!process.env.DATABASE_URL)(
         );
       }
 
+      // Same-epoch broadcasted write dropping dispatched driver or adding their reject audit must fail (R16-B)
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId: dispatchedOrderId,
+              externalOrderId: `ext-${dispatchedOrderId}`,
+              status: "broadcasted",
+              offerEpoch: 1,
+              candidateDriverIds: [],
+              driverActionAudits: [
+                buildAuditBinding({
+                  auditId: "aud-pg-r16b-rej",
+                  requestId: "req-pg-r16b-rej",
+                  driverId: driverA,
+                  offerEpoch: 1,
+                  action: "reject",
+                  actionName: "reject_forwarded_order",
+                }),
+              ],
+              updatedAt: "2026-12-15T00:01:02.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
       // Release must NOT remove an already-dispatched claim
       await repoA.releaseAcceptRelayClaim({
         mirrorOrderId: dispatchedOrderId,

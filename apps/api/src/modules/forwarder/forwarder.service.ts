@@ -753,6 +753,7 @@ export class ForwarderService implements OnModuleInit {
         this.mapForwardedOrderToView(
           order,
           presenceByPlatform?.get(order.platformCode) ?? null,
+          driverId,
         ),
       );
     const forwardedOrderIds = new Set(
@@ -835,7 +836,7 @@ export class ForwarderService implements OnModuleInit {
         driverId,
         forwardedOrder.platformCode,
       );
-      return this.mapForwardedOrderToView(forwardedOrder, presence);
+      return this.mapForwardedOrderToView(forwardedOrder, presence, driverId);
     }
     // Not locally known at all: another instance may have ingested/broadcast
     // this order after our own onModuleInit hydration, so `requireOrder`-based
@@ -860,7 +861,7 @@ export class ForwarderService implements OnModuleInit {
           driverId,
           cloned.platformCode,
         );
-        return this.mapForwardedOrderToView(cloned, presence);
+        return this.mapForwardedOrderToView(cloned, presence, driverId);
       }
     }
     recordSnapshotEpoch(undefined);
@@ -912,7 +913,7 @@ export class ForwarderService implements OnModuleInit {
       if (!this.isForwardedOrderVisibleToDriver(forwardedOrder, driverId)) {
         throw this.driverTaskViewNotFound(taskId);
       }
-      return this.mapForwardedOrderToView(forwardedOrder);
+      return this.mapForwardedOrderToView(forwardedOrder, undefined, driverId);
     }
 
     throw this.driverTaskViewNotFound(taskId);
@@ -1063,6 +1064,68 @@ export class ForwarderService implements OnModuleInit {
     );
   }
 
+  private resolveNonBroadcastedRejectResponse(
+    order: ForwardedOrderRecord,
+    taskId: string,
+    driverId: string,
+  ): ForwardedDriverActionResponse {
+    if (!this.isForwardedOrderVisibleToDriver(order, driverId)) {
+      throw this.driverTaskViewNotFound(taskId);
+    }
+    // Same honesty requirement as the equivalent repeated-accept check
+    // in `acceptForwardedOrder`: a cached non-broadcasted status (e.g.
+    // sync_failed) is not proof its own write landed. A driver command
+    // that lands on this already-resolved order must not report success
+    // off a mirror write that was never durably ACKed just because the
+    // caller happened to send "reject" instead of "accept" this time.
+    if (this.isMirrorWriteAckUncertain(order)) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_GATEWAY,
+        "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        "Forwarded order mirror state has not been durably acknowledged; manual readback/reconciliation is required before treating this reject as complete.",
+        {
+          orderId: taskId,
+          persisted: false,
+        },
+        true,
+      );
+    }
+    return this.buildForwardedDriverActionResponse(
+      "reject",
+      this.resolveForwardedOutcomeFromStatus(order.status),
+      order,
+    );
+  }
+
+  private assertRejectDescriptorEnabledOrThrow(
+    order: ForwardedOrderRecord,
+    presence: PlatformPresenceRecord | null,
+    driverId: string,
+  ): void {
+    const currentView = this.mapForwardedOrderToView(order, presence, driverId);
+    const rejectDescriptor = buildTaskAvailableActions(currentView, {
+      isSuppressed: false,
+      isDriverWriter: true,
+    }).find((item) => item.action === "reject");
+    if (!rejectDescriptor || !rejectDescriptor.enabled) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "ACTION_NOT_AUTHORIZED",
+        "Reject action is currently disabled for this order.",
+        {
+          driverId,
+          taskId: order.mirrorOrderId,
+          action: "reject",
+          disabledReasonCode:
+            rejectDescriptor?.disabledReasonCode ??
+            (this.hasDispatchedAcceptRelayClaim(order, driverId)
+              ? "FORWARDED_ACCEPT_ALREADY_DISPATCHED"
+              : "ACTION_DISABLED"),
+        },
+      );
+    }
+  }
+
   async rejectForwardedOrder(
     taskId: string,
     driverId: string,
@@ -1084,31 +1147,10 @@ export class ForwarderService implements OnModuleInit {
         );
       }
       if (canonical.status !== "broadcasted") {
-        if (!this.isForwardedOrderVisibleToDriver(canonical, driverId)) {
-          throw this.driverTaskViewNotFound(taskId);
-        }
-        // Same honesty requirement as the equivalent repeated-accept check
-        // in `acceptForwardedOrder`: a cached non-broadcasted status (e.g.
-        // sync_failed) is not proof its own write landed. A driver command
-        // that lands on this already-resolved order must not report success
-        // off a mirror write that was never durably ACKed just because the
-        // caller happened to send "reject" instead of "accept" this time.
-        if (this.isMirrorWriteAckUncertain(canonical)) {
-          throw new ApiRequestError(
-            HttpStatus.BAD_GATEWAY,
-            "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
-            "Forwarded order mirror state has not been durably acknowledged; manual readback/reconciliation is required before treating this reject as complete.",
-            {
-              orderId: taskId,
-              persisted: false,
-            },
-            true,
-          );
-        }
-        return this.buildForwardedDriverActionResponse(
-          "reject",
-          this.resolveForwardedOutcomeFromStatus(canonical.status),
+        return this.resolveNonBroadcastedRejectResponse(
           canonical,
+          taskId,
+          driverId,
         );
       }
 
@@ -1116,162 +1158,393 @@ export class ForwarderService implements OnModuleInit {
         throw this.driverTaskViewNotFound(taskId);
       }
 
-      // Resolve the driver's real platform presence before deciding whether
-      // reject is authorized: without this, `mapForwardedOrderToView` treats
-      // a bound/online driver as if they were never bound (presence
-      // undefined), which synthesizes a `blockingReason` that incorrectly
-      // disables reject alongside accept. Presence lookups can be
-      // asynchronous (a real repository read), so a newer round may land
-      // while we wait; re-read the canonical order and re-assert the offer
-      // epoch afterwards, mirroring `relayDriverAccept`'s same pattern for
-      // the accept path.
-      const presenceOrPromise = this.getDriverPlatformPresence(
+      const buildRejectDraft = (sourceOrder: ForwardedOrderRecord) => {
+        const draft = this.cloneOrder(sourceOrder);
+        draft.candidateDriverIds = draft.candidateDriverIds.filter(
+          (candidateDriverId) => candidateDriverId !== driverId,
+        );
+        draft.updatedAt = this.nextMonotonicUpdatedAt(sourceOrder);
+        const effectiveOfferEpoch =
+          expectedOfferEpoch ??
+          this.orderOfferEpochs.get(taskId) ??
+          this.resolveRestoredOfferEpoch(sourceOrder);
+        const effectiveRequestId = requestId?.trim() || randomUUID();
+        const auditId = this.buildForwardedDriverAuditId({
+          actionName: "reject_forwarded_order",
+          resourceId: draft.mirrorOrderId,
+          driverId,
+          offerEpoch: effectiveOfferEpoch,
+          requestId: effectiveRequestId,
+        });
+        draft.offerEpoch = Math.max(
+          draft.offerEpoch ?? 0,
+          effectiveOfferEpoch,
+        );
+        draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
+          draft.driverActionAudits,
+          {
+            auditId,
+            requestId: effectiveRequestId,
+            actionName: "reject_forwarded_order",
+            driverId,
+            offerEpoch: effectiveOfferEpoch,
+            action: "reject",
+            actorType: "ops_user",
+            tenantId: null,
+            createdAt: draft.updatedAt,
+          },
+        );
+        return {
+          draft,
+          effectiveOfferEpoch,
+          effectiveRequestId,
+          auditId,
+        };
+      };
+
+      const finalizeCommittedReject = (
+        committed: ForwardedOrderRecord,
+        effectiveOfferEpoch: number,
+        effectiveRequestId: string,
+        auditId: string,
+      ) => {
+        const auditLog = this.recordAudit(
+          {
+            actorId: driverId,
+            actorType: "ops_user",
+            tenantId: null,
+            moduleName: "forwarder",
+            actionName: "reject_forwarded_order",
+            resourceType: "forwarded_order",
+            resourceId: committed.mirrorOrderId,
+            auditId,
+            ...(reason?.trim()
+              ? { oldValuesSummary: { reason: reason.trim() } }
+              : {}),
+            newValuesSummary: {
+              status: committed.status,
+              candidateDriverIds: committed.candidateDriverIds,
+            },
+          },
+          effectiveRequestId,
+        );
+        this.recordDriverActionAudit(
+          committed.mirrorOrderId,
+          effectiveOfferEpoch,
+          driverId,
+          "reject",
+          auditLog ?? {
+            auditId,
+            requestId: effectiveRequestId,
+            actionName: "reject_forwarded_order",
+            actorType: "ops_user",
+            tenantId: null,
+            createdAt: committed.updatedAt,
+          },
+        );
+
+        return this.buildForwardedDriverActionResponse(
+          "reject",
+          "rejected",
+          committed,
+        );
+      };
+
+      const handlePersistConflictOrFailure = async (
+        draft: ForwardedOrderRecord,
+        error: unknown,
+        effectiveRequestId: string,
+      ): Promise<ForwardedDriverActionResponse> => {
+        if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
+          const latest =
+            (await this.forwarderRepository.findOrderByMirrorId?.(taskId)) ??
+            (await this.refreshOrderFromRepository(taskId));
+          if (latest) {
+            const adopted = this.mergePersistedOrderState(
+              this.requireOrder(taskId),
+              latest,
+            );
+            if (expectedOfferEpoch !== undefined) {
+              this.assertOfferEpochMatchesOrThrow(
+                adopted,
+                driverId,
+                expectedOfferEpoch,
+              );
+            }
+            if (this.hasDispatchedAcceptRelayClaim(adopted, driverId)) {
+              throw new ApiRequestError(
+                HttpStatus.FORBIDDEN,
+                "ACTION_NOT_AUTHORIZED",
+                "Reject action is currently disabled for this order.",
+                {
+                  driverId,
+                  taskId,
+                  action: "reject",
+                  disabledReasonCode: "FORWARDED_ACCEPT_ALREADY_DISPATCHED",
+                },
+              );
+            }
+            if (adopted.status !== "broadcasted") {
+              return this.resolveNonBroadcastedRejectResponse(
+                adopted,
+                taskId,
+                driverId,
+              );
+            }
+            if (!adopted.candidateDriverIds.includes(driverId)) {
+              throw this.driverTaskViewNotFound(taskId);
+            }
+          }
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        this.forwarderRepository?.reportPersistenceFailure(
+          error,
+          "reject_forwarded_order",
+        );
+        const { persisted } = await this.markSyncFailed(
+          draft,
+          {
+            errorCode: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+            errorMessage: `Durable persistence ACK was not received for reject_forwarded_order: ${detail}`,
+            retryable: true,
+            manualFallbackReason:
+              "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
+          },
+          effectiveRequestId,
+        );
+        throw new ApiRequestError(
+          HttpStatus.BAD_GATEWAY,
+          "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          "Forwarded order mirror write was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+          {
+            orderId: draft.mirrorOrderId,
+            context: "reject_forwarded_order",
+            persisted,
+          },
+          true,
+        );
+      };
+
+      if (typeof this.forwarderRepository?.withTransaction === "function") {
+        let txDraft: ForwardedOrderRecord | null = null;
+        let txPersistAttempted = false;
+        let txRequestId = requestId?.trim() || randomUUID();
+        let txOutcome:
+          | {
+              executed: true;
+              value:
+                | { kind: "earlyReturn"; order: ForwardedOrderRecord }
+                | { kind: "notFound" }
+                | {
+                    kind: "committed";
+                    draft: ForwardedOrderRecord;
+                    effectiveOfferEpoch: number;
+                    effectiveRequestId: string;
+                    auditId: string;
+                  };
+            }
+          | { executed: false } = { executed: false };
+        try {
+          txOutcome = await this.forwarderRepository.withTransaction<
+            | { kind: "earlyReturn"; order: ForwardedOrderRecord }
+            | { kind: "notFound" }
+            | {
+                kind: "committed";
+                draft: ForwardedOrderRecord;
+                effectiveOfferEpoch: number;
+                effectiveRequestId: string;
+                auditId: string;
+              }
+          >(async (executor) => {
+            await executor.query(
+              "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
+              [driverId],
+            );
+            const txPresence = await this.getDriverPlatformPresence(
+              driverId,
+              canonical.platformCode,
+              { executor, lock: true },
+            );
+            const txOrder =
+              (await this.forwarderRepository!.findOrderByMirrorId(
+                taskId,
+                executor,
+                true,
+              )) ?? canonical;
+            if (expectedOfferEpoch !== undefined) {
+              this.assertOfferEpochMatchesOrThrow(
+                txOrder,
+                driverId,
+                expectedOfferEpoch,
+              );
+            }
+            if (txOrder.status !== "broadcasted") {
+              return { kind: "earlyReturn", order: txOrder };
+            }
+            if (!txOrder.candidateDriverIds.includes(driverId)) {
+              return { kind: "notFound" };
+            }
+            this.assertRejectDescriptorEnabledOrThrow(
+              txOrder,
+              txPresence,
+              driverId,
+            );
+            const built = buildRejectDraft(txOrder);
+            this.clearStaleMirrorWriteAckUncertainty(built.draft);
+            txDraft = built.draft;
+            txRequestId = built.effectiveRequestId;
+            txPersistAttempted = true;
+            await this.forwarderRepository!.persistChanges(
+              { forwardedOrders: [this.cloneOrder(built.draft)] },
+              executor,
+            );
+            return {
+              kind: "committed",
+              ...built,
+            };
+          });
+        } catch (error) {
+          if (txPersistAttempted && txDraft) {
+            return handlePersistConflictOrFailure(txDraft, error, txRequestId);
+          }
+          throw error;
+        }
+
+        if (txOutcome.executed) {
+          if (txOutcome.value.kind === "notFound") {
+            throw this.driverTaskViewNotFound(taskId);
+          }
+          if (txOutcome.value.kind === "earlyReturn") {
+            const adopted = this.mergePersistedOrderState(
+              this.requireOrder(taskId),
+              txOutcome.value.order,
+            );
+            return this.resolveNonBroadcastedRejectResponse(
+              adopted,
+              taskId,
+              driverId,
+            );
+          }
+          this.commitOrder(txOutcome.value.draft);
+          return finalizeCommittedReject(
+            txOutcome.value.draft,
+            txOutcome.value.effectiveOfferEpoch,
+            txOutcome.value.effectiveRequestId,
+            txOutcome.value.auditId,
+          );
+        }
+      }
+
+      // Non-transactional path: ensure presence is never older than the final
+      // canonical order readback before evaluating descriptor and committing.
+      let presence: PlatformPresenceRecord | null = null;
+      let previousFingerprint: string | null = null;
+      for (let pass = 0; pass < 4; pass += 1) {
+        if (pass > 0 && this.isRepositoryReadbackEnabled()) {
+          canonical = await this.refreshOrderFromRepository(taskId);
+          if (expectedOfferEpoch !== undefined) {
+            this.assertOfferEpochMatchesOrThrow(
+              canonical,
+              driverId,
+              expectedOfferEpoch,
+            );
+          }
+          if (canonical.status !== "broadcasted") {
+            return this.resolveNonBroadcastedRejectResponse(
+              canonical,
+              taskId,
+              driverId,
+            );
+          }
+          if (!canonical.candidateDriverIds.includes(driverId)) {
+            throw this.driverTaskViewNotFound(taskId);
+          }
+        }
+
+        const presenceOrPromise = this.getDriverPlatformPresence(
+          driverId,
+          canonical.platformCode,
+        );
+        if (
+          presenceOrPromise &&
+          typeof (
+            presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
+          ).then === "function"
+        ) {
+          presence = await presenceOrPromise;
+          if (this.isRepositoryReadbackEnabled()) {
+            canonical = await this.refreshOrderFromRepository(taskId);
+            if (expectedOfferEpoch !== undefined) {
+              this.assertOfferEpochMatchesOrThrow(
+                canonical,
+                driverId,
+                expectedOfferEpoch,
+              );
+            }
+            if (canonical.status !== "broadcasted") {
+              return this.resolveNonBroadcastedRejectResponse(
+                canonical,
+                taskId,
+                driverId,
+              );
+            }
+            if (!canonical.candidateDriverIds.includes(driverId)) {
+              throw this.driverTaskViewNotFound(taskId);
+            }
+          }
+          const syncPresence = this.getDriverPlatformPresenceSnapshotSync(
+            driverId,
+            canonical.platformCode,
+          );
+          if (syncPresence !== undefined) {
+            presence = syncPresence;
+            break;
+          }
+          const nextFingerprint = `${canonical.updatedAt}|${this.resolveRestoredOfferEpoch(canonical)}|${presence?.status ?? ""}|${presence?.bindingState ?? ""}|${presence?.bindingEpoch ?? ""}|${String(presence?.canReceiveOrders ?? "")}|${String(this.hasDispatchedAcceptRelayClaim(canonical, driverId))}`;
+          if (previousFingerprint === nextFingerprint) {
+            break;
+          }
+          previousFingerprint = nextFingerprint;
+        } else {
+          presence = presenceOrPromise as PlatformPresenceRecord | null;
+          break;
+        }
+      }
+
+      this.assertRejectDescriptorEnabledOrThrow(canonical, presence, driverId);
+      const finalSyncPresence = this.getDriverPlatformPresenceSnapshotSync(
         driverId,
         canonical.platformCode,
       );
-      let presence: PlatformPresenceRecord | null = null;
-      if (
-        presenceOrPromise &&
-        typeof (presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>)
-          .then === "function"
-      ) {
-        presence = await presenceOrPromise;
-        canonical = this.isRepositoryReadbackEnabled()
-          ? await this.refreshOrderFromRepository(taskId)
-          : this.requireOrder(taskId);
-        if (expectedOfferEpoch !== undefined) {
-          this.assertOfferEpochMatchesOrThrow(
-            canonical,
-            driverId,
-            expectedOfferEpoch,
-          );
-        }
-        if (
-          canonical.status !== "broadcasted" ||
-          !canonical.candidateDriverIds.includes(driverId)
-        ) {
-          if (!this.isForwardedOrderVisibleToDriver(canonical, driverId)) {
-            throw this.driverTaskViewNotFound(taskId);
-          }
-          if (this.isMirrorWriteAckUncertain(canonical)) {
-            throw new ApiRequestError(
-              HttpStatus.BAD_GATEWAY,
-              "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
-              "Forwarded order mirror state has not been durably acknowledged; manual readback/reconciliation is required before treating this reject as complete.",
-              {
-                orderId: taskId,
-                persisted: false,
-              },
-              true,
-            );
-          }
-          return this.buildForwardedDriverActionResponse(
-            "reject",
-            this.resolveForwardedOutcomeFromStatus(canonical.status),
-            canonical,
-          );
-        }
-      } else {
-        presence = presenceOrPromise as PlatformPresenceRecord | null;
-      }
-
-      const currentView = this.mapForwardedOrderToView(canonical, presence);
-      const rejectDescriptor = buildTaskAvailableActions(currentView, {
-        isSuppressed: false,
-        isDriverWriter: true,
-      }).find((item) => item.action === "reject");
-      if (!rejectDescriptor || !rejectDescriptor.enabled) {
-        throw new ApiRequestError(
-          HttpStatus.FORBIDDEN,
-          "ACTION_NOT_AUTHORIZED",
-          "Reject action is currently disabled for this order.",
-          {
-            driverId,
-            taskId,
-            action: "reject",
-            disabledReasonCode:
-              rejectDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
-          },
+      if (finalSyncPresence !== undefined) {
+        this.assertRejectDescriptorEnabledOrThrow(
+          canonical,
+          finalSyncPresence,
+          driverId,
         );
       }
 
-      const draft = this.cloneOrder(canonical);
-      draft.candidateDriverIds = draft.candidateDriverIds.filter(
-        (candidateDriverId) => candidateDriverId !== driverId,
-      );
-      draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
-      const effectiveOfferEpoch =
-        expectedOfferEpoch ??
-        this.orderOfferEpochs.get(taskId) ??
-        this.resolveRestoredOfferEpoch(canonical);
-      const effectiveRequestId = requestId?.trim() || randomUUID();
-      const auditId = this.buildForwardedDriverAuditId({
-        actionName: "reject_forwarded_order",
-        resourceId: draft.mirrorOrderId,
-        driverId,
-        offerEpoch: effectiveOfferEpoch,
-        requestId: effectiveRequestId,
-      });
-      draft.offerEpoch = Math.max(draft.offerEpoch ?? 0, effectiveOfferEpoch);
-      draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
-        draft.driverActionAudits,
-        {
-          auditId,
-          requestId: effectiveRequestId,
-          actionName: "reject_forwarded_order",
-          driverId,
-          offerEpoch: effectiveOfferEpoch,
-          action: "reject",
-          actorType: "ops_user",
-          tenantId: null,
-          createdAt: draft.updatedAt,
-        },
-      );
-      const committed = await this.persistOrFail(
+      const { draft, effectiveOfferEpoch, effectiveRequestId, auditId } =
+        buildRejectDraft(canonical);
+      this.clearStaleMirrorWriteAckUncertainty(draft);
+      try {
+        await this.persistChanges(
+          { forwardedOrders: [this.cloneOrder(draft)] },
+          "reject_forwarded_order",
+        );
+      } catch (error) {
+        return handlePersistConflictOrFailure(
+          draft,
+          error,
+          effectiveRequestId,
+        );
+      }
+      this.commitOrder(draft);
+      return finalizeCommittedReject(
         draft,
-        {},
-        "reject_forwarded_order",
-        effectiveRequestId,
-      );
-      const auditLog = this.recordAudit(
-        {
-          actorId: driverId,
-          actorType: "ops_user",
-          tenantId: null,
-          moduleName: "forwarder",
-          actionName: "reject_forwarded_order",
-          resourceType: "forwarded_order",
-          resourceId: committed.mirrorOrderId,
-          auditId,
-          ...(reason?.trim()
-            ? { oldValuesSummary: { reason: reason.trim() } }
-            : {}),
-          newValuesSummary: {
-            status: committed.status,
-            candidateDriverIds: committed.candidateDriverIds,
-          },
-        },
-        effectiveRequestId,
-      );
-      this.recordDriverActionAudit(
-        committed.mirrorOrderId,
         effectiveOfferEpoch,
-        driverId,
-        "reject",
-        auditLog ?? {
-          auditId,
-          requestId: effectiveRequestId,
-          actionName: "reject_forwarded_order",
-          actorType: "ops_user",
-          tenantId: null,
-          createdAt: committed.updatedAt,
-        },
-      );
-
-      return this.buildForwardedDriverActionResponse(
-        "reject",
-        "rejected",
-        committed,
+        effectiveRequestId,
+        auditId,
       );
     });
   }
@@ -1975,7 +2248,7 @@ export class ForwarderService implements OnModuleInit {
       order,
       driverId,
     );
-    const latestView = this.mapForwardedOrderToView(order, presence);
+    const latestView = this.mapForwardedOrderToView(order, presence, driverId);
     const presenceMeta = this.resolvePresenceBlockMeta(
       presence,
       order.platformCode,
@@ -2865,11 +3138,13 @@ export class ForwarderService implements OnModuleInit {
           acceptedDriverId: finalOrderState.acceptedDriverId,
         };
       }
-      this.assertAcceptDescriptorEnabledOrThrow(
-        finalOrderState,
-        command.driverId,
-        presence,
-      );
+      if (!this.hasDispatchedAcceptRelayClaim(finalOrderState, command.driverId)) {
+        this.assertAcceptDescriptorEnabledOrThrow(
+          finalOrderState,
+          command.driverId,
+          presence,
+        );
+      }
 
       if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
         // `inFlightDriverAcceptRelays` above only dedupes concurrent calls
@@ -5064,9 +5339,28 @@ export class ForwarderService implements OnModuleInit {
     };
   }
 
+  private hasDispatchedAcceptRelayClaim(
+    order: ForwardedOrderRecord,
+    driverId?: string,
+  ): boolean {
+    if (!driverId || order.status !== "broadcasted") {
+      return false;
+    }
+    const claim = this.getAcceptRelayClaimForDriver(order, driverId);
+    if (!claim) {
+      return false;
+    }
+    return (
+      claim.driverId === driverId &&
+      claim.offerEpoch === this.resolveRestoredOfferEpoch(order) &&
+      claim.state === "dispatched"
+    );
+  }
+
   private mapForwardedOrderToView(
     order: ForwardedOrderRecord,
     presence?: PlatformPresenceRecord | null,
+    driverId?: string,
   ): UnifiedDriverTaskView {
     const serviceBucket = this.resolveServiceBucket(
       order.payload,
@@ -5100,6 +5394,7 @@ export class ForwarderService implements OnModuleInit {
           : null);
 
     const effectiveOfferEpoch = this.resolveRestoredOfferEpoch(order);
+    const acceptDispatched = this.hasDispatchedAcceptRelayClaim(order, driverId);
 
     return {
       taskId: order.mirrorOrderId,
@@ -5111,8 +5406,12 @@ export class ForwarderService implements OnModuleInit {
       nativeStatus:
         order.status === "broadcasted" ? null : order.lastNativeStatus,
       localStatus: order.status,
-      driverActionState: this.resolveForwardedDriverActionState(order),
-      allowedActions: this.resolveForwardedAllowedActions(order),
+      driverActionState: acceptDispatched
+        ? "awaiting_platform"
+        : this.resolveForwardedDriverActionState(order),
+      allowedActions: acceptDispatched
+        ? []
+        : this.resolveForwardedAllowedActions(order),
       routeLocked: true,
       fareAuthority: "external_platform",
       settlementAuthority: "external_platform",

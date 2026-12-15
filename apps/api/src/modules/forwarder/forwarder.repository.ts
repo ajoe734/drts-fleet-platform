@@ -361,6 +361,40 @@ export class ForwarderRepository {
                   )
                 )
             )
+            AND NOT (
+              EXCLUDED.status = 'broadcasted'
+              AND ops.phase1_forwarded_orders.status = 'broadcasted'
+              AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+              AND jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims') = 'object'
+              AND EXISTS (
+                SELECT 1
+                FROM jsonb_each(ops.phase1_forwarded_orders.record->'acceptRelayClaims') AS dispatched_claim(claim_driver_id, claim_val)
+                WHERE jsonb_typeof(claim_val) = 'object'
+                  AND (claim_val->>'state') = 'dispatched'
+                  AND jsonb_typeof(claim_val->'offerEpoch') = 'number'
+                  AND (claim_val->>'offerEpoch') ~ '^[0-9]+$'
+                  AND (claim_val->>'offerEpoch')::bigint = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+                  AND (
+                    NOT ((EXCLUDED.record->'candidateDriverIds') ? claim_driver_id)
+                    OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(
+                        CASE
+                          WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
+                          THEN EXCLUDED.record->'driverActionAudits'
+                          ELSE '[]'::jsonb
+                        END
+                      ) AS incoming_reject_audit
+                      WHERE jsonb_typeof(incoming_reject_audit) = 'object'
+                        AND (incoming_reject_audit->>'action') = 'reject'
+                        AND (incoming_reject_audit->>'driverId') = claim_driver_id
+                        AND jsonb_typeof(incoming_reject_audit->'offerEpoch') = 'number'
+                        AND (incoming_reject_audit->>'offerEpoch') ~ '^[0-9]+$'
+                        AND (incoming_reject_audit->>'offerEpoch')::bigint = (claim_val->>'offerEpoch')::bigint
+                    )
+                  )
+              )
+            )
         `,
         [
           order.mirrorOrderId,

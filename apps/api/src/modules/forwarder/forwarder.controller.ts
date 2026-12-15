@@ -623,6 +623,30 @@ export class ForwarderController {
       return { wasBroadcasted: false, offerEpoch: boundOfferEpoch };
     }
 
+    const isDriverWriter = this.hasDriverWriteScope(identity);
+    if (
+      action === "accept" &&
+      currentView &&
+      currentView.orderDomain === "forwarded" &&
+      currentView.localStatus === "broadcasted" &&
+      currentView.driverActionState === "awaiting_platform"
+    ) {
+      if (!isDriverWriter) {
+        throw new ApiRequestError(
+          HttpStatus.FORBIDDEN,
+          "ACTION_NOT_AUTHORIZED",
+          "Accept action is currently disabled for this order.",
+          {
+            driverId,
+            taskId,
+            action,
+            disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+          },
+        );
+      }
+      return { wasBroadcasted: true, offerEpoch: boundOfferEpoch };
+    }
+
     const scopeTarget = this.resolveOrderSuppressionScope(taskId, currentView);
     const presence = await this.resolveDriverPlatformPresence(
       driverId,
@@ -641,7 +665,6 @@ export class ForwarderController {
       matchingSuppressions,
       scopeTarget,
     );
-    const isDriverWriter = this.hasDriverWriteScope(identity);
     const effectiveView = currentView
       ? {
           ...currentView,

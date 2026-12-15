@@ -5370,6 +5370,49 @@ describe("ForwarderController", () => {
             }
             if (
               incoming.status === "broadcasted" &&
+              existing.status === "broadcasted" &&
+              incomingEpoch === existingEpoch &&
+              existing.acceptRelayClaims &&
+              typeof existing.acceptRelayClaims === "object" &&
+              !Array.isArray(existing.acceptRelayClaims)
+            ) {
+              const incomingCandidates = Array.isArray(
+                incoming.candidateDriverIds,
+              )
+                ? (incoming.candidateDriverIds as string[])
+                : [];
+              const incomingAudits = Array.isArray(incoming.driverActionAudits)
+                ? (incoming.driverActionAudits as Array<{
+                    action?: string;
+                    driverId?: string;
+                    offerEpoch?: unknown;
+                  }>)
+                : [];
+              const violatesDispatchedClaim = Object.entries(
+                existing.acceptRelayClaims as Record<
+                  string,
+                  { state?: string; offerEpoch?: unknown }
+                >,
+              ).some(
+                ([claimDriverId, claimVal]) =>
+                  claimVal &&
+                  typeof claimVal === "object" &&
+                  claimVal.state === "dispatched" &&
+                  Number(claimVal.offerEpoch) === existingEpoch &&
+                  (!incomingCandidates.includes(claimDriverId) ||
+                    incomingAudits.some(
+                      (audit) =>
+                        audit?.action === "reject" &&
+                        audit?.driverId === claimDriverId &&
+                        Number(audit?.offerEpoch) === existingEpoch,
+                    )),
+              );
+              if (violatesDispatchedClaim) {
+                return { rows: [], rowCount: 0 };
+              }
+            }
+            if (
+              incoming.status === "broadcasted" &&
               incomingEpoch === existingEpoch
             ) {
               if (
@@ -5555,6 +5598,49 @@ describe("ForwarderController", () => {
             }
             if (
               incoming.status === "broadcasted" &&
+              existing.status === "broadcasted" &&
+              incomingEpoch === existingEpoch &&
+              existing.acceptRelayClaims &&
+              typeof existing.acceptRelayClaims === "object" &&
+              !Array.isArray(existing.acceptRelayClaims)
+            ) {
+              const incomingCandidates = Array.isArray(
+                incoming.candidateDriverIds,
+              )
+                ? (incoming.candidateDriverIds as string[])
+                : [];
+              const incomingAudits = Array.isArray(incoming.driverActionAudits)
+                ? (incoming.driverActionAudits as Array<{
+                    action?: string;
+                    driverId?: string;
+                    offerEpoch?: unknown;
+                  }>)
+                : [];
+              const violatesDispatchedClaim = Object.entries(
+                existing.acceptRelayClaims as Record<
+                  string,
+                  { state?: string; offerEpoch?: unknown }
+                >,
+              ).some(
+                ([claimDriverId, claimVal]) =>
+                  claimVal &&
+                  typeof claimVal === "object" &&
+                  claimVal.state === "dispatched" &&
+                  Number(claimVal.offerEpoch) === existingEpoch &&
+                  (!incomingCandidates.includes(claimDriverId) ||
+                    incomingAudits.some(
+                      (audit) =>
+                        audit?.action === "reject" &&
+                        audit?.driverId === claimDriverId &&
+                        Number(audit?.offerEpoch) === existingEpoch,
+                    )),
+              );
+              if (violatesDispatchedClaim) {
+                return { rows: [], rowCount: 0 };
+              }
+            }
+            if (
+              incoming.status === "broadcasted" &&
               incomingEpoch === existingEpoch
             ) {
               if (
@@ -5720,6 +5806,49 @@ describe("ForwarderController", () => {
               incomingEpoch < existingEpoch
             ) {
               return { rows: [], rowCount: 0 };
+            }
+            if (
+              incoming.status === "broadcasted" &&
+              existing.status === "broadcasted" &&
+              incomingEpoch === existingEpoch &&
+              existing.acceptRelayClaims &&
+              typeof existing.acceptRelayClaims === "object" &&
+              !Array.isArray(existing.acceptRelayClaims)
+            ) {
+              const incomingCandidates = Array.isArray(
+                incoming.candidateDriverIds,
+              )
+                ? (incoming.candidateDriverIds as string[])
+                : [];
+              const incomingAudits = Array.isArray(incoming.driverActionAudits)
+                ? (incoming.driverActionAudits as Array<{
+                    action?: string;
+                    driverId?: string;
+                    offerEpoch?: unknown;
+                  }>)
+                : [];
+              const violatesDispatchedClaim = Object.entries(
+                existing.acceptRelayClaims as Record<
+                  string,
+                  { state?: string; offerEpoch?: unknown }
+                >,
+              ).some(
+                ([claimDriverId, claimVal]) =>
+                  claimVal &&
+                  typeof claimVal === "object" &&
+                  claimVal.state === "dispatched" &&
+                  Number(claimVal.offerEpoch) === existingEpoch &&
+                  (!incomingCandidates.includes(claimDriverId) ||
+                    incomingAudits.some(
+                      (audit) =>
+                        audit?.action === "reject" &&
+                        audit?.driverId === claimDriverId &&
+                        Number(audit?.offerEpoch) === existingEpoch,
+                    )),
+              );
+              if (violatesDispatchedClaim) {
+                return { rows: [], rowCount: 0 };
+              }
             }
             if (
               incoming.status === "broadcasted" &&
@@ -11739,6 +11868,7 @@ describe("ForwarderController", () => {
   const setupR16MultiInstanceHarness = async (
     externalOrderId: string,
     candidateDrivers: string[] = ["drv-demo-001"],
+    serviceBucket: "standard_taxi" | "business_dispatch" = "standard_taxi",
   ) => {
     const validExpiry = new Date(
       Date.now() + 96 * 60 * 60 * 1000,
@@ -11771,7 +11901,9 @@ describe("ForwarderController", () => {
         [sandboxAdapter],
         forwarderRepository,
         undefined,
-        vehicleEligibilityService,
+        serviceBucket === "business_dispatch"
+          ? undefined
+          : vehicleEligibilityService,
       );
       await forwarderService.onModuleInit();
       const presenceService = new PlatformPresenceService(
@@ -11841,7 +11973,7 @@ describe("ForwarderController", () => {
         externalOrderId,
         payload: {
           ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
-          serviceBucket: "standard_taxi",
+          serviceBucket,
         },
       },
       `req-r16-ing-${externalOrderId}`,
@@ -12166,6 +12298,358 @@ describe("ForwarderController", () => {
           }),
         ]),
       );
+    }
+  });
+
+  it("blocks rejectForwardedOrder with 403 ACTION_NOT_AUTHORIZED when setOffline completes during 3rd findOrderByIdentity while keeping online reject working (R16-B1)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    // Case 1: setOffline completes right before 3rd findOrderByIdentity returns inside rejectForwardedOrder -> 403, candidate kept, 0 audits
+    {
+      const h = await setupR16MultiInstanceHarness("r16b1-3rd-find");
+      let findIdentityCalls = 0;
+      const origFindByIdentity =
+        h.forwarderRepository.findOrderByIdentity.bind(h.forwarderRepository);
+      vi.spyOn(
+        h.forwarderRepository,
+        "findOrderByIdentity",
+      ).mockImplementation(async (platformCode, externalOrderId) => {
+        findIdentityCalls += 1;
+        if (findIdentityCalls === 3) {
+          await h.writer.presenceController.setOffline(
+            idA,
+            {
+              platformCode: "forwarder_sandbox",
+              expectedAccountId: h.bound.data.accountId,
+              expectedBindingEpoch: h.bound.data.bindingEpoch,
+            },
+            undefined,
+            "req-r16b1-setoff-3rd",
+          );
+        }
+        return origFindByIdentity(platformCode, externalOrderId);
+      });
+
+      await expect(
+        h.writer.controller.rejectForwardedOrder(
+          h.ingested.mirrorOrderId,
+          idA,
+          { reason: "declined", expectedOfferEpoch: 1 } as never,
+          "req-r16b1-rej-3rd",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        candidateDriverIds?: string[];
+        driverActionAudits?: unknown[];
+      };
+      expect(persisted.candidateDriverIds).toEqual([driverA]);
+      expect(persisted.driverActionAudits ?? []).toHaveLength(0);
+      expect(
+        h.writer.forwarderService.getDriverActionAudit(
+          h.ingested.mirrorOrderId,
+          driverA,
+          "reject",
+          1,
+        ),
+      ).toBeNull();
+    }
+
+    // Case 2: Control — 2nd findOrderByIdentity offline still returns 403 ACTION_NOT_AUTHORIZED
+    {
+      const h = await setupR16MultiInstanceHarness("r16b1-2nd-find");
+      let findIdentityCalls = 0;
+      const origFindByIdentity =
+        h.forwarderRepository.findOrderByIdentity.bind(h.forwarderRepository);
+      vi.spyOn(
+        h.forwarderRepository,
+        "findOrderByIdentity",
+      ).mockImplementation(async (platformCode, externalOrderId) => {
+        findIdentityCalls += 1;
+        if (findIdentityCalls === 2) {
+          await h.writer.presenceController.setOffline(
+            idA,
+            {
+              platformCode: "forwarder_sandbox",
+              expectedAccountId: h.bound.data.accountId,
+              expectedBindingEpoch: h.bound.data.bindingEpoch,
+            },
+            undefined,
+            "req-r16b1-setoff-2nd",
+          );
+        }
+        return origFindByIdentity(platformCode, externalOrderId);
+      });
+
+      await expect(
+        h.writer.controller.rejectForwardedOrder(
+          h.ingested.mirrorOrderId,
+          idA,
+          { reason: "declined", expectedOfferEpoch: 1 } as never,
+          "req-r16b1-rej-2nd",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+    }
+
+    // Case 3: Control — continuously online driver rejects cleanly
+    {
+      const h = await setupR16MultiInstanceHarness("r16b1-online");
+      const res = await h.writer.controller.rejectForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { reason: "declined", expectedOfferEpoch: 1 } as never,
+        "req-r16b1-rej-ok",
+      );
+      expect(res.data.outcome).toBe("rejected");
+      expect(res.data.actionReceipt).toMatchObject({ status: "completed" });
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        candidateDriverIds?: string[];
+      };
+      expect(persisted.candidateDriverIds).toEqual([]);
+    }
+  });
+
+  it("enforces mutual exclusion between dispatched accept claim and reject across peer view, controller reject, and SQL guard while preserving pre-dispatch reject, retry, and competing drivers (R16-B2)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const idB: BootstrapRequestIdentity = {
+      ...driverIdentity(driverB),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    // Case 1: While writer's adapter.accept has executed (claim=dispatched, return pending), peer GET disables accept/reject and peer reject throws 403
+    {
+      const h = await setupR16MultiInstanceHarness("r16b2-dispatched-excl");
+      let adapterExecutedResolve!: () => void;
+      const adapterExecuted = new Promise<void>((r) => {
+        adapterExecutedResolve = r;
+      });
+      let releaseReturn!: () => void;
+      const returnGate = new Promise<void>((r) => {
+        releaseReturn = r;
+      });
+      const acceptCalls: string[] = [];
+      const origAccept = h.writer.sandboxAdapter.accept.bind(
+        h.writer.sandboxAdapter,
+      );
+      vi.spyOn(h.writer.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          acceptCalls.push(input.driverId);
+          const res = await origAccept(input);
+          adapterExecutedResolve();
+          await returnGate;
+          return res;
+        },
+      );
+
+      const writerAcceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r16b2-acc",
+      );
+      await adapterExecuted;
+
+      const peerDetail = await h.peer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-r16b2-peer-det",
+      );
+      expect(peerDetail.data.driverActionState).toBe("awaiting_platform");
+      expect(peerDetail.data.allowedActions).toEqual([]);
+      expect(
+        peerDetail.data.availableActions?.filter((a) => a.enabled) ?? [],
+      ).toEqual([]);
+
+      const peerList = await h.peer.controller.listDriverTaskViews(
+        idA,
+        undefined,
+        "req-r16b2-peer-list",
+      );
+      const listItem = peerList.data.items.find(
+        (item) => item.taskId === h.ingested.mirrorOrderId,
+      );
+      expect(listItem?.driverActionState).toBe("awaiting_platform");
+      expect(listItem?.allowedActions).toEqual([]);
+      expect(
+        listItem?.availableActions?.filter((a) => a.enabled) ?? [],
+      ).toEqual([]);
+
+      await expect(
+        h.peer.controller.rejectForwardedOrder(
+          h.ingested.mirrorOrderId,
+          idA,
+          { reason: "declined", expectedOfferEpoch: 1 } as never,
+          "req-r16b2-peer-rej",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+
+      const persistedDuring = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        status?: string;
+        candidateDriverIds?: string[];
+        driverActionAudits?: Array<{ action?: string }>;
+      };
+      expect(persistedDuring.status).toBe("broadcasted");
+      expect(persistedDuring.candidateDriverIds).toEqual([driverA]);
+      expect(
+        (persistedDuring.driverActionAudits ?? []).filter(
+          (entry) => entry.action === "reject",
+        ),
+      ).toHaveLength(0);
+
+      // Direct repository SQL guard also rejects dropping a dispatched driver or adding their reject audit on same-epoch broadcasted row
+      const rowSnapshot = JSON.parse(
+        JSON.stringify(h.storedOrders.get(h.ingested.mirrorOrderId)),
+      ) as ForwardedOrderRecord;
+      await expect(
+        h.forwarderRepository.persistChanges({
+          forwardedOrders: [
+            {
+              ...rowSnapshot,
+              candidateDriverIds: [],
+              driverActionAudits: [
+                {
+                  auditId: "aud-direct-r16b2",
+                  requestId: "req-direct-r16b2",
+                  actionName: "reject_forwarded_order",
+                  driverId: driverA,
+                  offerEpoch: 1,
+                  action: "reject",
+                },
+              ],
+              updatedAt: new Date(
+                Date.parse(rowSnapshot.updatedAt) + 1000,
+              ).toISOString(),
+            },
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      releaseReturn();
+      const acceptRes = await writerAcceptPromise;
+      expect(acceptRes.data.outcome).toBe("accept_pending");
+      expect(acceptRes.data.actionReceipt).toMatchObject({
+        status: "accepted",
+      });
+      expect(acceptCalls).toEqual([driverA]);
+    }
+
+    // Case 2: Pre-dispatch reject control (claim is "claimed", NOT "dispatched") -> reject succeeds and accept aborts with 0 dispatches
+    {
+      const h = await setupR16MultiInstanceHarness("r16b2-predispatch-rej");
+      const { pauseAtPostClaim, releaseGate } = installPostClaimGate(
+        h.forwarderRepository,
+      );
+      const acceptSpy = vi.spyOn(h.writer.sandboxAdapter, "accept");
+
+      const writerAcceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r16b2-pre-acc",
+      );
+      await pauseAtPostClaim;
+
+      const rejectRes = await h.peer.controller.rejectForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { reason: "declined", expectedOfferEpoch: 1 } as never,
+        "req-r16b2-pre-rej",
+      );
+      expect(rejectRes.data.outcome).toBe("rejected");
+
+      releaseGate();
+      await expect(writerAcceptPromise).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(acceptSpy).not.toHaveBeenCalled();
+    }
+
+    // Case 3: Multi-candidate competing driver control -> driverB retains enabled accept/reject and can reject while driverA is dispatched
+    {
+      const h = await setupR16MultiInstanceHarness(
+        "r16b2-competing-driver",
+        [driverA, driverB],
+        "business_dispatch",
+      );
+      let adapterExecutedResolve!: () => void;
+      const adapterExecuted = new Promise<void>((r) => {
+        adapterExecutedResolve = r;
+      });
+      let releaseReturn!: () => void;
+      const returnGate = new Promise<void>((r) => {
+        releaseReturn = r;
+      });
+      const origAccept = h.writer.sandboxAdapter.accept.bind(
+        h.writer.sandboxAdapter,
+      );
+      vi.spyOn(h.writer.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          const res = await origAccept(input);
+          if (input.driverId === driverA) {
+            adapterExecutedResolve();
+            await returnGate;
+          }
+          return res;
+        },
+      );
+
+      const acceptAPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r16b2-comp-accA",
+      );
+      await adapterExecuted;
+
+      const detailB = await h.peer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idB,
+        undefined,
+        "req-r16b2-comp-detB",
+      );
+      expect(detailB.data.driverActionState).toBe("action_required");
+      expect(detailB.data.allowedActions).toEqual(["accept", "reject"]);
+      expect(
+        detailB.data.availableActions?.find((a) => a.action === "accept")
+          ?.enabled,
+      ).toBe(true);
+      expect(
+        detailB.data.availableActions?.find((a) => a.action === "reject")
+          ?.enabled,
+      ).toBe(true);
+
+      const rejectB = await h.peer.controller.rejectForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idB,
+        { reason: "declined", expectedOfferEpoch: 1 } as never,
+        "req-r16b2-comp-rejB",
+      );
+      expect(rejectB.data.outcome).toBe("rejected");
+
+      releaseReturn();
+      const resA = await acceptAPromise;
+      expect(resA.data.outcome).toBe("accept_pending");
+      expect(resA.data.taskView?.localStatus).toBe("accept_pending");
     }
   });
 });
