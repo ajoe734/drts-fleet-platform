@@ -248,9 +248,7 @@ async function registerDriver(
           r.url().endsWith("/auth/driver/device/register") &&
           r.request().method() === "POST",
       ),
-      driver.goto(
-        `${base}/driver-activate#token=${encodeURIComponent(activationToken)}`,
-      ),
+      driver.goto(`${base}/driver-activate#token=${encodeURIComponent(activationToken)}`),
     ]);
     expect(registration.status()).toBeLessThan(300);
     await expect(driver).not.toHaveURL(/\/driver-activate/);

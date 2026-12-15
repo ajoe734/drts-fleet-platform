@@ -6,6 +6,7 @@ type RatingPost = {
   path: string;
   count: number;
   status: number | null;
+  otherRidePost: boolean;
 };
 
 // Passed directly to the submit locator's evaluateHandle. Everything used by
@@ -83,12 +84,21 @@ export function observeRatingPost(page: Page, orderId: string) {
   )
     throw new Error("UC11: expected the original B ride");
   const path = `/api/passenger-app/rides/${orderId}/ratings`;
-  const target = new URL(path, page.url()).href;
+  const target = new URL(path, page.url());
   let count = 0;
+  let otherRidePost = false;
   let post: Request | undefined;
   let status: number | null = null;
   const request = (req: Request) => {
-    if (req.method() !== "POST" || req.url() !== target) return;
+    if (req.method() !== "POST") return;
+    const url = new URL(req.url());
+    if (url.origin !== target.origin) return;
+    if (
+      url.pathname !== path &&
+      /^\/api\/passenger-app\/rides\/[^/]+\/ratings$/.test(url.pathname)
+    )
+      otherRidePost = true;
+    if (url.href !== target.href) return;
     count++;
     post = req;
   };
@@ -100,7 +110,7 @@ export function observeRatingPost(page: Page, orderId: string) {
   return (): RatingPost => {
     page.off("request", request);
     page.off("response", response);
-    return { method: "POST", path, count, status };
+    return { method: "POST", path, count, status, otherRidePost };
   };
 }
 
@@ -132,6 +142,7 @@ export function verifyRatingEvidence(
   if (
     post.path !== `/api/passenger-app/rides/${orderId}/ratings` ||
     post.method !== "POST" ||
+    post.otherRidePost ||
     post.count !== 1 ||
     post.status !== 201
   )

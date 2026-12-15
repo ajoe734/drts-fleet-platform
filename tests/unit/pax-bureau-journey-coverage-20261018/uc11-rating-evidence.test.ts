@@ -36,7 +36,13 @@ describe("UC11 rating transport", () => {
     send(origin + path + "?unrelated")(201);
     rating(409);
     earlier(201);
-    expect(stop()).toEqual({ method: "POST", path, count: 1, status: 409 });
+    expect(stop()).toEqual({
+      method: "POST",
+      path,
+      count: 1,
+      status: 409,
+      otherRidePost: true,
+    });
     expect(page.eventNames()).toEqual([]);
   });
 
@@ -95,6 +101,7 @@ describe("UC11 same-order evidence", () => {
     { click: { orderId, text: "扣款失敗" } },
     { click: { orderId: other, text: "付款完成" } },
     { confirmation: null },
+    { confirmation: { orderId: other, text: "付款完成" } },
     { confirmation: { orderId, text: "正在確認付款狀態" } },
     { confirmation: { orderId, text: "扣款失敗" } },
   ])("rejects a missing, stale or mismatched phase %j", (change) => {
@@ -124,6 +131,39 @@ describe("UC11 same-order evidence", () => {
     },
   );
 
+  it("rejects an additional rating for another ride without recording its UUID", () => {
+    const { send, stop } = observe();
+    send()(201);
+    send(origin + path.replace(orderId, other))(201);
+    const post = stop();
+    expect(post).toMatchObject({ count: 1, status: 201, otherRidePost: true });
+    expect(JSON.stringify(post)).not.toContain(other);
+    expect(() =>
+      verifyRatingEvidence(
+        orderId,
+        { click: paid, confirmation: paid, post },
+        payments,
+        frames,
+      ),
+    ).toThrow("POST");
+  });
+
+  it.each([
+    { order_id: other },
+    { payment_id: `pax-payment:${other}` },
+    { attempt_count: 2 },
+    { payment_status: "captured" },
+  ])("requires the same original failed first attempt %j", (change) => {
+    expect(() =>
+      verifyRatingEvidence(
+        orderId,
+        evidence(),
+        { first: { ...first, ...change }, second },
+        frames,
+      ),
+    ).toThrow("readback");
+  });
+
   it.each([
     { order_id: other },
     { payment_id: `pax-payment:${other}` },
@@ -146,7 +186,8 @@ describe("UC11 same-order evidence", () => {
     for (const images of [
       frames.slice(1),
       frames.slice(0, 1),
-      frames.map((frame) => ({ ...frame, body: frames[1]!.body })),
+      [...frames, frames[0]!],
+      frames.map((frame) => ({ ...frame, body: Buffer.from(frames[1]!.body) })),
     ]) {
       expect(() =>
         verifyRatingEvidence(orderId, evidence(), payments, images),
