@@ -967,6 +967,47 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(unknown, "running")
         self.assertEqual(still_success, "success")
 
+    def test_reconcile_does_not_record_ci_success_from_a_merged_prs_malformed_oid(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): the companion fix to
+        `test_reconcile_does_not_record_a_merge_sha_from_an_open_prs_speculative_merge_preview`
+        above, but for a PR already reporting `state: MERGED` with a
+        malformed oid (rather than a still-`OPEN` PR's speculative
+        preview). The prior round only closed the `merge_sha` half of this
+        gap; `ci_status`/`ci_sha` must stay unresolved too, not get
+        recorded as a confirmed green light for a merge this module never
+        actually verified. `candidate_ci_status` itself still maps any
+        MERGED state straight to "success" (it is also used by the
+        CI-recovery classifier elsewhere, which already layers its own
+        stricter checks on top) -- this is this write path's own, local
+        override, since it has no such extra layer."""
+        task = {
+            "id": "MERGED-INVALID-OID-001",
+            "status": "integrating",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/merged-invalid-oid-001",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/501",
+        }
+        observation = {
+            "url": task["pr_url"],
+            "state": "MERGED",
+            "headRefName": task["candidate_branch"],
+            "headRefOid": task["candidate_sha"],
+            "mergeStateStatus": "MERGED",
+            "mergeCommit": {"oid": "invalid"},
+            "statusCheckRollup": [],
+        }
+        with (
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+        ):
+            changed = github_bus.reconcile_candidate_lifecycle(
+                self.config, {"tasks": {}}, {"tasks": [task]}, "ajoe734/pantheon"
+            )
+        self.assertTrue(changed)
+        run_ai_status.assert_called_once()
+        self.assertEqual(run_ai_status.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "running")
+        self.assertEqual(run_ai_status.call_args.kwargs["extra_env"]["MERGE_SHA"], "")
+
     def test_reconcile_does_not_record_a_merge_sha_from_an_open_prs_speculative_merge_preview(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 6): GitHub can report a
         `mergeCommit` preview oid on a PR that is still `OPEN` (not yet
@@ -1071,6 +1112,52 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(mismatch_logs[0].args[1]["task_id"], "WRONG-BRANCH-001")
         self.assertNotIn("@", mismatch_logs[0].args[1]["message"])
         self.assertNotIn("example.invalid", mismatch_logs[0].args[1]["message"])
+
+    def test_reconcile_discards_an_unbound_wrong_branch_cache_so_the_next_round_can_research(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): an unbound (no `pr_url`)
+        candidate's cached `review_pr` points at a PR that this round's
+        observation proves is on the wrong branch. Because the cache's own
+        `branch` field was written from the task's own `candidate_branch`
+        (not the PR's real `headRefName`), `cached_pr_matches_candidate`
+        would otherwise keep treating it as a self-consistent hit forever,
+        repeating the same wrong PR every future round instead of falling
+        back to a fresh branch search. A task with an officially bound
+        `pr_url` keeps its binding as-is, covered separately by
+        `test_reconcile_isolates_a_same_sha_pr_on_the_wrong_branch` above."""
+        task = {
+            "id": "UNBOUND-WRONG-BRANCH-001",
+            "status": "integrating",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/unbound-wrong-branch-001",
+        }
+        bus_state = {
+            "tasks": {
+                "UNBOUND-WRONG-BRANCH-001": {
+                    "review_pr": {
+                        "number": 77, "branch": "codex/unbound-wrong-branch-001", "head_sha": "a" * 40,
+                    },
+                },
+            },
+        }
+        observation = {
+            "url": "https://github.com/ajoe734/pantheon/pull/77",
+            "state": "OPEN",
+            "headRefName": "codex/other",
+            "headRefOid": task["candidate_sha"],
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        with (
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
+            mock.patch.object(github_bus, "run_ai_status"),
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            changed = github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [task]}, "ajoe734/pantheon"
+            )
+        self.assertFalse(changed)
+        self.assertNotIn("review_pr", bus_state["tasks"]["UNBOUND-WRONG-BRANCH-001"])
 
     def test_reconcile_lets_a_rejected_native_transaction_propagate_instead_of_isolating_it(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 7): round 6 wrapped this call in
@@ -2122,6 +2209,28 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus.find_existing_pr("ajoe734/pantheon", "codex/ok-002", "dev")
         self.assertNotIsInstance(ctx.exception, github_bus.GitHubBusOffline)
 
+    def test_find_existing_pr_rejects_a_result_for_a_different_head_branch(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): `gh pr list --head
+        <branch>` asks GitHub to filter by head branch; a returned row for
+        a DIFFERENT branch (same head SHA, wrong `headRefName`) is not "no
+        PR" and not a usable match either -- it is a malformed read.
+        Returning it previously let the caller cache the task's own branch
+        name alongside this wrong PR's number, which then looked
+        self-consistent to `cached_pr_matches_candidate` forever."""
+        with mock.patch.object(
+            github_bus, "gh_json",
+            return_value=[{
+                "number": 77,
+                "headRefName": "codex/other",
+                "headRefOid": "a" * 40,
+                "url": "https://github.com/ajoe734/pantheon/pull/77",
+                "state": "OPEN",
+            }],
+        ):
+            with self.assertRaises(github_bus.GitHubBusError) as ctx:
+                github_bus.find_existing_pr("ajoe734/pantheon", "codex/ok-002", "dev")
+        self.assertNotIsInstance(ctx.exception, github_bus.GitHubBusOffline)
+
     def test_candidate_pr_for_task_clears_a_digit_like_but_unparseable_cached_number(self) -> None:
         """DEV-FIX-1992273A4B060926 F1/F3 (round 6): the same unparseable
         digit-like number from the test above, but already sitting in the
@@ -2192,6 +2301,46 @@ class GitHubBusCommandTests(unittest.TestCase):
                 self.assertEqual(len(deferred), 2)
                 for call in deferred:
                     self.assertNotIn("null", call.args[1]["message"].lower())
+
+    def test_poll_pr_reviews_entry_with_non_integer_id_is_malformed_not_acted_on(self) -> None:
+        """DEV-FIX-1992273A4B060926 F3 (round 8): GitHub's review `id` is
+        always an integer. Before this fix, anything merely non-`None` --
+        a string shaped like an email address, or a non-hashable `{}` --
+        still passed `_review_entry_is_well_formed`. The string id was then
+        written into diagnostics verbatim, and `{}` was used as a dedup key
+        and, on a matching-commit APPROVED state, could sign off and
+        request a merge on data this module never actually confirmed
+        identifies a real review."""
+        t1 = {"id": "T1", "status": "review", "reviewer": "Codex", "candidate_sha": "a" * 40}
+        status = {"tasks": [t1]}
+        for bad_id in ("reader@example.invalid", {}, 1.5, True):
+            with self.subTest(bad_id=bad_id):
+                bus_state = {"tasks": {"T1": {"review_pr": {"number": 1}}}, "processed_review_ids": []}
+                with (
+                    mock.patch.object(
+                        github_bus, "gh_json",
+                        return_value=[{
+                            "id": bad_id, "user": {"login": "ajoe734"},
+                            "state": "APPROVED", "commit_id": "a" * 40,
+                        }],
+                    ),
+                    mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+                    mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+                ):
+                    unverified: set[str] = set()
+                    changed = github_bus.poll_pr_reviews(
+                        self.config, bus_state, status, "ajoe734/pantheon", unverified_candidates=unverified,
+                    )
+                self.assertFalse(changed)
+                run_ai_status.assert_not_called()
+                self.assertEqual(unverified, {"T1"})
+                self.assertEqual(bus_state["processed_review_ids"], [])
+                deferred = [
+                    call for call in write_activity_log.call_args_list
+                    if call.args[1]["type"] == "github_pr_reviews_sync_deferred"
+                ]
+                self.assertEqual(len(deferred), 1)
+                self.assertNotIn("reader@example.invalid", deferred[0].args[1]["message"])
 
     def test_poll_pr_reviews_entry_missing_id_is_unverified_not_silently_skipped(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 5): a review entry missing
@@ -2405,7 +2554,15 @@ class GitHubBusCommandTests(unittest.TestCase):
         be submitted as an `approve` for the current candidate -- that
         previously reached the native transaction, which rejected it and
         escaped as an uncaught `GitHubBusError`/offline, aborting the whole
-        round instead of just leaving this one review unresolved."""
+        round instead of just leaving this one review unresolved.
+
+        DEV-FIX-1992273A4B060926 F1 (round 8): a commit_id naming a
+        *definite*, present other commit is settled history -- it will
+        never resolve to the current candidate on a later poll, unlike a
+        genuinely missing commit_id. It must be deduped, not left to
+        re-flag the round unverified forever (which previously blocked a
+        same-batch, same-version signoff elsewhere on the same PR from ever
+        reaching auto-merge)."""
         t1 = {"id": "T1", "status": "review", "reviewer": "Codex", "candidate_sha": "a" * 40}
         status = {"tasks": [t1]}
         bus_state = {"tasks": {"T1": {"review_pr": {"number": 1}}}, "processed_review_ids": []}
@@ -2423,7 +2580,8 @@ class GitHubBusCommandTests(unittest.TestCase):
             )
         self.assertFalse(changed)
         run_ai_status.assert_not_called()
-        self.assertEqual(unverified, {"T1"})
+        self.assertEqual(unverified, set(), "a definite historical mismatch must not block the round forever")
+        self.assertEqual(bus_state["processed_review_ids"], ["review:1"], "settled history is deduped, not re-examined forever")
 
     def test_poll_pr_reviews_duplicate_approved_once_integrating_is_not_resubmitted(self) -> None:
         """Approval only applies while a task awaits review. A duplicate
@@ -2449,12 +2607,79 @@ class GitHubBusCommandTests(unittest.TestCase):
         run_ai_status.assert_not_called()
         self.assertEqual(bus_state["processed_review_ids"], ["review:1"], "a no-op duplicate may be deduped")
 
+    def test_poll_pr_reviews_same_batch_second_approval_is_not_resubmitted(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): two APPROVED reviews for
+        the current candidate from different allowed reviewers arrive in
+        the SAME `gh .../reviews` response. The first approve transitions
+        the task out of `review`; this function's own stale, pre-loop
+        snapshot of `task` previously still read `status: "review"` for the
+        second review too, resubmitting an approve the native command
+        would now reject as inapplicable -- escaping uncaught and backing
+        off the whole round, so a later, unrelated task's poll never ran
+        this cycle. Only one `approve` transaction may fire."""
+        t1 = {"id": "T1", "status": "review", "reviewer": "Codex", "candidate_sha": "a" * 40}
+        status = {"tasks": [t1]}
+        bus_state = {"tasks": {"T1": {"review_pr": {"number": 1}}}, "processed_review_ids": []}
+        config = {"github_bus": {"reviewers": {"Codex": ["reviewer", "reviewer2"]}}}
+        with (
+            mock.patch.object(
+                github_bus, "gh_json",
+                return_value=[
+                    {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": "a" * 40},
+                    {"id": 2, "user": {"login": "reviewer2"}, "state": "APPROVED", "commit_id": "a" * 40},
+                ],
+            ),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            changed = github_bus.poll_pr_reviews(config, bus_state, status, "ajoe734/pantheon")
+        self.assertTrue(changed)
+        run_ai_status.assert_called_once()
+        self.assertEqual(run_ai_status.call_args.args[1], "approve")
+        self.assertEqual(set(bus_state["processed_review_ids"]), {"review:1", "review:2"})
+
+    def test_poll_pr_reviews_same_batch_second_changes_requested_is_not_resubmitted(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): the same same-batch
+        staleness bug as the APPROVED case above, but for two
+        CHANGES_REQUESTED reviews on an `integrating` task's current
+        candidate. The first reopen transitions the task to `in_progress`
+        (clearing its candidate); the second must not resubmit a reopen
+        the native command would now reject."""
+        t1 = {
+            "id": "T1", "status": "integrating", "owner": "Claude", "reviewer": "Codex",
+            "candidate_sha": "a" * 40, "reviewed_sha": "a" * 40,
+        }
+        status = {"tasks": [t1]}
+        bus_state = {"tasks": {"T1": {"review_pr": {"number": 1}}}, "processed_review_ids": []}
+        config = {"github_bus": {"reviewers": {"Codex": ["reviewer", "reviewer2"]}}}
+        with (
+            mock.patch.object(
+                github_bus, "gh_json",
+                return_value=[
+                    {"id": 1, "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "commit_id": "a" * 40},
+                    {"id": 2, "user": {"login": "reviewer2"}, "state": "CHANGES_REQUESTED", "commit_id": "a" * 40},
+                ],
+            ),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            changed = github_bus.poll_pr_reviews(config, bus_state, status, "ajoe734/pantheon")
+        self.assertTrue(changed)
+        run_ai_status.assert_called_once()
+        self.assertEqual(run_ai_status.call_args.args[1], "reopen")
+        self.assertEqual(set(bus_state["processed_review_ids"]), {"review:1", "review:2"})
+
     def test_poll_pr_reviews_changes_requested_for_an_old_version_does_not_reopen(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 7): a CHANGES_REQUESTED review
         naming a different (older) commit than the current candidate must
         not reopen the task or clear its signoff/candidate -- it is
         objecting to a version this handoff has already superseded, not the
-        candidate currently under review."""
+        candidate currently under review.
+
+        Round 8: this is settled history (a definite, non-matching
+        commit_id), so it must be deduped rather than left to re-flag the
+        round unverified on every future poll the PR keeps reporting the
+        same old entry."""
         t1 = {
             "id": "T1", "status": "integrating", "owner": "Claude", "reviewer": "Codex",
             "candidate_sha": "a" * 40, "reviewed_sha": "a" * 40,
@@ -2478,8 +2703,41 @@ class GitHubBusCommandTests(unittest.TestCase):
             )
         self.assertFalse(changed)
         run_ai_status.assert_not_called()
-        self.assertEqual(unverified, {"T1"})
+        self.assertEqual(unverified, set(), "a definite historical mismatch must not block the round forever")
         self.assertEqual(t1["status"], "integrating", "the existing signoff/state must be preserved")
+        self.assertEqual(bus_state["processed_review_ids"], ["review:1"], "settled history is deduped, not re-examined forever")
+
+    def test_poll_pr_reviews_old_version_dismissed_review_alongside_current_approval_does_not_block_forever(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): the same PR reports BOTH a
+        stale review attached to an old commit (any state, including one
+        this module does not otherwise act on like DISMISSED) and a review
+        for the current candidate. The old entry must not permanently mark
+        the round unverified -- that previously blocked the legitimate,
+        same-version signoff sitting right next to it in the very same
+        response from ever reaching auto-merge."""
+        t1 = {"id": "T1", "status": "review", "reviewer": "Codex", "candidate_sha": "a" * 40}
+        status = {"tasks": [t1]}
+        bus_state = {"tasks": {"T1": {"review_pr": {"number": 1}}}, "processed_review_ids": []}
+        with (
+            mock.patch.object(
+                github_bus, "gh_json",
+                return_value=[
+                    {"id": 1, "user": {"login": "ajoe734"}, "state": "DISMISSED", "commit_id": "9" * 40},
+                    {"id": 2, "user": {"login": "ajoe734"}, "state": "APPROVED", "commit_id": "a" * 40},
+                ],
+            ),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            unverified: set[str] = set()
+            changed = github_bus.poll_pr_reviews(
+                self.config, bus_state, status, "ajoe734/pantheon", unverified_candidates=unverified,
+            )
+        self.assertTrue(changed)
+        run_ai_status.assert_called_once()
+        self.assertEqual(run_ai_status.call_args.args[1], "approve")
+        self.assertEqual(unverified, set(), "the old DISMISSED entry must not block the same-version approval")
+        self.assertEqual(set(bus_state["processed_review_ids"]), {"review:1", "review:2"})
 
     def test_poll_pr_reviews_empty_user_is_not_permanently_deduped(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 7): a review with `user: {}`
@@ -3290,6 +3548,87 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.queue_view(802, obs2, obs2)
         self.assertTrue(self.sync())
         self.assertEqual(self.merge_calls, [merge802, merge801])
+
+    def test_a_pr_resolved_only_in_the_second_reconciliation_pass_is_not_merged_before_its_reviews_are_checked(
+        self,
+    ) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 8): an unbound (no `pr_url`)
+        candidate's PR cannot be resolved on the FIRST reconciliation pass
+        this round (e.g. a transient `pr list` read missing `headRefOid`),
+        so `poll_pr_reviews` -- which runs between the two reconciliation
+        passes -- finds no cached PR number yet and never checks this PR's
+        reviews this round. The SECOND reconciliation pass this same round
+        then resolves the PR and writes a genuine green CI. Before this
+        fix, auto-merge (which re-resolves the PR independently, after the
+        cache is warm) still requested a merge this same round even though
+        this PR's reviews -- which include an outstanding CHANGES_REQUESTED
+        -- were never actually read this round. The candidate must not
+        merge until a round where its reviews were genuinely checked; an
+        unrelated, already-bound healthy candidate still merges in the
+        same round."""
+        pr1 = f"https://github.com/{self.REPO}/pull/1"
+        pr602 = f"https://github.com/{self.REPO}/pull/602"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("LATE-BOUND-PR"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/late-bound-pr", "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy",
+            "pr_url": pr602, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        missing_head_oid = {
+            "number": 1, "headRefName": "codex/late-bound-pr", "headRefOid": "",
+            "url": pr1, "state": "OPEN",
+        }
+        resolved = {
+            "number": 1, "headRefName": "codex/late-bound-pr", "headRefOid": self.SHA1,
+            "url": pr1, "state": "OPEN",
+        }
+        obs1 = self.observation(url=pr1, branch="codex/late-bound-pr", head=self.SHA1, ci="success")
+        obs2 = self.observation(url=pr602, branch="codex/unrelated-healthy", head=self.SHA2, ci="success")
+        merge1 = ["pr", "merge", "1", "--repo", self.REPO, "--auto", "--squash"]
+        merge602 = ["pr", "merge", "602", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: the first reconciliation pass's `pr list` can't resolve
+        # #1 (missing headRefOid), so poll_pr_reviews makes no `.../reviews`
+        # call for it at all. The second pass then resolves and records a
+        # genuine green CI -- but auto-merge must not act on it this round,
+        # since this round never actually checked #1's reviews.
+        self.queue_list("codex/late-bound-pr", [missing_head_oid], [resolved])
+        self.queue_view(1, obs1)
+        self.queue_view(602, obs2, obs2, obs2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("LATE-BOUND-PR")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge602], "the late-bound candidate must not merge before its reviews were checked")
+        auto_merge_logs = [row for row in self.read_logs() if row["task_id"] == "LATE-BOUND-PR"
+                            and str(row["type"]).startswith("candidate_auto_merge")]
+        self.assertEqual(auto_merge_logs, [], "an unverified candidate must not reach the auto-merge stage at all")
+
+        # Round 2: the PR is now cached, so this round's reviews ARE
+        # checked -- and find an outstanding CHANGES_REQUESTED, which
+        # reopens the task before it could ever be merged on the stale
+        # green light from round 1.
+        self.queue_view(1, obs1)
+        self.queue_reviews(1, [{
+            "id": 1, "user": {"login": "ajoe734"}, "state": "CHANGES_REQUESTED", "commit_id": self.SHA1,
+        }])
+        self.queue_view(602, obs2, obs2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("LATE-BOUND-PR")["status"], "in_progress")
+        self.assertEqual(self.merge_calls, [merge602], "the candidate must never have been merged")
 
     def test_one_candidate_fails_three_consecutive_rounds_then_recovers_alongside_an_error_free_control(self) -> None:
         """DEV-FIX-1992273A4B060926 F4: a candidate whose GitHub read fails

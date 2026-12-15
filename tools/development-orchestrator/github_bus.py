@@ -528,6 +528,18 @@ def find_existing_pr(repo: str, branch: str, base: str) -> dict[str, Any] | None
         # out of the board cache entirely, instead of letting a bare int()
         # downstream raise ValueError and poison review_pr forever.
         raise GitHubBusError("GitHub returned a PR list entry with an invalid number")
+    if str(row.get("headRefName") or "") != branch:
+        # `--head branch` asks GitHub to filter by head branch; a result
+        # for a different branch is not "no PR" (which would send the
+        # caller to create a duplicate) nor a usable match -- it is a
+        # malformed read. Returning it let the caller cache this task's own
+        # `branch` alongside the wrong PR's number, which then looked
+        # self-consistent to `cached_pr_matches_candidate` forever: a
+        # review for an unrelated PR on the wrong branch could clear this
+        # candidate's real signoff, and the cache never fell back to a
+        # fresh branch search even once the real PR became findable
+        # (DEV-FIX-1992273A4B060926).
+        raise GitHubBusError("GitHub returned a PR list entry for a different head branch")
     return row
 
 
@@ -1536,8 +1548,14 @@ def reconcile_candidate_lifecycle(
                         "type": "github_candidate_head_mismatch",
                         "task_id": task.get("id"),
                         "candidate_sha": candidate_sha,
+                        # `head_sha` is GitHub/external input (observed
+                        # `headRefOid`); it must not be written to the log
+                        # verbatim, even truncated -- the PR number plus
+                        # this task's own known candidate_sha already
+                        # locate the event without it
+                        # (DEV-FIX-1992273A4B060926 F3).
                         "message": (
-                            f"PR #{number} head {head_sha[:12] or '-'} differs from handoff "
+                            f"PR #{number} head no longer matches handoff "
                             f"candidate {candidate_sha[:12]}; awaiting a fresh handoff."
                         ),
                         "github_pr": number,
@@ -1557,6 +1575,19 @@ def reconcile_candidate_lifecycle(
             # (DEV-FIX-1992273A4B060926).
             if unverified_candidates is not None:
                 unverified_candidates.add(str(task.get("id")))
+            if not str(task.get("pr_url") or "").strip():
+                # This candidate's PR identity came from the mutable
+                # cache/branch-search path (`candidate_pr_for_task`), not
+                # the task's own immutable `pr_url` binding. Once an
+                # observation proves that cached number is for the wrong
+                # branch, keeping it would make `cached_pr_matches_candidate`
+                # keep treating it as a self-consistent hit (it cached the
+                # task's own branch name alongside the wrong PR's number)
+                # forever, repeating the same wrong PR every future round
+                # instead of falling back to a fresh branch search. A task
+                # with an officially bound `pr_url` keeps its binding as-is
+                # (DEV-FIX-1992273A4B060926).
+                task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
             write_activity_log(
                 config,
                 {
@@ -1586,11 +1617,21 @@ def reconcile_candidate_lifecycle(
         # either straight through as `merge_sha` let `command_reconcile_candidate`
         # record the task `done` with a fabricated merge SHA before any real
         # merge happened (DEV-FIX-1992273A4B060926).
-        merge_sha = (
-            merge_oid
-            if str(observation.get("state") or "").upper() == "MERGED" and re.fullmatch(r"[0-9a-f]{40}", merge_oid)
-            else ""
-        )
+        is_merged = str(observation.get("state") or "").upper() == "MERGED"
+        merge_sha = merge_oid if is_merged and re.fullmatch(r"[0-9a-f]{40}", merge_oid) else ""
+        if is_merged and not merge_sha:
+            # `candidate_ci_status` maps any MERGED state straight to
+            # "success" -- a separate, deliberately permissive classifier
+            # also used for CI *recovery* checks elsewhere, which already
+            # layer their own stricter verification on top of it. This
+            # write path has no such extra layer: recording
+            # ci_status=success/ci_sha=<this candidate> from the exact
+            # same malformed oid that `merge_sha` above just refused to
+            # trust would still confirm half of the same unprovable merge
+            # evidence -- a MERGED PR without a well-formed oid must stay
+            # unresolved here, like any other unverifiable observation
+            # (DEV-FIX-1992273A4B060926).
+            ci_status, ci_run_url = "running", ""
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
             "CANDIDATE_CI_STATUS": ci_status,
@@ -2154,9 +2195,15 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
 def _review_entry_is_well_formed(review: Any) -> bool:
     """A review entry this module can safely act on or safely ignore.
 
-    `id` is required: it is both the de-duplication key and, when missing,
-    the only thing standing between a dropped CHANGES_REQUESTED review and
-    treating the round as clean. `user`, when present, must be a dict so
+    `id` is required and must be an actual integer: GitHub's review `id` is
+    always an int. Before this check, anything merely non-`None` passed --
+    a string shaped like an email address was then written into the
+    `github_pr_review_state_unrecognized`/commit-mismatch diagnostics
+    verbatim, and a non-hashable value like `{}` was still used as the
+    de-duplication key and, on a matching-commit `APPROVED` state, could
+    sign off and request a merge for the candidate on data this module
+    never actually confirmed identifies a real review
+    (DEV-FIX-1992273A4B060926 F3). `user`, when present, must be a dict so
     `.get("login")` below cannot raise AttributeError on a malformed entry.
     `login`, `state` and `body`, when present, must each be a string: a
     non-string `login` reached `.strip()` below and a non-string `body`
@@ -2165,7 +2212,10 @@ def _review_entry_is_well_formed(review: Any) -> bool:
     isolation and aborted every remaining candidate's review poll in the
     same round (DEV-FIX-1992273A4B060926).
     """
-    if not isinstance(review, dict) or review.get("id") is None:
+    if not isinstance(review, dict):
+        return False
+    review_id = review.get("id")
+    if not isinstance(review_id, int) or isinstance(review_id, bool):
         return False
     user = review.get("user")
     if user is not None:
@@ -2202,6 +2252,16 @@ def poll_pr_reviews(
         pr_ref = entry.get("review_pr") or {}
         number = pr_ref.get("number")
         if not number:
+            # This candidate's PR identity has not been resolved yet this
+            # round (e.g. a transient gap earlier this cycle, or a just-
+            # discarded bad cache). Its reviews genuinely were not checked
+            # this round -- if a later reconciliation pass this same cycle
+            # resolves the number and the board's cached CI fields happen
+            # to already read green, the auto-merge pass must not treat
+            # that as "reviews were clean this round" and merge on a
+            # review check that never actually ran (DEV-FIX-1992273A4B060926).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             continue
         try:
             reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
@@ -2282,17 +2342,42 @@ def poll_pr_reviews(
             body = trim_text(review.get("body"), 240)
             review_sha = review.get("commit_id")
             review_sha = review_sha.strip() if isinstance(review_sha, str) else ""
-            if state_value in {"APPROVED", "CHANGES_REQUESTED"} and review_sha != candidate_sha:
+            if review_sha and review_sha != candidate_sha:
+                # A `commit_id` naming a definite, present commit other
+                # than the current candidate is settled history: whatever
+                # this review's outcome, GitHub permanently attached it to
+                # a commit this handoff has already superseded (or that
+                # predates it), and it can never become applicable to the
+                # current candidate. Dedup it -- unlike the genuinely
+                # ambiguous missing-commit_id case below, re-marking the
+                # round unverified for it every future poll the PR keeps
+                # reporting the same old entry previously blocked a
+                # legitimate, already-processed same-version signoff
+                # elsewhere in this very response from ever reaching
+                # auto-merge. This applies regardless of `state_value`
+                # (APPROVED/CHANGES_REQUESTED/DISMISSED/anything else): an
+                # old DISMISSED entry is just as permanently moot as an old
+                # CHANGES_REQUESTED one (DEV-FIX-1992273A4B060926).
+                seen.add(key)
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_pr_review_commit_mismatch",
+                        "task_id": task["id"],
+                        "message": f"PR #{number} review {review_id} commit does not match the current candidate; not acting on it.",
+                        "github_pr": number,
+                    },
+                )
+                continue
+            if state_value in {"APPROVED", "CHANGES_REQUESTED"} and not review_sha and candidate_sha:
                 # A missing `commit_id` must never be silently backfilled
                 # with the current `candidate_sha` -- that would fabricate a
                 # signoff/objection GitHub never actually attached to any
-                # commit. A `commit_id` naming a different commit is for a
-                # candidate this handoff has already superseded, not this
-                # one. Either way, this review is not attributable to the
-                # current candidate: don't submit an inapplicable
+                # commit. Unlike a definite other-commit mismatch above,
+                # this is genuinely ambiguous: don't submit an inapplicable
                 # transaction, and don't dedupe it away -- leave the
                 # existing signoff/state untouched and retry once GitHub
-                # reports a read that matches (DEV-FIX-1992273A4B060926).
+                # reports a `commit_id` (DEV-FIX-1992273A4B060926).
                 if unverified_candidates is not None:
                     unverified_candidates.add(str(task.get("id")))
                 write_activity_log(
@@ -2326,7 +2411,27 @@ def poll_pr_reviews(
                 )
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
                 changed = True
+                # A second review in this SAME batch (e.g. a duplicate
+                # APPROVED from another account) must be checked against
+                # what this transaction just actually did, not the stale
+                # snapshot taken before this loop started -- otherwise the
+                # next iteration's `task.get("status") != "review"` check
+                # above still reads "review" and resubmits an approve the
+                # native command now rejects as inapplicable, which
+                # escapes uncaught and aborts the whole round instead of
+                # being a harmless no-op (DEV-FIX-1992273A4B060926). This
+                # mirrors exactly what `command_approve` itself just did,
+                # without re-reading the board from disk.
+                task = {**task, "status": "integrating", "reviewed_sha": review_sha}
             elif state_value == "CHANGES_REQUESTED":
+                if str(task.get("status") or "").lower() not in REVIEW_POLL_STATUSES:
+                    # Already reopened (or otherwise moved on) earlier in
+                    # this same batch; a second CHANGES_REQUESTED for the
+                    # same task is not new information -- resubmitting it
+                    # would just have the native transaction reject it as
+                    # inapplicable (DEV-FIX-1992273A4B060926).
+                    seen.add(key)
+                    continue
                 detail = f"GitHub PR requested changes via PR #{number} by @{actor}."
                 if body:
                     detail += f" {body}"
@@ -2340,6 +2445,11 @@ def poll_pr_reviews(
                 )
                 write_activity_log(config, {"type": "github_review_changes_requested", "task_id": task["id"], "message": detail, "github_pr": number})
                 changed = True
+                # Same reasoning as the APPROVED branch above: mirror
+                # `command_reopen`'s own transition locally so a second
+                # CHANGES_REQUESTED later in this batch is gated correctly
+                # (DEV-FIX-1992273A4B060926).
+                task = {**task, "status": "in_progress"}
             elif state_value == "COMMENTED":
                 note = f"GitHub PR comment via PR #{number} by @{actor}."
                 if body:
