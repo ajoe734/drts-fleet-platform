@@ -557,16 +557,18 @@ function retestGroupKey(candidateSha, profile, fixTaskId) {
 // can only be answered by looking at every named case's history at once, not
 // any single case's history in isolation.
 //
-// For each such group, `byCase` records -- for every case, not just those
-// whose attempts happened to carry the `retestOf` tag -- the single *latest*
-// (by `attemptedAt`) attempt under that exact candidate SHA + profile. This
-// is deliberately not "the first passing attempt": a candidate SHA's own
-// later attempt for the same case/profile can regress from a pass to a
-// fail/blocked/not_run, and an earlier pass that the SHA's own subsequent
-// attempt superseded must never be read back out as if it were still that
-// SHA's current, governing result for the case. `remediationFulfilled`
-// below only credits a group's case as retested when this latest entry
-// itself is a formal `passed`.
+// For each such group, `byCase` records -- for every case that has at least
+// one attempt explicitly tagged `retestOf` this exact `fixTaskId` under that
+// exact candidate SHA + profile (never a case whose only attempt under that
+// SHA/profile is untagged or tagged with a *different* fix task, however
+// unrelated-but-passing it may be) -- the single *latest* (by `attemptedAt`)
+// such attempt. This is deliberately not "the first passing attempt": a
+// candidate SHA's own later, still-correctly-tagged attempt for the same
+// case/profile/fix-task can regress from a pass to a fail/blocked/not_run,
+// and an earlier pass that the SHA's own subsequent attempt superseded must
+// never be read back out as if it were still that SHA's current, governing
+// result for the case. `remediationFulfilled` below only credits a group's
+// case as retested when this latest entry itself is a formal `passed`.
 function buildRetestIndex(state) {
   const groups = new Map();
   for (const [, history] of state.caseHistories) {
@@ -593,7 +595,8 @@ function buildRetestIndex(state) {
       for (const entry of history) {
         if (
           entry.candidateSha !== group.candidateSha ||
-          entry.profile !== group.profile
+          entry.profile !== group.profile ||
+          entry.retestOfFixTaskId !== group.fixTaskId
         ) {
           continue;
         }

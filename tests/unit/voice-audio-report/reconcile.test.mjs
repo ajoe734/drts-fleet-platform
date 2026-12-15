@@ -2072,6 +2072,167 @@ test("rejects a retest tagged with an unrelated fix task as evidence a different
   );
 });
 
+test("a multi-case retestScope is not cleared when one named case's only same-SHA/profile attempt is tagged with a different fix task", () => {
+  const twoCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+    {
+      case_id: "VA-A04",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const remediation = {
+    "VA-A03": {
+      owner: "VCS-JOURNEYQA-001",
+      fixTaskId: "VOICE-E2E-FAULT-009",
+      retestScope: ["VA-A03", "VA-A04"],
+    },
+  };
+  const failingA03 = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-crosstag-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-crosstag-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation,
+  });
+  // VA-A03 itself retests correctly, tagged with the claim's own fix task,
+  // which is what establishes the FAULT-009 retest group at all.
+  const a03Retest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-crosstag-retest",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-crosstag-retest" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-009" },
+  });
+  // VA-A04 -- the other case the claim's own `retestScope` names -- also
+  // passes under the exact same candidate SHA and profile, but its own
+  // attempt is explicitly tagged as a retest of a *different*, unrelated fix
+  // task. Sharing the SHA/profile with a genuine FAULT-009 retest is not
+  // evidence that this particular attempt retested FAULT-009's remediation.
+  const a04UnrelatedRetest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A04",
+    runKey: "va-a04-crosstag-retest",
+    attemptedAt: "2026-12-14T02:05:00.000Z",
+    record: passRecord({ runKey: "va-a04-crosstag-retest" }),
+    retestOf: { fixTaskId: "VOICE-E2E-UNRELATED-010" },
+  });
+  const result = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
+    failingA03,
+    a03Retest,
+    a04UnrelatedRetest,
+  ]);
+  const reconciledA03 = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.ok(
+    reconciledA03.attempts[0].gaps.includes("pending_remediation_verification"),
+    "VA-A04's pass under an unrelated fix-task tag must never stand in for its own named retest of FAULT-009",
+  );
+});
+
+test("a later pass under the same candidate SHA/profile but a different fix-task tag never shadows this fix task's own latest (failed) retest", () => {
+  const d1OnlyCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const failing = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-shadow-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-shadow-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-A03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-010",
+        retestScope: ["VA-A03"],
+      },
+    },
+  });
+  const retestPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-shadow-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-shadow-retest-pass" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-010" },
+  });
+  // Same SHA/profile/fix-task tag, later, regresses to a fail: FAULT-010's
+  // own governing retest result for this case is now "failed".
+  const retestRegression = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-shadow-retest-fail",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-shadow-retest-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-010" },
+  });
+  // Chronologically the latest attempt overall for this exact candidate
+  // SHA/profile/case -- but tagged as a retest of a wholly different,
+  // unrelated fix task. It must never be picked as FAULT-010's own "latest"
+  // retest entry just because it is the newest attempt under that SHA and
+  // profile: a case is only ever that attempt's own named retest.
+  const unrelatedLaterPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-shadow-unrelated-pass",
+    attemptedAt: "2026-12-14T04:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-shadow-unrelated-pass" }),
+    retestOf: { fixTaskId: "VOICE-E2E-UNRELATED-011" },
+  });
+  const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
+    failing,
+    retestPass,
+    retestRegression,
+    unrelatedLaterPass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "an unrelated fix task's later pass under the same SHA/profile must never clear FAULT-010's own regressed gap",
+  );
+});
+
 test("a multi-case retestScope's gap is not cleared until every case the claim names has its own matching retest pass", () => {
   const twoCaseMap = caseMap([
     {
