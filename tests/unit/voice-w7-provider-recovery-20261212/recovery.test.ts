@@ -2687,3 +2687,72 @@ it.each(["no cancellation", "stale version", "active regression"])(
     expect(wire.outputs().some(([id]) => id === "unsafe")).toBe(false);
   },
 );
+
+it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
+  "distinct targets can reuse a wire call ID for a different order after reconnect (%s)",
+  async (name) => {
+    const f = await setup();
+    const d = domain(f);
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, {
+      booking_ref: "order",
+      reason: "duplicate",
+    });
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    next.start("resumed");
+    next.propose("resumed", "one", name, {
+      booking_ref: "other",
+      reason: "duplicate",
+    });
+    await tick();
+    expect(next.outputs()).toEqual([["one", "ok"]]);
+    expect(new Set(d.intents.map((i) => i.taskRef)).size).toBe(2);
+    expect(d.rows.size).toBe(2);
+  },
+);
+
+it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
+  "distinct targets preserve the original order when a %s receipt is learned first",
+  async (name) => {
+    const f = await setup();
+    const d = domain(f);
+    const args = (booking_ref: string) => ({
+      booking_ref,
+      reason: "duplicate",
+    });
+    const result = await d.invoke({ name, args: args("order") }, 1, "prior");
+    expect(result.outcome).toBe("ok");
+    d.state.receipt = {
+      state: "succeeded",
+      resourceRef: name === "prepare_refund" ? "refund-result" : "order",
+    };
+    const wire = f.wires[0]!;
+    wire.ready();
+    wire.start("initial");
+    wire.propose("initial", "receipt", "get_operation_status", {
+      operation_ref: result.data.operation_ref,
+    });
+    await tick();
+    wire.propose("initial", "repeat", name, {
+      ...args("order"),
+      reason: "retry",
+    });
+    wire.propose("initial", "new", name, args("other"));
+    await tick();
+    expect(wire.outputs()).toEqual([
+      ["receipt", "ok"],
+      ["repeat", "rejected"],
+      ["new", "ok"],
+    ]);
+    expect(f.calls.filter((c) => c.toolCall.name === name)).toHaveLength(1);
+    expect(d.rows.size).toBe(2);
+  },
+);
