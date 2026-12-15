@@ -892,6 +892,40 @@ class GitHubBusCommandTests(unittest.TestCase):
         )
         self.assertEqual(status, "running")
 
+    def test_candidate_ci_status_does_not_trust_an_object_shaped_conclusion_as_success(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 5): the rollup entry here is a
+        dict, so the non-dict-entry guard above does not fire, but its
+        `conclusion` is itself an object. `str({"invalid": 1} or "").upper()`
+        stringifies to a non-empty, non-matching value that previously read
+        as a completed, non-failing check -- a false "success" on data that
+        was never actually a resolvable conclusion."""
+        status, _ = github_bus.candidate_ci_status(
+            {
+                "state": "OPEN",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": {"invalid": 1}}],
+            }
+        )
+        self.assertEqual(status, "running")
+
+    def test_candidate_ci_status_treats_null_state_as_unresolved_not_closed(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 5): `gh pr view --json state`
+        only ever returns OPEN/CLOSED/MERGED. A malformed read with `state`
+        missing/null previously fell through the `!= "OPEN"` check straight
+        into "closed" -- the caller writes that through run_ai_status as a
+        revert-to-in_progress-and-drop-review-tracking signal, so one bad
+        read permanently stopped the candidate from ever being checked
+        again. A genuinely CLOSED PR must still map to "closed"."""
+        null_state, _ = github_bus.candidate_ci_status({"state": None, "mergeStateStatus": "CLEAN"})
+        missing_state, _ = github_bus.candidate_ci_status({"mergeStateStatus": "CLEAN"})
+        other_state, _ = github_bus.candidate_ci_status({"state": "DRAFT", "mergeStateStatus": "CLEAN"})
+        genuinely_closed, _ = github_bus.candidate_ci_status({"state": "CLOSED"})
+
+        self.assertEqual(null_state, "running")
+        self.assertEqual(missing_state, "running")
+        self.assertEqual(other_state, "running")
+        self.assertEqual(genuinely_closed, "closed")
+
     def test_reconcile_skips_an_unchanged_same_sha_observation(self) -> None:
         task = {
             "id": "LIN-001",
@@ -1629,6 +1663,29 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus.find_existing_pr("ajoe734/pantheon", "codex/ok-002", "dev")
         self.assertEqual(github_bus.classify_candidate_read_error(ctx.exception), "malformed_response")
 
+    def test_find_existing_pr_invalid_number_is_rejected_not_cached(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1/F3 (round 5): the outer `gh pr list`
+        result here is a well-formed JSON array (unlike the `null` case
+        above), but its one row's `number` is a non-numeric string. A plain
+        truthiness check let this through to a bare `int()` call downstream,
+        which raises `ValueError` -- not a `GitHubBusError` -- escaping every
+        per-candidate isolation site in this module. Rejecting it here, in
+        `find_existing_pr` itself, keeps it out of `candidate_pr_for_task`'s
+        board cache entirely."""
+        with mock.patch.object(
+            github_bus, "gh_json",
+            return_value=[{
+                "number": "reader@example.invalid",
+                "headRefOid": "a" * 40,
+                "url": "https://github.com/ajoe734/pantheon/pull/1",
+                "state": "OPEN",
+            }],
+        ):
+            with self.assertRaises(github_bus.GitHubBusError) as ctx:
+                github_bus.find_existing_pr("ajoe734/pantheon", "codex/ok-002", "dev")
+        self.assertNotIsInstance(ctx.exception, github_bus.GitHubBusOffline)
+        self.assertNotIn("reader@example.invalid", str(ctx.exception))
+
     def test_poll_pr_reviews_malformed_shape_is_unverified_not_silently_skipped(self) -> None:
         """DEV-FIX-1992273A4B060926 F1: `gh` exiting 0 with reviews as
         `null`, `{}`, or a list containing a non-review entry is not "no
@@ -1668,6 +1725,71 @@ class GitHubBusCommandTests(unittest.TestCase):
                 for call in deferred:
                     self.assertNotIn("null", call.args[1]["message"].lower())
 
+    def test_poll_pr_reviews_entry_missing_id_is_unverified_not_silently_skipped(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 5): a review entry missing
+        `id` was previously just skipped in the per-review loop below, with
+        the read as a whole still treated as clean. A real
+        CHANGES_REQUESTED review silently dropped for a bad `id` let
+        auto-merge see no objection from this round. T2 in the same round
+        must still be read."""
+        t1 = {"id": "T1", "status": "integrating", "reviewer": "Codex"}
+        t2 = {"id": "T2", "status": "integrating", "reviewer": "Codex"}
+        status = {"tasks": [t1, t2]}
+        bus_state = {
+            "tasks": {
+                "T1": {"review_pr": {"number": 1}},
+                "T2": {"review_pr": {"number": 2}},
+            },
+            "processed_review_ids": [],
+        }
+        with (
+            mock.patch.object(
+                github_bus, "gh_json",
+                return_value=[{"state": "CHANGES_REQUESTED", "user": {"login": "reviewer"}}],
+            ) as gh_json,
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            unverified: set[str] = set()
+            github_bus.poll_pr_reviews(
+                self.config, bus_state, status, "ajoe734/pantheon",
+                unverified_candidates=unverified,
+            )
+        self.assertEqual(unverified, {"T1", "T2"})
+        self.assertEqual(gh_json.call_count, 2, "T2 must still be read, not skipped")
+        run_ai_status.assert_not_called()
+
+    def test_poll_pr_reviews_entry_with_non_dict_user_is_unverified_and_does_not_crash(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 5): `user` as a plain string
+        instead of a `{"login": ...}` dict used to raise `AttributeError` on
+        `.get("login")` below -- not a `GitHubBusError`, so it escaped this
+        function's per-candidate isolation and skipped every later task's
+        review poll in the same round."""
+        t1 = {"id": "T1", "status": "integrating", "reviewer": "Codex"}
+        t2 = {"id": "T2", "status": "integrating", "reviewer": "Codex"}
+        status = {"tasks": [t1, t2]}
+        bus_state = {
+            "tasks": {
+                "T1": {"review_pr": {"number": 1}},
+                "T2": {"review_pr": {"number": 2}},
+            },
+            "processed_review_ids": [],
+        }
+        with (
+            mock.patch.object(
+                github_bus, "gh_json",
+                return_value=[{"id": 1, "user": "reviewer", "state": "COMMENTED"}],
+            ) as gh_json,
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            unverified: set[str] = set()
+            github_bus.poll_pr_reviews(
+                self.config, bus_state, status, "ajoe734/pantheon",
+                unverified_candidates=unverified,
+            )
+        self.assertEqual(unverified, {"T1", "T2"})
+        self.assertEqual(gh_json.call_count, 2, "T2 must still be read, not skipped")
+
     def test_sync_outbound_offline_is_not_swallowed_as_a_single_candidate_failure(self) -> None:
         """DEV-FIX-1992273A4B060926 F2: `sync_outbound`'s per-candidate catch
         was a parent-class catch (`GitHubBusError`), which also matches
@@ -1685,6 +1807,34 @@ class GitHubBusCommandTests(unittest.TestCase):
             with self.assertRaises(github_bus.GitHubBusOffline):
                 github_bus.sync_outbound(self.config, {"tasks": {}}, status, {}, "ajoe734/pantheon")
         upsert_review_pr.assert_called_once()
+
+    def test_sync_outbound_blocked_task_offline_is_not_swallowed(self) -> None:
+        """DEV-FIX-1992273A4B060926 F2 (round 5): the blocked-task loop's
+        `except GitHubBusError` was also a parent-class catch that matched
+        `GitHubBusOffline`. A global outage surfaced while syncing one
+        blocked task's ops issue must reach the caller's backoff instead of
+        being logged as that task's own `github_ops_issue_failed`, which
+        previously left candidate tasks in the same round looking reachable
+        when they were not."""
+        blocked_task = {"id": "BLOCKED-001", "status": "blocked", "next": "waiting"}
+        candidate_task = {"id": "CAND-002", "status": "review", "candidate_sha": "a" * 40}
+        status = {"tasks": [blocked_task, candidate_task], "blockers": []}
+        with (
+            mock.patch.object(github_bus, "upsert_review_pr") as upsert_review_pr,
+            mock.patch.object(
+                github_bus, "upsert_ops_issue",
+                side_effect=github_bus.GitHubBusOffline("GitHub CLI timed out"),
+            ) as upsert_ops_issue,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.sync_outbound(self.config, {"tasks": {}}, status, {}, "ajoe734/pantheon")
+        upsert_ops_issue.assert_called_once()
+        upsert_review_pr.assert_called_once()
+        self.assertFalse(any(
+            call.args[1]["type"] == "github_ops_issue_failed"
+            for call in write_activity_log.call_args_list
+        ))
 
     def test_sync_outbound_review_pr_failure_is_deidentified(self) -> None:
         """DEV-FIX-1992273A4B060926 F3: `github_review_pr_failed` must never
@@ -1852,6 +2002,45 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(number, 1419)
         find_existing.assert_called_once_with("ajoe734/pantheon", "codex/lin-001-clean", "main")
         self.assertEqual(bus_state["tasks"]["LIN-001"]["review_pr"]["head_sha"], "new-sha")
+
+    def test_candidate_pr_for_task_discards_invalid_cached_number_and_requeries(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 5): once an invalid `number`
+        reaches the board cache, `cached_pr_matches_candidate`'s old plain
+        truthiness check still matched on branch/sha and a bare `int()` call
+        raised `ValueError` every round with zero GitHub requests made --
+        the candidate could never recover even once GitHub returned a valid
+        number. An invalid cached number must instead read as a cache miss,
+        so the branch search below runs again and can self-heal."""
+        task = {
+            "id": "LIN-001",
+            "candidate_sha": "new-sha",
+            "candidate_branch": "codex/lin-001-clean",
+        }
+        bus_state = {
+            "tasks": {
+                "LIN-001": {
+                    "review_pr": {
+                        "number": "reader@example.invalid",
+                        "branch": "codex/lin-001-clean",
+                        "head_sha": "new-sha",
+                    }
+                }
+            }
+        }
+        found = {
+            "number": 1419,
+            "url": "https://github.com/ajoe734/pantheon/pull/1419",
+            "headRefName": "codex/lin-001-clean",
+            "headRefOid": "new-sha",
+            "state": "OPEN",
+        }
+
+        with mock.patch.object(github_bus, "find_existing_pr", return_value=found) as find_existing:
+            number = github_bus.candidate_pr_for_task(self.config, bus_state, "ajoe734/pantheon", task)
+
+        self.assertEqual(number, 1419)
+        find_existing.assert_called_once_with("ajoe734/pantheon", "codex/lin-001-clean", "main")
+        self.assertEqual(bus_state["tasks"]["LIN-001"]["review_pr"]["number"], 1419)
 
     def test_upsert_review_pr_does_not_edit_stale_candidate_pr(self) -> None:
         config = {

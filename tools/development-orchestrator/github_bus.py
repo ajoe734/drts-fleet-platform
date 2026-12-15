@@ -444,6 +444,29 @@ def parse_number_from_url(url: str) -> int | None:
     return None
 
 
+def _coerce_pr_number(value: Any) -> int | None:
+    """Validate a PR/issue number from a GitHub read or the board cache.
+
+    A plain truthiness check (the prior behavior) lets a malformed-but-exit-0
+    `gh` response -- e.g. `number` coming back as a non-numeric string --
+    through to a bare `int()` call. That raises `ValueError`, which is not a
+    `GitHubBusError`: it escapes every per-candidate isolation `except
+    GitHubBusError` in this module and aborts the whole sync round. Worse, if
+    the bad value is cached into `review_pr["number"]` first, every later
+    round's cache-hit path re-raises the same `ValueError` with zero GitHub
+    requests, so the candidate can never recover even once GitHub is back up
+    (DEV-FIX-1992273A4B060926).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        coerced = int(value.strip())
+        return coerced if coerced > 0 else None
+    return None
+
+
 def find_existing_issue(repo: str, task_id: str) -> dict[str, Any] | None:
     data = gh_json(["issue", "list", "--repo", repo, "--state", "open", "--search", f'"[OpsBus] {task_id}" in:title', "--json", "number,title,url,state,labels"])
     if isinstance(data, list) and data:
@@ -473,9 +496,16 @@ def find_existing_pr(repo: str, branch: str, base: str) -> dict[str, Any] | None
         # a duplicate PR instead of isolating this candidate's bad read
         # (DEV-FIX-1992273A4B060926).
         raise GitHubBusError("GitHub did not return pr list as a JSON array")
-    if data:
-        return data[0]
-    return None
+    if not data:
+        return None
+    row = data[0]
+    if not isinstance(row, dict) or _coerce_pr_number(row.get("number")) is None:
+        # A present-but-invalid `number` (e.g. a non-numeric string) is a
+        # malformed read, not a usable PR reference. Raising here keeps it
+        # out of the board cache entirely, instead of letting a bare int()
+        # downstream raise ValueError and poison review_pr forever.
+        raise GitHubBusError("GitHub returned a PR list entry with an invalid number")
+    return row
 
 
 def bound_task_pr(task: dict[str, Any], branch: str, candidate_sha: str) -> dict[str, Any] | None:
@@ -494,7 +524,11 @@ def bound_task_pr(task: dict[str, Any], branch: str, candidate_sha: str) -> dict
 
 
 def cached_pr_matches_candidate(review_pr: Any, branch: str, candidate_sha: str) -> bool:
-    if not isinstance(review_pr, dict) or not review_pr.get("number"):
+    if not isinstance(review_pr, dict) or _coerce_pr_number(review_pr.get("number")) is None:
+        # A cache entry with an invalid number cannot be trusted as a hit --
+        # treat it as a miss so the caller clears it and re-queries GitHub
+        # instead of raising the same error every round with zero requests
+        # (DEV-FIX-1992273A4B060926).
         return False
     return (
         str(review_pr.get("branch") or "") == branch
@@ -1101,21 +1135,39 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
 
 def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary."""
-    if str(observation.get("state") or "").upper() == "MERGED":
+    state = str(observation.get("state") or "").upper()
+    if state == "MERGED":
         return "success", ""
-    if str(observation.get("state") or "").upper() != "OPEN":
+    if state == "CLOSED":
         return "closed", ""
+    if state != "OPEN":
+        # `gh pr view --json state` only ever returns OPEN/CLOSED/MERGED.
+        # Anything else (missing, null, or some other value) is a malformed
+        # read, not evidence the PR was closed -- the caller writes "closed"
+        # straight through run_ai_status as a revert-to-in_progress signal,
+        # so misreading null as closed on one bad read silently abandoned
+        # review tracking for the candidate (DEV-FIX-1992273A4B060926).
+        return "running", ""
     if str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
         return "merge_conflict", ""
 
     checks = observation.get("statusCheckRollup") or []
     if not isinstance(checks, list) or not checks:
         return "queued", ""
-    if any(not isinstance(check, dict) for check in checks):
+    if any(
+        not isinstance(check, dict)
+        or not isinstance(check.get("status") or "", str)
+        or not isinstance(check.get("conclusion") or "", str)
+        for check in checks
+    ):
         # A malformed rollup entry is not "no check for that job" -- the
         # dict-only filtering below would otherwise silently drop it and let
         # an empty remaining rollup read as a false "success" instead of
-        # unresolved CI (DEV-FIX-1992273A4B060926).
+        # unresolved CI (DEV-FIX-1992273A4B060926). The same applies when the
+        # entry is a dict but `status`/`conclusion` is some other JSON type
+        # (e.g. an object): `str(check.get("conclusion") or "")` would stringify
+        # it into a non-empty, non-matching value that reads as a completed,
+        # non-failing check instead of an unresolved one.
         return "running", ""
     details_url = ""
     failures: dict[int | None, str] = {}
@@ -1233,11 +1285,11 @@ def candidate_pr_for_task(
     task_pr = bound_task_pr(task, branch, candidate_sha)
     if task_pr:
         entry["review_pr"] = task_pr
-        return int(task_pr["number"])
+        return task_pr["number"]
 
     review_pr = entry.get("review_pr")
     if cached_pr_matches_candidate(review_pr, branch, candidate_sha):
-        return int(review_pr["number"])
+        return _coerce_pr_number(review_pr["number"])
     if review_pr:
         # A task can be re-handed-off with a new candidate. Never let the
         # previous PR's head invalidate the replacement candidate.
@@ -1246,16 +1298,21 @@ def candidate_pr_for_task(
     if not branch or branch == "not_applicable":
         return None
     found = find_existing_pr(repo, branch, default_branch(config))
-    if not found or not found.get("number") or str(found.get("headRefOid") or "") != candidate_sha:
+    if not found or str(found.get("headRefOid") or "") != candidate_sha:
+        return None
+    number = _coerce_pr_number(found.get("number"))
+    if number is None:
+        # find_existing_pr already validates this, but never cache or trust
+        # a number that somehow still fails to coerce.
         return None
     entry["review_pr"] = {
-        "number": found["number"],
+        "number": number,
         "url": found.get("url"),
         "branch": branch,
         "head_sha": candidate_sha,
         "state": "open",
     }
-    return int(found["number"])
+    return number
 
 
 def _has_active_worker(runtime_state: dict[str, Any], task_id: str) -> bool:
@@ -1973,6 +2030,21 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
     return changed
 
 
+def _review_entry_is_well_formed(review: Any) -> bool:
+    """A review entry this module can safely act on or safely ignore.
+
+    `id` is required: it is both the de-duplication key and, when missing,
+    the only thing standing between a dropped CHANGES_REQUESTED review and
+    treating the round as clean. `user`, when present, must be a dict so
+    `.get("login")` below cannot raise AttributeError on a malformed entry
+    (DEV-FIX-1992273A4B060926).
+    """
+    if not isinstance(review, dict) or review.get("id") is None:
+        return False
+    user = review.get("user")
+    return user is None or isinstance(user, dict)
+
+
 def poll_pr_reviews(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2012,12 +2084,19 @@ def poll_pr_reviews(
                 },
             )
             continue
-        if not isinstance(reviews, list) or any(not isinstance(review, dict) for review in reviews):
+        if not isinstance(reviews, list) or any(not _review_entry_is_well_formed(review) for review in reviews):
             # `gh` exited 0 but returned a shape that is not a valid reviews
             # list (e.g. `null`/`{}`, or a list with a malformed entry). This
             # is not "no reviews yet" -- it is an unverified read that must
             # not let the next stage trust this round's cached board fields
-            # (DEV-FIX-1992273A4B060926).
+            # (DEV-FIX-1992273A4B060926). A review missing `id` was
+            # previously just skipped below with the read otherwise treated
+            # as clean -- a CHANGES_REQUESTED review silently dropped for a
+            # bad `id` let auto-merge see no objection this round. A `user`
+            # that isn't a dict used to raise AttributeError on
+            # `.get("login")` below, which isn't a GitHubBusError: it
+            # escaped this function's per-candidate isolation and skipped
+            # every later task's review poll in the same round, too.
             if unverified_candidates is not None:
                 unverified_candidates.add(str(task.get("id")))
             write_activity_log(
@@ -2120,6 +2199,15 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
         details = f"Waiting for: {blocker.get('waiting_for')}" if blocker else (task.get("waiting_for") or "-")
         try:
             changed = upsert_ops_issue(config, bus_state, repo, task, reason, details) or changed
+        except GitHubBusOffline:
+            # Same reasoning as the candidate PR sync loop above: a global
+            # outage surfaced while syncing one blocked task's ops issue is
+            # not that task's problem to isolate. `GitHubBusOffline` is a
+            # `GitHubBusError` subclass, so without this the parent-class
+            # catch below swallowed it as an ordinary per-task failure and
+            # let every other blocked/candidate task in the round proceed as
+            # if GitHub were reachable (DEV-FIX-1992273A4B060926).
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
