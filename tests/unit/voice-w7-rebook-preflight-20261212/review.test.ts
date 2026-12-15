@@ -2322,6 +2322,10 @@ async function armedTaxiReplacement(drift?: string, lock?: number) {
     timing.pickup_at = new Date(Date.now() + 301000).toISOString();
   if (drift === "expiry")
     policy(true, new Date(Date.now() + 1000).toISOString());
+  if (drift === "offer")
+    bundle.assignment.acceptanceDeadline = new Date(
+      Date.now() + 1000,
+    ).toISOString();
   const invalidate = () => {
     if (drift === "disable") policy(false);
     else vi.advanceTimersByTime(2000);
@@ -2427,6 +2431,18 @@ describe("Codex review of 29162cf4c", () => {
     );
   });
 
+  it("keeps the original if its dispatch offer expires during the final read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { writer, cancel } = await armedTaxiReplacement("offer", 2);
+      expect((await cancel()).outcome).toBe("rejected");
+      expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
+      expect(writer.releaseDispatchResourceReservations).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     "timing and bags",
     "bags only",
@@ -2442,6 +2458,8 @@ describe("Codex review of 29162cf4c", () => {
     "registration drift",
     "canonical license",
     "stale task",
+    "inactive job",
+    "missing deadline",
     "enroute pickup",
     "arrived_pickup",
     "on_trip",
@@ -2475,7 +2493,13 @@ describe("Codex review of 29162cf4c", () => {
           row.supportedProducts = ["taxi_realtime", "taxi_reservation"];
         if (row.licenseType === "taxi") row.luggageCapacity = count;
       });
-    capacity(mode === "fits three" || mode === "stale task" || late ? 3 : 2);
+    capacity(
+      ["fits three", "stale task", "inactive job", "missing deadline"].includes(
+        mode,
+      ) || late
+        ? 3
+        : 2,
+    );
     if (mode === "canonical license" || mode === "stale registry") {
       Object.assign(h.vehicleEligibility, {
         regulatoryRegistryService: {
@@ -2488,6 +2512,9 @@ describe("Codex review of 29162cf4c", () => {
       }
     }
     if (mode === "stale task") bundle.task.status = "cancelled";
+    if (mode === "inactive job") bundle.dispatchJob.status = "failed";
+    if (mode === "missing deadline")
+      bundle.assignment.acceptanceDeadline = null;
     if (mode === "accepted" || mode === "enroute pickup") {
       bundle.assignment.status = "accepted";
       bundle.task.status = mode === "accepted" ? "accepted" : "enroute_pickup";
@@ -2649,6 +2676,37 @@ describe("Codex review of 29162cf4c", () => {
       }
     },
   );
+
+  it("refuses corrections when the original grant expires waiting for the order lock", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const h = fixture();
+      const { oldRef } = await h.pair();
+      const grants = await h.repo.listActiveIdentityGrants(
+        h.session.voiceSessionId,
+        "booking_access",
+      );
+      grants[0]!.expiresAt = new Date(Date.now() + 1000).toISOString();
+      vi.spyOn(h.repo, "listActiveIdentityGrants").mockResolvedValue(grants);
+      const orders = h.domain.ownedMobilityRepository;
+      const read = orders.findOrderForUpdate;
+      vi.spyOn(orders, "findOrderForUpdate").mockImplementation(async () => {
+        vi.advanceTimersByTime(2000);
+        return read();
+      });
+      const result = await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        task_ref: h.proposals.get(oldRef)!.taskRef,
+        changes: { luggage_count: 4 },
+      });
+      expect(result.outcome).toBe("rejected");
+      expect(
+        h.events.filter((e) => e.eventType === "booking_replacement_requested"),
+      ).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each(["receipt", "order", "grant", "lease"])(
     "rechecks %s inside the append transaction",
