@@ -98,9 +98,17 @@ export function fixture({ withMatrix = true } = {}) {
   const slots = new Map<string, Record<string, unknown>>();
   const commands: unknown[][] = [];
   const faults = { createReceipt: false };
+  const registration = {
+    licenseType: "taxi" as string | null,
+    licenseClass: "taxi",
+  };
   let savedOrder: typeof order;
   const query = async (sql: string, v: unknown[] = []) => {
     const rows = (...rows: unknown[]) => ({ rows });
+    if (sql.includes("FROM reg.phase1_registry_vehicles"))
+      return rows({ license_type: registration.licenseType });
+    if (sql.includes("FROM reg.vehicles"))
+      return rows({ license_class: registration.licenseClass });
     if (sql.includes("INSERT INTO voice.application_event")) {
       return rows({
         application_event_id: randomUUID(),
@@ -624,6 +632,7 @@ export function fixture({ withMatrix = true } = {}) {
     intents,
     commands,
     faults,
+    registration,
     enqueue,
     repo,
     slots,

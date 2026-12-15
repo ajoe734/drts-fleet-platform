@@ -1757,6 +1757,7 @@ function cancellationWriter(
         assignment: null,
         task: null,
         dispatchJobs: [],
+        assignmentVersion: 1,
         ...assignmentBundle,
       };
     }),
@@ -2437,6 +2438,10 @@ describe("Codex review of 29162cf4c", () => {
     "reassigned",
     "version",
     "unknown vehicle",
+    "stale registry",
+    "registration drift",
+    "canonical license",
+    "stale task",
     "during lock",
   ])("actual dispatched vehicle %s", async (mode) => {
     const { h, bundle, timing } = await dispatchedVoiceTaxi(
@@ -2445,19 +2450,36 @@ describe("Codex review of 29162cf4c", () => {
     const fits = [
       "fits two",
       "fits three",
+      "canonical license",
       "unassigned",
       "timing only",
     ].includes(mode);
-    const late = ["reduced", "reassigned", "version", "during lock"].includes(
-      mode,
-    );
+    const late = [
+      "reduced",
+      "reassigned",
+      "version",
+      "registration drift",
+      "during lock",
+    ].includes(mode);
     const capacity = (count: number) =>
       h.updateMatrix((row) => {
         if (row.licenseType === "multi_purpose_taxi")
           row.supportedProducts = ["taxi_realtime", "taxi_reservation"];
         if (row.licenseType === "taxi") row.luggageCapacity = count;
       });
-    capacity(mode === "fits three" || late ? 3 : 2);
+    capacity(mode === "fits three" || mode === "stale task" || late ? 3 : 2);
+    if (mode === "canonical license" || mode === "stale registry") {
+      Object.assign(h.vehicleEligibility, {
+        regulatoryRegistryService: {
+          getVehicleLicenseType: () => "multi_purpose_taxi",
+        },
+      });
+      if (mode === "canonical license") {
+        h.registration.licenseType = null;
+        h.registration.licenseClass = "multi_taxi";
+      }
+    }
+    if (mode === "stale task") bundle.task.status = "cancelled";
     if (mode === "unknown vehicle")
       Object.assign(h.vehicleEligibility, {
         regulatoryRegistryService: { getVehicleLicenseType: () => null },
@@ -2488,6 +2510,8 @@ describe("Codex review of 29162cf4c", () => {
       await h.arm(ref, ["utt_call-session_2"]);
       if (mode === "reduced") capacity(2);
       if (mode === "reassigned") assigned.assignmentVersion++;
+      if (mode === "registration drift")
+        h.registration.licenseType = "multi_purpose_taxi";
       if (mode === "version")
         h.updateMatrix((row) => {
           if (row.licenseType === "taxi") row.seatCount++;
@@ -2592,4 +2616,79 @@ describe("Codex review of 29162cf4c", () => {
       }
     },
   );
+
+  it.each(["receipt", "order", "grant", "lease"])(
+    "rechecks %s inside the append transaction",
+    async (mode) => {
+      const h = fixture();
+      const { oldRef } = await h.pair();
+      const proposal = h.proposals.get(oldRef)!;
+      const append = h.repo.appendApplicationEvent.bind(h.repo);
+      vi.spyOn(h.repo, "appendApplicationEvent").mockImplementationOnce(
+        async (...args) => {
+          if (mode === "receipt") {
+            Object.assign(h.intents.get(proposal.intentId)!, {
+              status: "committed",
+              boundOrderId: "original",
+            });
+            expect(proposal.status).toBe("prepared");
+          }
+          if (mode === "order") h.order.aggregateVersion++;
+          if (mode === "grant") h.access.active = false;
+          if (mode === "lease") h.session.leaseEpoch++;
+          return append(...args);
+        },
+      );
+      const result = await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        task_ref: proposal.taskRef,
+        changes: { luggage_count: 4 },
+      });
+      expect(result.outcome).toBe("rejected");
+      expect(
+        h.events.filter((e) => e.eventType === "booking_replacement_requested"),
+      ).toHaveLength(1);
+      if (mode === "receipt")
+        expect((await h.preview(proposal.taskRef)).outcome).toBe("rejected");
+      expect(h.cancel).not.toHaveBeenCalled();
+    },
+  );
+
+  it("offers both steps when another class fits both products but the actual dispatch cannot carry the new load", async () => {
+    const { h, bundle, timing, preview, insertVoiceOrder } =
+      await dispatchedVoiceTaxi();
+    h.updateMatrix((row) => {
+      if (row.licenseType === "multi_purpose_taxi")
+        row.supportedProducts = ["taxi_realtime", "taxi_reservation"];
+    });
+    const writer = cancellationWriter(h, async () => {}, {
+      assignment: bundle.assignment,
+      task: bundle.task,
+      dispatchJobs: [bundle.dispatchJob],
+    });
+    const change = await gatewayChange(h, { timing, luggage_count: 3 });
+    expect(change.data.requires_rebooking).toBe(true);
+    const task = change.data.task_ref;
+    const next = await preview(task);
+    expect(next.outcome).toBe("ok");
+    const old = await h.cancellation(task, h.order.orderId);
+    const oldRef = String(old.data.proposal_ref);
+    const newRef = String(next.data.proposal_ref);
+    expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
+    await h.arm(oldRef, ["utt_call-session_2"]);
+    expect(
+      (await gatewayConfirm(h, oldRef, ["utt_call-session_3"])).data.status,
+    ).toBe("cancelled");
+    expect(writer.releaseDispatchResourceReservations).toHaveBeenCalledOnce();
+    expect(insertVoiceOrder).toHaveBeenCalledOnce();
+    await h.arm(newRef, ["utt_call-session_3"]);
+    expect(
+      (await gatewayConfirm(h, newRef, ["utt_call-session_4"])).data
+        .receipt_status,
+    ).toBe("succeeded");
+    expect(insertVoiceOrder.mock.calls[1]![1]).toMatchObject({
+      serviceProductCode: "taxi_reservation",
+      luggageCount: 3,
+    });
+  });
 });
