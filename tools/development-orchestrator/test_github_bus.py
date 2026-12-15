@@ -5919,6 +5919,124 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         self.assertTrue(recovered)
         self.assertEqual(recovery_url, genuine_url)
 
+    def test_same_run_draft_and_genuine_checks_still_surface_the_genuine_failure(self):
+        """DEV-FIX-1992273A4B060926 F1a (round 18): a single run id reports
+        both the draft-checkpoint shortcut (SUCCESS) and a genuine
+        `ci-integ` check (FAILURE) -- contradictory data a real workflow
+        run can never produce, but it must still never resolve as a false
+        success. Excluding a check only by whether its run id was *ever*
+        seen on any draft-named check let this genuine, same-run failure
+        get silently skipped alongside the draft row it happened to share
+        a run id with."""
+        failing_url = "https://github.com/example/repo/actions/runs/1/job/11"
+        draft = self.check(1, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)")
+        genuine = self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)",
+                              detailsUrl=failing_url)
+        for order in ((draft, genuine), (genuine, draft)):
+            with self.subTest(order=[c["name"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1, conclusion="failure")],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", failing_url))
+
+    def test_stale_draft_checkpoint_with_no_details_url_does_not_veto_a_newer_genuine_success(self):
+        """DEV-FIX-1992273A4B060926 F1b (round 18): a stale
+        draft-checkpoint run was CANCELLED with an empty `detailsUrl` --
+        so its own `action_run_id` cannot be parsed and it can never
+        appear in a run-id-keyed exclusion set. Excluding a draft check
+        only by matching its run id against that set therefore let this
+        unlinked draft leak through untouched and veto a newer, genuine
+        `ci-integ` SUCCESS as an ordinary, unlinked failure. Excluding the
+        check directly by its own name fixes this regardless of rollup
+        order."""
+        draft = self.check(1, "ci-integ (draft checkpoint)", conclusion="CANCELLED",
+                            workflowName="CI (integration trunk)", detailsUrl="")
+        genuine = self.check(2, "ci-integ", workflowName="CI (integration trunk)")
+        for order in ((draft, genuine), (genuine, draft)):
+            with self.subTest(order=[c["name"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [
+                        self.run_record(1, conclusion="cancelled"),
+                        self.run_record(2),
+                    ],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("success", genuine["detailsUrl"]))
+
+    def test_two_successful_jobs_on_one_run_resolve_the_same_url_regardless_of_rollup_order(self):
+        """DEV-FIX-1992273A4B060926 F1c (round 18): once a retry's rerun
+        (run 3) reports two successful jobs sharing the same run id -- a
+        per-job `candidate` check alongside the genuine aggregate
+        `ci-integ` check -- picking a URL by raw rollup order (an accident
+        of GitHub's own JSON ordering, not evidence) let two
+        otherwise-identical observations that only swap the two jobs'
+        order resolve to two different `ci_run_url` values, which made the
+        board's reconciliation treat the merely-reordered read as new
+        evidence and write again."""
+        ci_integ_url = self.check(3, "ci-integ")["detailsUrl"]
+        candidate_job = self.check(3, "candidate", workflowName="CI (integration trunk)",
+                                    detailsUrl="https://github.com/example/repo/actions/runs/3/job/29")
+        ci_integ_job = self.check(3, "ci-integ", workflowName="CI (integration trunk)")
+        fixed = [
+            self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)"),
+            self.check(2, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+        ]
+        workflow_runs = [
+            self.run_record(1, conclusion="failure"),
+            self.run_record(2),
+            self.run_record(3),
+        ]
+        for order in ((candidate_job, ci_integ_job), (ci_integ_job, candidate_job)):
+            with self.subTest(order=[c["name"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": fixed + list(order),
+                    "workflowRuns": workflow_runs,
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("success", ci_integ_url))
+
+    def test_candidate_ci_recovery_observation_succeeded_picks_the_same_url_as_candidate_ci_status(self):
+        """DEV-FIX-1992273A4B060926 F1c (round 18): the ordinary
+        reconciliation path (`candidate_ci_status`) and the CI-recovery
+        path (`candidate_ci_recovery_observation_succeeded`) must resolve
+        the exact same evidence for the exact same observation. Before
+        this fix the two paths disagreed on which of two successful jobs
+        sharing one run id to prefer (first-in-rollup-order vs
+        last-in-rollup-order), so a retry's recovery transaction and the
+        very next, unrelated reconciliation pass over the identical
+        observation wrote two different `ci_run_url` values for the same
+        candidate generation -- a duplicate `candidate_reconciled`
+        transaction with nothing new to report."""
+        ci_integ_url = self.check(3, "ci-integ")["detailsUrl"]
+        candidate_job = self.check(3, "candidate", workflowName="CI (integration trunk)",
+                                    detailsUrl="https://github.com/example/repo/actions/runs/3/job/29")
+        ci_integ_job = self.check(3, "ci-integ", workflowName="CI (integration trunk)")
+        fixed = [
+            self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)"),
+            self.check(2, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+        ]
+        workflow_runs = [
+            self.run_record(1, conclusion="failure"),
+            self.run_record(2),
+            self.run_record(3),
+        ]
+        for order in ((candidate_job, ci_integ_job), (ci_integ_job, candidate_job)):
+            with self.subTest(order=[c["name"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": fixed + list(order),
+                    "workflowRuns": workflow_runs,
+                }
+                status_url = github_bus.candidate_ci_status(observation)[1]
+                recovered, recovery_url = github_bus.candidate_ci_recovery_observation_succeeded(
+                    observation, failed_run_id=1)
+                self.assertTrue(recovered)
+                self.assertEqual(recovery_url, ci_integ_url)
+                self.assertEqual(status_url, recovery_url)
+
 if __name__ == "__main__":
     unittest.main()
 

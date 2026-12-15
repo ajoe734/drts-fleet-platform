@@ -1293,6 +1293,57 @@ DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
 FULL_CI_CHECK_NAME = "ci-integ"
 
 
+def _is_draft_checkpoint_check(check: Any) -> bool:
+    return isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+
+
+def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
+    """Run ids that reported only the draft-checkpoint shortcut for ci-integ,
+    never a genuine ci-integ check.
+
+    Matching a draft-checkpoint check by run id alone let a draft check whose
+    own `detailsUrl` is empty or otherwise unparsable -- and therefore has no
+    run id of its own (`action_run_id` returns None) -- escape every
+    run-id-keyed exclusion entirely, letting that unlinked stale draft veto a
+    newer genuine success as an ordinary, unlinked failure
+    (DEV-FIX-1992273A4B060926 F1b). Callers must also exclude a check
+    directly by `_is_draft_checkpoint_check`; this run-id set only widens
+    that exclusion to a run's *other*, non-draft-named rows, and only once
+    the run has no genuine ci-integ check to contradict it -- a run id
+    reporting both a draft-checkpoint check and a genuine ci-integ check is
+    contradictory data, not a pure draft-checkpoint run, and excluding it
+    wholesale previously let a genuine same-run failure check get silently
+    skipped alongside the draft row it happened to share a run id with
+    (DEV-FIX-1992273A4B060926 F1a).
+    """
+    draft_ids = {
+        action_run_id(check) for check in checks if _is_draft_checkpoint_check(check)
+    } - {None}
+    genuine_ids = {
+        action_run_id(check) for check in checks
+        if isinstance(check, dict) and check.get("name") == FULL_CI_CHECK_NAME
+    } - {None}
+    return draft_ids - genuine_ids
+
+
+def _ci_evidence_sort_key(check: dict[str, Any]) -> tuple[bool, str, int]:
+    """Order candidate evidence so the genuine ci-integ aggregate check always
+    wins ties over any other job name sharing its workflow run.
+
+    Picking a URL by raw rollup order -- an accident of GitHub's own JSON
+    ordering, not evidence -- previously let two otherwise-identical
+    observations of the same two-successful-job run (e.g. an aggregate
+    `ci-integ` check plus a per-job `candidate` check) resolve to two
+    different URLs. Worse, the ordinary reconciliation path (first entry
+    wins) and the CI-recovery path (last entry wins) disagreed with each
+    other on the exact same observation, so a single retry's recovery
+    transaction and the very next, unrelated reconciliation pass over the
+    identical data wrote two different `ci_run_url` values for the same
+    candidate generation (DEV-FIX-1992273A4B060926 F1c).
+    """
+    return (check.get("name") != FULL_CI_CHECK_NAME, str(check.get("name") or ""), action_run_id(check) or 0)
+
+
 def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
     """Return True when a provenance-matched workflow run has no final conclusion yet."""
     if not isinstance(run, dict):
@@ -1383,17 +1434,21 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     # `details_url or check_url` on pure rollup-ordering made the reported
     # ci_run_url flip between the draft and the genuine job across
     # otherwise-identical observations of the same head
-    # (DEV-FIX-1992273A4B060926 F1).
-    draft_run_ids = {
-        action_run_id(check) for check in checks
-        if isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
-    } - {None}
+    # (DEV-FIX-1992273A4B060926 F1). See `_draft_checkpoint_run_ids` for why
+    # exclusion is keyed on the check's own name first, and only widened to
+    # its run id when that run id has no genuine ci-integ check of its own
+    # (F1a, F1b).
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
     runs_by_id = {
         run["id"]: run
         for run in workflow_runs
         if isinstance(run, dict) and isinstance(run.get("id"), int)
     }
-    for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
+    for check in sorted(
+        latest_check_runs(checks, separate_runs=bool(workflow_runs)), key=_ci_evidence_sort_key,
+    ):
+        if _is_draft_checkpoint_check(check):
+            continue
         run_id = action_run_id(check)
         if run_id in draft_run_ids:
             continue
@@ -1462,11 +1517,16 @@ def candidate_ci_recovery_observation_succeeded(
     # more than for `candidate_ci_status` -- it must not stand in for the
     # genuine full-CI job this recovery is verifying, nor block recovery
     # by itself being incomplete/non-success (DEV-FIX-1992273A4B060926 F1).
-    draft_run_ids = {
-        action_run_id(check) for check in checks
-        if isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
-    } - {None}
-    checks = [check for check in checks if action_run_id(check) not in draft_run_ids]
+    # Excluded the same way as `candidate_ci_status`: by the check's own
+    # name first (a draft check's own `detailsUrl` may be empty and
+    # therefore have no run id to match on, F1b), widened to its run id
+    # only once that run id has no genuine ci-integ check to contradict it
+    # (F1a).
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    checks = [
+        check for check in checks
+        if not _is_draft_checkpoint_check(check) and action_run_id(check) not in draft_run_ids
+    ]
     workflow_runs = [run for run in workflow_runs if run.get("id") not in draft_run_ids]
     if not workflow_runs:
         return False, ""
@@ -1484,7 +1544,16 @@ def candidate_ci_recovery_observation_succeeded(
             return False, ""
         failed_context = _workflow_context(failed)
     successful_jobs: dict[int, str] = {}
-    for row in latest_check_runs(checks, separate_runs=True):
+    # Sorted the same way as `candidate_ci_status` so both paths pick the
+    # same job's URL when a run reports more than one successful check
+    # (e.g. a per-job `candidate` check alongside the aggregate `ci-integ`
+    # check) -- previously this loop's plain dict assignment kept whichever
+    # row happened to be last in rollup order while `candidate_ci_status`
+    # kept the first, so a retry's recovery transaction and the very next
+    # ordinary reconciliation pass over the identical observation recorded
+    # two different `ci_run_url` values for the same candidate generation
+    # (DEV-FIX-1992273A4B060926 F1c).
+    for row in sorted(latest_check_runs(checks, separate_runs=True), key=_ci_evidence_sort_key):
         conclusion = str(row.get("conclusion") or "").upper()
         if (
             str(row.get("status") or "").upper() != "COMPLETED"
@@ -1493,7 +1562,7 @@ def candidate_ci_recovery_observation_succeeded(
             return False, ""
         run_id = action_run_id(row)
         if conclusion == "SUCCESS" and run_id is not None:
-            successful_jobs[run_id] = row["detailsUrl"]
+            successful_jobs.setdefault(run_id, row["detailsUrl"])
     recovery_url = ""
     for run in workflow_runs:
         job_url = successful_jobs.get(run["id"])
