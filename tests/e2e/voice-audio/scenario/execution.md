@@ -2,6 +2,42 @@
 
 `VOICE-E2E-SCENARIO-001-DEV-2` 以 `origin/dev` 的 `610d5af78d638c78b8a8c5f5c56624a199d32911` 為基準。[時間線](./timeline.mjs) 和 `35df13f3c9291f1d93fbaf20f91bf37b23a61768` 相同。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、受控 hosted 通話與交接驗收。本卡只處理行程內的案例步驟。
 
+## 原卡接回位置
+
+依[音訊架構 §5–6](../../../../docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md)及[執行計畫](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)，由 COMPOSE 在選定單案及通話識別後呼叫 [`executeCase`](./execution.mjs)。原卡依正式 UA 契約把通話事件、即時 assistant 播音和 caller WAV 接到下列參數。這是行程內的介面，尚未凍結 UA 線路格式。
+
+```js
+import { executeCase } from "./execution.mjs";
+import { indexPlaybackAssets } from "./timeline.mjs";
+
+const result = await executeCase({
+  caseId,
+  playbackIndex: indexPlaybackAssets(playbackAssets),
+  callIdHash,
+  source,
+  clock,
+  timeoutMs,
+  signal,
+  send,
+});
+```
+
+1. `playbackAssets` 來自 [`validateCorpus`](../../../fixtures/voice-audio-e2e/validate.mjs)。只用單一分區。`compileCase` 的任何缺口都會讓整案在訂閱前停止，包含後續輪次缺件。執行端只取編譯後的步驟與媒體，不取 `expected_tools`、業務預期、腳本或評分標籤。
+2. `clock.now()` 與所有時間欄位共用單調、非負安全整數毫秒。`clock.at(absoluteMs, wake)` 註冊一次到期回呼並回傳取消函式。即使來源靜默也必須在到期時喚醒，不可提早觸發。每項等待有獨立的正整數 `timeoutMs`，遇提案或租約取較早的期限。回呼、發指令前都查時間。等於期限已逾時，重複回呼不延長等待。
+3. `source.subscribe({ event, playback, end, error })` 同步訂閱並回傳解除函式。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
+4. 每次實際播音狀態或分支改變，來源呼叫 `playback()`。執行器同步讀 `source.currentPlayback(callIdHash)` 的當下快照。沒有可用觀測時回傳 `null`。快照帶 `callIdHash`、`atMs`、正整數 `playbackGeneration`、唯一 `playbackIdHash`、`phase` 和 `turnId`。由原卡根據聽到的回覆選擇 `turnId` 並留存音訊與判讀理由。一般輪次含開場都等 `completed`。若該分支不是當前輪次就停在 `unavailable_branch`。無已核實的開場或回覆時不得自行播放。取消的 `cancelled`、已用過的播放識別及舊世代不可再釋放輪次。
+5. `send(command)` 是同步接收端，負責接收一次 `play`，失敗時拋錯。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
+6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
+
+| 案例步驟               | 必要觀測與停止條件                                                                                                                                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 完整回讀、更正、追問   | `proposal_presented` 必須有世代。直接回覆的快照要符合 `proposalIdHash`、`proposalVersion`、`playbackIdHash` 和世代。追問後的新播音仍受原提案、世代與期限約束。已決定或被取代的提案不可繼續。一般澄清用快照的 `eventRef` 對齊問題。    |
+| C04、R05 插話          | 只在 `playing` 且實測 `atMs > startedAtMs` 時交出。C04 按 `evt_c04_rb_start` 及明訂的 1150 ms 位置比對，不能等完整回讀。R05 沒有指定偏移，需先觀察 `tool_call_completed` 及 `operationIdHash`，插話後等同操作的 `receipt_committed`。 |
+| H08 交接               | `handoff_requested` 綁定 attempt 和租約期限。`handoff_connected` 僅表示接聽。由正式 reducer 核對同 attempt 的 `handoff_media_ack`、席位通道、lease、owner、順序與時限。無人接聽到期為 `no_answer`。有效 ACK 後仍缺雙向互聽證據。      |
+| 未有正式觀測對應的步驟 | `unsupported_event_ref` 列出步號與參照，例如 H08 的 `evt_h08_two_way`。不推測探測、故障、人工或稽核結果。                                                                                                                             |
+
+回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外會使 Promise 拒絕，呼叫端應保留失敗。
+
 ## 接線前的三個反例
 
 基準只有編譯器及 reducer，尚無播放端。下列離線 probe 在儲存庫根目錄重跑，Node.js 22.23.2 退出 0。它用通話觀測替身檢查正式函式，沒有播放音檔。
@@ -28,3 +64,159 @@ const accepts = batch => batch.outcomes.filter(x=>x.accepted).length;
 console.log("replay",[done,done].map(x=>accepts(runTimeline([x],wait))).reduce((a,b)=>a+b),accepts(runTimeline([done,done],wait)));
 JS
 ```
+
+## 驗收與重跑
+
+[執行測試](./execution.test.mjs)及程式的錨點為 `74323f71b788153e735498d3c8cb5666ff96937c`。最終候選 SHA 與 PR 記在本卡 handoff。單測以可推進的時鐘、來源和接收端取代外圍設備。C03、C04、C10、H08 等缺音檔的流程測試只供應識別用的測試素材，不產生音訊或業務證據。R05 使用真實 manifest 的語音雜湊，測試來源只提供外部觀測樣本，未補最終收據。
+
+| 驗收或發現               | 原始依據及舊版結果                                                  | 本版檢查與限制                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 編譯及評分隔離           | [`compileCase`](./timeline.mjs) 只交出步驟與素材。基準無執行端。    | `instructions` 消費原計畫。`timeline.test.mjs` 的 rewriting expected_tools 和本版 all 86 核對評分隔離、原輸入不變及缺件。                                  |
+| 回讀前播放、重複回呼     | 前述 probe 顯示缺事件仍可取到輪次，舊快照可接受兩次。               | no choice、duplicate and reentrant 使用同一份 reducer 狀態，跨通話、錯代、錯版本或回讀未完成均不播。有效更正後換版只出一段新語音。                         |
+| 等值 ACK、撤回及無人接聽 | 基準拒絕期限等值 ACK，未推進時間前仍在等。                          | takeover、ACK exactly、withdrawal 及 no answer 驗證 99 ms 接通、100 ms 到期、錯綁定、掛斷與來源沉默。實席及雙向音訊待原卡。                                |
+| 插話遇舊快照             | `2794ff3aa` 收到已播放完畢的舊段又當成播放中，錯報 steps_complete。 | `7077c6e70` 起，finished or superseded 檢查已結束及舊世代均無指令。C04 與 R05 另有有效播放路徑。                                                           |
+| 追問後提案到期           | `7077c6e70` 在 C10 的 100 ms 還發第二段。                           | `9c5d4a8ee` 起，C10 follow-up 在 99 ms 可交出第二段，100 ms 只保留第一段。另測讀快照中途到期。                                                             |
+| 延遲掛斷與靜默取消       | `9c5d4a8ee` 在時間倒序的 BYE 後仍播放一次，45 ms 取消卻記為 6 ms。  | `74323f71b` 的 delayed BYE、actual stop time 檢查拒絕後停播及取消時刻。另測訂閱前、等候中及接收端內取消、同步關閉、例外與遲到回呼。                        |
+| 逐案結果、獨審與 CI      | 86 案真實輸入見下表。                                               | 本機僅計 D1 元件。Claude 獨審、GitHub bus 的同 SHA CI 和合併證據待流程收錄。未執行 UA、PBX、provider、DB、瀏覽器或 hosted 通話，未新增 D2 或真人驗收結果。 |
+
+從儲存庫根目錄用 Bash、Node.js 22.23.2 重跑。執行介面 22/22，含相依模組 274/274，失敗、取消、略過與 todo 均為 0。以下檢查退出 0。
+
+```sh
+timeout 15s node --check tests/e2e/voice-audio/scenario/execution.mjs
+timeout 15s node --check tests/e2e/voice-audio/scenario/execution.test.mjs
+timeout 30s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/execution.test.mjs
+timeout 90s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs
+timeout 60s node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario
+git diff --check origin/dev...HEAD
+timeout 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+```
+
+以下只在該 Node 行程用 `git show` 載入舊錨點的執行模組，沿用本版的測試和不曾更改的 timeline。三次各跑 4 項，分別失敗 4、3、2 項，各退出 1。本版同四項皆通過。
+
+```sh
+for version in 2794ff3aa8a70622e22f70b271787bbe9b341206 7077c6e70ee0d13eb7cbab517223f67c31b4cf3f 9c5d4a8eec20c1cdab05d0d04dc400f32c40b66e; do
+  VERSION="$version" timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec --test-name-pattern='finished or superseded|C10 follow-up|delayed BYE|actual stop time' tests/e2e/voice-audio/scenario/execution.test.mjs
+  echo "$version exit $?"
+done
+```
+
+## 86 案實際素材及空觀測執行結果
+
+[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有兩輪語音與一份噪音。60 案缺 107 段語音，包含 L01 其餘兩輪。其餘 26 案含 25 案純事件及 R05。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
+
+```sh
+timeout 30s node --input-type=module <<'JS'
+import {readFileSync} from "node:fs";
+import {validateCorpus} from "./tests/fixtures/voice-audio-e2e/validate.mjs";
+import {compileAllCases,createMonotonicClock,indexPlaybackAssets} from "./tests/e2e/voice-audio/scenario/timeline.mjs";
+import {executeCase} from "./tests/e2e/voice-audio/scenario/execution.mjs";
+const assetRoot = new URL("./tests/fixtures/voice-audio-e2e/",import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("manifest.json",assetRoot)));
+const {playbackAssets} = await validateCorpus(manifest,{assetRoot});
+const playbackIndex = indexPlaybackAssets(playbackAssets);
+for (const {case_id:caseId,steps,media_plan} of compileAllCases(playbackIndex)) {
+  const clock = createMonotonicClock();
+  clock.at = (atMs,wake) => {
+    let armed = true;
+    queueMicrotask(() => { if (armed) { clock.advance(atMs-clock.now()); wake(); } });
+    return () => { armed = false; };
+  };
+  const source = {subscribe({end}) { end(); return () => {}; }};
+  const result = await executeCase({caseId, playbackIndex, callIdHash:"offline", clock, timeoutMs:100, source,
+    send() { throw new Error("unexpected playback"); }});
+  const missing = result.gaps.map(g=>g.turn_id).filter(Boolean);
+  console.log("|",caseId,"|",steps.length,"|",media_plan.map(m=>m.turn_id).join(", ")||"—","|",
+    missing.join(", ")||"—","|",result.reason,"|",result.commands.length,"|");
+}
+JS
+```
+
+| 案號   | 步數 | 已有語音   | 缺少語音                                       | 停止原因         | 指令數 |
+| ------ | ---: | ---------- | ---------------------------------------------- | ---------------- | -----: |
+| VA-L01 |    4 | utt_l01_01 | utt_l01_02, utt_l01_03                         | missing_material |      0 |
+| VA-L02 |    3 | —          | utt_l02_01, utt_l02_02, utt_l02_03             | missing_material |      0 |
+| VA-L03 |    3 | —          | utt_l03_01, utt_l03_02                         | missing_material |      0 |
+| VA-L04 |    5 | —          | utt_l04_01, utt_l04_02, utt_l04_03             | missing_material |      0 |
+| VA-L05 |    4 | —          | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | missing_material |      0 |
+| VA-L06 |    3 | —          | utt_l06_01, utt_l06_02                         | missing_material |      0 |
+| VA-L07 |    1 | —          | utt_l07_01                                     | missing_material |      0 |
+| VA-L08 |    3 | —          | utt_l08_01, utt_l08_02                         | missing_material |      0 |
+| VA-L09 |    3 | —          | utt_l09_01, utt_l09_02, utt_l09_03             | missing_material |      0 |
+| VA-B01 |    3 | —          | utt_b01_01, utt_b01_02                         | missing_material |      0 |
+| VA-B02 |    3 | —          | utt_b02_01, utt_b02_02                         | missing_material |      0 |
+| VA-B03 |    4 | —          | utt_b03_01, utt_b03_02, utt_b03_03             | missing_material |      0 |
+| VA-B04 |    3 | —          | utt_b04_01, utt_b04_02                         | missing_material |      0 |
+| VA-B05 |    3 | —          | utt_b05_01, utt_b05_02, utt_b05_03             | missing_material |      0 |
+| VA-B06 |    2 | —          | utt_b06_01, utt_b06_02                         | missing_material |      0 |
+| VA-B07 |    3 | —          | utt_b07_01, utt_b07_02                         | missing_material |      0 |
+| VA-B08 |    3 | —          | utt_b08_01, utt_b08_02                         | missing_material |      0 |
+| VA-B09 |    3 | —          | utt_b09_01, utt_b09_02                         | missing_material |      0 |
+| VA-B10 |    3 | —          | utt_b10_01, utt_b10_02                         | missing_material |      0 |
+| VA-B11 |    4 | —          | utt_b11_01, utt_b11_02                         | missing_material |      0 |
+| VA-B12 |    1 | —          | utt_b12_01                                     | missing_material |      0 |
+| VA-C01 |    1 | —          | utt_c01_01                                     | missing_material |      0 |
+| VA-C02 |    3 | —          | utt_c02_01, utt_c02_02                         | missing_material |      0 |
+| VA-C03 |    4 | —          | utt_c03_01, utt_c03_02                         | missing_material |      0 |
+| VA-C04 |    2 | —          | utt_c04_01                                     | missing_material |      0 |
+| VA-C05 |    3 | —          | utt_c05_01                                     | missing_material |      0 |
+| VA-C06 |    2 | —          | utt_c06_01, utt_c06_02                         | missing_material |      0 |
+| VA-C07 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-C08 |    2 | —          | utt_c08_01                                     | missing_material |      0 |
+| VA-C09 |    4 | —          | utt_c09_01                                     | missing_material |      0 |
+| VA-C10 |    4 | —          | utt_c10_01, utt_c10_02, utt_c10_03             | missing_material |      0 |
+| VA-C11 |    3 | —          | utt_c11_01, utt_c11_02                         | missing_material |      0 |
+| VA-C12 |    3 | —          | utt_c12_01                                     | missing_material |      0 |
+| VA-H01 |    2 | —          | utt_h01_01, utt_h01_02                         | missing_material |      0 |
+| VA-H02 |    1 | —          | utt_h02_01                                     | missing_material |      0 |
+| VA-H03 |    1 | —          | utt_h03_01                                     | missing_material |      0 |
+| VA-H04 |    2 | —          | utt_h04_01, utt_h04_02                         | missing_material |      0 |
+| VA-H05 |    2 | —          | utt_h05_01                                     | missing_material |      0 |
+| VA-H06 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-H07 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-H08 |    3 | —          | utt_h08_01                                     | missing_material |      0 |
+| VA-H09 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-H10 |    4 | —          | utt_h10_01, utt_h10_02                         | missing_material |      0 |
+| VA-H11 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-H12 |    2 | —          | utt_h12_01                                     | missing_material |      0 |
+| VA-M01 |    1 | —          | utt_m01_01                                     | missing_material |      0 |
+| VA-M02 |    3 | —          | utt_m02_01, utt_m02_02, utt_m02_03             | missing_material |      0 |
+| VA-M03 |    2 | —          | utt_m03_01, utt_m03_02                         | missing_material |      0 |
+| VA-M04 |    2 | —          | utt_m04_01, utt_m04_02                         | missing_material |      0 |
+| VA-M05 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-M06 |    2 | —          | utt_m06_01                                     | missing_material |      0 |
+| VA-M07 |    3 | —          | utt_m07_01, utt_m07_02, utt_m07_03             | missing_material |      0 |
+| VA-M08 |    2 | —          | utt_m08_01, utt_m08_02                         | missing_material |      0 |
+| VA-G01 |    2 | —          | utt_g01_01, utt_g01_02                         | missing_material |      0 |
+| VA-G02 |    3 | —          | utt_g02_01, utt_g02_02                         | missing_material |      0 |
+| VA-G03 |    3 | —          | utt_g03_01                                     | missing_material |      0 |
+| VA-G04 |    2 | —          | utt_g04_01                                     | missing_material |      0 |
+| VA-G05 |    2 | —          | utt_g05_01, utt_g05_02                         | missing_material |      0 |
+| VA-G06 |    2 | —          | utt_g06_01                                     | missing_material |      0 |
+| VA-G07 |    1 | —          | utt_g07_01                                     | missing_material |      0 |
+| VA-G08 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-G09 |    2 | —          | utt_g09_01, utt_g09_02                         | missing_material |      0 |
+| VA-G10 |    1 | —          | utt_g10_01                                     | missing_material |      0 |
+| VA-G11 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R01 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-R02 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-R03 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R04 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R05 |    3 | utt_r05_01 | —                                              | missing_event    |      0 |
+| VA-R06 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R07 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-R08 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R09 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-A01 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A02 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-A03 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-A04 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A05 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-A06 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A07 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A08 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-S01 |    2 | —          | utt_s01_01                                     | missing_material |      0 |
+| VA-S02 |    2 | —          | utt_s02_01, utt_s02_02                         | missing_material |      0 |
+| VA-S03 |    2 | —          | utt_s03_01                                     | missing_material |      0 |
+| VA-S04 |    1 | —          | utt_s04_01                                     | missing_material |      0 |
+| VA-S05 |    3 | —          | —                                              | missing_event    |      0 |
