@@ -21,6 +21,8 @@ import {
 import type {
   DriverCompleteTaskCommand,
   DriverDeviceProvisioningSession,
+  DriverForwardedOrderAcceptCommand,
+  DriverForwardedOrderRejectCommand,
   DriverTaskRecord,
   ForwardedDriverActionResponse,
   UnifiedDriverTaskListResponse,
@@ -1016,9 +1018,18 @@ export async function listUnifiedDriverTasksWithMeta(filters?: {
 
 export async function acceptForwardedDriverOffer(
   taskId: string,
+  options?: { expectedOfferEpoch?: number | null },
 ): Promise<ForwardedDriverActionResponse> {
+  const command: DriverForwardedOrderAcceptCommand = {};
+  if (
+    typeof options?.expectedOfferEpoch === "number" &&
+    Number.isSafeInteger(options.expectedOfferEpoch) &&
+    options.expectedOfferEpoch > 0
+  ) {
+    command.expectedOfferEpoch = options.expectedOfferEpoch;
+  }
   try {
-    return await getDriverClient().acceptForwardedOrder(taskId);
+    return await getDriverClient().acceptForwardedOrder(taskId, command);
   } catch (error) {
     await recoverDriverSessionFromApiError(error);
     throw error;
@@ -1028,12 +1039,21 @@ export async function acceptForwardedDriverOffer(
 export async function rejectForwardedDriverOffer(
   taskId: string,
   reason?: string | null,
+  options?: { expectedOfferEpoch?: number | null },
 ): Promise<ForwardedDriverActionResponse> {
   const trimmedReason = reason?.trim() ? reason.trim() : null;
+  const command: DriverForwardedOrderRejectCommand = {
+    reason: trimmedReason,
+  };
+  if (
+    typeof options?.expectedOfferEpoch === "number" &&
+    Number.isSafeInteger(options.expectedOfferEpoch) &&
+    options.expectedOfferEpoch > 0
+  ) {
+    command.expectedOfferEpoch = options.expectedOfferEpoch;
+  }
   try {
-    return await getDriverClient().rejectForwardedOrder(taskId, {
-      reason: trimmedReason,
-    });
+    return await getDriverClient().rejectForwardedOrder(taskId, command);
   } catch (error) {
     await recoverDriverSessionFromApiError(error);
     throw error;

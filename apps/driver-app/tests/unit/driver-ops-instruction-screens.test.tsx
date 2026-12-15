@@ -4736,6 +4736,752 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     }
   });
 
+  it("closes open forwarded reject modal with 0 POSTs on cross-round re-broadcast and binds expectedOfferEpoch on same-round reject across Jobs and Trip (R15-E1)", async () => {
+    const postBodies: Array<{ url: string; body: Record<string, unknown> }> =
+      [];
+
+    // 1) Jobs: list view left swipe opens confirm modal on offerEpoch 1 -> offerEpoch 2 arrives at +5s -> modal closes with 0 POSTs
+    {
+      let currentEpoch = 1;
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          const nowIso = new Date().toISOString();
+          if (url.includes("/api/admin/flags/")) {
+            return new Response(
+              JSON.stringify({
+                data: { key: "driver-app.tasks", enabled: true },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/api/driver/task-views")) {
+            const view = makeForwardedBroadcastView("FWD-r15-e1-jobs", {
+              offerEpoch: currentEpoch,
+              pickupSummary: `上車點-R${currentEpoch}`,
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 15000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            });
+            return new Response(
+              JSON.stringify({
+                data: {
+                  items: [view],
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 15000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                  opsInstructions: [],
+                  matchingSuppressions: [],
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (
+            url.includes("/api/driver/forwarded-orders/FWD-r15-e1-jobs/reject")
+          ) {
+            const parsedBody =
+              typeof init?.body === "string"
+                ? (JSON.parse(init.body) as Record<string, unknown>)
+                : {};
+            postBodies.push({ url, body: parsedBody });
+            return new Response(
+              JSON.stringify({
+                data: {
+                  action: "reject",
+                  outcome: "rejected",
+                  driverMessage: "已婉拒",
+                  taskView: null,
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ data: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await initializeDriverIdentity();
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      try {
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "清單檢視")!.props.onPress();
+        });
+        await flushFake();
+        const swipe = renderer.root.findAll(
+          (node: { props: Record<string, unknown> }) =>
+            typeof node.props.onPanResponderRelease === "function",
+        )[0];
+        expect(swipe).toBeDefined();
+        await act(async () => {
+          swipe!.props.onPanResponderRelease({}, { dx: -120, dy: 0 });
+        });
+        await flushFake();
+        const confirmRound1 = findButtonByText(renderer, "確認婉拒");
+        expect(confirmRound1).toBeDefined();
+        const confirmRound1Press = confirmRound1!.props.onPress;
+
+        // Advance to round 2 and wait +5s poll
+        currentEpoch = 2;
+        await act(async () => {
+          vi.advanceTimersByTime(5_000);
+        });
+        await flushFake();
+
+        expect(findButtonByText(renderer, "確認婉拒")).toBeUndefined();
+        // Even invoking stale handler ref sends 0 POSTs
+        await act(async () => {
+          confirmRound1Press();
+        });
+        await flushFake();
+        expect(postBodies).toHaveLength(0);
+
+        // Same-round control on epoch 2 sends 1 POST with expectedOfferEpoch: 2
+        const swipeRound2 = renderer.root.findAll(
+          (node: { props: Record<string, unknown> }) =>
+            typeof node.props.onPanResponderRelease === "function",
+        )[0];
+        await act(async () => {
+          swipeRound2!.props.onPanResponderRelease({}, { dx: -120, dy: 0 });
+        });
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "確認婉拒")!.props.onPress();
+        });
+        await flushFake();
+        expect(postBodies).toHaveLength(1);
+        expect(postBodies[0]?.body.expectedOfferEpoch).toBe(2);
+      } finally {
+        act(() => renderer.unmount());
+      }
+    }
+
+    // 2) Trip: click "婉拒平台訂單" on offerEpoch 1 -> offerEpoch 2 arrives at +3s -> modal closes with 0 POSTs
+    postBodies.length = 0;
+    screenMocks.params = { taskId: "FWD-r15-e1-trip" };
+    {
+      let currentEpoch = 1;
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          const nowIso = new Date().toISOString();
+          if (url.includes("/api/driver/tasks")) {
+            return new Response(JSON.stringify({ data: { items: [] } }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url.includes("/api/driver/task-views")) {
+            const view = makeForwardedBroadcastView("FWD-r15-e1-trip", {
+              offerEpoch: currentEpoch,
+              pickupSummary: `Trip上車點-R${currentEpoch}`,
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 15000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            });
+            const isDetail = url.includes(
+              "/api/driver/task-views/FWD-r15-e1-trip",
+            );
+            return new Response(
+              JSON.stringify({
+                data: isDetail
+                  ? { ...view, matchingSuppressions: [], opsInstructions: [] }
+                  : {
+                      items: [view],
+                      refresh: {
+                        generatedAt: nowIso,
+                        staleAfterMs: 15000,
+                        dataFreshness: "fresh",
+                        source: "live",
+                      },
+                      opsInstructions: [],
+                      matchingSuppressions: [],
+                    },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/api/platform-presence")) {
+            return new Response(
+              JSON.stringify({
+                data: {
+                  driverId: "drv-jobs-r4e",
+                  presences: [
+                    {
+                      platformCode: "forwarder_sandbox",
+                      driverId: "drv-jobs-r4e",
+                      status: "online",
+                      bindingState: "bound_online",
+                      accountId: "acc-e1",
+                      eligibility: "eligible",
+                      reauthRequired: false,
+                      updatedAt: nowIso,
+                      availableActions: [],
+                    },
+                  ],
+                  adapterStatuses: [],
+                  matchingSuppressions: [],
+                  opsInstructions: [],
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 15000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (
+            url.includes("/api/driver/forwarded-orders/FWD-r15-e1-trip/reject")
+          ) {
+            const parsedBody =
+              typeof init?.body === "string"
+                ? (JSON.parse(init.body) as Record<string, unknown>)
+                : {};
+            postBodies.push({ url, body: parsedBody });
+            return new Response(
+              JSON.stringify({
+                data: {
+                  action: "reject",
+                  outcome: "rejected",
+                  driverMessage: "已婉拒",
+                  taskView: null,
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ data: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await initializeDriverIdentity();
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(<Trip />);
+      });
+      try {
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "婉拒平台訂單")!.props.onPress();
+        });
+        await flushFake();
+        const confirmRound1 = findButtonByText(renderer, "確認婉拒");
+        expect(confirmRound1).toBeDefined();
+        const confirmRound1Press = confirmRound1!.props.onPress;
+
+        currentEpoch = 2;
+        await act(async () => {
+          vi.advanceTimersByTime(3_000);
+        });
+        await flushFake();
+
+        expect(findButtonByText(renderer, "確認婉拒")).toBeUndefined();
+        await act(async () => {
+          confirmRound1Press();
+        });
+        await flushFake();
+        expect(postBodies).toHaveLength(0);
+
+        // Same-round control on epoch 2 sends 1 POST with expectedOfferEpoch: 2
+        await act(async () => {
+          findButtonByText(renderer, "婉拒平台訂單")!.props.onPress();
+        });
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "確認婉拒")!.props.onPress();
+        });
+        await flushFake();
+        expect(postBodies).toHaveLength(1);
+        expect(postBodies[0]?.body.expectedOfferEpoch).toBe(2);
+      } finally {
+        screenMocks.params = {};
+        act(() => renderer.unmount());
+      }
+    }
+  });
+
+  it("isolates round-2 re-broadcast from round-1 accept receipt and lost_race notice across Jobs and Trip without skipping intermediate poll (R15-E2)", async () => {
+    for (const screenName of ["jobs", "trip"] as const) {
+      let phase:
+        | "round1_broadcast"
+        | "round1_pending"
+        | "round2_broadcast"
+        | "round2_lost_race" = "round1_broadcast";
+      screenMocks.params =
+        screenName === "trip" ? { taskId: "FWD-r15-e2" } : {};
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const nowIso = new Date().toISOString();
+        if (url.includes("/api/admin/flags/")) {
+          return new Response(
+            JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/tasks")) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/api/platform-presence")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                driverId: "drv-jobs-r4e",
+                presences: [
+                  {
+                    platformCode: "forwarder_sandbox",
+                    driverId: "drv-jobs-r4e",
+                    status: "online",
+                    bindingState: "bound_online",
+                    accountId: "acc-e2",
+                    eligibility: "eligible",
+                    reauthRequired: false,
+                    updatedAt: nowIso,
+                    availableActions: [],
+                  },
+                ],
+                adapterStatuses: [],
+                matchingSuppressions: [],
+                opsInstructions: [],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 15000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/task-views")) {
+          const view =
+            phase === "round1_broadcast"
+              ? makeForwardedBroadcastView("FWD-r15-e2", {
+                  offerEpoch: 1,
+                  nativeStatus: null,
+                  pickupSummary: "第一輪上車點",
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 15000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                })
+              : phase === "round1_pending"
+                ? makeForwardedBroadcastView("FWD-r15-e2", {
+                    offerEpoch: 1,
+                    localStatus: "accept_pending",
+                    driverActionState: "awaiting_platform",
+                    nativeStatus: null,
+                    allowedActions: [],
+                    availableActions: [],
+                    pickupSummary: "第一輪上車點",
+                    refresh: {
+                      generatedAt: nowIso,
+                      staleAfterMs: 15000,
+                      dataFreshness: "fresh",
+                      source: "live",
+                    },
+                  })
+                : phase === "round2_broadcast"
+                  ? makeForwardedBroadcastView("FWD-r15-e2", {
+                      offerEpoch: 2,
+                      localStatus: "broadcasted",
+                      driverActionState: "action_required",
+                      nativeStatus: null,
+                      pickupSummary: "第二輪上車點",
+                      refresh: {
+                        generatedAt: nowIso,
+                        staleAfterMs: 15000,
+                        dataFreshness: "fresh",
+                        source: "live",
+                      },
+                    })
+                  : makeForwardedBroadcastView("FWD-r15-e2", {
+                      offerEpoch: 2,
+                      localStatus: "lost_race",
+                      driverActionState: "read_only",
+                      nativeStatus: "lost_race",
+                      allowedActions: [],
+                      availableActions: [],
+                      pickupSummary: "第二輪上車點",
+                      refresh: {
+                        generatedAt: nowIso,
+                        staleAfterMs: 15000,
+                        dataFreshness: "fresh",
+                        source: "live",
+                      },
+                    });
+          const isDetail = url.includes("/api/driver/task-views/FWD-r15-e2");
+          return new Response(
+            JSON.stringify({
+              data: isDetail
+                ? { ...view, matchingSuppressions: [], opsInstructions: [] }
+                : {
+                    items: [view],
+                    refresh: {
+                      generatedAt: nowIso,
+                      staleAfterMs: 15000,
+                      dataFreshness: "fresh",
+                      source: "live",
+                    },
+                    opsInstructions: [],
+                    matchingSuppressions: [],
+                  },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/forwarded-orders/FWD-r15-e2/accept")) {
+          // Immediately transition to round2_broadcast BEFORE the post-accept
+          // reload GET fires (simulating syncNativeStatus(lost_race) + re-broadcast
+          // between accept response and the very next GET).
+          phase = "round2_broadcast";
+          const taskView = makeForwardedBroadcastView("FWD-r15-e2", {
+            offerEpoch: 1,
+            localStatus: "accept_pending",
+            driverActionState: "awaiting_platform",
+            allowedActions: [],
+            availableActions: [],
+            pickupSummary: "第一輪上車點",
+          });
+          return new Response(
+            JSON.stringify({
+              data: {
+                action: "accept",
+                outcome: "accept_pending",
+                driverMessage: "第一輪已送出接單",
+                taskView,
+                actionReceipt: {
+                  actionId: "act-r15-e2",
+                  auditId: "aud-r15-e2",
+                  resourceType: "forwarded_order",
+                  resourceId: "FWD-r15-e2",
+                  status: "accepted",
+                  message: "第一輪已送出接單",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await initializeDriverIdentity();
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(screenName === "jobs" ? <Jobs /> : <Trip />);
+      });
+      try {
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "接受平台訂單")!.props.onPress();
+        });
+        await flushFake();
+
+        // Post-accept GET already returned Round 2 broadcasted (no intermediate lost_race GET)
+        const round2Text = visibleScreenText(renderer);
+        expect(round2Text).toContain("第二輪上車點");
+        expect(round2Text).not.toContain("aud-r15-e2");
+        expect(round2Text).not.toContain("第一輪已送出接單");
+        expect(round2Text).not.toContain("其他司機已接");
+        const round2AcceptBtn = findButtonByText(renderer, "接受平台訂單");
+        expect(round2AcceptBtn).toBeDefined();
+        expect(round2AcceptBtn?.props.disabled).toBe(false);
+
+        // True terminal lost_race still shows read-only without accept button
+        phase = "round2_lost_race";
+        await act(async () => {
+          vi.advanceTimersByTime(screenName === "jobs" ? 5_000 : 3_000);
+        });
+        await flushFake();
+        expect(findButtonByText(renderer, "接受平台訂單")).toBeUndefined();
+        expect(visibleScreenText(renderer)).toContain("其他司機已接");
+      } finally {
+        screenMocks.params = {};
+        act(() => renderer.unmount());
+      }
+    }
+
+    // Same-round control: when post-accept GET returns same-epoch accept_pending, receipt is retained
+    for (const screenName of ["jobs", "trip"] as const) {
+      let phase: "round1_broadcast" | "round1_pending" = "round1_broadcast";
+      screenMocks.params =
+        screenName === "trip" ? { taskId: "FWD-r15-e2-ctrl" } : {};
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const nowIso = new Date().toISOString();
+        if (url.includes("/api/admin/flags/")) {
+          return new Response(
+            JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/tasks")) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/api/platform-presence")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                driverId: "drv-jobs-r4e",
+                presences: [
+                  {
+                    platformCode: "forwarder_sandbox",
+                    driverId: "drv-jobs-r4e",
+                    status: "online",
+                    bindingState: "bound_online",
+                    accountId: "acc-e2-ctrl",
+                    eligibility: "eligible",
+                    reauthRequired: false,
+                    updatedAt: nowIso,
+                    availableActions: [],
+                  },
+                ],
+                adapterStatuses: [],
+                matchingSuppressions: [],
+                opsInstructions: [],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 15000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/task-views")) {
+          const view =
+            phase === "round1_broadcast"
+              ? makeForwardedBroadcastView("FWD-r15-e2-ctrl", {
+                  offerEpoch: 1,
+                  nativeStatus: null,
+                  pickupSummary: "第一輪上車點",
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 15000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                })
+              : makeForwardedBroadcastView("FWD-r15-e2-ctrl", {
+                  offerEpoch: 1,
+                  localStatus: "accept_pending",
+                  driverActionState: "awaiting_platform",
+                  nativeStatus: null,
+                  allowedActions: [],
+                  availableActions: [],
+                  pickupSummary: "第一輪上車點",
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 15000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                });
+          const isDetail = url.includes("/api/driver/task-views/FWD-r15-e2-ctrl");
+          return new Response(
+            JSON.stringify({
+              data: isDetail
+                ? { ...view, matchingSuppressions: [], opsInstructions: [] }
+                : {
+                    items: [view],
+                    refresh: {
+                      generatedAt: nowIso,
+                      staleAfterMs: 15000,
+                      dataFreshness: "fresh",
+                      source: "live",
+                    },
+                    opsInstructions: [],
+                    matchingSuppressions: [],
+                  },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (
+          url.includes("/api/driver/forwarded-orders/FWD-r15-e2-ctrl/accept")
+        ) {
+          phase = "round1_pending";
+          const taskView = makeForwardedBroadcastView("FWD-r15-e2-ctrl", {
+            offerEpoch: 1,
+            localStatus: "accept_pending",
+            driverActionState: "awaiting_platform",
+            allowedActions: [],
+            availableActions: [],
+            pickupSummary: "第一輪上車點",
+          });
+          return new Response(
+            JSON.stringify({
+              data: {
+                action: "accept",
+                outcome: "accept_pending",
+                driverMessage: "第一輪已送出接單",
+                taskView,
+                actionReceipt: {
+                  actionId: "act-r15-e2-ctrl",
+                  auditId: "aud-r15-e2-ctrl",
+                  resourceType: "forwarded_order",
+                  resourceId: "FWD-r15-e2-ctrl",
+                  status: "accepted",
+                  message: "第一輪已送出接單",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await initializeDriverIdentity();
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(screenName === "jobs" ? <Jobs /> : <Trip />);
+      });
+      try {
+        await flushFake();
+        await act(async () => {
+          findButtonByText(renderer, "接受平台訂單")!.props.onPress();
+        });
+        await flushFake();
+        expect(visibleScreenText(renderer)).toContain("aud-r15-e2-ctrl");
+      } finally {
+        screenMocks.params = {};
+        act(() => renderer.unmount());
+      }
+    }
+  });
+
+  it("prevents overlapping slow Jobs polls (6000ms GET > 5000ms T0 interval) from cancelling newer responses while keeping 4000ms and expiry lock intact (R15-F)", async () => {
+    for (const delayMs of [6_000, 4_000] as const) {
+      let getCount = 0;
+      let latestPickup = "Pickup-0";
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/admin/flags/")) {
+          return new Response(
+            JSON.stringify({
+              data: { key: "driver-app.tasks", enabled: true },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/task-views")) {
+          getCount += 1;
+          const callNo = getCount;
+          if (callNo > 1) {
+            await new Promise<void>((resolve) =>
+              setTimeout(resolve, delayMs),
+            );
+          }
+          latestPickup = `Pickup-${callNo}`;
+          const nowIso = new Date().toISOString();
+          const item = makeForwardedBroadcastView("FWD-jobs-r15f", {
+            pickupSummary: latestPickup,
+            refresh: {
+              generatedAt: nowIso,
+              staleAfterMs: 15_000,
+              dataFreshness: "fresh",
+              source: "live",
+            },
+          });
+          return new Response(
+            JSON.stringify({
+              data: {
+                items: [item],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 15_000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+                opsInstructions: [],
+                matchingSuppressions: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await initializeDriverIdentity();
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      try {
+        await flushFake();
+        expect(visibleScreenText(renderer)).toContain("Pickup-1");
+
+        for (let step = 0; step < 32; step += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(1_000);
+          });
+          await flushFake();
+        }
+
+        const btn = findButtonByText(renderer, "接受平台訂單");
+        expect(btn).toBeDefined();
+        expect(btn?.props.disabled).toBe(false);
+        expect(visibleScreenText(renderer)).toContain(latestPickup);
+        if (delayMs === 6_000) {
+          expect(getCount).toBeLessThanOrEqual(4);
+        }
+      } finally {
+        act(() => renderer.unmount());
+      }
+    }
+  });
+
   it("locks Jobs accept, reject, swipe, and confirm modal after 409 FORWARDED_OFFER_SUPERSEDED until fresh valid live reload (R7-C)", async () => {
     let phase: "superseded_409" | "cancelled" | "recovered" = "superseded_409";
     const postCalls: string[] = [];

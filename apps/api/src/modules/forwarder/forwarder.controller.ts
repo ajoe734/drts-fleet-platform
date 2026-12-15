@@ -503,12 +503,34 @@ export class ForwarderController {
       : false;
   }
 
+  private parseClientExpectedOfferEpoch(value: unknown): number | undefined {
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 1
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "INVALID_OFFER_EPOCH",
+        "expectedOfferEpoch must be a positive integer.",
+        { expectedOfferEpoch: value },
+      );
+    }
+    return value;
+  }
+
   private async assertDriverCanPerformForwardedAction(
     taskId: string,
     driverId: string,
     action: "accept" | "reject",
     identity: BootstrapRequestIdentity | null,
-    options?: { allowViewNotFoundPassthrough?: boolean },
+    options?: {
+      allowViewNotFoundPassthrough?: boolean;
+      expectedOfferEpoch?: number;
+    },
   ): Promise<{ wasBroadcasted: boolean; offerEpoch: number | undefined }> {
     const serviceReads = this.forwarderService as unknown as {
       getDriverTaskViewForReadWithOfferEpoch?: (
@@ -576,8 +598,29 @@ export class ForwarderController {
         : this.getOrderOfferEpoch(taskId);
     }
 
+    if (
+      options?.expectedOfferEpoch !== undefined &&
+      offerEpoch !== undefined &&
+      offerEpoch > 0 &&
+      options.expectedOfferEpoch !== offerEpoch
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "FORWARDED_OFFER_SUPERSEDED",
+        "Forwarded offer was re-dispatched while local action was in flight.",
+        {
+          orderId: taskId,
+          driverId,
+          offerEpoch: options.expectedOfferEpoch,
+          currentOfferEpoch: offerEpoch,
+        },
+      );
+    }
+
+    const boundOfferEpoch = options?.expectedOfferEpoch ?? offerEpoch;
+
     if (currentView && currentView.localStatus !== "broadcasted") {
-      return { wasBroadcasted: false, offerEpoch };
+      return { wasBroadcasted: false, offerEpoch: boundOfferEpoch };
     }
 
     const scopeTarget = this.resolveOrderSuppressionScope(taskId, currentView);
@@ -661,7 +704,7 @@ export class ForwarderController {
       );
     }
 
-    return { wasBroadcasted: true, offerEpoch };
+    return { wasBroadcasted: true, offerEpoch: boundOfferEpoch };
   }
 
   private resolveDriverId(
@@ -839,12 +882,18 @@ export class ForwarderController {
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
     const resolvedRequestId = requestId?.trim() || randomUUID();
+    const clientOfferEpoch = this.parseClientExpectedOfferEpoch(
+      command?.expectedOfferEpoch,
+    );
     const { wasBroadcasted, offerEpoch } =
       await this.assertDriverCanPerformForwardedAction(
         taskId,
         driverId,
         "accept",
         identity,
+        clientOfferEpoch !== undefined
+          ? { expectedOfferEpoch: clientOfferEpoch }
+          : undefined,
       );
     const result =
       offerEpoch !== undefined
@@ -935,12 +984,18 @@ export class ForwarderController {
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
     const resolvedRequestId = requestId?.trim() || randomUUID();
+    const clientOfferEpoch = this.parseClientExpectedOfferEpoch(
+      command?.expectedOfferEpoch,
+    );
     const { wasBroadcasted, offerEpoch } =
       await this.assertDriverCanPerformForwardedAction(
         taskId,
         driverId,
         "reject",
         identity,
+        clientOfferEpoch !== undefined
+          ? { expectedOfferEpoch: clientOfferEpoch }
+          : undefined,
       );
     const result =
       offerEpoch !== undefined

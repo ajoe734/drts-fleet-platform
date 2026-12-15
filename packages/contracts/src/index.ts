@@ -4383,6 +4383,7 @@ export interface UnifiedDriverTaskView {
   /** Already batch-read display data; omitted by older task-view producers. */
   orderSummary?: DriverTaskOrderSummary | null;
   deadlineAt: string | null;
+  offerEpoch?: number | null;
   updatedAt: string;
   availableActions?: ResourceActionDescriptor[];
   opsInstructions?: DriverOpsInstruction[];
@@ -7027,6 +7028,7 @@ export interface RelayDriverAcceptCommand {
 
 export interface DriverForwardedOrderAcceptCommand {
   driverId?: string;
+  expectedOfferEpoch?: number;
 }
 
 export interface RelayDriverRejectCommand {
@@ -7037,6 +7039,7 @@ export interface RelayDriverRejectCommand {
 export interface DriverForwardedOrderRejectCommand {
   driverId?: string;
   reason?: string | null;
+  expectedOfferEpoch?: number;
 }
 
 export interface SyncForwardedOrderStatusCommand {

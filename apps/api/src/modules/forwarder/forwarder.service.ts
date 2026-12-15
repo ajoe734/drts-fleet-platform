@@ -1490,6 +1490,12 @@ export class ForwarderService implements OnModuleInit {
       draft.acceptedDriverId = null;
       draft.acceptRelayClaim = null;
       draft.acceptRelayClaims = null;
+      draft.lastNativeStatus = null;
+      if ("nativeStatus" in draft.authoritativeSnapshot) {
+        const cleanedSnapshot = { ...draft.authoritativeSnapshot };
+        delete cleanedSnapshot.nativeStatus;
+        draft.authoritativeSnapshot = cleanedSnapshot;
+      }
       draft.candidateDriverIds = [...candidateDriverIds];
       if (canonical.status === "sync_failed") {
         draft.lastSyncError = null;
@@ -4557,6 +4563,8 @@ export class ForwarderService implements OnModuleInit {
           ? presenceMeta.blockingReason
           : null);
 
+    const effectiveOfferEpoch = this.resolveRestoredOfferEpoch(order);
+
     return {
       taskId: order.mirrorOrderId,
       orderId: order.mirrorOrderId,
@@ -4564,7 +4572,8 @@ export class ForwarderService implements OnModuleInit {
       sourcePlatform: order.platformCode,
       platformDisplayName: this.resolvePlatformDisplayName(order.platformCode),
       externalOrderId: order.externalOrderId,
-      nativeStatus: order.lastNativeStatus,
+      nativeStatus:
+        order.status === "broadcasted" ? null : order.lastNativeStatus,
       localStatus: order.status,
       driverActionState: this.resolveForwardedDriverActionState(order),
       allowedActions: this.resolveForwardedAllowedActions(order),
@@ -4596,6 +4605,7 @@ export class ForwarderService implements OnModuleInit {
         quotedFare: null,
       },
       deadlineAt: null,
+      ...(effectiveOfferEpoch > 0 ? { offerEpoch: effectiveOfferEpoch } : {}),
       updatedAt: order.updatedAt,
     };
   }

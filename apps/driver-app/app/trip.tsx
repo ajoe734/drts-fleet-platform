@@ -1346,6 +1346,7 @@ export default function TripScreen() {
   const ownedRejectionInFlight = useRef(false);
   type PendingForwardedRejectTarget = {
     taskId: string;
+    offerEpoch: number | null;
     driverId: string | null;
     platformLabel: string;
     externalOrderId: string | null;
@@ -1430,6 +1431,7 @@ export default function TripScreen() {
   const [scopedActionReceipt, setScopedActionReceipt] = useState<{
     driverId: string | null;
     taskId: string;
+    offerEpoch: number | null;
     receipt: ActionReceipt;
   } | null>(null);
   const currentDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
@@ -1446,7 +1448,10 @@ export default function TripScreen() {
     scopedActionReceipt &&
     taskDetail &&
     scopedActionReceipt.taskId === taskDetail.taskId &&
-    scopedActionReceipt.driverId === currentDriverId
+    scopedActionReceipt.driverId === currentDriverId &&
+    (scopedActionReceipt.offerEpoch == null ||
+      taskViewDetail?.offerEpoch == null ||
+      scopedActionReceipt.offerEpoch === taskViewDetail.offerEpoch)
       ? scopedActionReceipt.receipt
       : null;
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
@@ -2454,10 +2459,22 @@ export default function TripScreen() {
             resolvedTask &&
             resolvedView?.localStatus === "broadcasted" &&
             previousView?.taskId === resolvedTask.taskId &&
-            previousView?.localStatus !== "broadcasted"
+            (previousView?.localStatus !== "broadcasted" ||
+              (previousView?.offerEpoch != null &&
+                resolvedView.offerEpoch != null &&
+                previousView.offerEpoch !== resolvedView.offerEpoch))
           ) {
             setScopedActionReceipt((current) =>
               current && current.taskId === resolvedTask.taskId
+                ? null
+                : current,
+            );
+          } else if (resolvedTask && resolvedView?.offerEpoch != null) {
+            setScopedActionReceipt((current) =>
+              current &&
+              current.taskId === resolvedTask.taskId &&
+              current.offerEpoch != null &&
+              current.offerEpoch !== resolvedView.offerEpoch
                 ? null
                 : current,
             );
@@ -2722,6 +2739,8 @@ export default function TripScreen() {
       pendingForwardedReject &&
       (!isForwardedOffer ||
         visibleForwardedActionResult !== null ||
+        (taskViewDetail?.offerEpoch ?? null) !==
+          pendingForwardedReject.offerEpoch ||
         !forwardedRejectAllowed ||
         forwardedOfferRefreshLocked ||
         forwardedOfferOfflineBlocked)
@@ -2732,6 +2751,7 @@ export default function TripScreen() {
     pendingForwardedReject,
     isForwardedOffer,
     visibleForwardedActionResult,
+    taskViewDetail?.offerEpoch,
     forwardedRejectAllowed,
     forwardedOfferRefreshLocked,
     forwardedOfferOfflineBlocked,
@@ -3588,13 +3608,18 @@ export default function TripScreen() {
     try {
       forwardedAcceptInFlightRef.current = true;
       setSubmittingAction("forwarded_accept");
-      const result = await acceptForwardedDriverOffer(actionTaskId);
+      const actionOfferEpoch =
+        (taskViewDetailRef.current ?? taskViewDetail)?.offerEpoch ?? null;
+      const result = await acceptForwardedDriverOffer(actionTaskId, {
+        expectedOfferEpoch: actionOfferEpoch,
+      });
       if (!isCurrentAction()) return;
       setForwardedActionResult(result);
       if (result.actionReceipt) {
         setScopedActionReceipt({
           driverId: actionDriverId,
           taskId: actionTaskId,
+          offerEpoch: result.taskView?.offerEpoch ?? actionOfferEpoch,
           receipt: result.actionReceipt,
         });
       }
@@ -3672,6 +3697,7 @@ export default function TripScreen() {
     }
     setPendingForwardedReject({
       taskId: currentTask.taskId,
+      offerEpoch: currentView?.offerEpoch ?? null,
       driverId: isDriverIdentityProvisioned() ? getDriverId() : null,
       platformLabel: getPlatformDisplayLabel(
         currentView?.sourcePlatform ?? currentTask.sourcePlatform,
@@ -3704,6 +3730,7 @@ export default function TripScreen() {
       !currentTask?.taskId ||
       currentTask.taskId !== target.taskId ||
       activeDriver !== target.driverId ||
+      (currentView?.offerEpoch ?? null) !== target.offerEpoch ||
       offlineNow ||
       forwardedOfferOfflineBlocked ||
       forwardedOfferRefreshLocked ||
@@ -3770,9 +3797,11 @@ export default function TripScreen() {
     try {
       forwardedRejectInFlightRef.current = true;
       setSubmittingAction("forwarded_reject");
+      const actionOfferEpoch = actionTaskViewSnapshot?.offerEpoch ?? null;
       const result = await rejectForwardedDriverOffer(
         actionTaskId,
         "driver_declined_forwarded_offer",
+        { expectedOfferEpoch: actionOfferEpoch },
       );
       if (!isCurrentAction()) return;
       setPendingForwardedReject(null);
@@ -3808,6 +3837,7 @@ export default function TripScreen() {
         setScopedActionReceipt({
           driverId: actionDriverId,
           taskId: actionTaskId,
+          offerEpoch: result.taskView?.offerEpoch ?? actionOfferEpoch,
           receipt: result.actionReceipt,
         });
       }

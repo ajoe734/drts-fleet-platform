@@ -102,6 +102,7 @@ type InlineNotice = {
   title: string;
   body?: string | (() => string);
   taskId?: string;
+  offerEpoch?: number | null;
   observedNonBroadcasted?: boolean;
   forwardedResult?: Pick<
     ForwardedDriverActionResponse,
@@ -1488,6 +1489,7 @@ export default function JobsScreen() {
   >([]);
   const [scopedActionReceipt, setScopedActionReceipt] = useState<{
     taskId: string;
+    offerEpoch: number | null;
     receipt: ActionReceipt;
     observedNonBroadcasted: boolean;
   } | null>(null);
@@ -1520,6 +1522,7 @@ export default function JobsScreen() {
   tasksRef.current = tasks;
   type PendingForwardedRejectTarget = {
     taskId: string;
+    offerEpoch: number | null;
     ownerDriverId: string | null;
     sessionEpoch: number;
     platformLabel: string;
@@ -1757,6 +1760,13 @@ export default function JobsScreen() {
       setScopedActionReceipt((current) => {
         if (!current) return null;
         const nextTask = nextTaskById.get(current.taskId);
+        if (
+          current.offerEpoch != null &&
+          nextTask?.offerEpoch != null &&
+          nextTask.offerEpoch !== current.offerEpoch
+        ) {
+          return null;
+        }
         if (!nextTask || nextTask.localStatus !== "broadcasted") {
           return current.observedNonBroadcasted
             ? current
@@ -1767,6 +1777,13 @@ export default function JobsScreen() {
       setActiveNotice((current) => {
         if (!current?.taskId) return current;
         const nextTask = nextTaskById.get(current.taskId);
+        if (
+          current.offerEpoch != null &&
+          nextTask?.offerEpoch != null &&
+          nextTask.offerEpoch !== current.offerEpoch
+        ) {
+          return null;
+        }
         if (!nextTask || nextTask.localStatus !== "broadcasted") {
           return current.observedNonBroadcasted
             ? current
@@ -2021,6 +2038,7 @@ export default function JobsScreen() {
       !target ||
       scope.ownerDriverId !== pendingForwardedReject.ownerDriverId ||
       scope.sessionEpoch !== pendingForwardedReject.sessionEpoch ||
+      (target.offerEpoch ?? null) !== pendingForwardedReject.offerEpoch ||
       isTaskActionLocked(target) ||
       !isForwardedTaskActionAuthorized(target, "reject")
     ) {
@@ -2048,6 +2066,7 @@ export default function JobsScreen() {
     const scope = getDriverJobsCacheScope();
     setPendingForwardedReject({
       taskId: task.taskId,
+      offerEpoch: task.offerEpoch ?? null,
       ownerDriverId: scope.ownerDriverId,
       sessionEpoch: scope.sessionEpoch,
       platformLabel: getTaskPlatformName(task),
@@ -2068,6 +2087,7 @@ export default function JobsScreen() {
       !latestTask ||
       currentScope.ownerDriverId !== target.ownerDriverId ||
       currentScope.sessionEpoch !== target.sessionEpoch ||
+      (latestTask.offerEpoch ?? null) !== target.offerEpoch ||
       isJobsActionLocked(latestTask, Date.now()) ||
       !isForwardedTaskActionAuthorized(latestTask, "reject")
     ) {
@@ -2117,17 +2137,23 @@ export default function JobsScreen() {
     try {
       setSubmittingTaskId(task.taskId);
       setActiveNotice(null);
+      const actionOfferEpoch = task.offerEpoch ?? null;
       const result =
         action === "accept"
-          ? await acceptForwardedDriverOffer(task.taskId)
+          ? await acceptForwardedDriverOffer(task.taskId, {
+              expectedOfferEpoch: actionOfferEpoch,
+            })
           : await rejectForwardedDriverOffer(
               task.taskId,
               "driver_declined_forwarded_offer",
+              { expectedOfferEpoch: actionOfferEpoch },
             );
       if (!isCurrentAction()) return;
+      const resultOfferEpoch = result.taskView?.offerEpoch ?? actionOfferEpoch;
       if (result.actionReceipt) {
         setScopedActionReceipt({
           taskId: task.taskId,
+          offerEpoch: resultOfferEpoch,
           receipt: result.actionReceipt,
           observedNonBroadcasted: false,
         });
@@ -2138,6 +2164,7 @@ export default function JobsScreen() {
         title: summary.title,
         body: result.driverMessage?.trim() || undefined,
         taskId: task.taskId,
+        offerEpoch: resultOfferEpoch,
         observedNonBroadcasted: false,
         forwardedResult: result,
       });
