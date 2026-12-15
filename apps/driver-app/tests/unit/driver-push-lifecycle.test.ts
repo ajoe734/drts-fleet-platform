@@ -476,6 +476,200 @@ describe("createDriverPushRegistration: stale permission reads cannot override a
   });
 });
 
+describe("createDriverPushRegistration: a known denial survives a boundary but a permission read straddling it must not re-authorize", () => {
+  it("does not let a getStatus() read started before an explicit denial's own unregister() re-authorize a resubscription once it resolves", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+
+    const deferredHasPermission = createDeferredPermission();
+    sdk.hasPermission.mockReturnValueOnce(deferredHasPermission.promise);
+    const staleStatus = registration.permission.getStatus();
+    await flush();
+
+    await registration.unregister();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-while-still-denied-before-stale-resolves");
+    await flush();
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+
+    deferredHasPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    await flush();
+    await expect(staleStatus).resolves.toBe("granted");
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-after-stale-resolves-authorized");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("does not let a register() call stuck on requestPermission from before an explicit denial's unregister() re-authorize a resubscription's refresh even though it itself resolves as registration_failed", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+
+    const deferredRequestPermission = createDeferredPermission();
+    sdk.requestPermission.mockReturnValueOnce(deferredRequestPermission.promise);
+    const staleRegister = registration.register();
+    await flush();
+
+    await registration.unregister();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-while-still-denied-before-stale-register-resolves");
+    await flush();
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+
+    deferredRequestPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    await flush();
+    await expect(staleRegister).resolves.toEqual({
+      status: "registration_failed",
+    });
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-after-stale-register-resolves-authorized");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("does not let an Android 13+ getStatus() read started before an explicit denial's own unregister() re-authorize a resubscription once it resolves", async () => {
+    platformState.Version = 33;
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    permissionsAndroidRequest.mockResolvedValueOnce("denied");
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+
+    const deferredCheck = createDeferred<boolean>();
+    permissionsAndroidCheck.mockReturnValueOnce(deferredCheck.promise);
+    const staleStatus = registration.permission.getStatus();
+    await flush();
+
+    await registration.unregister();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-while-still-denied");
+    await flush();
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+
+    deferredCheck.resolve(true);
+    await flush();
+    await expect(staleStatus).resolves.toBe("granted");
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-after-stale-resolves");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("does not let a getStatus() read started before an explicit denial's final unsubscribe (no unregister()) re-authorize a resubscription once it resolves", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listenerA = vi.fn();
+    const offA = registration.onTokenChanged(listenerA);
+    await flush();
+
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+
+    const deferredHasPermission = createDeferredPermission();
+    sdk.hasPermission.mockReturnValueOnce(deferredHasPermission.promise);
+    const staleStatus = registration.permission.getStatus();
+    await flush();
+
+    offA();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-before-stale-resolves");
+    await flush();
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+
+    deferredHasPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    await flush();
+    await expect(staleStatus).resolves.toBe("granted");
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-after-stale-resolves");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+});
+
 describe("createDriverPushRegistration: overlapping permission checks within the same generation", () => {
   it("does not let a delayed getStatus() read started before an unsubscribe re-authorize a denied replacement subscriber in the same generation", async () => {
     const sdk = createFakeSdk();
@@ -696,6 +890,170 @@ describe("createDriverPushRegistration: overlapping permission checks within the
     await flush();
 
     expect(sdk.deleteToken).not.toHaveBeenCalled();
+  });
+
+  it("does not let a register() call invoked before a getStatus() call re-authorize once it resolves after the getStatus() call already applied a denial", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    const deferredRequestPermission = createDeferredPermission();
+    sdk.requestPermission.mockReturnValueOnce(deferredRequestPermission.promise);
+    const staleRegister = registration.register();
+    sdk.hasPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    const freshStatus = registration.permission.getStatus();
+    await flush();
+
+    await expect(freshStatus).resolves.toBe("denied");
+
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-before-stale-register-resolves");
+    await flush();
+    expect(sdk.getToken).not.toHaveBeenCalled();
+
+    deferredRequestPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    await flush();
+    await expect(staleRegister).resolves.toEqual({
+      status: "registration_failed",
+    });
+
+    sdk.getToken.mockClear();
+    refreshCallback("refresh-after-stale-register-resolves");
+    await flush();
+    expect(sdk.getToken).not.toHaveBeenCalled();
+  });
+
+  it("does not let a register() call invoked before a getStatus() call overwrite with a stale denial once it resolves after the getStatus() call already authorized a legitimate registration", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listener = vi.fn();
+    registration.onTokenChanged(listener);
+    await flush();
+
+    const deferredRequestPermission = createDeferredPermission();
+    sdk.requestPermission.mockReturnValueOnce(deferredRequestPermission.promise);
+    const staleRegister = registration.register();
+    const freshStatus = registration.permission.getStatus();
+    await flush();
+
+    await expect(freshStatus).resolves.toBe("granted");
+
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+    sdk.getToken.mockResolvedValueOnce("legit-refresh-token-before-stale-denies");
+    refreshCallback("legit-refresh-token-before-stale-denies");
+    await flush();
+    expect(listener).toHaveBeenCalledWith(
+      "legit-refresh-token-before-stale-denies",
+    );
+
+    deferredRequestPermission.resolve(AuthorizationStatus.DENIED);
+    await flush();
+    await expect(staleRegister).resolves.toEqual({
+      status: "registration_failed",
+    });
+
+    listener.mockClear();
+    sdk.getToken.mockResolvedValueOnce("legit-refresh-token-after-stale-denies");
+    refreshCallback("legit-refresh-token-after-stale-denies");
+    await flush();
+
+    expect(listener).toHaveBeenCalledWith(
+      "legit-refresh-token-after-stale-denies",
+    );
+  });
+
+  it("does not call getToken() for a register() whose own permission check already applied granted, once a separately-started getStatus() denies before the fetch, on a platform with no iOS device-registration branch to re-check in between", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    const deferredRequestPermission = createDeferredPermission();
+    sdk.requestPermission.mockReturnValueOnce(deferredRequestPermission.promise);
+    const staleRegister = registration.register();
+
+    const deferredHasPermission = createDeferredPermission();
+    sdk.hasPermission.mockReturnValueOnce(deferredHasPermission.promise);
+    const staleStatus = registration.permission.getStatus();
+    await flush();
+
+    sdk.getToken.mockClear();
+    deferredRequestPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    deferredHasPermission.resolve(AuthorizationStatus.DENIED);
+    await flush();
+
+    await expect(staleStatus).resolves.toBe("denied");
+    await expect(staleRegister).resolves.toEqual({
+      status: "registration_failed",
+    });
+    expect(sdk.getToken).not.toHaveBeenCalled();
+  });
+});
+
+describe("createDriverPushRegistration: deferred cleanup coordinates with a subsequent token fetch", () => {
+  it("does not fetch a token for a new registration until a stale unregister's in-flight deleteToken on the same shared native instance finishes", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+
+    const order: string[] = [];
+    const deferredDelete = createDeferred<void>();
+    sdk.deleteToken.mockImplementationOnce(() => {
+      order.push("delete-start");
+      return deferredDelete.promise.then(() => {
+        order.push("delete-complete");
+      });
+    });
+    void registration.unregister();
+    await flush();
+    expect(order).toEqual(["delete-start"]);
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    sdk.getToken.mockImplementationOnce(async () => {
+      order.push("getToken");
+      return "fresh-token-for-b";
+    });
+    const registerBPromise = registration.register();
+    await flush();
+    expect(order).toEqual(["delete-start"]);
+
+    deferredDelete.resolve();
+    await flush();
+
+    await expect(registerBPromise).resolves.toEqual({
+      status: "registered",
+      token: "fresh-token-for-b",
+    });
+    expect(order).toEqual(["delete-start", "delete-complete", "getToken"]);
   });
 });
 

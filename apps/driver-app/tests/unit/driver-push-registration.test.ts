@@ -296,6 +296,34 @@ describe("createDriverPushRegistration: token updates and cleanup", () => {
     expect(removeNativeListener).toHaveBeenCalledTimes(1);
   });
 
+  it("still deletes the provider token on a second registration's unregister even though an earlier generation's established-token marker is stale", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+    await registration.unregister();
+    expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+
+    const removeNativeListener = vi.fn();
+    sdk.onTokenRefresh.mockReturnValue(removeNativeListener);
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    await registration.unregister();
+
+    expect(sdk.deleteToken).toHaveBeenCalledTimes(2);
+    expect(removeNativeListener).toHaveBeenCalledTimes(1);
+  });
+
   it("is a no-op unregister when the SDK was never loaded", async () => {
     const sdk = createFakeSdk();
     const registration = createDriverPushRegistration({
