@@ -254,6 +254,7 @@ beforeEach(() => {
   mockServerClient.listAttendance.mockReset();
   mockServerClient.listDrivers.mockReset();
   mockServerClient.listOrders.mockReset();
+  mockServerClient.getOpsRevenueExportDescriptor.mockReset();
   mockServerClient.listDriverTasks.mockReset();
   mockServerClient.listDriverStatements.mockReset();
   mockServerClient.listVehicles.mockReset();

@@ -1,12 +1,8 @@
 import { createHash } from "node:crypto";
 import { buffer } from "node:stream/consumers";
 import { describe, expect, it, vi } from "vitest";
-import {
-  opsRevenueSnapshotPayload,
-  selectOpsRevenueRows,
-  type DriverTaskRecord,
-  type OpsRevenueSelection,
-} from "@drts/contracts";
+import type { DriverTaskRecord } from "@drts/contracts";
+import { buildRevenueExport } from "../../../ops-console-web/app/revenue/revenue-export";
 import { buildRevenueInsights } from "../../../ops-console-web/lib/ops-analytics";
 import {
   AUTH_ALLOWED_REALMS_KEY,
@@ -24,12 +20,6 @@ const filters = {
   serviceBucket: "standard_taxi",
   vehicleId: "A",
 } as const;
-const selection: OpsRevenueSelection = {
-  ...filters,
-  referenceMs: reference.getTime(),
-  startMs: today.getTime(),
-  endMs: today.getTime() + 86_400_000,
-};
 const manager: BootstrapRequestIdentity = {
   actorType: "ops_user",
   actorId: "ops-1",
@@ -92,7 +82,9 @@ function setup() {
     trip("zero"),
     trip("zero", { taskId: "duplicate", fare: null }),
     trip("quoted", { fare: null }),
-    trip("other-day", { completedAt: new Date(selection.endMs).toISOString() }),
+    trip("other-day", {
+      completedAt: new Date(today.getTime() + 86_400_000).toISOString(),
+    }),
     trip("other-car", { vehicleId: "B" }),
     trip("other-service"),
     trip("cancelled", { status: "cancelled" }),
@@ -106,17 +98,10 @@ function setup() {
     new ReportingFilingService(audit, undefined, undefined, undefined, source),
   );
   function query() {
-    const rows = selectOpsRevenueRows(orders, tasks, selection);
-    const snapshot = createHash("sha256")
-      .update(opsRevenueSnapshotPayload(rows))
-      .digest("hex");
-    return {
-      ...filters,
-      referenceMs: String(selection.referenceMs),
-      startMs: String(selection.startMs),
-      endMs: String(selection.endMs),
-      snapshot,
-    };
+    const { query } = buildRevenueExport(orders, tasks, filters, reference);
+    return Object.fromEntries(
+      Object.entries(query).map(([key, value]) => [key, String(value)]),
+    );
   }
   return { orders, tasks, source, audit, controller, query };
 }
