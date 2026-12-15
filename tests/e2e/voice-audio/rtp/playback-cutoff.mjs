@@ -20,6 +20,8 @@ export const CUTOFF_REASONS = Object.freeze({
   NEW_GENERATION_SILENT_ONLY: "new_generation_silent_only",
   PACKET_LOSS_PRESENT: "packet_loss_present",
   NO_OBSERVATION_AFTER_BARGE_IN: "no_callee_observation_after_barge_in",
+  OLD_FRAME_AFTER_NEW_GENERATION_ENDED: "old_frame_after_new_generation_ended",
+  NO_OBSERVATION_BEFORE_BARGE_IN: "no_callee_observation_before_barge_in",
 });
 
 const ROLES = Object.freeze(["caller", "callee"]);
@@ -39,8 +41,19 @@ function isPositiveSafeInteger(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function isNonEmptyString(value) {
-  return typeof value === "string" && value.length > 0;
+// Every `*IdHash` field in this evidence contract -- `callIdHash`,
+// `playbackIdHash` included -- is always a 64-character lowercase-hex
+// digest, the same format `evidence/format.mjs`'s own `hash` validator
+// requires for every other `*Hash` field it defines (see e.g.
+// `evidence/format.mjs:108,453,480`). A blank, whitespace-only, or
+// otherwise-shaped string (including values `scenario/timeline.mjs`'s own
+// correlation check would reject, e.g. one colliding with an
+// `Object.prototype` own key) is not merely "non-empty" -- it is evidence
+// this capture's correlation cannot be trusted, and must be rejected the
+// same way a zero-length one already was.
+const ID_HASH_PATTERN = /^[a-f0-9]{64}$/u;
+function isValidIdHash(value) {
+  return typeof value === "string" && ID_HASH_PATTERN.test(value);
 }
 
 // This module's silence-byte and precision assumptions only hold for the
@@ -73,7 +86,7 @@ function mergeProfile(options) {
 // "generation 2".
 function validateSelector(selector) {
   requireValue(selector && typeof selector === "object", "invalid_selector");
-  requireValue(isNonEmptyString(selector.callIdHash), "invalid_selector");
+  requireValue(isValidIdHash(selector.callIdHash), "invalid_selector");
   requireValue(
     isPositiveSafeInteger(selector.oldPlaybackGeneration),
     "invalid_selector",
@@ -86,14 +99,8 @@ function validateSelector(selector) {
     selector.newPlaybackGeneration > selector.oldPlaybackGeneration,
     "invalid_selector",
   );
-  requireValue(
-    isNonEmptyString(selector.oldPlaybackIdHash),
-    "invalid_selector",
-  );
-  requireValue(
-    isNonEmptyString(selector.newPlaybackIdHash),
-    "invalid_selector",
-  );
+  requireValue(isValidIdHash(selector.oldPlaybackIdHash), "invalid_selector");
+  requireValue(isValidIdHash(selector.newPlaybackIdHash), "invalid_selector");
   requireValue(
     selector.oldPlaybackIdHash !== selector.newPlaybackIdHash,
     "invalid_selector",
@@ -147,7 +154,7 @@ function requireValidPacketEnvelope(packets, selector, profile) {
         "arrival_times_must_be_non_decreasing",
       );
     }
-    requireValue(isNonEmptyString(packet.callIdHash), "invalid_packet_call_id");
+    requireValue(isValidIdHash(packet.callIdHash), "invalid_packet_call_id");
     requireValue(
       packet.callIdHash === selector.callIdHash,
       "cross_call_packet",
@@ -167,8 +174,8 @@ function validateCalleeAttribution(attribution, selector) {
   if (attribution === null || attribution === undefined) return null;
   requireValue(typeof attribution === "object", "malformed_attribution");
   requireValue(
-    isNonEmptyString(attribution.callIdHash) &&
-      isNonEmptyString(attribution.playbackIdHash) &&
+    isValidIdHash(attribution.callIdHash) &&
+      isValidIdHash(attribution.playbackIdHash) &&
       isPositiveSafeInteger(attribution.playbackGeneration),
     "malformed_attribution",
   );
@@ -230,15 +237,18 @@ function isNonEchoSpeechFrame(speech) {
   return speech.speechCandidate === true && speech.likelyEcho === false;
 }
 
-// Decodes exactly one captured callee frame through the same mu-law ->
+// Decodes exactly one captured frame (either leg) through the same mu-law ->
 // PCM16 -> WAV pipeline `track-analysis.mjs` already uses for its own
 // aggregate silence counts, so "audible" here always agrees with what
 // `describeTrackWav` would report for the same bytes -- never a raw
 // byte-equality guess against a single literal silence code (which misses
 // near-silent codes such as `0x7f`, and would call an all-`0xff` generation
-// "audible" if any other byte happened to appear). This is only ever used
-// for the callee (playback) leg; the caller leg's own speech/echo evidence
-// is supplied externally (see `validateCallerSpeech` above).
+// "audible" if any other byte happened to appear). This decides each
+// callee (playback) frame's own silence classification directly; for the
+// caller leg, the system of record for speech/echo evidence is the
+// externally-supplied `speech` (see `validateCallerSpeech` above) -- this
+// is used there only as a payload-consistency cross-check against a
+// *claimed* `speechCandidate`, never to independently derive it.
 function isAudibleFrame(packet, profile) {
   const reconstruction = reconstructTrackPcm([packet], { profile });
   const wav = buildTrackWav(reconstruction, { profile });
@@ -619,6 +629,29 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       reasons.push(CUTOFF_REASONS.RESIDUAL_SILENCE_ONLY);
     }
 
+    // A residual old-generation frame only counts as trustworthy evidence
+    // of actual leakage when it could plausibly still belong to the same
+    // cutover this barge-in triggered. Once the *entire* observed new
+    // generation window has already closed strictly before this onset, the
+    // old -> new transition already happened earlier, independent of this
+    // caller's speech (this onset cannot be what caused it -- see the
+    // onset-vs-new-generation-window exclusion above, which this mirrors on
+    // the other side of that same window). A single old-attributed frame
+    // straggling in even later than that is then indistinguishable from
+    // ordinary network jitter on a stream nothing is still feeding, not
+    // confirmed concurrent playback this barge-in failed to stop. This does
+    // not apply when the new generation's own window ends at or after this
+    // onset (the ordinary, expected case: the residual frame genuinely
+    // overlaps the live cutover), nor when no new generation was observed
+    // at all (there is then no "already closed" window to have moved past).
+    if (
+      residualFrameCount > 0 &&
+      lastNewFrameArrivalMs !== null &&
+      lastNewFrameArrivalMs < bargeInStartMs
+    ) {
+      reasons.push(CUTOFF_REASONS.OLD_FRAME_AFTER_NEW_GENERATION_ENDED);
+    }
+
     // The unattributed-gap check covers the full remainder of the observed
     // capture, not just the span between the two anchors -- an unattributed
     // frame arriving after both anchors could still be an unidentified
@@ -635,24 +668,12 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       reasons.push(CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW);
     }
 
-    // A capture with zero callee observations at or after the barge-in
-    // cannot support any claim about what actually happened to the callee
-    // stream once the caller actually interrupted -- the diagnostic
-    // `cutoffDelayMs` arithmetic below is still computed and reported (it
-    // only depends on the two anchors, both already observed), but this
-    // withholds it from `determinable`.
-    const windowEndAfterBargeIn = Math.max(
-      ...frames.map((frame) => frame.arrivalMs),
-    );
-    if (windowEndAfterBargeIn < bargeInStartMs) {
-      reasons.push(CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN);
-    }
-
     // Signed: negative means the old generation had already stopped
     // arriving before the caller's barge-in was even observed. Kept
     // alongside the non-negative `bargeInCutoffMs` (the shape the evidence
     // contract's `media.bargeInCutoffMs` -- a `nat` -- can actually accept)
-    // rather than silently clamping the only reported delay value.
+    // rather than silently clamping the only reported delay value. Computed
+    // before the observation-gap checks below, which both consult it.
     cutoffDelayMs =
       lastOldFrame.arrivalMs + profile.packetizationMs - bargeInStartMs;
     bargeInCutoffMs = Math.max(0, cutoffDelayMs);
@@ -660,6 +681,34 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     // actually satisfy that field's own formal validator, not just this
     // module's own guess at what "non-negative safe integer" means.
     nat(bargeInCutoffMs, "media.bargeInCutoffMs");
+
+    // A capture with zero callee observations at or after the barge-in
+    // cannot support any claim about what actually happened to the callee
+    // stream once the caller actually interrupted -- the diagnostic
+    // `cutoffDelayMs` arithmetic above is still computed and reported (it
+    // only depends on the two anchors, both already observed), but this
+    // withholds it from `determinable`.
+    const windowEndAfterBargeIn = Math.max(
+      ...frames.map((frame) => frame.arrivalMs),
+    );
+    if (windowEndAfterBargeIn < bargeInStartMs) {
+      reasons.push(CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN);
+    } else if (
+      cutoffDelayMs < 0 &&
+      (firstNewFrameArrivalMs === null ||
+        firstNewFrameArrivalMs > bargeInStartMs)
+    ) {
+      // There *is* some callee observation at or after the onset (the
+      // branch above did not fire), but a strictly negative `cutoffDelayMs`
+      // means the old generation's own last observed frame ended measurably
+      // before this onset -- not at the same instant -- and nothing, old or
+      // new, was actually observed bridging that gap up to the onset
+      // itself (no new-generation frame had arrived yet by then either).
+      // The negative delay is then an artifact of an unobserved span, not
+      // confirmation the cutover had already completed cleanly before the
+      // caller spoke.
+      reasons.push(CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN);
+    }
   }
 
   return {

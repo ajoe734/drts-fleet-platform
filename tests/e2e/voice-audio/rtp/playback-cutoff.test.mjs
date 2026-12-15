@@ -119,9 +119,24 @@ function alternatingPayload(a, b) {
 
 const SEQ_MOD = 0x10000;
 const TS_MOD = 0x100000000;
-const CALL_ID = "call-abc";
 
-function attribution(generation, playbackIdHash = `pb-${generation}`) {
+// Every `callIdHash`/`playbackIdHash` fixture must be a real 64-character
+// lowercase-hex digest -- the format `measurePlaybackCutoff` now requires,
+// matching every other `*Hash` field in this evidence contract (see
+// `evidence/format.mjs`'s own `hash`). This is not a literal SHA-256 of
+// anything; it is just a deterministic, readable stand-in that hex-encodes
+// a short test label (always `[0-9a-f]`, by construction) and zero-pads it
+// out to exactly 64 characters, so two different labels never collide.
+function idHash(label) {
+  return Buffer.from(label, "utf8")
+    .toString("hex")
+    .padEnd(64, "0")
+    .slice(0, 64);
+}
+
+const CALL_ID = idHash("call-abc");
+
+function attribution(generation, playbackIdHash = idHash(`pb-${generation}`)) {
   return {
     callIdHash: CALL_ID,
     playbackIdHash,
@@ -205,9 +220,9 @@ function mergeCall(...tracks) {
 const selector = Object.freeze({
   callIdHash: CALL_ID,
   oldPlaybackGeneration: 1,
-  oldPlaybackIdHash: "pb-1",
+  oldPlaybackIdHash: idHash("pb-1"),
   newPlaybackGeneration: 2,
-  newPlaybackIdHash: "pb-2",
+  newPlaybackIdHash: idHash("pb-2"),
 });
 
 test("minimal counterexample: barge-in start comes from the caller's own speech onset, not the callee's new-generation frame", () => {
@@ -419,7 +434,7 @@ test("cross-generation: a third playback attempt present in the capture is repor
     attributionFor: (pos) => {
       if (pos < 2) return attribution(1);
       if (pos < 4) return attribution(2);
-      return attribution(3, "pb-3"); // a later, third generation (chained barge-in)
+      return attribution(3, idHash("pb-3")); // a later, third generation (chained barge-in)
     },
   });
   const caller = callerBargeInAt(40);
@@ -439,9 +454,9 @@ test("a retried playback attempt within the selected old generation is reported 
   const callee = buildCalleeTrack({
     positions: [0, 1, 2],
     attributionFor: (pos) => {
-      if (pos === 0) return attribution(1, "pb-1");
-      if (pos === 1) return attribution(1, "pb-1-retry");
-      return attribution(2, "pb-2");
+      if (pos === 0) return attribution(1, idHash("pb-1"));
+      if (pos === 1) return attribution(1, idHash("pb-1-retry"));
+      return attribution(2, idHash("pb-2"));
     },
   });
   const caller = callerBargeInAt(40);
@@ -843,7 +858,7 @@ test("rejects a caller packet whose top-level callIdHash names a different call,
   });
   const caller = callerBargeInAt(40).map((packet) => ({
     ...packet,
-    callIdHash: "other-call",
+    callIdHash: idHash("other-call"),
   }));
   assert.throws(
     () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
@@ -883,8 +898,8 @@ test("rejects a callee packet whose attribution names a different call", () => {
     attributionFor: (pos) =>
       pos === 1
         ? {
-            callIdHash: "other-call",
-            playbackIdHash: "pb-1",
+            callIdHash: idHash("other-call"),
+            playbackIdHash: idHash("pb-1"),
             playbackGeneration: 1,
           }
         : attribution(pos < 2 ? 1 : 2),
@@ -900,7 +915,7 @@ test("rejects a duplicate arrival whose attribution disagrees with the first arr
   const callee = buildCalleeTrack({
     positions: [0, 1, 2, 1],
     attributionFor: (pos, index) =>
-      attribution(1, index === 3 ? "pb-conflict" : "pb-1"),
+      attribution(1, index === 3 ? idHash("pb-conflict") : idHash("pb-1")),
   });
   const caller = callerBargeInAt(0);
   assert.throws(
@@ -914,7 +929,7 @@ test("rejects a playback ID that is reported under two different generations", (
     positions: [0, 1, 2],
     attributionFor: (pos) => ({
       callIdHash: CALL_ID,
-      playbackIdHash: "pb-shared",
+      playbackIdHash: idHash("pb-shared"),
       playbackGeneration: pos < 2 ? 1 : 2,
     }),
   });
@@ -1090,7 +1105,7 @@ test("rejects a selector whose new generation is not strictly greater than the o
       measurePlaybackCutoff(packets, {
         callIdHash: CALL_ID,
         oldPlaybackGeneration: 2,
-        oldPlaybackIdHash: "pb-2",
+        oldPlaybackIdHash: idHash("pb-2"),
         newPlaybackGeneration: 2,
         newPlaybackIdHash: "pb-2b",
       }),
@@ -1109,9 +1124,9 @@ test("rejects a selector missing callIdHash or either playbackIdHash", () => {
     () =>
       measurePlaybackCutoff(packets, {
         oldPlaybackGeneration: 1,
-        oldPlaybackIdHash: "pb-1",
+        oldPlaybackIdHash: idHash("pb-1"),
         newPlaybackGeneration: 2,
-        newPlaybackIdHash: "pb-2",
+        newPlaybackIdHash: idHash("pb-2"),
       }),
     /invalid_selector/,
   );
@@ -1121,7 +1136,7 @@ test("rejects a selector missing callIdHash or either playbackIdHash", () => {
         callIdHash: CALL_ID,
         oldPlaybackGeneration: 1,
         newPlaybackGeneration: 2,
-        newPlaybackIdHash: "pb-2",
+        newPlaybackIdHash: idHash("pb-2"),
       }),
     /invalid_selector/,
   );
@@ -1135,4 +1150,153 @@ test("precisionMs reports the fixed PCMU packetization bound on every result", (
   const caller = callerBargeInAt(0);
   const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
   assert.equal(result.precisionMs, 20);
+});
+
+test("U1: a stray old-generation frame arriving after the new generation's own observed window has already closed is not confirmed residual, even though the raw arithmetic still has an anchor to compute against", () => {
+  // Old generation observed at 0ms and -- late, reordered -- at 120ms; the
+  // new generation is observed continuously at 40/60/80ms, fully starting
+  // and ending well before the caller's only onset (100ms). By the time the
+  // caller actually spoke, this capture already shows the system had moved
+  // on to the new generation and (as far as this window shows) stayed
+  // there; the 120ms old frame cannot be confirmed as genuine concurrent
+  // playback this barge-in failed to stop -- it is indistinguishable from a
+  // severely delayed packet of a generation that was superseded well
+  // before the onset, by an unrelated earlier transition this pair's
+  // selector does not cover.
+  const callee = buildCalleeTrack({
+    positions: [0, 2, 3, 4, 1],
+    arrivals: [0, 40, 60, 80, 120],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4, 5],
+    payloadByte: (pos) => (pos < 5 ? 0xff : 0x31),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 100);
+  assert.equal(result.lastOldFrame.arrivalMs, 120);
+  assert.equal(result.residualFrameCount, 1);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 40);
+  assert.equal(result.bargeInCutoffMs, 40);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.OLD_FRAME_AFTER_NEW_GENERATION_ENDED,
+  ]);
+});
+
+test("U1 (control): the same late old-generation frame is confirmed residual once the onset itself lands at the new generation's own first observed frame, instead of well after its last one", () => {
+  // Identical callee capture to U1 above; only the caller's onset moves
+  // from 100ms (after the new generation's observed window [40,80] has
+  // already closed) to 40ms (exactly when that window opens) -- this is
+  // the ordinary cutover case the production route's own `handleBargeIn()`
+  // reacts to, and the 120ms old frame is now a genuine, confirmed
+  // residual of *this* barge-in, not a stray leftover of an earlier one.
+  const callee = buildCalleeTrack({
+    positions: [0, 2, 3, 4, 1],
+    arrivals: [0, 40, 60, 80, 120],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4, 5],
+    payloadByte: (pos) => (pos < 2 ? 0xff : 0x31),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 40);
+  assert.equal(result.lastOldFrame.arrivalMs, 120);
+  assert.equal(result.residualFrameCount, 1);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 100);
+  assert.equal(result.bargeInCutoffMs, 100);
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, []);
+});
+
+test("U2: a large, wholly unobserved gap between the old generation's last frame and a much later onset is not a confirmed clean cutoff, even though the only callee frame after the onset is already the new generation", () => {
+  // Old generation observed only at 0/20ms; the caller's only onset is at
+  // 200ms, 160ms after the old generation's last observed frame ended --
+  // and the new generation's own first frame does not arrive until 220ms,
+  // *after* the onset. Nothing (old or new) was actually observed in the
+  // 180ms between the old generation's last frame and the onset; a
+  // negative `cutoffDelayMs` here is a diagnostic about that unobserved
+  // span, not confirmation the old generation had already, genuinely,
+  // stopped cleanly before the caller spoke -- `NO_OBSERVATION_AFTER_BARGE_IN`
+  // does not catch this, because *some* callee frame (the new one, at
+  // 220ms) was observed after the onset; it is just the wrong frame to
+  // establish anything about the onset instant itself.
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, 20, 220],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.lastOldFrame.arrivalMs, 20);
+  assert.equal(result.residualFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, -160);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("source identity: callIdHash and both playbackIdHash selector fields must be real 64-character hex digests, the same format every other *Hash field in this evidence contract already requires", () => {
+  // `h`/`o`/`n` are each a valid 64-char lowercase-hex digest (made of
+  // repeated hex digits, but still structurally valid) -- a legitimate
+  // control showing the format check accepts any conforming digest, not
+  // just this file's own `idHash`-derived fixtures. The three invalid
+  // variants -- a blank callIdHash, two blank playbackIdHash values, and
+  // a callIdHash `scenario/timeline.mjs`'s own correlation check already
+  // rejects (`applyEvent` on `{ callIdHash: "constructor", ... }` yields
+  // `missing_correlation`, via `Object.hasOwn(Object.prototype, ...)`) --
+  // must all be rejected here too, not accepted as "non-empty enough".
+  const [h, o, n] = Array.from("abc", (c) => c.repeat(64));
+  const buildCapture = (callIdHash, oldId, newId) => {
+    const caller = buildCallerTrack({
+      callIdHash,
+      positions: [0, 1],
+      payloadByte: (pos) => (pos ? 0x31 : 0xff),
+    });
+    const callee = buildCalleeTrack({
+      callIdHash,
+      positions: [0, 1],
+      attributionFor: (pos) => ({
+        ...attribution(pos + 1, pos ? newId : oldId),
+        callIdHash,
+      }),
+    });
+    return mergeCall(caller, callee);
+  };
+
+  const controlResult = measurePlaybackCutoff(buildCapture(h, o, n), {
+    ...selector,
+    callIdHash: h,
+    oldPlaybackIdHash: o,
+    newPlaybackIdHash: n,
+  });
+  assert.equal(controlResult.determinable, true);
+  assert.deepEqual(controlResult.reasons, []);
+  assert.equal(controlResult.bargeInCutoffMs, 0);
+
+  for (const [id, oldId, newId] of [
+    [" ", o, n],
+    [h, " ", "  "],
+    ["constructor", o, n],
+  ]) {
+    assert.throws(
+      () =>
+        measurePlaybackCutoff(buildCapture(id, oldId, newId), {
+          ...selector,
+          callIdHash: id,
+          oldPlaybackIdHash: oldId,
+          newPlaybackIdHash: newId,
+        }),
+      /invalid_selector/,
+    );
+  }
 });
