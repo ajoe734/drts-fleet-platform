@@ -13,7 +13,7 @@ points so the team can answer three different questions quickly:
   Current fixed-SHA audit, actual deletions, formal-caller regressions, remaining
   duplicate paths, and corrected interpretation of the hosted SIP/model simulation.
 - [Actionable remediation work items and parallel ownership — 2026-12-15](03-runbooks/project-remediation-work-items-20261215.md)
-  39 document work items mapped back to existing tasks, with exact scopes,
+  43 document work items mapped back to existing tasks, with exact scopes,
   reuse/removal plans, dependencies, positive/negative acceptance and evidence.
   [Machine-readable supplement](03-runbooks/project-remediation-task-supplement-20261215.json)
   is a reviewable specification, not a second runtime task board.

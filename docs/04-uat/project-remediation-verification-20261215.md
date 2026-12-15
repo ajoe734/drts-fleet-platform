@@ -13,10 +13,10 @@
 本輪有三項實際成果：
 
 1. **已刪可確定無用的程式**：六個孤立工具工廠及六個孤兒型別、未接正式通話的文字語言 heuristic、Channel 誤複製的 Fleet 資料及三個無用 UI exports、Fleet 已被 Academy 取代的 training stub。有效 service/repository 回歸保留或移到正式 caller。
-2. **已把未完工作變成詳細規格**：[39 份工作說明](../03-runbooks/project-remediation-work-items-20261215.md)與[機器可讀補充](../03-runbooks/project-remediation-task-supplement-20261215.json)。14 份語音／整合、15 張原音訊卡、10 份平台切片，均有來源、symbol、步驟、保留／刪除、write scopes、相依、正負驗收及證據。
+2. **已把未完工作變成詳細規格**：[43 份工作說明](../03-runbooks/project-remediation-work-items-20261215.md)與[機器可讀補充](../03-runbooks/project-remediation-task-supplement-20261215.json)。18 份語音／整合（其中 V15–V18 為後續複核補入）、15 張原音訊卡、10 份平台切片，均有來源、symbol、步驟、保留／刪除、write scopes、相依、正負驗收及證據。
 3. **已改正進度與驗收判讀**：不重報已合併修復為未開發；同時指出 #3910 的 hosted live-model 模擬有真執行，但「叫車和 Geo 零成功工具仍通過」的判準不足，不能認列正式 Asterisk／API／PG 叫車閉環。
 
-V01 是本輪清理候選，P03 的 stub 也已清；其餘工作包括程式缺口、候選審查、整合與外部驗收。**39 是工作說明數，不是新增39張卡，也不是39個全未開發功能。** 原 task ID、owner/reviewer、歸檔與完成歷史應由現行 Supervisor 接回，本次沒有建立第二個看板。
+V01 是本輪清理候選，P03 的 stub 也已清；其餘工作包括程式缺口、候選審查、整合與外部驗收。**43 是工作說明數，不是新增43張卡，也不是43個全未開發功能。** 原 task ID、owner/reviewer、歸檔與完成歷史應由現行 Supervisor 接回，本次沒有建立第二個看板。
 
 ## 2. 最新進度應如何更正
 

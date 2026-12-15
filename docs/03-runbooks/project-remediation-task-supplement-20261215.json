@@ -7,7 +7,16 @@
   "timezone": "Asia/Taipei",
   "code_audit_sha": "1a245e19e00bc62a1c4f4794f7da03d6568e0baa",
   "definition_status": "reviewable_supplement_not_runtime_task_board",
-  "work_items_count": 39,
+  "work_items_count": 43,
+  "follow_up_additions": [
+    {
+      "by": "Claude re-check of this pull request",
+      "date": "2026-12-15",
+      "work_items": ["V15", "V16", "V17", "V18"],
+      "based_on_commit": "c85518a966c04a21f1f2c636c75075f4d77d2237",
+      "basis": "Gaps found while verifying the old-test mapping table. Reproduced with the formal VoiceDomainToolPorts and the existing f05-f06-f08-f11 unit harness using a temporary probe that is not committed. PostgreSQL, the HTTP gateway and the media worker were not run."
+    }
+  ],
   "execution_document": "docs/03-runbooks/project-remediation-work-items-20261215.md",
   "verification_document": "docs/04-uat/project-remediation-verification-20261215.md",
   "runtime_board_observed": false,
@@ -30,7 +39,7 @@
         "paths": [
           "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts"
         ],
-        "work_items": ["V02", "V03", "V06", "V08"],
+        "work_items": ["V02", "V03", "V06", "V08", "V15", "V16", "V18"],
         "rule": "One domain writer serializes function-level changes; other owners prepare contracts/services/fixtures independently."
       },
       {
@@ -69,6 +78,15 @@
         "paths": ["tests/fixtures/voice-customer-service/"],
         "work_items": ["V11", "A03", "A11"],
         "rule": "Original EVAL owner owns shared cases/corpus. This cleanup changes test-source pointers only; no case expectations or denominators are altered."
+      },
+      {
+        "paths": [
+          "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+          "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts"
+        ],
+        "work_items": ["V10", "V15", "V16", "V17", "V18"],
+        "rule": "One test writer adds cases in sequence to the shared confirmation harness and PG suites; do not fork another harness."
       }
     ],
     "four_slot_example": [
@@ -87,7 +105,7 @@
     "PSTN is not a prerequisite for the controlled synthetic caller SIP/WAV technical loop.",
     "For every business scenario, require its own semantic/business postconditions; audio/SIP success or a tool in another scenario cannot satisfy them.",
     "Fixtures/simulators are explicit external boundaries; they never stand in for the product logic being accepted. Unknown sim route/method must fail clearly.",
-    "39 document work items are not 39 newly registered cards; V01 records the current cleanup, P03 is partial cleanup plus remaining metrics, and others reuse original tasks or require current-board resolution.",
+    "43 document work items are not 43 newly registered cards; V01 records the current cleanup, P03 is partial cleanup plus remaining metrics, and others reuse original tasks or require current-board resolution.",
     "No product, database, PBX, Docker or browser server on this VM. Run bounded unit/typecheck here; runtime acceptance uses existing authorized hosted workflows.",
     "No irreversible release/merge or user-visible deployment is performed by this documentation supplement."
   ],
@@ -1106,6 +1124,287 @@
       ],
       "external_requirements": [],
       "related_prs": [3966],
+      "owner_role": "原正式語音領域實作 owner",
+      "reviewer_role": "獨立正式 caller / 契約 reviewer",
+      "task_resolution_required": true,
+      "registration_required": false
+    },
+    {
+      "work_item_id": "V15",
+      "canonical_task_ids": [
+        "VCS-BOOK-001",
+        "VCS-CHANGE-001",
+        "VCS-HANDOFF-001",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210"
+      ],
+      "title": "產品需專人處理時，把轉人工建議交給模型",
+      "priority": "P1",
+      "observed_status": "domain_reproduced_missing_handoff_suggestion",
+      "finding_refs": ["NEW-PRODUCT-HANDOFF-20261215"],
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "apps/voice-media-worker/src/server/native-voice-route.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts"
+      ],
+      "symbols": [
+        "mapQualificationError",
+        "ConfirmedEffectRejectedError",
+        "VoiceDomainToolPorts.rejected",
+        "VOICE_PRODUCT_HANDOFF_REQUIRED",
+        "suggested_next_actions"
+      ],
+      "implementation_steps": [
+        "現況（以正式 domain 加測試替身重現）：確認建單時若產品需專人處理，mapQualificationError 回 null，原錯誤直接拋出；沒有建單，但 intent 停在 open，也沒有 create_booking_failed 事件。依程式追讀，worker 會把它轉成 CAPABILITY_UNAVAILABLE 交給模型，不帶任何下一步建議；這一段未實跑。",
+        "mapQualificationError 只針對 VOICE_PRODUCT_HANDOFF_REQUIRED 改回 CAPABILITY_UNAVAILABLE，並讓 suggested_next_actions: [\"request_handoff\"] 經 ConfirmedEffectRejectedError 與 rejected() 帶進工具結果。建單與改單共用這一處，不各寫一份。",
+        "契約已有這個錯誤碼與建議欄位，不新增錯誤碼。該函式的註解寫明不在契約內的錯誤一律重新拋出，須同步更新；VOICE_QUALIFICATION_STALE 等其他錯誤維持原行為。",
+        "只提供建議。是否呼叫 request_handoff、如何向來電者說明由模型決定，伺服器不自動轉接。",
+        "更新 r03-qualification 既有三處預期拋錯的斷言（多車隊授權、指定產品、確認時產品失效），改驗回傳結果；零訂單、零收據的斷言保留。若產品決定維持拋錯，須在原卡記錄該決定並關閉本項。"
+      ],
+      "reuse_targets": [
+        "native-confirmation-wiring.ts 已使用的同一種回傳形狀",
+        "既有 rejected／ConfirmedEffectRejectedError 失敗處理",
+        "V12 的 request_handoff 正式流程"
+      ],
+      "remove_targets": [
+        "產品需專人時直接拋錯的分支",
+        "不新增自動轉接、關鍵字判斷或第二個轉人工入口"
+      ],
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts"
+      ],
+      "depends_on_work_items": [],
+      "coordination": "現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。voice-domain-tool-ports.ts 另有 #3887 修改中，須先排定順序；r03-qualification 與 V10 共用。轉接後的排隊與實際接通由 V12 驗收。",
+      "positive_acceptance": [
+        "確認時產品需專人：工具結果為 rejected／CAPABILITY_UNAVAILABLE，且建議包含 request_handoff",
+        "intent 轉為 failed，並有對應的 create_booking_failed 或 change_booking_failed 事件",
+        "同一通電話可接著呼叫 request_handoff"
+      ],
+      "negative_acceptance": [
+        "零訂單、零收據、零派遣",
+        "其他資格錯誤不會被標成需轉人工",
+        "沒有席位或轉人工能力時，不得向來電者說已接通"
+      ],
+      "evidence_required": [
+        "同一測試修前與修後的結果",
+        "hosted PG 的訂單、收據、intent 與事件 readback",
+        "模型實際收到的工具結果內容"
+      ],
+      "validation_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts --maxWorkers=1 --no-file-parallelism",
+        "既有 hosted PG gate：r03-qualification.integration.test.ts（不得在本 VM 啟 PG）"
+      ],
+      "external_requirements": [],
+      "related_prs": [3804, 3887],
+      "owner_role": "原正式語音領域實作 owner",
+      "reviewer_role": "獨立正式 caller / 契約 reviewer",
+      "task_resolution_required": true,
+      "registration_required": false
+    },
+    {
+      "work_item_id": "V16",
+      "canonical_task_ids": [
+        "VCS-CONFIRM-001",
+        "VCS-BOOK-001",
+        "VCS-CHANGE-001",
+        "VCS-REFUND-001"
+      ],
+      "title": "確認後執行前，所有動作統一重驗提案內容雜湊",
+      "priority": "P2",
+      "observed_status": "domain_reproduced_missing_payload_hash_check",
+      "finding_refs": ["NEW-PAYLOAD-HASH-20261215"],
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/common/idempotency/canonical-json.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "infra/migrations/V0147__voice_continuous_llm_multi_task.sql"
+      ],
+      "symbols": [
+        "executeConfirmedProposalEffect",
+        "hashPayload",
+        "computePayloadHash",
+        "voice.proposal.payload_hash"
+      ],
+      "implementation_steps": [
+        "現況：只有回撥會重驗雜湊。改單、取消、退款的提案內容若在確認前被改動，仍會照改動後的內容執行（以正式 domain 加測試替身重現）；建單與客訴案件依程式追讀也沒有檢查。目前程式建立提案後只更新 status，須由外部直接改資料庫才會發生，屬防護不一致，優先度較低。",
+        "先統一雜湊函式，不能直接加上比對。建單、改單、取消、客訴、退款五個 prepare 使用 hashPayload，結果受欄位順序影響；payload 存入 jsonb 再讀回後順序可能改變，直接比對會把正常的確認也擋掉。五處都先改用 computePayloadHash。hashPayload 另有一處用於產生乘客識別碼，不要更動。",
+        "在 executeConfirmedProposalEffect 入口統一比對一次，不符就拒絕且不進入任何 effect；回撥原有的比對改用同一處。",
+        "契約沒有專用錯誤碼。由 owner 從現有錯誤碼中選定一個能引導模型重新準備提案的，不為此新增。回撥目前回 IDENTITY_REQUIRED，若改變須同步更新既有回歸。",
+        "明定部署交接：上線時尚未過期的舊提案（效期 180 秒）帶的是舊雜湊，須要求重新確認，不得為了相容而略過比對。"
+      ],
+      "reuse_targets": [
+        "common/idempotency/canonical-json.ts 的 computePayloadHash",
+        "回撥現有的重驗與 formal-domain-regression 的回撥竄改案例",
+        "ConfirmedEffectRejectedError 的回滾與失敗事件"
+      ],
+      "remove_targets": [
+        "五個 prepare 對 hashPayload 的使用",
+        "回撥 effect 內重複的比對；不在每個 effect 各寫一份"
+      ],
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts",
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts"
+      ],
+      "depends_on_work_items": [],
+      "coordination": "現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。#3887 的換車提案已使用 computePayloadHash，且修改同一檔案，須先排定順序。此項不屬於 V09 的嵌入式 factory 清理。",
+      "positive_acceptance": [
+        "所有提案類型經真 PG 寫入並讀回後，未改動者都能正常確認",
+        "確認重送仍只產生一次結果"
+      ],
+      "negative_acceptance": [
+        "內容被改動的提案一律拒絕，訂單、退款、案件與回撥都沒有副作用",
+        "只有欄位順序不同的提案不得被拒；須用真 PG 的 jsonb 讀回驗證，記憶體替身測不出來"
+      ],
+      "evidence_required": [
+        "每種提案的竄改與未竄改結果對照",
+        "真 PG 讀回後的雜湊比對結果",
+        "部署交接時舊提案的處理結果"
+      ],
+      "validation_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts --maxWorkers=1 --no-file-parallelism",
+        "既有 hosted PG gate：r03-confirm-tx-dispatch 與 r03-callback-recipient integration suite（不得在本 VM 啟 PG）"
+      ],
+      "external_requirements": [],
+      "related_prs": [3887],
+      "owner_role": "原正式語音領域實作 owner",
+      "reviewer_role": "獨立正式 caller / 契約 reviewer",
+      "task_resolution_required": true,
+      "registration_required": false
+    },
+    {
+      "work_item_id": "V17",
+      "canonical_task_ids": [
+        "VCS-CHANGE-001",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210"
+      ],
+      "title": "補測試：訂單缺少資格或需求資料時不得改單",
+      "priority": "P2",
+      "observed_status": "guard_verified_regression_test_missing",
+      "finding_refs": ["NEW-CHANGE-BASELINE-20261215"],
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts"
+      ],
+      "symbols": [
+        "bookingQualification",
+        "bookingRequirements",
+        "prepare_booking_change",
+        "respond_to_confirmation"
+      ],
+      "implementation_steps": [
+        "現況：訂單缺少 bookingQualification 或 bookingRequirements 時，確認改單會回 CAPABILITY_UNAVAILABLE，且不寫入任何變更。已用正式 domain 加測試替身實測三種情況，行為正確，但沒有測試守住。",
+        "補參數化測試：缺任一資料，分別改人數、行李尺寸、特殊需求，以及只改行李數；都要驗錯誤碼與零寫入。",
+        "由產品決定 prepare 是否提前拒絕。現在來電者會先聽完覆誦、回答確認，之後才被拒絕。若要提前拒絕，確認階段的檢查仍須保留，並先向 domain writer 協調寫入範圍。",
+        "用 PG 盤點是否有來電者查得到、但缺少這些資料的訂單。目前程式只有語音建單會寫入這份資料，其他通路的訂單若被授權查詢就會落入此情況；是否實際存在尚未查證。若存在，拒絕時應提供可行的下一步，回傳形狀沿用 V15。"
+      ],
+      "reuse_targets": [
+        "f05-f06-f08-f11 既有的確認測試 harness",
+        "r03-qualification 既有的 PG 建單與改單輔助函式"
+      ],
+      "remove_targets": [
+        "不恢復舊 factory 只改行李數時略過需求資料的做法",
+        "不以預設值補出缺少的需求資料"
+      ],
+      "write_scopes": [
+        "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts"
+      ],
+      "depends_on_work_items": [],
+      "coordination": "現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。與 V15、V16、V18 共用同一個 unit harness，r03-qualification 與 V10 共用，依序加入案例。",
+      "positive_acceptance": ["資料完整的訂單改單行為不變"],
+      "negative_acceptance": [
+        "缺任一資料時所有改單欄位都被拒絕，訂單內容與版本不變",
+        "不得默默丟掉輪椅、人數等需求後回報成功"
+      ],
+      "evidence_required": [
+        "參數化測試結果",
+        "移除正式檢查後測試會失敗的證明",
+        "盤點查詢的範圍與筆數，不得包含個資"
+      ],
+      "validation_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts --maxWorkers=1 --no-file-parallelism",
+        "既有 hosted PG gate：r03-qualification.integration.test.ts（不得在本 VM 啟 PG）"
+      ],
+      "external_requirements": [],
+      "related_prs": [3804],
+      "owner_role": "原正式語音領域實作 owner",
+      "reviewer_role": "獨立正式 caller / 契約 reviewer",
+      "task_resolution_required": true,
+      "registration_required": false
+    },
+    {
+      "work_item_id": "V18",
+      "canonical_task_ids": [
+        "VCS-CHANGE-001",
+        "VCS-ORDERCORE-001",
+        "VOICE-R03-CONFIRM-TX-DISPATCH-20261210"
+      ],
+      "title": "確認時重驗訂單狀態：修正改單會改到已完成訂單，並補取消的測試",
+      "priority": "P1",
+      "observed_status": "domain_reproduced_change_after_completion_defect",
+      "finding_refs": ["NEW-CHANGE-STATUS-20261215"],
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts",
+        "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts"
+      ],
+      "symbols": [
+        "executeConfirmedProposalEffect（change_booking、cancel_booking）",
+        "isOrderCancelableWindow",
+        "commitVoiceOrderMutation",
+        "finalizeDriverTaskCompletionInTransaction"
+      ],
+      "implementation_steps": [
+        "現況缺陷：改單提案建立後、來電者確認前，訂單若轉為已完成，確認仍回成功並改掉訂單內容。已用正式 domain 加測試替身重現：狀態維持 completed，行李數由 0 變 2。真 PG 尚未重現。取消在相同情況會正確拒絕，但沒有測試。",
+        "原因：改單在確認時只比對版本，不檢查狀態；依程式追讀，完成行程的寫入不會遞增 aggregateVersion，版本比對因此擋不住。",
+        "修法：改單在前置讀取與 commitVoiceOrderMutation 已鎖定的資料列上各檢查一次狀態，與 prepare_booking_change 共用同一個判斷。訂單已完成或已取消時回 ORDER_VERSION_CHANGED，不寫入。",
+        "不要只靠在完成行程時遞增版本來修。那會影響派遣等其他寫入者，也不能取代狀態檢查。",
+        "行程進行中（on_trip、proof_pending）能否改單由產品定案。目前 prepare 與確認都沒有擋，不得自行推定。",
+        "補測試：改單與取消，分別在版本相同但狀態為已完成、已取消時確認；PG 測試另驗前置讀取之後、取得鎖之前訂單才完成的情況。"
+      ],
+      "reuse_targets": [
+        "取消流程在鎖定前後各檢查一次的既有做法",
+        "prepare_booking_change 既有的狀態判斷",
+        "r03-confirm-tx-dispatch (d)/(e) 的 PG fixture"
+      ],
+      "remove_targets": [
+        "只以版本判斷訂單能否改單的假設",
+        "不新增第二套訂單狀態規則"
+      ],
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts",
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts"
+      ],
+      "depends_on_work_items": [],
+      "coordination": "現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。#3887 修改同一檔案，且目前同樣沒有這項檢查，須先排定順序。若判定需要修改 owned-mobility.service.ts，先與 P02、V08 協調。",
+      "positive_acceptance": [
+        "未完成的訂單改單與取消行為不變",
+        "狀態改變時模型會收到訂單已變更的結果，可如實告知來電者"
+      ],
+      "negative_acceptance": [
+        "已完成或已取消的訂單不得被改單或取消，訂單內容、版本、派遣與收據都不變",
+        "前置讀取後才完成的訂單，須在鎖定後被擋下"
+      ],
+      "evidence_required": [
+        "改單案例修前失敗、修後通過的同一測試",
+        "真 PG 的並行順序與訂單 readback",
+        "行程進行中能否改單的產品決定"
+      ],
+      "validation_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts --maxWorkers=1 --no-file-parallelism",
+        "既有 hosted PG gate：r03-confirm-tx-dispatch.integration.test.ts（不得在本 VM 啟 PG）"
+      ],
+      "external_requirements": [],
+      "related_prs": [3761, 3887],
       "owner_role": "原正式語音領域實作 owner",
       "reviewer_role": "獨立正式 caller / 契約 reviewer",
       "task_resolution_required": true,
