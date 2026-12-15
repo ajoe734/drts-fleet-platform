@@ -296,6 +296,10 @@ def material_task_fingerprint(
         "task_id": record.id,
         "waiting_for": raw.get("waiting_for"),
     }
+    # An updated receipt for an existing key can unblock a waiting owner.
+    # Keep the ordinary task fingerprint stable outside acceptance.
+    if record.status == "acceptance" and isinstance(evidence, Mapping) and evidence:
+        payload["acceptance_receipts"] = evidence
     if "acceptance_review_request" in raw:
         payload["acceptance_review_request"] = raw["acceptance_review_request"]
     encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str)

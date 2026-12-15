@@ -12,11 +12,13 @@ rework rules in [AI Collaboration Guide §0.7](../../../AI_COLLABORATION_GUIDE.m
 Keep finding-level verification evidence in the existing task artifact and
 reference it at handoff; use the lifecycle below without extra transitions.
 
-1. The owner works on its task branch and may push checkpoint commits. Checkpoints are recoverability evidence, not review candidates.
-2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`.
+1. The owner works on its task branch and may push checkpoint commits. Checkpoints are recoverability evidence, not review candidates. Open the PR as a draft (`gh pr create --draft --base dev`): a draft runs only the checkpoint part of `ci-integ`, reported as `ci-integ (draft checkpoint)`, which is not candidate evidence.
+2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`. The GitHub bus then marks the draft ready, which starts the full CI. Do not run `gh pr ready` yourself, and do not wait for the full CI before handoff.
 3. The reviewer checks that exact SHA. Reviewers do not edit, commit, push, amend, rebase, or change the candidate branch. Approval records `REVIEWED_SHA`, which must exactly equal `CANDIDATE_SHA`.
 4. The GitHub bus records CI and merge only when the PR head is the same candidate SHA. A later push invalidates review/CI evidence and returns the task to `in_progress`.
 5. A merged task with `required_acceptance` enters `acceptance`; record each required key through `record-acceptance`. Tasks with no outstanding acceptance evidence become `done` automatically after the same-SHA merge.
+
+After a reviewer `reopen`, read every finding, fix them all locally, run the related tests, then push once and hand off. Do not push finding by finding. The exceptions are in [`worker-anchor-commit.md`](worker-anchor-commit.md), step 6.
 
 Never call `done` directly. Never use branch-only, a merged commit message, or a stale CI run as a substitute for candidate evidence.
 

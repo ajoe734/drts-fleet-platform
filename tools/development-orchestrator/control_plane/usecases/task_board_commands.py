@@ -147,6 +147,11 @@ class TaskBoardCommandExecutor:
             # grant a scope or finish a dependency while the worker exits.
             tasks = {row["id"]: row for row in state.get("tasks", [])}
             receipts[run_id]["progress_fingerprint"] = material_task_fingerprint(task, tasks)
+            if (command == "progress" and task.get("status") == "acceptance"
+                    and task.get("phase") == "Tooling"):
+                # The CLI lives in the dispatched release, even when the
+                # selector changes before this transaction commits.
+                receipts[run_id]["observed_tooling_release"] = Path(__file__).resolve().parents[4].name
         # Bound task history; one receipt per run, newer entries survive restart.
         while len(receipts) > 32:
             receipts.pop(next(iter(receipts)))

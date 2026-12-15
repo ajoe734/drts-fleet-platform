@@ -15,6 +15,45 @@ NON_PRODUCT_PREFIXES = (
     "tools/task-dispatch/",
 )
 
+# Product paths that none of ci-integ's five E2E jobs reads. A diff made only
+# of these (plus non-product paths) keeps every other product check: lint,
+# typecheck, build, integration, and the root unit suite that runs the
+# *.test.ts files in these same directories.
+#
+# On 2026-12-14, 58 of the 127 PR runs that started the E2E jobs changed
+# nothing else, and their E2E jobs held 4,273 of that day's 19,450 runner
+# minutes.
+E2E_INERT_PREFIXES = (
+    "support/unblock/",
+    "tests/e2e/system-remediation/",
+    "tests/e2e/voice-audio/",
+    "tests/integration/",
+    "tests/unit/",
+)
+
+# Exceptions inside the prefixes above: the E2E jobs do read these.
+# test_classify_change_scope.py follows the references from the E2E jobs and
+# fails, naming the missing entry, when this list falls behind.
+E2E_CONSUMED_PREFIXES = (
+    "tests/e2e/system-remediation/sr-driver-web-001/",
+    "tests/e2e/system-remediation/sr-partner-notify-qa-20260917/",
+    "tests/e2e/system-remediation/sr-qa-tenant-001/",
+    "tests/unit/agency-portal-business/",
+    "tests/unit/enterprise-booking-quote-from-pricing-20261209/",
+    "tests/unit/fleet-portal-verified-principal-canonical-caller-flow-20261015/",
+    "tests/unit/pax-booking-history-20261009/",
+    "tests/unit/pax-bureau-journey-coverage-20261018/",
+    "tests/unit/pax-fare-quote-20261009/",
+    "tests/unit/pax-live-tracking-20261017/",
+    "tests/unit/pax-qa-20261009/",
+    "tests/unit/pax-review-shared-order-demo-20261015/",
+    "tests/unit/pax-web-booking-ui-20261009/",
+    "tests/unit/pax-web-shell-20261009/",
+    "tests/unit/sr-prod-full-surface-rail-20261012/",
+    "tests/unit/staging-release-rail-20261130/",
+    "tests/unit/system-remediation/sr-qa-dispatch-001/",
+)
+
 
 def is_non_product_path(path: str) -> bool:
     normalized = path.strip().removeprefix("./")
@@ -30,6 +69,13 @@ def is_orchestrator_path(path: str) -> bool:
     )
 
 
+def is_e2e_inert_path(path: str) -> bool:
+    normalized = path.strip().removeprefix("./")
+    if normalized.startswith(E2E_CONSUMED_PREFIXES):
+        return False
+    return normalized.startswith(E2E_INERT_PREFIXES)
+
+
 def classify_paths(paths: Iterable[str], *, force_full: bool = False) -> dict[str, str]:
     changed = sorted({path.strip() for path in paths if path.strip()})
     if force_full or not changed:
@@ -42,6 +88,10 @@ def classify_paths(paths: Iterable[str], *, force_full: bool = False) -> dict[st
 
     product = any(not is_non_product_path(path) for path in changed)
     orchestrator = any(is_orchestrator_path(path) for path in changed)
+    e2e = any(
+        not is_non_product_path(path) and not is_e2e_inert_path(path)
+        for path in changed
+    )
     if product and orchestrator:
         scope = "mixed"
     elif product:
@@ -55,7 +105,7 @@ def classify_paths(paths: Iterable[str], *, force_full: bool = False) -> dict[st
         "scope": scope,
         "product": str(product).lower(),
         "orchestrator": str(orchestrator).lower(),
-        "e2e": str(product).lower(),
+        "e2e": str(e2e).lower(),
     }
 
 
