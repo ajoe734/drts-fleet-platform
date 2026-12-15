@@ -607,7 +607,7 @@ export async function verifiedBinding(
   p: VoiceProposalRecord,
   request: RebookRequest,
   tx?: VoiceQueryExecutor,
-  check: "current" | "expired" = "current",
+  check: "current" | "expired" | "abandoned" = "current",
 ): Promise<RebookBinding | null> {
   const b = p.payload?.rebook as RebookBinding | undefined;
   const isCreate = p.effect === "create_booking";
@@ -640,9 +640,8 @@ export async function verifiedBinding(
     p.resourceRefs[0] !== b.bookingRef ||
     p.resourceVersions[b.bookingRef] !== request.resourceVersion ||
     p.expiresAt !== b.expiresAt ||
-    !(check === "current"
-      ? Date.parse(b.expiresAt) > Date.now()
-      : Date.parse(b.expiresAt) <= Date.now()) ||
+    (check === "current" && !(Date.parse(b.expiresAt) > Date.now())) ||
+    (check === "expired" && !(Date.parse(b.expiresAt) <= Date.now())) ||
     !(
       Date.parse(b.expiresAt) <=
       Date.parse(String(request.publicProjection.expires_at))
@@ -655,7 +654,9 @@ export async function verifiedBinding(
     return null;
 
   const unboundStatus =
-    check === "expired" && isCreate && p.status === "expired"
+    isCreate &&
+    ((check === "expired" && p.status === "expired") ||
+      (check === "abandoned" && p.status === "invalidated"))
       ? "abandoned"
       : isCreate
         ? "drafting"

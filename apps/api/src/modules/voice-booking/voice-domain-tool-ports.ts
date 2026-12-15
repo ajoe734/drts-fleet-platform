@@ -40,7 +40,7 @@ import {
   type RebookRequest,
 } from "./voice-rebook-preflight";
 import {
-  expiredReplacement,
+  unsubmittedReplacement,
   recordRebookFailure,
 } from "./voice-rebook-confirmation";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -3190,8 +3190,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           decision_status: res.status,
           proposal_ref: res.proposal.proposalRef,
           confirmation_id: res.confirmationId,
+          ...res.unsubmitted,
         },
         corr,
+        res.unsubmitted
+          ? ["get_operation_status", "request_handoff"]
+          : undefined,
       );
     }
 
@@ -4813,7 +4817,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           proposal.intentId !== intent.intentId
         )
           return null;
-        return expiredReplacement(repo, tx, session, proposal, context, "read");
+        return unsubmittedReplacement(
+          repo,
+          tx,
+          session,
+          proposal,
+          context,
+          "read",
+        );
       });
       if (!expiry)
         return this.rejected(

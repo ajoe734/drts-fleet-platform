@@ -214,7 +214,7 @@ async function verifyStep(
   session: VoiceSessionRecord,
   proposal: VoiceProposalRecord,
   context: RebookContext,
-  check: "current" | "expired",
+  check: "current" | "expired" | "abandoned",
   active?: VoiceConfirmationRecord,
 ) {
   const replacing = isRebook(proposal);
@@ -242,10 +242,13 @@ async function verifyStep(
     tx,
   );
   if (!replacing) return !request;
-  const recordedExpiry = check === "expired" && proposal.status === "expired";
+  const terminal =
+    (check === "expired" && proposal.status === "expired") ||
+    (check === "abandoned" && proposal.status === "invalidated");
   if (
     !request ||
-    (!recordedExpiry &&
+    (check === "abandoned" && !terminal) ||
+    (!terminal &&
       (active
         ? proposal.status !== "awaiting_confirmation"
         : !["prepared", "awaiting_confirmation"].includes(proposal.status)))
@@ -293,7 +296,7 @@ async function verifyStep(
     tx,
   );
   if (
-    recordedExpiry
+    terminal
       ? creation?.state !== "rejected" ||
         creation.operationRef !== refs.createOp ||
         creation.taskRef !== request.taskRef ||
@@ -340,11 +343,49 @@ async function verifyStep(
   );
 }
 
-// An expired second proposal is never executable. Check the same pair,
-// authorization, first confirmation and cancellation receipt as at playback.
-// Only the two confirmation entry points can retire a draft. A status read
-// may reproduce the result of that transition but cannot perform it.
-export async function expiredReplacement(
+function unsubmittedDetails(proposal: VoiceProposalRecord) {
+  const binding = proposal.payload.rebook as RebookBinding;
+  return {
+    operation_ref: proposal.operationRef,
+    cancellation_operation_ref: rebookRefs(binding.attemptRef).cancelOp,
+    original_booking_ref: binding.bookingRef,
+    original_status: "cancelled",
+    submitted: false,
+    effect: proposal.effect,
+    receipt_status: "rejected",
+  };
+}
+
+export const abandonedRebookMessage =
+  "原單已取消。這次重訂已結束，新單未提交也未建立。請查詢兩筆操作，轉人工協助重新核對並另行確認。";
+
+// Only invoked after verifying the active answer and consumed cancellation.
+// Retire this exact intent. No further preparation may reuse the cancellation.
+export async function abandonReplacement(
+  repo: VoiceBookingRepository,
+  tx: VoiceQueryExecutor,
+  proposal: VoiceProposalRecord,
+  causationRef: string,
+  decision: "correct" | "reject",
+) {
+  return recordRebookFailure(
+    repo,
+    tx,
+    proposal,
+    causationRef,
+    null,
+    {
+      ...unsubmittedDetails(proposal),
+      decision,
+      message: abandonedRebookMessage,
+    },
+    "abandoned",
+  );
+}
+
+// Verify both receipts and the same authorization even when reproducing a
+// terminal result. A status read alone may never retire an open proposal.
+export async function unsubmittedReplacement(
   repo: VoiceBookingRepository,
   tx: VoiceQueryExecutor,
   session: VoiceSessionRecord,
@@ -352,24 +393,27 @@ export async function expiredReplacement(
   context: RebookContext,
   mode: "retire" | "read",
 ) {
+  const abandoned = proposal.status === "invalidated";
   if (
     proposal.effect !== "create_booking" ||
     !proposal.payload?.rebook ||
-    (mode === "read" && proposal.status !== "expired") ||
+    (mode === "read" && !abandoned && proposal.status !== "expired") ||
     session.leaseEpoch !== context.trustedContext.leaseEpoch ||
-    !(await verifyStep(repo, tx, session, proposal, context, "expired"))
+    !(await verifyStep(
+      repo,
+      tx,
+      session,
+      proposal,
+      context,
+      abandoned ? "abandoned" : "expired",
+    ))
   )
     return null;
-  const binding = proposal.payload.rebook as RebookBinding;
+  if (abandoned)
+    return { ...unsubmittedDetails(proposal), message: abandonedRebookMessage };
   const data = {
-    operation_ref: proposal.operationRef,
-    cancellation_operation_ref: rebookRefs(binding.attemptRef).cancelOp,
-    original_booking_ref: binding.bookingRef,
-    original_status: "cancelled",
-    submitted: false,
-    effect: proposal.effect,
+    ...unsubmittedDetails(proposal),
     error_code: "PROPOSAL_EXPIRED",
-    receipt_status: "rejected",
   };
   if (proposal.status === "expired") return data;
 
@@ -413,15 +457,15 @@ export async function recordRebookFailure(
   tx: VoiceQueryExecutor,
   proposal: VoiceProposalRecord,
   causationRef: string,
-  errorCode: string,
+  errorCode: string | null,
   data: Record<string, unknown>,
-  outcome: "failed" | "expired" = "failed",
+  outcome: "failed" | "expired" | "abandoned" = "failed",
 ) {
   const { intentId, voiceSessionId, taskRef, operationRef, effect } = proposal;
   await repo.bindIntentResource(
     {
       intentId,
-      status: outcome === "expired" ? "abandoned" : "failed",
+      status: outcome === "failed" ? "failed" : "abandoned",
       expectedUnboundStatus:
         effect === "create_booking" ? "drafting" : "collecting",
     },
@@ -433,7 +477,7 @@ export async function recordRebookFailure(
     tx,
   );
   if (
-    receipt?.state !== (outcome === "expired" ? "rejected" : "failed") ||
+    receipt?.state !== (outcome === "failed" ? "failed" : "rejected") ||
     receipt.effect !== effect ||
     receipt.operationRef !== operationRef ||
     receipt.taskRef !== taskRef
@@ -442,7 +486,7 @@ export async function recordRebookFailure(
   const projection = {
     ...data,
     effect,
-    error_code: errorCode,
+    ...(errorCode ? { error_code: errorCode } : {}),
     receipt_status: receipt.state,
   };
   const event = await repo.appendApplicationEvent(

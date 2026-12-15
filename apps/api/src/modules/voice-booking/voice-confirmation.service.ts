@@ -37,7 +37,9 @@ import {
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
 import {
   canConfirmRebookStep,
-  expiredReplacement,
+  unsubmittedReplacement,
+  abandonReplacement,
+  abandonedRebookMessage,
   hasRebookAccess,
 } from "./voice-rebook-confirmation";
 import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
@@ -885,7 +887,7 @@ export class VoiceConfirmationService {
         proposal.status === "consumed" ||
         Date.parse(proposal.expiresAt) <= Date.now()
       ) {
-        const expiry = await expiredReplacement(
+        const expiry = await unsubmittedReplacement(
           this.repository,
           tx,
           session,
@@ -897,7 +899,9 @@ export class VoiceConfirmationService {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
           message: expiry
-            ? expiredRebookMessage
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
             : "Proposal expired or was superseded; re-prepare before confirming.",
           ...(expiry ? { expiry } : {}),
         };
@@ -1085,6 +1089,7 @@ export class VoiceConfirmationService {
         status: "accepted" | "rejected" | "corrected" | "unclear";
         confirmationId: string;
         proposal: VoiceProposalRecord;
+        unsubmitted?: Record<string, unknown>;
         executionResult?: T;
         idempotentReplay?: boolean;
         recoveredReceipt?: VoiceOperationReceiptView;
@@ -1230,8 +1235,11 @@ export class VoiceConfirmationService {
         );
         if (input.signal?.aborted) return revoked;
       }
-      if (Date.parse(proposal.expiresAt) <= Date.now()) {
-        const expiry = await expiredReplacement(
+      if (
+        Date.parse(proposal.expiresAt) <= Date.now() ||
+        (isRebook(proposal) && proposal.status === "invalidated")
+      ) {
+        const expiry = await unsubmittedReplacement(
           this.repository,
           tx,
           session,
@@ -1249,7 +1257,9 @@ export class VoiceConfirmationService {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
           message: expiry
-            ? expiredRebookMessage
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
             : "Proposal expired before confirmation.",
           ...(expiry ? { expiry } : {}),
         };
@@ -1281,6 +1291,29 @@ export class VoiceConfirmationService {
       }
 
       if (input.decision === "reject" || input.decision === "correct") {
+        const endingReplacement =
+          proposal.effect === "create_booking" && isRebook(proposal);
+        if (endingReplacement) {
+          if (input.signal?.aborted || session.pendingInput) return revoked;
+          if (
+            active.state !== "awaiting_answer" ||
+            !(await canConfirmRebookStep(
+              this.repository,
+              tx,
+              session,
+              proposal,
+              input,
+              active,
+            ))
+          ) {
+            return {
+              ok: false,
+              errorCode: "CONFIRMATION_NOT_ARMED",
+              message: "無法核對換車授權、取消收據或本次更正回答。",
+            };
+          }
+          if (input.signal?.aborted) return revoked;
+        }
         await tx.query(
           `UPDATE voice.confirmation
            SET state = 'invalidated', decision = $2,
@@ -1294,7 +1327,9 @@ export class VoiceConfirmationService {
         );
         await this.repository.updateProposalStatus(
           proposal.proposalId,
-          input.decision === "correct" ? "invalidated" : "prepared",
+          endingReplacement || input.decision === "correct"
+            ? "invalidated"
+            : "prepared",
           tx,
         );
         await tx.query(
@@ -1308,6 +1343,17 @@ export class VoiceConfirmationService {
         return {
           ok: true,
           status: input.decision === "correct" ? "corrected" : "rejected",
+          ...(endingReplacement
+            ? {
+                unsubmitted: await abandonReplacement(
+                  this.repository,
+                  tx,
+                  proposal,
+                  input.trustedContext.executionRef,
+                  input.decision,
+                ),
+              }
+            : {}),
           confirmationId: active.confirmationId,
           proposal,
         };
