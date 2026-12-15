@@ -1700,10 +1700,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (
         !existing ||
         tool !== "prepare_callback" ||
-        !details.payload.replaceHandoffRef
+        (!details.payload.replaceHandoffRef &&
+          !details.payload.waitingHandoffRef)
       )
         return save(newOperation, undefined, existing ?? undefined);
-      // Even on the original wire, editing a queued replacement must
+      // Even on the original wire, editing a waiting callback must
       // invalidate the prior proposal and confirmation under the lock.
     }
     const restored =
@@ -1771,8 +1772,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         !task &&
         matches.length > 0 &&
         mode === "handoff_wait" &&
-        tool === "prepare_callback" &&
-        typeof details.payload.replaceHandoffRef === "string";
+        tool === "prepare_callback";
       if (!restored && !waitingEdit) return conflict();
       if (!task?.operationRef && !waitingEdit) {
         // A provider event that already belongs to another task must not
@@ -1883,7 +1883,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             tx,
             live,
             intent,
-            details.payload.replaceHandoffRef,
+            details.payload.replaceHandoffRef ??
+              details.payload.waitingHandoffRef,
           )
         : task?.activeProposalRef;
       if (!previousRef)
@@ -2863,6 +2864,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    // The queue is a binding for edits, never an instruction to cancel.
+    // Only replaceHandoffRef authorizes replacement at confirmation time.
+    let waitingHandoffRef: string | undefined;
+    if (!args.replace_handoff_ref) {
+      const session = await repo.findSessionById(sid);
+      if (
+        session &&
+        resolveSessionConversationMode(session) === "handoff_wait"
+      ) {
+        const queue = await repo.findActiveHandoffForSession(sid);
+        if (!queue?.handoffId || queue.voiceSessionId !== sid)
+          return this.rejected(
+            "prepare_callback",
+            "RESOURCE_NOT_ACCESSIBLE",
+            "The waiting queue is no longer available.",
+            corr,
+          );
+        waitingHandoffRef = queue.handoffId;
+      }
+    }
     const taskRef =
       args.task_ref ??
       this.deterministicRef(
@@ -2890,6 +2911,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       callbackWindow: args.callback_window,
       pendingGoal: args.pending_goal,
       replaceHandoffRef: args.replace_handoff_ref ?? null,
+      ...(waitingHandoffRef
+        ? { waitingHandoffRef, waitingLeaseEpoch: context.claims.leaseEpoch }
+        : {}),
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
     const proposal = await this.savePreparedProposal(

@@ -541,6 +541,9 @@ class NativeTasks {
     const bound = ref ? this.known.get(ref) : undefined;
     const task =
       bound ??
+      (ref && kind === "callback"
+        ? [...this.retiredPreviews.values()].find((t) => t.taskRef === ref)
+        : undefined) ??
       [...this.known.values()].find((t) => {
         if (t.kind !== kind) return false;
         // Another server-issued task can describe the same route. A
