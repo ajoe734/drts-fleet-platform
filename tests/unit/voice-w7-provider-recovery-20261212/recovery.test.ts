@@ -4819,3 +4819,102 @@ it("VA-R06 O reconciles a committed refund before resumption without offering an
   expect(d.executeRefund).toHaveBeenCalledOnce();
   expect(d.intents).toHaveLength(2);
 });
+
+it.each([
+  "original",
+  "omitted",
+  "unissued",
+  "unissued with changed passengers",
+  "new destination",
+  "new time",
+  "issued collecting task",
+  "same instant",
+])(
+  "VA-R06 P distinguishes an expired booking from another trip with %s",
+  async (scenario) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.execute = d.throughGateway;
+    const wire = f.wires[0]!;
+    wire.ready();
+    wire.start("first");
+    const scheduled = {
+      mode: "scheduled",
+      pickup_at: "2030-12-20T08:30:00+08:00",
+      time_zone: "Asia/Taipei",
+    };
+    wire.propose("first", "first", "prepare_booking", {
+      ...booking(""),
+      task_ref: undefined,
+      ...(scenario === "same instant" ? { timing: scheduled } : {}),
+    });
+    await tick();
+    expect(wire.outputs()).toEqual([["first", "ok"]]);
+    const original = [...d.proposals.values()][0]!;
+    original.expiresAt = new Date(0).toISOString();
+    if (scenario === "issued collecting task") {
+      const saved = f.store.snapshot as {
+        content: PersistDialogueSnapshotCommand["content"];
+      };
+      saved.content.tasks!.push({
+        kind: "booking",
+        taskRef: "issued",
+        status: "collecting",
+      });
+    }
+    const next = await replaceWire(f);
+    const call = restoredPreparation(next);
+    expect(call.name).toBe("prepare_booking");
+    const args: Record<string, unknown> = { ...call.args };
+    if (scenario !== "original") delete args.task_ref;
+    if (scenario === "issued collecting task") args.task_ref = "issued";
+    if (scenario.startsWith("unissued") || scenario === "same instant")
+      args.task_ref = "unissued-ref";
+    if (scenario === "unissued with changed passengers")
+      args.passenger_count = 2;
+    if (scenario === "new destination") args.dropoff_location_ref = "another";
+    if (scenario === "new time") args.timing = scheduled;
+    if (scenario === "same instant")
+      args.timing = { ...scheduled, pickup_at: "2030-12-20T00:30:00Z" };
+    const count = f.calls.length;
+    next.propose("resumed", "retry", call.name, args);
+    await tick();
+    const distinct = [
+      "issued collecting task",
+      "new destination",
+      "new time",
+    ].includes(scenario);
+    const allowed = distinct || scenario === "original";
+    expect(next.outputs()).toEqual([["retry", allowed ? "ok" : "rejected"]]);
+    expect(f.calls).toHaveLength(count + Number(allowed));
+    expect(d.rows.size).toBe(distinct ? 2 : 1);
+    expect(d.proposals.size).toBe(allowed ? 2 : 1);
+    expect(original.status).toBe(
+      scenario === "original" ? "invalidated" : "prepared",
+    );
+    expect(f.store.writes.at(-1)?.content.tasks).toHaveLength(distinct ? 2 : 1);
+  },
+);
+
+it.each(["unissued", "omitted", "other trip"])(
+  "VA-R06 P checks an unbound booking against authoritative drafts under lock (%s)",
+  async (scenario) => {
+    const { invoke, proposal, rows, intents } = await preparedDomain();
+    proposal.expiresAt = new Date(0).toISOString();
+    const result = await invoke(
+      voiceToolExecutionRequestSchema.shape.toolCall.parse({
+        name: "prepare_booking",
+        args: {
+          ...booking(""),
+          task_ref: scenario === "unissued" ? "new-ref" : undefined,
+          ...(scenario === "other trip"
+            ? { pickup_location_ref: "different" }
+            : {}),
+        },
+      }),
+    );
+    expect(result.outcome).toBe(scenario === "other trip" ? "ok" : "rejected");
+    expect(intents).toHaveLength(scenario === "other trip" ? 2 : 1);
+    expect(rows.size).toBe(intents.length);
+  },
+);
