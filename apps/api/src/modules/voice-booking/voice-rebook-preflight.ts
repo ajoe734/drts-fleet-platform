@@ -319,6 +319,12 @@ export async function beginPreflight(
   });
 }
 
+export type OriginalRebookContact = {
+  bookerContact: BookingRequirements["bookerContact"];
+  passengerContact: BookingRequirements["passengerContact"];
+  driverContactRole: BookingRequirements["driverContactRole"];
+};
+
 export function bookingCommand(
   payload: Record<string, unknown>,
   pickup: Record<string, unknown>,
@@ -327,6 +333,17 @@ export function bookingCommand(
   requestedAt: string,
 ): QualifyResolvedVoiceBookingCommand {
   const timing = payload.timing as Booking["timing"];
+  // A caller cannot change who the original order's passenger/booker is
+  // through a cross-product replacement without an explicit contact_ref
+  // request (rejected before this point, see `prepareReplacement`). The
+  // sealed `originalContact` -- captured once from the original order at
+  // preflight time, never re-derived from whichever phone this call
+  // happens to be on -- must survive both the preview and the later
+  // commit unchanged; only a genuinely new, contact-less booking falls
+  // back to the caller's own asserted phone.
+  const original = payload.originalContact as
+    | OriginalRebookContact
+    | undefined;
   return {
     pickup: pickup as unknown as VoiceResolvedLocation,
     dropoff: dropoff as unknown as VoiceResolvedLocation,
@@ -345,9 +362,12 @@ export function bookingCommand(
       requiredCapabilities:
         (payload.requiredCapabilities as BookingRequirements["requiredCapabilities"]) ??
         [],
-      bookerContact: { name: "Voice Caller", phone },
-      passengerContact: { name: "Voice Caller", phone },
-      driverContactRole: "passenger",
+      bookerContact: original?.bookerContact ?? { name: "Voice Caller", phone },
+      passengerContact: original?.passengerContact ?? {
+        name: "Voice Caller",
+        phone,
+      },
+      driverContactRole: original?.driverContactRole ?? "passenger",
     },
     productPreference:
       (payload.productPreference as string | null | undefined) ?? null,

@@ -39,6 +39,8 @@ import {
 } from "./voice-rebook-preflight";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
+import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
+import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 import { GeoService } from "../geo/geo.service";
 import {
   VoiceLocationService,
@@ -396,6 +398,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       otp?: PassengerOtpService;
       callbacks?: VoiceCallbackService;
       handoffService?: VoiceHandoffService;
+      vehicleEligibility?: VehicleEligibilityService;
     },
   ) {}
 
@@ -1655,12 +1658,39 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       phone,
       timing.mode === "scheduled" ? timing.pickup_at : new Date().toISOString(),
     );
+    let result: {
+      bookingRequirements: BookingRequirements;
+      bookingQualification: BookingQualification;
+    };
     try {
-      return await this.booking.drafts.qualifyResolved(sid, command, tx);
+      result = await this.booking.drafts.qualifyResolved(sid, command, tx);
     } catch (err) {
       if (err instanceof ApiRequestError) return null;
       throw err;
     }
+    // qualifyResolved only runs validateBookingRequirements, the human-
+    // handling gate (passenger count > 4 / non-standard luggage size /
+    // capability list) -- it never checks a numeric luggageCount against
+    // any vehicle's actual capacity (SD §6.4 keeps that check at dispatch
+    // time, since no driver/vehicle is assigned yet at preview time). A
+    // replacement must additionally be feasible against the formal,
+    // currently active vehicle type matrix for the target product, or the
+    // original order must be preserved rather than cancelled for a plan no
+    // vehicle type can actually carry.
+    if (this.domain?.vehicleEligibility) {
+      const matrix = this.domain.vehicleEligibility.listMatrix();
+      const feasible = matrix.some(
+        (capability) =>
+          capability.active &&
+          capability.supportedProducts.includes(
+            result.bookingQualification.serviceProductCode,
+          ) &&
+          bookingRequirementFailures(result.bookingRequirements, capability)
+            .length === 0,
+      );
+      if (!feasible) return null;
+    }
+    return result;
   }
 
   private async prepareReplacement(
@@ -1735,11 +1765,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    // Without an explicit contact_ref request (already rejected above, see
+    // `args.booker_contact_ref || args.passenger_contact_ref`), the
+    // replacement must keep the original order's own passenger, booker and
+    // driver-contact role -- never substitute whichever phone this
+    // particular call happens to be on. When the original order carries no
+    // verifiable contact snapshot, that identity cannot be proven to carry
+    // over, so the replacement must not proceed (the caller keeps the
+    // original order and is routed to a human for the identity check).
+    const originalContact = order.bookingRequirements
+      ? {
+          bookerContact: order.bookingRequirements.bookerContact,
+          passengerContact: order.bookingRequirements.passengerContact,
+          driverContactRole: order.bookingRequirements.driverContactRole,
+        }
+      : null;
+    if (
+      !originalContact?.bookerContact?.phone ||
+      !originalContact.passengerContact?.phone
+    ) {
+      return this.unavailable(
+        "prepare_booking",
+        "無法核對原單乘客與聯絡資料，原單保留，請轉人工協助。",
+        corr,
+      );
+    }
     const locations = [args.pickup_location_ref, args.dropoff_location_ref];
     const payload = {
       ...booking,
       taskRef: request.taskRef,
       pickupPointRef: args.pickup_point_ref ?? null,
+      originalContact,
     };
     const result = await this.qualifyReplacement(payload, locations, context);
     if (
@@ -3041,15 +3097,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const failedProposal = await repo
           .findProposalByRef?.(args.proposal_ref)
           .catch(() => null);
+        // Both bookkeeping writes below are outside the rolled-back
+        // confirmation transaction (it already reverted the proposal to
+        // its pre-attempt, reconfirmable state). Whether this reports a
+        // durable terminal failure must depend on whether they actually
+        // landed, not on an optimistic assumption: a swallowed write error
+        // here previously still returned `receipt_status: "failed"`,
+        // falsely declaring an outcome nothing had persisted. Without that
+        // persisted record, `get_operation_status` has nothing to recover
+        // and a caller cannot be told this operation is truly finished.
+        let bookkept = false;
         if (failedProposal) {
-          await repo
-            .bindIntentResource({
+          try {
+            await repo.bindIntentResource({
               intentId: failedProposal.intentId,
               status: "failed",
-            })
-            .catch(() => undefined);
-          await repo
-            .appendApplicationEvent({
+            });
+            await repo.appendApplicationEvent({
               eventRef: `evt_${randomUUID().slice(0, 12)}`,
               voiceSessionId: context.claims.voiceSessionId,
               taskRef: failedProposal.taskRef,
@@ -3065,8 +3129,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 ...(err.data ?? {}),
               },
               occurredAt: new Date().toISOString(),
-            })
-            .catch(() => undefined);
+            });
+            bookkept = true;
+          } catch {
+            bookkept = false;
+          }
+        }
+        if (!bookkept) {
+          return this.rejected(
+            "respond_to_confirmation",
+            "OPERATION_PENDING",
+            "無法持久記錄本次操作的失敗結果，尚未能宣告終局失敗，請分別查詢兩筆操作後再處理。",
+            corr,
+            { ...(err.data ?? {}), receipt_status: "unknown" },
+          );
         }
         return this.rejected(
           "respond_to_confirmation",

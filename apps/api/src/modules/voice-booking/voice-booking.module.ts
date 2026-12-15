@@ -49,6 +49,7 @@ import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.reposi
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
 import { VoicePassengerKnowledgeModule } from "../voice-passenger-knowledge/voice-passenger-knowledge.module";
+import { VehicleEligibilityModule } from "../vehicle-eligibility/vehicle-eligibility.module";
 
 import { VoiceHandoffService } from "./voice-handoff.service";
 import { VoiceSessionService } from "./voice-session.service";
@@ -92,6 +93,10 @@ import {
     // `@Optional()` constructor injection into `VoiceBookingController`,
     // which builds `VoiceDomainToolPorts` by hand for the 19-tool gateway.
     VoicePassengerKnowledgeModule,
+    // VOICE-W7-REBOOK-PREFLIGHT-20261212: makes `VehicleEligibilityService`
+    // available the same way, for the cross-product replacement preview's
+    // vehicle-capacity feasibility check.
+    VehicleEligibilityModule,
   ],
   controllers: [
     VoiceBookingController,

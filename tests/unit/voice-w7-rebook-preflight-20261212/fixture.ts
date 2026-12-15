@@ -61,6 +61,42 @@ export function fixture() {
     cancelableUntil: new Date(Date.now() + 600_000).toISOString(),
     cancellationFeeMinor: 75,
   };
+  // The original order's own passenger/booker contact, read by
+  // `prepareReplacement` (finding 3) before a cross-product replacement may
+  // proceed. A getter keeps `luggageCount` in sync with whatever tests set
+  // on `order.luggageCount` directly, instead of going stale against it.
+  // The setter lets a test simulate an order with no verifiable contact
+  // snapshot (`h.order.bookingRequirements = undefined`).
+  let bookingRequirementsOverride:
+    | Record<string, unknown>
+    | null
+    | undefined;
+  // A plain `!== undefined` check on the override cannot distinguish "never
+  // set" from "deliberately set to `undefined`", so an explicit flag tracks
+  // whether the setter below has run at all.
+  let bookingRequirementsOverridden = false;
+  Object.defineProperty(order, "bookingRequirements", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (bookingRequirementsOverridden) return bookingRequirementsOverride;
+      return {
+        passengerCount: 1,
+        luggageCount: order.luggageCount,
+        luggageSize: "standard",
+        requiredCapabilities: [],
+        bookerContact: { name: "原乘客", phone: "0911111111" },
+        passengerContact: { name: "原乘客", phone: "0911111111" },
+        driverContactRole: "passenger",
+        policyVersion: "fixture-v1",
+        validationReference: "fixture-ref",
+      };
+    },
+    set(value) {
+      bookingRequirementsOverride = value;
+      bookingRequirementsOverridden = true;
+    },
+  });
   const point = (address: string, lat: number) => ({
     address: { address, lat, lng: 121.55 },
     validUntil: new Date(Date.now() + 300_000).toISOString(),
@@ -330,6 +366,40 @@ export function fixture() {
   );
   const create = vi.fn(async (created: OwnedOrderRecord) => created);
   const caller = { phone: "0900000000" };
+  // Mirrors the formal VehicleEligibilityService.listMatrix() active types
+  // that actually support taxi_realtime/taxi_reservation (finding 2):
+  // ordinary taxi carries 2 pieces of luggage, multi-purpose taxi carries 3.
+  // Tests mutate this array directly to simulate capability drift.
+  const vehicleCapability = (
+    licenseType: string,
+    seatCount: number,
+    luggageCapacity: number,
+  ) => ({
+    capabilityId: "cap_" + licenseType,
+    licenseType,
+    supportedProducts: ["taxi_realtime", "taxi_reservation"],
+    seatCount,
+    luggageCapacity,
+    airportPermit: false,
+    businessDispatchEligible: false,
+    taxiMeterRequired: true,
+    fixedFareAllowed: false,
+    conditionallyAllowed: false,
+    requiredDocuments: [],
+    trainingRequired: false,
+    permitRequired: false,
+    platformForwardingAllowed: false,
+    active: true,
+    effectiveFrom: "2026-01-01T00:00:00Z",
+    effectiveUntil: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+  const vehicleMatrix = [
+    vehicleCapability("taxi", 4, 2),
+    vehicleCapability("multi_purpose_taxi", 6, 3),
+  ];
+  const vehicleEligibility = { listMatrix: () => vehicleMatrix };
   const ports = new VoiceDomainToolPorts(
     {} as never,
     undefined,
@@ -351,10 +421,18 @@ export function fixture() {
         cancelOwnedOrder: cancel,
         createVoiceOrder: create,
       },
+      vehicleEligibility,
     } as never,
   );
   let sequence = 0;
   const authorized = ["original", "other"];
+  // Mirrors the real `TrustedExecutionContext.providerConnectionGeneration`
+  // the native worker attaches on every tool call: it only changes on an
+  // actual provider reconnect, never alongside the output-fence playback
+  // generation (which advances on each `localClear()` -- see `arm()`'s own
+  // `playbackGeneration` parameter below). Tests set this directly to
+  // exercise a connection that never reconnects across both rebook steps.
+  const connection = { generation: 1 };
   const speech = (source: string) => {
     const slot = slots.get(session.activeConfirmationId ?? "");
     if (!slot) return {};
@@ -400,9 +478,9 @@ export function fixture() {
         ...(name === "respond_to_confirmation" ? speech(utterances[0]!) : {}),
         lastProcessedInputSequence: sequence,
         // NativeVoiceRoute.handleBargeIn clears the output fence when
-        // the caller starts speaking after the completed playback.
-        providerConnectionGeneration:
-          name === "respond_to_confirmation" ? 3 : 2,
+        // the caller starts speaking after the completed playback -- that
+        // is a playback-generation event, never a connection reconnect.
+        providerConnectionGeneration: connection.generation,
       } as never,
       authorizedOrderIds: authorized,
       signal,
@@ -443,7 +521,7 @@ export function fixture() {
   }
   const present = (ref: string, sources?: string[]) =>
     run("present_confirmation", { proposal_ref: ref }, sources);
-  async function arm(ref: string, sources?: string[]) {
+  async function arm(ref: string, sources?: string[], generation = 2) {
     const result = await present(ref, sources);
     expect(result.outcome).toBe("ok");
     expect(
@@ -451,7 +529,7 @@ export function fixture() {
         voiceSessionId: sid,
         confirmationId: String(result.data.confirmation_id),
         playbackSequence: sequence,
-        playbackGeneration: 2,
+        playbackGeneration: generation,
       }),
     ).toBe(true);
     return slots.get(String(result.data.confirmation_id))!;
@@ -501,5 +579,7 @@ export function fixture() {
     enqueue,
     repo,
     slots,
+    connection,
+    vehicleMatrix,
   };
 }

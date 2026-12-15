@@ -91,6 +91,7 @@ import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-p
 import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
 import { PassengerOtpService } from "../passenger-app/otp/passenger-otp.service";
@@ -505,6 +506,13 @@ export class VoiceBookingController {
     private readonly passengerOtpService?: PassengerOtpService,
     @Optional()
     private readonly voiceCallbackService?: VoiceCallbackService,
+    /** VOICE-W7-REBOOK-PREFLIGHT-20261212 finding 2: `prepare_booking`'s
+     * cross-product replacement preview needs the formal, currently active
+     * vehicle-type capability matrix to check numeric luggage/passenger
+     * capacity before cancelling the original order -- appended at the end
+     * so existing positional constructor calls elsewhere are unaffected. */
+    @Optional()
+    private readonly vehicleEligibilityService?: VehicleEligibilityService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -2894,6 +2902,9 @@ export class VoiceBookingController {
               : {}),
             ...(this.voiceCallbackService
               ? { callbacks: this.voiceCallbackService }
+              : {}),
+            ...(this.vehicleEligibilityService
+              ? { vehicleEligibility: this.vehicleEligibilityService }
               : {}),
             handoffService: voiceHandoffService,
           },
