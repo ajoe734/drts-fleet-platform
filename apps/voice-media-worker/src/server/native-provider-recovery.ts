@@ -730,12 +730,12 @@ class NativeTasks {
         if (ref && kind === "booking" && this.collectingBookings.has(ref))
           return false;
         const existing = this.targets.get(t.taskRef);
-        // A receipt learned from a snapshot has no trip details on this
-        // route. With no requested binding, let the API compare against
-        // the consumed proposal under the session lock before allocation.
+        // A successful receipt identifies the result, not the original
+        // trip or case request. Only the API can compare the consumed
+        // proposal under lock. Do not disclose its contents to this route.
         if (
           !ref &&
-          kind === "booking" &&
+          (kind === "booking" || kind === "customer_case") &&
           target &&
           !existing &&
           t.status === "succeeded" &&
@@ -1538,6 +1538,7 @@ function checkOperation(
     if (
       (task.kind === "booking" ||
         task.kind === "callback" ||
+        task.kind === "customer_case" ||
         task.kind === "refund") &&
       task.resourceRefs?.length
     )

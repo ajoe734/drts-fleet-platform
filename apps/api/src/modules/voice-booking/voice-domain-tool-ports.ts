@@ -114,6 +114,13 @@ function newTaskSeed(context: TrustedExecutionContext) {
     : executionRef;
 }
 
+function caseIntent(intent: VoiceIntentRecord) {
+  return (
+    intent.action === "create_customer_case" ||
+    intent.action === "append_customer_case"
+  );
+}
+
 function isDraftIntent(intent: VoiceIntentRecord) {
   return ["drafting", "collecting", "qualified"].includes(intent.status);
 }
@@ -1765,7 +1772,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             (i.status === "committed" || isDraftIntent(i)) &&
             (i.action === action || i.effect === effect),
         );
-      if (!existing && !priorTrip) return save(newOperation);
+      const priorCase =
+        tool === "prepare_customer_case" &&
+        intents?.some((i) => i.operationRef && caseIntent(i));
+      if (!existing && !priorTrip && !priorCase) return save(newOperation);
     }
     const needsSnapshot =
       generation > 1 || (!waitingCallback && !firstGenerationReplay);
@@ -1919,6 +1929,88 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                     saved.resourceRefs?.length &&
                     !saved.resourceRefs.includes(receipt.resourceRef)))) ||
               !distinctTrip(consumed, input)
+            )
+              return conflict();
+          }
+        }
+        if (tool === "prepare_customer_case") {
+          // Never key a create by the resulting case number. Compare its
+          // original order, or the actual case for an append, even when
+          // the worker first saw only a successful snapshot receipt.
+          const cases = intents.filter(caseIntent);
+          for (const saved of tasks) {
+            if (
+              saved.kind === "customer_case" &&
+              saved.operationRef &&
+              !cases.some(
+                (i) =>
+                  i.taskRef === saved.taskRef &&
+                  i.operationRef === saved.operationRef,
+              )
+            )
+              return conflict();
+          }
+          for (const prior of cases) {
+            const saved = tasks.find(
+              (t) => t.operationRef === prior.operationRef,
+            );
+            if (
+              prior.voiceSessionId !== sid ||
+              prior.targetResourceType !== "customer_case" ||
+              !prior.operationRef ||
+              !prior.taskRef ||
+              prior.action !== prior.effect ||
+              (saved &&
+                (saved.taskRef !== prior.taskRef || saved.kind !== kind))
+            )
+              return conflict();
+            const receipt = await repo.findOperationReceiptByExecutionRef(
+              sid,
+              prior.operationRef,
+              tx,
+            );
+            const draft = isDraftIntent(prior);
+            const proposal = draft
+              ? !receipt &&
+                saved?.activeProposalRef &&
+                (await repo.findProposalByRef(saved.activeProposalRef, tx))
+              : await this.consumedProposal(prior, receipt, tx);
+            if (
+              !proposal ||
+              proposal.voiceSessionId !== sid ||
+              proposal.intentId !== prior.intentId ||
+              proposal.taskRef !== prior.taskRef ||
+              proposal.operationRef !== prior.operationRef ||
+              proposal.effect !== prior.effect ||
+              (draft && proposal.proposalRef !== saved?.activeProposalRef) ||
+              (!draft &&
+                (!receipt?.resourceRef ||
+                  (saved?.status === "succeeded" &&
+                    saved.resourceRefs?.length &&
+                    !saved.resourceRefs.includes(receipt.resourceRef))))
+            )
+              return conflict();
+            const call = await this.authorizedPreparation(
+              context,
+              prior,
+              proposal,
+              receipt,
+              tx,
+            );
+            if (call?.name !== "prepare_customer_case") return conflict();
+            const { mode, booking_ref, case_ref } = call.args;
+            const targets = [booking_ref, case_ref].filter(Boolean);
+            if (
+              mode !== proposal.payload.mode ||
+              (mode === "create" && case_ref) ||
+              targets.length !== proposal.resourceRefs.length ||
+              targets.some(
+                (ref, index) => ref !== proposal.resourceRefs[index],
+              ) ||
+              (prior.effect === effect &&
+                (mode === "append"
+                  ? case_ref === details.payload.caseRef
+                  : (booking_ref ?? null) === details.payload.bookingRef))
             )
               return conflict();
           }
