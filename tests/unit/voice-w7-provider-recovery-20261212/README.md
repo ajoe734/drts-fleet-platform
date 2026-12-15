@@ -2,7 +2,7 @@
 
 `VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212` 的 VA-R06 離線驗收紀錄。基準為 `f072287ee20d275152616557a7ea83e37227d325`。首輪實作與測試的版本為 `b03227d6eae131c8a185bd0169f04bf42346e92b`。最終候選 SHA、PR 與驗證結果由同一任務的 handoff 記錄。
 
-最新退修結果見文末「PR #3968 再驗與同版交審」。下列命令以交審前的 dev 為基準，合併後重跑時可將 `origin/dev` 固定在 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。
+最新退修結果見文末「PR #3968 掛斷與告知競態」。下列命令以交審前的 dev 為基準，合併後重跑時可將 `origin/dev` 固定在 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。
 
 ## 重跑方式
 
@@ -112,3 +112,52 @@ timeout 280s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 \
  tests/unit/uv-exec-020.test.ts tests/unit/voice-w7-sip-replay-prep/replay.test.ts \
  tests/unit/audit-voice-application-regression-20261018/voice-domain-tool-ports.test.ts
 ```
+
+## PR #3968 掛斷與告知競態
+
+退修依據是 DEV-3 的 `bcdce21c37f7ff5a9df3742662c7566e79cc7f62` 與本卡 `6b01bcf8b1c158be1df062b340cf198fc815a0f3`。以 `28079400b35fac9e3682d617eda5963b1680370c` 一般合併 dev `356be0da368dc9cbd4976072678a1a70659844c4`。本輪修正版為 `a1e81a963df6d08c3268e49f203d3909a6a7a23d`。只改 worker 的 `native-voice-route.ts`、本目錄回歸與紀錄，保留 A–E 的程式與原 PR 歷史。沒有修改共用 ports 或 DEV-3 原檔。
+
+`StasisCallController.handleStasisEnd` 移除 carrier 後，`endCall` 等 ARI 清理才發出 `call.ended`。`PbxGateway` 要求 socket 關閉後即轉送此事件，對端回報 `media.closed` 可能更晚。`NativeVoiceCallBridgeSource` 接收兩個終止事件與 `call.rejected`。`attachNativeVoiceCallBridge.endSession` 只按非空 sessionId 清除 pending、音訊、綁定與 route，先解除登記再呼叫 `NativeVoiceCallRoute.close`，由既有 `NativeProviderRecovery.cancel` 清理計時器與未完成請求。沒有 sessionId 的拒絕訊號不會用 channelId 猜測通話。
+
+正式 gateway 只接受控制器對同一通話驗過的單次 MEDIA_START、media.ready 與 ARI 掛接。先關 socket 時保留阻擋，等控制器移除 carrier 即可釋放該 ID。僅提供事件、沒有即時索引的來源保留終止 ID 至 bridge 關閉。關閉 bridge 時只移除自己的事件監聽。告知與授權查詢晚到時須仍是同一個 pending，恢復沿用原 route、原世代與原重試預算。
+
+### 本輪可重跑命令
+
+沿用上方專項、20 檔、11 檔 ports、型別與靜態檢查。以下在本卡工作樹執行。DEV-3 案例只暫存於本目錄，校對 blob 後執行，隨即移除。重現舊版時在對應 SHA 執行相同命令，不重設進行中的工作樹。
+
+```bash
+(
+  set -eu
+  dir=tests/unit/voice-w7-provider-recovery-20261212
+  name=notice-bridge-boundary.test.ts
+  src=bcdce21c37f7ff5a9df3742662c7566e79cc7f62:tests/unit/voice-r03-natural-recording-consent-20261210/$name
+  test ! -e "$dir/$name"
+  trap 'rm -f -- "$dir/$name"' EXIT
+  git show "$src" > "$dir/$name"
+  test "$(git hash-object "$dir/$name")" = "$(git rev-parse "$src")"
+  timeout 90s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 "$dir/$name" --reporter=verbose
+)
+timeout 140s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/voice-w7-provider-recovery-20261212 -t 'PBX opening|PBX terminal|PBX shutdown|PBX keeps concurrent|call.ended|call.rejected' --reporter=verbose
+timeout 120s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 tests/unit/voice-r03-natural-recording-consent-20261210/dtmf-first-answer.test.ts
+timeout 120s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/audit-voice-application-regression-20261018/qualified-readback-composition.test.ts
+```
+
+本機使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。因共用依賴連結指向已移除的工作樹，本輪只在指定工作樹連結既有 pnpm 套件，再建置 contracts 與 control-plane-auth。證據位於主工作區 `.local/voice-w7-provider-recovery-20261212/bridge-6b01bcf8b1/`，命令及退出碼見 `checks.sh`、`*.commands`、`*.results`。測試以行程內 ARI、admission、音訊和 provider 傳輸、HTTP 回應與時鐘替身驅動正式控制器、gateway、gate、bridge 與 adapter。本卡延遲告知 Promise，DEV-3 另經正式錄音告知及 DTMF，延遲 API 回覆。沒有由測試呼叫重連或增設故障入口。
+
+| Finding／驗收項                                                         | 依據與修正                                                                                 | 舊版重現與修正版結果                                                                                                                                                                        | 證據與限制                                                                                                                        |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 告知未結束，已掛斷但 API 仍回 AI、active                                | DEV-3 原 blob `95b699565015ee9a207ea85962f750df03d550cd`，`finishAttach` 核對 pending 身分 | `6b01bcf8b` 的 socket close outstanding 多建 1 次，6 過、1 敗，退出 1。修正後 7/7，退出 0                                                                                                   | `before-notice.log`、`tests-notice.log`                                                                                           |
+| 反向關閉、重複 ready、拒絕、舊回呼與計時器                              | `recovery.test.ts` 的正式 PBX 案例與事件替身，`endSession`、`close`                        | `527b5a778` 選取 10 項，9 敗、正常通話 1 過，退出 1。`1078bee78` 10 項全過，退出 0。兩次均未選 129 項。兩種關閉順序各在掛斷後建立 0 次、重連 0 次，正常通話只建立 1 次                      | `bridge-before.log`、`bridge-after.log`。包含同一事件重複發出、無 sessionId、取消進行中的收據讀取、保留外部監聽                   |
+| StasisEnd 到 call.ended 之間，ARI 清理尚未完成                          | `carrierAttached` 用 `getHandoffCarrierChannel` 複查即時索引，涵蓋 gate 與重試             | `40d5ea9a5` 的 `-t 'during teardown\|PBX keeps concurrent'` 有 2 敗、1 過、139 未選，退出 1。告知結束會建立 1 次，退避到期會開第 2 條連線。`a1e81a963` 合併選取 13 項全過、129 未選，退出 0 | `teardown-before.log`、`teardown-after.log`。另一通話維持原連線                                                                   |
+| A–E 與 `voice_w7_provider_session_recovery_20261212_offline_regression` | 本目錄、DTMF、既有合併套件與 ports                                                         | `a1e81a963` 專項 142/142（含 B 37 項）、20 檔含專項 747/747、另 11 檔 ports 129/129、DTMF 23/23，無略過。worker、API、測試型別，以及 ESLint、Prettier、diff、trailers 均退出 0              | `tests-*.log`、`types.results`、`static.results`。含快照失敗、回退、跨代音訊與收據、重試耗盡。另有下列 audit 失敗，整體驗收未結案 |
+| `same_sha_review_ci_dev_merge`                                          | PR #3968，Codex2                                                                           | 舊版 CI 通過，整合分片 4/4 失敗。新版本仍須同 SHA 受保護 CI、獨審與 dev 合併                                                                                                                | 本輪只推工作錨點。待合併後再通知 DEV-3 同步重驗。未執行服務、資料庫、瀏覽器、部署或計費，真實 F4 留給 VCS-INTEGRATION-001         |
+
+### 整合分片 4/4 第 9 步仍有三項失敗
+
+舊版 `6b01bcf8b` 的 [CI 49458326533](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49458326533) 第一次執行已通過。同期 [integration 49458326486，job 152375586512](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49458326486/job/152375586512#step:9:1) 查詢時整體仍在執行。第 4/4 分片第 9 步已退出 1，4864 過、3 敗、39 略過。三項失敗都在 `qualified-readback-composition.test.ts` 第 584、695、847 行的 `prepare_booking`，預期 `ok`，得到 `rejected`。原 VA-R06 B 的 operation 斷言未出現在這三項。兩個 run 的紀錄見 `run-49458326533.json`、`run-49458326486.json` 與 `old-shard4-errors.txt`。
+
+上述 audit 單檔命令在 `6b01bcf8b` 與 `a1e81a963` 都是 7 過、3 敗，無略過，退出 1（`before-audit.log`、`tests-audit.log`）。另用 Vitest setup 觀察原 `VoiceBookingRepository.createOrGetTaskIntent` 入參與回傳值，不重寫方法或回應，三次都確認 session 相符，但回傳 taskRef 等於輸入 action，operationRef 等於輸入 taskRef，action 等於輸入 operationRef（`observe.sh`、`audit-observe.log`，退出 1）。
+
+- `apps/api/src/modules/voice-booking/voice-booking.repository.ts` 的 `createOrGetTaskIntent` 第 1385–1404 行依序送出 session、action、task、operation、effect、目標類型、目標參照、status。`mapIntentRow` 依欄名回傳，V0147 以 session 與 operation 去重。
+- `tests/unit/audit-voice-application-regression-20261018/qualified-readback-composition.test.ts` 第 162–181 行的資料庫替身依 session、task、operation、action 取值，以第三個參數去重並固定 status。正式 `VoiceDomainToolPorts.savePreparedProposal.matchesIntent` 正確拒絕錯置的資料。
+- 此檔在本輪寫入範圍外。待協調後只修正替身的入參對應、去重及狀態，保留原斷言、正式核對及 REBOOK 邏輯，再重跑單檔、既有套件與整合分片。
