@@ -274,6 +274,21 @@ describe("D1 synthetic reconciliation for VCS-RELEASE-001", () => {
 });
 
 describe("record and controlled provenance", () => {
+  it("supports a direct deploy and reconciles terminal failures without counting them as successes", () => {
+    const sample = observations();
+    const sha = deployment.candidate_sha;
+    const deploy = sample.evt_a07_deploy;
+    deploy.first_call.sha = sha;
+    deploy.active_session_versions = [sha];
+    deploy.components = components(sha, 6);
+    sample.evt_a08_audit.sessions[0]!.engine_history = [sha];
+    sample.evt_a07_drain.receipts[0]!.receipt.state = "failed";
+    const input = capture(sample, (_ref, actual) => {
+      actual.deployed_sha = sha;
+    });
+    input.pins.deployed_sha = sha;
+    expect(check(input)).toEqual([[], []]);
+  });
   it("keeps failures, blockers and untouched ledger entries distinct", () => {
     const { pins, store } = capture();
     const initial = ledger.records.filter(
@@ -388,6 +403,21 @@ describe("record and controlled provenance", () => {
     const [a07, a08] = check(input);
     expect(a07).toContain("scope.provider_profile_version");
     expect(a08).toContain("hosted_workflow_run");
+  });
+  it("rejects an unrelated controlled capture even when its own hash is correct", () => {
+    const input = capture();
+    const foreign = input.records[1]!.artifacts[0]!;
+    input.records[0]!.artifacts.push(foreign);
+    expect(check(input)).toEqual([["artifacts.unbound." + foreign.sha256], []]);
+  });
+  it("does not accept receipts omitted by the record or unresolved discrepancies", () => {
+    const input = capture();
+    input.records[0]!.observed_effects.domain_receipts_verified.pop();
+    input.records[1]!.observed_effects.discrepancies.push("unresolved");
+    expect(check(input)).toEqual([
+      ["evt_a07_drain.receipt_ids"],
+      ["observed_effects.discrepancies"],
+    ]);
   });
   it.each(["missing", "changed", "uri", "tier", "redaction"] as const)(
     "rejects %s evidence even with a valid record",

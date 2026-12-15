@@ -51,7 +51,7 @@ const level = "D4_pilot_cutover";
 const digest = /^(?!0+$)[a-f0-9]{64}$/;
 const commit = /^(?!0+$)[a-f0-9]{40}$/;
 const version =
-  /^(?!unknown$|pending$|unset$|null$|n\/a$)[a-z0-9][a-z0-9._:/+-]*$/i;
+  /^(?!unknown$|pending$|unset$|null$|n\/a$|not_applicable$)[a-z0-9][a-z0-9._:/+-]*$/i;
 
 type Artifact = {
   kind: string;
@@ -315,7 +315,7 @@ export function reconcileReleaseEvidence(
     for (const [key, value] of Object.entries(record.scope)) {
       if (
         !value ||
-        !version.test(value) ||
+        (key !== "language_stratum" && !version.test(value)) ||
         pins.scope?.[key as keyof ReleasePins["scope"]] !== value
       )
         issues.push(`scope.${key}`);
@@ -379,18 +379,23 @@ function indexBy<T>(
   return index;
 }
 
-function matchIds(
-  expected: string[],
-  actual: string[],
+// Order is immaterial, but identity, cardinality and each row must survive.
+function compareRows<T>(
+  before: T[],
+  after: T[],
+  key: (row: T) => string,
   path: string,
   issues: string[],
 ) {
-  const before = indexBy(expected, (id) => id, path + ".expected", issues);
-  const after = indexBy(actual, (id) => id, path, issues);
-  for (const id of before.keys())
-    if (!after.has(id)) issues.push(`${path}.missing.${id}`);
-  for (const id of after.keys())
-    if (!before.has(id)) issues.push(`${path}.unexpected.${id}`);
+  const prior = indexBy(before, key, path + ".expected", issues);
+  const current = indexBy(after, key, path, issues);
+  for (const [id, row] of prior) {
+    if (!current.has(id)) issues.push(path + ".missing." + id);
+    else if (!isDeepStrictEqual(row, current.get(id)))
+      issues.push(path + ".changed." + id);
+  }
+  for (const id of current.keys())
+    if (!prior.has(id)) issues.push(path + ".unexpected." + id);
 }
 
 const outcome = oneOf("ended", "operations_connected");
@@ -490,9 +495,10 @@ function cutover(
   const drain = parse(drainShape, first, "evt_a07_drain", issues);
   const deploy = parse(deployShape, second, "evt_a07_deploy", issues);
   if (!drain || !deploy) return;
-  matchIds(
+  compareRows(
     drain.active,
     drain.sessions.map((s) => s.session_id),
+    (id) => id,
     "evt_a07_drain.sessions",
     issues,
   );
@@ -618,25 +624,6 @@ const auditShape = shape({
   admissions_stopped: bool,
 });
 
-function compareRows<T>(
-  before: T[],
-  after: T[],
-  key: (row: T) => string,
-  table: string,
-  issues: string[],
-) {
-  const path = "evt_a08_audit." + table;
-  const prior = indexBy(before, key, "evt_a08_drill." + table, issues);
-  const current = indexBy(after, key, path, issues);
-  for (const [id, row] of prior) {
-    if (!current.has(id)) issues.push(path + ".missing." + id);
-    else if (!isDeepStrictEqual(row, current.get(id)))
-      issues.push(path + ".changed." + id);
-  }
-  for (const id of current.keys())
-    if (!prior.has(id)) issues.push(path + ".unexpected." + id);
-}
-
 function recovery(
   first: unknown,
   second: unknown,
@@ -672,9 +659,10 @@ function recovery(
       issues,
     );
   }
-  matchIds(
+  compareRows(
     drill.in_flight,
     audit.sessions.map((s) => s.session_id),
+    (id) => id,
     "evt_a08_audit.sessions",
     issues,
   );
@@ -711,12 +699,18 @@ function recovery(
     )
   )
     issues.push("evt_a08_drill.receipt_ids");
-  compareRows(drill.orders, audit.orders, (r) => r.order_id, "orders", issues);
+  compareRows(
+    drill.orders,
+    audit.orders,
+    (r) => r.order_id,
+    "evt_a08_audit.orders",
+    issues,
+  );
   compareRows(
     drill.receipts,
     audit.receipts,
     (r) => r.receipt_id,
-    "receipts",
+    "evt_a08_audit.receipts",
     issues,
   );
 }
