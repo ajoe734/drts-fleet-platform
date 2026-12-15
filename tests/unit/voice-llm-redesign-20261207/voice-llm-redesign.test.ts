@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { verifyCallbackContact } from "../voice-r03-callback-recipient-20261210/verified-callback";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -186,7 +188,6 @@ function createConversationalHarness() {
     },
   ];
   const applicationEvents: Array<Record<string, unknown>> = [];
-  const callbacks: Array<Record<string, unknown>> = [];
   const cases = new Map<
     string,
     { caseNo: string; description: string; notes: string[] }
@@ -194,19 +195,6 @@ function createConversationalHarness() {
   const orders = new Map<string, OwnedOrderRecord>([[ORDER_ID, createOrder()]]);
 
   const identityGrants = new Map<string, Record<string, unknown>>([
-    [
-      "grant_cb_1",
-      {
-        grantId: "grant_cb_1",
-        grantRef: "grant_cb_1",
-        voiceSessionId: SESSION_ID,
-        purpose: "callback_contact",
-        contactRef: "contact_verified_1",
-        maskedDestination: "0912-***-678",
-        status: "verified",
-        createdAt: new Date().toISOString(),
-      },
-    ],
     [
       "grant_refund_1",
       {
@@ -906,13 +894,6 @@ function createConversationalHarness() {
           amountMinor: 150,
         })),
       } as never,
-      callbacks: {
-        createCallback: vi.fn(async (cmd: Record<string, unknown>) => {
-          const task = { taskId: `cb_${callbacks.length + 1}`, ...cmd };
-          callbacks.push(task);
-          return { task };
-        }),
-      } as never,
       handoffService: handoffService as never,
     },
   );
@@ -939,9 +920,50 @@ function createConversationalHarness() {
     handoffService,
     proposals,
     links,
-    callbacks,
     cases,
     applicationEvents,
+    // Carry the current turn (including handoff_wait) into the durable
+    // callback stack. All three calls pass through gateway scope checks.
+    async prepareCallback(
+      args: Omit<
+        Extract<VoiceAgentToolCall, { name: "prepare_callback" }>["args"],
+        "contact_ref"
+      >,
+    ) {
+      const callback = await createCallbackFixture({
+        claims: createClaims(),
+        callId: CALL_ID,
+      });
+      callback.session.conversation_mode = String(
+        sessionState.conversationMode,
+      );
+      callback.session.dialog_state = String(sessionState.dialogState);
+      callback.session.session_version = Number(sessionState.version);
+      const callbackGateway = new VoiceToolGatewayService(
+        guard,
+        callback.repository,
+        new VoiceBookingAuthorizationService(callback.repository),
+        callback.ports,
+        {
+          headers: { authorization: "Bearer test-voice-capability-token" },
+          deadline: Date.now() + 10_000,
+          signal: new AbortController().signal,
+        },
+      );
+      const execute = (toolCall: VoiceAgentToolCall) =>
+        callbackGateway.executeToolCall({
+          toolCall,
+          trustedContext: createTrustedContext({
+            executionRef: randomUUID(),
+            sessionVersion: Number(sessionState.version),
+          }),
+        });
+      const contact_ref = await verifyCallbackContact(execute);
+      return execute({
+        name: "prepare_callback",
+        args: { ...args, contact_ref },
+      });
+    },
     runTool: async (
       name: VoiceAgentToolCall["name"],
       args: Record<string, unknown>,
@@ -1298,9 +1320,8 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
     });
     expect(caseAppend.outcome).toBe("ok");
 
-    const callbackPrep = await h.runTool("prepare_callback", {
+    const callbackPrep = await h.prepareCallback({
       task_ref: "task_cb_1",
-      contact_ref: "contact_verified_1",
       callback_window: "今天下午三點後",
       pending_goal: "確認遺失物協尋結果",
     });
@@ -1328,9 +1349,8 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
       booking_ref: ORDER_ID,
     });
     expect(waitBooking.outcome).toBe("ok");
-    const waitCb = await h.runTool("prepare_callback", {
+    const waitCb = await h.prepareCallback({
       task_ref: "task_cb_wait",
-      contact_ref: "contact_verified_1",
       callback_window: "兩小時內",
       pending_goal: "等待太久改約回撥",
       replace_handoff_ref: handoffRef,

@@ -10,6 +10,7 @@ import {
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
 import type {
   NativeAudioDuplexSession,
+  NativeConfirmationInput,
   NativeVoiceDuplexEvent,
   NativeVoiceEndedReason,
   NativeVoiceTransportFactory,
@@ -72,6 +73,17 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private previousInput: number | undefined;
   private outputSum = 0;
   private outputCount = 0;
+  // Only a fresh, single-input Live connection can resolve a confirmation.
+  // Continuous-stream tool IDs identify outputs, never the triggering input.
+  private isolatedInstructions: string | undefined;
+  private isolatedInputSent = false;
+  private evaluation:
+    | {
+        close: () => void;
+        callId: string;
+        submit?: (result: VoiceToolExecutionResult) => void;
+      }
+    | undefined;
 
   constructor(
     private readonly createTransport: NativeVoiceTransportFactory,
@@ -171,14 +183,21 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.terminated) throw new Error("Gemini Live session ended");
     this.disconnect();
     const attempt = ++this.reconnects;
-    const ready = this.connect();
-    await ready;
-    if (this.connection?.ready === ready)
+    await this.connect();
+    // A token refresh wraps connection.ready in another promise. Use the
+    // live attempt to exclude superseded reconnects on both auth paths.
+    if (attempt === this.reconnects && this.isConnected())
       this.emit({ kind: "reconnected", attempt });
   }
 
   isConnected(): boolean {
     return this.connection?.sessionReady ?? false;
+  }
+
+  getConnectionGeneration(): number | undefined {
+    return this.connection?.sessionReady
+      ? this.connection.generation
+      : undefined;
   }
 
   isTerminated(): boolean {
@@ -229,6 +248,120 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     );
   }
 
+  requestConfirmationDecision(
+    input: NativeConfirmationInput,
+    signal: AbortSignal,
+  ): void {
+    signal.throwIfAborted();
+    const parent = this.connection;
+    if (
+      !parent?.sessionReady ||
+      this.isolatedInstructions ||
+      !input.audio.length
+    )
+      throw new Error("Gemini confirmation input unavailable");
+    this.evaluation?.close();
+    // Reuse the configured endpoint, model, token refresh and PCM encoder.
+    // No previous turns, session resumption, acoustic history or other tools.
+    const child = new GeminiLiveDuplexSession((url, headers) => {
+      const transport = this.createTransport(url, headers);
+      if (transport === parent.transport)
+        throw new Error("Expected a fresh Live connection");
+      return transport;
+    }, this.options);
+    child.isolatedInstructions = input.instructions;
+    const callId = `confirmation_${input.requestId}`;
+    const proposalCancel = new AbortController();
+    let submitted = false;
+    const close = () => {
+      if (this.evaluation?.close !== close) return;
+      this.evaluation = undefined;
+      clearTimeout(deadline);
+      signal.removeEventListener("abort", close);
+      if (!submitted) proposalCancel.abort();
+      child.terminate();
+    };
+    const deadline = setTimeout(close, 10_000);
+    signal.addEventListener("abort", close, { once: true });
+    this.evaluation = { callId, close };
+    const current = () =>
+      this.evaluation?.close === close &&
+      this.connection === parent &&
+      !signal.aborted &&
+      child.isConnected();
+    child.onEvent((event) => {
+      if (
+        event.kind === "error" ||
+        event.kind === "ended" ||
+        event.kind === "cancelled" ||
+        event.kind === "response_terminal"
+      ) {
+        close();
+        return;
+      }
+      if (event.kind !== "tool_proposal") return;
+      const evaluation = this.evaluation;
+      if (
+        !current() ||
+        !evaluation ||
+        evaluation.submit ||
+        event.proposal.name !== "respond_to_confirmation"
+      ) {
+        close();
+        return;
+      }
+      const wireId = event.callId.slice(event.callId.indexOf(":") + 1);
+      const isConfirmationCurrent = () =>
+        current() && child.toolCalls.get(wireId) === "respond_to_confirmation";
+      evaluation.submit = (result) => {
+        try {
+          if (!isConfirmationCurrent()) return;
+          submitted = true;
+          child.submitToolResult(event.callId, result);
+          // Only the isolated connection knows the function ID. Relay the
+          // actual result to the continuing call as context, never as a
+          // response to an unrelated function on that socket.
+          if (this.connection === parent)
+            this.send({
+              clientContent: {
+                turns: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: `[CONFIRMATION_RESULT] ${JSON.stringify(result)}`,
+                      },
+                    ],
+                  },
+                ],
+                turnComplete: true,
+              },
+            });
+        } finally {
+          close();
+        }
+      };
+      this.emit({
+        ...event,
+        callId,
+        responseId: `${input.requestId}:${event.responseId}`,
+        confirmationRequestId: input.requestId,
+        isConfirmationCurrent,
+        confirmationSignal: AbortSignal.any([signal, proposalCancel.signal]),
+      });
+    });
+    void child
+      .connect()
+      .then(() => {
+        if (!current()) return close();
+        child.send({ realtimeInput: { activityStart: {} } });
+        child.sendAudioFrame(input.audio);
+        child.send({ realtimeInput: { activityEnd: {} } });
+        child.isolatedInputSent = true;
+      })
+      .catch(close);
+  }
+
   cancelResponse(responseId = this.responseId): void {
     if (!responseId || responseId !== this.responseId || this.mutedTurn) {
       throw new Error("Gemini Live response is no longer active");
@@ -257,6 +390,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   submitToolResult(callId: string, result: VoiceToolExecutionResult): void {
+    if (callId === this.evaluation?.callId) {
+      this.evaluation.submit?.(result);
+      return;
+    }
     this.sendToolResponse(callId, result as unknown as JsonObject);
   }
 
@@ -293,13 +430,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.connection !== connection || connection.setupSent) return;
     connection.setupSent = true;
     try {
-      const functionDeclarations = buildProviderToolCatalog().map(
-        ({ name, description, parameters }) => ({
-          name,
-          description,
-          parametersJsonSchema: parameters,
-        }),
-      );
+      const functionDeclarations = buildProviderToolCatalog(
+        this.isolatedInstructions
+          ? { enabledTools: new Set(["respond_to_confirmation"]) }
+          : undefined,
+      ).map(({ name, description, parameters }) => ({
+        name,
+        description,
+        parametersJsonSchema: parameters,
+      }));
       connection.transport.send(
         JSON.stringify({
           setup: {
@@ -313,8 +452,21 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
               },
             },
             systemInstruction: {
-              parts: [{ text: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n") }],
+              parts: [
+                {
+                  text:
+                    this.isolatedInstructions ??
+                    VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+                },
+              ],
             },
+            ...(this.isolatedInstructions
+              ? {
+                  realtimeInputConfig: {
+                    automaticActivityDetection: { disabled: true },
+                  },
+                }
+              : {}),
             tools: [{ functionDeclarations }],
           },
         }),
@@ -359,6 +511,17 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         return;
       }
 
+      if (
+        this.isolatedInstructions &&
+        ((!this.isolatedInputSent &&
+          (message.toolCall || message.serverContent)) ||
+          message.toolCallCancellation ||
+          asObject(message.serverContent)?.interrupted ||
+          asObject(message.serverContent)?.turnComplete)
+      ) {
+        this.disconnect("closed_by_provider");
+        return;
+      }
       if (asObject(message.goAway)) {
         this.disconnect("closed_by_provider");
         return;
@@ -394,15 +557,26 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   private receiveTools(connection: Connection, calls: unknown[]): void {
+    if (
+      this.isolatedInstructions &&
+      (calls.length !== 1 || this.toolCalls.size)
+    ) {
+      this.disconnect("closed_by_provider");
+      return;
+    }
     for (const raw of calls) {
       if (this.connection !== connection || this.mutedTurn) return;
       const call = asObject(raw);
       const id = call?.id;
+      // Validate before adding the generation prefix, which would hide
+      // leading whitespace from the route's opaque ID check.
+      const validId =
+        typeof id === "string" && id.length > 0 && id.trim() === id;
       const result = voiceAgentToolCallSchema.safeParse({
         name: call?.name,
         args: call?.args ?? {},
       });
-      if (typeof id !== "string" || !id || !result.success) {
+      if (!validId || !result.success) {
         this.emit({
           kind: "error",
           code: "voice_tool_proposal_invalid",
@@ -410,8 +584,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         });
         if (
           !result.success &&
-          typeof id === "string" &&
-          id &&
+          validId &&
           typeof call?.name === "string" &&
           (VOICE_AGENT_TOOL_NAMES as readonly string[]).includes(call.name) &&
           asObject(call.args ?? {}) !== null &&
@@ -580,6 +753,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   private disconnect(reason?: NativeVoiceEndedReason): void {
+    this.evaluation?.close();
     const connection = this.connection;
     const oldResponse = this.responseId;
     const alreadyCancelled = this.mutedTurn;
