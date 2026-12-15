@@ -105,7 +105,8 @@ export class PlatformPresenceService implements OnModuleInit {
   private registerForwarderPresenceProvider(): void {
     if (
       this.forwarderService &&
-      typeof this.forwarderService.registerPlatformPresenceProvider === "function"
+      typeof this.forwarderService.registerPlatformPresenceProvider ===
+        "function"
     ) {
       this.forwarderService.registerPlatformPresenceProvider(
         (driverId, platformCode, options) =>
@@ -582,8 +583,11 @@ export class PlatformPresenceService implements OnModuleInit {
     );
   }
 
-  private resolveBindableAdapter(platformCode: PlatformCode): SandboxAdapter | null {
-    return this.sandboxAdapter && this.sandboxAdapter.platformCode === platformCode
+  private resolveBindableAdapter(
+    platformCode: PlatformCode,
+  ): SandboxAdapter | null {
+    return this.sandboxAdapter &&
+      this.sandboxAdapter.platformCode === platformCode
       ? this.sandboxAdapter
       : null;
   }
@@ -733,7 +737,8 @@ export class PlatformPresenceService implements OnModuleInit {
     );
     const latestAccountId = latest?.accountId?.trim() || null;
     if (latestAccountId) {
-      const latestEpoch = this.getConcurrencyToken(latest)?.bindingEpoch ?? null;
+      const latestEpoch =
+        this.getConcurrencyToken(latest)?.bindingEpoch ?? null;
       if (
         context?.rejectIfBusy &&
         latest?.status === "busy" &&
@@ -1013,7 +1018,11 @@ export class PlatformPresenceService implements OnModuleInit {
 
       // Case 2: idempotent retry of the already-bound account never writes back
       // a stale snapshot; re-read the live row and return its current state.
-      if (existingAccountId && confirmed.accountId === existingAccountId && existing) {
+      if (
+        existingAccountId &&
+        confirmed.accountId === existingAccountId &&
+        existing
+      ) {
         const latest = (await this.listStoredForDriver(driverId)).find(
           (r) => r.platformCode === platformCode,
         );
@@ -1275,7 +1284,9 @@ export class PlatformPresenceService implements OnModuleInit {
             expectedAccountId: existingAccountId!,
             expectedToken: existingToken,
             status: "offline",
-            ...(options?.enforceDriverSelfService ? { rejectIfBusy: true } : {}),
+            ...(options?.enforceDriverSelfService
+              ? { rejectIfBusy: true }
+              : {}),
             nowIso,
           })
         : await this.persistUnboundLegacyMutation({
@@ -1442,7 +1453,9 @@ export class PlatformPresenceService implements OnModuleInit {
     context: {
       onLeave: boolean;
       incidentHeld: boolean;
-      persistedSuppressions?: readonly PersistedDriverMatchingSuppression[] | null;
+      persistedSuppressions?:
+        | readonly PersistedDriverMatchingSuppression[]
+        | null;
     },
     platformCode?: PlatformCode | string | null,
     nowMs: number = Date.now(),
@@ -1493,7 +1506,8 @@ export class PlatformPresenceService implements OnModuleInit {
       };
     }
     const [onLeave, incidentHeld, persistedSuppressions] = await Promise.all([
-      this.driverLeaveService?.isDriverOnLeave(driverId) ?? Promise.resolve(false),
+      this.driverLeaveService?.isDriverOnLeave(driverId) ??
+        Promise.resolve(false),
       this.repo?.hasActiveIncidentHold(driverId, target) ??
         Promise.resolve(false),
       hasListFn
@@ -1529,7 +1543,10 @@ export class PlatformPresenceService implements OnModuleInit {
     if (this.computeEffectiveReauthRequired(record)) {
       return "reauth_required";
     }
-    if (adapterStatus?.status === "degraded" || adapterStatus?.status === "down") {
+    if (
+      adapterStatus?.status === "degraded" ||
+      adapterStatus?.status === "down"
+    ) {
       return "degraded";
     }
     return record.status === "offline" ? "bound_offline" : "bound_online";
@@ -1612,7 +1629,9 @@ export class PlatformPresenceService implements OnModuleInit {
     context: {
       onLeave: boolean;
       incidentHeld: boolean;
-      persistedSuppressions?: readonly PersistedDriverMatchingSuppression[] | null;
+      persistedSuppressions?:
+        | readonly PersistedDriverMatchingSuppression[]
+        | null;
     },
     adapterStatus?: PlatformPresenceAdapterStatusRecord,
     access?: { canWrite?: boolean },
@@ -1686,7 +1705,9 @@ export class PlatformPresenceService implements OnModuleInit {
     context: {
       onLeave: boolean;
       incidentHeld: boolean;
-      persistedSuppressions?: readonly PersistedDriverMatchingSuppression[] | null;
+      persistedSuppressions?:
+        | readonly PersistedDriverMatchingSuppression[]
+        | null;
     },
     access?: { canWrite?: boolean },
   ): PlatformPresenceRecord {
@@ -1881,7 +1902,9 @@ export class PlatformPresenceService implements OnModuleInit {
     const nowMs = Date.parse(nowIso);
     const effectiveNowMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
     return persisted
-      .filter((row) => !isPersistedSuppressionNotYetEffective(row, effectiveNowMs))
+      .filter(
+        (row) => !isPersistedSuppressionNotYetEffective(row, effectiveNowMs),
+      )
       .map((row) =>
         mapPersistedSuppressionToPublic(row, {
           audience,
@@ -1934,12 +1957,9 @@ export class PlatformPresenceService implements OnModuleInit {
     const ownedDispatchBlock =
       this.resolveDispatchBlockingPresenceFromRecords(presences);
     const decoratedPresences = presences.map((presence, index) =>
-      this.decoratePresenceRecord(
-        presence,
-        context,
-        adapterStatuses[index],
-        { canWrite },
-      ),
+      this.decoratePresenceRecord(presence, context, adapterStatuses[index], {
+        canWrite,
+      }),
     );
     const matchingSuppressions = this.buildMatchingSuppressions(
       persistedSuppressions,
@@ -2052,13 +2072,17 @@ export class PlatformPresenceService implements OnModuleInit {
       ...bindableCodes,
     ]);
     const existingStatusMap = new Map(
-      (base.adapterStatuses ?? []).map((status) => [status.platformCode, status]),
+      (base.adapterStatuses ?? []).map((status) => [
+        status.platformCode,
+        status,
+      ]),
     );
     const adapterHealth = this.listAdapterHealthSafely();
     const adapterStatuses: PlatformPresenceAdapterStatusRecord[] = [];
     for (const code of visibleCodes) {
       adapterStatuses.push(
-        existingStatusMap.get(code) ?? this.mapAdapterStatus(code, adapterHealth),
+        existingStatusMap.get(code) ??
+          this.mapAdapterStatus(code, adapterHealth),
       );
     }
 

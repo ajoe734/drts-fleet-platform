@@ -5039,7 +5039,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
         const nowIso = new Date().toISOString();
         if (url.includes("/api/admin/flags/")) {
           return new Response(
-            JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+            JSON.stringify({
+              data: { key: "driver-app.tasks", enabled: true },
+            }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
@@ -5247,7 +5249,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
         const nowIso = new Date().toISOString();
         if (url.includes("/api/admin/flags/")) {
           return new Response(
-            JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+            JSON.stringify({
+              data: { key: "driver-app.tasks", enabled: true },
+            }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
@@ -5318,7 +5322,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
                     source: "live",
                   },
                 });
-          const isDetail = url.includes("/api/driver/task-views/FWD-r15-e2-ctrl");
+          const isDetail = url.includes(
+            "/api/driver/task-views/FWD-r15-e2-ctrl",
+          );
           return new Response(
             JSON.stringify({
               data: isDetail
@@ -5414,9 +5420,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
           getCount += 1;
           const callNo = getCount;
           if (callNo > 1) {
-            await new Promise<void>((resolve) =>
-              setTimeout(resolve, delayMs),
-            );
+            await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
           }
           latestPickup = `Pickup-${callNo}`;
           const nowIso = new Date().toISOString();
@@ -5488,7 +5492,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/api/admin/flags/")) {
           return new Response(
-            JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+            JSON.stringify({
+              data: { key: "driver-app.tasks", enabled: true },
+            }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }

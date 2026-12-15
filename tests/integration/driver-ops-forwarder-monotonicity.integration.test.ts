@@ -1127,9 +1127,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       });
 
       // Even after +20001ms, a dispatched claim blocks same-round reclaim (held_by_other)
-      const nowSpy = vi
-        .spyOn(Date, "now")
-        .mockReturnValue(Date.now() + 20_001);
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 20_001);
       try {
         expect(
           await repoB.claimAcceptRelay({

@@ -2540,9 +2540,7 @@ export class ForwarderService implements OnModuleInit {
           );
         }
 
-        const releaseOwnClaim = (
-          executor?: Pick<DatabaseService, "query">,
-        ) =>
+        const releaseOwnClaim = (executor?: Pick<DatabaseService, "query">) =>
           this.forwarderRepository!.releaseAcceptRelayClaim(
             {
               mirrorOrderId: orderId,

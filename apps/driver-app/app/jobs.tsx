@@ -1958,10 +1958,7 @@ export default function JobsScreen() {
     //   is active.
     // Polling stops completely when `driver-app.tasks` is disabled.
     const timer = setInterval(() => {
-      if (
-        submittingTaskIdRef.current !== null ||
-        jobsLoadInFlightRef.current
-      ) {
+      if (submittingTaskIdRef.current !== null || jobsLoadInFlightRef.current) {
         return;
       }
       void loadTasks();

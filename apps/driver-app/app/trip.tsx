@@ -384,7 +384,10 @@ function mapOwnedPrimaryActionToTaskAction(
   action: TripPrimaryActionKey,
   taskStatus: DriverTaskRecord["status"] | undefined,
 ): DriverTaskAction {
-  if (taskStatus === "on_trip" && (action === "arrived" || action === "depart")) {
+  if (
+    taskStatus === "on_trip" &&
+    (action === "arrived" || action === "depart")
+  ) {
     return "complete";
   }
   if (action === "arrived") {
@@ -453,7 +456,9 @@ function buildTaskRecordFromUnifiedView(
     actualDurationSec: null,
     fare: null,
     proof: null,
-    ...(view.availableActions ? { availableActions: view.availableActions } : {}),
+    ...(view.availableActions
+      ? { availableActions: view.availableActions }
+      : {}),
     ...(view.opsInstructions ? { opsInstructions: view.opsInstructions } : {}),
     ...(view.matchingSuppressions
       ? { matchingSuppressions: view.matchingSuppressions }
@@ -1353,9 +1358,12 @@ export default function TripScreen() {
   };
   const [pendingForwardedReject, setPendingForwardedRejectState] =
     useState<PendingForwardedRejectTarget | null>(null);
-  const pendingForwardedRejectRef =
-    useRef<PendingForwardedRejectTarget | null>(null);
-  function setPendingForwardedReject(next: PendingForwardedRejectTarget | null) {
+  const pendingForwardedRejectRef = useRef<PendingForwardedRejectTarget | null>(
+    null,
+  );
+  function setPendingForwardedReject(
+    next: PendingForwardedRejectTarget | null,
+  ) {
     pendingForwardedRejectRef.current = next;
     setPendingForwardedRejectState(next);
   }
@@ -1365,8 +1373,9 @@ export default function TripScreen() {
   };
   const [pendingOwnedComplete, setPendingOwnedCompleteState] =
     useState<PendingOwnedCompleteTarget | null>(null);
-  const pendingOwnedCompleteRef =
-    useRef<PendingOwnedCompleteTarget | null>(null);
+  const pendingOwnedCompleteRef = useRef<PendingOwnedCompleteTarget | null>(
+    null,
+  );
   function setPendingOwnedComplete(next: PendingOwnedCompleteTarget | null) {
     pendingOwnedCompleteRef.current = next;
     setPendingOwnedCompleteState(next);
@@ -1887,14 +1896,14 @@ export default function TripScreen() {
                         !ownedAcceptAllowed
                       ? driverMessage("m2090")
                       : forwardedOutcomeSummary
-                      ? (formatForwardedDriverActionMessage(
-                          visibleForwardedActionResult,
-                        ) ?? forwardedOutcomeSummary.title)
-                      : tripExperienceState === "forwarded_offered"
-                        ? tripAuthorityBanner.description
-                        : primaryTripAction
-                          ? primaryTripAction.helperText
-                          : tripStatusPresentation.detail);
+                        ? (formatForwardedDriverActionMessage(
+                            visibleForwardedActionResult,
+                          ) ?? forwardedOutcomeSummary.title)
+                        : tripExperienceState === "forwarded_offered"
+                          ? tripAuthorityBanner.description
+                          : primaryTripAction
+                            ? primaryTripAction.helperText
+                            : tripStatusPresentation.detail);
   const completeActionDisabled =
     primaryTripAction?.action === "complete"
       ? !ownedCompleteAllowed ||
@@ -2197,8 +2206,7 @@ export default function TripScreen() {
       return;
     const generation = ++tripLoadGenerationRef.current;
     const startNetworkEpoch = networkEpochRef.current;
-    const startedOnline =
-      readNavigatorOnline() && !networkOfflineRef.current;
+    const startedOnline = readNavigatorOnline() && !networkOfflineRef.current;
     const driverId = isDriverIdentityProvisioned() ? getDriverId() : null;
     const isCurrentRequest = () =>
       tripMountedRef.current &&
@@ -2489,12 +2497,12 @@ export default function TripScreen() {
         const forwardedTask = isForwardedTask(resolvedTask, resolvedView);
         const unifiedListCoversTask = Boolean(
           resolvedTask &&
-            unifiedTasks?.some((item) => item.taskId === resolvedTask.taskId),
+          unifiedTasks?.some((item) => item.taskId === resolvedTask.taskId),
         );
         const ownedListCoversTask = Boolean(
           resolvedOwnedTask &&
-            resolvedTask &&
-            resolvedOwnedTask.taskId === resolvedTask.taskId,
+          resolvedTask &&
+          resolvedOwnedTask.taskId === resolvedTask.taskId,
         );
         const relevantRefreshes = forwardedTask
           ? [
@@ -3331,8 +3339,7 @@ export default function TripScreen() {
     if (!isCurrentTask()) return;
 
     if (isForwardedTrip) {
-      const descriptorAction =
-        action === "arrived" ? "arrived_pickup" : action;
+      const descriptorAction = action === "arrived" ? "arrived_pickup" : action;
       if (
         (descriptorAction === "accept" &&
           hasApplicableActiveSuppression(tripSuppressions, {
@@ -4198,10 +4205,7 @@ export default function TripScreen() {
                 void handleForwardedAccept();
               } else if (descriptor.action === "reject" && isForwardedOffer) {
                 requestForwardedReject();
-              } else if (
-                !isForwardedTrip &&
-                descriptor.action === "complete"
-              ) {
+              } else if (!isForwardedTrip && descriptor.action === "complete") {
                 requestOwnedComplete();
               } else if (
                 !isForwardedTrip &&

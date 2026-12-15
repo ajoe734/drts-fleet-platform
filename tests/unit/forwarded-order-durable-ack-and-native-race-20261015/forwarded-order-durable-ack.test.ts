@@ -70,10 +70,7 @@ function handleForwardedOrderClaimAndReadbackSql(
   if (!text.includes("ops.phase1_forwarded_orders")) {
     return null;
   }
-  if (
-    text.includes("UPDATE") &&
-    text.includes("'state', 'dispatched'")
-  ) {
+  if (text.includes("UPDATE") && text.includes("'state', 'dispatched'")) {
     const mirrorOrderId = String(values?.[0]);
     const instanceId = String(values?.[1]);
     const offerEpoch = Number(values?.[2]);
@@ -123,7 +120,10 @@ function handleForwardedOrderClaimAndReadbackSql(
         unknown
       >;
       const nextClaims = {
-        ...((updated.acceptRelayClaims as Record<string, Record<string, unknown>>) ?? {}),
+        ...((updated.acceptRelayClaims as Record<
+          string,
+          Record<string, unknown>
+        >) ?? {}),
       };
       nextClaims[driverId] = {
         ...(nextClaims[driverId] ?? {}),

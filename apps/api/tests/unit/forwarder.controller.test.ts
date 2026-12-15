@@ -148,7 +148,10 @@ function handleForwardedOrderClaimAndReadbackQuery(
         unknown
       >;
       const nextClaims = {
-        ...((updated.acceptRelayClaims as Record<string, Record<string, unknown>>) ?? {}),
+        ...((updated.acceptRelayClaims as Record<
+          string,
+          Record<string, unknown>
+        >) ?? {}),
       };
       nextClaims[driverId] = {
         ...(nextClaims[driverId] ?? {}),
@@ -10132,7 +10135,10 @@ describe("ForwarderController", () => {
     let releasedCount = 0;
 
     const executeQuery = async (sql: string, params?: unknown[]) => {
-      if (sql.includes("reg.phase1_registry_drivers") && sql.includes("FOR UPDATE")) {
+      if (
+        sql.includes("reg.phase1_registry_drivers") &&
+        sql.includes("FOR UPDATE")
+      ) {
         txLog.push("lock:driver");
         return { rows: [{ driver_id: driverA }], rowCount: 1 };
       }
@@ -10142,7 +10148,10 @@ describe("ForwarderController", () => {
       }
       if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
         const mirrorOrderId = String(params?.[0]);
-        const incoming = JSON.parse(String(params?.[6])) as Record<string, unknown>;
+        const incoming = JSON.parse(String(params?.[6])) as Record<
+          string,
+          unknown
+        >;
         storedOrders.set(mirrorOrderId, incoming);
         return { rows: [], rowCount: 1 };
       }
@@ -10193,7 +10202,9 @@ describe("ForwarderController", () => {
         isEnabled: () => true,
         loadDriverMatchingSuppressions: async (
           _driverId?: string,
-          executor?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+          executor?: {
+            query: (sql: string, params?: unknown[]) => Promise<unknown>;
+          },
         ) => {
           if (executor) {
             await executor.query(
@@ -10205,7 +10216,9 @@ describe("ForwarderController", () => {
         },
         lockDriverMatchingAuthority: async (
           driverId: string,
-          executor: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+          executor: {
+            query: (sql: string, params?: unknown[]) => Promise<unknown>;
+          },
         ) => {
           await executor.query(
             "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
@@ -10220,15 +10233,15 @@ describe("ForwarderController", () => {
       } as never,
     );
     const sandboxAdapter = new SandboxAdapter();
-    const acceptSpy = vi.spyOn(sandboxAdapter, "accept").mockImplementation(
-      async (input) => {
+    const acceptSpy = vi
+      .spyOn(sandboxAdapter, "accept")
+      .mockImplementation(async (input) => {
         // TX must already be committed & released BEFORE adapter.accept runs
         expect(txLog).toContain("tx:COMMIT");
         expect(txLog).toContain("tx:release");
         txLog.push("adapter:accept");
         return SandboxAdapter.prototype.accept.call(sandboxAdapter, input);
-      },
-    );
+      });
     const forwarderService = new ForwarderService(
       regulatoryRegistryService,
       auditNotificationService,
@@ -10296,11 +10309,21 @@ describe("ForwarderController", () => {
     expect(res.data.outcome).toBe("accept_pending");
     expect(acceptSpy).toHaveBeenCalledTimes(1);
     expect(releasedCount).toBe(1);
-    expect(txLog.indexOf("tx:BEGIN")).toBeLessThan(txLog.indexOf("lock:driver"));
-    expect(txLog.indexOf("lock:driver")).toBeLessThan(txLog.indexOf("lock:order"));
-    expect(txLog.indexOf("lock:order")).toBeLessThan(txLog.indexOf("cas:dispatched"));
-    expect(txLog.indexOf("cas:dispatched")).toBeLessThan(txLog.indexOf("tx:COMMIT"));
-    expect(txLog.indexOf("tx:COMMIT")).toBeLessThan(txLog.indexOf("adapter:accept"));
+    expect(txLog.indexOf("tx:BEGIN")).toBeLessThan(
+      txLog.indexOf("lock:driver"),
+    );
+    expect(txLog.indexOf("lock:driver")).toBeLessThan(
+      txLog.indexOf("lock:order"),
+    );
+    expect(txLog.indexOf("lock:order")).toBeLessThan(
+      txLog.indexOf("cas:dispatched"),
+    );
+    expect(txLog.indexOf("cas:dispatched")).toBeLessThan(
+      txLog.indexOf("tx:COMMIT"),
+    );
+    expect(txLog.indexOf("tx:COMMIT")).toBeLessThan(
+      txLog.indexOf("adapter:accept"),
+    );
   });
 
   it("re-verifies driver platform presence after final findOrderByIdentity during broadcastOrder and aborts with NO_ELIGIBLE_FORWARDER_CANDIDATES without writing epoch 2 (R15-D)", async () => {
@@ -10415,17 +10438,16 @@ describe("ForwarderController", () => {
       const origFindByIdentity = h.forwarderRepository.findOrderByIdentity.bind(
         h.forwarderRepository,
       );
-      vi.spyOn(
-        h.forwarderRepository,
-        "findOrderByIdentity",
-      ).mockImplementation(async (platformCode, externalOrderId) => {
-        findIdentityCalls += 1;
-        if (findIdentityCalls === 2) {
-          pausedResolve();
-          await gate;
-        }
-        return origFindByIdentity(platformCode, externalOrderId);
-      });
+      vi.spyOn(h.forwarderRepository, "findOrderByIdentity").mockImplementation(
+        async (platformCode, externalOrderId) => {
+          findIdentityCalls += 1;
+          if (findIdentityCalls === 2) {
+            pausedResolve();
+            await gate;
+          }
+          return origFindByIdentity(platformCode, externalOrderId);
+        },
+      );
 
       const rebroadcastPromise = h.forwarderService.broadcastOrder(
         h.ingested.mirrorOrderId,
@@ -10450,8 +10472,11 @@ describe("ForwarderController", () => {
         code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
       });
       expect(
-        (h.storedOrders.get(h.ingested.mirrorOrderId) as { offerEpoch?: number })
-          .offerEpoch,
+        (
+          h.storedOrders.get(h.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
       ).toBe(1);
     }
 
@@ -10470,17 +10495,16 @@ describe("ForwarderController", () => {
       const origFindByIdentity = h.forwarderRepository.findOrderByIdentity.bind(
         h.forwarderRepository,
       );
-      vi.spyOn(
-        h.forwarderRepository,
-        "findOrderByIdentity",
-      ).mockImplementation(async (platformCode, externalOrderId) => {
-        findIdentityCalls += 1;
-        if (findIdentityCalls === 2) {
-          pausedResolve();
-          await gate;
-        }
-        return origFindByIdentity(platformCode, externalOrderId);
-      });
+      vi.spyOn(h.forwarderRepository, "findOrderByIdentity").mockImplementation(
+        async (platformCode, externalOrderId) => {
+          findIdentityCalls += 1;
+          if (findIdentityCalls === 2) {
+            pausedResolve();
+            await gate;
+          }
+          return origFindByIdentity(platformCode, externalOrderId);
+        },
+      );
 
       const rebroadcastPromise = h.forwarderService.broadcastOrder(
         h.ingested.mirrorOrderId,
@@ -10503,8 +10527,11 @@ describe("ForwarderController", () => {
       const res = await rebroadcastPromise;
       expect(res.candidateDriverIds).toEqual([driverB]);
       expect(
-        (h.storedOrders.get(h.ingested.mirrorOrderId) as { offerEpoch?: number })
-          .offerEpoch,
+        (
+          h.storedOrders.get(h.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
       ).toBe(2);
     }
 
@@ -10518,8 +10545,11 @@ describe("ForwarderController", () => {
       );
       expect(res.candidateDriverIds).toEqual([driverA]);
       expect(
-        (h.storedOrders.get(h.ingested.mirrorOrderId) as { offerEpoch?: number })
-          .offerEpoch,
+        (
+          h.storedOrders.get(h.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
       ).toBe(2);
     }
   });
