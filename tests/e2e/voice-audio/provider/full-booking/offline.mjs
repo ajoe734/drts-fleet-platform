@@ -21,6 +21,88 @@ import configs from "../../../../../apps/api/src/modules/geo/geo-provider-config
 import profiles from "../worker-profile.ts";
 import clients from "../../../../../apps/voice-media-worker/src/server/workload-identity-token-source.ts";
 import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-session.repository.ts";
+import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
+import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
+import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
+import { apiEnvironment, checkApiAuth } from "./runtime.mjs";
+
+const apiArgs = {
+  run: { runId: "unit", connectionString: "isolated" },
+  fixture: { routeProfileVersion: 1 },
+  report: { candidate_sha: "a".repeat(40) },
+  principal: "unit-principal",
+  audience: "https://voice-api.invalid/unit",
+};
+
+test("isolated API passes both production startup validators with fresh keys", () => {
+  const env = apiEnvironment(apiArgs);
+  const diagnostics = { codes: [], issues: [] };
+  checkApiAuth(env, diagnostics);
+  assert.deepEqual(diagnostics, { codes: [], issues: [] });
+  const { environment, config } = auth.validateAuthStartupConfig(env);
+  assert.equal(environment, "local");
+  assert.equal(env.AUTH_MODE, "explicit");
+  assert.equal(config.oidc.mockModeEnabled, false);
+  assert.equal(config.internalKey.enforced, true);
+  assert.equal(env.ALLOW_INSECURE_DEV_AUTH, undefined);
+  assert.equal(env.DRTS_DEV_MFA_WAIVED, undefined);
+  const [principal] = JSON.parse(
+    env.WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS,
+  );
+  assert.deepEqual(principal.allowedTokenAudiences, [apiArgs.audience]);
+  assert.equal(principal.serviceAccountEmail, apiArgs.principal);
+  assert.equal(
+    maps.resolveMapProviderRuntimeConfig(env).effectiveBackend,
+    "google",
+  );
+  assert.equal(
+    new configs.GeoProviderConfigService(env).getHealth().provider,
+    "google",
+  );
+  assert.ok(snapshots.resolveDialogueSnapshotEncryptionKey(env));
+  const other = apiEnvironment(apiArgs);
+  const keys = new Set();
+  for (const name of [
+    "JWT_SECRET",
+    "COOKIE_SECRET",
+    "CSRF_SECRET",
+    "SESSION_SECRET",
+    "DRTS_INTERNAL_KEY",
+    "PASSENGER_SUBJECT_PEPPER",
+    "PASSENGER_RIDE_TOKEN_PEPPER",
+    "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+  ]) {
+    for (const value of [env[name], other[name]]) {
+      assert.ok(value?.length >= 32 && !auth.isWeakSecret(value));
+      assert.ok(!keys.has(value));
+      keys.add(value);
+    }
+  }
+});
+
+test("API boot errors expose only issue codes and controls, even when messages contain values", () => {
+  for (const [mode, code] of [
+    [undefined, "MISSING_CONTROL"],
+    ["private-input", "INVALID_FORMAT"],
+  ]) {
+    const env = { ...apiEnvironment(apiArgs), AUTH_MODE: mode };
+    const diagnostics = { codes: [], issues: [] };
+    assert.throws(
+      () => auth.validateAuthStartupConfig(env),
+      auth.AuthConfigurationError,
+    );
+    assert.throws(
+      () => checkApiAuth(env, diagnostics),
+      /^Error: AuthConfigurationError$/,
+    );
+    assert.deepEqual(JSON.parse(formatSafeStructuredLog({ diagnostics })), {
+      diagnostics: {
+        codes: ["AuthConfigurationError"],
+        issues: [{ code, control: "AUTH_MODE" }],
+      },
+    });
+  }
+});
 
 const pending = {
   history: ["request", "route"],

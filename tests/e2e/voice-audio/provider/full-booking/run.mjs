@@ -52,7 +52,7 @@ async function main() {
       connections: 0,
       usage: [],
       turns: [],
-      diagnostics: [],
+      diagnostics: { codes: [], issues: [] },
       failures: [],
       session: null,
     };

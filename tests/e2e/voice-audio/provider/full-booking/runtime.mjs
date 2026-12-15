@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { startSipAriBridge } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
 import { startApiObserverProxy } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
@@ -26,12 +27,68 @@ const common = {
   DRTS_ENV: "development",
 };
 
+// A fresh environment for each isolated database. Keep the worker on
+// Google identity. No internal key or signing material goes to the worker.
+export function apiEnvironment({ run, fixture, report, principal, audience }) {
+  const secret = () => randomBytes(48).toString("hex");
+  return {
+    ...common,
+    APP_ENV: common.DRTS_ENV,
+    API_HOST: "127.0.0.1",
+    API_PORT: "13001",
+    DATABASE_URL: run.connectionString,
+    DRTS_CANDIDATE_SHA: report.candidate_sha,
+    AUTH_MODE: "explicit",
+    JWT_SECRET: secret(),
+    COOKIE_SECRET: secret(),
+    CSRF_SECRET: secret(),
+    SESSION_SECRET: secret(),
+    DRTS_INTERNAL_KEY: secret(),
+    PASSENGER_SUBJECT_PEPPER: secret(),
+    PASSENGER_RIDE_TOKEN_PEPPER: secret(),
+    VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION: run.runId,
+    VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+    VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
+    VOICE_PBX_ROUTE_PROFILE_VERSION: String(fixture.routeProfileVersion),
+    VOICE_BACKGROUND_RUNNER_ENABLED: "true",
+    MAP_PROVIDER_BACKEND: "google",
+    MAP_PROVIDER_MODE: "external",
+    MAP_PROVIDER_NAME: "google",
+    GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+    GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+    GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
+    SYNTHETIC_STOPS: JSON.stringify({
+      pickup: fixture.pickup,
+      dropoff: fixture.dropoff,
+    }),
+    WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
+      {
+        principalId: "voice-media-worker",
+        serviceAccountEmail: principal,
+        allowedTokenAudiences: [audience],
+        routeScopes: ["GET /callcenter/voice/*", "POST /callcenter/voice/*"],
+        scopes: ["voice:capability:issue"],
+      },
+    ]),
+  };
+}
+
+// Check the exact child environment with the same validator as main.ts.
+// Never parse stderr for issue details. Even issue text can contain values.
+export function checkApiAuth(env, diagnostics) {
+  const { valid, issues } = auth.buildAuthStartupConfigReport(env);
+  if (valid) return;
+  diagnostics.codes.push("AuthConfigurationError");
+  diagnostics.issues = issues.map(({ code, control }) => ({ code, control }));
+  throw Error("AuthConfigurationError");
+}
+
 function launch(main, preload, env, abort, report) {
   const proc = spawn(
     process.execPath,
     ["--import", fileURLToPath(new URL(preload, import.meta.url)), main],
     {
-      env: { ...common, ...env },
+      env,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     },
   );
@@ -40,6 +97,8 @@ function launch(main, preload, env, abort, report) {
     stream.on("data", (chunk) => {
       for (const reason of [
         "WORKLOAD_ASSERTION_REPLAYED",
+        "WORKLOAD_ASSERTION_INVALID",
+        "WORKLOAD_IDENTITY_GOOGLE_NOT_CONFIGURED",
         "WORKLOAD_ROUTE_SCOPE_DENIED",
         "WORKLOAD_AUDIENCE_MISMATCH",
         "WORKLOAD_PRINCIPAL_NOT_REGISTERED",
@@ -53,8 +112,11 @@ function launch(main, preload, env, abort, report) {
         "MODULE_NOT_FOUND",
         "EADDRINUSE",
       ]) {
-        if (chunk.includes(reason) && !report.diagnostics.includes(reason))
-          report.diagnostics.push(reason);
+        if (
+          chunk.includes(reason) &&
+          !report.diagnostics.codes.includes(reason)
+        )
+          report.diagnostics.codes.push(reason);
       }
     });
   proc.once("error", () => abort.abort());
@@ -177,40 +239,18 @@ export async function exercise({ run, fixture, clips, report, principal }) {
   let completed = false;
   try {
     report.stage = "api_boot";
+    const apiEnv = apiEnvironment({
+      run,
+      fixture,
+      report,
+      principal,
+      audience,
+    });
+    checkApiAuth(apiEnv, report.diagnostics);
     apiChild = launch(
       "apps/api/dist/main.js",
       "api-boundary.mjs",
-      {
-        API_HOST: "127.0.0.1",
-        API_PORT: "13001",
-        DATABASE_URL: run.connectionString,
-        DRTS_CANDIDATE_SHA: report.candidate_sha,
-        JWT_SECRET: randomBytes(48).toString("hex"),
-        VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
-        VOICE_PBX_ROUTE_PROFILE_VERSION: String(fixture.routeProfileVersion),
-        VOICE_BACKGROUND_RUNNER_ENABLED: "true",
-        MAP_PROVIDER_MODE: "external",
-        MAP_PROVIDER_NAME: "google",
-        GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
-        GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
-        GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
-        SYNTHETIC_STOPS: JSON.stringify({
-          pickup: fixture.pickup,
-          dropoff: fixture.dropoff,
-        }),
-        WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
-          {
-            principalId: "voice-media-worker",
-            serviceAccountEmail: principal,
-            allowedTokenAudiences: [audience],
-            routeScopes: [
-              "GET /callcenter/voice/*",
-              "POST /callcenter/voice/*",
-            ],
-            scopes: ["voice:capability:issue"],
-          },
-        ]),
-      },
+      apiEnv,
       abort,
       report,
     );
