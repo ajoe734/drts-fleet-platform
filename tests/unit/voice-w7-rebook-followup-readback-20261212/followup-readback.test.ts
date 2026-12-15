@@ -126,14 +126,11 @@ function fixture() {
           /voice_session_id = \$1 AND (?:i\.)?operation_ref = \$2/,
         );
         expect([cancelOp, createOp]).toContain(params[1]);
-        const cancelling = params[1] === cancelOp;
-        key = sql.includes("LEFT JOIN voice.command_receipt")
-          ? cancelling
-            ? "cancellation"
-            : "creation"
-          : cancelling
-            ? "cancel"
-            : "create";
+        if (sql.includes("LEFT JOIN voice.command_receipt")) {
+          key = params[1] === cancelOp ? "cancellation" : "creation";
+        } else {
+          key = params[1] === cancelOp ? "cancel" : "create";
+        }
       }
       queries.push([key, params]);
       return { rows: rows[key] ? [rows[key]] : [] };
@@ -262,7 +259,7 @@ describe("VA-B11 session-scoped rebooking readback", () => {
   });
 
   it("keeps verified unknown evidence when the draft still has no receipt", async () => {
-    const { read } = fixture();
+    const { read, rows } = fixture();
     const missing = assessed(await read());
     // The repository projects a draft as null. Only the previous verified
     // pair carries unknown here, never a synthetic command_receipt status.
@@ -281,11 +278,44 @@ describe("VA-B11 session-scoped rebooking readback", () => {
       },
     });
     if (prior.kind !== "assessed") throw new Error(prior.reason);
-    expect(await read({ ...prior, attempt: missing.attempt })).toMatchObject({
+    const unknown = assessed(
+      await read({ ...prior, attempt: missing.attempt }),
+    );
+    expect(unknown).toMatchObject({
       needsFollowup: true,
       creation: { state: "unknown" },
       followupKey: missing.followupKey,
     });
+
+    // A synchronous creation writes its first command at version one,
+    // the same version as the earlier intent-only projection.
+    Object.assign(rows.create!, bound);
+    Object.assign(rows.creation!, bound, command, {
+      intent_status: "committed",
+      receipt_status: "succeeded",
+      order_id: replacement,
+    });
+    expect(await read(unknown)).toMatchObject({
+      needsFollowup: false,
+      creation: {
+        state: "succeeded",
+        receiptVersion: 1,
+        resourceRef: replacement,
+      },
+      followupKey: missing.followupKey,
+    });
+  });
+
+  it("propagates a transaction read error instead of treating it as a missing receipt", async () => {
+    const { read, rows } = fixture();
+    const previous = assessed(await read());
+    const failure = new Error("receipt read failed");
+    Object.defineProperty(rows, "creation", {
+      get() {
+        throw failure;
+      },
+    });
+    await expect(read(previous)).rejects.toBe(failure);
   });
 
   it.each(["cancellation", "creation"] as const)(
@@ -391,7 +421,10 @@ describe("VA-B11 preflight and intent identity", () => {
     ["cancel", { target_resource_ref: "other" }],
     ["cancel", { bound_order_id: null }],
     ["cancel", { bound_order_id: "other" }],
-    ["create", { bound_order_id: bookingRef }],
+    [
+      "create",
+      { ...bound, bound_order_id: bookingRef, target_resource_ref: bookingRef },
+    ],
     ["create", { target_resource_type: "customer_case" }],
     ["create", { ...bound, target_resource_ref: "other" }],
   ] as const)(
