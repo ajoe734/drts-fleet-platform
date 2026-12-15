@@ -1057,6 +1057,205 @@ describe("createDriverPushRegistration: deferred cleanup coordinates with a subs
   });
 });
 
+describe("createDriverPushRegistration: review round regressions", () => {
+  it("locks out refresh delivery after requestPermission() resolves undetermined (iOS), not only denied", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listener = vi.fn();
+    registration.onTokenChanged(listener);
+    await flush();
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+
+    sdk.requestPermission.mockResolvedValueOnce(
+      AuthorizationStatus.NOT_DETERMINED,
+    );
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+
+    sdk.getToken.mockClear();
+    refreshCallback("rotated-token-while-undetermined");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("does not call requestPermission() when register() is still stuck loading the SDK once the subscription's final unsubscribe happens first", async () => {
+    const sdk = createFakeSdk();
+    const deferredLoad = createDeferred<DriverPushRegistrationSDK>();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => deferredLoad.promise,
+    });
+
+    const listenerA = vi.fn();
+    const offA = registration.onTokenChanged(listenerA);
+    const registerPromise = registration.register();
+    await flush();
+
+    offA();
+
+    deferredLoad.resolve(sdk);
+    await flush();
+
+    expect(sdk.requestPermission).not.toHaveBeenCalled();
+    await expect(registerPromise).resolves.toEqual({
+      status: "registration_failed",
+    });
+  });
+
+  it("does not fetch a token when the final unsubscribe happens while register() is stuck awaiting iOS device registration", async () => {
+    const sdk = createFakeSdk();
+    sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(false);
+    const deferredDeviceRegistration = createDeferred<void>();
+    sdk.registerDeviceForRemoteMessages.mockReturnValueOnce(
+      deferredDeviceRegistration.promise,
+    );
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listenerA = vi.fn();
+    const offA = registration.onTokenChanged(listenerA);
+    await flush();
+
+    const registerPromise = registration.register();
+    await flush();
+
+    offA();
+
+    deferredDeviceRegistration.resolve();
+    await flush();
+
+    await expect(registerPromise).resolves.toEqual({
+      status: "registration_failed",
+    });
+    expect(sdk.getToken).not.toHaveBeenCalled();
+  });
+
+  it("waits for every in-flight deleteToken before a new registration fetches a token, not only the most recently started one", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+
+    const order: string[] = [];
+    const deferredDel1 = createDeferred<void>();
+    sdk.deleteToken.mockImplementationOnce(() => {
+      order.push("del1-start");
+      return deferredDel1.promise.then(() => {
+        order.push("del1-end");
+      });
+    });
+    void registration.unregister();
+    await flush();
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    const deferredDel2 = createDeferred<void>();
+    sdk.deleteToken.mockImplementationOnce(() => {
+      order.push("del2-start");
+      return deferredDel2.promise.then(() => {
+        order.push("del2-end");
+      });
+    });
+    void registration.unregister();
+    await flush();
+
+    deferredDel2.resolve();
+    await flush();
+    expect(order).toEqual(["del1-start", "del2-start", "del2-end"]);
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    sdk.getToken.mockImplementationOnce(async () => {
+      order.push("getToken");
+      return "fresh-token-for-c";
+    });
+    const registerCPromise = registration.register();
+    await flush();
+    expect(order).toEqual(["del1-start", "del2-start", "del2-end"]);
+
+    deferredDel1.resolve();
+    await flush();
+
+    await expect(registerCPromise).resolves.toEqual({
+      status: "registered",
+      token: "fresh-token-for-c",
+    });
+    expect(order).toEqual([
+      "del1-start",
+      "del2-start",
+      "del2-end",
+      "del1-end",
+      "getToken",
+    ]);
+  });
+
+  it("does not let a deferred pre-logout cleanup delete a token while a newer generation's getToken() is still in flight on the same shared native instance", async () => {
+    const sdk = createFakeSdk();
+    const genALoad = createDeferred<DriverPushRegistrationSDK>();
+    const loadSDK = vi
+      .fn<() => Promise<DriverPushRegistrationSDK>>()
+      .mockImplementationOnce(() => genALoad.promise)
+      .mockImplementationOnce(async () => sdk);
+
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+    expect(loadSDK).toHaveBeenCalledTimes(1);
+
+    void registration.unregister();
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+    expect(loadSDK).toHaveBeenCalledTimes(2);
+
+    const deferredToken = createDeferred<string>();
+    sdk.getToken.mockReturnValueOnce(deferredToken.promise);
+    const registerBPromise = registration.register();
+    await flush();
+
+    genALoad.resolve(sdk);
+    await flush();
+
+    expect(sdk.deleteToken).not.toHaveBeenCalled();
+
+    deferredToken.resolve("token-for-b");
+    await flush();
+
+    await expect(registerBPromise).resolves.toEqual({
+      status: "registered",
+      token: "token-for-b",
+    });
+  });
+});
+
 describe("createDriverPushRegistration: authorized lifecycle stays correct", () => {
   it("keeps authorized registration and refresh delivery working, and cleans up only once on final unsubscribe", async () => {
     const sdk = createFakeSdk();

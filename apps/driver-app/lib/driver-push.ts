@@ -101,13 +101,30 @@ export function createDriverPushRegistration(
    * deferred pre-unregister cleanup can tell whether its own token is still the live one before
    * deleting it off a native instance a newer generation has since taken over. */
   let tokenEstablishedGeneration: number | undefined;
-  /** The in-flight deleteToken() promise from a not-yet-finished unregister() cleanup, if any, on
-   * this shared native instance. A getToken() call waits for it first so a token fetch can never
-   * land concurrently with a delete that could still invalidate it on the real provider. */
-  let pendingDelete: Promise<void> | undefined;
+  /** The highest generation that has *started* a getToken() fetch (register() or refresh),
+   * recorded synchronously before the fetch call itself, not only once it resolves. A deferred
+   * cleanup from an older generation must treat this the same as an already-established token:
+   * otherwise it can race a still-in-flight fetch and delete the token out from under it before
+   * tokenEstablishedGeneration ever gets written. */
+  let latestTokenFetchGeneration: number | undefined;
+
+  function markTokenFetchActivity(gen: number): void {
+    latestTokenFetchGeneration =
+      latestTokenFetchGeneration === undefined
+        ? gen
+        : Math.max(latestTokenFetchGeneration, gen);
+  }
+
+  /** The in-flight deleteToken() promises from not-yet-finished unregister() cleanups, on this
+   * shared native instance. A getToken() call waits for *all* of them, not just the most recently
+   * started one, so a fast-finishing later cleanup can never make an earlier, still-pending
+   * cleanup's delete invisible to a subsequent token fetch. */
+  const pendingDeletes = new Set<Promise<void>>();
 
   async function awaitPendingDelete(): Promise<void> {
-    if (pendingDelete) await pendingDelete;
+    while (pendingDeletes.size > 0) {
+      await Promise.all(pendingDeletes);
+    }
   }
 
   /** A plain function call (not an inline comparison) so TypeScript's control-flow narrowing
@@ -116,6 +133,16 @@ export function createDriverPushRegistration(
    * recordAuthorization(), so every call site here must re-read it independently. */
   function isDenied(): boolean {
     return authorized === false;
+  }
+
+  /** Generation covers logout; subscriptionEpoch also covers a final unsubscribe with no
+   * logout. register() must recheck both at every await boundary, not generation alone, so a
+   * last subscriber's offA() can stop it just as reliably as a full unregister() would. */
+  function isStaleSubscription(
+    startedGeneration: number,
+    startedEpoch: number,
+  ): boolean {
+    return startedGeneration !== generation || startedEpoch !== subscriptionEpoch;
   }
 
   function context(): Promise<FirebaseContext> {
@@ -157,6 +184,7 @@ export function createDriverPushRegistration(
           if (expectedGeneration !== generation || authorized === false) {
             return undefined;
           }
+          markTokenFetchActivity(expectedGeneration);
           return sdk.getToken(messaging);
         })
         .then((token) => {
@@ -248,7 +276,15 @@ export function createDriverPushRegistration(
     } else {
       status = permissionStatus(await sdk.requestPermission(messaging), sdk);
     }
-    const applied = recordAuthorization(status, seq, startedEpoch);
+    /** A request (unlike a read-only getStatus() check) that comes back anything other than
+     * granted — including iOS's NOT_DETERMINED — must lock out refresh delivery; the OS will
+     * not prompt again on its own, so leaving `authorized` untouched would let a later
+     * onTokenRefresh still hand out a token even though register() reports permission_denied. */
+    const applied = recordAuthorization(
+      status === "granted" ? "granted" : "denied",
+      seq,
+      startedEpoch,
+    );
     return { status, applied };
   }
 
@@ -265,13 +301,16 @@ export function createDriverPushRegistration(
       } catch {
         return { status: "registration_failed" };
       }
-      if (startedGeneration !== generation) {
+      if (isStaleSubscription(startedGeneration, startedEpoch)) {
         return { status: "registration_failed" };
       }
       const { sdk, messaging } = native;
       try {
         const permission = await requestPermission(authSeq, startedEpoch);
-        if (startedGeneration !== generation || !permission.applied) {
+        if (
+          isStaleSubscription(startedGeneration, startedEpoch) ||
+          !permission.applied
+        ) {
           return { status: "registration_failed" };
         }
         if (permission.status !== "granted") {
@@ -282,7 +321,7 @@ export function createDriverPushRegistration(
           !sdk.isDeviceRegisteredForRemoteMessages(messaging)
         ) {
           await sdk.registerDeviceForRemoteMessages(messaging);
-          if (startedGeneration !== generation || isDenied()) {
+          if (isStaleSubscription(startedGeneration, startedEpoch) || isDenied()) {
             return { status: "registration_failed" };
           }
         }
@@ -290,15 +329,16 @@ export function createDriverPushRegistration(
          * registration branch above, so a platform/path that skips that branch (Android, or iOS
          * already registered) still catches an authorization flip that happened while this
          * call's permission check was itself still resolving. */
-        if (startedGeneration !== generation || isDenied()) {
+        if (isStaleSubscription(startedGeneration, startedEpoch) || isDenied()) {
           return { status: "registration_failed" };
         }
         await awaitPendingDelete();
-        if (startedGeneration !== generation || isDenied()) {
+        if (isStaleSubscription(startedGeneration, startedEpoch) || isDenied()) {
           return { status: "registration_failed" };
         }
+        markTokenFetchActivity(startedGeneration);
         const token = await sdk.getToken(messaging);
-        if (startedGeneration !== generation || isDenied()) {
+        if (isStaleSubscription(startedGeneration, startedEpoch) || isDenied()) {
           return { status: "registration_failed" };
         }
         tokenEstablishedGeneration = startedGeneration;
@@ -325,8 +365,10 @@ export function createDriverPushRegistration(
          * strictly newer established generation is protected: a stale older value left over
          * from a generation that already cleaned up itself must not block this cleanup too. */
         if (
-          tokenEstablishedGeneration !== undefined &&
-          tokenEstablishedGeneration > outgoingGeneration
+          (tokenEstablishedGeneration !== undefined &&
+            tokenEstablishedGeneration > outgoingGeneration) ||
+          (latestTokenFetchGeneration !== undefined &&
+            latestTokenFetchGeneration > outgoingGeneration)
         ) {
           return;
         }
@@ -335,11 +377,11 @@ export function createDriverPushRegistration(
           () => undefined,
           () => undefined,
         );
-        pendingDelete = marker;
+        pendingDeletes.add(marker);
         try {
           await deleting;
         } finally {
-          if (pendingDelete === marker) pendingDelete = undefined;
+          pendingDeletes.delete(marker);
         }
       } catch {
         /* Best-effort cleanup; a later register() call re-establishes a fresh token. */
