@@ -88,38 +88,44 @@
           "properties": {
             "mode": {
               "type": "string",
-              "enum": ["search", "refine", "select"]
+              "enum": ["search", "refine", "select"],
+              "description": "Use only the listed fields for each mode. search required mode, field, description. Optional task_ref, clues. refine required mode, field, location_task_ref, expected_resolution_version, description, clue_updates. Optional reject_candidate_refs. select required mode, field, location_task_ref, expected_resolution_version, candidate_ref. Optional pickup_point_ref. refine requires at least one entry in clue_updates or reject_candidate_refs. Send clue_updates even when empty."
             },
-            "field": {
-              "type": "string",
-              "enum": ["pickup", "dropoff"]
-            },
+            "field": { "type": "string", "enum": ["pickup", "dropoff"] },
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "location_task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "expected_resolution_version": {
-              "type": "integer"
+              "type": "integer",
+              "description": "1-9007199254740991."
             },
             "description": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             },
             "clues": {
               "type": "object",
               "properties": {
                 "locality": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-200 UTF-16 units after trimming."
                 },
                 "road_names": {
                   "type": "array",
+                  "description": "1-6 items.",
                   "items": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "1-200 UTF-16 units after trimming."
                   }
                 },
                 "landmark": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-200 UTF-16 units after trimming."
                 },
                 "relation": {
                   "type": "string",
@@ -132,12 +138,15 @@
                   ]
                 },
                 "entrance_description": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-200 UTF-16 units after trimming."
                 },
                 "mobility_constraints": {
                   "type": "array",
+                  "description": "1-8 items.",
                   "items": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "1-200 UTF-16 units after trimming."
                   }
                 }
               },
@@ -145,12 +154,14 @@
             },
             "clue_updates": {
               "type": "array",
+              "description": "0-12 items.",
               "items": {
                 "type": "object",
                 "properties": {
                   "op": {
                     "type": "string",
-                    "enum": ["set", "remove"]
+                    "enum": ["set", "remove"],
+                    "description": "Use only the listed fields for each op. set required op, field, value. remove required op, clue_ref."
                   },
                   "field": {
                     "type": "string",
@@ -163,9 +174,12 @@
                       "mobility_constraints"
                     ]
                   },
-                  "value": {},
+                  "value": {
+                    "description": "For locality, landmark or entrance_description use a string. For road_names or mobility_constraints use an array of 1-8 strings. Each string must have 1-200 UTF-16 units after trimming. For relation use one of near, beside, opposite, behind, at_entrance."
+                  },
                   "clue_ref": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "1-160 UTF-16 units after trimming."
                   }
                 },
                 "required": ["op"],
@@ -174,15 +188,19 @@
             },
             "reject_candidate_refs": {
               "type": "array",
+              "description": "1-10 items.",
               "items": {
-                "type": "string"
+                "type": "string",
+                "description": "1-160 UTF-16 units after trimming."
               }
             },
             "candidate_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "pickup_point_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["mode", "field"],
@@ -197,7 +215,8 @@
           "type": "object",
           "properties": {
             "query": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             }
           },
           "required": ["query"],
@@ -229,13 +248,16 @@
               "properties": {
                 "kind": {
                   "type": "string",
-                  "enum": ["contact_ref", "claimed_contact"]
+                  "enum": ["contact_ref", "claimed_contact"],
+                  "description": "Use only the listed fields for each kind. contact_ref required kind, contact_ref. claimed_contact required kind, phone."
                 },
                 "contact_ref": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-160 UTF-16 units after trimming."
                 },
                 "phone": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "After trimming, optional + followed by 8-15 ASCII digits."
                 }
               },
               "required": ["kind"],
@@ -254,10 +276,12 @@
           "type": "object",
           "properties": {
             "challenge_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "code": {
-              "type": "string"
+              "type": "string",
+              "description": "1-32 UTF-16 units after trimming."
             }
           },
           "required": ["challenge_ref", "code"],
@@ -272,16 +296,20 @@
           "type": "object",
           "properties": {
             "from": {
-              "type": "string"
+              "type": "string",
+              "description": "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
             },
             "to": {
-              "type": "string"
+              "type": "string",
+              "description": "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
             },
             "status": {
-              "type": "string"
+              "type": "string",
+              "description": "1-200 UTF-16 units after trimming."
             },
             "hint": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             }
           },
           "additionalProperties": false
@@ -295,7 +323,8 @@
           "type": "object",
           "properties": {
             "booking_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["booking_ref"],
@@ -310,62 +339,70 @@
           "type": "object",
           "properties": {
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "pickup_location_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "dropoff_location_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "pickup_point_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "timing": {
               "type": "object",
               "properties": {
                 "mode": {
                   "type": "string",
-                  "enum": ["on_demand", "scheduled"]
+                  "enum": ["on_demand", "scheduled"],
+                  "description": "Use only the listed fields for each mode. on_demand required mode. scheduled required mode, pickup_at, time_zone."
                 },
                 "pickup_at": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
                 },
                 "time_zone": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-200 UTF-16 units after trimming."
                 }
               },
               "required": ["mode"],
               "additionalProperties": false
             },
-            "passenger_count": {
-              "type": "integer"
-            },
-            "luggage_count": {
-              "type": "integer"
-            },
+            "passenger_count": { "type": "integer", "description": "1-8." },
+            "luggage_count": { "type": "integer", "description": "0-8." },
             "luggage_size": {
               "type": "string",
               "enum": ["standard", "oversized"]
             },
             "required_capabilities": {
               "type": "array",
+              "description": "0-4 items.",
               "items": {
                 "type": "string",
                 "enum": ["wheelchair", "child_seat"]
               }
             },
-            "product_preference": {
-              "type": "string"
-            },
             "passenger_instructions": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
+            },
+            "product_preference": {
+              "type": "string",
+              "description": "1-200 UTF-16 units after trimming."
             },
             "booker_contact_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "passenger_contact_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": [
@@ -385,59 +422,66 @@
           "type": "object",
           "properties": {
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "booking_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "changes": {
               "type": "object",
+              "description": "Supply at least one listed change.",
               "properties": {
                 "pickup_location_ref": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-160 UTF-16 units after trimming."
                 },
                 "dropoff_location_ref": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-160 UTF-16 units after trimming."
                 },
                 "pickup_point_ref": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-160 UTF-16 units after trimming."
                 },
                 "timing": {
                   "type": "object",
                   "properties": {
                     "mode": {
                       "type": "string",
-                      "enum": ["on_demand", "scheduled"]
+                      "enum": ["on_demand", "scheduled"],
+                      "description": "Use only the listed fields for each mode. on_demand required mode. scheduled required mode, pickup_at, time_zone."
                     },
                     "pickup_at": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
                     },
                     "time_zone": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "1-200 UTF-16 units after trimming."
                     }
                   },
                   "required": ["mode"],
                   "additionalProperties": false
                 },
-                "passenger_count": {
-                  "type": "integer"
-                },
-                "luggage_count": {
-                  "type": "integer"
-                },
+                "passenger_count": { "type": "integer", "description": "1-8." },
+                "luggage_count": { "type": "integer", "description": "0-8." },
                 "luggage_size": {
                   "type": "string",
                   "enum": ["standard", "oversized"]
                 },
                 "required_capabilities": {
                   "type": "array",
+                  "description": "0-4 items.",
                   "items": {
                     "type": "string",
                     "enum": ["wheelchair", "child_seat"]
                   }
                 },
                 "passenger_instructions": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "1-600 UTF-16 units after trimming."
                 }
               },
               "additionalProperties": false
@@ -455,13 +499,16 @@
           "type": "object",
           "properties": {
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "booking_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "reason": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             }
           },
           "required": ["booking_ref"],
@@ -476,7 +523,8 @@
           "type": "object",
           "properties": {
             "proposal_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["proposal_ref"],
@@ -491,7 +539,8 @@
           "type": "object",
           "properties": {
             "proposal_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "decision": {
               "type": "string",
@@ -510,7 +559,8 @@
           "type": "object",
           "properties": {
             "operation_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["operation_ref"],
@@ -525,27 +575,33 @@
           "type": "object",
           "properties": {
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "mode": {
               "type": "string",
-              "enum": ["create", "append"]
+              "enum": ["create", "append"],
+              "description": "append requires case_ref. It is optional for create."
             },
             "category": {
               "type": "string",
               "enum": ["complaint", "lost_property", "general_inquiry"]
             },
             "booking_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "case_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "description": {
-              "type": "string"
+              "type": "string",
+              "description": "1-2000 UTF-16 units after trimming."
             },
             "contact_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["mode", "category", "description"],
@@ -560,10 +616,12 @@
           "type": "object",
           "properties": {
             "case_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming. At least one of case_ref or hint is required."
             },
             "hint": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             }
           },
           "additionalProperties": false
@@ -577,16 +635,20 @@
           "type": "object",
           "properties": {
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "booking_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "reason": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             },
             "requested_amount_minor": {
-              "type": "integer"
+              "type": "integer",
+              "description": "1-9007199254740991."
             }
           },
           "required": ["booking_ref", "reason"],
@@ -606,13 +668,11 @@
             },
             "reason_summary": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 600
+              "description": "1-600 UTF-16 units after trimming."
             },
             "customer_goal": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 600
+              "description": "1-600 UTF-16 units after trimming."
             }
           },
           "required": ["initiated_by", "reason_summary", "customer_goal"],
@@ -627,7 +687,8 @@
           "type": "object",
           "properties": {
             "handoff_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["handoff_ref"],
@@ -642,7 +703,8 @@
           "type": "object",
           "properties": {
             "handoff_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["handoff_ref"],
@@ -657,19 +719,24 @@
           "type": "object",
           "properties": {
             "task_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "contact_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             },
             "callback_window": {
-              "type": "string"
+              "type": "string",
+              "description": "1-200 UTF-16 units after trimming."
             },
             "pending_goal": {
-              "type": "string"
+              "type": "string",
+              "description": "1-600 UTF-16 units after trimming."
             },
             "replace_handoff_ref": {
-              "type": "string"
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
             }
           },
           "required": ["contact_ref", "callback_window", "pending_goal"],
