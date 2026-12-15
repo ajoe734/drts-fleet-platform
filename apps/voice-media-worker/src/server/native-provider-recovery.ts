@@ -92,7 +92,7 @@ class NativeTasks {
   private readonly retired = new Set<string>();
   private readonly known = new Map<string, Task>();
   private readonly effects = new Map<string, string>();
-  private recovered = false;
+  private requireFreshConfirmation = false;
 
   beginRecovery(tasks: Task[]) {
     for (const known of this.known.values()) {
@@ -105,7 +105,11 @@ class NativeTasks {
         ),
       );
     }
-    this.recovered = true;
+    this.invalidateConfirmations();
+  }
+
+  invalidateConfirmations() {
+    this.requireFreshConfirmation = true;
     for (const ref of this.fresh.keys()) this.retire(ref);
   }
 
@@ -289,7 +293,8 @@ class NativeTasks {
       (call.name === "present_confirmation" ||
         call.name === "respond_to_confirmation") &&
       (this.retired.has(call.args.proposal_ref) ||
-        (this.recovered && !this.fresh.has(call.args.proposal_ref)))
+        (this.requireFreshConfirmation &&
+          !this.fresh.has(call.args.proposal_ref)))
     ) {
       return {
         tool: call.name,
@@ -336,6 +341,9 @@ export class NativeProviderRecovery {
   private snapshotVersion = 0;
   private attempts = 0;
   private current: Attempt | undefined;
+  private readonly admittedLeg: boolean;
+  private cancelledWaitVersion?: number;
+  private waitingRef?: string;
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
@@ -344,7 +352,12 @@ export class NativeProviderRecovery {
     private readonly ownsMedia: () => boolean,
     private readonly resume: (generation: number) => void,
     private readonly stop: () => void,
-  ) {}
+  ) {
+    this.admittedLeg =
+      binding.dialogState === "admitted" &&
+      binding.mediaState === "connecting" &&
+      binding.leaseEpoch === 0;
+  }
 
   get pending() {
     return !!this.current;
@@ -411,8 +424,12 @@ export class NativeProviderRecovery {
       if (session.conversationMode === "handoff_wait") {
         this.verifyBinding(session);
         requireValid(
-          session.dialogState !== "closed" && session.mediaState !== "ended",
+          session.dialogState !== "closed" &&
+            (session.mediaState === "active" ||
+              this.attachedAdmission(session)),
         );
+        this.binding = session;
+        this.cancelledWaitVersion = undefined;
       } else {
         this.verifySession(session);
       }
@@ -420,6 +437,40 @@ export class NativeProviderRecovery {
       this.stop();
       throw error;
     }
+  }
+
+  recordToolResult(
+    call: VoiceAgentToolCall,
+    callId: string,
+    result: VoiceToolExecutionResult,
+    waiting: boolean,
+  ) {
+    if (
+      result.outcome === "ok" &&
+      (call.name === "request_handoff" || call.name === "cancel_handoff")
+    ) {
+      const { handoff_ref, status, conversation_mode } = result.data;
+      requireValid(
+        result.tool === call.name &&
+          result.correlation_ref === `exec_${callId}` &&
+          validRef(handoff_ref),
+      );
+      if (call.name === "request_handoff") {
+        this.waitingRef = handoff_ref;
+        this.cancelledWaitVersion = undefined;
+      } else {
+        requireValid(
+          handoff_ref === call.args.handoff_ref && status === "cancelled",
+        );
+        if (waiting && conversation_mode === "active") {
+          requireValid(!this.waitingRef || this.waitingRef === handoff_ref);
+          this.cancelledWaitVersion = this.binding.sessionVersion;
+          this.waitingRef = undefined;
+        }
+      }
+      this.tasks.invalidateConfirmations();
+    }
+    return this.tasks.record(call, callId, result);
   }
 
   private verifyBinding(session: Session) {
@@ -445,22 +496,29 @@ export class NativeProviderRecovery {
     );
   }
 
-  private verifySession(session: Session) {
-    const binding = this.binding;
-    // V0086 admission leaves media_state at connecting. Only the original
-    // admitted lease with a still-attached PBX leg may supply the missing
-    // readiness evidence. An observed active -> connecting is a regression.
-    const attachedAdmission =
-      binding.mediaState === "connecting" &&
-      binding.dialogState === "admitted" &&
-      binding.leaseEpoch === 0 &&
+  // V0086 leaves the original media_state at connecting across both
+  // handoff CAS updates. Keep the initial admission separate from the
+  // latest session version. Observing active permanently rules out fallback.
+  private attachedAdmission(session: Session) {
+    return (
+      this.admittedLeg &&
+      this.binding.mediaState === "connecting" &&
       session.mediaState === "connecting" &&
-      session.dialogState === "admitted" &&
-      this.options.isPbxAttached?.() === true;
+      this.options.isPbxAttached?.() === true
+    );
+  }
 
+  private verifySession(session: Session) {
     this.verifyBinding(session);
+    const resumedAfterCancel =
+      this.cancelledWaitVersion !== undefined &&
+      session.sessionVersion > this.cancelledWaitVersion &&
+      session.conversationMode === "active" &&
+      session.dialogState === "collecting";
     requireValid(
-      (session.mediaState === "active" || attachedAdmission) &&
+      (session.mediaState === "active" ||
+        (this.attachedAdmission(session) &&
+          (session.dialogState === "admitted" || resumedAfterCancel))) &&
         (session.conversationMode === undefined ||
           session.conversationMode === "active") &&
         session.dialogState &&

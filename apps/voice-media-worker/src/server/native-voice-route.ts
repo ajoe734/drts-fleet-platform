@@ -1478,10 +1478,11 @@ export class NativeVoiceCallRoute {
         return;
       if (this.recovery) {
         try {
-          const changed = this.recovery.tasks.record(
+          const changed = this.recovery.recordToolResult(
             event.proposal,
             callId,
             result,
+            waitingForHandoff,
           );
           if (changed && !waitingForHandoff && changed.status !== "pending") {
             await this.recovery.persistTask(changed, signal);
