@@ -834,6 +834,7 @@ function buildW7PgHarness(
     undefined,
     {
       ownedMobility,
+      ownedMobilityRepository: ordersRepo,
       products,
       vehicleEligibility,
       vehicleMatrix,

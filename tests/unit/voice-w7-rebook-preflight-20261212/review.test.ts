@@ -1748,6 +1748,7 @@ function cancellationWriter(
       work: (client: unknown) => Promise<unknown>,
       tx: unknown,
     ) => work(tx),
+    findOrderForUpdate: h.domain.ownedMobilityRepository.findOrderForUpdate,
     loadOrderCancellationForUpdate: vi.fn(async () => {
       await onLock();
       return {

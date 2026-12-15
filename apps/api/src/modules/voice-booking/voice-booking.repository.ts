@@ -2057,6 +2057,9 @@ export class VoiceBookingRepository {
       eventType: string;
       publicProjection: Record<string, unknown>;
       occurredAt: string;
+      // Executed after waiting for the session lock, before allocating the
+      // next event sequence. Never included in the persisted projection.
+      verifyUnderSessionLock?: (tx: VoiceQueryExecutor) => Promise<void>;
     },
     executor?: VoiceQueryExecutor,
   ): Promise<VoiceApplicationEventRecord> {
@@ -2068,6 +2071,7 @@ export class VoiceBookingRepository {
           `SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE`,
           [input.voiceSessionId],
         );
+        await input.verifyUnderSessionLock?.(exec);
         try {
           const res = await exec.query<QueryResultRow>(
             `INSERT INTO voice.application_event (

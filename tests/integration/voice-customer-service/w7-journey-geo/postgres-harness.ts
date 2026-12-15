@@ -253,6 +253,7 @@ export function createJourneyHarness(shared?: {
     undefined,
     {
       ownedMobility: service,
+      ownedMobilityRepository: orders,
       products,
       vehicleEligibility,
       vehicleMatrix,

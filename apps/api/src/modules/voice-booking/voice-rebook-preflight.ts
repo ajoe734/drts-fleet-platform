@@ -611,6 +611,29 @@ export async function latestRequest(
   };
 }
 
+// Both an updated request and a new preview supersede the previous pair.
+// The session lock serializes both with confirmation. Check the receipt as
+// well as the proposal so a lagging projection cannot orphan the second step.
+export async function cancellationCommitted(
+  repo: VoiceBookingRepository,
+  sid: string,
+  request: RebookRequest | null,
+  tx: VoiceQueryExecutor,
+) {
+  if (!request?.attemptRef) return false;
+  const refs = rebookRefs(request.attemptRef);
+  const cancel = await repo.findProposalByRef(refs.cancel, tx);
+  if (cancel?.status === "consumed") return true;
+  const receipt = await repo.findOperationReceiptByExecutionRef(
+    sid,
+    refs.cancelOp,
+    tx,
+  );
+  return (
+    !!receipt && receipt.state !== "failed" && receipt.state !== "rejected"
+  );
+}
+
 // Publish the attempt before looking up locations or products. Even a failed
 // correction supersedes an armed preview. Serialize with confirmation so a
 // late retry cannot displace the second action after cancellation committed.
@@ -638,13 +661,7 @@ export async function beginPreflight(
       !authorized.includes(String(request.publicProjection.booking_ref))
     )
       return null;
-    if (request.attemptRef) {
-      const cancel = await repo.findProposalByRef(
-        rebookRefs(request.attemptRef).cancel,
-        tx,
-      );
-      if (cancel?.status === "consumed") return null;
-    }
+    if (await cancellationCommitted(repo, sid, request, tx)) return null;
     await repo.appendApplicationEvent(
       {
         eventRef: attemptRef,

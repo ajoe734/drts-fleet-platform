@@ -101,6 +101,23 @@ export function fixture({ withMatrix = true } = {}) {
   let savedOrder: typeof order;
   const query = async (sql: string, v: unknown[] = []) => {
     const rows = (...rows: unknown[]) => ({ rows });
+    if (sql.includes("INSERT INTO voice.application_event")) {
+      return rows({
+        application_event_id: randomUUID(),
+        event_ref: v[0],
+        voice_session_id: v[1],
+        event_sequence: events.length + 1,
+        task_ref: v[2],
+        operation_ref: v[3],
+        handoff_ref: v[4],
+        resource_version: v[5],
+        causation_ref: v[6],
+        event_type: v[7],
+        public_projection: JSON.parse(String(v[8])),
+        occurred_at: v[9],
+        created_at: v[9],
+      });
+    }
     if (sql.startsWith("LOCK TABLE ops.phase1_service_products")) return rows();
     if (sql.startsWith("LOCK TABLE admin.phase1_vehicle_eligibility_matrix")) {
       matrixReads.push("share");
@@ -231,6 +248,7 @@ export function fixture({ withMatrix = true } = {}) {
     isEnabled: () => true,
     query,
   } as never);
+  const appendEvent = repo.appendApplicationEvent.bind(repo);
   Object.assign(repo, {
     withTransaction: async (work: (client: typeof tx) => Promise<unknown>) => {
       if (access.revokeAtTransaction) access.active = false;
@@ -266,7 +284,8 @@ export function fixture({ withMatrix = true } = {}) {
     findResolvedLocationByRef: async (_sid: string, ref: string) =>
       ref === "pickup" ? pickup : ref === "dropoff" ? dropoff : null,
     listApplicationEvents: async () => events,
-    appendApplicationEvent: async (event: VoiceApplicationEventRecord) => {
+    appendApplicationEvent: async (...args: Parameters<typeof appendEvent>) => {
+      const event = await appendEvent(...args);
       events.push(event);
       return event;
     },
@@ -422,6 +441,10 @@ export function fixture({ withMatrix = true } = {}) {
     products,
     ownedMobility,
     ownedMobilityRepository: {
+      findOrderForUpdate: async () => ({
+        order: structuredClone(order),
+        aggregateVersion: order.aggregateVersion,
+      }),
       loadOrderCancellationForUpdate: async () => ({
         order: { ...order },
         assignment: null,

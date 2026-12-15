@@ -16,6 +16,7 @@ import {
 } from "@drts/contracts";
 import {
   beginPreflight,
+  cancellationCommitted,
   bookingCommand,
   changesVehicleNeeds,
   assessChange,
@@ -2154,10 +2155,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    const prepareAuth = await new VoiceBookingAuthorizationService(
+    const authorization = new VoiceBookingAuthorizationService(
       repo,
       this.domain?.ownedMobilityRepository,
-    ).resolveOrderMutationAuthorization({
+    );
+    const prepareAuth = await authorization.resolveOrderMutationAuthorization({
       voiceSessionId: context.claims.voiceSessionId,
       resourceScopeId: context.claims.resourceScopeId,
       orderId: args.booking_ref,
@@ -2254,27 +2256,107 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           corr,
         );
       }
-      const request = await repo.appendApplicationEvent({
-        eventRef: this.deterministicRef(
-          "rebook",
-          sid,
+      const projection = requestProjection(
+        order,
+        args.changes,
+        session.callId,
+        session.leaseEpoch,
+        scope.scopeId,
+        scope.version,
+      );
+      let request;
+      try {
+        request = await repo.appendApplicationEvent({
+          eventRef: this.deterministicRef(
+            "rebook",
+            sid,
+            "prepare_booking_change",
+            corr,
+          ),
+          voiceSessionId: sid,
+          taskRef: replacementTask,
+          eventType: rebookEvent,
+          resourceVersion: String(order.aggregateVersion),
+          publicProjection: projection,
+          occurredAt: new Date().toISOString(),
+          verifyUnderSessionLock: async (tx) => {
+            const current = await repo.findSessionById(sid, tx);
+            const liveScope = await repo.findResourceScopeById(
+              scope.scopeId,
+              tx,
+            );
+            if (
+              !current ||
+              current.callId !== session.callId ||
+              current.leaseEpoch !== context.claims.leaseEpoch ||
+              current.resourceScopeId !== scope.scopeId ||
+              current.controlOwner !== "ai" ||
+              current.dialogState === "closed" ||
+              resolveSessionConversationMode(current) !== "active" ||
+              liveScope?.status !== "active" ||
+              liveScope.version !== scope.version
+            )
+              throw new ApiRequestError(
+                409,
+                "OWNER_CHANGED",
+                "通話或服務範圍已變更。",
+              );
+            const latest = await latestRequest(
+              repo,
+              sid,
+              { bookingRef: args.booking_ref },
+              tx,
+            );
+            if (await cancellationCommitted(repo, sid, latest, tx))
+              throw new ApiRequestError(
+                409,
+                "ORDER_VERSION_CHANGED",
+                "原取消操作已受理，請查詢兩筆操作。",
+              );
+            const access =
+              await authorization.resolveOrderMutationAuthorization({
+                voiceSessionId: sid,
+                resourceScopeId: scope.scopeId,
+                orderId: args.booking_ref,
+                expectedGrantRef: prepareAuth.authorized
+                  ? prepareAuth.grantRef
+                  : null,
+                executor: tx,
+              });
+            if (!access.authorized)
+              throw new ApiRequestError(
+                403,
+                "RESOURCE_NOT_ACCESSIBLE",
+                "無法核對原單授權。",
+              );
+            const locked =
+              await this.domain?.ownedMobilityRepository?.findOrderForUpdate(
+                tx,
+                args.booking_ref,
+              );
+            if (
+              !locked ||
+              originalConditions(locked.order) !== projection.original_hash ||
+              !(Date.parse(projection.expires_at) > Date.now())
+            )
+              throw new ApiRequestError(
+                409,
+                "ORDER_VERSION_CHANGED",
+                "原單已變更或要求已過期，請重新查詢。",
+              );
+          },
+        });
+      } catch (err) {
+        if (!(err instanceof ApiRequestError)) throw err;
+        return this.rejected(
           "prepare_booking_change",
+          err.code === "OWNER_CHANGED" || err.code === "RESOURCE_NOT_ACCESSIBLE"
+            ? err.code
+            : "ORDER_VERSION_CHANGED",
+          err.message,
           corr,
-        ),
-        voiceSessionId: sid,
-        taskRef: replacementTask,
-        eventType: rebookEvent,
-        resourceVersion: String(order.aggregateVersion),
-        publicProjection: requestProjection(
-          order,
-          args.changes,
-          session.callId,
-          session.leaseEpoch,
-          scope.scopeId,
-          scope.version,
-        ),
-        occurredAt: new Date().toISOString(),
-      });
+        );
+      }
       return this.ok(
         "prepare_booking_change",
         {
