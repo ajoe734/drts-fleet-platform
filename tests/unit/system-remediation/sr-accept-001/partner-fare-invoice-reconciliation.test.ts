@@ -31,7 +31,7 @@ import {
 // Acceptance / review evidence (F1 review of #3936, 27672583f -> this candidate):
 // - F1/travel: buildPartnerTravelBookingDetails (partner-booking-form.ts) and
 //   PartnerBookingDetails (contracts/index.ts) use planFareBasis=included_in_tour;
-//   the createTenantBooking command/readback below fails without it (old red
+//   the createTenantBooking fixture command/readback fails without it (old red
 //   1/2), then preserves it with zero and null quote source/rule version.
 // - F1/payment: getPartnerOrderReceipt -> readOwnedOrderReceipt ->
 //   MultiTaxiRepository.findPassengerPayment. Missing dependency returned

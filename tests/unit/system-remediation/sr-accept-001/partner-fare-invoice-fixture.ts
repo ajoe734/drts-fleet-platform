@@ -19,8 +19,8 @@ import {
 // Synthetic external joins; production creation, completion and invoice service.
 export const TENANT = "tenant-demo-001";
 // Asia/Taipei 11:00, outside the tariff's night surcharge window.
-export const START = "2026-09-15T03:00:00.000Z";
-export const END = "2026-09-15T04:00:00.000Z";
+const START = "2026-09-15T03:00:00.000Z";
+const END = "2026-09-15T04:00:00.000Z";
 export const PERIOD = {
   tenantId: TENANT,
   periodStart: "2026-09-15T00:00:00.000Z",

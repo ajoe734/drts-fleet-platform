@@ -20,6 +20,46 @@ import {
 // completedAt bounds and tenant scope. The formal contract does not specify
 // whether *different overlapping periods* may both be issued. We report the
 // observed excess, not a new rule that approves duplicate economic billing.
+//
+// Evidence / hand-back for SR-ACCEPT-001 (base e7c5cccd, previous #3936):
+// | Trigger / acceptance | Source / repair | Baseline -> new evidence | Not covered |
+// | Same-period replay | generateTenantInvoice exact period reuse; shared
+//   harness/complete/command extracted from DEV-2 into the fixture | previous
+//   DEV-2 single-period 2/2 pass -> this suite checks same invoiceId/lineIds,
+//   two persistence writes total and no third authoritative feed read | PG race |
+// | A-only / A∩B / B-only / outside / other tenant | repository inclusive
+//   task.completedAt and tenant predicate; production createTenantBooking,
+//   completeDriverTask and generateTenantInvoice | old DEV-2 had only one
+//   period; new synthetic A=220000 and B=220000 TWD minor, retry A identical;
+//   tenant/outside excluded; real line/order identities checked | live PG |
+// | Cross-period exposure | service checks only exact period, dedupes per
+//   period, not across invoices | current invoice total 440000 vs unique
+//   order amount 330000: +110000 on the intersection's nonzero order;
+//   zero intersection appears twice but adds 0. Distinct lineIds do NOT
+//   prevent duplicate economic exposure. No formal overlap policy found in
+//   phase1_prd_detailed_v1.md §9.8 or service_contracts_v1.md §3.11;
+//   escalate policy/defect decision to original card, NOT auto-approve overlap |
+//   no hosted finance, authoritative PG invoice join or real payment |
+// | Oracle mutations | test-side reconciliation, production invoice unmodified
+//   | missing, duplicate, wrong minor units/currency, zero mix detected;
+//   status issued is not a payment receipt | no capture/collection check |
+// Runtime: Vitest 4.1.4 / Node 22.23.2, TS 5.9.3 / pnpm 10.33.0.
+// Final local checks on DEV-5: timeout 85s pnpm exec vitest run
+// partner-fare-invoice-reconciliation.test.ts
+// overlapping-period-invoice-reconciliation.test.ts
+// tenant-invoice-authoritative-read.test.ts --maxWorkers=1 --reporter=verbose
+// exit 0: 3 files / 12 passed / 0 failed / 0 skipped (new 2, old 2,
+// authoritative-read 8); output: /tmp/sr-accept-001-dev-5-final-tests.log.
+// timeout 100s env NODE_OPTIONS=--max-old-space-size=4096 pnpm exec tsc
+// -p /tmp/sr-accept-001-dev-5-tsconfig.json --noEmit (only these 3 files,
+// imports transitive source) exit 0; scoped eslint and prettier --check exit 0;
+// git diff --check exit 0. Root tsc -p tsconfig.json with default Node 2GB
+// heap failed OOM (exit 1) after 77s; full workspace typecheck not claimed.
+// /tmp logs are transient; durable delta with source paths, sha256 and sizes:
+// /home/lupin/workspace/drts-fleet-platform/.local/sr-accept-001-dev-5-20261215/checks.txt.
+// No PG, browser, services, payment transactions, external acceptance, hosted
+// CI or review executed here. Historical DEV-2 checks in the original test
+// belong to #3936, not this candidate.
 
 type Invoice = Awaited<
   ReturnType<ReturnType<typeof harness>["billing"]["generateTenantInvoice"]>
@@ -186,8 +226,8 @@ describe("SR-ACCEPT-001-DEV-5 overlapping closed-period invoice audit", () => {
       A,
       "period-a-retry",
     );
-    expect(invoiceA.tenantId).toBe(TENANT);
-    expect(invoiceB.tenantId).toBe(TENANT);
+    expect(invoiceA).toMatchObject(A);
+    expect(invoiceB).toMatchObject(B);
     expect(invoiceA.invoiceId).not.toBe(invoiceB.invoiceId);
     expect(retryA).toEqual(invoiceA);
     expect(retryA.lines.map((line) => line.lineId)).toEqual(
@@ -200,11 +240,24 @@ describe("SR-ACCEPT-001-DEV-5 overlapping closed-period invoice audit", () => {
     expect(persistChanges).toHaveBeenCalledTimes(2);
     const select = (...keys: string[]) => keys.map((key) => records.get(key)!);
     const expectedA = select("a-only", "intersection", "zero-intersection");
-    const expectedB = select("intersection", "b-only", "zero-intersection");
+    // No accepted cross-period allocation rule: B-only is mandatory, while
+    // already-invoiced intersection orders may be excluded by a future fix.
+    // For any intersection line actually present, verify its exact amount and
+    // separately report its economic duplication; never require duplication.
+    const expectedB = select(
+      "intersection",
+      "b-only",
+      "zero-intersection",
+    ).filter(
+      (record) =>
+        record.orderId === records.get("b-only")!.orderId ||
+        invoiceB.lines.some((line) => line.orderId === record.orderId),
+    );
     expect(reconcileInvoice(invoiceA, expectedA)).toEqual([]);
     expect(reconcileInvoice(invoiceB, expectedB)).toEqual([]);
     expect(invoiceA.lines).toHaveLength(expectedA.length);
     expect(invoiceB.lines).toHaveLength(expectedB.length);
+    expect(invoiceA.amount.amountMinor).toBe(220_000);
     for (const [invoice, expected] of [
       [invoiceA, expectedA],
       [invoiceB, expectedB],
@@ -212,7 +265,13 @@ describe("SR-ACCEPT-001-DEV-5 overlapping closed-period invoice audit", () => {
       expect(invoice.lines.map((line) => line.orderId).sort()).toEqual(
         expected.map((record) => record.orderId).sort(),
       );
-      expect(invoice.amount).toEqual({ currency: "TWD", amountMinor: 220_000 });
+      expect(invoice.amount).toEqual({
+        currency: "TWD",
+        amountMinor: expected.reduce(
+          (sum, record) => sum + record.amountMinor,
+          0,
+        ),
+      });
     }
     expect(billing.listTenantInvoices(TENANT)).toHaveLength(2);
     expect(
@@ -244,7 +303,8 @@ describe("SR-ACCEPT-001-DEV-5 overlapping closed-period invoice audit", () => {
       ]);
     }
     // Diagnostic, NOT a success rule for double charging: with current code
-    // issued=440000, unique=330000, excess=110000 TWD minor. No receipt or
+    // A=220000, B=220000, issued=440000, unique=330000,
+    // excess=110000 TWD minor. No receipt or
     // ledger capture was generated; changing the product rule requires a
     // separately approved fix and real-PG/external acceptance on SR-ACCEPT-001.
     if (exposure.excessAmountMinor !== 0) {
@@ -319,6 +379,12 @@ describe("SR-ACCEPT-001-DEV-5 overlapping closed-period invoice audit", () => {
         records,
       ),
     ).toContain("duplicate_order_line");
+    expect(
+      reconcileInvoice(
+        { ...invoice, lines: [priced!, { ...zero!, lineId: priced!.lineId }] },
+        records,
+      ),
+    ).toContain("duplicate_line_id");
     expect(
       reconcileInvoice(
         {
