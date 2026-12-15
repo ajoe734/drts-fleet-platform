@@ -72,6 +72,10 @@ export function createDriverPushRegistration(
   const tokenListeners = new Set<(token: string) => void>();
   let contextPromise: Promise<FirebaseContext> | undefined;
   let removeNativeListener: (() => void) | undefined;
+  /** Bumped by unregister() so async work started before logout can detect it is stale and stop. */
+  let generation = 0;
+  /** Only an explicit "denied" result gates a refresh; unknown/granted never blocks one. */
+  let authorized: boolean | undefined;
 
   function context(): Promise<FirebaseContext> {
     if (!contextPromise) {
@@ -86,12 +90,18 @@ export function createDriverPushRegistration(
     return contextPromise;
   }
 
-  function ensureNativeListener({ sdk, messaging }: FirebaseContext) {
+  function ensureNativeListener(
+    { sdk, messaging }: FirebaseContext,
+    expectedGeneration: number,
+  ) {
+    if (expectedGeneration !== generation) return;
     if (removeNativeListener || tokenListeners.size === 0) return;
     removeNativeListener = sdk.onTokenRefresh(messaging, () => {
+      if (expectedGeneration !== generation || authorized === false) return;
       void sdk
         .getToken(messaging)
         .then((token) => {
+          if (expectedGeneration !== generation) return;
           for (const listener of [...tokenListeners]) {
             if (tokenListeners.has(listener)) listener(token);
           }
@@ -119,36 +129,48 @@ export function createDriverPushRegistration(
       : "denied";
   }
 
+  function recordAuthorization(status: DriverPushPermissionStatus) {
+    if (status === "granted") authorized = true;
+    else if (status === "denied") authorized = false;
+  }
+
   async function getStatus(): Promise<DriverPushPermissionStatus> {
     const { sdk, messaging } = await context();
+    let status: DriverPushPermissionStatus;
     if (platform === "android" && Number(Platform.Version) >= 33) {
       const granted = await PermissionsAndroid.check(
         PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS,
       );
-      return granted ? "granted" : "denied";
+      status = granted ? "granted" : "denied";
+    } else {
+      status = permissionStatus(await sdk.hasPermission(messaging), sdk);
     }
-    const status = await sdk.hasPermission(messaging);
-    return permissionStatus(status, sdk);
+    recordAuthorization(status);
+    return status;
   }
 
   async function requestPermission(): Promise<DriverPushPermissionStatus> {
     const { sdk, messaging } = await context();
+    let status: DriverPushPermissionStatus;
     if (platform === "android" && Number(Platform.Version) >= 33) {
-      const status = await PermissionsAndroid.request(
+      const result = await PermissionsAndroid.request(
         PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS,
       );
-      return status === PermissionsAndroid.RESULTS.GRANTED
+      status = result === PermissionsAndroid.RESULTS.GRANTED
         ? "granted"
         : "denied";
+    } else {
+      status = permissionStatus(await sdk.requestPermission(messaging), sdk);
     }
-    const status = await sdk.requestPermission(messaging);
-    return permissionStatus(status, sdk);
+    recordAuthorization(status);
+    return status;
   }
 
   return {
     status: "ready",
     permission: { getStatus },
     async register() {
+      const startedGeneration = generation;
       let native: FirebaseContext;
       try {
         native = await context();
@@ -166,13 +188,15 @@ export function createDriverPushRegistration(
           await sdk.registerDeviceForRemoteMessages(messaging);
         }
         const token = await sdk.getToken(messaging);
-        ensureNativeListener(native);
+        ensureNativeListener(native, startedGeneration);
         return { status: "registered", token };
       } catch {
         return { status: "registration_failed" };
       }
     },
     async unregister() {
+      generation += 1;
+      authorized = undefined;
       removeNativeListener?.();
       removeNativeListener = undefined;
       tokenListeners.clear();
@@ -188,8 +212,9 @@ export function createDriverPushRegistration(
     },
     onTokenChanged(listener) {
       tokenListeners.add(listener);
+      const startedGeneration = generation;
       void context()
-        .then((native) => ensureNativeListener(native))
+        .then((native) => ensureNativeListener(native, startedGeneration))
         .catch(() => {
           /* register() surfaces the same load failure on its own next call. */
         });
