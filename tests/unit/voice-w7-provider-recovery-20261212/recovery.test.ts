@@ -4422,6 +4422,9 @@ it.each([false, true])(
 it.each([
   "wrong queue",
   "queue no longer active",
+  "bridge started",
+  "grant revoked during edit",
+  "missing queue reference",
   "wrong contact",
   "different goal",
   "expired",
@@ -4449,6 +4452,17 @@ it.each([
   if (reason === "wrong queue") edit.replace_handoff_ref = randomUUID();
   if (reason === "queue no longer active")
     await f.queue.complete(edit.replace_handoff_ref);
+  if (reason === "bridge started")
+    await f.queue.requestBridge(edit.replace_handoff_ref);
+  if (reason === "grant revoked during edit") {
+    const find = f.queue.findActiveForSession.bind(f.queue);
+    vi.spyOn(f.queue, "findActiveForSession").mockImplementationOnce((sid) => {
+      d.grants.length = 0;
+      return find(sid);
+    });
+  }
+  if (reason === "missing queue reference")
+    Reflect.deleteProperty(edit, "replace_handoff_ref");
   if (reason === "wrong contact")
     edit.contact_ref = await verifyCallbackContact(
       (call) => d.invoke(call, 2, "other"),
@@ -4488,6 +4502,7 @@ it.each([
     "edit",
   );
   expect(result.outcome).toBe("rejected");
+  if (reason === "grant revoked during edit") expect(d.grants).toHaveLength(0);
   expect(d.intents).toHaveLength(2);
   expect(d.proposals.size).toBe(count);
   expect(f.store.writes).toHaveLength(1);
