@@ -565,12 +565,8 @@ class NativeTasks {
       [...this.known.values()].find((t) => {
         if (t.kind !== kind) return false;
         // Another server-issued task can describe the same route. A
-        // model-supplied string alone cannot split an unfinished trip.
-        if (
-          ref &&
-          kind === "booking" &&
-          (!canPrepare(t) || this.collectingBookings.has(ref))
-        )
+        // model-supplied string alone cannot split a draft or a receipt.
+        if (ref && kind === "booking" && this.collectingBookings.has(ref))
           return false;
         const existing = this.targets.get(t.taskRef);
         // Missing target evidence cannot establish distinct new work.

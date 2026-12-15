@@ -1784,36 +1784,75 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // require evidence of a different trip before allocating an intent.
         if (tool === "prepare_booking" && !task) {
           for (const saved of tasks) {
-            if (
-              saved.kind !== "booking" ||
-              !saved.operationRef ||
-              !["collecting", "prepared", "awaiting_confirmation"].includes(
-                saved.status,
-              )
-            )
-              continue;
+            if (saved.kind !== "booking" || !saved.operationRef) continue;
             const intent = intents.find(
               (i) => i.operationRef === saved.operationRef,
             );
             if (
               !intent ||
               intent.voiceSessionId !== sid ||
-              intent.taskRef !== saved.taskRef
+              intent.taskRef !== saved.taskRef ||
+              intent.action !== action ||
+              intent.effect !== effect
             )
               return conflict();
+            // A receipt can arrive before the snapshot advances. Verify
+            // committed work below against the consumed proposal instead.
             if (!isDraftIntent(intent)) continue;
             const proposal =
               saved.activeProposalRef &&
               (await repo.findProposalByRef(saved.activeProposalRef, tx));
             if (
+              !["collecting", "prepared", "awaiting_confirmation"].includes(
+                saved.status,
+              ) ||
+              !isUnboundBooking(intent) ||
               !proposal ||
               proposal.voiceSessionId !== sid ||
               proposal.intentId !== intent.intentId ||
               proposal.taskRef !== saved.taskRef ||
               proposal.operationRef !== saved.operationRef ||
               proposal.proposalRef !== saved.activeProposalRef ||
-              proposal.effect !== "create_booking" ||
+              proposal.effect !== effect ||
               !distinctTrip(proposal, input)
+            )
+              return conflict();
+          }
+          for (const intent of intents) {
+            if (
+              isDraftIntent(intent) ||
+              (intent.effect !== effect && intent.action !== action)
+            )
+              continue;
+            if (
+              intent.voiceSessionId !== sid ||
+              intent.action !== action ||
+              intent.effect !== effect ||
+              !intent.operationRef ||
+              !intent.taskRef
+            )
+              return conflict();
+            const receipt = await repo.findOperationReceiptByExecutionRef(
+              sid,
+              intent.operationRef,
+              tx,
+            );
+            const consumed = await this.consumedProposal(intent, receipt, tx);
+            const saved = tasks.find(
+              (t) => t.operationRef === intent.operationRef,
+            );
+            if (
+              !consumed ||
+              !receipt?.resourceRef ||
+              (intent.boundOrderId &&
+                intent.boundOrderId !== receipt.resourceRef) ||
+              (saved &&
+                (saved.kind !== kind ||
+                  saved.taskRef !== intent.taskRef ||
+                  (saved.status === "succeeded" &&
+                    saved.resourceRefs?.length &&
+                    !saved.resourceRefs.includes(receipt.resourceRef)))) ||
+              !distinctTrip(consumed, input)
             )
               return conflict();
           }
@@ -4696,7 +4735,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     receipt: VoiceOperationReceiptView | null,
     executor?: VoiceQueryExecutor,
   ) {
-    const { voiceSessionId, intentId, operationRef, taskRef, effect } = intent;
+    const { operationRef, taskRef, effect } = intent;
     if (
       !operationRef ||
       !taskRef ||
@@ -4704,11 +4743,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       intent.targetResourceType !== "refund"
     )
       return;
-    const repo = this.booking!.repository;
     if (isDraftIntent(intent)) return intent.targetResourceRef;
 
     // Both refund effects replace target_resource_ref with the result
     // (refund or case). The consumed proposal retains the original order.
+    const proposal = await this.consumedProposal(intent, receipt, executor);
+    if (
+      !proposal ||
+      proposal.resourceRefs.length !== 1 ||
+      proposal.resourceRefs[0] !== proposal.payload.bookingRef
+    )
+      return;
+    return proposal.resourceRefs[0];
+  }
+
+  // A committed intent holds the result id. Its consumed proposal retains
+  // the original business target after activeProposalRef is cleared.
+  private async consumedProposal(
+    intent: VoiceIntentRecord,
+    receipt: VoiceOperationReceiptView | null,
+    executor?: VoiceQueryExecutor,
+  ) {
+    const { voiceSessionId, intentId, operationRef, taskRef, effect } = intent;
+    const repo = this.booking!.repository;
     if (
       intent.status !== "committed" ||
       receipt?.state !== "succeeded" ||
@@ -4739,12 +4796,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       proposal.operationRef !== operationRef ||
       proposal.taskRef !== taskRef ||
       proposal.effect !== effect ||
-      proposal.status !== "consumed" ||
-      proposal.resourceRefs.length !== 1 ||
-      proposal.resourceRefs[0] !== proposal.payload.bookingRef
+      proposal.status !== "consumed"
     )
       return;
-    return proposal.resourceRefs[0];
+    return proposal;
   }
 
   private async refundTarget(
