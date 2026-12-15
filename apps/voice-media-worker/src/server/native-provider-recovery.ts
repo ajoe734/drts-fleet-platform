@@ -122,6 +122,7 @@ class NativeTasks {
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Set<Task>();
   private readonly deferredReceipts = new Set<Task>();
+  private readonly retiredPreviews = new Map<string, Task>();
   private readonly waitingCallbacks = new Map<
     string,
     {
@@ -265,6 +266,8 @@ class NativeTasks {
       // the original binding if the caller edited a pre-existing task.
       if (previous) this.known.set(ref, previous);
       else {
+        requireValid(validRef(task.operationRef));
+        this.retiredPreviews.set(task.operationRef, task);
         this.known.delete(ref);
         this.effects.delete(ref);
       }
@@ -326,6 +329,15 @@ class NativeTasks {
         kind && validRef(task_ref) && operation_ref === call.args.operation_ref,
       );
       const known = this.known.get(task_ref);
+      // Looking up a cancelled preview can still return its collecting
+      // intent. Only an actual receipt can put it back into the snapshot.
+      const retired = this.retiredPreviews.get(operation_ref);
+      if (
+        !known &&
+        retired &&
+        checkOperation(retired, executionRef, result).draft
+      )
+        return;
       const task = known ?? {
         taskRef: task_ref,
         operationRef: operation_ref,
