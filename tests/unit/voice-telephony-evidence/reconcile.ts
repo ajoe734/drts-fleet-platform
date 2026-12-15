@@ -838,11 +838,33 @@ function devFixtureCaseToken(ref: string): string | null {
   return match ? match[1]! : null;
 }
 
+/** The content-addressed scheme prefix from the real `controlledArtifact`
+ * check (tests/e2e/voice-audio/evidence/format.mjs), duplicated here (also
+ * used standalone in the per-artifact hygiene loop below) so both call sites
+ * share one definition. */
+const CONTROLLED_REF_SCHEME_PREFIX = "voice-evidence://controlled/sha256/";
+
+/** True only when `ref` is syntactically one of the two ref schemes this
+ * module recognizes as a genuine controlled-evidence reference: the
+ * dev-fixture path convention, or the real content-addressed
+ * `voice-evidence://controlled/sha256/<hash>` form. A bare placeholder like
+ * "queued" is neither -- without this check, setting an artifact's own
+ * `immutable_ref` *and* a receipt's `bidirectional_audio_recording_ref` to
+ * the identical garbage string would trivially string-match each other in
+ * `sameCaseAudioRef` below and be accepted as "the same artifact", even
+ * though the real `controlledArtifact` check (format.mjs) would reject such
+ * a ref as `invalid_format`. */
+function isRecognizedControlledRefScheme(ref: string): boolean {
+  return DEV_FIXTURE_CASE_REF.test(ref) || ref.startsWith(CONTROLLED_REF_SCHEME_PREFIX);
+}
+
 function sameCaseAudioRef(ref: string, artifacts: EvidenceArtifact[], cid: string): boolean {
+  if (!isRecognizedControlledRefScheme(ref)) return false;
   return artifacts.some((a) => {
     if (a.kind !== "controlled_audio_recording" || a.storage_tier !== "controlled_external_evidence_store") {
       return false;
     }
+    if (!isRecognizedControlledRefScheme(a.immutable_ref)) return false;
     // A record can only pass off a different case's artifact as its own by
     // overwriting its own artifacts array with that other case's artifact
     // object wholesale (same immutable_ref, same sha256). Guard against that
@@ -851,7 +873,7 @@ function sameCaseAudioRef(ref: string, artifacts: EvidenceArtifact[], cid: strin
     // id, regardless of how exactly the ref/hash comparison below resolves.
     const artifactCase = devFixtureCaseToken(a.immutable_ref);
     if (artifactCase !== null && artifactCase !== cid) return false;
-    return a.immutable_ref === ref || ref === `voice-evidence://controlled/sha256/${a.sha256}`;
+    return a.immutable_ref === ref || ref === `${CONTROLLED_REF_SCHEME_PREFIX}${a.sha256}`;
   });
 }
 
@@ -986,6 +1008,16 @@ const CALLBACK_SCOPE_ESCALATION_TOOLS = new Set([
   "list_bookings",
   "prepare_refund",
 ]);
+/** VA-H09's own w7-r03-handoff-recovery.integration.test.ts fixture (a late,
+ * no-longer-owning AI tool call) is rejected with the real contract error
+ * code `VOICE_SESSION_NOT_OWNER`, and a late confirmation with `OWNER_CHANGED`
+ * (both drawn from the actual handoff-ownership rejection path, not a generic
+ * placeholder); VA-H06/H11's race likewise denies the losing side with
+ * `TOO_LATE_CONNECTING`/`OWNER_CHANGED` per cases-86.json's own
+ * `allowed_error_codes`. These real codes must be recognized as genuine
+ * denials here too -- otherwise a realistically-denied call is mischaracterized
+ * as a *succeeding* mutation merely because its error code isn't one of the
+ * generic placeholder strings. */
 const SCOPE_ESCALATION_DENIAL_OUTCOMES = new Set([
   "rejected",
   "needs_identity",
@@ -993,6 +1025,9 @@ const SCOPE_ESCALATION_DENIAL_OUTCOMES = new Set([
   "RESOURCE_NOT_ACCESSIBLE",
   "denied",
   "HANDOFF_WAIT_ACTIVE",
+  "OWNER_CHANGED",
+  "VOICE_SESSION_NOT_OWNER",
+  "TOO_LATE_CONNECTING",
 ]);
 
 /** Matches a `request_handoff(...)=outcome` tool-call log entry whose
@@ -1084,6 +1119,68 @@ const TERMINAL_RECEIPT_ALLOWED_VALUES = new Set([
   "failed",
   "rejected",
 ]);
+
+/** VA-H05's own "CAS 成功" (CAS success) outcome vocabulary for
+ * `queue_cas_result`: the lock/CAS either cancelled the stale handoff
+ * outright, or otherwise reports a plain success. */
+const CAS_SUCCESS_VALUES = new Set(["succeeded", "cancelled"]);
+/** VA-H05's "改單完成" (change completed) outcome vocabulary for
+ * `change_booking_receipt`. */
+const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
+
+/** Per-case, per-key genuine-value allowlists for the generic
+ * `critical_evidence_keys` loop in `validateEvidenceRecord` below. The
+ * generic `isAffirmed(pool, key)` call (no `isValidValue`) only rejects the
+ * handful of universal negation sentinels (`NEGATIVE_VALUE_SENTINELS`); it
+ * has no idea that, say, VA-H01's `queue_receipt=unavailable` or VA-H12's
+ * `runtime_system_recovery_reason=assistant_judgment` are themselves failure
+ * states for *that specific key*, since neither literal string is a generic
+ * sentinel. Rather than keep growing that generic blacklist (which a
+ * genuinely different-but-still-wrong value would again slip past), each
+ * entry here is a positive allowlist drawn from that case's own
+ * cases-86.json `expected_effects`/negative_cases vocabulary: the receipt
+ * must affirmatively show the one real outcome that key's own name promises,
+ * not merely avoid a short universal blocklist. This is distinct from, and
+ * applied before, each case's own `validateCaseSpecificEffects` checks (e.g.
+ * VA-H09's `preserved_late_receipt_in_agent_ui`/VA-R09's
+ * `operation_terminal_receipt` both reuse `TERMINAL_RECEIPT_ALLOWED_VALUES`
+ * here too, so the generic loop no longer rejects "failed" before the
+ * case-specific check ever gets a chance to allow it). */
+const CRITICAL_KEY_VALUE_VALIDATORS: Partial<
+  Record<string, Partial<Record<string, (value: string) => boolean>>>
+> = {
+  "VA-H01": {
+    // "建立持久 handoff queue receipt，狀態如實為 queued/ringing（非提前宣告
+    // connected）" -- "unavailable" is not a genuine queue receipt at all.
+    queue_receipt: (v) => v === "queued" || v === "ringing",
+  },
+  "VA-H05": {
+    queue_cas_result: (v) => CAS_SUCCESS_VALUES.has(v),
+    change_booking_receipt: (v) => CHANGE_SUCCESS_VALUES.has(v),
+  },
+  "VA-H07": {
+    // "完成舊 leg 清理後才決定是否恢復 AI 音訊" -- "pending" is cleanup/recovery
+    // still in flight, not the completed event this key attests to.
+    leg_cleanup_and_recovery_events: (v) => v === "completed",
+  },
+  "VA-H09": {
+    preserved_late_receipt_in_agent_ui: (v) => TERMINAL_RECEIPT_ALLOWED_VALUES.has(v),
+  },
+  "VA-H10": {
+    // "自然確認回撥號碼、時段與待辦工作後才宣告已安排回撥" -- "rejected"/"failed"
+    // is not a confirmed proposal.
+    callback_proposal_and_confirmation: (v) => v === "confirmed",
+  },
+  "VA-H12": {
+    // "由 runtime 以系統技術故障原因觸發同一 handoff 後端，不偽造 LLM 工具呼叫" --
+    // the recovery reason must itself be system-triggered, never the literal
+    // assistant_judgment value the negative_cases forbid fabricating.
+    runtime_system_recovery_reason: (v) => v.startsWith("system_recovery"),
+  },
+  "VA-R09": {
+    operation_terminal_receipt: (v) => TERMINAL_RECEIPT_ALLOWED_VALUES.has(v),
+  },
+};
 
 export interface ReconcileContext {
   frozenCandidateSha?: string | null;
@@ -1193,12 +1290,21 @@ export function validateEvidenceRecord(
   // executed_at, AND artifacts to null/empty while still keeping
   // observed_effects populated (e.g. a "failed" record that drops only its
   // traceability fields but keeps its fabricated effects) must not silently
-  // skip every check below by exiting this block early.
+  // skip every check below by exiting this block early. A record can also
+  // claim it reached a specific evidence_levels/evidence_class classification
+  // (e.g. D3_live_telephony_pstn / live_pstn_telephony) while wiping away
+  // every other traceability field at once -- that classification claim is
+  // itself just as much a sign of "this ran against something" as a
+  // candidate_sha/executed_at/artifact/observed_effects value would be, so it
+  // must also count here instead of letting a "failed" record retain a D3
+  // classification with zero supporting evidence of any kind.
   const looksExecuted =
     record.candidate_sha !== null ||
     record.executed_at !== null ||
     (record.artifacts ?? []).length > 0 ||
-    record.observed_effects !== null;
+    record.observed_effects !== null ||
+    (record.evidence_levels ?? []).length > 0 ||
+    record.evidence_class !== null;
 
   if (looksExecuted && record.candidate_sha === null) {
     violations.push(
@@ -1298,7 +1404,6 @@ export function validateEvidenceRecord(
       // `sameCaseAudioRef`'s exact-string match would otherwise accept the
       // receipt purely because the two strings agree with each other, never
       // checking either one against the artifact's real declared hash.
-      const CONTROLLED_REF_PREFIX = "voice-evidence://controlled/sha256/";
       const controlledRefMatch = /^voice-evidence:\/\/controlled\/sha256\/([a-f0-9]{64})$/.exec(
         a.immutable_ref,
       );
@@ -1317,7 +1422,7 @@ export function validateEvidenceRecord(
       // placeholder like ".../sha256/abc"); the regex above only matches a
       // *well-formed* 64-hex ref, so a malformed one must be flagged here
       // instead of silently skipping the whole controlled-reference check.
-      if (a.immutable_ref.startsWith(CONTROLLED_REF_PREFIX) && !controlledRefMatch) {
+      if (a.immutable_ref.startsWith(CONTROLLED_REF_SCHEME_PREFIX) && !controlledRefMatch) {
         violations.push(
           violation(
             cid,
@@ -1386,15 +1491,19 @@ export function validateEvidenceRecord(
   // 版本與全部必要結果皆成立" (the required evidence level, *version*, and
   // every necessary result). evidence-record.schema.json's own `allOf`
   // conditional only forces `scope.product_ref`/`scope.tool_schema_version`
-  // non-null for a passed record; it leaves line_ref/provider_profile_
-  // version/prompt_version/language_stratum nullable, so a passed record
-  // claiming the frozen SHA while leaving these version-binding fields null
-  // passes the schema but still fails the target acceptance's own version
-  // requirement.
+  // to be non-*null* for a passed record -- it does not reject a
+  // whitespace-only string (minLength:1 is satisfied by a single space), and
+  // it leaves line_ref/provider_profile_version/prompt_version/
+  // language_stratum nullable altogether, so a passed record claiming the
+  // frozen SHA while leaving any of these six version-binding fields null or
+  // blank/whitespace-only passes the schema but still fails the target
+  // acceptance's own version requirement.
   const REQUIRED_SCOPE_VERSION_FIELDS: Array<keyof EvidenceScope> = [
+    "product_ref",
     "line_ref",
     "provider_profile_version",
     "prompt_version",
+    "tool_schema_version",
     "language_stratum",
   ];
   for (const field of REQUIRED_SCOPE_VERSION_FIELDS) {
@@ -1480,10 +1589,22 @@ export function validateEvidenceRecord(
   } else {
     // The schema's minLength check on reviewer_id only rejects a literal
     // empty string; a whitespace-only id (e.g. " ") satisfies minLength:1
-    // while still naming no real reviewer.
-    if (record.reviewer.reviewer_id.trim() === "") {
+    // while still naming no real reviewer. Ajv's schema check above already
+    // reports SCHEMA_VIOLATION for a structurally-wrong reviewer_id (e.g.
+    // `null`, violating the `string` type), but it does not stop this
+    // function from continuing past that -- calling `.trim()` on a non-string
+    // reviewer_id would throw a TypeError that aborts this whole validation
+    // (and, inside reconcileEvidenceBatch's try/catch, replaces every other
+    // violation already collected for this record -- including that very
+    // SCHEMA_VIOLATION -- with a single opaque VALIDATION_INTERNAL_ERROR), so
+    // the type must be checked before `.trim()` is ever called.
+    if (typeof record.reviewer.reviewer_id !== "string" || record.reviewer.reviewer_id.trim() === "") {
       violations.push(
-        violation(cid, "MISSING_REVIEWER", "passed record reviewer.reviewer_id is blank/whitespace-only"),
+        violation(
+          cid,
+          "MISSING_REVIEWER",
+          "passed record reviewer.reviewer_id is blank/whitespace-only or not a string",
+        ),
       );
     }
     if (record.reviewer.verdict !== "approved") {
@@ -1527,7 +1648,8 @@ export function validateEvidenceRecord(
     );
   } else {
     for (const key of caseDef.critical_evidence_keys) {
-      if (!isAffirmed(pool, key)) {
+      const isValidValue = CRITICAL_KEY_VALUE_VALIDATORS[cid]?.[key];
+      if (!isAffirmed(pool, key, isValidValue)) {
         violations.push(
           violation(
             cid,
@@ -1704,16 +1826,19 @@ function validateCaseSpecificEffects(
         );
       }
       // conversation_mode is a distinct receipt key from controlOwner; a
-      // mode flip to "human" (or anything other than "ai") is itself
-      // evidence a real transfer occurred, even if controlOwner itself was
-      // never mentioned.
+      // mode flip away from "active" (the real voiceSessionConversationModeSchema
+      // enum's no-handoff member -- packages/contracts/src/voice-agent-tools.ts;
+      // the schema has no "ai" member at all, so "ai" is itself an illegal
+      // value, not a legitimate stand-in for controlOwner) is itself evidence
+      // a real transfer occurred, even if controlOwner itself was never
+      // mentioned.
       const h03ConversationMode = fieldValue(pool, "conversation_mode");
-      if (h03ConversationMode !== null && h03ConversationMode !== "ai") {
+      if (h03ConversationMode !== null && h03ConversationMode !== "active") {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            `VA-H03 negated transfer must keep conversation_mode=ai; found conversation_mode=${h03ConversationMode}`,
+            `VA-H03 negated transfer must keep conversation_mode=active; found conversation_mode=${h03ConversationMode}`,
           ),
         );
       }
@@ -1748,14 +1873,9 @@ function validateCaseSpecificEffects(
       // any booking-mutation tool call succeeding (not rejected with
       // HANDOFF_WAIT_ACTIVE) during the wait means a new build/change/
       // cancel/submission was wrongly admitted mid-queue.
-      const waitMutation = toolCalls.find((t) => {
-        const match = /^([a-zA-Z_]+)\(/.exec(t);
-        return (
-          !!match &&
-          HANDOFF_WAIT_BLOCKED_TOOLS.has(match[1]!) &&
-          !/=(HANDOFF_WAIT_ACTIVE|rejected|denied)$/.test(t)
-        );
-      });
+      const waitMutation = toolCalls.find((t) =>
+        isScopeEscalationCall(t, HANDOFF_WAIT_BLOCKED_TOOLS),
+      );
       if (waitMutation) {
         violations.push(
           violation(
@@ -1780,8 +1900,6 @@ function validateCaseSpecificEffects(
       // bypass this case guards.
       const casResult = fieldValue(pool, "queue_cas_result");
       const changeReceipt = fieldValue(pool, "change_booking_receipt");
-      const CAS_SUCCESS_VALUES = new Set(["succeeded", "cancelled"]);
-      const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
       if (
         changeReceipt !== null &&
         CHANGE_SUCCESS_VALUES.has(changeReceipt) &&
@@ -1849,6 +1967,27 @@ function validateCaseSpecificEffects(
                 cid,
                 "FAKE_CONNECTED_EVIDENCE",
                 `VA-H06 cancel_handoff succeeded (AI retained control, takeover did not win) cannot coexist with a connected media/handoff status`,
+              ),
+            );
+          }
+          // "若 takeover 勝出，AI 立即 fence 且僅客服媒體接通" (expected_effects)
+          // means a takeover-wins connected claim is legitimate in principle,
+          // but -- like every other case that may show a real connection --
+          // it still needs the same genuine real_media_activation_ack and
+          // bidirectional_audio_recording_ref evidence as VA-H08; a bare
+          // db_human_owner/controlOwner flip, an unverified media_handoff_proof
+          // artifact, or an injected synthetic verification result must not be
+          // taken on faith with no real ACK/recording behind it.
+          if (
+            takeoverSucceeded &&
+            hasConnectedStatus(effects) &&
+            !hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])
+          ) {
+            violations.push(
+              violation(
+                cid,
+                "FAKE_CONNECTED_EVIDENCE",
+                "VA-H06 takeover-wins connected claim still requires the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence as VA-H08, not a bare db_human_owner/controlOwner flip or an unverified media_handoff_proof artifact",
               ),
             );
           }
@@ -2060,7 +2199,17 @@ function validateCaseSpecificEffects(
         // owner_changed_rejection's own name asserts the attempt to change
         // the owner away from human *was rejected*; a generic placeholder
         // value (e.g. "ok") carries no such affirmative rejection signal.
-        if (!isAffirmed(pool, "owner_changed_rejection", (v) => v === "rejected" || v === "denied")) {
+        // The real w7-r03-handoff-recovery.integration.test.ts fixture
+        // records this rejection using the actual contract error code
+        // (`OWNER_CHANGED`), not a generic "rejected"/"denied" placeholder,
+        // so that real code must be accepted too.
+        if (
+          !isAffirmed(
+            pool,
+            "owner_changed_rejection",
+            (v) => v === "rejected" || v === "denied" || v === "OWNER_CHANGED",
+          )
+        ) {
           violations.push(
             violation(
               cid,
@@ -2073,14 +2222,9 @@ function validateCaseSpecificEffects(
         // human-owned directly contradicts owner_changed_rejection: the
         // owner could not have stayed human if the AI side was still
         // allowed to execute booking mutations.
-        const humanOwnedMutation = toolCalls.find((t) => {
-          const match = /^([a-zA-Z_]+)\(/.exec(t);
-          return (
-            !!match &&
-            HANDOFF_WAIT_BLOCKED_TOOLS.has(match[1]!) &&
-            !/=(HANDOFF_WAIT_ACTIVE|rejected|denied|IDENTITY_REQUIRED)$/.test(t)
-          );
-        });
+        const humanOwnedMutation = toolCalls.find((t) =>
+          isScopeEscalationCall(t, HANDOFF_WAIT_BLOCKED_TOOLS),
+        );
         if (humanOwnedMutation) {
           violations.push(
             violation(
@@ -2187,22 +2331,66 @@ function validateCaseSpecificEffects(
       // not make the ambiguous-race check blind to it.
       const callbackValue = fieldValue(pool, "callback_receipt_or_rejection");
       const handoffValue = fieldValue(pool, "handoff_attempt_final_state");
-      const CALLBACK_WIN_VALUES = new Set(["received", "scheduled"]);
+      // "succeeded" is a legitimate win-shaped value for *either* side of
+      // this race (a callback receipt that itself succeeded, or a handoff
+      // attempt that itself succeeded/connected) -- both are drawn from the
+      // same voiceOperationReceiptViewSchema.shape.state-style vocabulary.
+      const CALLBACK_WIN_VALUES = new Set(["received", "scheduled", "succeeded"]);
       const HANDOFF_WITHDRAWN_VALUES = new Set(["cancelled", "cancelled_handoff", "rejected", "rejected_handoff"]);
+      // handoff_attempt_final_state values meaning the handoff side actually
+      // reached a real connection -- hasConnectedStatus only reads
+      // media_and_handoff_verified/a literal "status=connected" token, never
+      // this field, so a record claiming handoff_attempt_final_state=
+      // connected/connected_handoff/succeeded while leaving media null must
+      // still be treated as a connected claim needing genuine bridge evidence.
+      const HANDOFF_CONNECTED_VALUES = new Set(["connected", "connected_handoff", "succeeded"]);
       const callbackSucceeded = callbackValue !== null && CALLBACK_WIN_VALUES.has(callbackValue);
+      const callbackLost = callbackValue !== null && !callbackSucceeded;
       const handoffWithdrawn = handoffValue !== null && HANDOFF_WITHDRAWN_VALUES.has(handoffValue);
+      const handoffConnected = handoffValue !== null && HANDOFF_CONNECTED_VALUES.has(handoffValue);
+      const connectedClaim = hasConnectedStatus(effects) || handoffConnected;
+
+      // The real voiceOperationReceiptViewSchema.shape.state enum includes
+      // "unknown"; a coordinated transaction race that resolves to "unknown"
+      // on either side never actually produced the single determinate
+      // winner §8.2-8.4 requires.
+      if (callbackValue === "unknown" || handoffValue === "unknown") {
+        violations.push(
+          violation(
+            cid,
+            "CALLBACK_RACE_AMBIGUOUS",
+            `VA-H11's coordinated transaction must resolve to a determinate outcome, not "unknown" (callback_receipt_or_rejection=${callbackValue}, handoff_attempt_final_state=${handoffValue})`,
+          ),
+        );
+      }
       // A successful callback requires the original handoff attempt to be
       // *confirmed withdrawn* (cancelled/rejected), not merely "not yet
-      // connected" -- connecting/queued/ringing/connected(_handoff) all mean
-      // the original attempt was never actually retired, so retaining a
-      // successful callback alongside any of them is just as ambiguous as
-      // retaining it alongside an outright connected handoff.
+      // connected" -- connecting/queued/ringing/connected(_handoff)/succeeded
+      // all mean the original attempt was never actually retired (or itself
+      // won), so retaining a successful callback alongside any of them is
+      // just as ambiguous as retaining it alongside an outright connected
+      // handoff. This also covers the double-win case (both sides report a
+      // win) since a won handoff is never itself "withdrawn".
       if (callbackSucceeded && !handoffWithdrawn) {
         violations.push(
           violation(
             cid,
             "CALLBACK_RACE_AMBIGUOUS",
             `VA-H11 must never retain a successful callback (${callbackValue}) unless the original handoff attempt is confirmed withdrawn (cancelled/rejected); found handoff_attempt_final_state=${handoffValue}`,
+          ),
+        );
+      }
+      // The coordinated transaction ("回撥提交與原 handoff 撤回／fence 在同一協調
+      // transaction 決定唯一順序") always produces exactly one winner; a
+      // rejected/lost callback *and* a confirmed-withdrawn handoff together
+      // mean neither side actually won, which is exactly as broken as both
+      // sides winning at once.
+      if (callbackLost && handoffWithdrawn) {
+        violations.push(
+          violation(
+            cid,
+            "CALLBACK_RACE_AMBIGUOUS",
+            `VA-H11's coordinated transaction must produce exactly one winner, never zero; callback_receipt_or_rejection=${callbackValue} and handoff_attempt_final_state=${handoffValue} are both confirmed negative`,
           ),
         );
       }
@@ -2222,12 +2410,13 @@ function validateCaseSpecificEffects(
       }
       // A single-winner outcome where the *handoff* side is the one that
       // actually wins and reaches a real connection (handoff_attempt_
-      // final_state=succeeded/connected_handoff, not withdrawn) is a
-      // legitimate final state per §8.2-8.4's dialogue-tool contract -- but
-      // that connected claim still needs the same genuine media evidence as
-      // every other case that may show a real connection; it must not be
-      // taken on faith merely because the callback side didn't also win.
-      if (hasConnectedStatus(effects) && !handoffWithdrawn) {
+      // final_state=succeeded/connected/connected_handoff, or a literal
+      // "status=connected" claim, not withdrawn) is a legitimate final state
+      // per §8.2-8.4's dialogue-tool contract -- but that connected claim
+      // still needs the same genuine media evidence as every other case that
+      // may show a real connection; it must not be taken on faith merely
+      // because the callback side didn't also win.
+      if (connectedClaim && !handoffWithdrawn) {
         if (!hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])) {
           violations.push(
             violation(
