@@ -1,53 +1,77 @@
-# 86 案時間線編譯與有界等待狀態機
+# 86 案通話時間線與有界等待
 
-`VOICE-E2E-SCENARIO-001-DEV`。原卡 `VOICE-E2E-SCENARIO-001` 保留原交付與外部驗收；本卡只做可離線驗證的開發，不代行 SIP/RTP/provider 的 hosted 執行，也不改原卡或其候選。設計依據為 [#3847 固定架構](https://github.com/ajoe734/drts-fleet-platform/blob/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad) §5 的封閉迴路多輪對話與 bounded event wait、[驗收矩陣 §4、§6](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md)，以及[執行計畫](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 對 `VOICE-E2E-SCENARIO-001` 的下一步要求：「實際回覆驅動的多輪 WAV 分支、bounded wait、確認時序、hangup；先支援 1 條閉環」。
+`VOICE-E2E-SCENARIO-001-DEV` 交付離線編譯與事件檢查，基於 `origin/dev` 的 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。依 [#3885](https://github.com/ajoe734/drts-fleet-platform/pull/3885) 校正版的[架構 §5–6](../../../../docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md)、[執行計畫](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)及[驗收矩陣](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md)，以下單測只計元件 D1。
 
-本模組重用 [`case-map/case-map.mjs`](../case-map/case-map.mjs) 的 `loadCaseMap()`、[`evidence/format.mjs`](../evidence/format.mjs) 的 `fixtureFor()`（v2 schema，`VERSION = 2`），以及 [`tests/fixtures/voice-audio-e2e/validate.mjs`](../../../fixtures/voice-audio-e2e/validate.mjs) 的 `validateCorpus()`。不複製案例正文、工具白名單或語料 schema。
+## 逐案查看執行步驟與缺件
 
-## 兩個獨立部分
-
-### 1. 案例時間線編譯（`compileCasePlan` / `compileCase` / `compileAllCases`）
-
-唯讀載入 [`cases-86.json`](../../../fixtures/voice-customer-service/cases-86.json) 的 `reproducible_inputs.turns_or_steps`，對每一步依是否帶 `source_utterance_ref` 分類為 `caller_audio` 或 `system_event`。`caller_audio` 步驟用 `indexPlaybackAssets(playbackAssets)`（`playbackAssets` 來自 `validateCorpus` 的回傳）以 `case_id`/`turn_id` 查找已驗證語料；找不到時記錄 `missing_material: "no_playback_asset_for_case_turn"` 並列入 `gaps`，不自行合成或改播其他素材。噪音疊加（`noise_overlay`）素材另列在 `media.overlays`，由排程端決定播放時機。
-
-`teardown` 固定為 `sip_bye_or_hangup → release_bridge_and_external_media → close_provider_session → release_db_scope`，只依步驟與語料編排，不依 `expected_tools`／`allowed_error_codes`／`expected_proposal_effects` 排程——這三者連同 `expected_proposal_effects` 只進入回傳值的 `comparison` 欄位，供之後事後比對，編譯器本身不讀它們。改寫 `expected_tools` 重新編譯會得到完全相同的 `steps`/`media_plan`/`teardown`（見 `timeline.test.mjs` 的對照測試）。
-
-`compileCase(caseId, playbackIndex)` 讀真實 fixture row；`compileCase` 作用於 `loadCaseMap()` 的原順序；`compileAllCases(playbackIndex)` 逐案回傳同一份報告，未知 case id 或缺 `turns_or_steps` 回傳 `readiness: "blocked"` 而非丟例外。
-
-### 2. 有界等待事件 reducer（`applyEvent` / `runTimeline`）
-
-`createMonotonicClock()` 提供一個外部可控、單調遞增的時間源；呼叫端用 `clock.advance(ms)` 推進，模組本身不 sleep、不讀 wall clock。`applyEvent(state, event)` 是純函式：事件含顯式 `atMs`，不被接受時回傳原 `state` 參照（無副作用），只有在規則允許時才 `structuredClone` 並套用。`runTimeline(events)` 摺疊一串事件並回傳 `{ state, outcomes, rejections }`。
-
-涵蓋的事件：`sip_invite`／`sip_answer`／`bridge_join`／`rtp_first_frame`／`session_ready`／`tool_call_started`／`tool_call_completed`／`proposal_presented`／`confirmation_decided`／`receipt_committed`／`handoff_requested`／`handoff_connected`／`handoff_media_ack`／`handoff_withdrawn`／`sip_bye`／`teardown_complete`，以及用於推進時鐘但不帶業務語意的 `tick`。
-
-- **順序**：每通電話的 `stage` 固定走 `CALL_STAGES`（`invited → answered → bridged → rtp_active → session_ready → ended`）；工具、proposal、handoff 只在 `session_ready` 之後的通話上接受。跳階或對未知 `callIdHash` 送事件回傳 `out_of_order_stage`／`unknown_call`。
-- **關聯**：每個 handoff attempt 綁定建立時的 `callIdHash`；`handoff_connected`／`handoff_media_ack` 若夾帶不同的 `callIdHash` 回傳 `cross_call_ack`——這是拒絕跨通話 ACK 的唯一判準，不比對其他欄位。
-- **最後觀測值與舊 generation**：每個 `proposalIdHash` 保留 `lastVersion`／`playbackIdHash`；重新 `proposal_presented`（例如回讀後更正）須帶更高版號才會覆蓋，否則拒絕 `stale_generation`。`confirmation_decided` 必須引用目前的 `lastVersion`，版號不符一律視為舊 generation 拒絕，不論其內容是否仍與目前文字相符。
-- **逾時**：`proposal_presented` 的 `expiresMs` 與 `handoff_requested` 的 `deadlineMs` 都是有界等待。`confirmation_decided` 在超過 `expiresMs` 後直接拒絕 `expired_proposal`；沒有人decide 時，顯式 `tick` 事件會把逾期的 proposal 標 `expired`、逾期的 handoff attempt 標 `expired`（租約失效／無人接聽負例），之後任何遲到的 `handoff_connected` 都視同撤回後的假接通，拒絕 `connected_after_withdrawal`——不需要真的等待，只需要推進可控時鐘。
-- **撤回**：`handoff_withdrawn` 只能作用在 `wait` 狀態；之後任何 `handoff_connected` 一樣拒絕 `connected_after_withdrawal`。
-- **清場**：`teardown_complete` 要求該通話已 `sip_bye`（`stage === "ended"`），且沒有仍在 `started` 的工具呼叫、沒有仍在 `wait` 的 handoff attempt，否則拒絕 `open_tool_call_at_teardown`／`open_handoff_at_teardown`。`expired`／`cancelled`／`connected` 的 handoff 不會卡住清場。
-
-`REJECTIONS` 列出全部拒絕代碼；詳見模組原始碼的各 `apply*` 函式。
-
-## 尚未涵蓋、留給後續接回原卡的部分
-
-- 本模組只編譯「步驟＋語料」得到的靜態計畫，尚未接上「依模型實際回覆選分支」的 runner；real SIP/RTP/Asterisk/native provider、真人工具選擇與真 DB 仍待 ASTERISK／RTP／LIVE-PROVIDER／COMPOSE 等任務按[執行計畫](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 完成並接線。
-- 目前 `tests/fixtures/voice-audio-e2e/manifest.json` 只涵蓋 `VA-L01`／`VA-R05` 兩個 turn；`compileAllCases` 對其餘帶 `source_utterance_ref` 的案例誠實回報 `no_playback_asset_for_case_turn`，不是本模組的缺陷，是 CORPUS 尚待補齊的語料缺口。
-- reducer 的事件詞彙與狀態是這個 DEV 卡自定、供離線驗證用的簡化模型，不是 `apps/voice-media-worker` 的正式執行路徑或 `evidence/format.mjs` 的 `observedShape`；COMPOSE 把真事件接上本模組或等價邏輯前，不能把這裡的通過結果當成正式執行證據。
-- 連接真 UA／PBX／瀏覽器／容器屬於本機 VM 禁止範圍，本卡不執行、也不在此新增相關程式。
-
-## 離線驗證
+從儲存庫根目錄執行下列只讀查詢。每行是一案，保留步驟、實際可用的媒體雜湊、缺件位置與清場順序。
 
 ```sh
-timeout 30s node --test tests/e2e/voice-audio/scenario/timeline.test.mjs
-timeout 30s node node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario
-timeout 60s node node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0
+timeout 30s node --input-type=module <<'JS'
+import { readFileSync } from "node:fs";
+import { validateCorpus } from "./tests/fixtures/voice-audio-e2e/validate.mjs";
+import { compileAllCases, indexPlaybackAssets } from "./tests/e2e/voice-audio/scenario/timeline.mjs";
+const assetRoot = new URL("./tests/fixtures/voice-audio-e2e/", import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("manifest.json", assetRoot), "utf8"));
+const { playbackAssets } = await validateCorpus(manifest, { assetRoot });
+for (const plan of compileAllCases(indexPlaybackAssets(playbackAssets))) {
+  console.log(JSON.stringify(plan));
+}
+JS
 ```
 
-| 本輪離線結果                             | 狀態                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `node --test timeline.test.mjs`（23 項） | 全數通過，含對真實 `cases-86.json` 與真實 `tests/fixtures/voice-audio-e2e/manifest.json` 的 86 案編譯、expected_tools 改寫不影響執行計畫、clock 順序／逾時／舊 generation／撤回／跨通話 ACK／清場的正反例                                                                                                                                                                                                                                                               |
-| `prettier --check`                       | 通過（本輪開發機 `node_modules/.bin/prettier` 經由一個已被封存的其他 worktree 的 pnpm 符號連結，目前指向不存在的路徑；改以同一 pnpm store 下 `node_modules/.pnpm/prettier@3.8.2/node_modules/prettier/bin/prettier.cjs` 直接核對，結果通過）                                                                                                                                                                                                                            |
-| `eslint --max-warnings=0`                | **未完成**：同一批斷鏈的 pnpm 符號連結也波及 `eslint` 的遞移依賴（例如 `@eslint/js` 透過 `packages/eslint-config/base.mjs` 匯入時 `ERR_MODULE_NOT_FOUND`），不是本次新增程式造成，且修復屬共用 `node_modules`／pnpm store 範圍，超出本卡 write_scope。已人工核對本模組風格（具名匯出、無未用匯入／變數、無隱式 any）符合 `eslint-config/base.mjs` 的 `js.configs.recommended`／`tseslint.configs.recommended`，但無法以工具覆驗，交後續或 reviewer 在修復共用環境後重跑 |
+- [`loadCaseMap()`](../case-map/case-map.mjs) 提供案例順序。`compileAllCases(index)` 核對 fixture SHA-256 和 [evidence v2 的 `fixtureSha256`](../evidence/format.mjs) 一致後，逐案呼叫 `compileCase(caseId, index)`，以 `fixtureFor(caseId)` 讀取 [canonical 86 案](../../../fixtures/voice-customer-service/cases-86.json)。
+- `compileCasePlan(row, index)` 只使用案號、`reproducible_inputs.turns_or_steps` 與已驗證的播放素材。事件步驟保留 `event_ref` 供原卡比對真實觀測。執行計畫不含腳本、工具參數或預期結果。事後評分端另從 fixture 取 `expected_tools`、`allowed_error_codes`、`expected_proposal_effects`。
+- [`validateCorpus()`](../../../fixtures/voice-audio-e2e/validate.mjs) 驗證來源與位元組。`indexPlaybackAssets(playbackAssets, partition)` 預設只用 `dev_tuning`，按案號及 `source_utterance_ref` 對應 `turn_id`。同輪依 `utterance_id` 排序選第一段語音，噪音另列 `overlays`，保留明訂的 `barge_in_offset_ms`。缺語音時列 `no_playback_asset_for_case_turn`，缺事件參照時列 `missing_event_ref`。不借用別案、跨分區或以噪音補語音。
+- 基準版有 207 步，其中 98 步有事件參照，109 步有語音參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 涵蓋 VA-L01 第一輪及其噪音、VA-R05 插話，共 2 個語音輪次。60 案共缺 107 段語音，包含 VA-L01 的其餘兩輪。26 案的 `readiness` 為 `ready`，其中 25 案僅需事件參照，1 案為 VA-R05。`ready` 只表示編譯輸入齊備，實際事件及案例驗收均須另取證。
 
-首輪開發涵蓋案例時間線編譯與事件 reducer 的離線正反例；SIP/RTP/PBX/provider 的 hosted 執行、COMPOSE 的真事件接線與整體 86 案證據矩陣仍待原卡 `VOICE-E2E-SCENARIO-001` 按既有驗收流程接回。
+## 以觀測推進時間線
+
+[`timeline.mjs`](./timeline.mjs) 的 `applyEvent(state, event)` 回傳 `{state, outcome}`。事件帶非負整數 `atMs`，業務事件另帶 `callIdHash`。拒絕時保留輸入狀態與最後觀測，理由見 `REJECTIONS`。測試以 `createMonotonicClock().advance(ms)` 控制時間，不讀系統時鐘或 sleep。
+
+`beginWait(state, target, timeoutMs)` 從目前時間開始等待，例如 `{type: "tool_call_completed", callIdHash, toolCallIdHash}`。依目標中的每個欄位比對已接受的事件。每筆 `state.waits` 保留 `startedAtMs`、`deadlineMs`、`endedAtMs`、`status` 和期限內同通話的 `lastObserved`。只有小於期限的相符觀測可結束等待。沒有新事件時由呼叫端送 `tick` 推進時間，不能以它代表接通或執行成功。
+
+`runTimeline(events, initial)` 依序回傳狀態、逐筆 `outcomes`、`rejections` 及 `gaps`。空輸入或只有 tick 且沒指定等待時列 `no_events`。尚缺指定事件時列 `missing_event`，達到期限列 `event_timeout`。若要重現時序，沿用上批的 `state` 並保留各批的拒絕紀錄。
+
+| 觀測             | 順序與關聯                                                                                                                                                                                                                                                            |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 通話與工具       | `sip_invite → sip_answer → bridge_join → rtp_first_frame → session_ready`。工具以同一通話與 `toolCallIdHash` 配對開始及完成。                                                                                                                                         |
+| 回讀、更正與收據 | `proposal_presented` 表示觀察到本次回讀完成。更正須提高 `proposalVersion`。若有 `playbackGeneration`，決定須同時吻合該代與 `playbackIdHash`。已決定、舊代、掛斷後或 `atMs >= expiresMs` 均不能確認。帶 proposal 的收據限已確認的相同版本，依 `operationIdHash` 去重。 |
+| 等待與接通       | `handoff_requested` 建立 `wait`。`handoff_connected` 僅記席位接聽時間，仍待 `handoff_media_ack`。兩者須同通話、attempt、lease、owner 及席位通道，且接聽時間小於 ACK 時間，ACK 時間小於 `deadlineMs`。撤回、無人接聽、租約到期或掛斷後不接受接通。                     |
+| 清場             | 按 `TEARDOWN_STEPS` 掛斷、釋放 bridge 與外部媒體、關閉 provider session、釋放 DB 範圍。`sip_bye` 後仍可觀察已受理的收據。`teardown_complete` 要求已掛斷且無未完成工具或等待中交接。                                                                                   |
+
+## 退修與驗證證據
+
+Claude 在 [#3989](https://github.com/ajoe734/drts-fleet-platform/pull/3989) 候選 `d85199a0d6c0bc6b79f7c106bf0901e2a8b1bee3` 指出到期邊界不一致。接手錨點 `f07680a52` 的三份檔案與該候選相同。下表的測試名稱對應 [timeline.test.mjs](./timeline.test.mjs)。測試呼叫正式編譯器和 reducer，以離線事件替代外界觀測。程式與測試版本為 `341a2135422ce3405461e3c5143df873b7b54a0a`，交審完整 SHA 及 PR 由本卡 handoff 記錄。
+
+| 驗收項或觸發條件             | 依據與重現結果                                                                                                                                                         | 修正與驗證                                                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| 退修，確認恰在到期時抵達     | [v2 驗證器](../evidence/validate.mjs) 要求 `decidedMs < expiresMs`。舊版 23 項全綠，但 `expiresMs=100` 時同刻先 tick 拒絕、直接確認卻接受。新測試套舊 reducer 退出 1。 | `ed76f4e1b` 的 `applyConfirmationDecided` 改用 `>=`，下列邊界測試退出 0。99 ms 可確認，100 ms 兩路均回 `expired_proposal`，不寫入決定。 |
+| 86 案缺件與評分隔離          | `1635865ce` 的結果夾帶 comparison、未保留事件參照。改寫工具後整份比對失敗，缺事件參照仍 ready，3 項退出 1。                                                            | `d3654dcf7` 的 `compileCasePlan` 移除評分輸出，保留事件與插話位置。「rewriting expected_tools」逐案比對完整結果，編譯 9 項退出 0。      |
+| 交接、租約、撤回及 ACK       | `ed76f4e1b` 無 tick 仍接受到期接聽、錯租約 ACK，未等媒體就標接通。3 項退出 1。                                                                                         | `1635865ce` 的 `applyHandoffProgress` 核對綁定、接聽和期限。跨通話、掛斷、無人接聽與撤回負例均通過。                                    |
+| 有界等待、最後值與缺事件     | `d3654dcf7` 的空輸入及純 tick 沒有缺件資訊。                                                                                                                           | `1e7869817` 增加 `beginWait` 與 `runTimeline.gaps`。等待、時鐘及期限 12 項退出 0。後續逐階檢查直至清場。                                |
+| 舊播放代次、回讀後更正與收據 | `1e7869817` 接受錯代確認及 session 前收據。2 項退出 1。                                                                                                                | `b050abc8c` 的 `applyConfirmationDecided`、`applyReceiptCommitted` 核對播放與收據版本，相關 9 項退出 0。保留掛斷後清場前的正例。        |
+| 同版獨立審查、CI 與 dev 合併 | 本機只驗元件。                                                                                                                                                         | 由 Claude 與 GitHub bus 記錄同一候選的審查、CI、merge SHA，未以本機結果代替。                                                           |
+
+Node.js 22.23.2，從儲存庫根目錄重跑。邊界 1/1、情境 36/36、含相依模組共 214/214 通過，失敗、跳過和取消均為 0。下列命令均退出 0。
+
+```sh
+timeout 30s node --test --test-name-pattern='confirmation at expiresMs' tests/e2e/voice-audio/scenario/timeline.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/scenario/timeline.test.mjs
+timeout 90s node --test tests/e2e/voice-audio/scenario/timeline.test.mjs tests/e2e/voice-audio/case-map/case-map.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs tests/e2e/voice-audio/evidence/evidence.test.mjs
+timeout 15s node --check tests/e2e/voice-audio/scenario/timeline.mjs
+timeout 15s node --check tests/e2e/voice-audio/scenario/timeline.test.mjs
+timeout 30s ./node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario
+git diff --check origin/dev...HEAD
+timeout 10s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+```
+
+一般環境使用 `timeout 60s ./node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0`。本機共用的 `@eslint/js` 符號連結已失效，直接執行退出 2。以下只在此 Node 行程將該匯入指向 pnpm 已安裝的 9.39.4，沿用儲存庫設定，退出 0。沒有變更共用依賴。
+
+```sh
+timeout 60s node --import 'data:text/javascript,import {registerHooks} from "node:module";import {pathToFileURL} from "node:url";registerHooks({resolve(s,c,next){return next(s==="@eslint/js"?pathToFileURL("node_modules/.pnpm/@eslint+js@9.39.4/node_modules/@eslint/js/src/index.js").href:s,c)}})' node_modules/eslint/bin/eslint.js tests/e2e/voice-audio/scenario --max-warnings=0
+```
+
+## 接回原卡
+
+`VOICE-E2E-SCENARIO-001` 在選定 UA 後，由 COMPOSE 接上播放與事件來源。依實際 assistant 音訊、回讀結束和 caller leg 證據選分支，使用 `beginWait` 與 `applyEvent` 檢查時序，再由 evidence v2 驗證真實 artifacts。缺素材或觀測時保留缺口，不送文字、預期工具或成功紀錄。這裡沒有執行 UA、PBX、RTP、provider、DB 或瀏覽器，沒有產生 D2 通話證據。真實通話、完整語料與外部驗收保留在原卡。
