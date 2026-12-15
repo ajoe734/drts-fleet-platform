@@ -1,6 +1,12 @@
 import type { Page, Request, Response, TestInfo } from "@playwright/test";
 
 type Sample = { orderId: string; text: string } | null;
+type RatingPost = {
+  method: "POST";
+  path: string;
+  count: number;
+  status: number | null;
+};
 
 // Passed directly to the submit locator's evaluateHandle. Everything used by
 // the capture listener must live in the page, including the allowlist.
@@ -91,7 +97,7 @@ export function observeRatingPost(page: Page, orderId: string) {
   };
   page.on("request", request);
   page.on("response", response);
-  return () => {
+  return (): RatingPost => {
     page.off("request", request);
     page.off("response", response);
     return { method: "POST", path, count, status };
@@ -112,13 +118,12 @@ type PaymentRow = {
 // must never erase a failed click, a missing observation or a second POST.
 export function verifyRatingEvidence(
   orderId: string,
-  click: Sample,
-  post: ReturnType<ReturnType<typeof observeRatingPost>>,
-  confirmation: Sample,
-  first: PaymentRow | undefined,
-  second: PaymentRow | undefined,
+  observation: { click: Sample; post: RatingPost; confirmation: Sample },
+  payments: { first: PaymentRow | undefined; second: PaymentRow | undefined },
   attachments: TestInfo["attachments"],
 ) {
+  const { click, post, confirmation } = observation;
+  const { first, second } = payments;
   if (
     click?.orderId !== orderId ||
     !["付款完成", "正在確認付款狀態"].includes(click.text)
@@ -147,10 +152,7 @@ export function verifyRatingEvidence(
     String(first.amount_minor) !== String(second.amount_minor)
   )
     throw new Error("UC11: inconsistent payment or rating readback");
-  for (const name of [
-    "B-before-rating-click-pax",
-    "B-captured-low-rating-case-pax",
-  ]) {
+  function original(name: string) {
     const frames = attachments.filter((item) => item.name === name);
     if (
       frames.length !== 1 ||
@@ -158,5 +160,9 @@ export function verifyRatingEvidence(
       !frames[0].body?.length
     )
       throw new Error(`UC11: missing or ambiguous ${name}`);
+    return frames[0].body;
   }
+  const before = original("B-before-rating-click-pax");
+  const after = original("B-captured-low-rating-case-pax");
+  if (before.equals(after)) throw new Error("UC11: identical rating frames");
 }

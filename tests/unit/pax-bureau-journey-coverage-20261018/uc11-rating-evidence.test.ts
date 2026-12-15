@@ -1,0 +1,156 @@
+import { EventEmitter } from "node:events";
+import type { Page } from "@playwright/test";
+import { describe, expect, it } from "vitest";
+import {
+  observeRatingPost,
+  verifyRatingEvidence,
+} from "../../e2e/pax-bureau-acceptance/uc11-rating-evidence";
+
+const orderId = "d9c8050d-bfac-49c5-b718-3bf3c066d312";
+const other = "0b6f3c2e-6a51-4d0e-9b55-4a8f2f3c9d10";
+const origin = "https://passenger.example";
+const path = `/api/passenger-app/rides/${orderId}/ratings`;
+
+// Only the Playwright event boundary is simulated. No header or body accessors.
+function observe() {
+  const page = Object.assign(new EventEmitter(), {
+    url: () => `${origin}/rides/${orderId}`,
+  });
+  const stop = observeRatingPost(page as unknown as Page, orderId);
+  function send(url = origin + path, method = "POST") {
+    const request = { method: () => method, url: () => url };
+    page.emit("request", request);
+    return (status: number) =>
+      page.emit("response", { request: () => request, status: () => status });
+  }
+  return { page, send, stop };
+}
+
+describe("UC11 rating transport", () => {
+  it("pairs the exact request with its own result and detaches", () => {
+    const { page, send, stop } = observe();
+    const earlier = send(origin + path.replace(orderId, other));
+    const rating = send();
+    send("https://another.example" + path)(201);
+    send(origin + path, "GET")(201);
+    send(origin + path + "?unrelated")(201);
+    rating(409);
+    earlier(201);
+    expect(stop()).toEqual({ method: "POST", path, count: 1, status: 409 });
+    expect(page.eventNames()).toEqual([]);
+  });
+
+  it("does not count a response from before the observation or a different request", () => {
+    const { send, stop, page } = observe();
+    page.emit("response", { request: () => ({}), status: () => 201 });
+    send();
+    send(origin + path.replace(orderId, other))(201);
+    expect(stop()).toMatchObject({ count: 1, status: null });
+  });
+});
+
+// Stand-ins for the two attachment buffers and the API / PG projections.
+// These tests exercise evidence rejection, not image contents or DB behavior.
+const frames = [
+  "B-before-rating-click-pax",
+  "B-captured-low-rating-case-pax",
+].map((name) => ({ name, contentType: "image/png", body: Buffer.from(name) }));
+const first = {
+  order_id: orderId,
+  payment_id: `pax-payment:${orderId}`,
+  amount_minor: "8500",
+  payment_status: "failed",
+  attempt_count: 1,
+};
+const second = {
+  ...first,
+  amount_minor: 8500,
+  payment_status: "captured",
+  attempt_count: 2,
+  score: 1,
+};
+const paid = { orderId, text: "付款完成" };
+function evidence() {
+  const { send, stop } = observe();
+  send()(201);
+  return { click: paid, confirmation: paid, post: stop() };
+}
+
+describe("UC11 same-order evidence", () => {
+  const payments = { first, second };
+  it.each(["付款完成", "正在確認付款狀態"])(
+    "allows %s followed by confirmation",
+    (text) => {
+      verifyRatingEvidence(
+        orderId,
+        { ...evidence(), click: { orderId, text } },
+        payments,
+        frames,
+      );
+    },
+  );
+
+  it.each([
+    { click: null },
+    { click: { orderId, text: "扣款失敗" } },
+    { click: { orderId: other, text: "付款完成" } },
+    { confirmation: null },
+    { confirmation: { orderId, text: "正在確認付款狀態" } },
+    { confirmation: { orderId, text: "扣款失敗" } },
+  ])("rejects a missing, stale or mismatched phase %j", (change) => {
+    expect(() =>
+      verifyRatingEvidence(
+        orderId,
+        { ...evidence(), ...change },
+        payments,
+        frames,
+      ),
+    ).toThrow("UC11");
+  });
+
+  it.each([[], [409], [201, 201]])(
+    "rejects an invalid POST sequence %#",
+    (...statuses) => {
+      const { send, stop } = observe();
+      for (const status of statuses) send()(status);
+      expect(() =>
+        verifyRatingEvidence(
+          orderId,
+          { click: paid, confirmation: paid, post: stop() },
+          payments,
+          frames,
+        ),
+      ).toThrow("POST");
+    },
+  );
+
+  it.each([
+    { order_id: other },
+    { payment_id: `pax-payment:${other}` },
+    { attempt_count: 3 },
+    { amount_minor: 10500 },
+    { payment_status: "failed" },
+    { score: 2 },
+  ])("rejects a mismatched payment or score %j", (change) => {
+    expect(() =>
+      verifyRatingEvidence(
+        orderId,
+        evidence(),
+        { first, second: { ...second, ...change } },
+        frames,
+      ),
+    ).toThrow("readback");
+  });
+
+  it("requires both original frames and rejects reusing the confirmation picture", () => {
+    for (const images of [
+      frames.slice(1),
+      frames.slice(0, 1),
+      frames.map((frame) => ({ ...frame, body: frames[1]!.body })),
+    ]) {
+      expect(() =>
+        verifyRatingEvidence(orderId, evidence(), payments, images),
+      ).toThrow("UC11");
+    }
+  });
+});
