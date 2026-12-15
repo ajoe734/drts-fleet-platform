@@ -462,3 +462,43 @@ bash "$PREV/cmd50.sh"
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `voice_w7_provider_session_recovery_20261212_offline_regression` | 程式版 37 檔 1261 過、零失敗、零略過，退出 0。專項 458、回讀 10。`verify.py` 逐案比對前版 1169 例，新增 R 21、S 24、T 22、U 25，無移除。見 `combined.{log,json}`、`verified.log`、`fixed-tsc.log`。最終候選的兩輪探針、專項、整體、型別、格式、lint、diff、trailers、merge-tree 與版本核對見 `candidate*.log` 及 handoff。 | 原有轉接測試替身仍會發出缺 `findLatestDialogueSnapshot` 的警告。未開 listener、產品服務、Docker、瀏覽器或資料庫，未連真 provider、撥號、部署或計費。F4 留給 VCS-INTEGRATION-001。 |
 | `same_sha_review_ci_dev_merge`                                   | PR #3968 交 Codex2 做同 SHA 獨立審查。本輪開始時原 PR head 符合退回版，`statusCheckRollup` 為空。見 `before-pr.json`。                                                                                                                                                                                                     | 新候選的獨審、受保護 CI 與 dev 合併待 GitHub bus 收錄。                                                                                                                           |
+
+## PR #3968 首次綁定、提案換版、撤回等候與既有行程
+
+Codex2 退回 `7902d2ff21f51773abe6d7b9e256f02867d98630`，generation `2a790110e57c43b6ae409f423c288bdc`。依 [VA-R06](../../fixtures/voice-customer-service/cases-86.json) 與[對話和工具契約 §2、§4、§5、§8、§9.1–9.2](../../../docs/02-architecture/target-voice-dialogue-and-tool-contracts.md) 調整。以下 V、W、X、Y 依序對應退修 1 至 4。程式與固定測試版為 `4933b90ccfc1d41b7eddd5059f6319b372fb5831`，只追加本文後的候選 SHA 見 `candidate.sha`、`results.log` 和交接記錄。
+
+| 情境                                      | 權威資料與修正                                                                                                                                                                                                                          | 同一批固定案例在退回版與修正後的結果                                                                                                                                                                                                   |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V，已核發的 collecting 工作首次綁定時斷線 | `VoiceDomainToolPorts.readPreparation` 僅允許同一中斷事件填入無操作、無提案的工作。核對唯一未受理 intent、V0147 唯一首版提案、種類及授權。`NativeProviderRecovery.restore` 核對目標，等 V0106 快照寫入成功才恢復。                      | 12 敗、22 過 → 34 過。六種準備工具各驗第一及第二代，延遲與正常回應對照。原例 `op_book_57ce8222b9d3` 現在寫入第二份快照，不重送。另驗異種、異操作、錯目的地、舊提案、失權、已受理、待對帳與一般查詢。見 `v-before.log`、`v-after.log`。 |
+| W，首代修改同工作，再恢復重驗或進入排隊   | `savePreparedProposal` 對既有操作走與 present/respond 共用的通話鎖。在鎖內核對工作、動作、兩種收據、唯一最新版本與確認。`authorizedPreparation` 共用原工具的目標及權限檢查。換版撤銷舊提案與播放或等候回答的 slot，同事件重播保留期限。 | 16 敗、14 過 → 30 過。建單、改單、取消、退款、建案、補件及回撥按序為失效 v1、失效 v2、prepared v3。舊提案直接呼叫 API 得 `PROPOSAL_EXPIRED`。進排隊前改過時段也可再改，保留排隊。見 `wx-before.log`、`w-after.log`。                   |
+| X，排隊期間改期，取消排隊回 active 後再改 | 等候預覽不寫 active 快照。`proposalVersions` 讀取原操作的實際版本，`isCancelledWaitPreview` 比對已撤銷的原提案、時段以外的條件、租約與 V0086／V0136／V0147 同通話已取消的排隊列。排隊列上鎖中、有人接手或已取代均不能套用。             | 9 敗、8 過 → 17 過。走正式 `cancel_handoff`，有無再斷線均由 evening v2 換為 morning v3。直接回讀 v2 遭拒，播放 slot 失效，原 task 和 operation 不變，排隊仍 cancelled。未提交回撥。見 `x-before.log`、`x-after.log`。                  |
+| Y，只從快照得知已成功建單，另提新行程     | `NativeTasks.rejection` 僅在省略參照、缺原行程目標且已對帳成功操作與訂單號時交 API 判斷。`savePreparedProposal` 仍在鎖內使用 `consumedProposal`、`distinctTrip`。模型只取得收據，無須傳回已完成行程的內容。                             | 4 敗、14 過 → 18 過。改上下車地點、即時改預約或改時刻可另行準備。同趟、人數調整、等價時區寫法、未核發參照及缺少可信提案或收據均不能另開，另一已核發工作可用。原訂單只有一次 command receipt。見 `y-baseline.log`、`y-after.log`。      |
+
+### 取證與重跑
+
+主工作區 `.local/voice-w7-provider-recovery-20261212/rework-7902d2ff21/` 保存增量。`commands.log` 列啟動時版本及命令，`results.log` 列結束時版本與退出碼。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3、ESLint 9.39.4、Prettier 3.8.2。沿用既有 pnpm zod 4.6.7 與記憶體內依賴宣告。
+
+- 審查原命令來自主工作區 `.orchestrator/logs/20261215T182520776968Z-codex-codex2-d642ba.log` 第 75 行。退回版 `probe.sh` 為 14 敗、24 過、458 未選，退出 1。新版 `review.sh` 沿用全部 38 例，移除與固定測試重複的 import 及測試輔助函式注入，38 過、557 未選，退出 0。見 `before.log`、`probe-fixed.log`。首次綁定、首代換版、撤回後改期、快照行程分別修復 2、8、2、2 個原失敗案例。
+- `old.mjs` 在記憶體以 git show 換入退回版的 `voice-domain-tool-ports.ts` 和 `native-provider-recovery.ts`。同一批 99 例在退回版為 41 敗、58 過，退出 1，見 `old-final.log`。表內舊版數字均取自該次對照。X 在 W 先排除矛盾版本後仍有 4 敗，見 `x-before.log`。所有篩選未選案例都另跑完整回歸。
+- `y-before.log` 中兩例預約測資超過正式 30 天期限，改成隔天後重測，未計入重現。`first-tsc.log` 與 `first-app-types.log` 的 TS2379 已改為有交易才傳入 executor。`revised-static.log` 的未使用變數已移除。初跑整體回歸期間有上述型別修正，交接以同 SHA 重跑的 `candidate*` 結果為準。
+- 使用行程內 Wire 關閉觸發正式 route、OpenAI adapter、VoiceApiClient、VoiceToolGatewayService、領域與確認服務。HTTP、PBX、傳輸、SQL IO、身分資料、OTP、語音與播放證據、資格、訂單及派送採既有替身。建單由正式確認、資源綁定與 repository 收據映射產生，再以 `VoiceDialogueState.recordOperationReceipt` 存入快照。沒有主動呼叫 reconnect。
+
+```bash
+base=/home/lupin/workspace/drts-fleet-platform/.local/voice-w7-provider-recovery-20261212
+export E="$base/rework-7902d2ff21" PREV="$base/rework-6c90cb1405" LAST="$base/rework-2c75347c64"
+dir=tests/unit/voice-w7-provider-recovery-20261212
+bash "$E/old.sh"   # 預期退出 1
+bash "$E/review.sh"
+bash "$LAST/review.sh"
+bash "$PREV/cmd79.sh"
+TAG=focused-replay FILTER='VA-R06 [VWXY] ' bash "$PREV/suite.sh" "$dir"
+TAG=all-replay bash "$PREV/suite.sh" $(cat "$base/rework-2aa4341170"/candidate-{combined,related}.txt)
+timeout 40s python3 -B "$E/verify.py" all-replay
+bash "$PREV/cmd55.sh"
+bash "$PREV/cmd50.sh"
+```
+
+| 驗收項                                                           | 離線證據                                                                                                                                                                                                                                                                            | 尚待驗證                                                                                                                                                                      |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `voice_w7_provider_session_recovery_20261212_offline_regression` | 初跑 37 檔 1360 過、0 敗、0 略過，退出 0。逐案保留前版 1261 例，含本輪新增後專項 557 與回讀 10。見 `first-combined.json`、`first-verified.log`。候選的原探針、前兩輪探針、專項、整體、型別、格式、lint、diff、trailers 與合併檢查見 `candidate*.log`、`candidate.json` 與交接記錄。 | 舊轉接替身仍有缺快照方法的警告。未驗 PostgreSQL 交易、鎖與回滾。未開 listener、服務、Docker、資料庫或瀏覽器，未連真 provider、撥號、部署或計費。F4 留給 VCS-INTEGRATION-001。 |
+| `same_sha_review_ci_dev_merge`                                   | 退回版 PR #3968 仍開啟，檢查列表為空，見 `before-pr.json`。推送後以 `remote-head.txt` 及 `confirmed-pr.json` 核對候選。                                                                                                                                                             | 同 SHA 的 Codex2 獨審、受保護 CI 與 dev 合併由既有流程追蹤。                                                                                                                  |
