@@ -1798,6 +1798,333 @@ describe("DRV-ONB-012-DEV: a missing replay_of_binding_ref is incomplete, never 
   });
 });
 
+// DRV-ONB-012-DEV finding #6 (Codex re-review, 2026-12-15): when a
+// replay_rejection case's invitation has no sibling bind at all yet (so the
+// cross-case replay check in evaluateCases never even reaches the point of
+// comparing against an "original"), a non-null replay_of_binding_ref that
+// names a wrong invitation entirely (or that merely satisfies
+// isCompositeRefShape without matching this invitation's own prefix/suffix
+// shape) was silently downgraded to just MISSING_ORIGINAL_BINDING_FOR_REPLAY
+// - present but never inspected - instead of being proven wrong on its own
+// terms. inv-004 here only ever has existingSessionNotReplaced's case (no
+// android/iOS cold-start bind), matching that gap exactly.
+describe("DRV-ONB-012-DEV: a replay's own invitation index is independently checked even when no original bind exists for it (finding #6)", () => {
+  function buildBundleWithWrongOriginalReplay(
+    replayOfBindingRef: unknown,
+    order: "append" | "prepend",
+  ) {
+    const bundle = buildValidBundle();
+    const extra = replayRejection("inv-004", {
+      case_id: "replay-inv-004-wrong-original",
+    });
+    (extra as any).binding_outcome.replay_of_binding_ref = replayOfBindingRef;
+    if (order === "append") {
+      bundle.cases.push(extra as any);
+    } else {
+      bundle.cases.unshift(extra as any);
+    }
+    return bundle;
+  }
+
+  function assertFlaggedAsInvitationMismatch(
+    replayOfBindingRef: unknown,
+    order: "append" | "prepend",
+  ) {
+    const bundle = buildBundleWithWrongOriginalReplay(
+      replayOfBindingRef,
+      order,
+    );
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-004-wrong-original",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_INVITATION_MISMATCH",
+    );
+    expect(caseReport?.missing).not.toContain(
+      "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
+    );
+    expect(caseReport?.status).toBe("contradictory");
+    expect(result.ok).toBe(false);
+  }
+
+  it("flags it when replay_of_binding_ref copies a different invitation's own binding_ref verbatim (appended last)", () => {
+    assertFlaggedAsInvitationMismatch(bindingRef("inv-001"), "append");
+  });
+
+  it("flags it when replay_of_binding_ref copies a different invitation's own binding_ref verbatim (prepended first)", () => {
+    assertFlaggedAsInvitationMismatch(bindingRef("inv-001"), "prepend");
+  });
+
+  it("flags it when replay_of_binding_ref is a 43-character run that matches no invitation's prefix at all (appended last)", () => {
+    assertFlaggedAsInvitationMismatch("A".repeat(43), "append");
+  });
+
+  it("flags it when replay_of_binding_ref is a 43-character run that matches no invitation's prefix at all (prepended first)", () => {
+    assertFlaggedAsInvitationMismatch("A".repeat(43), "prepend");
+  });
+
+  it("flags it when replay_of_binding_ref has the correct own-invitation prefix but an oversized (43-character) suffix (appended last)", () => {
+    assertFlaggedAsInvitationMismatch(
+      `inv-004__bind__${"A".repeat(43)}`,
+      "append",
+    );
+  });
+
+  it("flags it when replay_of_binding_ref has the correct own-invitation prefix but an oversized (43-character) suffix (prepended first)", () => {
+    assertFlaggedAsInvitationMismatch(
+      `inv-004__bind__${"A".repeat(43)}`,
+      "prepend",
+    );
+  });
+
+  it("still only reports missing (not contradictory) evidence when replay_of_binding_ref correctly names this case's own invitation but no original bind exists yet", () => {
+    const bundle = buildBundleWithWrongOriginalReplay(
+      bindingRef("inv-004"),
+      "append",
+    );
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-004-wrong-original",
+    );
+    expect(caseReport?.missing).toContain(
+      "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_INVITATION_MISMATCH",
+    );
+    expect(caseReport?.status).toBe("incomplete");
+    // An extra case that is merely incomplete (not contradictory) and does
+    // not erase any required scenario's own coverage must not sink the
+    // whole bundle - only a genuinely wrong (contradictory) reference does.
+    expect(result.ok).toBe(true);
+  });
+
+  it("accepts a correctly-shaped composite ref whose total length happens to equal a 43-character activation token's, without over-rejecting it", () => {
+    // prefix "inv-004__bind__" is 15 characters; a 28-character suffix
+    // brings the whole ref to exactly 43 characters - the same length as
+    // ACTIVATION_TOKEN_PATTERN - while still correctly naming this case's
+    // own invitation and staying within isCaseIdentifier's 42-character
+    // suffix cap.
+    const exactLengthRef = `inv-004__bind__${"x".repeat(28)}`;
+    expect(exactLengthRef.length).toBe(43);
+    const bundle = buildBundleWithWrongOriginalReplay(exactLengthRef, "append");
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-004-wrong-original",
+    );
+    expect(caseReport?.missing).toContain(
+      "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_INVITATION_MISMATCH",
+    );
+    expect(caseReport?.status).toBe("incomplete");
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects end-to-end through the CLI, without echoing the synthetic replay_of_binding_ref value", () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-finding-6-cli-"),
+    );
+    try {
+      const wrongRef = bindingRef("inv-001");
+      const bundle = buildBundleWithWrongOriginalReplay(wrongRef, "append");
+      const evidencePath = path.join(tempDir, "evidence.json");
+      fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+      const directResult = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        expectedRepo: REAL_REPO,
+      });
+      expect(directResult.ok).toBe(false);
+
+      let threw = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            SCRIPT_PATH,
+            "--evidence",
+            evidencePath,
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--expected-repo",
+            REAL_REPO,
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      } catch (err: any) {
+        threw = true;
+        expect(err.status).toBe(1);
+        expect(err.stdout).not.toContain(wrongRef);
+        expect(err.stderr).not.toContain(wrongRef);
+      }
+      expect(threw).toBe(true);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// DRV-ONB-012-DEV finding #7 (Codex re-review, 2026-12-15): the same
+// invitation+channel's provider-reported outcome is a single outbox row
+// (driver-onboarding-outbox.repository.ts); two cases attempting the same
+// (invitation_ref, channel) must never disagree on which settled outcome it
+// reached, even when the fabricated case reuses the original's own
+// receipt_ref verbatim (or leaves it null) - the only prior cross-case
+// check (DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL) only ever fires on a
+// *differing* receipt_ref, so it missed this entirely.
+describe("DRV-ONB-012-DEV: the same invitation+channel's provider-reported outcome cannot disagree across cases (finding #7)", () => {
+  function buildBundleWithConflictingSmsOutcome(
+    receiptRefOverride: string | null | undefined,
+  ) {
+    const bundle = buildValidBundle();
+    const extra = existingSessionNotReplaced("inv-001");
+    (extra as any).case_id = "existing-inv-001-skip-conflict";
+    (extra as any).channel_used = "email";
+    (extra as any).channels.sms.provider_status = "skipped";
+    (extra as any).channels.sms.actual_receipt = false;
+    if (receiptRefOverride !== undefined) {
+      (extra as any).channels.sms.receipt_ref = receiptRefOverride;
+    }
+    bundle.cases.push(extra as any);
+    return bundle;
+  }
+
+  function assertSmsOutcomeConflictDetected(
+    receiptRefOverride: string | null | undefined,
+  ) {
+    const bundle = buildBundleWithConflictingSmsOutcome(receiptRefOverride);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const flagged = new Set(
+      result.report?.cases
+        .filter((c: any) =>
+          c.contradictions.includes(
+            "PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL:sms",
+          ),
+        )
+        .map((c: any) => c.case_id),
+    );
+    // The original first bind, its legitimate cross-channel replay, and the
+    // newly-added conflicting case all share invitation_ref "inv-001" and
+    // must all three be invalidated - not just the one newly-added case.
+    expect(flagged).toEqual(
+      new Set([
+        "android-inv-001",
+        "replay-inv-001",
+        "existing-inv-001-skip-conflict",
+      ]),
+    );
+    for (const caseId of ["android-inv-001", "replay-inv-001"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(caseReport?.status).not.toBe("verified");
+    }
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+  }
+
+  it("detects the conflict when the fabricated case reuses the original's own sms receipt_ref verbatim", () => {
+    assertSmsOutcomeConflictDetected(undefined);
+  });
+
+  it("detects the conflict even when the fabricated case's sms receipt_ref is left null", () => {
+    assertSmsOutcomeConflictDetected(null);
+  });
+
+  it("does not let an independent invitation's own legitimately skipped channel affect unrelated cases", () => {
+    const bundle = buildValidBundle();
+    const skippedElsewhere = existingSessionNotReplaced("inv-005");
+    (skippedElsewhere as any).case_id = "existing-inv-005-independent-skip";
+    (skippedElsewhere as any).channel_used = "email";
+    (skippedElsewhere as any).channels.sms.provider_status = "skipped";
+    (skippedElsewhere as any).channels.sms.actual_receipt = false;
+    bundle.cases.push(skippedElsewhere as any);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.some((reason: string) =>
+          reason.startsWith(
+            "PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL",
+          ),
+        ),
+      ),
+    ).toBe(false);
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.status).toBe("verified");
+  });
+
+  it("does not treat a transitional/unknown provider_status as conflicting with an already-settled one for the same invitation+channel", () => {
+    const bundle = buildValidBundle();
+    const stillInFlight = existingSessionNotReplaced("inv-001");
+    (stillInFlight as any).case_id = "existing-inv-001-still-sending";
+    (stillInFlight as any).channel_used = "email";
+    (stillInFlight as any).channels.sms.provider_status = "sending";
+    (stillInFlight as any).channels.sms.actual_receipt = null;
+    bundle.cases.push(stillInFlight as any);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.some((reason: string) =>
+          reason.startsWith(
+            "PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL",
+          ),
+        ),
+      ),
+    ).toBe(false);
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.status).toBe("verified");
+  });
+
+  it("rejects end-to-end through the CLI", () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-finding-7-cli-"),
+    );
+    try {
+      const bundle = buildBundleWithConflictingSmsOutcome(undefined);
+      const evidencePath = path.join(tempDir, "evidence.json");
+      fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+      const directResult = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        expectedRepo: REAL_REPO,
+      });
+      expect(directResult.ok).toBe(false);
+
+      let threw = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            SCRIPT_PATH,
+            "--evidence",
+            evidencePath,
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--expected-repo",
+            REAL_REPO,
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      } catch (err: any) {
+        threw = true;
+        expect(err.status).toBe(1);
+      }
+      expect(threw).toBe(true);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("DRV-ONB-012-DEV: real-device scenario fields cannot be swapped or dropped", () => {
   it("flags a background-return case whose channel_used does not match the scenario's channel", () => {
     const bundle = buildValidBundle();

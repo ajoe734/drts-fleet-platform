@@ -660,6 +660,21 @@ const NON_DELIVERY_PROVIDER_STATUSES = new Set(
   PROVIDER_STATUSES.filter((status) => !VENDOR_HANDOFF_STATUSES.has(status)),
 );
 
+// Statuses a single outbox row settles into and never leaves again
+// (driver-onboarding-outbox.repository.ts: claimDue() only ever revisits a
+// row whose status is still "queued" or "sending" - every other status is a
+// terminal read of that row that will never later flip to a different one;
+// a row enqueued "skipped" is never claimed again and can never become
+// "delivered", nor the reverse). "uncertain" is deliberately excluded here
+// too - it means the actual outcome is genuinely unknown (a lost provider
+// acknowledgement, see claimDue()'s own comment), not a second settled
+// outcome to compare against another case's (DRV-ONB-012-DEV finding #7).
+const INDETERMINATE_PROVIDER_STATUSES = new Set([
+  "queued",
+  "sending",
+  "uncertain",
+]);
+
 /**
  * Validates a single channel's own evidence (masking consistency and
  * actual-receipt exclusions/contradictions). Applied to *both* sms and
@@ -989,8 +1004,9 @@ function deriveStatus({ exclusions, contradictions, missing }) {
  * passes, in an order that matters. Every pass that can invalidate a
  * sibling case's own bound/verified status (duplicate first-use
  * consumption, same-invitation-channel receipt divergence, a complete
- * receipt_ref/binding_ref value claimed under more than one invitation, and
- * duplicate-receipt taint) runs *before* the replay-rejection cross-check,
+ * receipt_ref/binding_ref value claimed under more than one invitation,
+ * duplicate-receipt taint, and a same-invitation-channel provider-status
+ * final-outcome conflict) runs *before* the replay-rejection cross-check,
  * so a replay can never be pointed at an "original" bind that one of those
  * earlier passes is about to invalidate. Running the replay check earlier
  * let it read a sibling as still "verified" the instant before a later pass
@@ -1009,6 +1025,7 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
         scenario: null,
         status: "invalid",
         channelReceipts: { sms: null, email: null },
+        channelProviderStatuses: { sms: null, email: null },
         exclusions: [],
         contradictions: [],
         missing: [],
@@ -1040,6 +1057,17 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
           : null,
         email: entry.channels.email.attempted
           ? entry.channels.email.receipt_ref
+          : null,
+      },
+      // Only an attempted channel's provider_status is a real read of its
+      // outbox row's settled outcome; an unattempted channel's status (if
+      // any) describes nothing to cross-check against a sibling's.
+      channelProviderStatuses: {
+        sms: entry.channels.sms.attempted
+          ? entry.channels.sms.provider_status
+          : null,
+        email: entry.channels.email.attempted
+          ? entry.channels.email.provider_status
           : null,
       },
       exclusions: own.exclusions,
@@ -1165,14 +1193,54 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     }
   }
 
-  // Cross-case pass 5 (must run after passes 1-4 above): replay_rejection
+  // Cross-case pass 5 (must run before pass 6's replay cross-check below,
+  // for the same reason as passes 1-4 above: a sibling this pass invalidates
+  // must never still read back as "verified" by the time pass 6 looks for
+  // an "original" bind): the same invitation+channel's provider-read
+  // outcome is a single outbox row (driver-onboarding-outbox.repository.ts's
+  // fleet.driver_onboarding_deliveries, one row per (submission, channel));
+  // once that row's status leaves queued/sending it never reverts (a row
+  // enqueued "skipped" is never claimed again by claimDue() and can never
+  // later become "delivered", nor the reverse - driver-onboarding-delivery.
+  // service.ts's deliver()/finish()). Two cases attempting the same
+  // (invitation_ref, channel) can therefore never legitimately disagree on
+  // which settled outcome it reached. Pass 2 above only ever catches a
+  // *differing* receipt_ref; it never fires when the fabricated case reuses
+  // the original's own receipt_ref verbatim (or leaves it null), which is
+  // exactly how this went undetected (DRV-ONB-012-DEV finding #7).
+  // Transitional (queued/sending) and genuinely-unknown (uncertain) statuses
+  // are excluded, not blanket-compared, since neither is yet a second
+  // settled outcome to conflict with anything.
+  const settledProviderStatusKeys = new Map();
+  for (const item of evaluated) {
+    for (const name of CHANNEL_NAMES) {
+      const status = item.channelProviderStatuses[name];
+      if (status === null || INDETERMINATE_PROVIDER_STATUSES.has(status))
+        continue;
+      const key = `${item.invitation_ref}::${name}`;
+      if (!settledProviderStatusKeys.has(key))
+        settledProviderStatusKeys.set(key, []);
+      settledProviderStatusKeys.get(key).push({ item, name, status });
+    }
+  }
+  for (const group of settledProviderStatusKeys.values()) {
+    const distinctStatuses = new Set(group.map((entry) => entry.status));
+    if (distinctStatuses.size <= 1) continue;
+    for (const { item, name } of group) {
+      item.contradictions.push(
+        `PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL:${name}`,
+      );
+    }
+  }
+
+  // Cross-case pass 6 (must run after passes 1-5 above): replay_rejection
   // must reference a sibling case (same invitation_ref, different case_id)
   // that itself verified a completed bind - checked only after every
   // contradiction that could invalidate that sibling's own bound/verified
   // status is already attached (duplicate consumption, cross-invitation
-  // receipt/binding reuse, duplicate-receipt taint), so a sibling that any
-  // of those passes just invalidated can never still read back as
-  // "verified" here (DRV-ONB-012-DEV finding #3).
+  // receipt/binding reuse, duplicate-receipt taint, provider-status
+  // conflict), so a sibling that any of those passes just invalidated can
+  // never still read back as "verified" here (DRV-ONB-012-DEV finding #3).
   for (const item of evaluated) {
     if (item.scenario !== "replay_rejection") continue;
     const original = evaluated.find(
@@ -1183,7 +1251,28 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
         deriveStatus(other) === "verified",
     );
     if (!original) {
-      item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
+      // Even with no verified sibling bind for this invitation, a non-null
+      // replay_of_binding_ref is still independently checkable against this
+      // case's OWN invitation_ref/"bind" shape via matchesCaseRef - the same
+      // structural check receipt_ref gets per-channel regardless of whether
+      // a sibling exists. A ref naming a different invitation entirely (e.g.
+      // one copied verbatim from a sibling case for another invitation), or
+      // one that merely satisfies isCompositeRefShape without actually
+      // matching this invitation's own prefix/suffix shape, is proven wrong
+      // without ever needing to find the sibling - it must never be
+      // silently downgraded to just "missing" (DRV-ONB-012-DEV finding #6).
+      // Only a null or structurally-correct-but-unprovable ref is genuinely
+      // missing evidence.
+      if (
+        item.replayOfBindingRef !== null &&
+        !matchesCaseRef(item.replayOfBindingRef, item.invitation_ref, "bind")
+      ) {
+        item.contradictions.push(
+          "REPLAY_ORIGINAL_BINDING_REF_INVITATION_MISMATCH",
+        );
+      } else {
+        item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
+      }
     } else if (item.replayOfBindingRef === null) {
       // Already flagged as missing by evaluateCaseOwnFields
       // (REPLAY_ORIGINAL_BINDING_REF_MISSING) - a missing reference is not,

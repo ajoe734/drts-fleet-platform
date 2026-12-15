@@ -34,7 +34,9 @@ export interface BindingOutcome {
   // Required (non-null) exactly when bound is true.
   binding_ref: string | null;
   // Only meaningful on a replay_rejection case: must equal the sibling
-  // original bind's own binding_ref. Null on every other scenario.
+  // original bind's own binding_ref, and must itself structurally name
+  // *this* case's own invitation_ref (checked independently of whether that
+  // sibling exists). Null on every other scenario.
   replay_of_binding_ref: string | null;
 }
 
