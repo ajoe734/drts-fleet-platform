@@ -2,6 +2,7 @@ import type {
   BookingQualification,
   BookingRequirements,
   VehicleEligibilityMatrixRecord,
+  VehicleLicenseType,
 } from "@drts/contracts";
 import type { ServiceProductService } from "../service-product/service-product.service";
 import type { VoiceQueryExecutor } from "./voice-booking.repository";
@@ -54,7 +55,7 @@ export async function readCapacity(
 }
 
 type Trip = Pick<BookingQualification, "serviceProductCode" | "requestedAt">;
-type CapacityRequest = {
+export type CapacityRequest = {
   bookingRequirements: BookingRequirements;
   bookingQualification: Trip;
 };
@@ -76,31 +77,39 @@ function revisionAt(rows: VehicleEligibilityMatrixRecord[], at: number) {
   return selected;
 }
 
-// Feasibility by license class, not a reservation of a particular car.
-// The same class must be available now and at pickup. Future capacity
-// cannot be used early, nor can today's limits override a scheduled change.
-export function hasBookingCapacity(
-  snapshot: Awaited<ReturnType<typeof readCapacity>>,
+// Return the exact revisions used at preparation and at pickup. Only a
+// fresh booking may choose among all licenses. An in-place change keeps the
+// existing vehicle, so both revisions must be for its registered license.
+export function capacityForLicense(
+  snapshot: NonNullable<Awaited<ReturnType<typeof readCapacity>>>,
   { bookingQualification: trip, bookingRequirements }: CapacityRequest,
+  license: VehicleLicenseType,
 ) {
   const code = trip.serviceProductCode;
-  if (!snapshot) return false;
-  const { vehicles, matrix } = snapshot;
-  const product = vehicles.getRuntimeServiceProductDefinition(code);
-  if (!product?.active) return false;
+  const product = snapshot.vehicles.getRuntimeServiceProductDefinition(code);
+  if (!product?.active || !product.allowedLicenseTypes.includes(license)) return null;
   const now = Date.now();
   const pickup = Math.max(now, Date.parse(trip.requestedAt));
-  return product.allowedLicenseTypes.some((license) => {
-    const rows = matrix.filter((row) => row.licenseType === license);
-    return [now, pickup].every((at) => {
-      const row = revisionAt(rows, at);
-      return (
-        !!row &&
-        row.supportedProducts.includes(code) &&
-        (!product.meterRequired || row.taxiMeterRequired) &&
-        (!product.fixedFareAllowed || row.fixedFareAllowed) &&
-        bookingRequirementFailures(bookingRequirements, row).length === 0
-      );
-    });
-  });
+  const rows = snapshot.matrix.filter((row) => row.licenseType === license);
+  const revisions = [revisionAt(rows, now), revisionAt(rows, pickup)];
+  return revisions.every((row) =>
+    !!row &&
+    row.supportedProducts.includes(code) &&
+    (!product.meterRequired || row.taxiMeterRequired) &&
+    (!product.fixedFareAllowed || row.fixedFareAllowed) &&
+    bookingRequirementFailures(bookingRequirements, row).length === 0
+  ) ? revisions : null;
+}
+
+export function hasBookingCapacity(
+  snapshot: Awaited<ReturnType<typeof readCapacity>>,
+  request: CapacityRequest,
+) {
+  if (!snapshot) return false;
+  const product = snapshot.vehicles.getRuntimeServiceProductDefinition(
+    request.bookingQualification.serviceProductCode,
+  );
+  return !!product?.allowedLicenseTypes.some((license) =>
+    capacityForLicense(snapshot, request, license),
+  );
 }

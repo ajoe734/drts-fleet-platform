@@ -10,10 +10,14 @@ import {
   voiceAbsoluteTimeSchema,
 } from "@drts/contracts";
 import {
+  capacityForLicense,
   hasBookingCapacity,
+  lockRebookProducts,
+  type CapacityRequest,
   readCapacity,
   type CapacitySources,
 } from "./voice-rebook-capacity";
+import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
 import type { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { normalizePhoneForOwnershipMatch } from "../owned-mobility/owned-mobility.repository";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
@@ -53,33 +57,37 @@ export function changesVehicleNeeds(changes: Changes) {
   );
 }
 
-export async function requiresReplacement(
+export function isDispatched(order: OwnedOrderRecord) {
+  return order.status === "assigned" || order.status === "driver_accepted";
+}
+
+export async function assessChange(
   order: OwnedOrderRecord,
   changes: Changes,
-  sources: CapacitySources,
-) {
+  sources: CapacitySources & { ownedMobilityRepository?: OwnedMobilityRepository },
+  repo: VoiceBookingRepository,
+): Promise<{kind: "replace" | "handoff"} | {kind:"edit"; dispatchHash?: string}> {
   const base = order.bookingRequirements;
   const changingNeeds = changesVehicleNeeds(changes);
-  if (!changingNeeds && !(changes.timing && order.bookingQualification))
-    return false;
-  if (!base || order.serviceBucket !== "standard_taxi") return true;
+  if (!isDispatched(order) && !changingNeeds && !(changes.timing && order.bookingQualification))
+    return {kind:"edit"};
+  if (!base || order.serviceBucket !== "standard_taxi") return {kind:"replace"};
   const luggageCount = changes.luggage_count ?? originalLuggageCount(order);
-  if (luggageCount === null) return true;
+  if (luggageCount === null) return {kind:"replace"};
   const code = changes.timing
     ? changes.timing.mode === "scheduled"
       ? "taxi_reservation"
       : "taxi_realtime"
     : (order.serviceProductCode ??
       order.bookingQualification?.serviceProductCode);
-  if (code !== "taxi_realtime" && code !== "taxi_reservation") return true;
+  if (code !== "taxi_realtime" && code !== "taxi_reservation") return {kind:"replace"};
   const requestedAt =
     code === "taxi_reservation"
       ? changes.timing?.mode === "scheduled"
         ? changes.timing.pickup_at
         : originalPickupTime(order).requested_at
       : new Date().toISOString();
-  if (!requestedAt) return true;
-  const capacity = await readCapacity(sources);
+  if (!requestedAt) return {kind:"replace"};
   const bookingRequirements = {
     ...base,
     passengerCount: changes.passenger_count ?? base.passengerCount,
@@ -88,45 +96,39 @@ export async function requiresReplacement(
     requiredCapabilities:
       changes.required_capabilities ?? base.requiredCapabilities,
   };
-  return (
-    !hasBookingCapacity(capacity, {
-      bookingQualification: { serviceProductCode: code, requestedAt },
-      bookingRequirements,
-    }) || exceedsDispatchedProduct(order, bookingRequirements, capacity)
-  );
-}
-
-// An in-place edit writes only the order. It cannot retire an active
-// assignment, driver task and reservation for an incompatible vehicle.
-export function exceedsDispatchedProduct(
-  order: OwnedOrderRecord,
-  bookingRequirements: BookingRequirements,
-  capacity: Awaited<ReturnType<typeof readCapacity>>,
-) {
-  const bookingQualification = order.bookingQualification;
-  return (
-    !!bookingQualification &&
-    (order.status === "assigned" || order.status === "driver_accepted") &&
-    !hasBookingCapacity(capacity, { bookingQualification, bookingRequirements })
-  );
+  const next: CapacityRequest = {
+    bookingQualification: { serviceProductCode: code, requestedAt },
+    bookingRequirements,
+  };
+  if (!isDispatched(order)) {
+    return hasBookingCapacity(await readCapacity(sources), next)
+      ? {kind:"edit"} : {kind:"replace"};
+  }
+  const decision = await repo.withTransaction(async (tx) => {
+    const state = await lockAssignedChange(order, code, sources, tx);
+    return state && assignedChangeHash(order, state, next);
+  }).catch(() => null);
+  if (decision) return {kind:"edit", dispatchHash: decision};
+  return {kind: changingNeeds ? "replace" : "handoff"};
 }
 
 type CancellationBundle = Awaited<
   ReturnType<OwnedMobilityRepository["loadOrderCancellationForUpdate"]>
 >;
 
-// The old vehicle must be tied to a real assignment for this trip and the
-// original product must actually support its baseline. A missing class,
-// unassigned taxi or timing-only edit is not evidence for cancelling it.
-export function replacementDispatchHash(
+// An assignment, task and dispatch job must still identify the same
+// vehicle and trip. A class that happens to fit elsewhere is irrelevant.
+function dispatchEvidence(
   original: OwnedOrderRecord,
   locked: CancellationBundle,
-  next: BookingRequirements,
   capacity: Awaited<ReturnType<typeof readCapacity>>,
 ) {
   const { assignment, task, dispatchJobs, assignmentVersion } = locked;
   const { bookingQualification, bookingRequirements } = original;
   if (
+    !capacity ||
+    !isDispatched(original) ||
+    originalConditions(locked.order) !== originalConditions(original) ||
     !bookingQualification ||
     !bookingRequirements ||
     original.runtimeProfileCode !== "ordinary_taxi" ||
@@ -154,19 +156,79 @@ export function replacementDispatchHash(
     computePayloadHash(assignment.bookingRequirements) !==
       computePayloadHash(bookingRequirements) ||
     computePayloadHash(task.bookingRequirements) !==
-      computePayloadHash(bookingRequirements) ||
-    !hasBookingCapacity(capacity, {
-      bookingQualification,
-      bookingRequirements,
-    }) ||
-    !exceedsDispatchedProduct(original, next, capacity)
-  )
-    return null;
+      computePayloadHash(bookingRequirements)
+  ) return null;
+  const vehicle = capacity.vehicles.resolveRuntimeVehicleCapability(assignment.vehicleId);
+  if (!vehicle || vehicle.vehicleId !== assignment.vehicleId ||
+    bookingRequirementFailures(bookingRequirements, vehicle).length) return null;
+  const baseline = capacityForLicense(capacity, {bookingQualification, bookingRequirements}, vehicle.licenseType);
+  if (!baseline) return null;
+  return {assignmentVersion, assignment, task, dispatchJobs, vehicle, baseline};
+}
+
+// A timing-only change cannot satisfy this condition. The same vehicle
+// must demonstrably fit the original load but not the requested one.
+export function replacementDispatchHash(
+  original: OwnedOrderRecord,
+  locked: CancellationBundle,
+  next: BookingRequirements,
+  capacity: Awaited<ReturnType<typeof readCapacity>>,
+) {
+  const proof = dispatchEvidence(original, locked, capacity);
+  if (!proof || !capacity || !original.bookingQualification ||
+    capacityForLicense(capacity, {
+      bookingQualification: original.bookingQualification,
+      bookingRequirements: next,
+    }, proof.vehicle.licenseType)) return null;
+  return computePayloadHash(proof);
+}
+
+export async function lockAssignedChange(
+  order: OwnedOrderRecord,
+  target: BookingQualification["serviceProductCode"],
+  sources: CapacitySources & { ownedMobilityRepository?: OwnedMobilityRepository },
+  tx: VoiceQueryExecutor,
+) {
+  const {ownedMobilityRepository: orders, products} = sources;
+  if (!orders || !products || !order.bookingQualification) return null;
+  const locked = await orders.loadOrderCancellationForUpdate(tx, order.orderId);
+  if (!locked?.assignment) return null;
+  const capacity = await readCapacity(sources, tx);
+  if (!capacity) return null;
+  await lockRebookProducts(tx);
+  await capacity.vehicles.prepareVehicleCapabilities([locked.assignment.vehicleId]);
+  for (const code of new Set([order.bookingQualification.serviceProductCode, target])) {
+    await products.prepareRuntimeProfileServiceProduct("ordinary_taxi", code);
+  }
+  return {locked, capacity, products};
+}
+
+// Hash the exact vehicle, assignment revision, original qualification and
+// effective target revisions. Recompute under the same locks as the CAS.
+export function assignedChangeHash(
+  original: OwnedOrderRecord,
+  state: NonNullable<Awaited<ReturnType<typeof lockAssignedChange>>>,
+  next: CapacityRequest,
+) {
+  const {locked, capacity, products} = state;
+  const proof = dispatchEvidence(original, locked, capacity);
+  if (!proof || !original.bookingQualification ||
+    bookingRequirementFailures(next.bookingRequirements, proof.vehicle).length) return null;
+  const license = proof.vehicle.licenseType;
+  const revisions = capacityForLicense(capacity, next, license);
+  if (!revisions || !capacityForLicense(capacity, {
+    bookingQualification: original.bookingQualification,
+    bookingRequirements: next.bookingRequirements,
+  }, license)) return null;
+  const code = next.bookingQualification.serviceProductCode;
+  const product = products.getRuntimeServiceProductByType(code);
+  const policy = products.assertRuntimeProfileServiceProductActive("ordinary_taxi", code);
   return computePayloadHash({
-    assignmentVersion,
-    assignment,
-    task,
-    dispatchJobs,
+    original: originalConditions(original),
+    proof,
+    revisions,
+    product,
+    policy,
   });
 }
 
