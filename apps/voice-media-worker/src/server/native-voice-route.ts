@@ -97,6 +97,8 @@ export interface NativeVoiceToolCallMeta {
   readonly isConnectionCurrent?: () => boolean;
   /** Local-only check before minting a capability for the current leg. */
   readonly checkSession?: (session: GetSessionResult["session"]) => void;
+  /** Local dispatch boundary, after admission and before the HTTP request. */
+  readonly onDispatch?: () => void;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -1427,6 +1429,12 @@ export class NativeVoiceCallRoute {
           : undefined;
       let waitingForHandoff = false;
       const toolMeta: NativeVoiceToolCallMeta = {
+        onDispatch: () =>
+          this.recovery?.trackPreparation(
+            event.proposal,
+            callId,
+            providerConnectionGeneration,
+          ),
         checkSession: (session) => {
           this.recovery?.checkToolSession(session);
           waitingForHandoff = session.conversationMode === "handoff_wait";

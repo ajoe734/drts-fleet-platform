@@ -149,6 +149,7 @@ export function createNativeToolCallExecutor(
       ? AbortSignal.any([signal, meta!.confirmationSignal!])
       : signal;
     try {
+      meta?.onDispatch?.();
       return await voiceApiClient.executeToolCall(
         sessionId,
         capability.token,

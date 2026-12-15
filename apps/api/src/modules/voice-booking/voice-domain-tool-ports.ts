@@ -4426,10 +4426,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
   // The proposal may be expired. Only its public prepare inputs can be
   // recovered. Re-run the normal domain checks before any new readback.
-  private async readDraftPreparation(
+  private async readPreparation(
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
     intent: VoiceIntentRecord,
     live: VoiceSessionRecord,
+    interruptedRef?: string,
+    receipt?: VoiceOperationReceiptView | null,
   ) {
     const { claims, trustedContext: trusted } = context;
     if (
@@ -4438,7 +4440,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       !claims.scopes.includes("order_read_bound") ||
       !intent.taskRef ||
       !intent.operationRef ||
-      intent.boundOrderId ||
+      (!receipt && intent.boundOrderId) ||
       intent.voiceSessionId !== claims.voiceSessionId ||
       live.voiceSessionId !== claims.voiceSessionId ||
       live.sessionVersion !== trusted.sessionVersion ||
@@ -4466,41 +4468,64 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         t.taskRef === intent.taskRef || t.operationRef === intent.operationRef,
     );
     const [task] = matches;
+    // An interrupted prepare may have committed after the last native
+    // snapshot. Only that exact proposal can complete the missing binding.
+    // Normal provider reads still require the persisted task and proposal.
+    const proposalRef = interruptedRef ?? task?.activeProposalRef;
     if (
-      matches.length !== 1 ||
-      !task?.activeProposalRef ||
-      task.taskRef !== intent.taskRef ||
-      task.operationRef !== intent.operationRef ||
-      !["prepared", "awaiting_confirmation"].includes(task.status)
+      !proposalRef ||
+      matches.length > 1 ||
+      (!task && !interruptedRef) ||
+      (task &&
+        (task.taskRef !== intent.taskRef ||
+          task.operationRef !== intent.operationRef ||
+          !["prepared", "awaiting_confirmation"].includes(task.status)))
     )
       return;
     const repo = this.booking!.repository;
-    const proposal = await repo.findProposalByRef(task.activeProposalRef);
+    if (interruptedRef) {
+      const bindings = (
+        await repo.listSessionIntents(intent.voiceSessionId)
+      ).filter(
+        (row) =>
+          row.taskRef === intent.taskRef ||
+          row.operationRef === intent.operationRef,
+      );
+      if (bindings.length !== 1 || bindings[0]?.intentId !== intent.intentId)
+        return;
+    }
+    const proposal = await repo.findProposalByRef(proposalRef);
     if (
       !proposal ||
       proposal.voiceSessionId !== intent.voiceSessionId ||
-      proposal.proposalRef !== task.activeProposalRef ||
+      proposal.proposalRef !== proposalRef ||
       proposal.intentId !== intent.intentId ||
-      proposal.taskRef !== task.taskRef ||
-      proposal.operationRef !== task.operationRef ||
+      proposal.taskRef !== intent.taskRef ||
+      proposal.operationRef !== intent.operationRef ||
       proposal.effect !== intent.effect ||
       intent.action !==
         (proposal.effect === "create_booking"
           ? "create_owned_order"
           : proposal.effect) ||
       proposal.payload.rebook ||
-      ![
-        "prepared",
-        "presenting",
-        "awaiting_confirmation",
-        "expired",
-        "invalidated",
-      ].includes(proposal.status)
+      (receipt
+        ? !["confirmed", "consumed"].includes(proposal.status) ||
+          receipt.taskRef !== intent.taskRef ||
+          receipt.operationRef !== intent.operationRef ||
+          receipt.effect !== intent.effect
+        : ![
+            "prepared",
+            "presenting",
+            "awaiting_confirmation",
+            "expired",
+            "invalidated",
+          ].includes(proposal.status) ||
+          (interruptedRef && proposal.status === "invalidated"))
     )
       return;
 
     const call = publicPreparation(proposal);
-    if (!call || prepareTaskKinds[call.name] !== task.kind) return;
+    if (!call || (task && prepareTaskKinds[call.name] !== task.kind)) return;
     const args = call.args;
     if (
       "booking_ref" in args &&
@@ -4510,7 +4535,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return;
     switch (call.name) {
       case "prepare_booking":
-        if (!isUnboundBooking(intent)) return;
+        if (!receipt && !isUnboundBooking(intent)) return;
         break;
       case "prepare_booking_change":
       case "prepare_booking_cancellation": {
@@ -4533,7 +4558,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           "refund_access",
         );
         if (
-          call.args.booking_ref !== intent.targetResourceRef ||
+          call.args.booking_ref !==
+            (receipt
+              ? await this.refundOrder(intent, receipt)
+              : intent.targetResourceRef) ||
           !grants.some(
             (g) =>
               g.grantRef === proposal.identityGrantRef &&
@@ -4556,16 +4584,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         )
           return;
         break;
-      case "prepare_callback":
+      case "prepare_callback": {
+        const contact = await this.verifiedCallbackDestination(
+          repo,
+          intent.voiceSessionId,
+          call.args.contact_ref,
+        );
         if (
-          !(await this.verifiedCallbackDestination(
-            repo,
-            intent.voiceSessionId,
-            call.args.contact_ref,
-          ))
+          !contact ||
+          contact.grantRef !== proposal.identityGrantRef ||
+          contact.eventRef !== proposal.payload.verificationEventRef
         )
           return;
         break;
+      }
     }
     context.signal.throwIfAborted();
     return call;
@@ -4691,14 +4723,33 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         )
       : null;
 
-    const revalidation =
-      !executionReceipt &&
-      !receipt &&
+    // Only a worker reconciliation read uses this execution namespace.
+    // Model tool calls are correlated as exec_<callId>. The lookup hint
+    // grants no authority and is never accepted in the public tool args.
+    const interruptedRef = /^reconcile_(prop_[a-f0-9]{12})_[a-f0-9-]{36}$/.exec(
+      corr,
+    )?.[1];
+    const draft = !executionReceipt && !receipt && isDraftIntent(intent);
+    const preparation =
       session &&
-      isDraftIntent(intent) &&
-      intent.operationRef === operationRef
-        ? await this.readDraftPreparation(context, intent, session)
+      intent.operationRef === operationRef &&
+      (draft || (interruptedRef && executionReceipt))
+        ? await this.readPreparation(
+            context,
+            intent,
+            session,
+            interruptedRef,
+            executionReceipt,
+          )
         : undefined;
+    if (interruptedRef && !preparation)
+      return this.rejected(
+        "get_operation_status",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Cannot reconcile the interrupted preparation in this session.",
+        corr,
+      );
+    const revalidation = draft ? preparation : undefined;
 
     let targetBooking: string | undefined;
     if (
@@ -4730,6 +4781,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         task_ref: intent.taskRef ?? intent.intentId,
         effect: intent.effect ?? intent.action,
         status: executionReceipt?.state ?? receipt?.status ?? intent.status,
+        ...(interruptedRef ? { reconciled_proposal_ref: interruptedRef } : {}),
         ...(revalidation ? { revalidation } : {}),
         ...(targetBooking ? { target_booking_ref: targetBooking } : {}),
         resource_ref:
