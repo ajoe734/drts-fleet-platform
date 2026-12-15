@@ -1462,6 +1462,19 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   // Feed the repository its database rows, including the result reference
   // written by bindIntentResource. No precomputed refund receipt.
   const query = vi.fn(async (sql: string, args: unknown[]) => {
+    if (sql.includes("FROM voice.location_task")) {
+      return {
+        rows: [...locations.values()]
+          .filter(
+            (l) =>
+              l.voiceSessionId === args[0] &&
+              (sql.includes("location_ref = $2")
+                ? l.locationRef
+                : l.taskRef) === args[1],
+          )
+          .map((l) => ({ location_task_ref: l.locationTaskRef })),
+      };
+    }
     // Keep the V0086/V0147 binding written by present and the decision
     // written by respond, independently of the simulated live playback slot.
     if (sql.includes("INSERT INTO voice.confirmation")) {
@@ -7219,5 +7232,194 @@ it.each([
       start.candidates[0]!.candidate_ref,
     );
     expect(d.rows.size).toBe(0);
+  },
+);
+
+async function selectedTrip() {
+  const call = await locationCall();
+  const pickup = await call.select(await call.search("pickup", "Start"));
+  const choice = await call.search("dropoff", "End", pickup.task_ref);
+  const dropoff = await call.select(choice);
+  const args = {
+    ...booking(pickup.task_ref),
+    pickup_location_ref: pickup.location_ref,
+    dropoff_location_ref: dropoff.location_ref,
+  };
+  return { ...call, pickup, dropoff, choice, args };
+}
+
+it.each(
+  [1, 2].flatMap((generation) =>
+    [
+      "omitted",
+      "invented",
+      "another task",
+      "mixed",
+      "reversed",
+      "same field",
+      "expired",
+      "wrong candidate",
+      "independent",
+    ].flatMap((mode) =>
+      [true, false].map((direct) => ({ generation, mode, direct })),
+    ),
+  ),
+)(
+  "VA-R06 AD binds both selected fields before allocating an intent ($generation, $mode, direct=$direct)",
+  async ({ generation, mode, direct }) => {
+    const { f, d, first, search, select, reconnect, args, pickup, dropoff } =
+      await selectedTrip();
+    const other = await select(await search("pickup", "Start"));
+    const stop = await select(await search("dropoff", "End", other.task_ref));
+    const wire = generation === 1 ? first : await reconnect();
+    const response = generation === 1 ? "initial" : "resumed";
+    const row = d.locations.get(dropoff.location_task_ref)!;
+    const attempt = { ...args, task_ref: args.task_ref as string | undefined };
+    if (mode === "omitted") attempt.task_ref = undefined;
+    if (mode === "invented") attempt.task_ref = "invented";
+    if (mode === "another task") attempt.task_ref = other.task_ref;
+    if (mode === "mixed") attempt.dropoff_location_ref = stop.location_ref;
+    if (mode === "reversed") {
+      attempt.pickup_location_ref = dropoff.location_ref;
+      attempt.dropoff_location_ref = pickup.location_ref;
+    }
+    if (mode === "same field")
+      attempt.dropoff_location_ref = pickup.location_ref;
+    if (mode === "expired") row.expiresAt = new Date(0).toISOString();
+    if (mode === "wrong candidate") row.selectedCandidateRef = "foreign";
+    const independent = mode === "independent";
+    if (independent) {
+      wire.propose(response, "original", "prepare_booking", args);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["original", "ok"]);
+      attempt.task_ref = other.task_ref;
+      attempt.pickup_location_ref = other.location_ref;
+      attempt.dropoff_location_ref = stop.location_ref;
+    }
+    const call = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: "prepare_booking",
+      args: attempt,
+    });
+    const expected = independent ? "ok" : "rejected";
+    if (direct)
+      expect((await d.invoke(call, generation, "attempt")).outcome).toBe(
+        expected,
+      );
+    else {
+      wire.propose(response, "attempt", call.name, call.args);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["attempt", expected]);
+    }
+    expect(d.rows.size).toBe(independent ? 2 : 0);
+    expect(d.proposals.size).toBe(independent ? 2 : 0);
+    expect(f.route.isConnected()).toBe(true);
+    if (!independent && mode !== "expired" && mode !== "wrong candidate") {
+      wire.propose(response, "original", "prepare_booking", args);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["original", "ok"]);
+      expect([...d.rows.values()].map((i) => i.taskRef)).toEqual([
+        pickup.task_ref,
+      ]);
+    }
+  },
+);
+
+it.each(
+  [1, 2].flatMap((generation) =>
+    [
+      "pickup",
+      "dropoff",
+      "omit",
+      "wrong field",
+      "wrong task",
+      "no location",
+      "unauthorized",
+      "retired",
+      "interrupted",
+    ].map((mode) => ({ generation, mode })),
+  ),
+)(
+  "VA-R06 AE binds only a verified first change to an unbound location ($generation, $mode)",
+  async ({ generation, mode }) => {
+    const { f, d, first, search, select, reconnect } = await locationCall();
+    const field = mode === "pickup" ? "pickup" : "dropoff";
+    const place = await select(await search(field, "Start"));
+    const wire = generation === 1 ? first : await reconnect();
+    const response = generation === 1 ? "initial" : "resumed";
+    if (mode === "retired")
+      d.locations
+        .get(place.location_task_ref)!
+        .rejectedCandidateRefs.push(
+          d.locations.get(place.location_task_ref)!.selectedCandidateRef!,
+        );
+    const args = {
+      booking_ref: mode === "unauthorized" ? "unrelated" : "order",
+      task_ref:
+        mode === "omit"
+          ? undefined
+          : mode === "wrong task"
+            ? "someone"
+            : place.task_ref,
+      changes:
+        mode === "no location"
+          ? { passenger_count: 2 }
+          : {
+              [(mode === "wrong field" ? "pickup" : field) + "_location_ref"]:
+                place.location_ref,
+            },
+    };
+    const gate = deferred();
+    if (mode === "interrupted") {
+      f.store.execute = async (request) => {
+        const result = await d.throughGateway(request);
+        if (request.toolCall.name === "prepare_booking_change")
+          await gate.ready;
+        return result;
+      };
+    }
+    wire.propose(response, "change", "prepare_booking_change", args);
+    await tick();
+    const ok = ["pickup", "dropoff", "interrupted"].includes(mode);
+    if (mode !== "interrupted")
+      expect(wire.outputs().at(-1)).toEqual(["change", ok ? "ok" : "rejected"]);
+    expect(f.route.isConnected()).toBe(true);
+    expect(d.rows.size).toBe(Number(ok));
+    expect(d.proposals.size).toBe(Number(ok));
+    if (!ok) return;
+    const proposal = [...d.proposals.values()][0]!;
+    expect(proposal.taskRef).toBe(place.task_ref);
+    wire.close();
+    await tick(generation === 1 ? 250 : 500);
+    const final = f.wires.at(-1)!;
+    final.ready();
+    await tick();
+    gate.release();
+    expect(f.route.isConnected()).toBe(true);
+    expect(restoredProjection(final).tasks).toMatchObject([
+      {
+        task_ref: place.task_ref,
+        kind: "booking_change",
+        operation_ref: proposal.operationRef,
+      },
+    ]);
+    const restored = restoredPreparation(final);
+    expect(restored.args).toMatchObject(args);
+    final.start("finish");
+    final.propose("finish", "again", restored.name, restored.args);
+    await tick();
+    expect(final.outputs().at(-1)).toEqual(["again", "ok"]);
+    expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+      proposal.operationRef,
+    );
+    const changedOrder = await d.invoke(
+      voiceToolExecutionRequestSchema.shape.toolCall.parse({
+        name: "prepare_booking_change",
+        args: { ...args, booking_ref: "other" },
+      }),
+      generation + 1,
+      "different",
+    );
+    expect(changedOrder.outcome).toBe("rejected");
+    expect(d.rows.size).toBe(1);
   },
 );
