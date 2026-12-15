@@ -25,6 +25,7 @@ import {
   composeNativeVoiceDuplexSessionFactoryForProvider,
   type NativeVoiceProviderKind,
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
+import { VoiceDialogueState } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
 import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type {
@@ -4750,10 +4751,24 @@ async function interruptedPreparation(
   name: (typeof interruptedTools)[number],
   pause: "response" | "request" | "none" = "response",
   generation = 1,
+  issued = false,
 ) {
   const f = await setup();
   const d = domain(f);
   f.store.execute = d.throughGateway;
+  if (issued) {
+    const state = new VoiceDialogueState();
+    const kinds = {
+      prepare_booking: "booking",
+      prepare_booking_change: "booking_change",
+      prepare_booking_cancellation: "booking_cancel",
+      prepare_refund: "refund",
+      prepare_customer_case: "customer_case",
+      prepare_callback: "callback",
+    } as const;
+    state.focusTask("issued", kinds[name]);
+    f.store.snapshot = { ...f.snapshot, content: state.toSnapshotContent() };
+  }
   let wire = f.wires[0]!;
   wire.ready();
   wire.start("initial");
@@ -4793,12 +4808,23 @@ async function interruptedPreparation(
       pending_goal: "support",
     };
   }
+  if (issued) {
+    expect(f.store.writes[0]?.content.tasks?.[0]).toEqual({
+      taskRef: "issued",
+      kind: expect.any(String),
+      status: "collecting",
+    });
+    args = { ...args, task_ref: "issued" };
+  }
   const gate = deferred();
   f.store.execute = async (req) => {
     const second = req.trustedContext.providerCallId === "second";
     if (second && pause === "request") await gate.ready;
     const result = await d.throughGateway(req);
-    if (second && pause === "response") await gate.ready;
+    if (second && pause === "response") {
+      expect(result.outcome).toBe("ok");
+      await gate.ready;
+    }
     return result;
   };
   wire.propose(generation === 1 ? "initial" : "resumed", "second", name, args);
@@ -5769,4 +5795,105 @@ it.each([
       .outcome,
   ).toBe("rejected");
   expect(d.intents).toHaveLength(count);
+});
+
+it.each(
+  interruptedTools.flatMap((name) =>
+    [1, 2].flatMap((generation) =>
+      (["response", "none"] as const).map(
+        (pause) => [name, generation, pause] as const,
+      ),
+    ),
+  ),
+)(
+  "VA-R06 V binds an issued collecting task once for %s in generation %i (pause=%s)",
+  async (name, generation, pause) => {
+    const { f, d, original, gate, resume, wire, args } =
+      await interruptedPreparation(name, pause, generation, true);
+    const next = await resume();
+    expect(f.route.isConnected()).toBe(true);
+    expect(restoredPreparation(next)).toMatchObject({ name, args });
+    expect(f.store.writes).toHaveLength(2);
+    expect(f.store.writes[1]?.content.tasks?.[0]).toMatchObject({
+      taskRef: "issued",
+      operationRef: original.operationRef,
+      activeProposalRef: original.proposalRef,
+      status: "prepared",
+    });
+    expect(next.sent.join("")).not.toContain(original.proposalRef);
+    gate.release();
+    await tick();
+    expect(wire.outputs().some(([id]) => id === "second")).toBe(
+      pause === "none",
+    );
+    expect(
+      f.calls.filter((c) => c.toolCall.name.startsWith("prepare_")),
+    ).toHaveLength(2);
+    expect(d.proposals.size).toBe(2);
+    expect(f.store.writes).toHaveLength(2);
+  },
+);
+
+it.each([
+  "different operation",
+  "different kind",
+  "wrong destination",
+  "invalidated",
+  "newer proposal",
+  "other intent",
+  "lost control",
+  "accepted",
+  "pending",
+  "ordinary read",
+])("VA-R06 V refuses an unproven first binding with %s", async (reason) => {
+  const { f, d, original, gate, resume } = await interruptedPreparation(
+    "prepare_booking",
+    "response",
+    2,
+    true,
+  );
+  const saved = (
+    f.store.snapshot as { content: PersistDialogueSnapshotCommand["content"] }
+  ).content.tasks![0]!;
+  if (reason === "different operation") saved.operationRef = "another";
+  if (reason === "different kind") saved.kind = "callback";
+  if (reason === "wrong destination")
+    original.locationEvidenceRefs[1] = "elsewhere";
+  if (reason === "invalidated") original.status = "invalidated";
+  if (reason === "newer proposal")
+    d.proposals.set("newer", {
+      ...original,
+      proposalRef: "newer",
+      proposalVersion: 2,
+    });
+  if (reason === "other intent")
+    d.rows.set("another", {
+      ...d.rows.get(original.operationRef)!,
+      intentId: "another",
+      operationRef: "another",
+    });
+  if (reason === "lost control") d.state.session.controlOwner = "human";
+  if (reason === "accepted")
+    d.state.confirmation = { state: "accepted", intentId: original.intentId };
+  if (reason === "pending") d.state.command = { status: "pending" };
+  if (reason === "ordinary read") {
+    f.scopes.push(["session_execute", "order_read_bound"]);
+    const read = await d.invoke(
+      {
+        name: "get_operation_status",
+        args: { operation_ref: original.operationRef },
+      },
+      2,
+      "ordinary",
+    );
+    expect(read.data.revalidation).toBeUndefined();
+    gate.release();
+    return;
+  }
+  const next = await resume();
+  gate.release();
+  await tick();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent.join("")).not.toContain("dialogue_restored");
+  expect(f.store.writes).toHaveLength(1);
 });
