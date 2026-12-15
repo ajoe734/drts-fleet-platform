@@ -1100,6 +1100,12 @@ test("rejects a selector whose new generation is not strictly greater than the o
   });
   const caller = callerBargeInAt(0);
   const packets = mergeCall(caller, callee);
+  // `newPlaybackIdHash` is a real, validly-formatted 64-character hex
+  // digest (`idHash("pb-2b")`) so the *only* contract this selector
+  // violates is the generation-ordering check this test is actually
+  // about -- not also, coincidentally, the hash-format check (a bare
+  // `"pb-2b"` literal would already be rejected on format grounds alone,
+  // which would let this test pass for the wrong reason).
   assert.throws(
     () =>
       measurePlaybackCutoff(packets, {
@@ -1107,7 +1113,7 @@ test("rejects a selector whose new generation is not strictly greater than the o
         oldPlaybackGeneration: 2,
         oldPlaybackIdHash: idHash("pb-2"),
         newPlaybackGeneration: 2,
-        newPlaybackIdHash: "pb-2b",
+        newPlaybackIdHash: idHash("pb-2b"),
       }),
     /invalid_selector/,
   );
@@ -1137,6 +1143,20 @@ test("rejects a selector missing callIdHash or either playbackIdHash", () => {
         oldPlaybackGeneration: 1,
         newPlaybackGeneration: 2,
         newPlaybackIdHash: idHash("pb-2"),
+      }),
+    /invalid_selector/,
+  );
+  // Missing only `newPlaybackIdHash` -- the other two tests above cover a
+  // missing `callIdHash` and a missing `oldPlaybackIdHash`, but neither
+  // actually exercises this third field despite the test's own name
+  // claiming to cover "either playbackIdHash".
+  assert.throws(
+    () =>
+      measurePlaybackCutoff(packets, {
+        callIdHash: CALL_ID,
+        oldPlaybackGeneration: 1,
+        oldPlaybackIdHash: idHash("pb-1"),
+        newPlaybackGeneration: 2,
       }),
     /invalid_selector/,
   );
@@ -1239,6 +1259,77 @@ test("U2: a large, wholly unobserved gap between the old generation's last frame
   assert.equal(result.residualFrameCount, 0);
   assert.equal(result.cutoffDelayMs, -160);
   assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("V1: a new-generation frame that happens to arrive at the exact same instant as the onset does not retroactively bridge a large, otherwise-unobserved gap in the old generation", () => {
+  // Same shape as U2 (old generation observed only at 0/20ms, onset at
+  // 200ms, 180ms after the old generation's last observed frame), except
+  // the new generation's first frame now arrives at exactly 200ms -- the
+  // same instant as the onset -- instead of strictly after it (220ms).
+  // `firstNewFrameArrivalMs > bargeInStartMs` is therefore false (not just
+  // "not satisfied by a wide margin"), so a check keyed on that strict
+  // inequality alone would wrongly treat the coincident new frame as
+  // bridging evidence and report a spuriously "clean" cutoff
+  // (`cutoffDelayMs = -160`, `reasons = []`). The new frame's arrival says
+  // nothing about what the *old* generation was doing during the
+  // preceding, wholly-unobserved 180ms span.
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, 20, 200],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.lastOldFrame.arrivalMs, 20);
+  assert.equal(result.residualFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, -160);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("V2: an isolated old-generation frame that only arrives after the onset cannot, by itself, prove the onset interrupted a still-playing old generation", () => {
+  // Same shape as U2, except the old generation's second frame (p1) now
+  // arrives late -- at 240ms, *after* the onset (200ms) and after the new
+  // generation's own first frame (220ms) -- instead of on time at 20ms.
+  // The raw arrival-extreme arithmetic still finds an anchor
+  // (`lastOldFrame.arrivalMs = 240`) and produces a *positive*
+  // `cutoffDelayMs` (60), so a check keyed only on `cutoffDelayMs < 0`
+  // (the shape of the original U2 fix) does not fire at all here. But nothing
+  // was actually observed between the old generation's one on-time frame
+  // (0ms) and the onset (200ms); the late p1 is indistinguishable from an
+  // ordinary delayed/reordered packet of a generation that may already have
+  // ended, and cannot by itself confirm this onset cut off a still-playing
+  // pb-1 -- unlike the "U1 (control)" case above, where the old generation's
+  // own frames were continuously observed (via the dense, immediately-
+  // adjacent new-generation frames) right up through the onset, with no
+  // comparable unobserved span beforehand.
+  const callee = buildCalleeTrack({
+    positions: [0, 2, 1],
+    arrivals: [0, 220, 240],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.lastOldFrame.arrivalMs, 240);
+  assert.equal(result.residualFrameCount, 1);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 60);
+  assert.equal(result.bargeInCutoffMs, 60);
   assert.equal(result.determinable, false);
   assert.deepEqual(result.reasons, [
     CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,

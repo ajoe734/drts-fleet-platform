@@ -644,11 +644,11 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     // onset (the ordinary, expected case: the residual frame genuinely
     // overlaps the live cutover), nor when no new generation was observed
     // at all (there is then no "already closed" window to have moved past).
-    if (
+    const newGenerationAlreadyClosedBeforeBargeIn =
       residualFrameCount > 0 &&
       lastNewFrameArrivalMs !== null &&
-      lastNewFrameArrivalMs < bargeInStartMs
-    ) {
+      lastNewFrameArrivalMs < bargeInStartMs;
+    if (newGenerationAlreadyClosedBeforeBargeIn) {
       reasons.push(CUTOFF_REASONS.OLD_FRAME_AFTER_NEW_GENERATION_ENDED);
     }
 
@@ -693,21 +693,52 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     );
     if (windowEndAfterBargeIn < bargeInStartMs) {
       reasons.push(CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN);
-    } else if (
-      cutoffDelayMs < 0 &&
-      (firstNewFrameArrivalMs === null ||
-        firstNewFrameArrivalMs > bargeInStartMs)
-    ) {
+    } else if (!newGenerationAlreadyClosedBeforeBargeIn) {
       // There *is* some callee observation at or after the onset (the
-      // branch above did not fire), but a strictly negative `cutoffDelayMs`
-      // means the old generation's own last observed frame ended measurably
-      // before this onset -- not at the same instant -- and nothing, old or
-      // new, was actually observed bridging that gap up to the onset
-      // itself (no new-generation frame had arrived yet by then either).
-      // The negative delay is then an artifact of an unobserved span, not
-      // confirmation the cutover had already completed cleanly before the
-      // caller spoke.
-      reasons.push(CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN);
+      // branch above did not fire), and this is not already explained by
+      // the new generation's own window having closed before the onset
+      // (that case is `OLD_FRAME_AFTER_NEW_GENERATION_ENDED`, above). What
+      // remains to check is whether the *old* generation's own observed
+      // presence is actually continuous with the onset, rather than
+      // leaving a large unobserved span immediately before it.
+      //
+      // A single coincident new-generation frame landing at the very same
+      // instant as the onset is not itself evidence either way about the
+      // old generation during that preceding span (the new generation
+      // starting is not proof of when the old one stopped); nor is an
+      // isolated old frame that only arrives *after* the onset (a stray,
+      // reordered straggler is indistinguishable from ordinary jitter on a
+      // generation that may have already ended well before it was sent --
+      // see `lastOldFrame`, which still reports that straggler's arrival
+      // for diagnostics, but cannot by itself bridge an otherwise-large gap
+      // that precedes the onset). Only the old generation's own frames that
+      // actually arrived at or before the onset count toward establishing
+      // this continuity.
+      const lastOldFrameAtOrBeforeBargeIn = oldFrames
+        .filter((frame) => frame.arrivalMs <= bargeInStartMs)
+        .reduce(
+          (latest, frame) =>
+            latest === null || frame.arrivalMs > latest.arrivalMs
+              ? frame
+              : latest,
+          null,
+        );
+      // A gap of up to one full packetization interval beyond the ordinary
+      // next-expected-frame slot is treated as ordinary jitter (a single
+      // delayed or lost packet) -- not an unobserved span this module
+      // should remain silent about. Anything wider than that means at
+      // least one *additional* whole packetization interval went by with
+      // no old-generation evidence at all before the caller spoke.
+      const oldObservationGapMs =
+        lastOldFrameAtOrBeforeBargeIn === null
+          ? null
+          : bargeInStartMs - lastOldFrameAtOrBeforeBargeIn.arrivalMs;
+      if (
+        oldObservationGapMs === null ||
+        oldObservationGapMs > profile.packetizationMs * 2
+      ) {
+        reasons.push(CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN);
+      }
     }
   }
 
