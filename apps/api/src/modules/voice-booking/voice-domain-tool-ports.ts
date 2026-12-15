@@ -18,6 +18,8 @@ import {
   beginPreflight,
   bookingCommand,
   changesVehicleNeeds,
+  exceedsDispatchedProduct,
+  replacementDispatchHash,
   isRebook,
   latestRequest,
   matchesRequest,
@@ -1680,10 +1682,39 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         command,
         tx,
       );
+      const taxi =
+        original.serviceProductCode === "taxi_realtime" ||
+        original.serviceProductCode === "taxi_reservation";
+      // Use ORDERCORE's assignment/task/job/order lock order. During
+      // cancellation these locks and the matrix lock live until outer commit.
+      // Previews release their short-lived assignment read before playback.
+      const orders = this.domain.ownedMobilityRepository;
+      const lock = (client: VoiceQueryExecutor) =>
+        orders!.loadOrderCancellationForUpdate(client, original.orderId);
+      if ((taxi || tx) && !orders) return null;
+      const locked = tx
+        ? await lock(tx)
+        : taxi
+          ? await this.booking.repository.withTransaction(lock)
+          : null;
+      if (
+        locked &&
+        originalConditions(locked.order) !== originalConditions(original)
+      )
+        return null;
       const capacity = await readCapacity(this.domain, tx);
-      return hasBookingCapacity(capacity, result)
-        ? { ...result, callerPhone: phone, capacity }
-        : null;
+      if (!hasBookingCapacity(capacity, result)) return null;
+      const dispatchHash =
+        taxi && locked
+          ? replacementDispatchHash(
+              original,
+              locked,
+              result.bookingRequirements,
+              capacity,
+            )
+          : null;
+      if (taxi && !dispatchHash) return null;
+      return { ...result, callerPhone: phone, capacity, dispatchHash };
     } catch (err) {
       if (err instanceof ApiRequestError) return null;
       throw err;
@@ -1795,13 +1826,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (
       !result ||
       !matchesOriginalRoute(request, order, result.bookingQualification) ||
-      // R03 supports a timing-only edit on an already qualified ordinary
-      // taxi. Do not turn that edit into a destructive two-step workflow.
-      (order.runtimeProfileCode === "ordinary_taxi" &&
-        order.bookingQualification &&
-        order.bookingRequirements &&
-        (order.serviceProductCode === "taxi_realtime" ||
-          order.serviceProductCode === "taxi_reservation")) ||
       result.bookingQualification.serviceProductCode ===
         order.serviceProductCode
     ) {
@@ -1825,6 +1849,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       originalVersion: order.aggregateVersion,
       originalStatus: order.status,
       originalHash: originalConditions(order),
+      dispatchHash: result.dispatchHash,
       qualificationHash: qualificationHash(result),
       product: q.serviceProductCode,
       lease: leaseEpoch,
@@ -1949,6 +1974,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
     if (
       !result ||
+      result.dispatchHash !== b.dispatchHash ||
       qualificationHash(result) !== b.qualificationHash ||
       !(Date.parse(b.expiresAt) > Date.now())
     ) {
@@ -1962,7 +1988,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const deadline = order.cancelableUntil
       ? `取消期限為 ${order.cancelableUntil}。`
       : "";
-    const readback = `換車需要兩次確認。這次只取消原訂單 ${order.orderId}。${deadline}${terms.policyNote}取消後原單不會自動恢復。新方案為${replacement.payload.summary}。需另行確認重訂，尚未保留車輛，新單與派車都不保證成功。請確認是否只取消原單？`;
+    const release = b.dispatchHash ? "取消會一併解除原派車。" : "";
+    const readback = `換車需要兩次確認。這次只取消原訂單 ${order.orderId}。${release}${deadline}${terms.policyNote}取消後原單不會自動恢復。新方案為${replacement.payload.summary}。需另行確認重訂，尚未保留車輛，新單與派車都不保證成功。請確認是否只取消原單？`;
     const payload = {
       bookingRef: order.orderId,
       expectedAggregateVersion: b.originalVersion,
@@ -3911,8 +3938,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         throw err;
       }
       if (changesVehicleNeeds(changes) || changedTimingInput) {
+        const capacity = await readCapacity(this.domain);
         if (
-          !hasBookingCapacity(await readCapacity(this.domain), qualifyResult)
+          !hasBookingCapacity(capacity, qualifyResult) ||
+          exceedsDispatchedProduct(
+            currentOrder,
+            qualifyResult.bookingRequirements,
+            capacity,
+          )
         ) {
           return {
             ok: false,
@@ -4162,23 +4195,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           rebookRefs(rebook.attemptRef).create,
           tx,
         );
-        // Acquire ORDERCORE's assignment/task/job/order locks in its own
-        // order before reading capacity. cancelOwnedOrder reuses these locks
-        // on the same executor. Its synchronous callback cannot await a read.
-        const locked =
-          tx &&
-          (await this.domain.ownedMobilityRepository?.loadOrderCancellationForUpdate(
-            tx,
-            bookingRef,
-          ));
         const qualified =
-          locked &&
-          originalConditions(locked.order) === rebook.originalHash &&
           replacement &&
           replacement.status === "prepared" &&
           replacement.payloadHash === proposal.payload.replacementHash &&
           (await this.qualifyReplacement(
-            locked.order,
+            currentOrder,
             replacement.payload,
             replacement.locationEvidenceRefs,
             context,
@@ -4186,6 +4208,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ));
         if (
           !qualified ||
+          qualified.dispatchHash !== rebook.dispatchHash ||
           qualificationHash(qualified) !== rebook.qualificationHash ||
           rebook.product === currentOrder.serviceProductCode
         ) {

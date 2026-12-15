@@ -14,6 +14,7 @@ import {
   readCapacity,
   type CapacitySources,
 } from "./voice-rebook-capacity";
+import type { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { normalizePhoneForOwnershipMatch } from "../owned-mobility/owned-mobility.repository";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
@@ -78,16 +79,92 @@ export async function requiresReplacement(
         : originalPickupTime(order).requested_at
       : new Date().toISOString();
   if (!requestedAt) return true;
-  return !hasBookingCapacity(await readCapacity(sources), {
-    bookingQualification: { serviceProductCode: code, requestedAt },
-    bookingRequirements: {
-      ...base,
-      passengerCount: changes.passenger_count ?? base.passengerCount,
-      luggageCount,
-      luggageSize: changes.luggage_size ?? base.luggageSize,
-      requiredCapabilities:
-        changes.required_capabilities ?? base.requiredCapabilities,
-    },
+  const capacity = await readCapacity(sources);
+  const bookingRequirements = {
+    ...base,
+    passengerCount: changes.passenger_count ?? base.passengerCount,
+    luggageCount,
+    luggageSize: changes.luggage_size ?? base.luggageSize,
+    requiredCapabilities:
+      changes.required_capabilities ?? base.requiredCapabilities,
+  };
+  return (
+    !hasBookingCapacity(capacity, {
+      bookingQualification: { serviceProductCode: code, requestedAt },
+      bookingRequirements,
+    }) || exceedsDispatchedProduct(order, bookingRequirements, capacity)
+  );
+}
+
+// An in-place edit writes only the order. It cannot retire an active
+// assignment, driver task and reservation for an incompatible vehicle.
+export function exceedsDispatchedProduct(
+  order: OwnedOrderRecord,
+  bookingRequirements: BookingRequirements,
+  capacity: Awaited<ReturnType<typeof readCapacity>>,
+) {
+  const bookingQualification = order.bookingQualification;
+  return (
+    !!bookingQualification &&
+    (order.status === "assigned" || order.status === "driver_accepted") &&
+    !hasBookingCapacity(capacity, { bookingQualification, bookingRequirements })
+  );
+}
+
+type CancellationBundle = Awaited<
+  ReturnType<OwnedMobilityRepository["loadOrderCancellationForUpdate"]>
+>;
+
+// The old vehicle must be tied to a real assignment for this trip and the
+// original product must actually support its baseline. A missing class,
+// unassigned taxi or timing-only edit is not evidence for cancelling it.
+export function replacementDispatchHash(
+  original: OwnedOrderRecord,
+  locked: CancellationBundle,
+  next: BookingRequirements,
+  capacity: Awaited<ReturnType<typeof readCapacity>>,
+) {
+  const { assignment, task, dispatchJobs, assignmentVersion } = locked;
+  const { bookingQualification, bookingRequirements } = original;
+  if (
+    !bookingQualification ||
+    !bookingRequirements ||
+    original.runtimeProfileCode !== "ordinary_taxi" ||
+    original.serviceBucket !== "standard_taxi" ||
+    original.operatingAuthorizationId != null ||
+    original.serviceProductCode !== bookingQualification.serviceProductCode ||
+    originalConditions(locked.order) !== originalConditions(original) ||
+    !assignment ||
+    !task ||
+    assignment.status !==
+      (original.status === "assigned" ? "assigned" : "accepted") ||
+    assignment.orderId !== original.orderId ||
+    task.orderId !== original.orderId ||
+    assignment.taskId !== task.taskId ||
+    assignment.assignmentId !== task.assignmentId ||
+    assignment.serviceProductCode !== original.serviceProductCode ||
+    task.serviceProductCode !== original.serviceProductCode ||
+    !dispatchJobs.some(
+      (job) =>
+        job.dispatchJobId === assignment.dispatchJobId &&
+        job.orderId === original.orderId,
+    ) ||
+    computePayloadHash(assignment.bookingRequirements) !==
+      computePayloadHash(bookingRequirements) ||
+    computePayloadHash(task.bookingRequirements) !==
+      computePayloadHash(bookingRequirements) ||
+    !hasBookingCapacity(capacity, {
+      bookingQualification,
+      bookingRequirements,
+    }) ||
+    !exceedsDispatchedProduct(original, next, capacity)
+  )
+    return null;
+  return computePayloadHash({
+    assignmentVersion,
+    assignment,
+    task,
+    dispatchJobs,
   });
 }
 
@@ -225,6 +302,8 @@ export function originalConditions(
     booking: order.orderId,
     version: order.aggregateVersion,
     product: order.serviceProductCode,
+    bucket: order.serviceBucket,
+    operatingAuthorization: order.operatingAuthorizationId,
     runtime: order.runtimeProfileCode,
     status: order.status,
     deadline: order.cancelableUntil,
@@ -567,6 +646,7 @@ export interface RebookBinding {
   originalVersion: number;
   originalStatus: OwnedOrderRecord["status"];
   originalHash: string;
+  dispatchHash: string | null;
   qualificationHash: string;
   product: BookingQualification["serviceProductCode"];
   lease: number;

@@ -1767,6 +1767,7 @@ function cancellationWriter(
     Object.create(OwnedMobilityService.prototype),
     {
       ownedMobilityRepository: repository,
+      orders: [h.order],
       listComplianceGatesForOrder: () => [],
       resolveDispatchQueueState: () => ({}),
     },
@@ -2111,9 +2112,11 @@ describe("10829b270 same-call source", () => {
     const { h, original, bundle, insertVoiceOrder, timing, preview } =
       await dispatchedVoiceTaxi();
     const assigned = {
-      assignment:bundle.assignment,task:bundle.task,dispatchJobs:[bundle.dispatchJob],
+      assignment: bundle.assignment,
+      task: bundle.task,
+      dispatchJobs: [bundle.dispatchJob],
     };
-    const writer=cancellationWriter(h,async()=>{},assigned);
+    const writer = cancellationWriter(h, async () => {}, assigned);
     const booking_ref = original.orderId;
     const current = await h.run("get_booking", { booking_ref });
     expect(current.outcome).toBe("ok");
@@ -2137,10 +2140,11 @@ describe("10829b270 same-call source", () => {
       "行李 3 件",
     );
     await h.arm(oldRef, ["utt_call-session_2"]);
-    if (mode === "lost assignment") Object.assign(assigned, {assignment:null, task:null});
+    if (mode === "lost assignment")
+      Object.assign(assigned, { assignment: null, task: null });
     if (mode === "changed assignment") {
-      assigned.assignment.assignmentId="different";
-      assigned.task.assignmentId="different";
+      assigned.assignment.assignmentId = "different";
+      assigned.task.assignmentId = "different";
     }
     if (mode === "original now fits" || mode === "target reduced") {
       h.updateMatrix((row) => {
