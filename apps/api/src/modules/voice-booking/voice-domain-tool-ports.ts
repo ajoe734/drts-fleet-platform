@@ -1680,7 +1680,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         command,
         tx,
       );
-      const capacity = await readCapacity(this.domain);
+      const capacity = await readCapacity(this.domain, tx);
       return hasBookingCapacity(capacity, result)
         ? { ...result, callerPhone: phone, capacity }
         : null;
@@ -3433,7 +3433,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (
         rebook &&
-        (!hasBookingCapacity(await readCapacity(this.domain), qualifyResult) ||
+        (!hasBookingCapacity(
+          await readCapacity(this.domain, tx),
+          qualifyResult,
+        ) ||
           qualificationHash({
             ...qualifyResult,
             callerPhone: assertedCallerPhone,
@@ -4155,12 +4158,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           rebookRefs(rebook.attemptRef).create,
           tx,
         );
+        // Acquire ORDERCORE's assignment/task/job/order locks in its own
+        // order before reading capacity. cancelOwnedOrder reuses these locks
+        // on the same executor. Its synchronous callback cannot await a read.
+        const locked =
+          tx &&
+          (await this.domain.ownedMobilityRepository?.loadOrderCancellationForUpdate(
+            tx,
+            bookingRef,
+          ));
         const qualified =
+          locked &&
+          originalConditions(locked.order) === rebook.originalHash &&
           replacement &&
           replacement.status === "prepared" &&
           replacement.payloadHash === proposal.payload.replacementHash &&
           (await this.qualifyReplacement(
-            currentOrder,
+            locked.order,
             replacement.payload,
             replacement.locationEvidenceRefs,
             context,

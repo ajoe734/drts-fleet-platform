@@ -1867,6 +1867,7 @@ describe("Codex review of 10829b270", () => {
       if (phase === "unchanged") {
         await confirmPair(h, ref, String(preview.data.proposal_ref));
         expect(writer.updateOrderWithCas).toHaveBeenCalledOnce();
+        expect(h.matrixReads).toEqual(["share", "read", "share", "read"]);
         return;
       }
       await h.arm(ref);
@@ -1874,6 +1875,7 @@ describe("Codex review of 10829b270", () => {
       const result = await gatewayConfirm(h, ref, ["utt_call-session_2"]);
       if (phase === "during lock")
         expect(writer.loadOrderCancellationForUpdate).toHaveBeenCalled();
+      expect(h.matrixReads).toEqual(["share", "read"]);
       expect.soft(writer.updateOrderWithCas).not.toHaveBeenCalled();
       expect.soft(result.data.status).not.toBe("cancelled");
       expect(h.order.status).toBe("created");
@@ -1974,12 +1976,10 @@ describe("Codex review of 10829b270", () => {
           receipt_status: "rejected",
           submitted: false,
         };
-        expect
-          .soft(result.data)
-          .toMatchObject({
-            ...data,
-            decision_status: mode === "reject" ? "rejected" : "corrected",
-          });
+        expect.soft(result.data).toMatchObject({
+          ...data,
+          decision_status: mode === "reject" ? "rejected" : "corrected",
+        });
         expect.soft(result.suggested_next_actions).toContain("request_handoff");
         const status = (operation_ref: string) =>
           h.run("get_operation_status", { operation_ref });

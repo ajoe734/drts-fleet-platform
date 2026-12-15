@@ -3,6 +3,7 @@ import type {
   BookingRequirements,
   VehicleEligibilityMatrixRecord,
 } from "@drts/contracts";
+import type { VoiceQueryExecutor } from "./voice-booking.repository";
 import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
 import type { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
@@ -15,9 +16,28 @@ export interface CapacitySources {
 // A dispatch refresh contains only registered vehicles. Take a new,
 // request-local copy of all persisted revisions instead. A missing reader,
 // an empty matrix or an unavailable store provides no proof of capacity.
-export async function readCapacity(sources: CapacitySources | undefined) {
+export async function readCapacity(
+  sources: CapacitySources | undefined,
+  tx?: VoiceQueryExecutor,
+) {
   const vehicles = sources?.vehicleEligibility;
   if (!vehicles || !sources?.vehicleMatrix) return null;
+  // V0025 revisions can be inserted as well as amended or replaced. Row
+  // locks alone miss a new revision. SHARE permits simultaneous readers and
+  // conflicts with both amendMatrix and replaceAll through the outer commit.
+  // Use a separate SELECT after the lock wait for a fresh READ COMMITTED view.
+  if (tx) {
+    await tx.query(
+      "LOCK TABLE admin.phase1_vehicle_eligibility_matrix IN SHARE MODE",
+    );
+    const { rows } = await tx.query<{ record: VehicleEligibilityMatrixRecord }>(
+      `SELECT record FROM admin.phase1_vehicle_eligibility_matrix
+       ORDER BY license_type ASC, effective_from DESC, updated_at DESC`,
+    );
+    return rows.length
+      ? { vehicles, matrix: rows.map((row) => row.record) }
+      : null;
+  }
   const matrix = await sources.vehicleMatrix.loadAll().catch(() => null);
   return matrix?.length ? { vehicles, matrix } : null;
 }

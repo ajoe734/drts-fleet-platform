@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { readCapacity } from "../../../apps/api/src/modules/voice-booking/voice-rebook-capacity";
 import { recordRebookFailure } from "../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -221,6 +222,7 @@ describe.skipIf(!connectionString)(
         undefined,
         {
           ownedMobility: owned,
+          ownedMobilityRepository: ownedRepository,
           vehicleEligibility,
           vehicleMatrix,
         },
@@ -672,6 +674,32 @@ describe.skipIf(!connectionString)(
     });
     // Storage boundary only. Use the same create intent shape as a new
     // proposal, without simulating a cancellation or a second caller answer.
+    it("reads a committed capacity reduction and fences matrix writes until the voice transaction commits", async () => {
+      const original = await vehicleMatrix.loadAll();
+      const sources = {
+        vehicleEligibility: new VehicleEligibilityService({} as never),
+        vehicleMatrix,
+      };
+      const reduced = original.map((row) => ({ ...row, luggageCapacity: 1 }));
+      const tryWriteLock = () =>
+        repository.withTransaction(async (writer) => {
+          await writer.query(
+            "LOCK TABLE admin.phase1_vehicle_eligibility_matrix IN ROW EXCLUSIVE MODE NOWAIT",
+          );
+        });
+      try {
+        await repository.withTransaction(async (tx) => {
+          expect((await readCapacity(sources))?.matrix).toEqual(original);
+          await vehicleMatrix.replaceAll(reduced);
+          expect((await readCapacity(sources, tx))?.matrix).toEqual(reduced);
+          await expect(tryWriteLock()).rejects.toMatchObject({ code: "55P03" });
+        });
+        await tryWriteLock();
+      } finally {
+        await vehicleMatrix.replaceAll(original);
+      }
+    });
+
     it.each(["failed", "expired"] as const)(
       "commits a %s rebooking intent and event together and never overwrites a committed order",
       async (outcome) => {

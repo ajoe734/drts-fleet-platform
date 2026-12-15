@@ -101,7 +101,13 @@ export function fixture({ withMatrix = true } = {}) {
   let savedOrder: typeof order;
   const query = async (sql: string, v: unknown[] = []) => {
     const rows = (...rows: unknown[]) => ({ rows });
-    if (sql === "SAVEPOINT voice_rebook_effect") {
+    if (sql.startsWith("LOCK TABLE admin.phase1_vehicle_eligibility_matrix")) {
+      matrixReads.push("share");
+    } else if (sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")) {
+      matrixReads.push("read");
+      const records = await domain.vehicleMatrix!.loadAll();
+      return rows(...records.map((record) => ({ record })));
+    } else if (sql === "SAVEPOINT voice_rebook_effect") {
       savedOrder = structuredClone(order);
     } else if (sql === "ROLLBACK TO SAVEPOINT voice_rebook_effect") {
       Object.assign(order, savedOrder);
@@ -410,8 +416,16 @@ export function fixture({ withMatrix = true } = {}) {
     cancelOwnedOrder: cancel,
     createVoiceOrder: create,
   };
+  const matrixReads: string[] = [];
   const domain = {
     ownedMobility,
+    ownedMobilityRepository: {
+      loadOrderCancellationForUpdate: async () => ({
+        order: { ...order },
+        assignment: null,
+        task: null,
+      }),
+    },
     ...(withMatrix
       ? {
           vehicleEligibility,
@@ -558,6 +572,7 @@ export function fixture({ withMatrix = true } = {}) {
     speech,
     access,
     ports,
+    matrixReads,
     domain,
     ownedMobility,
     change,
