@@ -1,0 +1,143 @@
+# Proposal only. Keep outside .github/workflows. COMPOSE owns activation.
+# The selector is testable offline. Every unconnected adapter fails closed.
+name: Voice audio verification proposal
+
+"on":
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        type: string
+        required: true
+        description: Full candidate commit SHA, independently locked by the controller
+      profile:
+        type: choice
+        required: true
+        default: D1_contract_unit
+        options:
+          [
+            D1_contract_unit,
+            media_only_deterministic,
+            D2_sip_audio_live_provider,
+          ]
+        description: Select a check only. This grants no approval or budget.
+
+# No push, schedule, pull_request_target, secrets, OIDC, services or writes.
+permissions: {}
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      profile: ${{ steps.source.outputs.profile }}
+    steps:
+      - id: source
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          REQUESTED_SHA: ${{ inputs.candidate_sha }}
+          REQUESTED_PROFILE: ${{ inputs.profile }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              sha="$PR_HEAD"
+              profile=D1_contract_unit
+              ;;
+            workflow_dispatch)
+              [[ "$GITHUB_REF" == refs/heads/main && "$PROTECTED" == true ]] || exit 1
+              sha="$REQUESTED_SHA"
+              profile="$REQUESTED_PROFILE"
+              case "$profile" in
+                D1_contract_unit|media_only_deterministic|D2_sip_audio_live_provider) ;;
+                *) exit 1 ;;
+              esac
+              ;;
+            *) exit 1 ;;
+          esac
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" != 0000000000000000000000000000000000000000 ]] || exit 1
+          printf 'sha=%s\nprofile=%s\n' "$sha" "$profile" >> "$GITHUB_OUTPUT"
+
+  # All adapters must compare the selected SHA to the independent pin and
+  # measured HEAD in a clean checkout. Never run PR code with privileged access.
+  offline:
+    needs: select
+    if: needs.select.outputs.profile == 'D1_contract_unit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: ${{ needs.select.outputs.sha }}
+    steps:
+      - name: Require COMPOSE collection and no-skip adapter
+        run: |
+          # preflightHostedPlan -> discoverOfflineFiles -> buildOfflinePlan
+          # -> isolated tests without egress -> verifyOfflineReport.
+          # Require offlinePassed. List missing modules separately, never as passes.
+          exit 1
+
+  postgis:
+    needs: select
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: ${{ needs.select.outputs.sha }}
+    steps:
+      - name: Require the same-head isolated D1_real_db receipt
+        run: |
+          # Bind the existing ci.yml voice-audio-d1 result to the PR head
+          # and run attempt. No second database or credential in this job.
+          # Missing, skipped, failed or mismatched receipt blocks D1_real_db.
+          exit 1
+
+  media:
+    needs: select
+    if: github.event_name == 'workflow_dispatch' && needs.select.outputs.profile == 'media_only_deterministic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ needs.select.outputs.sha }}
+    steps:
+      - name: Require offline media adapter
+        run: |
+          # Synthetic tracks and deterministic return/no-return comparison.
+          # No provider, hosted DB, telephony or live credit.
+          exit 1
+
+  d2:
+    needs: select
+    if: github.event_name == 'workflow_dispatch' && needs.select.outputs.profile == 'D2_sip_audio_live_provider'
+    environment: voice-audio-d2
+    concurrency:
+      group: voice-audio-d2
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: ${{ needs.select.outputs.sha }}
+    steps:
+      - name: Require protected controller and original provider preflight
+        run: |
+          # Independently check ref, exact SHA, reviewer, revocation, scope,
+          # pricing window, synthetic provenance and all input artifact bytes.
+          # preflightHostedPlan and checkPreflightAndWorkerProfile cannot grant access.
+          # Require an atomic budget hold and final evidence v2 pins before
+          # credentials, builds, compute, DB, TTS, SIP, provider or uploads.
+          # Only COMPOSE may invoke the approved run with EXECUTION_ENVELOPE
+          # (one task, zero retries, hard 900 s limit). No runner wired here.
+          exit 1
+      - name: Require teardown and verified private evidence
+        if: always()
+        run: |
+          # No owned run means no external action. Otherwise stop new work,
+          # close sessions, preserve observations, clean owned resources,
+          # reconcile usage and verify cleanup, even after failure or timeout.
+          # validateBundle -> verifyBundleArtifacts with independent pins.
+          # Scan and allowlist the summary before any upload (max 7 days).
+          # A failed gate must stay failed. See hosted-plan.md for recovery.
+          exit 1
