@@ -1,16 +1,24 @@
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import manifest from "../../../docs/03-runbooks/target-voice-customer-service-task-manifest.json";
-import { buildCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import schema from "../../fixtures/voice-customer-service/evidence-record.schema.json";
 import plan from "../../fixtures/voice-customer-service/stratified-corpus-plan.json";
 
 const owner = "VCS-LANGGEOQA-001";
+const load = createRequire(import.meta.url);
+// The shared ESM validator ships without declarations. Type its inputs here.
+const caseMap: {
+  buildCaseMap(
+    fixture: typeof catalog,
+    owners: typeof manifest.acceptance_case_owners,
+  ): unknown;
+} = load("../../e2e/voice-audio/case-map/case-map.mjs");
+
 // Use the existing offline validator for the 86 unique IDs, layers and owners.
 // Membership and applicability must never depend on the submitted records.
-buildCaseMap(catalog, manifest.acceptance_case_owners);
+caseMap.buildCaseMap(catalog, manifest.acceptance_case_owners);
 const assigned = catalog.cases.filter(
   (spec) => spec.full_acceptance_owner === owner,
 );
@@ -64,7 +72,6 @@ function obligations(spec: Spec) {
 
 // Draft 2020-12 with date-time checks. Resolve the locked ajv-formats peer
 // (Ajv 8) in this pnpm workspace, which also has Ajv 6.
-const load = createRequire(import.meta.url);
 const formats = load.resolve("ajv-formats", {
   paths: [resolve("node_modules/.pnpm")],
 });
