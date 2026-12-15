@@ -5385,3 +5385,166 @@ it.each([
   expect(d.rows.size).toBe(1);
   expect(f.store.writes).toHaveLength(reason === "ordinary read" ? 2 : 1);
 });
+
+async function activeCallbackToWait(recovered: boolean) {
+  const f = await setup("openai_realtime", admitted());
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  vi.stubEnv(
+    "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+    randomBytes(32).toString("base64"),
+  );
+  vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  let wire = f.wires[0]!;
+  wire.ready();
+  wire.start("initial");
+  const contact_ref = await verifyCallbackContact((call) =>
+    d.invoke(call, 1, "verify"),
+  );
+  const args = {
+    contact_ref,
+    callback_window: "tomorrow",
+    pending_goal: "support",
+  };
+  wire.propose("initial", "first", "prepare_callback", args);
+  await tick();
+  expect(wire.outputs()).toEqual([["first", "ok"]]);
+  const original = [...d.proposals.values()][0]!;
+  if (recovered) {
+    wire.close();
+    await tick(250);
+    wire = f.wires[1]!;
+    wire.ready();
+    await tick();
+    expect(restoredPreparation(wire).args).toMatchObject(args);
+  } else
+    wire.frame({
+      type: "response.done",
+      response: { id: "initial", status: "completed", output: [] },
+    });
+  const { handoffRef } = await requestOnAdmittedLeg(f, wire);
+  f.store.execute = d.throughGateway;
+  d.state.session.conversationMode = "handoff_wait";
+  const edit = {
+    ...args,
+    task_ref: original.taskRef,
+    callback_window: "evening",
+  };
+  return { f, d, wire, handoffRef, original, edit };
+}
+
+it.each(
+  [true, false].flatMap((recovered) =>
+    [
+      "window",
+      "presented",
+      "goal",
+      "queue",
+      "expired",
+      "accepted",
+      "owner",
+      "revoked",
+      "first goal",
+      "first expiry",
+      "first queue",
+    ].map((scenario) => [recovered, scenario] as const),
+  ),
+)(
+  "VA-R06 T edits the latest callback after an active draft enters a wait (recovered=%s, %s)",
+  async (recovered, scenario) => {
+    const { f, d, wire, handoffRef, original, edit } =
+      await activeCallbackToWait(recovered);
+    if (scenario === "first goal") edit.pending_goal = "other";
+    if (scenario === "first expiry")
+      original.expiresAt = new Date(0).toISOString();
+    if (scenario === "first queue") await f.queue.requestBridge(handoffRef);
+    wire.propose("handoff", "preview", "prepare_callback", edit);
+    await tick();
+    if (scenario.startsWith("first ")) {
+      expect(wire.outputs().at(-1)).toEqual(["preview", "rejected"]);
+      expect(d.proposals.size).toBe(1);
+      return;
+    }
+    expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+    expect(original.status).toBe("invalidated");
+    const preview = [...d.proposals.values()][1]!;
+    expect(preview).toMatchObject({
+      operationRef: original.operationRef,
+      proposalVersion: 2,
+      payload: {
+        waitingHandoffRef: handoffRef,
+        waitingLeaseEpoch: f.session.lease_epoch,
+      },
+    });
+    const old = {
+      name: "present_confirmation",
+      args: { proposal_ref: preview.proposalRef },
+    } as const;
+    const generation = recovered ? 2 : 1;
+    if (scenario === "presented") {
+      expect((await d.invoke(old, generation, "playing")).outcome).toBe("ok");
+      d.state.confirmation = {
+        state: "readback_playing",
+        intentId: preview.intentId,
+        proposalId: preview.proposalId,
+      };
+    }
+    if (scenario === "goal") edit.pending_goal = "other";
+    if (scenario === "expired") preview.expiresAt = new Date(0).toISOString();
+    if (scenario === "queue") {
+      await f.queue.complete(handoffRef);
+      await f.queue.enqueue({
+        voiceSessionId: "voice",
+        callId: "call",
+        resourceScopeId: "scope",
+        reason: "different",
+      });
+    }
+    if (scenario === "accepted")
+      d.state.confirmation = {
+        state: "accepted",
+        intentId: preview.intentId,
+        proposalId: preview.proposalId,
+      };
+    if (scenario === "owner") d.state.session.controlOwner = "human";
+    if (scenario === "revoked") d.grants.length = 0;
+    wire.propose("handoff", "edit", "prepare_callback", {
+      ...edit,
+      callback_window: "morning",
+    });
+    await tick();
+    const allowed = ["window", "presented"].includes(scenario);
+    expect(wire.outputs().at(-1)).toEqual([
+      "edit",
+      allowed ? "ok" : "rejected",
+    ]);
+    expect(d.rows.size).toBe(1);
+    expect(d.proposals.size).toBe(allowed ? 3 : 2);
+    expect(f.store.writes).toHaveLength(1);
+    if (!allowed) return;
+    // Exercise the API independently of the worker's retired set.
+    expect((await d.invoke(old, generation, "old")).error_code).toBe(
+      "PROPOSAL_EXPIRED",
+    );
+    expect(preview.status).toBe("invalidated");
+    expect(
+      d.query.mock.calls.some(
+        ([sql, params]) =>
+          sql.includes("UPDATE voice.confirmation") &&
+          params[2] === preview.proposalId,
+      ),
+    ).toBe(true);
+    expect([...d.proposals.values()][2]).toMatchObject({
+      proposalVersion: 3,
+      operationRef: original.operationRef,
+      status: "prepared",
+      payload: { callbackWindow: "morning", waitingHandoffRef: handoffRef },
+    });
+    expect((await f.queue.findActiveForSession("voice"))?.handoffId).toBe(
+      handoffRef,
+    );
+  },
+);
