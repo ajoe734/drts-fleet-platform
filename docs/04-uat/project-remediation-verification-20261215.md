@@ -179,6 +179,8 @@ runner目前每案主要驗INVITE/BYE、admission、RTP與audible，overall再�
 
 沒有本輪真PG／PBX／browser／provider／真機／deploy結果。相關工作已指定既有hosted runner與必要證據；不是以沒有PSTN作為不做音訊測試的理由。限縮測試只證明本次刪碼與正式邊界，完整功能由工作包逐項完成。
 
+> **2026-12-15 後續提交（Claude 複核）：** 上表及全文的「146 passed、3 todo」是原提交 `1680265c014b5651bd35f0ac5b3adbb13415457f` 的實跑結果，保留不改。後續提交將 V02 的 from 時間窗與排序、V14 的兩個未知時間案例改為 `it.fails`（共 4 案），V02 的 status/hint 語意與 V03 仍為 `it.todo`。`it.fails` 在缺口存在時由 Vitest 另列為 expected fail，**不計入 passed，也不是功能通過**；修好後會轉為失敗並要求移除 `.fails`。同一命令在後續提交的結果為 3 files / 55 passed / 4 expected fail / 2 todo。同一提交也修正了 Canonical consistency 檢出的 8 筆不存在路徑引用。
+
 ## 8. 下一步優先順序
 
 1. A01/V13接回現行任務與版本；V04與A06/A07先堵住工具契約和假綠判準。
@@ -191,7 +193,7 @@ runner目前每案主要驗INVITE/BYE、admission、RTP與audible，overall再�
 
 ## 9. 開發團隊書面回覆與不同意見
 
-請沿原PR／原task工作鏈回覆；可在`docs/04-uat/project-remediation-feedback-20261215.md`建立回饋文件，並回鏈此驗證。若不同意，提供可重查反證，不要只寫已完成或僅列unit測試數。
+請沿原PR／原task工作鏈回覆；可在 docs/04-uat/ 下新建 `project-remediation-feedback-20261215.md` 回饋文件，並回鏈此驗證。若不同意，提供可重查反證，不要只寫已完成或僅列unit測試數。
 
 | 欄位              | 必填內容                                                   |
 | ----------------- | ---------------------------------------------------------- |

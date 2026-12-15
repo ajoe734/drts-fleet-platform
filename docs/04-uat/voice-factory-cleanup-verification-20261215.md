@@ -6,21 +6,23 @@
 - 依據：使用者要求將未完工作任務化、檢查重複入口並刪除無用程式。本候選沿用原 cleanup task，沒有建立新的 runtime 看板。
 - 範圍：只清掉無正式 caller 的重複實作與孤立測試；不重寫正式 domain/controller/service，不保留 compatibility shim、不新增第二入口。
 
+> **2026-12-15 後續提交（Claude 複核）：** 本文的測試數字與「三個 `it.todo`」均為原提交 `1680265c014b5651bd35f0ac5b3adbb13415457f` 的實跑結果，保留不改。後續提交把其中可寫出不預設修法之斷言的兩項改為 `it.fails`：工作 A 的 from 時間窗與由新到舊排序各一案，工作 C 的兩個未知時間案例；工作 A 的 status/hint 語意與工作 B 仍為 `it.todo`。`it.fails` 會實際執行斷言，缺口存在時 Vitest 另列為 expected fail，**不計入 passed，也不代表功能通過**；修好後該案例會轉為失敗，須在同一修復中移除 `.fails`。修改後同一命令的結果為 3 files / 55 passed / 4 expected fail / 2 todo。已刪檔案在下表改以檔名表示，以通過 Canonical consistency 的路徑引用檢查。
+
 ## 一、呼叫關係及刪除判斷
 
 正式 HTTP 入口仍為 `VoiceBookingController.executeToolCall`（2793），在同方法 2846 建立 `VoiceDomainToolPorts`，2907 執行 `gateway.executeToolCall(body)`。`VoiceDomainToolPorts.executeToolCall`（379）派送 canonical tools。六 factory 並非六個實際對外 HTTP 入口；問題是維護中存在六套未接線的工具實作與各自的「通過」測試，容易把孤立測試誤當正式能力完成。
 
 已用 repo-wide `rg` 檔名/符號掃描及完整 tracked code/config export-symbol 搜尋核對 imports、barrels、dynamic 字串引用、TS/JS/JSON/YAML config；六檔每個 exported symbol 的引用均只在對應 unit 檔。`voice-booking` 與 app module 無動態目錄載入器把它們當產品入口。
 
-| 已刪 source                                                        |  基準行數 | 唯一非定義 caller                                | 正式承接                                                                                    |
-| ------------------------------------------------------------------ | --------: | ------------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `apps/api/src/modules/voice-booking/voice-booking-create-tools.ts` |       511 | `tests/unit/voice-customer-service/book.test.ts` | domain prepare 1397；confirmed effect 2600 起；draft/commands/OwnedMobility                 |
-| `apps/api/src/modules/voice-booking/voice-booking-change-tools.ts` |       916 | `change.test.ts`                                 | domain change 1549、cancel 1742、confirmed mutation                                         |
-| `apps/api/src/modules/voice-booking/voice-booking-query-tools.ts`  |       409 | `query.test.ts`                                  | domain list 1288、get 1349、operation 3946；**filters/sorting 尚有功能缺口，見工作 A**      |
-| `apps/api/src/modules/voice-booking/voice-refund-tools.ts`         |       382 | `refund.test.ts`                                 | domain prepare 2084 / confirmed effect；正式 PaymentRefundService                           |
-| `apps/api/src/modules/voice-booking/voice-callback-tools.ts`       |       384 | `callback.test.ts`                               | domain 2240/2283/3800 起；確認時正式 bindConfirmedCallbackRecipient + createCallbackDurable |
-| `apps/api/src/modules/voice-booking/voice-identity-tool-ports.ts`  |       563 | `auth.test.ts`                                   | domain begin 653、complete 846；AuthorizationService；**OTP method 尚有缺口，見工作 B**     |
-| 合計                                                               | **3,165** | 無正式 caller                                    | 不建 replacement factory                                                                    |
+| 已刪 source（原位於 apps/api/src/modules/voice-booking/） |  基準行數 | 唯一非定義 caller                                | 正式承接                                                                                    |
+| --------------------------------------------------------- | --------: | ------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `voice-booking-create-tools.ts`                           |       511 | `tests/unit/voice-customer-service/book.test.ts` | domain prepare 1397；confirmed effect 2600 起；draft/commands/OwnedMobility                 |
+| `voice-booking-change-tools.ts`                           |       916 | `change.test.ts`                                 | domain change 1549、cancel 1742、confirmed mutation                                         |
+| `voice-booking-query-tools.ts`                            |       409 | `query.test.ts`                                  | domain list 1288、get 1349、operation 3946；**filters/sorting 尚有功能缺口，見工作 A**      |
+| `voice-refund-tools.ts`                                   |       382 | `refund.test.ts`                                 | domain prepare 2084 / confirmed effect；正式 PaymentRefundService                           |
+| `voice-callback-tools.ts`                                 |       384 | `callback.test.ts`                               | domain 2240/2283/3800 起；確認時正式 bindConfirmedCallbackRecipient + createCallbackDurable |
+| `voice-identity-tool-ports.ts`                            |       563 | `auth.test.ts`                                   | domain begin 653、complete 846；AuthorizationService；**OTP method 尚有缺口，見工作 B**     |
+| 合計                                                      | **3,165** | 無正式 caller                                    | 不建 replacement factory                                                                    |
 
 追加清理 `voice-customer-service-ports.ts`：移除六個已無 caller 的 `VoiceIdentityToolPort`、`VoiceBookingCreateToolPort`、`VoiceBookingQueryToolPort`、`VoiceBookingChangeToolPort`、`VoiceRefundToolPort`、`VoiceCallbackToolPort` 及其孤立的兩個 type imports。保留 `VoiceVerifiedExecutionContext`、`VoiceConfirmationEffectHandler` 等仍由 handoff/confirmation/geo 引用的共同型別。保留 `VoiceHandoffToolPorts`，它確實由正式 domain 使用。
 

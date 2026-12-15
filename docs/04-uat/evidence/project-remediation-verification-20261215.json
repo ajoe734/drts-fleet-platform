@@ -574,5 +574,40 @@
     ],
     "overlap_with_cleanup_source_paths": false,
     "claim": "Audited product/test baseline remains code_audit_sha plus this candidate; no claim to have run the newly merged orchestrator tests."
-  }
+  },
+  "follow_up_changes": [
+    {
+      "by": "Claude re-check of this pull request",
+      "date": "2026-12-15",
+      "based_on_commit": "1680265c014b5651bd35f0ac5b3adbb13415457f",
+      "note": "Every entry above this key is the unchanged record of the original candidate, including its hashes and test totals.",
+      "changes": [
+        "Replaced eight backticked citations of paths that do not exist, reported by the Canonical consistency check, with file names.",
+        "Replaced the V02 from-window, V02 recency-order and V14 unknown-deadline todos with it.fails cases that run real assertions against the formal caller.",
+        "Kept V02 status/hint semantics and V03 OTP methods as it.todo, because no assertion would hold for every acceptable fix."
+      ],
+      "file": {
+        "path": "tests/unit/voice-customer-service/formal-domain-regression.test.ts",
+        "before_blob_sha": "119c35fcdbfdf693494e14d756dddf09d043258c",
+        "after_blob_sha": "534ddc4c0b2a4ceb4dacf9c902a7046ff8218e91",
+        "after_sha256": "e4d6c8bc448054605fa1a302e2ef3079dea7fff9f5db620772c197aa79fe21ec"
+      },
+      "command": "timeout 170s node_modules/.bin/vitest run tests/unit/voice-customer-service/formal-domain-regression.test.ts tests/unit/voice-customer-service/book.test.ts tests/unit/voice-customer-service/refund.test.ts --maxWorkers=1 --no-file-parallelism",
+      "result": {
+        "exit": 0,
+        "files": 3,
+        "passed": 55,
+        "expected_fail": 4,
+        "todo": 2,
+        "total": 61
+      },
+      "expected_fail_is_not_a_pass": true,
+      "observed_failures_without_fails_marker": [
+        "list_bookings with from=2026-12-05T00:00:00+08:00 returned both orders instead of only the later one",
+        "list_bookings returned orders in authorization order instead of most recent first",
+        "getTaskForRead returned dueAt 1970-01-01T00:00:00.000Z for a natural-language window",
+        "getTaskForRead returned dueAt 1970-01-01T00:00:00.000Z for an inverted window"
+      ]
+    }
+  ]
 }

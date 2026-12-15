@@ -333,8 +333,48 @@ describe("formal domain queries after test-only factory removal", () => {
     ).not.toHaveBeenCalled();
   });
 
+  // Known formal gaps (work item V02). `it.fails` runs a real assertion that
+  // currently fails; Vitest reports it as "expected fail", separately from
+  // passed. It is NOT a functional pass. Once the fix lands, each case fails with
+  // "Expect test to fail": remove `.fails` in that same change so the
+  // assertion stays as a regression. The cases above run the same list flow
+  // and fail normally if the fixture breaks.
+  const secondOrder = "order-formal-2";
+  const listRefs = async (
+    args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
+  ) => {
+    const h = fixture();
+    h.orders.set(
+      secondOrder,
+      order({ orderId: secondOrder, createdAt: "2026-12-10T00:00:00.000Z" }),
+    );
+    const result = await h.ports.executeToolCall(
+      { name: "list_bookings", args },
+      h.context([ORDER, secondOrder]),
+    );
+    return (result.data.bookings as Array<{ booking_ref: string }>).map(
+      (booking) => booking.booking_ref,
+    );
+  };
+
+  it.fails(
+    "KNOWN GAP V02 (expected to fail): list_bookings applies the from window on the formal caller",
+    async () => {
+      expect(await listRefs({ from: "2026-12-05T00:00:00+08:00" })).toEqual([
+        secondOrder,
+      ]);
+    },
+  );
+
+  it.fails(
+    "KNOWN GAP V02 (expected to fail): list_bookings returns the most recent booking first, whatever the authorization order",
+    async () => {
+      expect(await listRefs({})).toEqual([secondOrder, ORDER]);
+    },
+  );
+
   it.todo(
-    "R03 query gap: enforce list_bookings from/to/status/hint and deterministic recency ordering on the formal caller",
+    "R03 query gap: define and enforce list_bookings status/hint semantics on the formal caller",
   );
 });
 
@@ -736,7 +776,7 @@ describe("formal identity and callback path", () => {
       );
       // Assert the production INSERT parameters captured by the shared SQL
       // transport. The public task projection has a separate known defect:
-      // mapDbTaskRow turns a null due_at into 1970-01-01 (todo below).
+      // mapDbTaskRow turns a null due_at into 1970-01-01 (known-defect cases below).
       // Do not call that sentinel a caller-confirmed time or a passing readback.
       expect(h.tasks[0]).toMatchObject({
         scheduled_at: scheduledAt,
@@ -755,10 +795,39 @@ describe("formal identity and callback path", () => {
     },
   );
 
+  // Still a todo (work item V03): the fix may deliver voice/callback OTP or
+  // report the method as unavailable, and this fixture cannot observe the
+  // delivery channel, so no assertion here would hold for both outcomes.
   it.todo(
     "R03 identity gap: enforce supported OTP methods and offer a working landline flow in the formal caller",
   );
-  it.todo(
-    "R03 callback projection gap: preserve unknown due_at as unknown instead of projecting 1970-01-01",
+
+  // Known formal defect (work item V14), same `it.fails` convention as the
+  // V02 cases above. The assertion does not choose the fix: an unknown
+  // deadline may stay null or come from a documented SLA, but it must not be
+  // read back as the 1970 epoch. The schedule cases above run the same flow
+  // and fail normally if the fixture breaks.
+  it.fails.each([
+    "今天下午三點後",
+    "2030-01-01T03:00:00Z..2030-01-01T02:00:00Z",
+  ])(
+    "KNOWN DEFECT V14 (expected to fail): callback readback for %s does not project the 1970 epoch as dueAt",
+    async (window) => {
+      const h = await callbackFixture();
+      const prepared = await h.execute({
+        name: "prepare_callback",
+        args: {
+          contact_ref: await h.verify(),
+          callback_window: window,
+          pending_goal: "請專員回撥",
+        },
+      });
+      const confirm = await h.present(String(prepared.data.proposal_ref));
+      const result = await confirm();
+      const task = await h.callbacks.getTaskForRead(
+        String(result.data.callback_ref),
+      );
+      expect(task?.dueAt).not.toBe(new Date(0).toISOString());
+    },
   );
 });
