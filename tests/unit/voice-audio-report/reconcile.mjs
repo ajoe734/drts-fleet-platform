@@ -6,6 +6,7 @@ import {
   timestamp,
 } from "../../e2e/voice-audio/evidence/format.mjs";
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
+import { verifyBundleArtifacts } from "../../e2e/voice-audio/evidence/store.mjs";
 import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
@@ -97,7 +98,8 @@ export function deriveHarnessOutcome(record) {
 // that do not carry the D2 obligation at all have nothing to gate on here;
 // their formal status is decided at the case level (`not_applicable`).
 export function deriveFormalStatus(record, requiresD2Report) {
-  if (record.status !== "pass") return FORMAL_STATUS_BY_UNDERLYING[record.status];
+  if (record.status !== "pass")
+    return FORMAL_STATUS_BY_UNDERLYING[record.status];
   if (requiresD2Report && record.evidenceLabel !== LIVE) return "not_run";
   return "passed";
 }
@@ -124,10 +126,12 @@ function correlationGaps(record) {
 // happens to match the canonical `VCS-<TEAM>-001` identity shape. A
 // syntactically valid but wrong owner is still a false remediation claim.
 // This still does not make the claim verified fix evidence;
-// `withRetestVerification` below is what actually clears a fail/blocked
-// attempt's gaps, once a later attempt for the same case, profile and
-// (when this case owes the report a D2 run) verified-artifact state
-// actually passes.
+// `withRetestVerification`/`remediationFulfilled` below are what actually
+// clear a fail/blocked attempt's gaps, once every case named in the claim's
+// own `retestScope` has a later, explicitly `retestOf`-tagged attempt under
+// a genuinely new candidate SHA and the same profile that actually passes
+// (and, for a case that owes this report a D2 run, also carries verified
+// artifact bytes).
 function remediationGaps(remediation, caseId, state) {
   if (!plainObject(remediation)) {
     return ["missing_owner", "missing_fix_task", "missing_retest_scope"];
@@ -174,69 +178,48 @@ function scopeIdentity(candidateSha, profile, scopeSha256) {
   return `${candidateSha}\u0000${profile}\u0000${scopeSha256}`;
 }
 
-// Mirrors the artifact-reference walk `evidence/store.mjs`'s own
-// `verifyBundleArtifacts` uses to size its `verifiedArtifactCount` (every
-// distinct `{ uri, sha256 }` controlled-artifact reference reachable from
-// `run`/`cases`). This performs no I/O and checks no bytes -- it is not a
-// second verifier, only a structural recount.
-//
-// IMPORTANT, DOCUMENTED LIMITATION (tracked against this milestone's review
-// history): every field this walk -- or `verifyBundleArtifacts`'s own
-// return value -- produces is a pure function of the bundle's own public
-// JSON (which already carries each artifact's declared `sha256`). Binding a
-// caller's `artifactVerification` claim to this walk's exact output (see
-// `recordAttempt` below) can therefore only catch a claim that is
-// internally inconsistent with the bundle it describes (wrong count, wrong
-// reference identity, mismatched summary hashes); it cannot, and
-// structurally never can, prove that the caller actually resolved and
-// hashed the referenced bytes rather than recomputing these same public
-// fields. Reconcile.mjs is deliberately I/O-free and reuses
-// `evidence/validate.mjs`/`evidence/store.mjs` rather than re-implementing
-// a byte verifier, so closing that residual gap requires a trusted,
-// out-of-band caller discipline (always pass through the literal return of
-// `verifyBundleArtifacts`, never a hand-assembled lookalike), not more
-// structural recomputation here.
-function collectArtifactReferences(bundle) {
-  const seen = new Map();
-  function collect(value) {
-    if (value === null || typeof value !== "object") return;
-    if (Object.hasOwn(value, "uri")) {
-      seen.set(value.sha256, value.uri);
-      return;
-    }
-    for (const child of Object.values(value)) collect(child);
-  }
-  collect({ run: bundle.run, cases: bundle.cases });
-  return seen;
-}
+// A caller's `artifactVerification` claim must be distinguishable from a
+// hand-assembled lookalike, not merely internally consistent with the
+// bundle it describes. Every field `evidence/store.mjs`'s real
+// `verifyBundleArtifacts` returns (`runSha256`/`scopeSha256`/`planSha256`/
+// `livePasses`/`budgetVerified`/`verifiedArtifactCount`) is itself a pure
+// function of the bundle's own already-public JSON, so matching those
+// values alone -- as earlier review rounds showed -- can be replicated by a
+// caller that never resolved or hashed a single artifact byte. Genuineness
+// is instead tracked by *object identity*: `verifyAttemptArtifacts` below is
+// the only function that can produce a value `recordAttempt` accepts, and it
+// does so by actually calling the real `verifyBundleArtifacts` (performing
+// the byte-level resolve/hash/PCM/echo checks `evidence/store.mjs` defines)
+// and registering its exact return object in this module-private
+// `WeakSet`. A structurally identical object literal built by any other
+// means is never a member of this `WeakSet` and is therefore always
+// rejected -- there is no longer any shape a caller can forge by
+// recomputing public bundle fields.
+const verifiedArtifactAttestations = new WeakSet();
 
-function countArtifactReferences(bundle) {
-  return collectArtifactReferences(bundle).size;
-}
-
-// Binds a claimed `verifiedReferences` list to the bundle's own exact set of
-// controlled-artifact references (by `sha256`+`uri` identity, not just
-// cardinality). This closes the narrower gap where a claim could carry the
-// right count but a different, substituted set of references than the
-// bundle it is attached to.
-function sameArtifactReferenceSet(declared, bundle) {
-  if (!Array.isArray(declared)) return false;
-  const actual = collectArtifactReferences(bundle);
-  if (declared.length !== actual.size) return false;
-  const seen = new Set();
-  for (const reference of declared) {
-    if (
-      !plainObject(reference) ||
-      typeof reference.sha256 !== "string" ||
-      typeof reference.uri !== "string" ||
-      actual.get(reference.sha256) !== reference.uri ||
-      seen.has(reference.sha256)
-    ) {
-      return false;
-    }
-    seen.add(reference.sha256);
-  }
-  return true;
+/**
+ * The only supported way to obtain a value for an attempt's
+ * `artifactVerification` field. Genuinely calls `evidence/store.mjs`'s
+ * `verifyBundleArtifacts(bundle, pins, resolveArtifact)` -- the resolver is
+ * the caller's own artifact byte source (an in-memory map in tests, the
+ * authorized hosted environment's controlled-artifact store in a formal
+ * run) -- and returns an attestation object that `recordAttempt` can
+ * recognize as genuine. A caller that wants to assert unverified evidence
+ * simply omits `artifactVerification` entirely; there is no path to a
+ * value this function did not itself produce.
+ */
+export async function verifyAttemptArtifacts(bundle, pins, resolveArtifact) {
+  const result = await verifyBundleArtifacts(bundle, pins, resolveArtifact);
+  const attestation = {
+    runSha256: result.runSha256,
+    scopeSha256: result.scopeSha256,
+    planSha256: result.planSha256,
+    livePasses: result.livePasses,
+    budgetVerified: result.budgetVerified,
+    verifiedArtifactCount: result.verifiedArtifactCount,
+  };
+  verifiedArtifactAttestations.add(attestation);
+  return attestation;
 }
 
 function groupCounts(cases) {
@@ -325,8 +308,7 @@ function validateCaseMapDenominator(caseMap, requireCanonicalFixture) {
     return;
   }
   check(
-    plainObject(caseMap.fixture) &&
-      typeof caseMap.fixture.sha256 === "string",
+    plainObject(caseMap.fixture) && typeof caseMap.fixture.sha256 === "string",
     "caseMap.fixture",
     "invalid_case_map_fixture",
   );
@@ -380,6 +362,7 @@ function recordAttempt(attempt, path, state) {
     pins,
     remediation,
     artifactVerification,
+    retestOf,
   } = attempt;
   commitSha(candidateSha, `${path}.candidateSha`);
   check(
@@ -393,35 +376,41 @@ function recordAttempt(attempt, path, state) {
     `${path}.remediation`,
     "invalid_remediation",
   );
+  // `retestOf` names the specific fix task a later attempt is retesting, so
+  // that `remediationFulfilled` below never has to *infer* a relationship
+  // between an unrelated later pass and an earlier failure's remediation
+  // claim just because they happen to share a case and profile -- it is
+  // only ever read from this explicit tag.
+  check(
+    retestOf === undefined ||
+      (plainObject(retestOf) &&
+        typeof retestOf.fixTaskId === "string" &&
+        TASK_ID_PATTERN.test(retestOf.fixTaskId)),
+    `${path}.retestOf`,
+    "invalid_retest_of",
+  );
+  const retestOfFixTaskId = retestOf?.fixTaskId ?? null;
   check(plainObject(bundle), `${path}.bundle`, "invalid_bundle");
   check(plainObject(pins), `${path}.pins`, "invalid_pins");
 
   // Directly use the existing validateBundle contract; it is the single
   // source of truth for schema, correlation and outcome checks against the
   // pinned scope/plan. It only checks structure/consistency, never artifact
-  // bytes; `artifactVerification` below is how a caller that separately ran
-  // `evidence/store.mjs`'s `verifyBundleArtifacts` can hand over that real
-  // result. It is bound to this exact bundle's own `validateBundle` summary
-  // (same run/scope/plan hashes and live-pass count) and to the bundle's
-  // own exact set of controlled-artifact references (not just their count,
-  // which could otherwise be satisfied by a different, substituted set of
-  // the same size) instead of being an arbitrary caller-settable boolean;
-  // its absence is treated as unverified rather than as a pass. As
-  // documented on `collectArtifactReferences` above, this binding still
-  // cannot prove the caller actually performed the byte-level verification
-  // `verifyBundleArtifacts` does -- that is an out-of-band caller-discipline
-  // requirement this pure, I/O-free function cannot enforce by itself.
+  // bytes; `artifactVerification` below is how a caller that genuinely ran
+  // `verifyAttemptArtifacts` (which itself calls `evidence/store.mjs`'s real
+  // `verifyBundleArtifacts`) hands over that result. Acceptance requires
+  // both (a) `WeakSet` membership -- proof this exact object was produced by
+  // a real, byte-level verification call, never a hand-assembled lookalike
+  // -- and (b) that its `runSha256`/`scopeSha256`/`planSha256` match this
+  // exact bundle's own `validateBundle` summary, since `runSha256` hashes
+  // `bundle.run` (which transitively hashes every case's full record,
+  // including every controlled-artifact reference it carries); a caller
+  // cannot attach a genuine attestation obtained for a *different* bundle to
+  // this one. Its absence is treated as unverified rather than as a pass.
   const summary = validateBundle(bundle, pins);
   check(
     artifactVerification === undefined ||
-      (plainObject(artifactVerification) &&
-        Number.isInteger(artifactVerification.verifiedArtifactCount) &&
-        artifactVerification.verifiedArtifactCount ===
-          countArtifactReferences(bundle) &&
-        sameArtifactReferenceSet(
-          artifactVerification.verifiedReferences,
-          bundle,
-        ) &&
+      (verifiedArtifactAttestations.has(artifactVerification) &&
         artifactVerification.runSha256 === summary.runSha256 &&
         artifactVerification.scopeSha256 === summary.scopeSha256 &&
         artifactVerification.planSha256 === summary.planSha256 &&
@@ -477,17 +466,21 @@ function recordAttempt(attempt, path, state) {
     // that fact once, here, so it cannot be bypassed by an unrelated later
     // pass that merely happens to share the case and profile.
     let hasValidRemediation = null;
+    let remediationClaim = null;
     if (record.status === "fail" || record.status === "blocked") {
       if (correlationGaps(record).length > 0) {
         gaps.push("missing_deidentified_correlation");
       }
-      const remediationIssues = remediationGaps(
-        remediation?.[caseId],
-        caseId,
-        state,
-      );
+      const caseRemediation = remediation?.[caseId];
+      const remediationIssues = remediationGaps(caseRemediation, caseId, state);
       gaps.push(...remediationIssues);
       hasValidRemediation = remediationIssues.length === 0;
+      if (hasValidRemediation) {
+        remediationClaim = {
+          fixTaskId: caseRemediation.fixTaskId,
+          retestScope: [...caseRemediation.retestScope],
+        };
+      }
     }
 
     pendingEntries.push({
@@ -508,6 +501,8 @@ function recordAttempt(attempt, path, state) {
         evidenceLabel: record.evidenceLabel ?? null,
         artifactsVerified,
         hasValidRemediation,
+        remediation: remediationClaim,
+        retestOfFixTaskId,
         gaps: [...new Set(gaps)],
         bundleSummary: {
           evidenceClass: summary.evidenceClass,
@@ -529,43 +524,100 @@ function recordAttempt(attempt, path, state) {
   }
 }
 
+function retestGroupKey(candidateSha, profile, fixTaskId) {
+  return JSON.stringify([candidateSha, profile, fixTaskId]);
+}
+
+// Indexes every `passed`, explicitly `retestOf`-tagged attempt across *all*
+// cases (not just one case's own history) by the exact candidate SHA +
+// profile + fix-task identity it declared itself a retest of. Grouping is
+// global because a remediation's own `retestScope` can name multiple cases,
+// and whether that claim is fulfilled can only be answered by looking at
+// every named case's history at once, not any single case's history in
+// isolation.
+function buildRetestIndex(state) {
+  const groups = new Map();
+  for (const [caseId, history] of state.caseHistories) {
+    for (const entry of history) {
+      if (entry.formalStatus !== "passed" || !entry.retestOfFixTaskId) {
+        continue;
+      }
+      const key = retestGroupKey(
+        entry.candidateSha,
+        entry.profile,
+        entry.retestOfFixTaskId,
+      );
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          candidateSha: entry.candidateSha,
+          profile: entry.profile,
+          fixTaskId: entry.retestOfFixTaskId,
+          byCase: new Map(),
+        };
+        groups.set(key, group);
+      }
+      const existing = group.byCase.get(caseId);
+      if (!existing || entry.attemptedAt < existing.attemptedAt) {
+        group.byCase.set(caseId, entry);
+      }
+    }
+  }
+  return [...groups.values()];
+}
+
 // A fail/blocked attempt's remediation metadata (owner/fix-task/retest-scope)
 // is only a claim. It is never treated as verified fix evidence; the gap is
-// only cleared once some later attempt for the same case and the same
-// `profile` (a fix normally lands as a new candidate SHA retested under the
-// same methodology; a retest that instead switches to a different, possibly
-// weaker, profile is not evidence that the original failure was fixed)
-// actually reports a `passed` formal status (never a media-only "pass" that
-// never reached `passed` in the first place) and, for a case that owes this
-// report a D2 run, also carries its own verified artifact bytes
-// (`artifactsVerified === true`) -- a live-but-unverified pass is no more a
-// credible retest of a D2 obligation than an unverified one is a credible
-// first pass. This keeps "no evidence yet" and "retested and actually
-// passed" distinguishable instead of collapsing both into an empty gap list
-// as soon as a remediation record, or any unrelated later pass, is attached.
+// only cleared once every case the claim itself named in `retestScope` --
+// not just this one case -- has a later, explicitly `retestOf`-tagged
+// attempt (naming this exact `fixTaskId`, never an unrelated one) that ran
+// under a genuinely new candidate SHA (a retest that reuses the same
+// candidate SHA that failed is not evidence anything was fixed) and the
+// same `profile` (a retest that instead switches to a different, possibly
+// weaker, profile is not evidence that the original failure was fixed),
+// reports a `passed` formal status (never a media-only "pass" that never
+// reached `passed` in the first place), and, for whichever of those cases
+// owes this report a D2 run, also carries its own verified artifact bytes
+// (`artifactsVerified === true`). This keeps "no evidence yet" and "every
+// named case retested, under one new candidate, and actually passed"
+// distinguishable instead of crediting a partial retest (some but not all
+// of `retestScope` passing) or an unrelated later pass that merely happens
+// to share the case and profile.
 //
-// Crucially, a later pass is only ever a credible *retest of this specific
-// failure's remediation* when the failure itself actually carried a
-// verifiable remediation claim (`entry.hasValidRemediation`, set once in
-// `recordAttempt` from the same-case/same-profile/known-owner checks in
-// `remediationGaps`). A failure that never named a real fix task, owner or
-// retest scope has no remediation for any later attempt to be a retest of;
-// an unrelated later pass under the same case/profile must not be credited
-// as if it resolved a failure nobody ever claimed to have fixed.
-function withRetestVerification(history, requiresD2Report) {
-  return history.map((entry, index) => {
+// A later pass is only ever a credible *retest of this specific failure's
+// remediation* when the failure itself actually carried a verifiable
+// remediation claim (`entry.remediation`, set once in `recordAttempt` from
+// the same-case/known-owner checks in `remediationGaps`). A failure that
+// never named a real fix task, owner or retest scope has no remediation for
+// any later attempt to be a retest of.
+function remediationFulfilled(entry, retestGroups, state) {
+  if (!entry.remediation) return false;
+  const { fixTaskId, retestScope } = entry.remediation;
+  return retestGroups.some(
+    (group) =>
+      group.fixTaskId === fixTaskId &&
+      group.profile === entry.profile &&
+      group.candidateSha !== entry.candidateSha &&
+      retestScope.every((scopedCaseId) => {
+        const retestEntry = group.byCase.get(scopedCaseId);
+        if (!retestEntry || !(retestEntry.attemptedAt > entry.attemptedAt)) {
+          return false;
+        }
+        const scopedCaseEntry = state.caseEntries.get(scopedCaseId);
+        return (
+          !caseRequiresD2Report(scopedCaseEntry) ||
+          retestEntry.artifactsVerified === true
+        );
+      }),
+  );
+}
+
+function withRetestVerification(history, retestGroups, state) {
+  return history.map((entry) => {
     if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
       return entry;
     }
-    const laterPass =
-      entry.hasValidRemediation === true &&
-      history.slice(index + 1).some(
-        (later) =>
-          later.formalStatus === "passed" &&
-          later.profile === entry.profile &&
-          (!requiresD2Report || later.artifactsVerified === true),
-      );
-    if (laterPass) return entry;
+    if (remediationFulfilled(entry, retestGroups, state)) return entry;
     return {
       ...entry,
       gaps: [...new Set([...entry.gaps, "pending_remediation_verification"])],
@@ -694,8 +746,11 @@ function scopeReports(cases) {
       }
       const match = caseResult.byScope.find(
         (scope) =>
-          scopeIdentity(scope.candidateSha, scope.profile, scope.scopeSha256) ===
-          key,
+          scopeIdentity(
+            scope.candidateSha,
+            scope.profile,
+            scope.scopeSha256,
+          ) === key,
       );
       if (!match) {
         return {
@@ -803,6 +858,7 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
     }
   });
 
+  const retestGroups = buildRetestIndex(state);
   const cases = [...state.caseEntries.entries()].map(([caseId, caseEntry]) => {
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const history = withRetestVerification(
@@ -813,7 +869,8 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
             ? 1
             : 0,
       ),
-      requiresD2Report,
+      retestGroups,
+      state,
     );
     const scopes = byScope(caseEntry, history, requiresD2Report);
     return {
