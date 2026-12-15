@@ -2,7 +2,7 @@
 
 `VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212` 的 VA-R06 離線驗收紀錄。基準為 `f072287ee20d275152616557a7ea83e37227d325`。首輪實作與測試的版本為 `b03227d6eae131c8a185bd0169f04bf42346e92b`。最終候選 SHA、PR 與驗證結果由同一任務的 handoff 記錄。
 
-最新退修結果見文末「PR #3968 掛斷與告知競態」。下列命令以交審前的 dev 為基準，合併後重跑時可將 `origin/dev` 固定在 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。
+最新退修結果見文末「PR #3968 整合分片 4/4 的回讀回歸」。下列命令以驗證當時的 dev 為基準，各輪所用 SHA 見對應紀錄。
 
 ## 重跑方式
 
@@ -161,3 +161,65 @@ timeout 120s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/
 - `apps/api/src/modules/voice-booking/voice-booking.repository.ts` 的 `createOrGetTaskIntent` 第 1385–1404 行依序送出 session、action、task、operation、effect、目標類型、目標參照、status。`mapIntentRow` 依欄名回傳，V0147 以 session 與 operation 去重。
 - `tests/unit/audit-voice-application-regression-20261018/qualified-readback-composition.test.ts` 第 162–181 行的資料庫替身依 session、task、operation、action 取值，以第三個參數去重並固定 status。正式 `VoiceDomainToolPorts.savePreparedProposal.matchesIntent` 正確拒絕錯置的資料。
 - 此檔在本輪寫入範圍外。待協調後只修正替身的入參對應、去重及狀態，保留原斷言、正式核對及 REBOOK 邏輯，再重跑單檔、既有套件與整合分片。
+
+## PR #3968 整合分片 4/4 的回讀回歸
+
+本次從工作錨點 `a014c45b0bf50203c6970baab76cae28f182152b` 一般合併 dev `f81248dd0cbf3eb47eb904fb89e896fe474b88e2`。合併後重現版本為 `5b164139d1d6c1004c227e584edd5a9046638bb1`，替身修正版為 `f77acf47c19613875fc3c919580d82466a03ebdf`。本輪保留 #3972 的地址回讀、前述橋接與 A–E 修正。未改正式 ports、REBOOK 或 DEV-3。原十案自 `describe` 起的內容雜湊完全相同。
+
+2026-12-15 10:25 UTC 查詢錨點的 [CI 49507364097](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49507364097) 有 11 項通過、4 項略過，Product smoke acceptance 和 Voice audio D1 排隊。[整合 49507364120](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49507364120) 的 candidate 通過、10 項略過，changes 與 Repo classification 排隊。查詢時兩者均無最終結論，未重送。
+
+### 三案失敗的修正與隔離驗證
+
+`qualified-readback-composition.test.ts` 的 `harness` 僅更改 `INSERT INTO voice.intent` 資料庫替身。依 `VoiceBookingRepository.createOrGetTaskIntent` 傳入的 session、action、task、operation、effect、目標類型、目標參照與 status 還原資料列，依 V0147 的 `uq_voice_intent_session_operation_ref` 限定同一通話與非空 operation。狀態直接取第八個參數。保留 `mapIntentRow` 與 `VoiceDomainToolPorts.savePreparedProposal` 的 `matchesIntent` 檢查。
+
+下列指令從根目錄重跑。第一個指令單獨執行原十案。第二個指令只在記憶體內對同一測試模組加一案，經正式 repository 與同一替身跑並行重試、循序重送、不同通話同 operation、同一 task 不同 operation 和目標欄位。這些是行程內模擬，沒有驗證 PostgreSQL 的鎖或交易隔離。
+
+```bash
+timeout 120s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/audit-voice-application-regression-20261018/qualified-readback-composition.test.ts --reporter=verbose
+timeout 120s node --input-type=module <<'JS'
+import { startVitest } from "vitest/node";
+const file = "tests/unit/audit-voice-application-regression-20261018/qualified-readback-composition.test.ts";
+const probe = `
+it("checks intent identity across sessions and concurrent retries", async () => {
+  const { repository } = await harness();
+  const create = { voiceSessionId: SESSION_ID, action: "create_owned_order",
+    taskRef: "task", operationRef: "op", effect: "create_booking" };
+  const other = { ...create, voiceSessionId: "33333333-3333-4333-8333-333333333333" };
+  const change = { ...create, operationRef: "op2", action: "change_booking",
+    effect: "change_booking", targetResourceType: "order", targetResourceRef: "order-1" };
+  const [a, retry, b, c] = await Promise.all(
+    [create, create, other, change].map(input => repository.createOrGetTaskIntent(input))
+  );
+  expect.soft(a).toMatchObject({ ...create, status: "drafting", targetResourceType: null, targetResourceRef: null });
+  expect.soft(retry).toEqual(a);
+  expect.soft(b).toMatchObject({ ...other, status: "drafting" });
+  expect.soft(c).toMatchObject({ ...change, status: "collecting" });
+  expect.soft(new Set([a.intentId, b.intentId, c.intentId]).size).toBe(3);
+  expect.soft(await repository.createOrGetTaskIntent(create)).toEqual(a);
+  expect.soft(await repository.listSessionIntents(SESSION_ID)).toHaveLength(2);
+  expect.soft(await repository.listSessionIntents(other.voiceSessionId)).toEqual([b]);
+});
+`;
+const ctx = await startVitest("test", [file], {
+  watch: false, maxWorkers: 1, testTimeout: 20000, reporters: ["verbose"]
+}, { plugins: [{name: "intent-probe", enforce: "pre", transform(code, id) {
+  if (id.endsWith(file)) return code + "\n" + probe;
+}}] });
+await ctx.close();
+JS
+```
+
+本輪沿用前述專項、20 檔、11 檔 ports、DEV-3 原 blob、DTMF、型別、ESLint、Prettier、diff 與提交檢查。另跑下列兩項。使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。主工作區 `.local/voice-w7-provider-recovery-20261212/readback-a014c45b0b/` 保存 `merge.sha`、`scope.log`、`anchor-checks.json`、`*.commands`、`*.results` 及下列日誌。
+
+```bash
+timeout 140s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/voice-w7-provider-recovery-20261212 -t 'PBX opening|PBX terminal|PBX shutdown|PBX keeps concurrent|call.ended|call.rejected|VA-R06 B' --reporter=verbose
+timeout 150s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/voice-r03-geo-ordinary-taxi-pickup-align-20261211/pickup.test.ts
+```
+
+| Finding／驗收項                                                  | 依據與修改位置                                         | 重現與修正結果                                                                                                                                                   | 證據及限制                                                                                                                                        |
+| ---------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 原第 584、695、847 行的 `prepare_booking` 回 `rejected`          | 回讀組裝的 intent 替身及正式 `matchesIntent`           | `5b164139d` 7 過、3 敗，退出 1。修正版原十案 10/10，退出 0。涵蓋確認回讀、行李與特殊需求、HTTP 用戶端至 controller 的行程內組裝。                                | `before.log`、`after.log`、`tests-audit.log`，零略過                                                                                              |
+| 不同通話共用同一 intent、狀態錯誤                                | `createOrGetTaskIntent`、`listSessionIntents` 與 V0147 | 舊版三個鍵僅一筆，建單狀態為 collecting。加測後共 7 過、4 敗，退出 1。修正版三個鍵三筆，重送維持原 ID，建單 drafting、改單 collecting，11/11 通過，退出 0。      | `probe-before.log`、`probe-after.log`，零略過。含原十案                                                                                           |
+| 掛斷與正常接通、VA-R06 B、GEO                                    | `recovery.test.ts`、DEV-3 告知、DTMF 及 #3972          | 兩種掛斷順序均零連線、零重連，正常一條。PBX 13 項與 B 37 項全過，篩選時 92 項未選。DEV-3 7/7、DTMF 23/23、GEO 16/16，均退出 0。                                  | `fix-boundaries.log`、`tests-notice.log`、`tests-dtmf.log`、`fix-geo.log`。選取的 50 項包含於專項                                                 |
+| `voice_w7_provider_session_recovery_20261212_offline_regression` | 上述修正版、A–E 及既有合併套件                         | 專項 142/142、含專項 20 檔 747/747、另 11 檔 ports 129/129，零略過。API、worker、專項及回讀測試型別、ESLint、Prettier、diff、31 筆非合併提交 trailers 均退出 0。 | `tests-*.log`、`types.results`、`fix-typing.results`、`static.results`。既有 ports 測試的 handoff 替身缺少快照讀取方法，仍有相同警告              |
+| `same_sha_review_ci_dev_merge`                                   | PR #3968，Codex2                                       | 以最終推送的分支與 SHA 對照新 CI。須查整合分片 4/4 第九步、四片報告內原十案與專項實跑數、全部必要 CI、同 SHA 獨審及受保護 dev 合併。                             | 候選 SHA、最終重跑結果與 run ID 隨原任務記錄。合併後交錄音 DEV-3 同步重驗。未開服務、連真 provider、撥號、部署或計費，F4 留給 VCS-INTEGRATION-001 |
