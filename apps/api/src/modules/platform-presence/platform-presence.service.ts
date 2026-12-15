@@ -129,31 +129,56 @@ export class PlatformPresenceService implements OnModuleInit {
     }
   }
 
+  private resolveSyncOnLeave(driverId: string): boolean | undefined {
+    if (!this.driverLeaveService) {
+      return false;
+    }
+    if (this.dbEnabled()) {
+      return undefined;
+    }
+    const leaveRepo = (
+      this.driverLeaveService as unknown as {
+        repository?: {
+          isDriverOnLeaveSync?: (
+            targetDriverId: string,
+            nowMs?: number,
+          ) => boolean | undefined;
+        };
+      }
+    ).repository;
+    if (typeof leaveRepo?.isDriverOnLeaveSync === "function") {
+      return leaveRepo.isDriverOnLeaveSync(driverId, Date.now());
+    }
+    return undefined;
+  }
+
   getDriverPlatformPresenceSnapshotSync(
     driverId: string,
     platformCode: PlatformCode,
   ): PlatformPresenceRecord | null | undefined {
-    if (this.dbEnabled() || this.driverLeaveService) {
+    if (this.dbEnabled()) {
       return undefined;
     }
+    const syncOnLeave = this.resolveSyncOnLeave(driverId);
     const record = this.memory.get(driverId)?.get(platformCode);
-    if (!record) {
-      if (this.requiresAccountBinding(platformCode)) {
-        return this.buildNotBoundRecord(driverId, platformCode, false);
-      }
-      return null;
-    }
     const adapterHealth = this.listAdapterHealthSafely();
-    const adapterStatus = this.mapAdapterStatus(
-      record.platformCode,
-      adapterHealth,
-    );
-    return this.decoratePresenceRecord(
-      record,
-      { onLeave: false, incidentHeld: false },
-      adapterStatus,
-      { canWrite: false },
-    );
+    const adapterStatus = this.mapAdapterStatus(platformCode, adapterHealth);
+    const decorated = !record
+      ? this.requiresAccountBinding(platformCode)
+        ? this.buildNotBoundRecord(driverId, platformCode, false)
+        : null
+      : this.decoratePresenceRecord(
+          record,
+          { onLeave: syncOnLeave ?? false, incidentHeld: false },
+          adapterStatus,
+          { canWrite: false },
+        );
+    if (syncOnLeave !== undefined) {
+      return decorated;
+    }
+    return decorated !== null && !decorated.canReceiveOrders
+      ? decorated
+      : undefined;
   }
 
   async getDriverPlatformPresenceForForwarder(
@@ -169,18 +194,20 @@ export class PlatformPresenceService implements OnModuleInit {
       options?.executor,
       options?.lock,
     );
-    const record = presences.find((item) => item.platformCode === platformCode);
+    const context = await this.resolveSuspensionContext(
+      driverId,
+      undefined,
+      options?.executor,
+    );
+    const record = !this.dbEnabled()
+      ? this.memory.get(driverId)?.get(platformCode)
+      : presences.find((item) => item.platformCode === platformCode);
     if (!record) {
       if (this.requiresAccountBinding(platformCode)) {
         return this.buildNotBoundRecord(driverId, platformCode, false);
       }
       return null;
     }
-    const context = await this.resolveSuspensionContext(
-      driverId,
-      undefined,
-      options?.executor,
-    );
     const adapterHealth = this.listAdapterHealthSafely();
     const adapterStatus = this.mapAdapterStatus(
       record.platformCode,

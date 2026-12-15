@@ -547,9 +547,10 @@ describe("ForwarderService", () => {
 
     rejectAccept(new Error("platform timeout after native resolution"));
 
+    // R16-C / R17-DBC-2: sole dispatched driver is attributed when confirmed_by_platform lands without payload ID.
     await expect(relayPromise).resolves.toEqual({
       status: "confirmed_by_platform",
-      acceptedDriverId: null,
+      acceptedDriverId: "driver-race-failure-001",
     });
     const order1 = service.listOrders()[0];
     expect(order1).toMatchObject({

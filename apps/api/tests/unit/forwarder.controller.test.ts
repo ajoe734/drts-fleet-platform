@@ -36,6 +36,7 @@ import {
   PLATFORM_PRESENCE_SELF_SERVICE_CONFIG,
   PlatformPresenceService,
 } from "../../src/modules/platform-presence/platform-presence.service";
+import { RegulatoryRegistryRepository } from "../../src/modules/regulatory-registry/regulatory-registry.repository";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
 
@@ -13443,6 +13444,573 @@ describe("ForwarderController", () => {
       );
       expect(detAfter.data.localStatus).toBe("confirmed_by_platform");
       expect(detAfter.data.driverActionState).toBe("in_progress");
+    }
+  });
+
+  it("enforces final presence/leave consistency in no-DATABASE_URL mode across broadcastOrder, acceptForwardedOrder, and rejectForwardedOrder (R17-DBC-1)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupNoDbRuntime = async (
+      driversToBind: string[],
+      serviceBucket: "standard_taxi" | "business_dispatch" = "business_dispatch",
+    ) => {
+      const db = new DatabaseService();
+      const auditNotificationService = new AuditNotificationService();
+      const forwarderRepository = new ForwarderRepository(db);
+      const registryRepository = new RegulatoryRegistryRepository(db);
+      const presenceRepository = new PlatformPresenceRepository(db);
+      const leaveRepository = new DriverLeaveRepository(db);
+      const driverLeaveService = new DriverLeaveService(leaveRepository);
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepository,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+        undefined,
+        serviceBucket === "business_dispatch"
+          ? undefined
+          : vehicleEligibilityService,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        presenceRepository,
+        forwarderService,
+        driverLeaveService,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+
+      const boundByDriver = new Map<
+        string,
+        Awaited<ReturnType<PlatformPresenceController["bindAccount"]>>
+      >();
+      for (const targetDriverId of driversToBind) {
+        const targetId: BootstrapRequestIdentity = {
+          ...driverIdentity(targetDriverId),
+          scopes: ["dispatch:read", "driver:read", "driver:write"],
+        };
+        const bound = await presenceController.bindAccount(
+          targetId,
+          { platformCode: "forwarder_sandbox" },
+          undefined,
+          `req-dbc-bind-${targetDriverId}`,
+        );
+        await presenceController.setOnline(
+          targetId,
+          {
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: validExpiry,
+            expectedAccountId: bound.data.accountId,
+            expectedBindingEpoch: bound.data.bindingEpoch,
+          },
+          undefined,
+          `req-dbc-on-${targetDriverId}`,
+        );
+        boundByDriver.set(targetDriverId, bound);
+      }
+
+      return {
+        leaveRepository,
+        sandboxAdapter,
+        forwarderService,
+        presenceService,
+        presenceController,
+        controller,
+        boundByDriver,
+      };
+    };
+
+    const installOfflineAtLeaveRead = (
+      rt: Awaited<ReturnType<typeof setupNoDbRuntime>>,
+      triggerAtCount: number,
+      targetIdentity: BootstrapRequestIdentity,
+      targetDriverId: string,
+    ) => {
+      const origFindByDriver = rt.leaveRepository.findByDriver.bind(
+        rt.leaveRepository,
+      );
+      let count = 0;
+      let triggered = false;
+      let switching = false;
+      const bound = rt.boundByDriver.get(targetDriverId)!;
+      return vi
+        .spyOn(rt.leaveRepository, "findByDriver")
+        .mockImplementation(async (driverId) => {
+          if (!switching) {
+            count += 1;
+            if (!triggered && count === triggerAtCount) {
+              triggered = true;
+              switching = true;
+              try {
+                await rt.presenceController.setOffline(
+                  targetIdentity,
+                  {
+                    platformCode: "forwarder_sandbox",
+                    expectedAccountId: bound.data.accountId,
+                    expectedBindingEpoch: bound.data.bindingEpoch,
+                  },
+                  undefined,
+                  `req-dbc-off-${targetDriverId}-${triggerAtCount}`,
+                );
+              } finally {
+                switching = false;
+              }
+            }
+          }
+          return origFindByDriver(driverId);
+        });
+    };
+
+    // Case 1a: 2nd broadcastOrder([A]) -> setOffline(A) during 1st findByDriver -> 400 & offerEpoch stays 1
+    {
+      const rt = await setupNoDbRuntime([driverA]);
+      const ingested = await rt.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r17dbc1-single-bcast",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-dbc1a-ing",
+      );
+      await rt.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-dbc1a-bcast1",
+      );
+      installOfflineAtLeaveRead(rt, 1, idA, driverA);
+
+      await expect(
+        rt.forwarderService.broadcastOrder(
+          ingested.mirrorOrderId,
+          { candidateDriverIds: [driverA] },
+          "req-dbc1a-bcast2",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+      expect(rt.forwarderService.getOrderOfferEpoch(ingested.mirrorOrderId)).toBe(
+        1,
+      );
+    }
+
+    // Case 1b: 2nd broadcastOrder([A, B]) -> setOffline(A) while reading leave for B -> epoch 2 keeps only [B]
+    {
+      const rt = await setupNoDbRuntime([driverA, driverB]);
+      const ingested = await rt.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r17dbc1-mixed-bcast",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-dbc1b-ing",
+      );
+      await rt.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-dbc1b-bcast1",
+      );
+      installOfflineAtLeaveRead(rt, 2, idA, driverA);
+
+      const res = await rt.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-dbc1b-bcast2",
+      );
+      expect(res.candidateDriverIds).toEqual([driverB]);
+      expect(rt.forwarderService.getOrderOfferEpoch(ingested.mirrorOrderId)).toBe(
+        2,
+      );
+    }
+
+    // Case 1c: acceptForwardedOrder from controller -> setOffline(A) on 3rd findByDriver -> 403 & 0 adapter calls
+    {
+      const rt = await setupNoDbRuntime([driverA]);
+      const acceptSpy = vi.spyOn(rt.sandboxAdapter, "accept");
+      const ingested = await rt.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r17dbc1-accept-race",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-dbc1c-ing",
+      );
+      await rt.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-dbc1c-bcast",
+      );
+      installOfflineAtLeaveRead(rt, 3, idA, driverA);
+
+      await expect(
+        rt.controller.acceptForwardedOrder(
+          ingested.mirrorOrderId,
+          idA,
+          { expectedOfferEpoch: 1 } as never,
+          "req-dbc1c-acc",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(acceptSpy).not.toHaveBeenCalled();
+    }
+
+    // Case 1d: rejectForwardedOrder from controller -> setOffline(A) on 2nd and 3rd findByDriver (and 4th when sync snapshot unavailable) -> 403 & candidate kept
+    for (const triggerRead of [2, 3, 4] as const) {
+      const rt = await setupNoDbRuntime([driverA]);
+      if (triggerRead === 4) {
+        vi.spyOn(rt.leaveRepository, "isDriverOnLeaveSync").mockReturnValue(
+          undefined,
+        );
+      }
+      const ingested = await rt.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `r17dbc1-reject-race-${triggerRead}`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        `req-dbc1d-ing-${triggerRead}`,
+      );
+      await rt.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-dbc1d-bcast-${triggerRead}`,
+      );
+      installOfflineAtLeaveRead(rt, triggerRead, idA, driverA);
+
+      await expect(
+        rt.controller.rejectForwardedOrder(
+          ingested.mirrorOrderId,
+          idA,
+          { reason: "declined", expectedOfferEpoch: 1 } as never,
+          `req-dbc1d-rej-${triggerRead}`,
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      const order = rt.forwarderService.getOrder(ingested.mirrorOrderId);
+      expect(order.candidateDriverIds).toEqual([driverA]);
+      expect(
+        rt.forwarderService.getDriverActionAudit(
+          ingested.mirrorOrderId,
+          driverA,
+          "reject",
+          1,
+        ),
+      ).toBeNull();
+    }
+
+    // Control: online driver succeeds for broadcast, accept, and reject
+    {
+      const rt = await setupNoDbRuntime([driverA]);
+      const orderOk = await rt.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r17dbc1-ctrl-ok",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-dbc1-ctrl-ing",
+      );
+      await rt.forwarderService.broadcastOrder(
+        orderOk.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-dbc1-ctrl-bcast",
+      );
+      const accOk = await rt.controller.acceptForwardedOrder(
+        orderOk.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-dbc1-ctrl-acc",
+      );
+      expect(accOk.data.outcome).toBe("accept_pending");
+    }
+  });
+
+  it("tracks dispatched accept claim in no-DATABASE_URL standard_taxi mode to block concurrent reject and attribute confirmation (R17-DBC-2)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupNoDbTaxi = async (extId: string) => {
+      const db = new DatabaseService();
+      const auditNotificationService = new AuditNotificationService();
+      const forwarderRepository = new ForwarderRepository(db);
+      const registryRepository = new RegulatoryRegistryRepository(db);
+      const presenceRepository = new PlatformPresenceRepository(db);
+      const leaveRepository = new DriverLeaveRepository(db);
+      const driverLeaveService = new DriverLeaveService(leaveRepository);
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepository,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+        undefined,
+        vehicleEligibilityService,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        presenceRepository,
+        forwarderService,
+        driverLeaveService,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+      const bound = await presenceController.bindAccount(
+        idA,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-dbc2-bind-${extId}`,
+      );
+      await presenceController.setOnline(
+        idA,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-dbc2-on-${extId}`,
+      );
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: extId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-dbc2-ing-${extId}`,
+      );
+      await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-dbc2-bcast-${extId}`,
+      );
+      return {
+        sandboxAdapter,
+        forwarderService,
+        controller,
+        ingested,
+      };
+    };
+
+    // Case 2a & 2b: While adapter.accept is blocked -> GET awaiting_platform, reject 403, confirm attributes A + audit + receipt
+    {
+      const rt = await setupNoDbTaxi("r17dbc2-dispatched-sync");
+      const origAccept = rt.sandboxAdapter.accept.bind(rt.sandboxAdapter);
+      let enteredResolve!: () => void;
+      const entered = new Promise<void>((r) => {
+        enteredResolve = r;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const acceptSpy = vi
+        .spyOn(rt.sandboxAdapter, "accept")
+        .mockImplementation(async (input) => {
+          const res = await origAccept(input);
+          enteredResolve();
+          await gate;
+          return res;
+        });
+
+      const accPromise = rt.controller.acceptForwardedOrder(
+        rt.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-dbc2-acc",
+      );
+      await entered;
+
+      const detWhile = await rt.controller.getDriverTaskView(
+        rt.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-dbc2-det-while",
+      );
+      expect(detWhile.data.driverActionState).toBe("awaiting_platform");
+      expect(detWhile.data.allowedActions).toEqual([]);
+      expect(
+        detWhile.data.availableActions?.find((a) => a.action === "reject")
+          ?.enabled ?? false,
+      ).toBe(false);
+
+      await expect(
+        rt.controller.rejectForwardedOrder(
+          rt.ingested.mirrorOrderId,
+          idA,
+          { reason: "declined", expectedOfferEpoch: 1 } as never,
+          "req-dbc2-rej-while",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(
+        rt.forwarderService.getOrder(rt.ingested.mirrorOrderId)
+          .candidateDriverIds,
+      ).toEqual([driverA]);
+      expect(
+        rt.forwarderService.getDriverActionAudit(
+          rt.ingested.mirrorOrderId,
+          driverA,
+          "reject",
+          1,
+        ),
+      ).toBeNull();
+
+      await rt.controller.syncNativeStatus(
+        rt.ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        "req-dbc2-sync-confirm",
+      );
+
+      release();
+      const accRes = await accPromise;
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(accRes.data.outcome).toBe("confirmed_by_platform");
+      expect(accRes.data.actionReceipt?.status).toBe("completed");
+      expect(accRes.data.actionReceipt?.auditId).toBeTruthy();
+
+      const detAfter = await rt.controller.getDriverTaskView(
+        rt.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-dbc2-det-after",
+      );
+      expect(detAfter.data.localStatus).toBe("confirmed_by_platform");
+      expect(detAfter.data.driverActionState).toBe("in_progress");
+    }
+
+    // Control 1: Pre-dispatch reject succeeds
+    {
+      const rt = await setupNoDbTaxi("r17dbc2-predispatch-rej");
+      const rejRes = await rt.controller.rejectForwardedOrder(
+        rt.ingested.mirrorOrderId,
+        idA,
+        { reason: "declined", expectedOfferEpoch: 1 } as never,
+        "req-dbc2-ctrl-rej",
+      );
+      expect(rejRes.data.outcome).toBe("rejected");
+      expect(rejRes.data.actionReceipt?.status).toBe("completed");
+    }
+
+    // Control 2: Cancelled while adapter return blocked -> read_only
+    {
+      const rt = await setupNoDbTaxi("r17dbc2-cancel-while");
+      const origAccept = rt.sandboxAdapter.accept.bind(rt.sandboxAdapter);
+      let enteredResolve!: () => void;
+      const entered = new Promise<void>((r) => {
+        enteredResolve = r;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      vi.spyOn(rt.sandboxAdapter, "accept").mockImplementation(async (input) => {
+        const res = await origAccept(input);
+        enteredResolve();
+        await gate;
+        return res;
+      });
+      const accPromise = rt.controller.acceptForwardedOrder(
+        rt.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-dbc2-ctrl-cancel-acc",
+      );
+      await entered;
+      await rt.controller.syncNativeStatus(
+        rt.ingested.mirrorOrderId,
+        { nativeStatus: "cancelled_by_platform" },
+        "req-dbc2-ctrl-cancel-sync",
+      );
+      release();
+      await expect(accPromise).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      const detCancel = await rt.controller.getDriverTaskView(
+        rt.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-dbc2-ctrl-cancel-det",
+      );
+      expect(detCancel.data.localStatus).toBe("cancelled_by_platform");
+      expect(detCancel.data.driverActionState).toBe("read_only");
     }
   });
 });

@@ -134,6 +134,8 @@ export class ForwarderService implements OnModuleInit {
   // mutate+persist+commit section.
   private readonly orderLocks = new Map<string, Promise<void>>();
 
+  private readonly activeOrderLockCount = new Map<string, number>();
+
   private readonly orderOfferEpochs = new Map<string, number>();
 
   // Identifies THIS service process instance when claiming the right to
@@ -216,6 +218,7 @@ export class ForwarderService implements OnModuleInit {
     provider: ForwarderPlatformPresenceProvider,
   ): void {
     this.platformPresenceProvider = provider;
+    this.platformPresenceSyncSnapshotProvider = undefined;
   }
 
   registerPlatformPresenceSyncSnapshotProvider(
@@ -1551,7 +1554,22 @@ export class ForwarderService implements OnModuleInit {
               canonical.platformCode,
             );
             if (syncPresence !== undefined) {
-              presence = syncPresence;
+              presence =
+                presence &&
+                !this.resolvePresenceBlockMeta(
+                  presence,
+                  canonical.platformCode,
+                  this.hasPlatformPresenceAuthority(),
+                ).cannotReceiveOrders
+                  ? syncPresence
+                  : syncPresence &&
+                      this.resolvePresenceBlockMeta(
+                        syncPresence,
+                        canonical.platformCode,
+                        this.hasPlatformPresenceAuthority(),
+                      ).cannotReceiveOrders
+                    ? syncPresence
+                    : presence;
               break;
             }
             const nextFingerprint = `${canonical.updatedAt}|${this.resolveRestoredOfferEpoch(canonical)}|${presence?.status ?? ""}|${presence?.bindingState ?? ""}|${presence?.bindingEpoch ?? ""}|${String(presence?.canReceiveOrders ?? "")}|${String(this.hasDispatchedAcceptRelayClaim(canonical, driverId))}`;
@@ -1581,6 +1599,15 @@ export class ForwarderService implements OnModuleInit {
         const { draft, effectiveOfferEpoch, effectiveRequestId, auditId } =
           buildRejectDraft(canonical);
         this.clearStaleMirrorWriteAckUncertainty(draft);
+        if (!this.forwarderRepository?.isEnabled()) {
+          this.commitOrder(draft);
+          return finalizeCommittedReject(
+            draft,
+            effectiveOfferEpoch,
+            effectiveRequestId,
+            auditId,
+          );
+        }
         try {
           await this.persistChanges(
             { forwardedOrders: [this.cloneOrder(draft)] },
@@ -2154,14 +2181,21 @@ export class ForwarderService implements OnModuleInit {
         canonical,
         candidateDriverIds,
       );
-      const committed = await this.persistOrFail(
-        draft,
-        {
-          adapterHealth: [{ ...adapterHealth }],
-        },
-        "broadcast_forwarded_order",
-        requestId,
-      );
+      let committed: ForwardedOrderRecord;
+      if (!this.forwarderRepository?.isEnabled()) {
+        this.clearStaleMirrorWriteAckUncertainty(draft);
+        this.commitOrder(draft);
+        committed = draft;
+      } else {
+        committed = await this.persistOrFail(
+          draft,
+          {
+            adapterHealth: [{ ...adapterHealth }],
+          },
+          "broadcast_forwarded_order",
+          requestId,
+        );
+      }
       this.orderOfferEpochs.set(committed.mirrorOrderId, nextOfferEpoch);
       this.orderAcceptRequestIds.delete(committed.mirrorOrderId);
       this.recordAudit(
@@ -3337,6 +3371,17 @@ export class ForwarderService implements OnModuleInit {
           command.driverId,
           presence,
         );
+        const syncPresence = this.getDriverPlatformPresenceSnapshotSync(
+          command.driverId,
+          finalOrderState.platformCode,
+        );
+        if (syncPresence !== undefined) {
+          this.assertAcceptDescriptorEnabledOrThrow(
+            finalOrderState,
+            command.driverId,
+            syncPresence,
+          );
+        }
       }
 
       if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
@@ -3720,6 +3765,81 @@ export class ForwarderService implements OnModuleInit {
           }
           throw error;
         }
+      } else {
+        const applyMemoryPreDispatch = () => {
+          const latest = this.requireOrder(orderId);
+          this.assertOfferEpochMatchesOrThrow(
+            latest,
+            command.driverId,
+            currentOfferEpoch,
+          );
+          if (
+            latest.status !== "broadcasted" ||
+            !latest.candidateDriverIds.includes(command.driverId)
+          ) {
+            return {
+              kind: "earlyReturn" as const,
+              result: {
+                status: latest.status,
+                acceptedDriverId: latest.acceptedDriverId,
+              },
+            };
+          }
+          if (this.hasDispatchedAcceptRelayClaim(latest, command.driverId)) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_GATEWAY,
+              "FORWARDER_ACCEPT_RELAY_FAILED",
+              "Another accept relay dispatch is already in flight for this driver; retry.",
+              { orderId, driverId: command.driverId },
+              true,
+            );
+          }
+          this.assertAcceptDescriptorEnabledOrThrow(
+            latest,
+            command.driverId,
+            presence,
+          );
+          const syncPresence = this.getDriverPlatformPresenceSnapshotSync(
+            command.driverId,
+            latest.platformCode,
+          );
+          if (syncPresence !== undefined) {
+            this.assertAcceptDescriptorEnabledOrThrow(
+              latest,
+              command.driverId,
+              syncPresence,
+            );
+          }
+          if (!this.findAdapter(latest.platformCode)) {
+            return { kind: "noAdapter" as const, order: latest };
+          }
+          const draft = this.cloneOrder(latest);
+          const dispatchedAt = new Date().toISOString();
+          draft.acceptRelayClaims = {
+            ...(draft.acceptRelayClaims ?? {}),
+            [command.driverId]: {
+              offerEpoch: currentOfferEpoch,
+              driverId: command.driverId,
+              requestId: effectiveRequestId,
+              instanceId: this.instanceId,
+              claimId: randomUUID(),
+              state: "dispatched",
+              claimedAt: dispatchedAt,
+              dispatchedAt,
+            },
+          };
+          draft.updatedAt = this.nextMonotonicUpdatedAt(latest);
+          this.commitOrder(draft);
+          return { kind: "dispatched" as const, order: draft };
+        };
+        const memoryPreDispatch =
+          (this.activeOrderLockCount.get(orderId) ?? 0) === 0
+            ? applyMemoryPreDispatch()
+            : await this.withLock(orderId, async () => applyMemoryPreDispatch());
+        if (memoryPreDispatch.kind === "earlyReturn") {
+          return memoryPreDispatch.result;
+        }
+        finalOrderState = memoryPreDispatch.order;
       }
 
       const adapter = this.findAdapter(finalOrderState.platformCode);
@@ -6523,6 +6643,10 @@ export class ForwarderService implements OnModuleInit {
    * observes whatever the earlier one committed.
    */
   private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    this.activeOrderLockCount.set(
+      key,
+      (this.activeOrderLockCount.get(key) ?? 0) + 1,
+    );
     const previous = this.orderLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -6536,6 +6660,12 @@ export class ForwarderService implements OnModuleInit {
     try {
       return await fn();
     } finally {
+      const nextCount = (this.activeOrderLockCount.get(key) ?? 1) - 1;
+      if (nextCount <= 0) {
+        this.activeOrderLockCount.delete(key);
+      } else {
+        this.activeOrderLockCount.set(key, nextCount);
+      }
       release();
     }
   }
