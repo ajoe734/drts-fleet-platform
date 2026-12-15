@@ -6709,3 +6709,162 @@ it.each(
       );
   },
 );
+
+it.each([
+  "search",
+  "selected",
+  "both",
+  "only",
+  "new search",
+  "snapshot",
+  "expired",
+  "foreign",
+  "wrong task",
+  "wrong field",
+  "older",
+  "changed",
+  "ineligible",
+  "mismatched location",
+  "missing",
+  "not saved",
+])(
+  "VA-R06 AA restores only current location work before preparation (%s)",
+  async (scenario) => {
+    const { f, d, first, search, select, reconnect } = await locationCall();
+    if (scenario !== "only") {
+      first.propose("initial", "prior", "prepare_customer_case", {
+        ...customerCase,
+        mode: "create",
+        task_ref: undefined,
+      });
+      await tick();
+      expect(first.outputs()).toEqual([["prior", "ok"]]);
+      await confirmProposal(f, d, [...d.proposals.values()][0]!.proposalRef);
+    }
+    const start = await search("pickup", "Start");
+    const picked = ["search", "only", "snapshot"].includes(scenario)
+      ? undefined
+      : await select(start);
+    const replacement =
+      scenario === "new search"
+        ? await search("pickup", "Elsewhere", start.task_ref)
+        : undefined;
+    const end =
+      scenario === "both"
+        ? await select(await search("dropoff", "End", start.task_ref))
+        : undefined;
+    const row = d.locations.get(start.location_task_ref)!;
+    if (scenario === "snapshot") {
+      const state = new VoiceDialogueState();
+      state.restoreFromSnapshotContent(f.store.writes[0]!.content);
+      state.focusTask(start.task_ref, "booking");
+      f.store.snapshot = {
+        ...f.store.snapshot,
+        content: {
+          ...state.toSnapshotContent(),
+          locationTaskRefs: [start.location_task_ref],
+        },
+      };
+    }
+    if (scenario === "expired") row.expiresAt = new Date(0).toISOString();
+    if (scenario === "foreign") row.voiceSessionId = "other";
+    if (scenario === "wrong task") row.taskRef = "different";
+    if (scenario === "wrong field") row.field = "dropoff";
+    if (scenario === "older") row.resolutionVersion--;
+    if (scenario === "changed") row.resolutionVersion++;
+    if (scenario === "ineligible") row.operationalStatus = "ineligible";
+    if (scenario === "mismatched location") row.locationRef = "other";
+    if (scenario === "missing") d.locations.clear();
+    if (scenario === "not saved") {
+      f.store.snapshot = {
+        ...f.store.snapshot,
+        content: { ...f.store.writes.at(-1)!.content, locationTaskRefs: [] },
+      };
+    }
+    const count = d.rows.size;
+    const writes = f.store.writes.length;
+    const calls = f.calls.length;
+    const w = await reconnect();
+    const projection = restoredProjection(w);
+    if (scenario !== "only")
+      expect(projection.tasks[0]).toMatchObject({
+        status: "succeeded",
+        operation_ref: [...d.proposals.values()][0]!.operationRef,
+      });
+    expect(projection.tasks).toHaveLength(1 + count);
+    const task = projection.tasks.at(-1)!;
+    expect(task).toMatchObject({
+      task_ref: start.task_ref,
+      kind: "booking",
+      status: "collecting",
+    });
+    expect(task.operation_ref).toBeUndefined();
+    expect(JSON.stringify(task)).not.toMatch(
+      /placeId|lat"|lng"|address|candidateId|resolvedLocation|pickupPlan/,
+    );
+    expect(d.rows.size).toBe(count);
+    expect(f.store.writes).toHaveLength(writes);
+    expect(
+      f.calls
+        .slice(calls)
+        .every((c) => c.toolCall.name === "get_operation_status"),
+    ).toBe(true);
+    if (
+      ![
+        "search",
+        "selected",
+        "both",
+        "only",
+        "new search",
+        "snapshot",
+      ].includes(scenario)
+    ) {
+      expect(task).not.toHaveProperty("locations");
+      expect(JSON.stringify(projection)).not.toContain(start.location_task_ref);
+      return;
+    }
+    const current = replacement ?? picked ?? start;
+    const stored = f.store.snapshot as {
+      content: PersistDialogueSnapshotCommand["content"];
+    };
+    expect(stored.content.locationTaskRefs).toEqual([
+      start.location_task_ref,
+      ...(end ? [end.location_task_ref] : []),
+    ]);
+    const locations = (task as unknown as { locations: GeoResult[] }).locations;
+    expect(locations[0]).toMatchObject({
+      field: "pickup",
+      location_task_ref: start.location_task_ref,
+      resolution_version: current.resolution_version,
+      ...(current.location_ref
+        ? { location_ref: current.location_ref }
+        : {
+            candidates: [
+              { candidate_ref: current.candidates[0]!.candidate_ref },
+            ],
+          }),
+    });
+    if (replacement)
+      expect(JSON.stringify(task)).not.toContain(picked!.location_ref);
+    if (end)
+      expect(locations[1]).toMatchObject({
+        field: "dropoff",
+        location_ref: end.location_ref,
+      });
+    const pickup =
+      locations[0]!.location_ref ?? (await select(locations[0]!)).location_ref;
+    const dropoff =
+      locations[1]?.location_ref ??
+      (await select(await search("dropoff", "End", task.task_ref)))
+        .location_ref;
+    w.propose("resumed", "book", "prepare_booking", {
+      ...booking(task.task_ref),
+      pickup_location_ref: pickup,
+      dropoff_location_ref: dropoff,
+    });
+    await tick();
+    expect(w.outputs().at(-1)).toEqual(["book", "ok"]);
+    expect(d.rows.size).toBe(count + 1);
+    expect([...d.proposals.values()].at(-1)?.taskRef).toBe(task.task_ref);
+  },
+);
