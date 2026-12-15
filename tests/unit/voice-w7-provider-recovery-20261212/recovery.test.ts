@@ -450,154 +450,215 @@ function deferred() {
   return { ready, release };
 }
 
-it.each(["socket first", "StasisEnd first", "still live"])(
-  "PBX opening notice with stale AI ownership and %s",
-  async (order) => {
-    const f = fixture();
-    const sessionId = f.session.voice_session_id;
-    const carrier = {
-      application: "drts-voice",
-      channel: { id: "call", name: "PJSIP/carrier-00000001" },
-    };
-    const external = {
-      id: "external",
-      name: "WebSocket/conn/1",
-      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn" },
-    };
-    // The peer can acknowledge a close after the asynchronous notice finishes.
-    const media = new Wire();
-    media.close.mockImplementation(() => {});
-    const gateway = new PbxGateway(
-      {
-        stasisAppName: carrier.application,
-        carrierEndpointName: "carrier",
-        negotiatedFormat: "ulaw",
-        ariHttpBaseUrl: "https://pbx.invalid",
-        ariWsBaseUrl: "wss://pbx.invalid",
-        ariUsername: "offline",
-        ariPassword: "offline",
-      },
-      {
-        answerChannel: async () => {},
-        hangupChannel: async () => {},
-        createBridge: async (id) => ({ id }),
-        destroyBridge: async () => {},
-        addChannelToBridge: async () => {},
-        removeChannelFromBridge: async () => {},
-        createExternalMediaChannel: async () => external,
-      },
-      {
-        admitCall: async () => ({
-          sessionId,
-          callAuthorityToken: "offline",
-          lineCapability: {
-            token: "offline",
-            tokenType: "Bearer",
-            expiresIn: 120,
-            claims: {
-              iss: "fixture",
-              aud: "voice-tool-gateway",
-              iat: 1700000000,
-              exp: 2100000000,
-              servicePrincipalId: "worker",
-              voiceSessionId: sessionId,
-              resourceScopeId: f.session.resource_scope_id,
-              routeProfileVersion: f.session.route_profile_version,
-              leaseEpoch: f.session.lease_epoch,
-              scopes: ["session_execute"],
-            },
+it.each([
+  "socket first",
+  "StasisEnd first",
+  "during teardown",
+  "backoff during teardown",
+  "still live",
+])("PBX opening notice with stale AI ownership and %s", async (order) => {
+  const f = fixture();
+  const sessionId = f.session.voice_session_id;
+  const carrier = {
+    application: "drts-voice",
+    channel: { id: "call", name: "PJSIP/carrier-00000001" },
+  };
+  const external = {
+    id: "external",
+    name: "WebSocket/conn/1",
+    channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn" },
+  };
+  // The peer can acknowledge a close after the asynchronous notice finishes.
+  const media = new Wire();
+  media.close.mockImplementation(() => {});
+  const teardown = deferred();
+  if (!order.includes("during teardown")) teardown.release();
+  const gateway = new PbxGateway(
+    {
+      stasisAppName: carrier.application,
+      carrierEndpointName: "carrier",
+      negotiatedFormat: "ulaw",
+      ariHttpBaseUrl: "https://pbx.invalid",
+      ariWsBaseUrl: "wss://pbx.invalid",
+      ariUsername: "offline",
+      ariPassword: "offline",
+    },
+    {
+      answerChannel: async () => {},
+      hangupChannel: async () => {},
+      createBridge: async (id) => ({ id }),
+      destroyBridge: async () => {},
+      addChannelToBridge: async () => {},
+      removeChannelFromBridge: () => teardown.ready,
+      createExternalMediaChannel: async () => external,
+    },
+    {
+      admitCall: async () => ({
+        sessionId,
+        callAuthorityToken: "offline",
+        lineCapability: {
+          token: "offline",
+          tokenType: "Bearer",
+          expiresIn: 120,
+          claims: {
+            iss: "fixture",
+            aud: "voice-tool-gateway",
+            iat: 1700000000,
+            exp: 2100000000,
+            servicePrincipalId: "worker",
+            voiceSessionId: sessionId,
+            resourceScopeId: f.session.resource_scope_id,
+            routeProfileVersion: f.session.route_profile_version,
+            leaseEpoch: f.session.lease_epoch,
+            scopes: ["session_execute"],
           },
-        }),
-      },
-      () => media,
-      () => new Wire(),
-    );
-    const notice = deferred();
-    const waitForNotice = vi.fn(() => notice.ready);
-    const read = vi.spyOn(f.api, "getSession");
-    const create = vi.fn(
-      composeNativeVoiceDuplexSessionFactoryForProvider("openai_realtime", {
-        env: { VOICE_NATIVE_REALTIME_API_KEY: "offline" },
-        transportFactory: f.transportFactory,
-      })!,
-    );
-    const bridge = attachNativeVoiceCallBridge(gateway, {
-      decision: { enabled: true, reason: "offline" },
-      beforeAttach: createPbxNativeAttachGate(f.api, waitForNotice),
-      providerRecovery: { api: f.api, signal: new AbortController().signal },
-      createDuplexSession: create,
-    });
-    onTestFinished(() => {
-      bridge.close();
-      gateway.stop();
-      notice.release();
-      media.emit("close", {});
-    });
-    const events: string[] = [];
-    for (const name of ["call.ended", "media.closed"])
-      gateway.on(name, (event) => {
-        expect(event.sessionId).toBe(sessionId);
-        events.push(name);
-      });
-    const ari = gateway.controller;
-    await ari.handleEvent({
-      ...carrier,
-      type: "StasisStart",
-      args: ["100", "200"],
-    });
-    media.emit("message", {
-      data: "MEDIA_START connection_id:conn channel:WebSocket/conn/1 format:ulaw optimal_frame_size:160 ptime:20",
-    });
-    media.emit("message", { data: Buffer.alloc(160, 0x11) });
-    await ari.handleEvent({
-      type: "StasisStart",
-      application: carrier.application,
-      args: [sessionId],
-      channel: external,
-    });
-    await tick();
-    expect(waitForNotice).toHaveBeenCalledOnce();
-    expect(create).not.toHaveBeenCalled();
-    media.emit("message", { data: Buffer.alloc(160, 0x22) });
-    if (order !== "still live") {
-      if (order === "socket first") media.emit("close", {});
-      await ari.handleEvent({ ...carrier, type: "StasisEnd" });
-      expect(events).toEqual(
-        order === "socket first"
-          ? ["media.closed", "call.ended"]
-          : ["call.ended"],
-      );
-      if (order === "StasisEnd first")
-        expect(media.close).toHaveBeenCalledOnce();
-    }
+        },
+      }),
+    },
+    () => media,
+    () => new Wire(),
+  );
+  const notice = deferred();
+  const waitForNotice = vi.fn(() => notice.ready);
+  const read = vi.spyOn(f.api, "getSession");
+  const create = vi.fn(
+    composeNativeVoiceDuplexSessionFactoryForProvider("openai_realtime", {
+      env: { VOICE_NATIVE_REALTIME_API_KEY: "offline" },
+      transportFactory: f.transportFactory,
+    })!,
+  );
+  const bridge = attachNativeVoiceCallBridge(gateway, {
+    decision: { enabled: true, reason: "offline" },
+    beforeAttach: createPbxNativeAttachGate(f.api, waitForNotice),
+    providerRecovery: { api: f.api, signal: new AbortController().signal },
+    createDuplexSession: create,
+  });
+  onTestFinished(() => {
+    bridge.close();
+    gateway.stop();
     notice.release();
-    await tick();
-    expect(read).toHaveBeenCalledTimes(2);
-    expect(f.session).toMatchObject({
-      control_owner: "ai",
-      media_state: "active",
+    teardown.release();
+    media.emit("close", {});
+  });
+  const events: string[] = [];
+  for (const name of ["call.ended", "media.closed"])
+    gateway.on(name, (event) => {
+      expect(event.sessionId).toBe(sessionId);
+      events.push(name);
     });
-    const expected = order === "still live" ? 1 : 0;
-    expect(create).toHaveBeenCalledTimes(expected);
-    if (order === "StasisEnd first") media.emit("close", {});
-    gateway.emit("media.ready", { sessionId });
-    gateway.emit("call.media_attached", { sessionId });
-    await tick(30000);
-    expect(waitForNotice).toHaveBeenCalledOnce();
-    expect(create).toHaveBeenCalledTimes(expected);
-    expect(f.wires).toHaveLength(expected);
-    if (order === "still live") {
-      f.wires[0]!.ready();
-      await tick();
-      expect(bridge.get(sessionId)?.isConnected()).toBe(true);
-      expect(
-        f.wires[0]!.sent.some((s) => s.includes("input_audio_buffer.append")),
-      ).toBe(false);
-    } else expect(bridge.get(sessionId)).toBeUndefined();
-    expect(f.store.reads).toBe(0);
-    expect(vi.getTimerCount()).toBe(0);
-  },
-);
+  const ari = gateway.controller;
+  await ari.handleEvent({
+    ...carrier,
+    type: "StasisStart",
+    args: ["100", "200"],
+  });
+  media.emit("message", {
+    data: "MEDIA_START connection_id:conn channel:WebSocket/conn/1 format:ulaw optimal_frame_size:160 ptime:20",
+  });
+  media.emit("message", { data: Buffer.alloc(160, 0x11) });
+  await ari.handleEvent({
+    type: "StasisStart",
+    application: carrier.application,
+    args: [sessionId],
+    channel: external,
+  });
+  await tick();
+  expect(waitForNotice).toHaveBeenCalledOnce();
+  expect(create).not.toHaveBeenCalled();
+  media.emit("message", { data: Buffer.alloc(160, 0x22) });
+  const hangup = () => ari.handleEvent({ ...carrier, type: "StasisEnd" });
+  let ending: Promise<void> | undefined;
+  if (order === "during teardown") ending = hangup();
+  if (order === "socket first" || order === "StasisEnd first") {
+    if (order === "socket first") media.emit("close", {});
+    await hangup();
+    expect(events).toEqual(
+      order === "socket first"
+        ? ["media.closed", "call.ended"]
+        : ["call.ended"],
+    );
+    if (order === "StasisEnd first") expect(media.close).toHaveBeenCalledOnce();
+  }
+  notice.release();
+  await tick();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(f.session).toMatchObject({
+    control_owner: "ai",
+    media_state: "active",
+  });
+  const expected =
+    order === "still live" || order === "backoff during teardown" ? 1 : 0;
+  expect(create).toHaveBeenCalledTimes(expected);
+  if (order === "backoff during teardown") {
+    f.wires[0]!.ready();
+    f.wires[0]!.close();
+    ending = hangup();
+    await tick(1000);
+    expect(f.wires).toHaveLength(1);
+  }
+  if (ending) {
+    expect(events).toEqual([]);
+    teardown.release();
+    await ending;
+    expect(events).toEqual(["call.ended"]);
+  }
+  if (order === "StasisEnd first") media.emit("close", {});
+  gateway.emit("media.ready", { sessionId });
+  gateway.emit("call.media_attached", { sessionId });
+  await tick(30000);
+  expect(waitForNotice).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenCalledTimes(expected);
+  expect(f.wires).toHaveLength(expected);
+  if (order === "still live") {
+    f.wires[0]!.ready();
+    await tick();
+    expect(bridge.get(sessionId)?.isConnected()).toBe(true);
+    expect(
+      f.wires[0]!.sent.some((s) => s.includes("input_audio_buffer.append")),
+    ).toBe(false);
+  } else expect(bridge.get(sessionId)).toBeUndefined();
+  expect(f.store.reads).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("PBX keeps concurrent calls independent when a rejected gate settles late", async () => {
+  const f = fixture();
+  const gate = deferred();
+  const create = vi.fn(
+    composeNativeVoiceDuplexSessionFactoryForProvider("openai_realtime", {
+      env: { VOICE_NATIVE_REALTIME_API_KEY: "offline" },
+      transportFactory: f.transportFactory,
+    })!,
+  );
+  const bridge = attachNativeVoiceCallBridge(f.pbx, {
+    decision: { enabled: true, reason: "offline" },
+    beforeAttach: (sessionId) =>
+      sessionId === "waiting" ? gate.ready : undefined,
+    createDuplexSession: create,
+  });
+  bridges.push(bridge);
+  const attach = (sessionId: string) => {
+    f.pbx.emit("call.media_attached", { sessionId });
+    f.pbx.emit("audio.inbound", { sessionId, chunk: Buffer.alloc(160, 0x11) });
+    f.pbx.emit("media.started", { sessionId, format: "ulaw" });
+    f.pbx.emit("media.ready", { sessionId });
+  };
+  attach("waiting");
+  attach("live");
+  f.wires[0]!.ready();
+  const live = bridge.get("live");
+  expect(live?.isConnected()).toBe(true);
+  f.pbx.emit("call.rejected", { channelId: "live", sessionId: "waiting" });
+  f.pbx.emit("call.ended", { sessionId: "waiting" });
+  attach("waiting");
+  gate.release();
+  await tick(30000);
+  expect(bridge.get("waiting")).toBeUndefined();
+  expect(bridge.get("live")).toBe(live);
+  expect(live?.isConnected()).toBe(true);
+  expect(create).toHaveBeenCalledOnce();
+  expect(f.wires[0]!.close).not.toHaveBeenCalled();
+});
 
 it.each(["call.ended", "call.rejected", "media.closed"])(
   "PBX terminal event %s retires only the identified session before any late callbacks",
