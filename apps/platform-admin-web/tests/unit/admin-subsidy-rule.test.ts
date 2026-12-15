@@ -50,9 +50,15 @@ async function mount(
     writable?: boolean;
     empty?: boolean;
     conflict?: boolean;
+    loseCreateResponse?: boolean;
   } = {},
 ) {
-  const requests: Array<{ method: string; path: string; body: unknown }> = [];
+  const requests: Array<{
+    method: string;
+    path: string;
+    body: unknown;
+    key: string | null;
+  }> = [];
   const client = new ApiClient({ baseUrl: "https://admin.example.test" });
   const ok = (data: unknown) => Response.json({ data });
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -60,7 +66,8 @@ async function mount(
     const method = init.method!;
     const path = pathname + search;
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
-    requests.push({ method, path, body });
+    const key = new Headers(init.headers).get("Idempotency-Key");
+    requests.push({ method, path, body, key });
     if (method === "GET" && path === "/api/product-rule/catalog")
       return ok({ pricingAuthority: {} });
     if (method === "GET" && path === base)
@@ -68,7 +75,10 @@ async function mount(
     if (method === "GET" && path === base + "/versions")
       return ok({ items: [published] });
     if (method === "GET") return ok({ items: [] });
-    if (method === "POST" && path === base) return ok(draft);
+    if (method === "POST" && path === base) {
+      if (options.loseCreateResponse) throw new Error("Lost response");
+      return ok(draft);
+    }
     if (method === "PATCH" && path === base + "/7") return ok(edited);
     if (method === "DELETE" && path === base + "/7?revision=1")
       return ok(draft);
@@ -155,6 +165,7 @@ describe("platform subsidy administration", () => {
     expect(requests.at(-1)).toEqual({
       method: "POST",
       path: base,
+      key: expect.stringMatching(/\S/),
       body: { effectiveFrom: draft.effective_from, effectiveTo: null },
     });
     click("common.edit");
@@ -172,6 +183,7 @@ describe("platform subsidy administration", () => {
     expect(requests.at(-1)).toEqual({
       method: "PATCH",
       path: base + "/7",
+      key: null,
       body: {
         revision: 1,
         effectiveFrom: draft.effective_from,
@@ -187,6 +199,7 @@ describe("platform subsidy administration", () => {
     expect(requests.at(-1)).toEqual({
       method: "POST",
       path: base + "/7/publish",
+      key: expect.stringMatching(/\S/),
       body: { revision: 2, reason: "核准優惠補差" },
     });
     expect(
@@ -197,6 +210,33 @@ describe("platform subsidy administration", () => {
     expect(requests.at(-1)?.path).toBe(base + "/versions");
     expect(document.body.textContent).toContain("2026-12-15 03:23:45");
     expect(document.body.textContent).not.toMatch(/sb_v0[45]|輪椅|夜間機場/);
+  });
+  it("reuses a lost create request's key until the payload changes or the form is reopened", async () => {
+    const requests = await mount({ empty: true, loseCreateResponse: true });
+    async function save() {
+      await act(async () => {
+        click("common.save");
+      });
+      expect(screen.getByText(tt("pricing.subsidy.failed"))).toBeTruthy();
+      const request = requests.at(-1);
+      expect(request).toMatchObject({
+        method: "POST",
+        path: base,
+        key: expect.stringMatching(/\S/),
+      });
+      return request!.key;
+    }
+    click(create);
+    enter("pricing.form.effectiveFrom", "2026-12-15T00:00");
+    const first = await save();
+    expect(await save()).toBe(first);
+    enter("pricing.form.effectiveFrom", "2026-12-16T00:00");
+    const changed = await save();
+    expect(changed).not.toBe(first);
+    click("common.cancel");
+    click(create);
+    enter("pricing.form.effectiveFrom", "2026-12-16T00:00");
+    expect(await save()).not.toBe(changed);
   });
   it("confirms deletion of the selected draft only", async () => {
     const requests = await mount();
@@ -212,7 +252,7 @@ describe("platform subsidy administration", () => {
     });
   });
   it("preserves the draft when publication conflicts", async () => {
-    await mount({ conflict: true });
+    const requests = await mount({ conflict: true });
     expect(button(publish).disabled).toBe(false);
     click(publish);
     enter("pricing.subsidy.reason", "確認");
@@ -220,6 +260,17 @@ describe("platform subsidy administration", () => {
     await screen.findByText(tt("pricing.subsidy.overlap"));
     expect(field("pricing.subsidy.reason").value).toBe("確認");
     expect(screen.queryByText("principal_admin")).toBeNull();
+    const first = requests.at(-1)?.key;
+    expect(first).toMatch(/\S/);
+    await act(async () => {
+      click("pricing.confirmPublish");
+    });
+    expect(requests.at(-1)?.key).toBe(first);
+    enter("pricing.subsidy.reason", "更新理由");
+    await act(async () => {
+      click("pricing.confirmPublish");
+    });
+    expect(requests.at(-1)?.key).not.toBe(first);
   });
   it("shows a read-only user the live draft without permitting changes", async () => {
     await mount({ writable: false });
