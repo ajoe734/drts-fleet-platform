@@ -317,6 +317,7 @@ function fixture() {
     pbx,
     transportFactory,
     statusOverride,
+    queue: new VoiceHandoffQueueService(),
     attach,
   };
 }
@@ -1467,6 +1468,25 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
           ],
         };
     }
+    if (sql.includes("JOIN voice.handoff")) {
+      const active = await f.queue.findActiveForSession(String(args[0]));
+      if (!active) return { rows: [] };
+      return {
+        rows: [...proposals.values()]
+          .filter((p) => p.intentId === args[1] && p.status !== "invalidated")
+          .map((p) => ({
+            proposal_ref: p.proposalRef,
+            handoff_id: active.handoffId,
+            call_id: active.callId,
+            resource_scope_id: active.resourceScopeId,
+            queue_status: active.status,
+            handoff_status: active.handoffStatus,
+            cancelled_at: active.cancelledAt ?? null,
+            media_ack_at: active.mediaAckAt ?? null,
+            replaced_by_callback_id: active.replacedByCallbackId ?? null,
+          })),
+      };
+    }
     if (sql.includes("FROM voice.proposal")) {
       return {
         rows: [...proposals.values()]
@@ -1651,6 +1671,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   return {
     intents,
     throughGateway,
+    grants,
     rows,
     proposals,
     state,
@@ -2653,6 +2674,10 @@ async function queueOnAdmittedLeg(recovered: boolean, empty = false) {
   const wire = recovered ? await drop(f) : f.wires[0]!;
   wire.ready();
   await tick();
+  return requestOnAdmittedLeg(f, wire);
+}
+
+async function requestOnAdmittedLeg(f: Fixture, wire: Wire) {
   const findSessionById = async (id: string) =>
     (await f.api.getSession(id)).session;
   const repository = {
@@ -2680,7 +2705,7 @@ async function queueOnAdmittedLeg(recovered: boolean, empty = false) {
       return findSessionById(id);
     },
   };
-  const queue = new VoiceHandoffQueueService();
+  const { queue } = f;
   const service = new VoiceHandoffService(
     repository as never,
     {
@@ -2710,7 +2735,7 @@ async function queueOnAdmittedLeg(recovered: boolean, empty = false) {
     customer_goal: "change ride",
   });
   await tick();
-  expect(wire.outputs()).toEqual([["request", "ok"]]);
+  expect(wire.outputs().at(-1)).toEqual(["request", "ok"]);
   expect(f.session.conversation_mode).toBe("handoff_wait");
   const item = await queue.findActiveForSession("voice");
   expect(item?.status).toBe("queued");
@@ -4260,3 +4285,210 @@ it.each([
       });
   },
 );
+
+async function waitingPreview(recovered = true) {
+  const f = await setup("openai_realtime", admitted());
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  let wire = f.wires[0]!;
+  wire.ready();
+  wire.start("first");
+  wire.propose("first", "trip", "prepare_booking", {
+    ...booking(""),
+    task_ref: undefined,
+  });
+  await tick();
+  expect(wire.outputs()).toEqual([["trip", "ok"]]);
+  wire.frame({
+    type: "response.done",
+    response: { id: "first", status: "completed", output: [] },
+  });
+  if (recovered) {
+    wire.close();
+    await tick(250);
+    wire = f.wires[1]!;
+    wire.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+  }
+  const { cancel, handoffRef } = await requestOnAdmittedLeg(f, wire);
+  const handoff = f.store.execute!;
+  f.store.execute = (req) =>
+    req.toolCall.name === "cancel_handoff"
+      ? handoff(req)
+      : d.throughGateway(req);
+  d.state.session.conversationMode = "handoff_wait";
+  vi.stubEnv(
+    "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+    randomBytes(32).toString("base64"),
+  );
+  vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const contact_ref = await verifyCallbackContact((call) =>
+    d.invoke(call, recovered ? 2 : 1, "verify"),
+  );
+  const args = {
+    contact_ref,
+    callback_window: "tomorrow",
+    pending_goal: "support",
+    replace_handoff_ref: handoffRef,
+  };
+  wire.propose("handoff", "preview", "prepare_callback", args);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+  const original = [...d.proposals.values()].at(-1)!;
+  const edit = {
+    ...args,
+    task_ref: original.taskRef,
+    callback_window: "evening",
+  };
+  return { f, wire, cancel, d, original, edit };
+}
+
+it.each([false, true])(
+  "VA-R06 N changes only the pending callback window and retires the prior confirmation (recovered=%s)",
+  async (recovered) => {
+    const { f, wire, cancel, d, original, edit } =
+      await waitingPreview(recovered);
+    const generation = recovered ? 2 : 1;
+    const old = {
+      name: "present_confirmation",
+      args: { proposal_ref: original.proposalRef },
+    } as const;
+    expect((await d.invoke(old, generation, "present")).outcome).toBe("ok");
+    d.state.confirmation = {
+      state: "readback_playing",
+      intentId: original.intentId,
+      proposalId: original.proposalId,
+    };
+    wire.propose("handoff", "edit", "prepare_callback", edit);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["edit", "ok"]);
+    const updated = [...d.proposals.values()].at(-1)!;
+    expect(updated).toMatchObject({
+      operationRef: original.operationRef,
+      taskRef: original.taskRef,
+      intentId: original.intentId,
+      status: "prepared",
+      payload: {
+        callbackWindow: "evening",
+        replaceHandoffRef: edit.replace_handoff_ref,
+      },
+    });
+    expect(updated.proposalRef).not.toBe(original.proposalRef);
+    expect(original.status).toBe("invalidated");
+    expect(updated.proposalVersion).toBe(2);
+    expect(
+      d.query.mock.calls.some(
+        ([sql, params]) =>
+          sql.includes("UPDATE voice.confirmation") &&
+          params[2] === original.proposalId,
+      ),
+    ).toBe(true);
+    expect((await d.invoke(old, generation, "old")).error_code).toBe(
+      "PROPOSAL_EXPIRED",
+    );
+    d.state.confirmation = null;
+    wire.propose("handoff", "stale", old.name, old.args);
+    wire.propose("handoff", "second-edit", "prepare_callback", {
+      ...edit,
+      callback_window: "morning",
+    });
+    await tick();
+    expect(wire.outputs().slice(-2)).toEqual([
+      ["stale", "rejected"],
+      ["second-edit", "ok"],
+    ]);
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      proposalVersion: 3,
+    });
+    expect(d.rows.size).toBe(2);
+    expect(f.store.writes).toHaveLength(1);
+    expect(f.session.conversation_mode).toBe("handoff_wait");
+    await cancel();
+    d.state.session.conversationMode = "active";
+    f.store.execute = d.throughGateway;
+    wire.propose("handoff", "after-cancel", "prepare_callback", edit);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["after-cancel", "rejected"]);
+    expect(d.proposals.size).toBe(4);
+    expect(f.store.writes).toHaveLength(1);
+  },
+);
+
+it.each([
+  "wrong queue",
+  "queue no longer active",
+  "wrong contact",
+  "different goal",
+  "expired",
+  "invalidated",
+  "consumed",
+  "accepted",
+  "pending",
+  "committed",
+  "command",
+  "lost grant",
+  "changed grant",
+  "other call",
+  "other session",
+  "foreign intent",
+  "foreign proposal",
+  "different slot",
+  "ambiguous",
+  "payload",
+  "wrong operation",
+  "lease",
+  "owner",
+])("VA-R06 N rejects a waiting edit with %s", async (reason) => {
+  const { f, d, original, edit } = await waitingPreview();
+  const intent = d.rows.get(original.operationRef)!;
+  if (reason === "wrong queue") edit.replace_handoff_ref = randomUUID();
+  if (reason === "queue no longer active")
+    await f.queue.complete(edit.replace_handoff_ref);
+  if (reason === "wrong contact")
+    edit.contact_ref = await verifyCallbackContact(
+      (call) => d.invoke(call, 2, "other"),
+      "0923456789",
+    );
+  if (reason === "different goal") edit.pending_goal = "other";
+  if (reason === "expired") original.expiresAt = new Date(0).toISOString();
+  if (reason === "invalidated" || reason === "consumed")
+    original.status = reason;
+  if (reason === "accepted")
+    d.state.confirmation = { intentId: original.intentId, state: "accepted" };
+  if (reason === "pending") d.state.receipt = { state: "pending" };
+  if (reason === "committed") intent.status = "committed";
+  if (reason === "command") d.state.command = { status: "succeeded" };
+  if (reason === "lost grant") d.grants.length = 0;
+  if (reason === "changed grant") original.identityGrantRef = "different";
+  if (reason === "other call") d.state.session.callId = "other";
+  if (reason === "other session") d.state.session.voiceSessionId = "other";
+  if (reason === "foreign intent") intent.voiceSessionId = "other";
+  if (reason === "foreign proposal") original.voiceSessionId = "other";
+  if (reason === "different slot")
+    d.state.confirmation = {
+      intentId: original.intentId,
+      proposalId: "other",
+      state: "awaiting_answer",
+    };
+  if (reason === "ambiguous")
+    d.proposals.set("other", { ...original, proposalRef: "other" });
+  if (reason === "payload") original.payloadHash = "tampered";
+  if (reason === "wrong operation") original.operationRef = "other";
+  if (reason === "lease") d.state.session.leaseEpoch = 9;
+  if (reason === "owner") d.state.session.controlOwner = "human";
+  const count = d.proposals.size;
+  const result = await d.invoke(
+    { name: "prepare_callback", args: edit },
+    2,
+    "edit",
+  );
+  expect(result.outcome).toBe("rejected");
+  expect(d.intents).toHaveLength(2);
+  expect(d.proposals.size).toBe(count);
+  expect(f.store.writes).toHaveLength(1);
+});
