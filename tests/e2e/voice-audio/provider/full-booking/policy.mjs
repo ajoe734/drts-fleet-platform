@@ -117,6 +117,11 @@ export function nextTurn({
       !session.active_confirmation_id ||
       armed.confirmation !== session.active_confirmation_id ||
       armed.session !== session.voice_session_id ||
+      session.armed_after_playback_seq == null ||
+      !Number.isSafeInteger(armed.sequence) ||
+      armed.sequence < 0 ||
+      !Number.isSafeInteger(armed.generation) ||
+      armed.generation < 1 ||
       armed.sequence !== Number(session.armed_after_playback_seq) ||
       armed.generation !== session.playback_generation ||
       session.state !== "awaiting_answer" ||

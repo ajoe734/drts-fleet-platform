@@ -15,6 +15,9 @@ import db from "./database.ts";
 import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import geo from "../../../../../apps/api/src/modules/geo/google-geo.provider.ts";
+import locations from "../../../../../apps/api/src/modules/geo/voice-location.service.ts";
+import services from "../../../../../apps/api/src/modules/geo/geo.service.ts";
+import configs from "../../../../../apps/api/src/modules/geo/geo-provider-config.service.ts";
 import profiles from "../worker-profile.ts";
 import clients from "../../../../../apps/voice-media-worker/src/server/workload-identity-token-source.ts";
 import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-session.repository.ts";
@@ -169,6 +172,14 @@ test("offline Maps boundary feeds the real Google adapter and rejects unrelated 
     pickup: { lat: 24.92, lng: 121.23 },
     dropoff: { lat: 24.921, lng: 121.231 },
   };
+  const config = new configs.GeoProviderConfigService({
+    DRTS_ENV: "development",
+    MAP_PROVIDER_MODE: "external",
+    MAP_PROVIDER_NAME: "google",
+    GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+    GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
+    GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+  });
   const adapter = new geo.GoogleGeoProvider(
     async (url) => Response.json(geocode(new URL(url).searchParams, fixture)),
     {
@@ -177,6 +188,13 @@ test("offline Maps boundary feeds the real Google adapter and rejects unrelated 
     },
   );
   assert.equal((await adapter.search({ q: "別的地方" })).candidates.length, 0);
+  const resolver = new locations.VoiceLocationService(
+    new services.GeoService(adapter, config),
+  );
+  assert.equal(
+    (await adapter.search({ q: "中央路200號" })).candidates.length,
+    0,
+  );
   for (const [q, role] of [
     ["中山路一百號", "pickup"],
     ["中央路20號", "dropoff"],
@@ -189,6 +207,45 @@ test("offline Maps boundary feeds the real Google adapter and rejects unrelated 
     assert.equal(address.placeId, "audio-" + role);
     assert.equal(address.lat, fixture[role].lat);
     assert.equal(address.geocodeConfidence, "exact");
+    // Only the store is in-memory in this unit probe. Require an actual
+    // selection and an eligible snapshot from the production resolver.
+    let task;
+    const store = {
+      findLocationTaskByRef: async (ref) =>
+        task?.locationTaskRef === ref ? task : null,
+      upsertLocationTask: async (input) =>
+        (task = {
+          ...input,
+          resolutionVersion: (task?.resolutionVersion ?? 0) + 1,
+        }),
+    };
+    const resolve = (input) =>
+      resolver.executeConversationalResolve({
+        voiceSessionId: "unit",
+        store,
+        input,
+      });
+    const search = await resolve({
+      mode: "search",
+      field: role,
+      description: q,
+    });
+    assert.equal(search.outcome, "needs_input");
+    const select = {
+      mode: "select",
+      field: role,
+      location_task_ref: search.data.location_task_ref,
+      expected_resolution_version: search.data.resolution_version,
+      candidate_ref: search.data.candidates[0].candidate_ref,
+    };
+    assert.equal(
+      (await resolve({ ...select, candidate_ref: "wrong" })).outcome,
+      "rejected",
+    );
+    const chosen = await resolve(select);
+    assert.equal(chosen.outcome, "ok");
+    assert.equal(chosen.data.operational_status, "eligible");
+    assert.equal(task.resolvedLocation.address.placeId, address.placeId);
   }
 });
 

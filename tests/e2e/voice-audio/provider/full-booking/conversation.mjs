@@ -41,9 +41,18 @@ export async function converse({
   };
   while (true) {
     report.stage = history.length ? "model_response" : "admission";
-    const turn = AbortSignal.any([signal, AbortSignal.timeout(35000)]);
+    const turn = AbortSignal.any([
+      signal,
+      AbortSignal.timeout(history.length ? 60000 : 25000),
+    ]);
     const branch = await until(turn, async () => {
       const s = await read();
+      if (s && !live.mediaSession) report.stage = "external_media";
+      else if (s && !live.ready) report.stage = "provider_setup";
+      else if (s?.confirmation_state === "readback_playing")
+        report.stage = "readback";
+      else if (s?.confirmation_state === "awaiting_answer")
+        report.stage = "playback_proof";
       if (
         !s ||
         !live.ready ||
@@ -171,7 +180,7 @@ export function verdict(report) {
     api.filter(
       (e) =>
         e.kind === "pbx_admission" &&
-        e.status_code / 100 < 3 &&
+        e.status_code < 300 &&
         e.status_code >= 200,
     ).length === 1 &&
     names.every(

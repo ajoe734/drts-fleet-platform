@@ -110,7 +110,8 @@ export function publicState(s?: Slot) {
     caller_present: s.caller_present,
     confirmation: s.confirmation_state,
     slot: s.state,
-    decision: s.decision,
+    decision:
+      s.decision === "reject" || s.decision === "confirm" ? s.decision : null,
     proposal: s.proposal_status,
     receipt: s.receipt_status,
     dispatch: s.work_status,

@@ -7,13 +7,13 @@ export function geocode(params, points) {
   const places = [
     [
       "audio-pickup",
-      /中山路(100|一百|一〇〇|一零零)號?/,
+      /中山路(100|一百|一〇〇|一零零)(?![0-9一二三四五六七八九十])號?/,
       "桃園市中壢區中山路100號",
       points.pickup,
     ],
     [
       "audio-dropoff",
-      /中央路(20|二十|二零)號?/,
+      /中央路(20|二十|二零)(?![0-9一二三四五六七八九十])號?/,
       "桃園市中壢區中央路20號",
       points.dropoff,
     ],

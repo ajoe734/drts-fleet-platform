@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { startSipAriBridge } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
 import { startApiObserverProxy } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
@@ -151,7 +152,9 @@ async function ingress(live, report) {
         session_sha256,
         tool_name,
         outcome,
-        error_code,
+        call_id_sha256: obs.call_id_sha256,
+        error_code:
+          contracts.voiceToolErrorCodeSchema.safeParse(error_code).data,
       });
     },
   });
@@ -275,6 +278,8 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     );
     const started = Date.now();
     media.on("message", (msg) => {
+      if (msg.socket)
+        report.connections = Math.max(report.connections, msg.socket);
       if (msg.event)
         collector.observe(msg.event, () => Math.max(0, Date.now() - started));
       if (msg.ready && msg.socket === 1) {
@@ -321,10 +326,17 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       report.elapsed_ms = Date.now() - callStart;
     }
   } finally {
-    await closeChild(media);
-    clearTimeout(clock);
-    await Promise.all([bridge?.close(), tts?.close(), proxy?.close()]);
-    await closeChild(apiChild);
+    try {
+      await closeChild(media);
+      if (media?.exitCode === 78) report.budget_stop = true;
+    } finally {
+      clearTimeout(clock);
+      try {
+        await Promise.all([bridge?.close(), tts?.close(), proxy?.close()]);
+      } finally {
+        await closeChild(apiChild);
+      }
+    }
     report.tools = collector.events;
     report.collector_errors = collector.failures.length;
     report.api_sha_match =

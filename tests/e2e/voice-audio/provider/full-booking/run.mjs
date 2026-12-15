@@ -49,6 +49,7 @@ async function main() {
       passed: false,
       api: [],
       tools: [],
+      connections: 0,
       usage: [],
       turns: [],
       diagnostics: [],
@@ -80,6 +81,7 @@ async function main() {
       : null;
     if (
       report.budget_stop ||
+      (report.connections > 0 && !report.usage.length) ||
       report.usage_upper_micros >= reservationMicros * 0.6
     ) {
       report.passed = false;
