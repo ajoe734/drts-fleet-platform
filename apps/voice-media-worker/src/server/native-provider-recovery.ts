@@ -69,27 +69,46 @@ function validRef(value: unknown): value is string {
   );
 }
 
-const prepareKinds: Partial<Record<VoiceAgentToolCall["name"], Task["kind"]>> =
-  {
-    prepare_booking: "booking",
-    prepare_booking_change: "booking_change",
-    prepare_booking_cancellation: "booking_cancel",
-    prepare_customer_case: "customer_case",
-    prepare_refund: "refund",
-    prepare_callback: "callback",
-  };
-
 // Lookup hints only. These mirror newTaskSeed and deterministicRef in the
 // domain ports. The worker cannot issue a task, proposal or receipt. A change
 // to the allocation scheme must fail closed until the API proves the binding.
-const preparePrefixes = {
-  prepare_booking: ["task", "op_book"],
-  prepare_booking_change: ["task_chg", "op_chg"],
-  prepare_booking_cancellation: ["task_cancel", "op_cancel"],
-  prepare_customer_case: ["task_case", "op_case"],
-  prepare_refund: ["task_refund", "op_refund"],
-  prepare_callback: ["task_cb", "op_cb"],
-} as const;
+const preparations: Partial<
+  Record<
+    VoiceAgentToolCall["name"],
+    { kind: Task["kind"]; taskPrefix: string; operationPrefix: string }
+  >
+> = {
+  prepare_booking: {
+    kind: "booking",
+    taskPrefix: "task",
+    operationPrefix: "op_book",
+  },
+  prepare_booking_change: {
+    kind: "booking_change",
+    taskPrefix: "task_chg",
+    operationPrefix: "op_chg",
+  },
+  prepare_booking_cancellation: {
+    kind: "booking_cancel",
+    taskPrefix: "task_cancel",
+    operationPrefix: "op_cancel",
+  },
+  prepare_customer_case: {
+    kind: "customer_case",
+    taskPrefix: "task_case",
+    operationPrefix: "op_case",
+  },
+  prepare_refund: {
+    kind: "refund",
+    taskPrefix: "task_refund",
+    operationPrefix: "op_refund",
+  },
+  prepare_callback: {
+    kind: "callback",
+    taskPrefix: "task_cb",
+    operationPrefix: "op_cb",
+  },
+};
 
 function preparationLookup(
   sid: string,
@@ -97,10 +116,9 @@ function preparationLookup(
   callId: string,
   generation: number,
 ) {
-  const kind = prepareKinds[call.name];
-  if (!kind) return;
-  const [taskPrefix, operationPrefix] =
-    preparePrefixes[call.name as keyof typeof preparePrefixes];
+  const spec = preparations[call.name];
+  if (!spec) return;
+  const { kind, taskPrefix, operationPrefix } = spec;
   const ref = (prefix: string, seed: string) =>
     prefix +
     "_" +
@@ -302,7 +320,7 @@ class NativeTasks {
       const goal = preparationTarget(revalidation);
       const known = this.targets.get(task.taskRef);
       requireValid(
-        prepareKinds[revalidation.name] === task.kind &&
+        preparations[revalidation.name]?.kind === task.kind &&
           "task_ref" in revalidation.args &&
           revalidation.args.task_ref === task.taskRef &&
           goal &&
@@ -420,7 +438,7 @@ class NativeTasks {
       if (!known && !canPrepare(task)) this.deferredReceipts.add(task);
       return;
     }
-    const kind = prepareKinds[call.name];
+    const kind = preparations[call.name]?.kind;
     if (!kind) return;
     requireValid(
       result.tool === call.name &&
@@ -499,7 +517,7 @@ class NativeTasks {
 
   canReusePrepareId(call: VoiceAgentToolCall, priorTaskRef: string) {
     const prior = this.known.get(priorTaskRef);
-    if (!prior || prior.kind !== prepareKinds[call.name]) return false;
+    if (!prior || prior.kind !== preparations[call.name]?.kind) return false;
     const target = preparationTarget(call);
     const previousTarget = this.targets.get(priorTaskRef);
     if (!target || !previousTarget) return false;
@@ -534,7 +552,7 @@ class NativeTasks {
         correlation_ref: callId,
       };
     }
-    const kind = prepareKinds[call.name];
+    const kind = preparations[call.name]?.kind;
     if (!kind) return;
     const ref = "task_ref" in call.args ? call.args.task_ref : undefined;
     const target = preparationTarget(call);
@@ -588,6 +606,32 @@ export class NativeProviderRecovery {
   // acknowledge this event. A disconnected HTTP callback cannot clear it.
   private dispatched: ReturnType<typeof preparationLookup>;
 
+  private snapshotVersion = 0;
+  private savedOperations: Pick<Task, "taskRef" | "kind" | "operationRef">[] =
+    [];
+  private attempts = 0;
+  private current: Attempt | undefined;
+  private readonly admittedLeg: boolean;
+  private cancelledWaitVersion: number | undefined;
+  private waitingRef: string | undefined;
+
+  constructor(
+    private readonly options: NativeProviderRecoveryOptions,
+    private binding: Session,
+    private readonly duplex: NativeAudioDuplexSession,
+    private readonly ownsMedia: () => boolean,
+    private readonly resume: (
+      generation: number,
+      prepared?: { callId: string; taskRef: string },
+    ) => void,
+    private readonly stop: () => void,
+  ) {
+    this.admittedLeg =
+      binding.dialogState === "admitted" &&
+      binding.mediaState === "connecting" &&
+      binding.leaseEpoch === 0;
+  }
+
   trackPreparation(
     call: VoiceAgentToolCall,
     callId: string,
@@ -603,29 +647,6 @@ export class NativeProviderRecovery {
       requireValid(!this.dispatched);
       this.dispatched = pending;
     }
-  }
-
-  private snapshotVersion = 0;
-  private savedOperations: Pick<Task, "taskRef" | "kind" | "operationRef">[] =
-    [];
-  private attempts = 0;
-  private current: Attempt | undefined;
-  private readonly admittedLeg: boolean;
-  private cancelledWaitVersion: number | undefined;
-  private waitingRef: string | undefined;
-
-  constructor(
-    private readonly options: NativeProviderRecoveryOptions,
-    private binding: Session,
-    private readonly duplex: NativeAudioDuplexSession,
-    private readonly ownsMedia: () => boolean,
-    private readonly resume: (generation: number) => void,
-    private readonly stop: () => void,
-  ) {
-    this.admittedLeg =
-      binding.dialogState === "admitted" &&
-      binding.mediaState === "connecting" &&
-      binding.leaseEpoch === 0;
   }
 
   get pending() {
@@ -897,11 +918,8 @@ export class NativeProviderRecovery {
     requireValid(Number.isSafeInteger(generation) && generation > previous);
     check();
 
-    const { session, expiresAt, publicProjection } = await this.restore(
-      generation,
-      signal,
-      check,
-    );
+    const { session, expiresAt, publicProjection, prepared } =
+      await this.restore(generation, signal, check);
     check();
     const { session: final } = await api.getSession(voiceSessionId, signal);
     check();
@@ -925,7 +943,7 @@ export class NativeProviderRecovery {
     });
     check();
     this.cancel();
-    this.resume(generation);
+    this.resume(generation, prepared);
   }
 
   private rememberSnapshot(version: number, tasks: Task[]) {
@@ -1236,6 +1254,10 @@ export class NativeProviderRecovery {
     // old proposal IDs, readback content or arbitrary tool result data.
     return {
       ...restored,
+      prepared:
+        pending && repair?.status === "prepared"
+          ? { callId: pending.callId, taskRef: repair.taskRef }
+          : undefined,
       publicProjection: {
         active_task_ref: repair?.taskRef ?? content.activeTaskRef,
         tasks: projection,

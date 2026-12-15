@@ -465,7 +465,14 @@ export class NativeVoiceCallRoute {
           recovery.isPbxAttached?.() !== false &&
           this.fence.getOutputEpoch() === epoch &&
           this.fence.issueAccess(options.principalId)?.owner === "ai",
-        (generation) => {
+        (generation, prepared) => {
+          // Only an acknowledged draft can use the usual cross-generation
+          // call-ID checks. Keep unknown and committed calls fenced.
+          if (prepared) {
+            const prior = this.submittedToolCallIds.get(prepared.callId);
+            if (prior && prior.generation < generation)
+              prior.preparedTask = prepared.taskRef;
+          }
           this.toolConnection = new AbortController();
           this.readyConnectionGeneration = generation;
         },
