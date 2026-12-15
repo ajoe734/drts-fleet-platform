@@ -97,7 +97,13 @@ class FakeProcess extends EventEmitter {
 // A virtual clock: `now()` is a counter advanced only by `sleep()`'s own
 // argument, and `sleep()` resolves on the next tick regardless of `ms`. This
 // makes every bounded-wait timeout/waitedMs assertion exact and immediate,
-// instead of racing real wall-clock delays.
+// instead of racing real wall-clock delays. runtime.mjs never races this
+// clock's own `sleep()` against another differently-sized `sleep()` call (it
+// only ever uses one at a time, sequentially, for its poll cadence); the one
+// case that needs a true deadline backstop against a `probePreStart` that
+// never settles at all uses a real timer internal to runtime.mjs, never this
+// fake clock, so this simple call-time model never has to arbitrate between
+// two races of different nominal duration.
 function virtualClock() {
   let t = 0;
   return {
@@ -582,6 +588,267 @@ test("stopping and cancelling one namespace never touches another namespace's pr
   assert.equal(inspectRuntime(nsB).status, "ready");
 
   await stopRuntime(nsB);
+});
+
+// --- handle authorization: a reused/foreign-round process handle -----------
+
+test("startRuntime rejects a process handle already claimed under another namespace, without signalling it", async () => {
+  const nsA = freshNamespace();
+  const nsB = freshNamespace();
+  const sharedProcess = new FakeProcess();
+  const driverA = driverFor(sharedProcess, {
+    probePreStart: () => preStart(nsA),
+  });
+  const resultA = await startRuntime({
+    isolation: isolation(nsA),
+    build: build(nsA),
+    driver: driverA,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(resultA.status, "ready");
+
+  // nsB's own driver legitimately builds and spawns, but the double hands
+  // back nsA's already-claimed handle — the bug this guards against.
+  const driverB = driverFor(sharedProcess, {
+    probePreStart: () => preStart(nsB),
+  });
+  const resultB = await startRuntime({
+    isolation: isolation(nsB),
+    build: build(nsB),
+    driver: driverB,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(resultB.ok, false);
+  assert.equal(resultB.reason, "process_handle_reused");
+  assert.deepEqual(
+    sharedProcess.calls,
+    [],
+    "nsB must never signal nsA's process",
+  );
+
+  const stoppedB = await stopRuntime(nsB);
+  assert.equal(stoppedB, resultB);
+  assert.deepEqual(sharedProcess.calls, []);
+
+  // nsA is completely unaffected and still independently stoppable.
+  assert.equal(inspectRuntime(nsA).status, "ready");
+  const stoppedA = await stopRuntime(nsA);
+  assert.equal(stoppedA.status, "stopped");
+  assert.deepEqual(sharedProcess.calls, ["SIGTERM"]);
+});
+
+// --- bounded exit/stop: no signal after exit, no unbounded stop ------------
+
+test("stopRuntime sends no signal when the process already exited naturally before being stopped", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, { probePreStart: () => preStart(ns) });
+  await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  // The process dies on its own while ready, before anyone asks it to stop.
+  process_.emit("exit", 0, null);
+  const result = await stopRuntime(ns);
+  assert.equal(result.status, "stopped");
+  assert.deepEqual(
+    process_.calls,
+    [],
+    "an already-dead process is never signalled",
+  );
+});
+
+test("stopRuntime reports a bounded stop_timeout instead of hanging when the process never confirms exit", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess({ exitOn: [] });
+  const driver = driverFor(process_, {
+    probePreStart: () => preStart(ns),
+    stopGraceMs: 5,
+  });
+  await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+    stopTimeoutMs: 20,
+  });
+  const result = await stopRuntime(ns);
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "stop_timeout");
+  assert.deepEqual(process_.calls, ["SIGTERM", "SIGKILL"]);
+});
+
+// --- readiness race: deadline, cancellation and exit must interrupt waits --
+
+test("startRuntime's ready wait is bounded even when probePreStart's returned promise never resolves", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, {
+    probePreStart: () => new Promise(() => {}),
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 15,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+test("cancelRuntime interrupts a startRuntime whose probePreStart never resolves", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, {
+    probePreStart: () => new Promise(() => {}),
+  });
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 5000,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const cancelled = await cancelRuntime(ns);
+  assert.equal(cancelled.status, "cancelled");
+  const started = await startPromise;
+  assert.equal(started.status, "cancelled");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+test("a probe that resolves only after the deadline has already passed is a timeout, not a late success", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const clock = virtualClock();
+  let probeCalls = 0;
+  const driver = {
+    spawn: () => process_,
+    probePreStart: () => {
+      probeCalls += 1;
+      // The first call alone takes longer than the whole deadline to settle.
+      return probeCalls === 1
+        ? clock.sleep(50).then(() => preStart(ns))
+        : undefined;
+    },
+    now: clock.now,
+    sleep: clock.sleep,
+    pollIntervalMs: 5,
+  };
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 15,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+test("a probe that observes an exit before returning a legitimate pre-start value still resolves to a failure", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, {
+    probePreStart: () => {
+      process_.emit("exit", 0, null);
+      return preStart(ns);
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_exited_before_ready");
+});
+
+// --- initialization exceptions: a throwing/rejecting probe never hangs -----
+
+test("startRuntime treats a probePreStart that throws synchronously as a bounded failure, not an unhandled throw", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, {
+    probePreStart: () => {
+      throw new Error("probe blew up");
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "pre_start_probe_error");
+  assert.equal(result.detail, "probe blew up");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+  assert.equal(inspectRuntime(ns).status, "failed");
+});
+
+test("startRuntime treats a probePreStart that returns a rejected promise as a bounded failure", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, {
+    probePreStart: () => Promise.reject(new Error("probe rejected")),
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "pre_start_probe_error");
+  assert.equal(result.detail, "probe rejected");
+});
+
+// --- concurrent stop/cancel: exactly one release, one shared result -------
+
+test("two concurrent stopRuntime calls on a slow-to-exit process resolve to the exact same result", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess({ exitOn: ["SIGKILL"] });
+  const driver = driverFor(process_, {
+    probePreStart: () => preStart(ns),
+    stopGraceMs: 5,
+  });
+  await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  const [first, second] = await Promise.all([stopRuntime(ns), stopRuntime(ns)]);
+  assert.equal(first, second);
+  assert.equal(first.status, "stopped");
+  assert.deepEqual(process_.calls, ["SIGTERM", "SIGKILL"]);
+});
+
+test("two concurrent cancelRuntime calls on the same in-flight start resolve to the exact same result", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess({ exitOn: ["SIGKILL"] });
+  const driver = driverFor(process_, {
+    probePreStart: () => undefined,
+    stopGraceMs: 5,
+  });
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 5000,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const [first, second] = await Promise.all([
+    cancelRuntime(ns),
+    cancelRuntime(ns),
+  ]);
+  assert.equal(first, second);
+  await startPromise;
+  assert.deepEqual(process_.calls, ["SIGTERM", "SIGKILL"]);
 });
 
 // --- inspectRuntime -----------------------------------------------------
