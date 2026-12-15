@@ -1687,7 +1687,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
     if (generation <= 1) {
       // A second prepare can also arrive before the first disconnect.
-      const existing = await repo.findIntentByOperationRef?.(sid, newOperation);
+      // An unissued reference changes newOperation. Look for earlier
+      // bookings by session, then re-read them under the session lock.
+      const bookings =
+        tool === "prepare_booking"
+          ? await repo.listSessionIntents?.(sid)
+          : undefined;
+      const existing = bookings
+        ? bookings.find((i) => i.operationRef === newOperation)
+        : await repo.findIntentByOperationRef?.(sid, newOperation);
       if (
         existing &&
         (!matchesIntent(existing, newOperation) ||
@@ -1701,9 +1709,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         tool === "prepare_callback" &&
         (details.payload.replaceHandoffRef ||
           details.payload.waitingHandoffRef);
-      // A saved booking can be edited before the first disconnect too.
-      // Version it under the same lock so only one proposal can be presented.
-      if (!existing || (tool !== "prepare_booking" && !waitingCallback))
+      const priorTrip =
+        tool === "prepare_booking" &&
+        (existing ||
+          bookings?.some((i) => i.action === action || i.effect === effect));
+      if (!priorTrip && !(existing && waitingCallback))
         return save(newOperation, undefined, existing ?? undefined);
     }
     const needsSnapshot = generation > 1 || tool === "prepare_booking";
