@@ -183,6 +183,20 @@ export function analyzeFactoryCallers(
       ? checker.getAliasedSymbol(symbol)
       : symbol;
   }
+  function isTypeOnly(binding: ts.Symbol | undefined) {
+    const seen = new Set<ts.Symbol>();
+    while (
+      binding &&
+      binding.flags & ts.SymbolFlags.Alias &&
+      !seen.has(binding)
+    ) {
+      seen.add(binding);
+      if (binding.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration))
+        return true;
+      binding = checker.getImmediateAliasedSymbol(binding);
+    }
+    return false;
+  }
 
   const bySymbol = new Map<ts.Symbol, FactoryAnalysis>();
   const rows = targets.map((target) => {
@@ -252,7 +266,16 @@ export function analyzeFactoryCallers(
         file,
         line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
       };
-      if (isDirectCall(node)) {
+      const namespace =
+        ts.isPropertyAccessExpression(node.parent) ||
+        ts.isElementAccessExpression(node.parent)
+          ? checker.getSymbolAtLocation(node.parent.expression)
+          : undefined;
+      if (
+        isDirectCall(node) &&
+        !isTypeOnly(binding) &&
+        !isTypeOnly(namespace)
+      ) {
         (test ? row.testCallSites : row.formalCallSites).push(site);
       } else {
         (test ? row.testIndirectReferences : row.formalIndirectReferences).push(
@@ -271,10 +294,23 @@ export function analyzeFactoryCallers(
         (ts.isStringLiteral(node) && ts.isElementAccessExpression(node.parent))
       ) {
         if (!names.has(node.text)) return;
-        const binding = ts.isShorthandPropertyAssignment(node.parent)
-          ? checker.getShorthandAssignmentValueSymbol(node.parent)
-          : checker.getSymbolAtLocation(node);
-        record(node, binding);
+        const parent = node.parent;
+        if (ts.isShorthandPropertyAssignment(parent)) {
+          record(node, checker.getShorthandAssignmentValueSymbol(parent));
+        } else if (
+          ts.isBindingElement(parent) &&
+          parent.name === node &&
+          !parent.propertyName &&
+          ts.isObjectBindingPattern(parent.parent)
+        ) {
+          // The binding itself is a fresh local. Its source property is the reference.
+          record(
+            node,
+            checker.getTypeAtLocation(parent.parent).getProperty(node.text),
+          );
+        } else {
+          record(node, checker.getSymbolAtLocation(node));
+        }
         return;
       }
       ts.forEachChild(node, visit);

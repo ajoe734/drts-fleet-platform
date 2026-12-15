@@ -266,6 +266,33 @@ type Result = ReturnType<typeof make>;`,
     ]);
   });
 
+  it("records namespace destructuring at the binding without guessing subsequent calls", () => {
+    const row = analyze({
+      "src/destructure.ts": `import * as ports from "./def";
+const { createFoo } = ports;
+const { createFoo: renamed } = ports;
+createFoo();
+renamed();`,
+    });
+    expect(row.formalCallSites).toEqual([]);
+    expect(row.formalIndirectReferences).toEqual([
+      { file: "src/destructure.ts", line: 2 },
+      { file: "src/destructure.ts", line: 3 },
+    ]);
+  });
+
+  it("does not credit calls through erased type-only imports as runtime callers", () => {
+    const row = analyze({
+      // Deliberately invalid during a migration. The import emits no value.
+      "src/type.ts": `import type { createFoo as make } from "./def";
+make();`,
+    });
+    expect(row.formalCallSites).toEqual([]);
+    expect(row.formalIndirectReferences).toEqual([
+      { file: "src/type.ts", line: 2 },
+    ]);
+  });
+
   it.each([
     "function createFoo() {} export const replacement = 42;",
     "export const createFoo = 42;",
