@@ -1322,14 +1322,12 @@ describe("Codex review of 1a34d986c matrix and expiry", () => {
             "utt_call-session_3",
           ]);
           if (stage === "create")
-            expect
-              .soft(created.data)
-              .toMatchObject({
-                original_status: "cancelled",
-                receipt_status: "failed",
-                cancellation_operation_ref: cancel.data.operation_ref,
-                operation_ref: preview.data.operation_ref,
-              });
+            expect.soft(created.data).toMatchObject({
+              original_status: "cancelled",
+              receipt_status: "failed",
+              cancellation_operation_ref: cancel.data.operation_ref,
+              operation_ref: preview.data.operation_ref,
+            });
           if (stage === "unchanged")
             expect(created.data.receipt_status).toBe("succeeded");
         }
@@ -1390,6 +1388,51 @@ describe("Codex review of 1a34d986c matrix and expiry", () => {
     },
   );
 
+  it.each(["revocation", "receipt drift", "rollback", "other slot"])(
+    "protects expired replacement on %s",
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const h = fixture();
+        const { oldRef, newRef } = await h.pair();
+        await h.arm(oldRef);
+        expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+        const proposal = h.proposals.get(newRef)!;
+        const active = await h.arm(newRef);
+        if (mode === "other slot") {
+          active.proposal_id = "another-proposal";
+        }
+        vi.advanceTimersByTime(121000);
+        if (mode === "revocation") h.access.active = false;
+        if (mode === "receipt drift")
+          h.intents.get(h.proposals.get(oldRef)!.intentId)!.boundOrderId =
+            "other";
+        if (mode === "rollback") {
+          vi.spyOn(h.repo, "appendApplicationEvent").mockRejectedValueOnce(
+            new Error("write failure"),
+          );
+          await expect(h.present(newRef)).rejects.toThrow("write failure");
+          expect(h.intents.get(proposal.intentId)?.status).toBe("drafting");
+          expect(h.proposals.get(newRef)?.status).toBe("awaiting_confirmation");
+          expect(h.session.activeConfirmationId).toBe(active.confirmation_id);
+        }
+        const result = await h.present(newRef);
+        if (mode === "revocation" || mode === "receipt drift") {
+          expect(result.data).toEqual({});
+          expect(h.intents.get(proposal.intentId)?.status).toBe("drafting");
+        } else {
+          expect(result.data.submitted).toBe(false);
+          expect(h.intents.get(proposal.intentId)?.status).toBe("abandoned");
+          if (mode === "other slot")
+            expect(h.session.activeConfirmationId).toBe(active.confirmation_id);
+        }
+        expect(h.create).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it.each(["present", "answer"])(
     "reconciles expiry after cancellation at %s",
     async (stage) => {
@@ -1417,6 +1460,8 @@ describe("Codex review of 1a34d986c matrix and expiry", () => {
           receipt_status: "rejected",
           submitted: false,
         };
+        expect(h.session.activeConfirmationId).toBeNull();
+        expect(h.proposals.get(newRef)?.status).toBe("expired");
         expect.soft(expired.data).toMatchObject(data);
         expect
           .soft(expired.suggested_next_actions)
@@ -1435,9 +1480,15 @@ describe("Codex review of 1a34d986c matrix and expiry", () => {
           (await h.run("get_operation_status", { operation_ref: cancel })).data
             .status,
         ).toBe("succeeded");
-        expect((await h.confirm(newRef, "yes-create")).outcome).toBe(
-          "rejected",
+        expect((await h.confirm(newRef, "yes-create")).data).toMatchObject(
+          data,
         );
+        h.access.active = false;
+        expect(
+          (await h.run("get_operation_status", { operation_ref: create }))
+            .error_code,
+        ).toBe("RESOURCE_NOT_ACCESSIBLE");
+        expect((await h.present(newRef)).data).toEqual({});
         expect(h.create).not.toHaveBeenCalled();
         expect(
           h.events.filter((e) => e.eventType === "create_booking_expired"),

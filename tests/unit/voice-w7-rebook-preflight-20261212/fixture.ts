@@ -126,7 +126,10 @@ export function fixture({ withMatrix = true } = {}) {
       });
     } else if (sql.includes("UPDATE voice.session")) {
       if (sql.includes("active_confirmation_id"))
-        session.activeConfirmationId = v[1] ? String(v[1]) : null;
+        session.activeConfirmationId =
+          !sql.includes("active_confirmation_id = NULL") && v[1]
+            ? String(v[1])
+            : null;
     } else if (sql.includes("UPDATE voice.confirmation")) {
       const slot = slots.get(String(v[0]));
       if (
@@ -158,7 +161,8 @@ export function fixture({ withMatrix = true } = {}) {
       }
       if (sql.includes("SET state = 'invalidated'")) {
         for (const value of slots.values())
-          if (value.state !== "consumed") value.state = "invalidated";
+          if (value.state !== "consumed" && (!slot || slot === value))
+            value.state = "invalidated";
       }
     } else if (sql.includes("FROM voice.confirmation")) {
       return rows(

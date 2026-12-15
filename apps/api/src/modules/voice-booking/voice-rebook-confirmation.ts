@@ -189,6 +189,11 @@ export async function hasRebookAccess(
   return false;
 }
 
+type RebookContext = {
+  trustedContext: TrustedExecutionContext;
+  authorizedOrderIds?: string[];
+};
+
 // Called under the session lock at presentation and again immediately before
 // consumption. A plain cancellation prepared before a replacement request
 // must not survive that request, even if the caller omits both references.
@@ -197,10 +202,19 @@ export async function canConfirmRebookStep(
   tx: VoiceQueryExecutor,
   session: VoiceSessionRecord,
   proposal: VoiceProposalRecord,
-  context: {
-    trustedContext: TrustedExecutionContext;
-    authorizedOrderIds?: string[];
-  },
+  context: RebookContext,
+  active?: VoiceConfirmationRecord,
+) {
+  return verifyStep(repo, tx, session, proposal, context, "current", active);
+}
+
+async function verifyStep(
+  repo: VoiceBookingRepository,
+  tx: VoiceQueryExecutor,
+  session: VoiceSessionRecord,
+  proposal: VoiceProposalRecord,
+  context: RebookContext,
+  check: "current" | "expired",
   active?: VoiceConfirmationRecord,
 ) {
   const replacing = isRebook(proposal);
@@ -228,14 +242,16 @@ export async function canConfirmRebookStep(
     tx,
   );
   if (!replacing) return !request;
+  const recordedExpiry = check === "expired" && proposal.status === "expired";
   if (
     !request ||
-    (active
-      ? proposal.status !== "awaiting_confirmation"
-      : !["prepared", "awaiting_confirmation"].includes(proposal.status))
+    (!recordedExpiry &&
+      (active
+        ? proposal.status !== "awaiting_confirmation"
+        : !["prepared", "awaiting_confirmation"].includes(proposal.status)))
   )
     return false;
-  const b = await verifiedBinding(repo, proposal, request, tx);
+  const b = await verifiedBinding(repo, proposal, request, tx, check);
   if (
     !b ||
     b.callId !== session.callId ||
@@ -264,13 +280,27 @@ export async function canConfirmRebookStep(
     !other ||
     other.intentId === proposal.intentId ||
     other.status !== (cancelling ? "prepared" : "consumed") ||
-    computePayloadHash(await verifiedBinding(repo, other, request, tx)) !==
-      computePayloadHash(b)
+    computePayloadHash(
+      await verifiedBinding(repo, other, request, tx, check),
+    ) !== computePayloadHash(b)
   )
     return false;
   // Never execute a draft over an existing command, even if its intent
   // projection has fallen behind the durable receipt.
-  if (await repo.findOperationReceiptByExecutionRef(sid, refs.createOp, tx))
+  const creation = await repo.findOperationReceiptByExecutionRef(
+    sid,
+    refs.createOp,
+    tx,
+  );
+  if (
+    recordedExpiry
+      ? creation?.state !== "rejected" ||
+        creation.operationRef !== refs.createOp ||
+        creation.taskRef !== request.taskRef ||
+        creation.effect !== "create_booking" ||
+        creation.resourceRef != null
+      : creation
+  )
     return false;
   if (cancelling)
     return (
@@ -310,6 +340,72 @@ export async function canConfirmRebookStep(
   );
 }
 
+// An expired second proposal is never executable. Check the same pair,
+// authorization, first confirmation and cancellation receipt as at playback.
+// Only the two confirmation entry points can retire a draft. A status read
+// may reproduce the result of that transition but cannot perform it.
+export async function expiredReplacement(
+  repo: VoiceBookingRepository,
+  tx: VoiceQueryExecutor,
+  session: VoiceSessionRecord,
+  proposal: VoiceProposalRecord,
+  context: RebookContext,
+  mode: "retire" | "read",
+) {
+  if (
+    proposal.effect !== "create_booking" ||
+    !proposal.payload?.rebook ||
+    (mode === "read" && proposal.status !== "expired") ||
+    session.leaseEpoch !== context.trustedContext.leaseEpoch ||
+    !(await verifyStep(repo, tx, session, proposal, context, "expired"))
+  )
+    return null;
+  const binding = proposal.payload.rebook as RebookBinding;
+  const data = {
+    operation_ref: proposal.operationRef,
+    cancellation_operation_ref: rebookRefs(binding.attemptRef).cancelOp,
+    original_booking_ref: binding.bookingRef,
+    original_status: "cancelled",
+    submitted: false,
+    effect: proposal.effect,
+    error_code: "PROPOSAL_EXPIRED",
+    receipt_status: "rejected",
+  };
+  if (proposal.status === "expired") return data;
+
+  const active = await repo.findActiveSessionConfirmation(
+    session.voiceSessionId,
+    tx,
+  );
+  if (
+    active?.proposalId === proposal.proposalId &&
+    active.confirmationId === session.activeConfirmationId
+  ) {
+    await tx.query(
+      `UPDATE voice.confirmation SET state = 'invalidated'
+       WHERE confirmation_id = $1 AND state IN ('readback_playing', 'awaiting_answer')`,
+      [active.confirmationId],
+    );
+    await tx.query(
+      `UPDATE voice.session SET confirmation_state = 'invalidated',
+         active_confirmation_id = NULL, session_version = session_version + 1
+       WHERE voice_session_id = $1 AND active_confirmation_id = $2`,
+      [session.voiceSessionId, active.confirmationId],
+    );
+  }
+  await repo.updateProposalStatus(proposal.proposalId, "expired", tx);
+  await recordRebookFailure(
+    repo,
+    tx,
+    proposal,
+    context.trustedContext.executionRef,
+    data.error_code,
+    data,
+    "expired",
+  );
+  return data;
+}
+
 // The failure projection and event share the confirmation's session lock.
 // A write/read error must roll the entire attempt back, including consumption.
 export async function recordRebookFailure(
@@ -319,12 +415,13 @@ export async function recordRebookFailure(
   causationRef: string,
   errorCode: string,
   data: Record<string, unknown>,
+  outcome: "failed" | "expired" = "failed",
 ) {
   const { intentId, voiceSessionId, taskRef, operationRef, effect } = proposal;
   await repo.bindIntentResource(
     {
       intentId,
-      status: "failed",
+      status: outcome === "expired" ? "abandoned" : "failed",
       expectedUnboundStatus:
         effect === "create_booking" ? "drafting" : "collecting",
     },
@@ -336,7 +433,7 @@ export async function recordRebookFailure(
     tx,
   );
   if (
-    receipt?.state !== "failed" ||
+    receipt?.state !== (outcome === "expired" ? "rejected" : "failed") ||
     receipt.effect !== effect ||
     receipt.operationRef !== operationRef ||
     receipt.taskRef !== taskRef
@@ -356,7 +453,7 @@ export async function recordRebookFailure(
       operationRef,
       resourceVersion: String(receipt.receiptVersion),
       causationRef,
-      eventType: `${effect}_failed`,
+      eventType: `${effect}_${outcome}`,
       publicProjection: projection,
       occurredAt: new Date().toISOString(),
     },
@@ -365,7 +462,7 @@ export async function recordRebookFailure(
   if (
     event.voiceSessionId !== voiceSessionId ||
     event.operationRef !== operationRef ||
-    event.eventType !== `${effect}_failed` ||
+    event.eventType !== `${effect}_${outcome}` ||
     event.publicProjection.receipt_status !== receipt.state
   )
     throw new Error("Rebooking failure event could not be verified");

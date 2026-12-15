@@ -37,10 +37,14 @@ import {
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
 import {
   canConfirmRebookStep,
+  expiredReplacement,
   hasRebookAccess,
 } from "./voice-rebook-confirmation";
 import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
+
+const expiredRebookMessage =
+  "原單已取消。重訂方案已過期，新單未提交也未建立。請查詢兩筆操作，並轉人工協助另訂，須重新確認。";
 
 export const VOICE_CONFIRMATION_ACCESS = Symbol("VOICE_CONFIRMATION_ACCESS");
 /** Authenticated coordinator capability, not model arguments. Implementations
@@ -825,7 +829,12 @@ export class VoiceConfirmationService {
         readbackPlaybackId: string;
         proposal: VoiceProposalRecord;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -876,11 +885,21 @@ export class VoiceConfirmationService {
         proposal.status === "consumed" ||
         Date.parse(proposal.expiresAt) <= Date.now()
       ) {
+        const expiry = await expiredReplacement(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          "retire",
+        );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message:
-            "Proposal expired or was superseded; re-prepare before confirming.",
+          message: expiry
+            ? expiredRebookMessage
+            : "Proposal expired or was superseded; re-prepare before confirming.",
+          ...(expiry ? { expiry } : {}),
         };
       }
 
@@ -1070,7 +1089,12 @@ export class VoiceConfirmationService {
         idempotentReplay?: boolean;
         recoveredReceipt?: VoiceOperationReceiptView;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -1207,15 +1231,27 @@ export class VoiceConfirmationService {
         if (input.signal?.aborted) return revoked;
       }
       if (Date.parse(proposal.expiresAt) <= Date.now()) {
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          "expired",
+        const expiry = await expiredReplacement(
+          this.repository,
           tx,
+          session,
+          proposal,
+          input,
+          "retire",
         );
+        if (!isRebook(proposal))
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            "expired",
+            tx,
+          );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message: "Proposal expired before confirmation.",
+          message: expiry
+            ? expiredRebookMessage
+            : "Proposal expired before confirmation.",
+          ...(expiry ? { expiry } : {}),
         };
       }
 

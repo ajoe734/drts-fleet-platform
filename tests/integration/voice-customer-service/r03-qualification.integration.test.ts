@@ -671,66 +671,72 @@ describe.skipIf(!connectionString)(
     });
     // Storage boundary only. Use the same create intent shape as a new
     // proposal, without simulating a cancellation or a second caller answer.
-    it("commits a failed rebooking intent and event together and never overwrites a committed order", async () => {
-      const session = await normalSession();
-      const { ports } = makePorts();
-      const load = async () => {
-        const ref = await prepare(ports, session);
-        const proposal = await repository.findProposalByRef(ref);
-        if (!proposal) throw new Error("Missing prepared create operation");
-        return proposal;
-      };
-      const committed = await load();
-      expect(
-        (await confirm(ports, session, committed.proposalRef)).data
-          .receipt_status,
-      ).toBe("succeeded");
-      const draft = await load();
-      const record = (proposal: typeof draft, abort = false) =>
-        repository.withTransaction(async (tx) => {
-          await repository.findSessionById(session.voiceSessionId, tx, true);
-          await recordRebookFailure(
-            repository,
-            tx,
-            proposal,
-            randomUUID(),
-            "IDENTITY_REQUIRED",
-            { operation_ref: proposal.operationRef },
+    it.each(["failed", "expired"] as const)(
+      "commits a %s rebooking intent and event together and never overwrites a committed order",
+      async (outcome) => {
+        const session = await normalSession();
+        const { ports } = makePorts();
+        const load = async () => {
+          const ref = await prepare(ports, session);
+          const proposal = await repository.findProposalByRef(ref);
+          if (!proposal) throw new Error("Missing prepared create operation");
+          return proposal;
+        };
+        const committed = await load();
+        expect(
+          (await confirm(ports, session, committed.proposalRef)).data
+            .receipt_status,
+        ).toBe("succeeded");
+        const draft = await load();
+        const record = (proposal: typeof draft, abort = false) =>
+          repository.withTransaction(async (tx) => {
+            await repository.findSessionById(session.voiceSessionId, tx, true);
+            await recordRebookFailure(
+              repository,
+              tx,
+              proposal,
+              randomUUID(),
+              outcome === "expired" ? "PROPOSAL_EXPIRED" : "IDENTITY_REQUIRED",
+              { operation_ref: proposal.operationRef },
+              outcome,
+            );
+            if (abort) throw new Error("injected failure before commit");
+          });
+        const receipt = (operationRef: string) =>
+          repository.findOperationReceiptByExecutionRef(
+            session.voiceSessionId,
+            operationRef,
           );
-          if (abort) throw new Error("injected failure before commit");
+        const failures = async () =>
+          (
+            await repository.listApplicationEvents(session.voiceSessionId, 0)
+          ).filter(
+            (event) =>
+              event.operationRef === draft.operationRef &&
+              event.eventType === `create_booking_${outcome}`,
+          );
+        await expect(record(draft, true)).rejects.toThrow(
+          "injected failure before commit",
+        );
+        expect(await receipt(draft.operationRef)).toBeNull();
+        expect(await failures()).toHaveLength(0);
+        await record(draft);
+        expect(await receipt(draft.operationRef)).toMatchObject({
+          state: outcome === "expired" ? "rejected" : "failed",
+          resourceRef: null,
         });
-      const receipt = (operationRef: string) =>
-        repository.findOperationReceiptByExecutionRef(
-          session.voiceSessionId,
-          operationRef,
+        expect(await failures()).toHaveLength(1);
+        await expect(record(committed)).rejects.toThrow(
+          "Voice intent no longer unbound",
         );
-      const failures = async () =>
-        (
-          await repository.listApplicationEvents(session.voiceSessionId, 0)
-        ).filter(
-          (event) =>
-            event.operationRef === draft.operationRef &&
-            event.eventType === "create_booking_failed",
+        expect((await receipt(committed.operationRef))?.state).toBe(
+          "succeeded",
         );
-      await expect(record(draft, true)).rejects.toThrow(
-        "injected failure before commit",
-      );
-      expect(await receipt(draft.operationRef)).toBeNull();
-      expect(await failures()).toHaveLength(0);
-      await record(draft);
-      expect(await receipt(draft.operationRef)).toMatchObject({
-        state: "failed",
-        resourceRef: null,
-      });
-      expect(await failures()).toHaveLength(1);
-      await expect(record(committed)).rejects.toThrow(
-        "Voice intent no longer unbound",
-      );
-      expect((await receipt(committed.operationRef))?.state).toBe("succeeded");
-      expect(
-        (await repository.findIntentById(committed.intentId))?.status,
-      ).toBe("committed");
-    });
+        expect(
+          (await repository.findIntentById(committed.intentId))?.status,
+        ).toBe("committed");
+      },
+    );
     it("requires a replacement for a wheelchair and preserves the original booking when preflight fails", async () => {
       const session = await normalSession();
       const { ports } = makePorts();

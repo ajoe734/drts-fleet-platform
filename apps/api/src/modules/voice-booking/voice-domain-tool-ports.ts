@@ -39,7 +39,10 @@ import {
   type RebookBinding,
   type RebookRequest,
 } from "./voice-rebook-preflight";
-import { recordRebookFailure } from "./voice-rebook-confirmation";
+import {
+  expiredReplacement,
+  recordRebookFailure,
+} from "./voice-rebook-confirmation";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import { hasBookingCapacity } from "./voice-rebook-capacity";
@@ -2996,12 +2999,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       authorizedOrderIds: context.authorizedOrderIds,
     });
     if (!res.ok) {
-      return this.rejected(
+      const rejected = this.rejected(
         "present_confirmation",
         res.errorCode,
         res.message,
         corr,
+        res.expiry,
       );
+      if (res.expiry)
+        rejected.suggested_next_actions = [
+          "get_operation_status",
+          "request_handoff",
+        ];
+      return rejected;
     }
     return this.ok(
       "present_confirmation",
@@ -3162,12 +3172,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     if (!res.ok) {
-      return this.rejected(
+      const rejected = this.rejected(
         "respond_to_confirmation",
         res.errorCode,
         res.message,
         corr,
+        res.expiry,
       );
+      if (res.expiry)
+        rejected.suggested_next_actions = [
+          "get_operation_status",
+          "request_handoff",
+        ];
+      return rejected;
     }
     if (res.status !== "accepted") {
       return this.ok(
@@ -4748,6 +4765,52 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "RESOURCE_NOT_ACCESSIBLE",
         "Operation reference not found in this session.",
         corr,
+      );
+    }
+    if (
+      intent.status === "abandoned" &&
+      intent.effect === "create_booking" &&
+      intent.taskRef &&
+      isReplacementTask(intent.taskRef)
+    ) {
+      const sid = context.claims.voiceSessionId;
+      const expiry = await repo.withTransaction(async (tx) => {
+        const session = await repo.findSessionById(sid, tx, true);
+        const request = await latestRequest(
+          repo,
+          sid,
+          { taskRef: intent.taskRef! },
+          tx,
+        );
+        if (!session || !request?.attemptRef) return null;
+        const proposal = await repo.findProposalByRef(
+          rebookRefs(request.attemptRef).create,
+          tx,
+        );
+        if (
+          proposal?.operationRef !== operationRef ||
+          proposal.intentId !== intent.intentId
+        )
+          return null;
+        return expiredReplacement(repo, tx, session, proposal, context, "read");
+      });
+      if (!expiry)
+        return this.rejected(
+          "get_operation_status",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "無法核對換車操作授權與收據。",
+          corr,
+        );
+      return this.ok(
+        "get_operation_status",
+        {
+          ...expiry,
+          task_ref: intent.taskRef,
+          status: expiry.receipt_status,
+          resource_ref: null,
+        },
+        corr,
+        ["request_handoff"],
       );
     }
     const executionReceipt =
