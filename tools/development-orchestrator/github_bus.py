@@ -1177,11 +1177,18 @@ def latest_workflow_checks(
     # candidate as success (DEV-FIX-1992273A4B060926 F1). Keying each run's
     # context on whether it reported the draft-checkpoint check keeps the
     # two kinds of run in separate supersession buckets so neither can
-    # silently stand in for the other.
-    draft_run_ids = {
-        action_run_id(check) for check in checks
-        if isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
-    } - {None}
+    # silently stand in for the other. Using `_draft_checkpoint_run_ids`
+    # here (rather than matching the draft-named check alone) matters: a
+    # run that reports *both* the draft-checkpoint shortcut and a genuine
+    # `ci-integ` check for the same run id is contradictory data, not a
+    # pure draft-checkpoint run. Classifying it as draft anyway put it in
+    # the same supersession bucket as a later, truly-draft-only run, which
+    # then evicted the earlier run's genuine failure before
+    # `candidate_ci_status` ever got a chance to isolate it -- recomputing
+    # the draft/genuine split downstream, after supersession already
+    # discarded the evicted run's checks, was too late to recover them
+    # (DEV-FIX-1992273A4B060926 F1a).
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
     # A partial rollup may omit the original failure. Require its metadata
     # and apply the same head, branch and supersession rules as visible jobs.
     if required_run_id is not None:
@@ -1250,6 +1257,19 @@ def latest_workflow_checks(
     return retained, list(latest.values())
 
 
+def _check_run_job_id(check: dict[str, Any]) -> int:
+    """A job's numeric id from its own `detailsUrl`, or -1 if unparsable.
+
+    GitHub assigns job ids as a strictly increasing sequence, so a higher
+    id is always the later-created job even when two rows report an
+    identical `startedAt` (second-granularity timestamps can genuinely
+    tie for two jobs within the same run). Used only to break such ties
+    deterministically below; it is not candidate identity.
+    """
+    match = re.search(r"/job/(\d+)", str(check.get("detailsUrl") or ""))
+    return int(match[1]) if match else -1
+
+
 def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list[dict[str, Any]]:
     """Collapse GitHub's check rollup to one entry per (workflow, job) name.
 
@@ -1260,15 +1280,24 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
     the outcome completed successfully. Keep only the most recently
     started entry per name so a superseded run cannot outvote its
     replacement.
+
+    Breaking a `startedAt` tie by raw rollup order let the exact same two
+    rows resolve to opposite winners depending only on which happened to
+    come first in GitHub's own JSON -- including silently discarding a
+    genuine failure, or flapping the selected URL between otherwise
+    identical observations of unchanged data. Breaking the tie by job id
+    instead is a property of the data, not of rollup order, so the same
+    two rows always resolve the same way regardless of input order
+    (DEV-FIX-1992273A4B060926 F1).
     """
     latest: dict[tuple[str, str, int | None], dict[str, Any]] = {}
     for check in checks:
         if not isinstance(check, dict):
             continue
         key = (str(check.get("workflowName") or ""), str(check.get("name") or ""), action_run_id(check) if separate_runs else None)
-        started = str(check.get("startedAt") or "")
+        rank = (str(check.get("startedAt") or ""), _check_run_job_id(check))
         existing = latest.get(key)
-        if existing is None or started >= str(existing.get("startedAt") or ""):
+        if existing is None or rank >= (str(existing.get("startedAt") or ""), _check_run_job_id(existing)):
             latest[key] = check
     return list(latest.values())
 
@@ -1353,8 +1382,22 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
     return status in IN_FLIGHT_WORKFLOW_STATUSES and not conclusion
 
 
-def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
-    """Map GitHub's check rollup to the small lifecycle vocabulary."""
+def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "") -> tuple[str, str]:
+    """Map GitHub's check rollup to the small lifecycle vocabulary.
+
+    `preferred_url`: the caller's own already-recorded `ci_run_url` for this
+    exact candidate head, if any. When the candidate still resolves to
+    "success" and `preferred_url` still names one of this observation's
+    currently successful checks, keep reporting that same URL instead of
+    whichever check the ordinary (name, then run id) ordering would have
+    picked. A candidate can legitimately have more than one passing
+    workflow (e.g. the workflow a prior retry recovered, plus an unrelated
+    sibling); re-selecting a different one of them on every ordinary sync
+    of unchanged data -- or a merely SKIPPED job over the one that actually
+    recovered -- made still-valid recovery evidence look like a fresh
+    result and write a duplicate `candidate_reconciled` transaction with
+    nothing new to report (DEV-FIX-1992273A4B060926 F1c).
+    """
     state = str(observation.get("state") or "").upper()
     if state == "MERGED":
         return "success", ""
@@ -1397,6 +1440,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         # every other candidate this cycle (DEV-FIX-1992273A4B060926 F1).
         return "running", ""
     details_url = ""
+    preferred_match = ""
     failures: dict[int | None, str] = {}
     pending = False
     try:
@@ -1456,6 +1500,9 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         status = str(check.get("status") or "").upper()
         check_url = str(check.get("detailsUrl") or "")
         details_url = details_url or check_url
+        if (preferred_url and check_url == preferred_url and status == "COMPLETED"
+                and conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS):
+            preferred_match = check_url
         if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
             # Before GitHub publishes a replacement run or final workflow
             # conclusion, a completed CANCELLED job within an exact matched
@@ -1488,7 +1535,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         # ci-integ.yml), so this cannot resolve to "success" even though
         # nothing failed (DEV-FIX-1992273A4B060926 F1).
         return "running", ""
-    return ("running" if pending else "success"), details_url
+    return ("running" if pending else "success"), (preferred_match or details_url)
 
 
 def candidate_ci_recovery_observation_succeeded(
@@ -1937,7 +1984,13 @@ def reconcile_candidate_lifecycle(
                 },
             )
             continue
-        ci_status, ci_run_url = candidate_ci_status(observation)
+        # An ordinary (non-retry) pass over this same candidate head should
+        # not manufacture a new transaction merely because some other
+        # passing check now sorts ahead of the one this task's board
+        # record already settled on -- pass that recorded URL through so
+        # still-valid evidence stays stable (DEV-FIX-1992273A4B060926 F1c).
+        ci_status, ci_run_url = candidate_ci_status(
+            observation, preferred_url=str(task.get("ci_run_url") or ""))
         merge = observation.get("mergeCommit") or {}
         merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         # Only an actually-MERGED PR with a well-formed commit oid is merge
