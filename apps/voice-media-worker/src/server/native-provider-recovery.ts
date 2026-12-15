@@ -583,7 +583,19 @@ class NativeTasks {
         if (ref && kind === "booking" && this.collectingBookings.has(ref))
           return false;
         const existing = this.targets.get(t.taskRef);
-        // Missing target evidence cannot establish distinct new work.
+        // A receipt learned from a snapshot has no trip details on this
+        // route. With no requested binding, let the API compare against
+        // the consumed proposal under the session lock before allocation.
+        if (
+          !ref &&
+          kind === "booking" &&
+          target &&
+          !existing &&
+          t.status === "succeeded" &&
+          validRef(t.operationRef) &&
+          t.resourceRefs?.some(validRef)
+        )
+          return false;
         return !target || !existing || target === existing;
       });
     if (task && (!bound || task.kind !== kind || !canPrepare(task)))
