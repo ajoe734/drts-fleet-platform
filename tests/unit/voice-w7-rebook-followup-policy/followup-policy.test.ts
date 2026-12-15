@@ -38,6 +38,20 @@ const failed: VoiceOperationReceiptView = {
   updatedAt: "2026-12-12T01:01:00.000Z",
 };
 
+const bound = { ...attempt, replacementOrderId: "replacement" };
+const pending: VoiceOperationReceiptView = {
+  ...failed,
+  state: "pending",
+  actionKey: "brand-1:call-1:create-1:create_owned_order",
+};
+const succeeded: VoiceOperationReceiptView = {
+  ...pending,
+  state: "succeeded",
+  resourceType: "order",
+  resourceRef: bound.replacementOrderId,
+  receiptVersion: 2,
+};
+
 describe("VA-B11 rebooking follow-up", () => {
   it.each(["failed", "unknown"] as const)(
     "preserves the cancellation and the %s creation without claiming acceptance",
@@ -45,6 +59,7 @@ describe("VA-B11 rebooking follow-up", () => {
       const creation = { ...failed, state };
       expect(assessRebookFollowup(attempt, { cancellation, creation })).toEqual(
         {
+          kind: "assessed",
           cancellation,
           creation,
           needsFollowup: true,
@@ -53,4 +68,98 @@ describe("VA-B11 rebooking follow-up", () => {
       );
     },
   );
+
+  it("keeps one key from a missing receipt through late success and replay", () => {
+    const missing = assessRebookFollowup(attempt, {
+      cancellation,
+      creation: null,
+    });
+    expect(missing).toMatchObject({
+      cancellation,
+      creation: null,
+      needsFollowup: true,
+    });
+    const waiting = assessRebookFollowup(
+      attempt,
+      { cancellation, creation: pending },
+      missing,
+    );
+    expect(waiting).toMatchObject({
+      creation: pending,
+      needsFollowup: true,
+      followupKey: missing.followupKey,
+    });
+    const resolved = assessRebookFollowup(
+      bound,
+      { cancellation, creation: succeeded },
+      waiting,
+    );
+    expect(resolved).toMatchObject({
+      cancellation,
+      creation: succeeded,
+      needsFollowup: false,
+      followupKey: missing.followupKey,
+    });
+    for (const creation of [succeeded, pending, failed, null]) {
+      expect(
+        assessRebookFollowup(bound, { cancellation, creation }, resolved),
+      ).toEqual(resolved);
+    }
+  });
+
+  it("does not close on stale success, even with a later timestamp", () => {
+    const latest = { ...pending, receiptVersion: 3 };
+    const stale = { ...succeeded, updatedAt: "2026-12-13T01:01:00.000Z" };
+    expect(
+      assessRebookFollowup(
+        bound,
+        { cancellation, creation: stale },
+        { cancellation, creation: latest },
+      ),
+    ).toMatchObject({ cancellation, creation: latest, needsFollowup: true });
+  });
+
+  it("checks cancellation and creation versions independently", () => {
+    const rejected = {
+      ...cancellation,
+      state: "rejected",
+      receiptVersion: 2,
+    } as const;
+    expect(
+      assessRebookFollowup(
+        bound,
+        { cancellation, creation: succeeded },
+        { cancellation: rejected, creation: null },
+      ),
+    ).toMatchObject({
+      cancellation: rejected,
+      needsFollowup: null,
+      followupKey: null,
+    });
+  });
+
+  it("does not choose between conflicting commands at the same version", () => {
+    const rejected = {
+      ...pending,
+      state: "rejected",
+      receiptVersion: 2,
+    } as const;
+    for (const [creation, prior] of [
+      [rejected, succeeded],
+      [succeeded, rejected],
+    ] as const) {
+      expect(
+        assessRebookFollowup(
+          bound,
+          { cancellation, creation },
+          { cancellation, creation: prior },
+        ),
+      ).toMatchObject({
+        cancellation,
+        creation: null,
+        needsFollowup: null,
+        followupKey: null,
+      });
+    }
+  });
 });
