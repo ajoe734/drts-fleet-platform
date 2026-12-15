@@ -4146,6 +4146,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     let viewSource: "live" | "cache" = "cache";
     let viewFreshness: "fresh" | "stale" = "stale";
     let failPost = true;
+    let taskViewsOnline = true;
     const postCalls: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -4157,6 +4158,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
         );
       }
       if (url.includes("/api/driver/task-views")) {
+        if (!taskViewsOnline) {
+          throw new TypeError("Network request failed");
+        }
         const nowIso = new Date().toISOString();
         return new Response(
           JSON.stringify({
@@ -4250,7 +4254,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
       expect(postCalls).toHaveLength(1);
       expect(findButtonByText(renderer, "接受平台訂單")).toBeUndefined();
 
-      // 3. Refresh fresh/live, switch to Layout B (swipeable), advance +6000ms -> swipe must be locked
+      // 3. Refresh fresh/live, switch to Layout B (swipeable), lose connectivity so 5s T0 poll cannot renew, and advance +6000ms -> swipe must be locked
       await act(async () => {
         findButtonByText(renderer, "同步")!.props.onPress();
       });
@@ -4262,6 +4266,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
       });
       await flushFake();
 
+      taskViewsOnline = false;
       await act(async () => {
         vi.advanceTimersByTime(6_000);
       });
@@ -4274,6 +4279,7 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
       expect(swipeSurfaces).toHaveLength(0);
 
       // 4. Refresh fresh/live -> swipe reject opens confirmation (0 POSTs), Cancel closes (0 POSTs), Confirm sends 1 POST
+      taskViewsOnline = true;
       failPost = false;
       await act(async () => {
         findButtonByText(renderer, "同步")!.props.onPress();
@@ -4312,6 +4318,307 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
       expect(postCalls).toHaveLength(2);
       expect(postCalls[1]).toContain("/reject");
       expect(visibleScreenText(renderer)).toContain("aud-jobs-r4h");
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  it("clears stale forwarded actionReceipt and activeNotice when Jobs observes a new broadcasted round while preserving same-round receipt (R14-FG-1)", async () => {
+    let phase: "broadcasted" | "accept_pending" | "cancelled_by_platform" =
+      "broadcasted";
+    const postCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/task-views")) {
+        const view =
+          phase === "broadcasted"
+            ? makeForwardedBroadcastView("FWD-jobs-001", {
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 15000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              })
+            : makeForwardedBroadcastView("FWD-jobs-001", {
+                localStatus: phase,
+                driverActionState:
+                  phase === "accept_pending"
+                    ? "awaiting_platform"
+                    : "read_only",
+                allowedActions: [],
+                availableActions: [],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 15000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [view],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 15000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions: [],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/forwarded-orders/FWD-jobs-001/accept")) {
+        postCalls.push(url);
+        phase = "accept_pending";
+        return new Response(
+          JSON.stringify({
+            data: {
+              action: "accept",
+              outcome: "accept_pending",
+              driverMessage: "已送出接單請求。",
+              taskView: null,
+              actionReceipt: {
+                actionId: "act-jobs-r4h",
+                auditId: "aud-jobs-r4h",
+                resourceType: "forwarded_order",
+                resourceId: "FWD-jobs-001",
+                status: "accepted",
+                message: "已送出接單請求。",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Jobs />);
+    });
+    try {
+      await flushFake();
+
+      const acceptBtn = findButtonByText(renderer, "接受平台訂單");
+      expect(acceptBtn).toBeDefined();
+      await act(async () => {
+        acceptBtn!.props.onPress();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(1);
+
+      // Same-round accept_pending reload keeps both receipt and notice
+      const textAfterAccept = visibleScreenText(renderer);
+      expect(textAfterAccept).toContain("aud-jobs-r4h");
+      expect(textAfterAccept).toContain("已送出接單請求。");
+
+      // Advance 15s -> cancelled_by_platform
+      phase = "cancelled_by_platform";
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+
+      // Advance 15s -> brand-new broadcasted round for the same taskId
+      phase = "broadcasted";
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+
+      expect(findButtonByText(renderer, "接受平台訂單")).toBeDefined();
+      const textInNewRound = visibleScreenText(renderer);
+      expect(textInNewRound).not.toContain("aud-jobs-r4h");
+      expect(textInNewRound).not.toContain("已送出接單請求。");
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  it("polls Jobs at 5s for T0 urgent offers and 15s for T3 general inbox without weakening staleAfterMs expiry lock (R14-FG-2)", async () => {
+    let mode: "t0_offer" | "t3_general" = "t0_offer";
+    let online = true;
+    let taskViewsGets = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/task-views")) {
+        taskViewsGets += 1;
+        if (!online) {
+          throw new TypeError("Network request failed");
+        }
+        const isOffer = mode === "t0_offer";
+        const staleAfterMs = isOffer ? 5000 : 15000;
+        const item = isOffer
+          ? makeForwardedBroadcastView("FWD-jobs-fg2", {
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            })
+          : makeForwardedBroadcastView("FWD-jobs-fg2", {
+              localStatus: "accept_pending",
+              driverActionState: "awaiting_platform",
+              allowedActions: [],
+              availableActions: [],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [item],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions: [],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Jobs />);
+    });
+    try {
+      await flushFake();
+
+      // Manual sync on fresh/live 5000ms T0 offer
+      await act(async () => {
+        findButtonByText(renderer, "同步")!.props.onPress();
+      });
+      await flushFake();
+      const getsAfterManualT0 = taskViewsGets;
+
+      // 10 x 3s advances (30s total): T0 5s poll keeps accept button alive at every checkpoint (3..30s)
+      for (let step = 0; step < 10; step += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(3_000);
+        });
+        await flushFake();
+        const btn = findButtonByText(renderer, "接受平台訂單");
+        expect(btn).toBeDefined();
+        expect(btn?.props.disabled).toBe(false);
+      }
+      expect(taskViewsGets - getsAfterManualT0).toBe(6);
+
+      // Switch to T3 general inbox (accept_pending, 15000ms) -> polls every 15s (2 GETs over 30s)
+      mode = "t3_general";
+      await act(async () => {
+        findButtonByText(renderer, "同步")!.props.onPress();
+      });
+      await flushFake();
+      const getsAfterManualT3 = taskViewsGets;
+      for (let step = 0; step < 10; step += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(3_000);
+        });
+        await flushFake();
+      }
+      expect(taskViewsGets - getsAfterManualT3).toBe(2);
+
+      // Expiry lock must NOT be weakened: offline outage past 5000ms still locks T0 offer
+      mode = "t0_offer";
+      await act(async () => {
+        findButtonByText(renderer, "同步")!.props.onPress();
+      });
+      await flushFake();
+      expect(findButtonByText(renderer, "接受平台訂單")).toBeDefined();
+
+      online = false;
+      await act(async () => {
+        vi.advanceTimersByTime(6_000);
+      });
+      await flushFake();
+      expect(findButtonByText(renderer, "接受平台訂單")).toBeUndefined();
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  it("stops Jobs background polling when driver-app.tasks feature flag is disabled (R14-FG-3)", async () => {
+    let taskViewsGets = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: false } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/task-views")) {
+        taskViewsGets += 1;
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Jobs />);
+    });
+    try {
+      await flushFake();
+      expect(taskViewsGets).toBe(0);
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+      expect(taskViewsGets).toBe(0);
     } finally {
       act(() => renderer.unmount());
     }

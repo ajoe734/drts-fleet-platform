@@ -104,11 +104,16 @@ type InlineNotice = {
   tone: NoticeTone;
   title: string;
   body?: string | (() => string);
+  taskId?: string;
+  observedNonBroadcasted?: boolean;
   forwardedResult?: Pick<
     ForwardedDriverActionResponse,
     "outcome" | "driverMessage"
   >;
 };
+
+const JOBS_T0_URGENT_POLL_MS = 5_000;
+const JOBS_T3_MEDIUM_POLL_MS = 15_000;
 
 type SwipeActionDirection = "accept" | "reject";
 
@@ -1446,6 +1451,7 @@ export default function JobsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | (() => string) | null>(null);
   const [tasksEnabled, setTasksEnabled] = useState(true);
+  const [tasksFlagResolved, setTasksFlagResolved] = useState(false);
   const [fallbackMode, setFallbackMode] = useState(false);
   const [selectedFilter, setSelectedFilter] = useState<TaskFilterValue>("all");
   const [layoutVariant, setLayoutVariant] = useState<LayoutVariant>("A");
@@ -1479,9 +1485,12 @@ export default function JobsScreen() {
   const [matchingSuppressions, setMatchingSuppressions] = useState<
     DriverMatchingSuppression[]
   >([]);
-  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
-    null,
-  );
+  const [scopedActionReceipt, setScopedActionReceipt] = useState<{
+    taskId: string;
+    receipt: ActionReceipt;
+    observedNonBroadcasted: boolean;
+  } | null>(null);
+  const actionReceipt = scopedActionReceipt?.receipt ?? null;
   const [usingCachedSnapshot, setUsingCachedSnapshotState] = useState(false);
   const usingCachedSnapshotRef = useRef(false);
   function setUsingCachedSnapshot(next: boolean) {
@@ -1599,7 +1608,7 @@ export default function JobsScreen() {
       setRefreshMetadata(null);
       setOpsInstructions([]);
       setMatchingSuppressions([]);
-      setActionReceipt(null);
+      setScopedActionReceipt(null);
       setActiveNotice(null);
       setLastSyncedAt(null);
       setUsingCachedSnapshot(false);
@@ -1624,7 +1633,7 @@ export default function JobsScreen() {
       setRefreshMetadata(null);
       setOpsInstructions([]);
       setMatchingSuppressions([]);
-      setActionReceipt(null);
+      setScopedActionReceipt(null);
       setLastSyncedAt(null);
       setUsingCachedSnapshot(false);
       return;
@@ -1740,6 +1749,29 @@ export default function JobsScreen() {
           : nextRefresh;
 
       setTasks(fetchedTasks);
+      const nextTaskById = new Map(
+        fetchedTasks.map((item) => [item.taskId, item]),
+      );
+      setScopedActionReceipt((current) => {
+        if (!current) return null;
+        const nextTask = nextTaskById.get(current.taskId);
+        if (!nextTask || nextTask.localStatus !== "broadcasted") {
+          return current.observedNonBroadcasted
+            ? current
+            : { ...current, observedNonBroadcasted: true };
+        }
+        return current.observedNonBroadcasted ? null : current;
+      });
+      setActiveNotice((current) => {
+        if (!current?.taskId) return current;
+        const nextTask = nextTaskById.get(current.taskId);
+        if (!nextTask || nextTask.localStatus !== "broadcasted") {
+          return current.observedNonBroadcasted
+            ? current
+            : { ...current, observedNonBroadcasted: true };
+        }
+        return current.observedNonBroadcasted ? null : current;
+      });
       setRefreshMetadata(effectiveRefresh);
       setOpsInstructions(nextInstructions);
       setMatchingSuppressions(nextSuppressions);
@@ -1815,11 +1847,13 @@ export default function JobsScreen() {
   useEffect(() => {
     if (!identityReady) return;
     if (!isProvisioned) {
+      setTasksFlagResolved(false);
       setLoading(false);
       return;
     }
 
     let cancelled = false;
+    setTasksFlagResolved(false);
     const effectScope = getDriverJobsCacheScope();
     const isCurrentEffect = () => {
       if (
@@ -1843,6 +1877,7 @@ export default function JobsScreen() {
       .then((enabled) => {
         if (!isCurrentEffect()) return undefined;
         setTasksEnabled(enabled);
+        setTasksFlagResolved(true);
         if (enabled) {
           return loadTasks();
         }
@@ -1850,6 +1885,8 @@ export default function JobsScreen() {
       })
       .catch(() => {
         if (!isCurrentEffect()) return undefined;
+        setTasksEnabled(true);
+        setTasksFlagResolved(true);
         return loadTasks();
       })
       .finally(() => {
@@ -1861,20 +1898,43 @@ export default function JobsScreen() {
     };
   }, [identityReady, isProvisioned]);
 
+  const hasUrgentOfferOrAlert = tasks.some(
+    (task) =>
+      task.localStatus === "broadcasted" ||
+      task.localStatus === "sync_failed" ||
+      Boolean(task.requiresReauth),
+  );
+  const jobsPollIntervalMs = hasUrgentOfferOrAlert
+    ? JOBS_T0_URGENT_POLL_MS
+    : JOBS_T3_MEDIUM_POLL_MS;
+
   useEffect(() => {
-    if (!identityReady || !isProvisioned) return;
-    // `/jobs` is refresh tier T3 Medium (15s) per
-    // driver-app-design-handoff-packet-20260525.md §3.2 / §5.2: a push
-    // interrupt on `driver.task.offered` is the primary channel, but this
-    // poll is the required fallback so the task inbox (and its per-task
-    // `staleAfterMs`-gated action buttons) does not sit locked indefinitely
-    // between manual pull-to-refreshes.
+    if (
+      !identityReady ||
+      !isProvisioned ||
+      !tasksFlagResolved ||
+      !tasksEnabled
+    ) {
+      return;
+    }
+    // Per driver-app-design-handoff-packet-20260525.md §3.2:
+    // - T0 Urgent (5s): active task offers (`broadcasted`), `sync_failed`, or
+    //   `requiresReauth` alerts so 5s-stale offer CTAs stay live while online.
+    // - T3 Medium (15s): general `/jobs` task inbox when no urgent offer/alert
+    //   is active.
+    // Polling stops completely when `driver-app.tasks` is disabled.
     const timer = setInterval(() => {
       if (submittingTaskIdRef.current !== null) return;
       void loadTasks();
-    }, 15_000);
+    }, jobsPollIntervalMs);
     return () => clearInterval(timer);
-  }, [identityReady, isProvisioned]);
+  }, [
+    identityReady,
+    isProvisioned,
+    tasksFlagResolved,
+    tasksEnabled,
+    jobsPollIntervalMs,
+  ]);
 
   const onRefresh = async () => {
     const refreshSeq = ++jobsRefreshSeqRef.current;
@@ -2062,13 +2122,19 @@ export default function JobsScreen() {
             );
       if (!isCurrentAction()) return;
       if (result.actionReceipt) {
-        setActionReceipt(result.actionReceipt);
+        setScopedActionReceipt({
+          taskId: task.taskId,
+          receipt: result.actionReceipt,
+          observedNonBroadcasted: false,
+        });
       }
       const summary = describeForwardedActionOutcome(result.outcome, action);
       setActiveNotice({
         tone: summary.tone,
         title: summary.title,
         body: result.driverMessage?.trim() || undefined,
+        taskId: task.taskId,
+        observedNonBroadcasted: false,
         forwardedResult: result,
       });
       await loadTasks();
@@ -2417,7 +2483,7 @@ export default function JobsScreen() {
       />
       <DriverActionReceiptBanner
         receipt={actionReceipt}
-        onDismiss={() => setActionReceipt(null)}
+        onDismiss={() => setScopedActionReceipt(null)}
       />
       {pendingForwardedReject ? (
         <Modal
