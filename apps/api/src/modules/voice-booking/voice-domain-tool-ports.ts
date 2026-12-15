@@ -142,12 +142,13 @@ function validSelection(row: VoiceLocationTaskRecord) {
   );
 }
 
-type SelectedStops = {
-  task_ref?: string;
-  pickup_location_ref?: string;
-  dropoff_location_ref?: string;
-  pickup_point_ref?: string;
-};
+type SelectedStops = Pick<
+  Extract<
+    VoiceAgentToolCall,
+    { name: "prepare_booking_change" }
+  >["args"]["changes"],
+  "pickup_location_ref" | "dropoff_location_ref" | "pickup_point_ref"
+> & { task_ref?: string | undefined };
 
 function isDraftIntent(intent: VoiceIntentRecord) {
   return ["drafting", "collecting", "qualified"].includes(intent.status);

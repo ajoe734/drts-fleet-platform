@@ -571,8 +571,9 @@ class NativeTasks {
     for (const field of fields) {
       const key = field + "_location_ref";
       const matches = locations.filter((l) => l.field === field);
+      const match = matches.length === 1 ? matches[0] : undefined;
       const current =
-        matches.length === 1 ? matches[0]?.location_ref : undefined;
+        match && "location_ref" in match ? match.location_ref : undefined;
       if (field === "pickup" && current !== stops[key])
         delete stops.pickup_point_ref;
       if (current) stops[key] = current;
