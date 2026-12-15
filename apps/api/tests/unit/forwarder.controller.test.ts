@@ -7618,4 +7618,512 @@ describe("ForwarderController", () => {
       }
     }
   });
+
+  it("blocks acceptForwardedOrder and relayDriverAccept with 409 MATCHING_SUPPRESSED and releases claim when same-scope suppression activates at the start of the final post-claim findOrderByMirrorId (R14-H)", async () => {
+    const driverA = "drv-demo-001";
+    const readWriteIdentity: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupHHarness = async (options: {
+      externalOrderId: string;
+      suppressionBucket: "standard_taxi" | "business_dispatch";
+    }) => {
+      const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+      let suppressionActive = false;
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: vi.fn(async () => {
+          if (!suppressionActive) return [];
+          const nowIso = new Date().toISOString();
+          const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+          return [
+            {
+              source_incident_id: `inc-r14h-${options.externalOrderId}`,
+              driver_id: driverA,
+              active: true,
+              reason_code: "INCIDENT_SUPPRESSION",
+              expires_at: expiresAt,
+              lifted_at: null,
+              updated_at: nowIso,
+              record: {
+                suppressionId: `incident:inc-r14h-${options.externalOrderId}`,
+                sourceIncidentId: `inc-r14h-${options.externalOrderId}`,
+                driverId: driverA,
+                reasonCode: "INCIDENT_SUPPRESSION",
+                active: true,
+                platformCode: "forwarder_sandbox",
+                serviceBucket: options.suppressionBucket,
+                expiresAt,
+                liftedAt: null,
+                updatedAt: nowIso,
+              },
+            },
+          ];
+        }),
+      };
+
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepoStub as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+
+      const createInstance = async () => {
+        const sandboxAdapter = new SandboxAdapter();
+        const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          auditNotificationService,
+          [sandboxAdapter],
+          forwarderRepository,
+          undefined,
+          vehicleEligibilityService,
+        );
+        await forwarderService.onModuleInit();
+        const presenceService = new PlatformPresenceService(
+          undefined,
+          forwarderService,
+          undefined,
+          sandboxAdapter,
+        );
+        const presenceController = new PlatformPresenceController(
+          presenceService,
+          auditNotificationService,
+        );
+        const controller = new ForwarderController(
+          forwarderService,
+          auditNotificationService,
+          regulatoryRegistryService,
+          presenceService,
+        );
+        return {
+          forwarderService,
+          presenceService,
+          presenceController,
+          controller,
+          acceptSpy,
+        };
+      };
+
+      const writer = await createInstance();
+      const bound = await writer.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-r14h-bind-${options.externalOrderId}`,
+      );
+      await writer.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r14h-on-${options.externalOrderId}`,
+      );
+      const ingested = await writer.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: options.externalOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-r14h-ing-${options.externalOrderId}`,
+      );
+      await writer.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r14h-bcast-${options.externalOrderId}`,
+      );
+
+      return {
+        storedOrders,
+        forwarderRepository,
+        auditNotificationService,
+        regulatoryRegistryService,
+        writer,
+        ingested,
+        setSuppressionActive: (active: boolean) => {
+          suppressionActive = active;
+        },
+      };
+    };
+
+    const armSuppressionOnFinalMirrorRead = (
+      forwarderRepository: ForwarderRepository,
+      activate: () => void,
+    ) => {
+      let claimAcquired = false;
+      let fired = false;
+      const origClaim =
+        forwarderRepository.claimAcceptRelay.bind(forwarderRepository);
+      vi.spyOn(forwarderRepository, "claimAcceptRelay").mockImplementation(
+        async (input) => {
+          const outcome = await origClaim(input);
+          if (outcome === "acquired") {
+            claimAcquired = true;
+          }
+          return outcome;
+        },
+      );
+      const origFindByMirror =
+        forwarderRepository.findOrderByMirrorId.bind(forwarderRepository);
+      vi.spyOn(forwarderRepository, "findOrderByMirrorId").mockImplementation(
+        async (mirrorOrderId) => {
+          if (claimAcquired && !fired) {
+            fired = true;
+            activate();
+          }
+          return origFindByMirror(mirrorOrderId);
+        },
+      );
+    };
+
+    // 1) acceptForwardedOrder: same-scope suppression turns active at start of final findOrderByMirrorId
+    {
+      const h = await setupHHarness({
+        externalOrderId: "r14h-accept-final-mirror",
+        suppressionBucket: "standard_taxi",
+      });
+      armSuppressionOnFinalMirrorRead(h.forwarderRepository, () => {
+        h.setSuppressionActive(true);
+      });
+
+      await expect(
+        h.writer.controller.acceptForwardedOrder(
+          h.ingested.mirrorOrderId,
+          readWriteIdentity,
+          {},
+          "req-r14h-accept-1",
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        h.regulatoryRegistryService.hasActiveMatchingSuppression(
+          driverA,
+          Date.now(),
+          {
+            platformCode: "forwarder_sandbox",
+            serviceBucket: "standard_taxi",
+            failClosedOnUnknownScope: true,
+          },
+        ),
+      ).toBe(true);
+      expect(
+        h.auditNotificationService
+          .listAuditLogs()
+          .filter(
+            (entry) =>
+              entry.resourceId === h.ingested.mirrorOrderId &&
+              entry.requestId === "req-r14h-accept-1",
+          ),
+      ).toHaveLength(0);
+
+      // Own claim was cleanly released; lifting suppression allows retry to succeed
+      h.setSuppressionActive(false);
+      const retry = await h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r14h-accept-retry",
+      );
+      expect(retry.data.outcome).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // 2) relayDriverAccept: same-scope suppression turns active at start of final findOrderByMirrorId
+    {
+      const h = await setupHHarness({
+        externalOrderId: "r14h-relay-final-mirror",
+        suppressionBucket: "standard_taxi",
+      });
+      armSuppressionOnFinalMirrorRead(h.forwarderRepository, () => {
+        h.setSuppressionActive(true);
+      });
+
+      await expect(
+        h.writer.controller.relayDriverAccept(
+          h.ingested.mirrorOrderId,
+          { driverId: driverA },
+          "req-r14h-relay-1",
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        h.auditNotificationService
+          .listAuditLogs()
+          .filter(
+            (entry) =>
+              entry.resourceId === h.ingested.mirrorOrderId &&
+              entry.requestId === "req-r14h-relay-1",
+          ),
+      ).toHaveLength(0);
+
+      h.setSuppressionActive(false);
+      const retry = await h.writer.controller.relayDriverAccept(
+        h.ingested.mirrorOrderId,
+        { driverId: driverA },
+        "req-r14h-relay-retry",
+      );
+      expect(retry.data.status).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // 3) Positive control: different serviceBucket (business_dispatch) suppression does NOT block standard_taxi
+    {
+      const h = await setupHHarness({
+        externalOrderId: "r14h-other-bucket",
+        suppressionBucket: "business_dispatch",
+      });
+      armSuppressionOnFinalMirrorRead(h.forwarderRepository, () => {
+        h.setSuppressionActive(true);
+      });
+
+      const res = await h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r14h-other-bucket-acc",
+      );
+      expect(res.data.outcome).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // 4) Earlier activation at installPostClaimGate also rejects 409 MATCHING_SUPPRESSED with 0 adapter calls
+    {
+      const h = await setupHHarness({
+        externalOrderId: "r14h-post-claim-gate",
+        suppressionBucket: "standard_taxi",
+      });
+      const { pausedPromise, releaseGate } = installPostClaimGate(
+        h.forwarderRepository,
+      );
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r14h-gate-1",
+      );
+      await pausedPromise;
+      h.setSuppressionActive(true);
+      releaseGate();
+
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+    }
+  });
+
+  it("re-verifies live platform presence and descriptor before dispatch so going offline after claim aborts acceptForwardedOrder and relayDriverAccept with 0 adapter calls and allows retry once back online (R14-P)", async () => {
+    const driverA = "drv-demo-001";
+    const readWriteIdentity: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    const runPresenceOfflineGateScenario = async (
+      entrypoint: "accept" | "relay",
+    ) => {
+      const validExpiry = new Date(
+        Date.now() + 96 * 60 * 60 * 1000,
+      ).toISOString();
+      const { forwarderRepository } = createR12EClaimRaceHarness();
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async () => [],
+        } as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+        undefined,
+        vehicleEligibilityService,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        undefined,
+        forwarderService,
+        undefined,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+
+      const bound = await presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-r14p-bind-${entrypoint}`,
+      );
+      await presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r14p-on-${entrypoint}`,
+      );
+
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `r14p-${entrypoint}-1`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-r14p-ing-${entrypoint}`,
+      );
+      await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r14p-bcast-${entrypoint}`,
+      );
+
+      const { pausedPromise, releaseGate } =
+        installPostClaimGate(forwarderRepository);
+
+      const actionPromise =
+        entrypoint === "accept"
+          ? controller.acceptForwardedOrder(
+              ingested.mirrorOrderId,
+              readWriteIdentity,
+              {},
+              `req-r14p-act-${entrypoint}`,
+            )
+          : controller.relayDriverAccept(
+              ingested.mirrorOrderId,
+              { driverId: driverA },
+              `req-r14p-act-${entrypoint}`,
+            );
+
+      await pausedPromise;
+
+      const offlineRes = await presenceController.setOffline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r14p-off-${entrypoint}`,
+      );
+      expect(offlineRes.data.status).toBe("offline");
+
+      const detailWhileOffline = await controller.getDriverTaskView(
+        ingested.mirrorOrderId,
+        readWriteIdentity,
+        undefined,
+        `req-r14p-detail-${entrypoint}`,
+      );
+      expect(
+        detailWhileOffline.data.availableActions?.find(
+          (item) => item.action === "accept",
+        )?.enabled,
+      ).toBe(false);
+
+      releaseGate();
+
+      await expect(actionPromise).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(acceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        auditNotificationService
+          .listAuditLogs()
+          .filter(
+            (entry) =>
+              entry.resourceId === ingested.mirrorOrderId &&
+              entry.requestId === `req-r14p-act-${entrypoint}`,
+          ),
+      ).toHaveLength(0);
+
+      // Bringing platform back online releases the blocked state and retry succeeds cleanly
+      await presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r14p-reon-${entrypoint}`,
+      );
+      const retryRes =
+        entrypoint === "accept"
+          ? await controller.acceptForwardedOrder(
+              ingested.mirrorOrderId,
+              readWriteIdentity,
+              {},
+              `req-r14p-retry-${entrypoint}`,
+            )
+          : await controller.relayDriverAccept(
+              ingested.mirrorOrderId,
+              { driverId: driverA },
+              `req-r14p-retry-${entrypoint}`,
+            );
+      expect(
+        "outcome" in retryRes.data
+          ? retryRes.data.outcome
+          : retryRes.data.status,
+      ).toBe("accept_pending");
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+    };
+
+    await runPresenceOfflineGateScenario("accept");
+    await runPresenceOfflineGateScenario("relay");
+  });
 });

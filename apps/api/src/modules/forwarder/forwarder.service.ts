@@ -886,7 +886,9 @@ export class ForwarderService implements OnModuleInit {
         if (
           error instanceof ApiRequestError &&
           (error.code === "FORWARDED_OFFER_SUPERSEDED" ||
-            error.code === "DRIVER_TASK_VIEW_NOT_FOUND")
+            error.code === "DRIVER_TASK_VIEW_NOT_FOUND" ||
+            error.code === "MATCHING_SUPPRESSED" ||
+            error.code === "ACTION_NOT_AUTHORIZED")
         ) {
           throw error;
         }
@@ -1550,6 +1552,61 @@ export class ForwarderService implements OnModuleInit {
         currentOfferEpoch: latestOfferEpoch,
       },
     );
+  }
+
+  private assertAcceptDescriptorEnabledOrThrow(
+    order: ForwardedOrderRecord,
+    driverId: string,
+    presence: PlatformPresenceRecord | null,
+  ): void {
+    const isSuppressed = this.isDriverAcceptMatchingSuppressedNow(
+      order,
+      driverId,
+    );
+    const latestView = this.mapForwardedOrderToView(order, presence);
+    const presenceMeta = this.resolvePresenceBlockMeta(
+      presence,
+      order.platformCode,
+      this.hasPlatformPresenceAuthority(),
+    );
+    const acceptDescriptor = buildTaskAvailableActions(latestView, {
+      isSuppressed,
+      isDriverWriter: true,
+      platformCannotReceiveOrders: presenceMeta.cannotReceiveOrders,
+      ...(presenceMeta.disabledReasonCode
+        ? { platformBlockedReasonCode: presenceMeta.disabledReasonCode }
+        : {}),
+    }).find((item) => item.action === "accept");
+    if (!acceptDescriptor || !acceptDescriptor.enabled) {
+      if (
+        isSuppressed ||
+        acceptDescriptor?.disabledReasonCode === "MATCHING_SUPPRESSED"
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this order.",
+          {
+            driverId,
+            taskId: order.mirrorOrderId,
+            orderId: order.mirrorOrderId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "ACTION_NOT_AUTHORIZED",
+        "Accept action is currently disabled for this order.",
+        {
+          driverId,
+          taskId: order.mirrorOrderId,
+          action: "accept",
+          disabledReasonCode:
+            acceptDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
+        },
+      );
+    }
   }
 
   private resolveStaleRelayState(
@@ -2294,57 +2351,11 @@ export class ForwarderService implements OnModuleInit {
           acceptedDriverId: finalOrderState.acceptedDriverId,
         };
       }
-      const isSuppressed = this.isDriverAcceptMatchingSuppressedNow(
+      this.assertAcceptDescriptorEnabledOrThrow(
         finalOrderState,
         command.driverId,
-      );
-      const latestView = this.mapForwardedOrderToView(
-        finalOrderState,
         presence,
       );
-      const presenceMeta = this.resolvePresenceBlockMeta(
-        presence,
-        finalOrderState.platformCode,
-        this.hasPlatformPresenceAuthority(),
-      );
-      const acceptDescriptor = buildTaskAvailableActions(latestView, {
-        isSuppressed,
-        isDriverWriter: true,
-        platformCannotReceiveOrders: presenceMeta.cannotReceiveOrders,
-        ...(presenceMeta.disabledReasonCode
-          ? { platformBlockedReasonCode: presenceMeta.disabledReasonCode }
-          : {}),
-      }).find((item) => item.action === "accept");
-      if (!acceptDescriptor || !acceptDescriptor.enabled) {
-        if (
-          isSuppressed ||
-          acceptDescriptor?.disabledReasonCode === "MATCHING_SUPPRESSED"
-        ) {
-          throw new ApiRequestError(
-            HttpStatus.CONFLICT,
-            "MATCHING_SUPPRESSED",
-            "Driver has an active matching suppression and cannot accept this order.",
-            {
-              driverId: command.driverId,
-              taskId: orderId,
-              orderId,
-              disabledReasonCode: "MATCHING_SUPPRESSED",
-            },
-          );
-        }
-        throw new ApiRequestError(
-          HttpStatus.FORBIDDEN,
-          "ACTION_NOT_AUTHORIZED",
-          "Accept action is currently disabled for this order.",
-          {
-            driverId: command.driverId,
-            taskId: orderId,
-            action: "accept",
-            disabledReasonCode:
-              acceptDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
-          },
-        );
-      }
 
       if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
         // `inFlightDriverAcceptRelays` above only dedupes concurrent calls
@@ -2448,12 +2459,46 @@ export class ForwarderService implements OnModuleInit {
           ) {
             await suppressionCheck;
           }
-          // Authoritative re-verification after the final suppression wait:
-          // verify canonical round, status, candidate eligibility, claim
-          // ownership, and suppression state all still hold before calling
-          // adapter.accept.
-          const authoritativeAfterWait =
-            await this.forwarderRepository.findOrderByMirrorId(orderId);
+          const postClaimPresence = await this.getDriverPlatformPresence(
+            command.driverId,
+            postClaimCheck.fresh.platformCode,
+          );
+          this.assertAcceptDescriptorEnabledOrThrow(
+            postClaimCheck.fresh,
+            command.driverId,
+            postClaimPresence,
+          );
+
+          // Coherent post-claim final barrier: initiate canonical order/claim
+          // readback alongside live presence and suppression authority checks
+          // so neither await window can mask a concurrent round/candidate/claim
+          // change, newly activated suppression, or platform-offline transition
+          // right before adapter.accept.
+          const finalOrderPromise =
+            this.forwarderRepository.findOrderByMirrorId(orderId);
+          const finalPresencePromise = Promise.resolve().then(() =>
+            this.getDriverPlatformPresence(
+              command.driverId,
+              postClaimCheck.fresh.platformCode,
+            ),
+          );
+          const finalSuppressionPromise = Promise.resolve().then(() =>
+            this.assertDriverAcceptMatchingSuppressionClear(
+              postClaimCheck.fresh,
+              command.driverId,
+            ),
+          );
+          const [orderResult, presenceResult, suppressionResult] =
+            await Promise.allSettled([
+              finalOrderPromise,
+              finalPresencePromise,
+              finalSuppressionPromise,
+            ]);
+
+          if (orderResult.status === "rejected") {
+            throw orderResult.reason;
+          }
+          const authoritativeAfterWait = orderResult.value;
           if (!authoritativeAfterWait) {
             throw new ApiRequestError(
               HttpStatus.BAD_GATEWAY,
@@ -2493,24 +2538,17 @@ export class ForwarderService implements OnModuleInit {
               true,
             );
           }
-          if (
-            this.isDriverAcceptMatchingSuppressedNow(
-              mergedAfterWait,
-              command.driverId,
-            )
-          ) {
-            throw new ApiRequestError(
-              HttpStatus.CONFLICT,
-              "MATCHING_SUPPRESSED",
-              "Driver has an active matching suppression and cannot accept this order.",
-              {
-                driverId: command.driverId,
-                taskId: orderId,
-                orderId,
-                disabledReasonCode: "MATCHING_SUPPRESSED",
-              },
-            );
+          if (suppressionResult.status === "rejected") {
+            throw suppressionResult.reason;
           }
+          if (presenceResult.status === "rejected") {
+            throw presenceResult.reason;
+          }
+          this.assertAcceptDescriptorEnabledOrThrow(
+            mergedAfterWait,
+            command.driverId,
+            presenceResult.value,
+          );
           finalOrderState = finalPostWaitCheck.fresh;
         } catch (error) {
           await releaseOwnClaim();
