@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
@@ -680,8 +680,75 @@ describe.skipIf(!connectionString)(
       expect(immediate.bookingQualification?.timingMode).toBe("on_demand");
       expect(immediate.reservationWindowStart).toBeNull();
     });
-    // Storage boundary only. Use the same create intent shape as a new
-    // proposal, without simulating a cancellation or a second caller answer.
+    it("rechecks a stale replacement under the session lock and appends no event", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const before = await owned.getOrderForRead(id);
+      const lockSession = () =>
+        repository.withTransaction(async (tx) => {
+          await tx.query(
+            "SELECT voice_session_id FROM voice.session WHERE voice_session_id=$1 FOR UPDATE NOWAIT",
+            [session.voiceSessionId],
+          );
+        });
+      // Interleave a real second writer between the change's initial read
+      // and append. Both the original guard and event transaction run.
+      const append = repository.appendApplicationEvent.bind(repository);
+      const intercept = vi
+        .spyOn(repository, "appendApplicationEvent")
+        .mockImplementationOnce(async (event, executor, verify) => {
+          expect(event.eventType).toBe("booking_replacement_requested");
+          await owned.commitVoiceOrderMutation(
+            id,
+            "concurrent edit",
+            (current) => ({
+              order: { ...current, notes: "changed before append" },
+              result: null,
+            }),
+          );
+          return append(event, executor, async (tx) => {
+            await expect(lockSession()).rejects.toMatchObject({
+              code: "55P03",
+            });
+            await verify!(tx);
+          });
+        });
+      try {
+        const result = await ports.executeToolCall(
+          {
+            name: "prepare_booking_change",
+            args: {
+              booking_ref: id,
+              changes: { required_capabilities: ["wheelchair"] },
+            },
+          },
+          await ctxFor(session.voiceSessionId, `stale_${randomUUID()}`),
+        );
+        expect(result).toMatchObject({
+          outcome: "rejected",
+          error_code: "ORDER_VERSION_CHANGED",
+        });
+        expect(intercept).toHaveBeenCalledOnce();
+      } finally {
+        intercept.mockRestore();
+      }
+      await lockSession();
+      expect(await owned.getOrderForRead(id)).toMatchObject({
+        notes: "changed before append",
+        aggregateVersion: before.aggregateVersion! + 1,
+      });
+      const events = await repository.listApplicationEvents(
+        session.voiceSessionId,
+      );
+      expect(
+        events.some(
+          (event) => event.eventType === "booking_replacement_requested",
+        ),
+      ).toBe(false);
+    });
+
+    // Storage boundaries using real migration tables on separate connections.
     it("reads a committed capacity reduction and fences matrix writes until the voice transaction commits", async () => {
       const original = await vehicleMatrix.loadAll();
       const sources = {
