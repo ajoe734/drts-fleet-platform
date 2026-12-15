@@ -146,7 +146,7 @@ function snapshot(
         action,
         status: orderId ? "succeeded" : "rejected",
         order_id: orderId,
-        error_code: orderId ? null : "INVALID",
+        error_code: orderId ? null : "BOOKING_REQUIREMENTS_INVALID",
         result_version: orderId ? 1 : 2,
       });
     }
@@ -355,13 +355,30 @@ describe("W7 inconsistent evidence with unchanged row counts", () => {
 });
 
 describe("W7 partial success and replay", () => {
+  // Synthetic only. The command runner stops before validation if the call
+  // already has an order, so this cannot demonstrate a live rebook failure.
+  const commandFailure = {
+    state: "failed",
+    source: "command_receipt",
+    errorCode: "BOOKING_REQUIREMENTS_INVALID",
+  } as const;
+
+  it.each([1, 3])(
+    "treats a rejected receipt at result_version %i as insufficient",
+    (version) => {
+      const rows = snapshot("rejected");
+      assertRebookOperations(keys, rows, commandFailure);
+      rows.receipts[1]!.result_version = version;
+      expect(classifyRebookOperations(keys, rows).state).toBe("insufficient");
+      expect(() =>
+        assertRebookOperations(keys, rows, commandFailure),
+      ).toThrow();
+    },
+  );
+
   it("requires both the rejection and its matching durable command", () => {
     const rows = snapshot("rejected");
-    assertRebookOperations(keys, rows, {
-      state: "failed",
-      source: "command_receipt",
-      errorCode: "INVALID",
-    });
+    assertRebookOperations(keys, rows, commandFailure);
     const rejected = rows.receipts[1]!;
     for (const patch of [
       { call_id: "other" },
@@ -411,13 +428,7 @@ describe("W7 partial success and replay", () => {
   it("distinguishes the clean receipt-less draft from a failed or unknown result", () => {
     const rows = snapshot("drafting");
     assertRebookOperations(keys, rows, { state: "drafting" });
-    expect(() =>
-      assertRebookOperations(keys, rows, {
-        state: "failed",
-        source: "command_receipt",
-        errorCode: "INVALID",
-      }),
-    ).toThrow();
+    expect(() => assertRebookOperations(keys, rows, commandFailure)).toThrow();
     for (const status of [
       "pending",
       "collecting",

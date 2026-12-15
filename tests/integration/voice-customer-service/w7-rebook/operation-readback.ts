@@ -354,6 +354,9 @@ export function classifyRebookOperations(
   if (
     create.status === "rejected" &&
     receipt?.status === "rejected" &&
+    // Only the runner rejects, advancing pending v1 once. A synchronous
+    // confirmation can insert a succeeded receipt directly at v1.
+    receipt.result_version === 2 &&
     receipt.order_id === null &&
     receipt.error_code?.trim() &&
     !event
