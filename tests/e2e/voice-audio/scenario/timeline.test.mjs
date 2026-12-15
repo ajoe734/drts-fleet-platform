@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { loadCaseMap } from "../case-map/case-map.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 import {
   CALL_STAGES,
@@ -35,6 +36,10 @@ const realPlaybackIndex = indexPlaybackAssets(playbackAssets);
 test("compiles all 86 canonical cases without throwing and without inventing media", () => {
   const plans = compileAllCases(realPlaybackIndex);
   assert.equal(plans.length, 86);
+  assert.deepEqual(
+    plans.map((plan) => plan.case_id),
+    loadCaseMap().cases.map((row) => row.case_id),
+  );
   for (const plan of plans) {
     assert.equal(typeof plan.case_id, "string", plan.case_id);
     assert.ok(["ready", "blocked"].includes(plan.readiness), plan.case_id);
@@ -44,15 +49,29 @@ test("compiles all 86 canonical cases without throwing and without inventing med
     } else {
       assert.deepEqual(plan.gaps, [], plan.case_id);
     }
+    const missing = [];
     for (const step of plan.steps) {
-      if (step.kind === "caller_audio" && !step.missing_material) {
-        assert.equal(
-          typeof step.media.transcoded_sha256,
-          "string",
-          plan.case_id,
-        );
+      if (step.kind !== "caller_audio") continue;
+      const speech = playbackAssets.find(
+        (asset) =>
+          asset.case_id === plan.case_id &&
+          asset.turn_id === step.turn_id &&
+          asset.source_type !== "noise_overlay" &&
+          asset.partition === "dev_tuning",
+      );
+      if (speech) {
+        assert.equal(step.media.original_sha256, speech.original.sha256);
+        assert.equal(step.media.transcoded_sha256, speech.transcoded.sha256);
+      } else {
+        assert.equal(step.media, null);
+        missing.push({
+          step: step.step,
+          turn_id: step.turn_id,
+          reason: "no_playback_asset_for_case_turn",
+        });
       }
     }
+    assert.deepEqual(plan.gaps, missing, plan.case_id);
   }
 });
 
@@ -83,6 +102,15 @@ test("most other cases with caller-audio turns report the real corpus gap", () =
   );
 });
 
+test("noise alone and assets outside the selected partition cannot fill a speech gap", () => {
+  const noise = indexPlaybackAssets(
+    playbackAssets.filter((asset) => asset.source_type === "noise_overlay"),
+  );
+  assert.deepEqual(compileCase("VA-L01", noise).media_plan, []);
+  const holdout = indexPlaybackAssets(playbackAssets, "final_holdout");
+  assert.equal(compileCase("VA-R05", holdout).readiness, "blocked");
+});
+
 test("an unknown case id compiles to a blocked plan instead of throwing", () => {
   const plan = compileCase("VA-ZZ99", realPlaybackIndex);
   assert.equal(plan.readiness, "blocked");
@@ -93,23 +121,60 @@ test("an unknown case id compiles to a blocked plan instead of throwing", () => 
 // Compiler: comparison-only fields never change the execution plan.
 // ---------------------------------------------------------------------------
 
-test("rewriting expected_tools and friends never changes steps, media or teardown", () => {
-  const row = fixtureFor("VA-B01");
-  const mutated = structuredClone(row);
-  mutated.reproducible_inputs.expected_tools = ["a_totally_different_tool"];
-  mutated.reproducible_inputs.allowed_error_codes = ["unexpected_error"];
-  mutated.reproducible_inputs.expected_proposal_effects = ["cancel_booking"];
+test("rewriting expected_tools leaves each of the 86 complete execution plans identical", () => {
+  const plans = compileAllCases(realPlaybackIndex);
+  for (const original of plans) {
+    const row = fixtureFor(original.case_id);
+    const mutated = structuredClone(row);
+    mutated.reproducible_inputs.expected_tools = ["a_totally_different_tool"];
+    assert.deepEqual(
+      compileCasePlan(mutated, realPlaybackIndex),
+      original,
+      row.case_id,
+    );
+    mutated.reproducible_inputs.allowed_error_codes = ["unexpected_error"];
+    mutated.reproducible_inputs.expected_proposal_effects = ["cancel_booking"];
+    assert.deepEqual(
+      compileCasePlan(mutated, realPlaybackIndex),
+      original,
+      row.case_id,
+    );
+    assert.equal("comparison" in original, false);
+  }
+});
 
-  const original = compileCasePlan(row, realPlaybackIndex);
-  const rewritten = compileCasePlan(mutated, realPlaybackIndex);
+test("the compiler retains event references and barge-in timing without script text", () => {
+  const plans = compileAllCases(realPlaybackIndex);
+  for (const { case_id, steps } of plans) {
+    const inputs = fixtureFor(case_id).reproducible_inputs.turns_or_steps;
+    assert.equal(steps.length, inputs.length, case_id);
+    for (const [i, step] of steps.entries()) {
+      assert.equal(step.step, inputs[i].step, case_id);
+      assert.equal(step.event_ref, inputs[i].event_ref ?? null, case_id);
+      assert.equal(
+        step.barge_in_offset_ms,
+        inputs[i].barge_in_offset_ms ?? null,
+        case_id,
+      );
+      assert.equal("content_or_event" in step, false);
+    }
+  }
+});
 
-  assert.deepEqual(rewritten.steps, original.steps);
-  assert.deepEqual(rewritten.media_plan, original.media_plan);
-  assert.deepEqual(rewritten.teardown, original.teardown);
-  assert.deepEqual(rewritten.gaps, original.gaps);
-  assert.notDeepEqual(rewritten.comparison, original.comparison);
-  assert.deepEqual(rewritten.comparison.expected_tools, [
-    "a_totally_different_tool",
+test("a missing event reference or missing corpus is a specific material gap", () => {
+  const row = structuredClone(fixtureFor("VA-C07"));
+  delete row.reproducible_inputs.turns_or_steps[0].event_ref;
+  const plan = compileCasePlan(row, realPlaybackIndex);
+  assert.equal(plan.readiness, "blocked");
+  assert.deepEqual(plan.gaps, [{ step: 1, reason: "missing_event_ref" }]);
+  const missing = compileCase("VA-R05");
+  assert.equal(missing.readiness, "blocked");
+  assert.deepEqual(missing.gaps, [
+    {
+      step: 2,
+      turn_id: "utt_r05_01",
+      reason: "no_playback_asset_for_case_turn",
+    },
   ]);
 });
 

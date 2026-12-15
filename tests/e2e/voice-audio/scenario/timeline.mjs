@@ -1,4 +1,4 @@
-import { fixtureFor } from "../evidence/format.mjs";
+import { fixtureFor, fixtureSha256 } from "../evidence/format.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 
 export const TEARDOWN_STEPS = Object.freeze([
@@ -46,16 +46,12 @@ export const REJECTIONS = Object.freeze({
   TEARDOWN_BEFORE_ENDED: "teardown_before_ended",
 });
 
-// ---------------------------------------------------------------------------
-// Case plan compiler. Pure: given a fixture row and a playback index, it never
-// reads files or clocks. The comparison block (expected_tools and friends) is
-// carried through unused by the step/media/teardown compiler below, so a case
-// with rewritten expected tools still compiles to the identical execution plan.
-// ---------------------------------------------------------------------------
-
-export function indexPlaybackAssets(playbackAssets) {
+// Index a single partition of validateCorpus().playbackAssets. Scoring metadata
+// stays with the fixture and is never part of the runner's input.
+export function indexPlaybackAssets(playbackAssets, partition = "dev_tuning") {
   const index = new Map();
   for (const asset of playbackAssets) {
+    if (asset.partition !== partition) continue;
     const key = `${asset.case_id}\u0000${asset.turn_id}`;
     const bucket = index.get(key);
     if (bucket) bucket.push(asset);
@@ -68,64 +64,49 @@ function assetsForTurn(playbackIndex, caseId, turnId) {
   return playbackIndex.get(`${caseId}\u0000${turnId}`) ?? [];
 }
 
-function classifyStep(step) {
-  if (step.source_utterance_ref) return "caller_audio";
-  if (step.event_ref) return "system_event";
-  return "unclassified";
-}
-
-function comparisonFields(row) {
-  const inputs = row.reproducible_inputs ?? {};
-  return {
-    expected_tools: [...(inputs.expected_tools ?? [])],
-    allowed_error_codes: [...(inputs.allowed_error_codes ?? [])],
-    expected_proposal_effects: [...(inputs.expected_proposal_effects ?? [])],
-  };
-}
-
-function blockedPlan(caseId, gaps, comparison) {
+function blockedPlan(caseId, reason) {
   return {
     case_id: caseId,
     readiness: "blocked",
     steps: [],
     media_plan: [],
     teardown: [...TEARDOWN_STEPS],
-    gaps,
-    comparison,
+    gaps: [{ reason }],
   };
 }
 
 /** Pure compiler: fixture row + playback index in, execution plan out. */
-export function compileCasePlan(row, playbackIndex) {
+export function compileCasePlan(row, playbackIndex = new Map()) {
   if (!row || typeof row.case_id !== "string") {
     throw new TypeError("compileCasePlan requires a fixture row");
   }
   const caseId = row.case_id;
-  const comparison = comparisonFields(row);
   const steps = row.reproducible_inputs?.turns_or_steps;
   if (!Array.isArray(steps) || steps.length === 0) {
-    return blockedPlan(
-      caseId,
-      [{ reason: "missing_turns_or_steps" }],
-      comparison,
-    );
+    return blockedPlan(caseId, "missing_turns_or_steps");
   }
 
   const compiledSteps = [];
   const mediaPlan = [];
   const gaps = [];
   for (const step of steps) {
-    const kind = classifyStep(step);
-    if (kind !== "caller_audio") {
-      compiledSteps.push({
-        step: step.step,
-        actor_or_layer: step.actor_or_layer,
-        modality: step.modality,
-        kind,
-        turn_id: null,
-        media: null,
-        missing_material: null,
-      });
+    const compiled = {
+      step: step.step,
+      actor_or_layer: step.actor_or_layer,
+      modality: step.modality,
+      kind: step.source_utterance_ref ? "caller_audio" : "system_event",
+      turn_id: step.source_utterance_ref ?? null,
+      event_ref: step.event_ref ?? null,
+      barge_in_offset_ms: step.barge_in_offset_ms ?? null,
+      media: null,
+      missing_material: null,
+    };
+    compiledSteps.push(compiled);
+    if (compiled.kind === "system_event") {
+      if (!compiled.event_ref) {
+        compiled.missing_material = "missing_event_ref";
+        gaps.push({ step: step.step, reason: compiled.missing_material });
+      }
       continue;
     }
 
@@ -139,19 +120,11 @@ export function compileCasePlan(row, playbackIndex) {
       .sort((a, b) => a.utterance_id.localeCompare(b.utterance_id));
 
     if (!speech) {
+      compiled.missing_material = "no_playback_asset_for_case_turn";
       gaps.push({
         step: step.step,
         turn_id: turnId,
-        reason: "no_playback_asset_for_case_turn",
-      });
-      compiledSteps.push({
-        step: step.step,
-        actor_or_layer: step.actor_or_layer,
-        modality: step.modality,
-        kind,
-        turn_id: turnId,
-        media: null,
-        missing_material: "no_playback_asset_for_case_turn",
+        reason: compiled.missing_material,
       });
       continue;
     }
@@ -159,9 +132,11 @@ export function compileCasePlan(row, playbackIndex) {
     const media = {
       step: step.step,
       turn_id: turnId,
+      barge_in_offset_ms: compiled.barge_in_offset_ms,
       utterance_id: speech.utterance_id,
       source_type: speech.source_type,
       partition: speech.partition,
+      original_sha256: speech.original.sha256,
       transcoded_sha256: speech.transcoded.sha256,
       overlays: overlays.map((overlay) => ({
         utterance_id: overlay.utterance_id,
@@ -169,15 +144,7 @@ export function compileCasePlan(row, playbackIndex) {
       })),
     };
     mediaPlan.push(media);
-    compiledSteps.push({
-      step: step.step,
-      actor_or_layer: step.actor_or_layer,
-      modality: step.modality,
-      kind,
-      turn_id: turnId,
-      media,
-      missing_material: null,
-    });
+    compiled.media = media;
   }
 
   return {
@@ -187,7 +154,6 @@ export function compileCasePlan(row, playbackIndex) {
     media_plan: mediaPlan,
     teardown: [...TEARDOWN_STEPS],
     gaps,
-    comparison,
   };
 }
 
@@ -195,18 +161,16 @@ export function compileCasePlan(row, playbackIndex) {
 export function compileCase(caseId, playbackIndex) {
   const row = fixtureFor(caseId);
   if (!row) {
-    return blockedPlan(caseId, [{ reason: "unknown_case_id" }], {
-      expected_tools: [],
-      allowed_error_codes: [],
-      expected_proposal_effects: [],
-    });
+    return blockedPlan(caseId, "unknown_case_id");
   }
   return compileCasePlan(row, playbackIndex);
 }
 
 /** Read-only: compiles every canonical case in `loadCaseMap()` order. */
 export function compileAllCases(playbackIndex) {
-  const { cases } = loadCaseMap();
+  const { cases, fixture } = loadCaseMap();
+  if (fixture.sha256 !== fixtureSha256)
+    throw new Error("case_map_fixture_mismatch");
   return cases.map(({ case_id }) => compileCase(case_id, playbackIndex));
 }
 
