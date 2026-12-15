@@ -1331,7 +1331,14 @@ jobs:
     needs: [candidate, changes, unit-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: always()
+    # `!cancelled()`, not `always()`: when a newer push cancels this run, an
+    # `always()` job is still scheduled after the cancel and waits for a free
+    # runner. That kept the cancelled run alive in its concurrency group, so
+    # the PR's new run sat "pending" behind it for hours (2026-12-15: three
+    # PRs held this way while ~150 jobs were queued). Any failure upstream
+    # still runs this job; only a cancelled run skips it, and the ci-integ
+    # job below treats a skipped result here as a failure.
+    if: ${{ !cancelled() }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -2685,7 +2692,14 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: always()
+    # `!cancelled()`, not `always()`: when a newer push cancels this run, an
+    # `always()` job is still scheduled after the cancel and waits for a free
+    # runner. That kept the cancelled run alive in its concurrency group, so
+    # the PR's new run sat "pending" behind it for hours (2026-12-15: three
+    # PRs held this way while ~150 jobs were queued). Any failure upstream
+    # still runs this job; only a cancelled run skips it, and the ci-integ
+    # job below treats a skipped result here as a failure.
+    if: ${{ !cancelled() }}
     steps:
       - name: Aggregate E2E gates
         run: |
@@ -2722,6 +2736,10 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Stays `always()`. ci-integ is a required check on main, and GitHub
+    # reports a skipped job as a passing check, so `!cancelled()` here would
+    # let a cancelled run satisfy the requirement without any test running.
+    # In a cancelled run this job fails, because `e2e` is not "success".
     if: always()
     steps:
       - name: Aggregate
