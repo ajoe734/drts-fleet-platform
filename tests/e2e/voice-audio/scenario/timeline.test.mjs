@@ -534,158 +534,207 @@ test("the same durable operation cannot be receipted twice", () => {
 // Reducer: handoff wait, ACK, lease expiry, no-answer, cross-call ACK.
 // ---------------------------------------------------------------------------
 
-test("handoff wait followed by connect and media ACK is a clean path", () => {
-  const callIdHash = "call-a";
-  let state = readyCallState(callIdHash);
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_requested",
-      atMs: 50,
-      callIdHash,
-      attemptIdHash: "attempt-1",
-      queueIdHash: "queue-1",
-      leaseIdHash: "lease-1",
-      ownerIdHash: "owner-1",
-      deadlineMs: 5_000,
-    }),
-  );
-  assert.equal(state.handoffs["attempt-1"].state, "wait");
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_connected",
-      atMs: 100,
-      callIdHash,
-      attemptIdHash: "attempt-1",
-      agentChannelIdHash: "agent-channel-1",
-    }),
-  );
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_media_ack",
-      atMs: 120,
-      callIdHash,
-      attemptIdHash: "attempt-1",
-    }),
-  );
-  assert.equal(state.handoffs["attempt-1"].state, "connected");
-  assert.equal(state.handoffs["attempt-1"].mediaAckAtMs, 120);
+const handoff = {
+  callIdHash: "call-a",
+  attemptIdHash: "attempt-1",
+  leaseIdHash: "lease-1",
+  ownerIdHash: "owner-1",
+};
+const request = {
+  ...handoff,
+  type: "handoff_requested",
+  atMs: 50,
+  queueIdHash: "queue-1",
+  deadlineMs: 100,
+};
+const answer = {
+  ...handoff,
+  type: "handoff_connected",
+  agentChannelIdHash: "agent-channel-1",
+  atMs: 80,
+};
+const ack = { ...answer, type: "handoff_media_ack", atMs: 99 };
 
-  state = ok(applyEvent(state, { type: "sip_bye", atMs: 200, callIdHash }));
-  const teardown = applyEvent(state, {
+test("handoff deadline fences answer and ACK even without a tick", () => {
+  const waiting = ok(applyEvent(readyCallState(), request));
+  const answered = ok(applyEvent(waiting, answer));
+  for (const [state, event] of [
+    [waiting, answer],
+    [answered, ack],
+  ]) {
+    ok(applyEvent(state, { ...event, atMs: 99 }));
+    for (const atMs of [100, 101]) {
+      const ticked = ok(applyEvent(state, { type: "tick", atMs }));
+      assert.equal(ticked.handoffs["attempt-1"].state, "expired");
+      for (const input of [state, ticked]) {
+        const result = applyEvent(input, { ...event, atMs });
+        assert.equal(
+          result.outcome.code,
+          REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
+        );
+        assert.equal(result.state, input);
+      }
+    }
+  }
+});
+
+test("handoff ACK needs the live call, lease, owner and answered leg", () => {
+  const waiting = ok(applyEvent(readyCallState(), request));
+  assert.equal(
+    applyEvent(waiting, ack).outcome.code,
+    REJECTIONS.HANDOFF_NOT_CONNECTED,
+  );
+  const answered = ok(applyEvent(waiting, answer));
+  for (const field of [
+    "callIdHash",
+    "leaseIdHash",
+    "ownerIdHash",
+    "agentChannelIdHash",
+  ]) {
+    const result = applyEvent(answered, { ...ack, [field]: "other" });
+    assert.equal(result.outcome.accepted, false, field);
+    assert.equal(result.state, answered);
+  }
+  assert.equal(
+    applyEvent(answered, { ...ack, atMs: answer.atMs }).outcome.accepted,
+    false,
+  );
+  const connected = ok(applyEvent(answered, ack));
+  assert.equal(connected.handoffs["attempt-1"].state, "connected");
+  assert.equal(
+    applyEvent(connected, ack).outcome.code,
+    REJECTIONS.DUPLICATE_MEDIA_ACK,
+  );
+});
+
+test("handoff cannot complete after withdrawal or BYE between answer and ACK", () => {
+  const waiting = ok(applyEvent(readyCallState(), request));
+  const answered = ok(applyEvent(waiting, answer));
+  assert.equal(answered.handoffs["attempt-1"].state, "wait");
+  const withdrawal = { ...handoff, type: "handoff_withdrawn", atMs: 90 };
+  assert.equal(
+    applyEvent(answered, { ...withdrawal, callIdHash: "other" }).outcome.code,
+    REJECTIONS.CROSS_CALL_ACK,
+  );
+  const cancelled = ok(applyEvent(answered, withdrawal));
+  assert.equal(
+    applyEvent(cancelled, ack).outcome.code,
+    REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
+  );
+
+  const ended = ok(
+    applyEvent(answered, {
+      type: "sip_bye",
+      atMs: 90,
+      callIdHash: handoff.callIdHash,
+    }),
+  );
+  assert.equal(
+    applyEvent(ended, ack).outcome.code,
+    REJECTIONS.CALL_ALREADY_ENDED,
+  );
+  const teardown = {
     type: "teardown_complete",
-    atMs: 210,
-    callIdHash,
-  });
-  assert.equal(teardown.outcome.accepted, true);
+    atMs: 99,
+    callIdHash: handoff.callIdHash,
+  };
+  assert.equal(
+    applyEvent(ended, teardown).outcome.code,
+    REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN,
+  );
+  ok(applyEvent(ok(applyEvent(ended, withdrawal)), teardown));
+});
+
+test("handoff wait followed by connect and media ACK is a clean path", () => {
+  const { callIdHash, attemptIdHash } = handoff;
+  const { state, rejections } = runTimeline(
+    [
+      request,
+      answer,
+      ack,
+      { type: "sip_bye", atMs: 200, callIdHash },
+      { type: "teardown_complete", atMs: 210, callIdHash },
+    ],
+    readyCallState(callIdHash),
+  );
+  assert.deepEqual(rejections, []);
+  assert.equal(state.handoffs[attemptIdHash].state, "connected");
+  assert.equal(state.handoffs[attemptIdHash].answeredAtMs, answer.atMs);
+  assert.equal(state.handoffs[attemptIdHash].mediaAckAtMs, ack.atMs);
 });
 
 test("a lease that expires before anyone answers is a bounded-wait no-answer negative", () => {
-  const callIdHash = "call-a";
-  let state = readyCallState(callIdHash);
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_requested",
-      atMs: 50,
-      callIdHash,
-      attemptIdHash: "attempt-1",
-      queueIdHash: "queue-1",
-      leaseIdHash: "lease-1",
-      ownerIdHash: "owner-1",
-      deadlineMs: 1_000,
-    }),
-  );
-  // Nobody answers; only the controlled clock advances past the deadline.
-  state = ok(applyEvent(state, { type: "tick", atMs: 1_500, callIdHash }));
-  assert.equal(state.handoffs["attempt-1"].state, "expired");
-
-  const lateConnect = applyEvent(state, {
-    type: "handoff_connected",
-    atMs: 1_600,
-    callIdHash,
-    attemptIdHash: "attempt-1",
-    agentChannelIdHash: "agent-channel-1",
-  });
+  const { callIdHash, attemptIdHash } = handoff;
+  const waiting = ok(applyEvent(readyCallState(), request));
+  const state = ok(applyEvent(waiting, { type: "tick", atMs: 150 }));
+  assert.equal(state.handoffs[attemptIdHash].state, "expired");
+  assert.equal(state.handoffs[attemptIdHash].answeredAtMs, null);
+  const lateConnect = applyEvent(state, { ...answer, atMs: 160 });
   assert.equal(lateConnect.outcome.code, REJECTIONS.CONNECTED_AFTER_WITHDRAWAL);
-
-  // Teardown still succeeds: the lease is terminal, not open.
-  state = ok(applyEvent(state, { type: "sip_bye", atMs: 1_700, callIdHash }));
-  const teardown = applyEvent(state, {
-    type: "teardown_complete",
-    atMs: 1_710,
-    callIdHash,
-  });
-  assert.equal(teardown.outcome.accepted, true);
+  const ended = ok(
+    applyEvent(state, { type: "sip_bye", atMs: 170, callIdHash }),
+  );
+  ok(applyEvent(ended, { type: "teardown_complete", atMs: 180, callIdHash }));
 });
 
 test("an explicit withdrawal while waiting blocks a later false connect", () => {
-  const callIdHash = "call-a";
-  let state = readyCallState(callIdHash);
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_requested",
-      atMs: 50,
-      callIdHash,
-      attemptIdHash: "attempt-1",
-      queueIdHash: "queue-1",
-      leaseIdHash: "lease-1",
-      ownerIdHash: "owner-1",
-      deadlineMs: 5_000,
-    }),
-  );
-  state = ok(
-    applyEvent(state, {
+  const waiting = ok(applyEvent(readyCallState(), request));
+  const cancelled = ok(
+    applyEvent(waiting, {
+      ...handoff,
       type: "handoff_withdrawn",
-      atMs: 100,
-      attemptIdHash: "attempt-1",
+      atMs: 60,
       reason: "caller_hung_up",
     }),
   );
-  assert.equal(state.handoffs["attempt-1"].state, "cancelled");
-
-  const falseConnect = applyEvent(state, {
-    type: "handoff_connected",
-    atMs: 150,
-    callIdHash,
-    attemptIdHash: "attempt-1",
-    agentChannelIdHash: "agent-channel-1",
-  });
+  assert.equal(cancelled.handoffs[handoff.attemptIdHash].state, "cancelled");
   assert.equal(
-    falseConnect.outcome.code,
+    applyEvent(cancelled, answer).outcome.code,
     REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
   );
 });
 
-test("a handoff ACK bound to a different call than the one that requested it is rejected", () => {
-  const callA = "call-a";
-  const callB = "call-b";
-  let state = readyCallState(callA);
-  state = ok(
-    applyEvent(state, {
+test("a different call cannot answer or acknowledge this attempt", () => {
+  const callIdHash = "call-b";
+  const state = ok(
+    applyEvent(readyCallState(), {
       type: "sip_invite",
       atMs: 41,
-      callIdHash: callB,
+      callIdHash,
     }),
   );
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_requested",
-      atMs: 50,
-      callIdHash: callA,
-      attemptIdHash: "attempt-1",
-      queueIdHash: "queue-1",
-      leaseIdHash: "lease-1",
-      ownerIdHash: "owner-1",
-      deadlineMs: 5_000,
-    }),
+  const waiting = ok(applyEvent(state, request));
+  assert.equal(
+    applyEvent(waiting, { ...answer, callIdHash }).outcome.code,
+    REJECTIONS.CROSS_CALL_ACK,
   );
-  const crossCall = applyEvent(state, {
-    type: "handoff_connected",
-    atMs: 100,
-    callIdHash: callB,
-    attemptIdHash: "attempt-1",
-    agentChannelIdHash: "agent-channel-1",
-  });
-  assert.equal(crossCall.outcome.code, REJECTIONS.CROSS_CALL_ACK);
+  const answered = ok(applyEvent(waiting, answer));
+  assert.equal(
+    applyEvent(answered, { ...ack, callIdHash }).outcome.code,
+    REJECTIONS.CROSS_CALL_ACK,
+  );
+});
+
+test("a missing or invalid deadline cannot open an unbounded wait", () => {
+  const state = readyCallState();
+  for (const deadline of [undefined, NaN, Infinity, 49, 50]) {
+    assert.equal(
+      applyEvent(state, { ...request, deadlineMs: deadline }).outcome.code,
+      REJECTIONS.INVALID_DEADLINE,
+    );
+    assert.equal(
+      applyEvent(state, {
+        type: "proposal_presented",
+        atMs: 50,
+        callIdHash: "call-a",
+        proposalIdHash: "proposal-1",
+        proposalVersion: 1,
+        playbackIdHash: "playback-1",
+        expiresMs: deadline,
+      }).outcome.code,
+      REJECTIONS.INVALID_DEADLINE,
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -715,19 +764,7 @@ test("teardown is refused while a tool call is still open", () => {
 
 test("teardown is refused while a handoff is still waiting", () => {
   const callIdHash = "call-a";
-  let state = readyCallState(callIdHash);
-  state = ok(
-    applyEvent(state, {
-      type: "handoff_requested",
-      atMs: 50,
-      callIdHash,
-      attemptIdHash: "attempt-1",
-      queueIdHash: "queue-1",
-      leaseIdHash: "lease-1",
-      ownerIdHash: "owner-1",
-      deadlineMs: 5_000,
-    }),
-  );
+  let state = ok(applyEvent(readyCallState(callIdHash), request));
   state = ok(applyEvent(state, { type: "sip_bye", atMs: 60, callIdHash }));
   const result = applyEvent(state, {
     type: "teardown_complete",

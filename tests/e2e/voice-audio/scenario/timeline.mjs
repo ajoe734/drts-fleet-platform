@@ -34,6 +34,8 @@ export const REJECTIONS = Object.freeze({
   DUPLICATE_HANDOFF_ATTEMPT: "duplicate_handoff_attempt",
   UNKNOWN_HANDOFF_ATTEMPT: "unknown_handoff_attempt",
   CROSS_CALL_ACK: "cross_call_ack",
+  HANDOFF_BINDING_MISMATCH: "handoff_binding_mismatch",
+  INVALID_DEADLINE: "invalid_deadline",
   HANDOFF_NOT_WAITING: "handoff_not_waiting",
   HANDOFF_NOT_CONNECTED: "handoff_not_connected",
   DUPLICATE_MEDIA_ACK: "duplicate_media_ack",
@@ -406,6 +408,9 @@ function applyProposalPresented(state, event) {
   if (existing && event.proposalVersion <= existing.lastVersion) {
     return reject(state, REJECTIONS.STALE_GENERATION, event);
   }
+  if (!Number.isSafeInteger(event.expiresMs) || event.expiresMs <= event.atMs) {
+    return reject(state, REJECTIONS.INVALID_DEADLINE, event);
+  }
   const next = structuredClone(state);
   next.atMs = event.atMs;
   next.calls[event.callIdHash].proposals[event.proposalIdHash] = {
@@ -469,6 +474,15 @@ function applyHandoffRequested(state, event) {
   if (state.handoffs[event.attemptIdHash]) {
     return reject(state, REJECTIONS.DUPLICATE_HANDOFF_ATTEMPT, event);
   }
+  if (
+    !Number.isSafeInteger(event.deadlineMs) ||
+    event.deadlineMs <= event.atMs
+  ) {
+    return reject(state, REJECTIONS.INVALID_DEADLINE, event);
+  }
+  if (!event.attemptIdHash || !event.leaseIdHash || !event.ownerIdHash) {
+    return reject(state, REJECTIONS.HANDOFF_BINDING_MISMATCH, event);
+  }
   const next = structuredClone(state);
   next.atMs = event.atMs;
   next.handoffs[event.attemptIdHash] = {
@@ -479,6 +493,7 @@ function applyHandoffRequested(state, event) {
     deadlineMs: event.deadlineMs,
     state: "wait",
     requestedAtMs: event.atMs,
+    answeredAtMs: null,
     connectedAtMs: null,
     agentChannelIdHash: null,
     mediaAckAtMs: null,
@@ -489,49 +504,69 @@ function applyHandoffRequested(state, event) {
   return accept(next, event);
 }
 
-function applyHandoffConnected(state, event) {
+function applyHandoffProgress(state, event) {
   const attempt = state.handoffs[event.attemptIdHash];
   if (!attempt) return reject(state, REJECTIONS.UNKNOWN_HANDOFF_ATTEMPT, event);
   if (attempt.callIdHash !== event.callIdHash) {
     return reject(state, REJECTIONS.CROSS_CALL_ACK, event);
   }
-  if (attempt.state === "cancelled" || attempt.state === "expired") {
+  if (
+    attempt.state === "cancelled" ||
+    attempt.state === "expired" ||
+    (attempt.state === "wait" && event.atMs >= attempt.deadlineMs)
+  ) {
     return reject(state, REJECTIONS.CONNECTED_AFTER_WITHDRAWAL, event);
   }
+  if (!callActive(getCall(state, attempt.callIdHash))) {
+    return reject(state, REJECTIONS.CALL_ALREADY_ENDED, event);
+  }
+  const isAck = event.type === "handoff_media_ack";
   if (attempt.state !== "wait") {
+    return reject(
+      state,
+      isAck ? REJECTIONS.DUPLICATE_MEDIA_ACK : REJECTIONS.HANDOFF_NOT_WAITING,
+      event,
+    );
+  }
+  if (!isAck && attempt.answeredAtMs !== null) {
     return reject(state, REJECTIONS.HANDOFF_NOT_WAITING, event);
+  }
+  if (
+    isAck &&
+    (attempt.answeredAtMs === null || event.atMs <= attempt.answeredAtMs)
+  ) {
+    return reject(state, REJECTIONS.HANDOFF_NOT_CONNECTED, event);
+  }
+  if (
+    !event.agentChannelIdHash ||
+    (isAck && event.agentChannelIdHash !== attempt.agentChannelIdHash) ||
+    event.leaseIdHash !== attempt.leaseIdHash ||
+    event.ownerIdHash !== attempt.ownerIdHash
+  ) {
+    return reject(state, REJECTIONS.HANDOFF_BINDING_MISMATCH, event);
   }
   const next = structuredClone(state);
   next.atMs = event.atMs;
   const nextAttempt = next.handoffs[event.attemptIdHash];
-  nextAttempt.state = "connected";
-  nextAttempt.connectedAtMs = event.atMs;
-  nextAttempt.agentChannelIdHash = event.agentChannelIdHash;
-  return accept(next, event);
-}
-
-function applyHandoffMediaAck(state, event) {
-  const attempt = state.handoffs[event.attemptIdHash];
-  if (!attempt) return reject(state, REJECTIONS.UNKNOWN_HANDOFF_ATTEMPT, event);
-  if (attempt.callIdHash !== event.callIdHash) {
-    return reject(state, REJECTIONS.CROSS_CALL_ACK, event);
+  // An answered agent leg alone is insufficient evidence of bridged media.
+  if (isAck) {
+    nextAttempt.state = "connected";
+    nextAttempt.connectedAtMs = event.atMs;
+    nextAttempt.mediaAckAtMs = event.atMs;
+  } else {
+    nextAttempt.answeredAtMs = event.atMs;
+    nextAttempt.agentChannelIdHash = event.agentChannelIdHash;
   }
-  if (attempt.state !== "connected") {
-    return reject(state, REJECTIONS.HANDOFF_NOT_CONNECTED, event);
-  }
-  if (attempt.mediaAckAtMs !== null) {
-    return reject(state, REJECTIONS.DUPLICATE_MEDIA_ACK, event);
-  }
-  const next = structuredClone(state);
-  next.atMs = event.atMs;
-  next.handoffs[event.attemptIdHash].mediaAckAtMs = event.atMs;
   return accept(next, event);
 }
 
 function applyHandoffWithdrawn(state, event) {
   const attempt = state.handoffs[event.attemptIdHash];
   if (!attempt) return reject(state, REJECTIONS.UNKNOWN_HANDOFF_ATTEMPT, event);
-  if (attempt.state !== "wait") {
+  if (attempt.callIdHash !== event.callIdHash) {
+    return reject(state, REJECTIONS.CROSS_CALL_ACK, event);
+  }
+  if (attempt.state !== "wait" || event.atMs >= attempt.deadlineMs) {
     return reject(state, REJECTIONS.HANDOFF_ALREADY_TERMINAL, event);
   }
   const next = structuredClone(state);
@@ -617,9 +652,8 @@ export function applyEvent(state, event) {
     case "handoff_requested":
       return applyHandoffRequested(state, event);
     case "handoff_connected":
-      return applyHandoffConnected(state, event);
     case "handoff_media_ack":
-      return applyHandoffMediaAck(state, event);
+      return applyHandoffProgress(state, event);
     case "handoff_withdrawn":
       return applyHandoffWithdrawn(state, event);
     case "sip_bye":
