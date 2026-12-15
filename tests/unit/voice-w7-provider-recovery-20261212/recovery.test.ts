@@ -1961,3 +1961,32 @@ it("never mints a tool capability against a replacement lease after resumption",
   expect(f.calls).toHaveLength(2);
   expect(f.adapter.isTerminated()).toBe(true);
 });
+it("VA-R06 B refuses an event collision before allocating an unrelated task", async () => {
+  const { invoke, rows, proposals } = await preparedDomain();
+  const result = await invoke(prepare());
+  expect(result.outcome).toBe("ok");
+  expect((await invoke(prepare("another"))).outcome).toBe("rejected");
+  expect(rows.size).toBe(1);
+  expect(proposals.size).toBe(2);
+});
+
+it("VA-R06 B fences a newly receipted operation even before the first disconnect", async () => {
+  const { invoke, rows, state, proposals } = await preparedDomain();
+  state.receipt = { state: "pending" };
+  expect((await invoke(prepare(), 1, "late")).outcome).toBe("rejected");
+  expect(rows.size).toBe(1);
+  expect(proposals.size).toBe(1);
+});
+
+it("VA-R06 B gives a repeated first-generation event its original deadline", async () => {
+  const { invoke, proposals, proposal } = await preparedDomain();
+  proposal.expiresAt = new Date(Date.now() + 30_000).toISOString();
+  expect(await invoke(prepare(), 1, "one")).toMatchObject({
+    outcome: "ok",
+    data: {
+      proposal_ref: proposal.proposalRef,
+      expires_at: proposal.expiresAt,
+    },
+  });
+  expect(proposals.size).toBe(1);
+});
