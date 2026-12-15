@@ -1715,7 +1715,15 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
       status: "active",
     }),
-    invalidateProposalsForTask: vi.fn(),
+    invalidateProposalsForTask: async (sid: string, taskRef: string) => {
+      for (const p of proposals.values())
+        if (
+          p.voiceSessionId === sid &&
+          p.taskRef === taskRef &&
+          ["prepared", "presenting", "awaiting_confirmation"].includes(p.status)
+        )
+          p.status = "invalidated";
+    },
     findLocationTaskByRef: async (ref: string) => locations.get(ref) ?? null,
     upsertLocationTask: async (input: LocationWrite) => {
       const prior = [...locations.values()].find(
@@ -2863,6 +2871,8 @@ function restoredProjection(wire: Wire) {
       operation_ref: string;
       revalidation_required: boolean;
       revalidation?: unknown;
+      locations?: GeoResult[];
+      partial_preparation?: { name: string; args: Record<string, unknown> };
     }[];
   };
 }
@@ -7421,5 +7431,309 @@ it.each(
     );
     expect(changedOrder.outcome).toBe("rejected");
     expect(d.rows.size).toBe(1);
+  },
+);
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    [
+      "unchanged",
+      "search",
+      "select",
+      "reselect",
+      "reprepared",
+      "expired",
+      "tamper",
+      "wrong field",
+      "wrong session",
+      "missing",
+      "removed",
+      "withdrawn",
+      "stale",
+      "newer",
+    ].map((mode) => ({ field, mode })),
+  ),
+)(
+  "VA-R06 AF resumes only the current $field revision of a prepared trip ($mode)",
+  async ({ field, mode }) => {
+    const { f, d, first, search, select, reconnect, pickup, dropoff, args } =
+      await selectedTrip();
+    const initial = {
+      ...args,
+      passenger_count: 3,
+      luggage_count: 2,
+      passenger_instructions: "call upon arrival",
+    };
+    first.propose("initial", "book", "prepare_booking", initial);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
+    const prior = [...d.proposals.values()][0]!;
+    const old = field === "pickup" ? pickup : dropoff;
+    let latest = old;
+    if (mode === "reselect") {
+      const row = d.locations.get(old.location_task_ref)!;
+      latest = await select({
+        ...old,
+        candidates: [{ candidate_ref: row.selectedCandidateRef! }],
+      });
+    } else if (mode !== "unchanged") {
+      latest = await search(field, "Elsewhere", old.task_ref);
+      if (mode !== "search") latest = await select(latest);
+    }
+    const key =
+      field === "pickup" ? "pickup_location_ref" : "dropoff_location_ref";
+    const updated = { ...initial, [key]: latest.location_ref };
+    if (mode === "reprepared") {
+      first.propose("initial", "edit", "prepare_booking", updated);
+      await tick();
+      expect(first.outputs().at(-1)).toEqual(["edit", "ok"]);
+    }
+    const row = d.locations.get(latest.location_task_ref)!;
+    if (mode === "expired") row.expiresAt = new Date(0).toISOString();
+    if (mode === "tamper") row.resolvedLocation!.locationRef = "tampered";
+    if (mode === "wrong field")
+      row.field = field === "pickup" ? "dropoff" : "pickup";
+    if (mode === "wrong session") row.voiceSessionId = "foreign";
+    if (mode === "missing") d.locations.delete(latest.location_task_ref);
+    if (mode === "removed")
+      f.store.writes.at(-1)!.content.locationTaskRefs = [];
+    if (mode === "withdrawn")
+      row.rejectedCandidateRefs.push(row.selectedCandidateRef!);
+    if (mode === "stale") row.resolutionVersion--;
+    if (mode === "newer") row.resolutionVersion++;
+    const wire = await reconnect();
+    const projection = restoredProjection(wire);
+    const t = projection.tasks[0]!;
+    expect(projection.confirmation_armed).toBe(false);
+    expect(t).toMatchObject({
+      task_ref: old.task_ref,
+      operation_ref: prior.operationRef,
+      revalidation_required: true,
+    });
+    expect(JSON.stringify(t)).not.toMatch(
+      /placeId|selectedCandidateId|pickupPlan|normalizedAddress/,
+    );
+    if (mode !== "unchanged") {
+      expect(JSON.stringify(t)).not.toContain(old.location_ref);
+      expect(prior.status).toBe("invalidated");
+      expect(
+        (
+          await d.invoke(
+            {
+              name: "present_confirmation",
+              args: { proposal_ref: prior.proposalRef },
+            },
+            2,
+            "old",
+          )
+        ).outcome,
+      ).toBe("rejected");
+    }
+    wire.propose("resumed", "slot", "present_confirmation", {
+      proposal_ref: prior.proposalRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["slot", "rejected"]);
+    if (
+      !["unchanged", "search", "select", "reselect", "reprepared"].includes(
+        mode,
+      )
+    ) {
+      expect(t.revalidation).toBeUndefined();
+      expect(JSON.stringify(t)).not.toContain(latest.location_ref);
+      return;
+    }
+    const current = t.locations?.find((l) => l.field === field);
+    expect(current).toMatchObject({
+      location_task_ref: old.location_task_ref,
+      resolution_version: latest.resolution_version,
+    });
+    if (mode === "search") {
+      expect(t.revalidation).toBeUndefined();
+      expect(t.partial_preparation?.args).toMatchObject({
+        passenger_count: 3,
+        luggage_count: 2,
+        task_ref: old.task_ref,
+      });
+      expect(t.partial_preparation?.args).not.toHaveProperty(key);
+      const chosen = await select(current!);
+      wire.propose("resumed", "renew", "prepare_booking", {
+        ...t.partial_preparation!.args,
+        [key]: chosen.location_ref,
+      });
+    } else {
+      const prepared = restoredPreparation(wire);
+      expect(prepared.args).toMatchObject(updated);
+      wire.propose("resumed", "renew", prepared.name, prepared.args);
+    }
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+    expect(d.rows.size).toBe(1);
+    const fresh = [...d.proposals.values()].at(-1)!;
+    expect(fresh.operationRef).toBe(prior.operationRef);
+    expect(fresh.proposalRef).not.toBe(prior.proposalRef);
+    expect(fresh.locationEvidenceRefs).toContain(
+      d.locations.get(old.location_task_ref)!.locationRef,
+    );
+    wire.close();
+    await tick(500);
+    const third = f.wires[2]!;
+    third.ready();
+    await tick();
+    expect(restoredPreparation(third).args).toMatchObject({
+      [key]: d.locations.get(old.location_task_ref)!.locationRef,
+    });
+  },
+);
+
+it.each(
+  [true, false].flatMap((recovered) =>
+    [
+      "search",
+      "select",
+      "two tasks",
+      "callback edit",
+      "after cancel",
+      "waiting",
+      "lease",
+      "owner",
+      "revoked",
+      "call",
+      "unconfirmed",
+    ].map((mode) => ({ recovered, mode })),
+  ),
+)(
+  "VA-R06 AG keeps waiting locations only after verified cancellation ($recovered, $mode)",
+  async ({ recovered, mode }) => {
+    const { f, d, wire, original, edit, cancel, handoffRef } =
+      await activeCallbackToWait(recovered);
+    const writes = f.store.writes.length;
+    const resume = async () => {
+      await cancel();
+      d.state.session.conversationMode = "active";
+      f.store.execute = d.throughGateway;
+    };
+    if (mode === "after cancel") await resume();
+    const execute = f.store.execute!;
+    let result!: VoiceToolExecutionResult;
+    f.store.execute = async (request) => (result = await execute(request));
+    const locate = async (id: string, args: Record<string, unknown>) => {
+      wire.propose("handoff", id, "resolve_location", args);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual([
+        id,
+        args.mode === "select" ? "ok" : "needs_input",
+      ]);
+      return result.data as GeoResult;
+    };
+    const start = await locate("start", {
+      mode: "search",
+      field: "pickup",
+      description: "Start",
+    });
+    const latest =
+      mode === "select"
+        ? await locate("sel", {
+            mode: "select",
+            field: start.field,
+            location_task_ref: start.location_task_ref,
+            expected_resolution_version: start.resolution_version,
+            candidate_ref: start.candidates[0]!.candidate_ref,
+          })
+        : start;
+    const second =
+      mode === "two tasks"
+        ? await locate("end", {
+            mode: "search",
+            field: "dropoff",
+            description: "End",
+          })
+        : undefined;
+    if (mode === "callback edit") {
+      wire.propose("handoff", "edit", "prepare_callback", edit);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["edit", "ok"]);
+    }
+    if (mode !== "after cancel") {
+      expect(f.store.writes).toHaveLength(writes);
+      expect(d.rows.size).toBe(1);
+      wire.propose(
+        "handoff",
+        "blocked",
+        "prepare_booking",
+        booking(start.task_ref),
+      );
+      await tick();
+      expect(d.rows.size).toBe(1);
+      expect((await f.queue.getHandoffItem(handoffRef))?.status).toBe("queued");
+      if (
+        [
+          "waiting",
+          "lease",
+          "owner",
+          "revoked",
+          "call",
+          "unconfirmed",
+        ].includes(mode)
+      ) {
+        if (mode !== "waiting") {
+          f.store.execute = async (request) => {
+            const response = await execute(request);
+            if (mode === "lease") f.session.lease_epoch++;
+            if (mode === "owner") f.session.control_owner = "human";
+            if (mode === "revoked") f.access.abort();
+            if (mode === "call") f.session.call_id = "different";
+            if (mode === "unconfirmed") response.data.status = "queued";
+            return response;
+          };
+          wire.propose("handoff", "cancel", "cancel_handoff", {
+            handoff_ref: handoffRef,
+          });
+          await tick();
+        }
+        wire.close();
+        await tick(1000);
+        expect(f.store.writes).toHaveLength(writes);
+        expect(f.wires).toHaveLength(recovered ? 2 : 1);
+        return;
+      }
+      await resume();
+    }
+    expect(f.store.writes).toHaveLength(writes + 1);
+    expect(f.store.writes.at(-1)!.content.locationTaskRefs).toEqual([
+      latest.location_task_ref,
+      ...(second ? [second.location_task_ref] : []),
+    ]);
+    wire.close();
+    await tick(recovered ? 500 : 250);
+    const final = f.wires.at(-1)!;
+    final.ready();
+    await tick();
+    const tasks = restoredProjection(final).tasks;
+    expect(tasks[0]?.operation_ref).toBe(original.operationRef);
+    expect(restoredPreparation(final).args).toMatchObject({
+      callback_window: mode === "callback edit" ? "evening" : "tomorrow",
+    });
+    expect(tasks).toHaveLength(second ? 3 : 2);
+    for (const expected of second ? [latest, second] : [latest]) {
+      expect(tasks.find((t) => t.task_ref === expected.task_ref)).toMatchObject(
+        {
+          status: "collecting",
+          locations: [
+            {
+              location_task_ref: expected.location_task_ref,
+              resolution_version: expected.resolution_version,
+              ...(expected.location_ref
+                ? { location_ref: expected.location_ref }
+                : {
+                    candidates: [
+                      { candidate_ref: expected.candidates[0]!.candidate_ref },
+                    ],
+                  }),
+            },
+          ],
+        },
+      );
+    }
   },
 );
