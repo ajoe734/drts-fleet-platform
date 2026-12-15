@@ -23,8 +23,22 @@ const context = {
 
 const text = (value, path) =>
   check(typeof value === "string" && value.trim() !== "", path, "empty_value");
-const identity = { file: text, namePath: list(text, 1) };
-const testKey = ({ file, namePath }) => JSON.stringify([file, ...namePath]);
+// Vitest's expanded it.each rows can have identical suite and leaf names.
+// Keep the native task id as well as the unjoined title segments.
+function testRow(fields) {
+  const identity = { file: text, namePath: list(text, 1), ...fields };
+  const named = shape(identity);
+  const vitest = shape({ ...identity, testId: text });
+  return (row, path) => {
+    const validate =
+      typeof row?.file === "string" && row.file.endsWith(".test.ts")
+        ? vitest
+        : named;
+    validate(row, path);
+  };
+}
+const testKey = ({ file, namePath, testId }) =>
+  JSON.stringify([file, namePath, testId ?? null]);
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const unique = (values, path) =>
   check(new Set(values).size === values.length, path, "duplicate_identity");
@@ -53,7 +67,7 @@ export function discoverOfflineFiles(trackedFiles) {
 const selectionShape = shape({
   candidateSha: commitSha,
   files: list(text, 1),
-  tests: list(shape(identity), 1, Number.MAX_SAFE_INTEGER),
+  tests: list(testRow({}), 1, Number.MAX_SAFE_INTEGER),
   missingModules: list(slug),
 });
 
@@ -65,6 +79,12 @@ export function buildOfflinePlan(selection) {
   const sortedFiles = discoverOfflineFiles(files);
   check(sortedFiles.length === files.length, "files", "non_offline_file");
   unique(tests.map(testKey), "tests");
+  unique(
+    tests
+      .filter((row) => row.testId)
+      .map(({ file, testId }) => JSON.stringify([file, testId])),
+    "tests.testId",
+  );
   unique(missingModules, "missingModules");
   const covered = new Set(tests.map(({ file }) => file));
   check(
@@ -89,7 +109,7 @@ const reportShape = shape({
   planSha256: hash,
   status: text,
   files: list(shape({ file: text, status: text })),
-  tests: list(shape({ ...identity, status: text }), 0, Number.MAX_SAFE_INTEGER),
+  tests: list(testRow({ status: text }), 0, Number.MAX_SAFE_INTEGER),
 });
 
 function reconcile(expected, actual, key, kind, issues) {
@@ -132,20 +152,36 @@ export function verifyOfflineReport({ plan, planSha256 }, report) {
   const issues = new Set();
   if (report.candidateSha !== candidateSha) issues.add("candidate_mismatch");
   if (report.planSha256 !== planSha256) issues.add("plan_mismatch");
+  const matchesPlan = issues.size === 0;
   if (report.status !== "passed") issues.add("run_not_passed");
   const suites = reconcile(
     files.map((file) => ({ file })),
-    report.files,
+    matchesPlan ? report.files : [],
     (row) => row.file,
     "file",
     issues,
   );
-  const cases = reconcile(tests, report.tests, testKey, "test", issues);
-  const totals = { expected: tests.length, executed: 0, passed: 0, skipped: 0 };
+  const cases = reconcile(
+    tests,
+    matchesPlan ? report.tests : [],
+    testKey,
+    "test",
+    issues,
+  );
+  const totals = {
+    expected: tests.length,
+    executed: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    cancelled: 0,
+  };
   for (const status of cases.statuses.values()) {
     if (status === "passed" || status === "failed") totals.executed++;
     if (status === "passed") totals.passed++;
+    if (status === "failed") totals.failed++;
     if (status === "skipped") totals.skipped++;
+    if (status === "cancelled") totals.cancelled++;
   }
   return {
     offlinePassed: issues.size === 0,
