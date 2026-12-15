@@ -85,6 +85,17 @@ const prepareTaskKinds = {
   prepare_callback: "callback",
 } as const;
 
+type CallbackQueueRow = {
+  handoff_id: string;
+  call_id: string;
+  resource_scope_id: string;
+  queue_status: string;
+  handoff_status: string;
+  cancelled_at: Date | null;
+  media_ack_at: Date | null;
+  replaced_by_callback_id: string | null;
+};
+
 type PrepareInput = Omit<
   Parameters<VoiceBookingRepository["createProposal"]>[0],
   "proposalRef" | "voiceSessionId" | "intentId" | "proposalVersion"
@@ -1930,6 +1941,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           { operation_ref: operationRef },
         );
 
+      let cancelledPreviewBase: string | undefined;
       let previousRef = waitingEdit
         ? await this.waitingCallbackProposal(
             tx,
@@ -1953,7 +1965,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           )
             return conflict();
           if (latest.proposal_ref === proposalRef) previousRef = proposalRef;
-          if (previousRef !== latest.proposal_ref) return conflict();
+          if (previousRef !== latest.proposal_ref) {
+            // Waiting edits do not advance the active snapshot. A withdrawn
+            // wait may leave the original task pointing at its retired base.
+            if (
+              tool !== "prepare_callback" ||
+              !previousRef ||
+              !older.some(
+                (p) =>
+                  p.proposal_ref === previousRef && p.status === "invalidated",
+              )
+            )
+              return conflict();
+            cancelledPreviewBase = previousRef;
+            previousRef = latest.proposal_ref;
+          }
         } else if (previousRef || firstGenerationReplay) return conflict();
       }
       if (!previousRef)
@@ -1998,6 +2024,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           prior,
           undefined,
           tx,
+        ))
+      )
+        return conflict();
+      if (
+        cancelledPreviewBase &&
+        !(await this.isCancelledWaitPreview(
+          tx,
+          live,
+          prior,
+          cancelledPreviewBase,
         ))
       )
         return conflict();
@@ -2060,6 +2096,65 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return rows;
   }
 
+  private async isCancelledWaitPreview(
+    tx: VoiceQueryExecutor,
+    live: VoiceSessionRecord,
+    preview: VoiceProposalRecord,
+    baseRef: string,
+  ) {
+    const handoff = preview.payload.waitingHandoffRef;
+    if (
+      typeof handoff !== "string" ||
+      preview.payload.replaceHandoffRef !== null ||
+      preview.payload.waitingLeaseEpoch !== live.leaseEpoch ||
+      computePayloadHash(preview.payload) !== preview.payloadHash
+    )
+      return false;
+
+    const base = await this.booking!.repository.findProposalByRef(baseRef, tx);
+    if (
+      !base ||
+      base.proposalRef !== baseRef ||
+      base.voiceSessionId !== live.voiceSessionId ||
+      base.intentId !== preview.intentId ||
+      base.taskRef !== preview.taskRef ||
+      base.operationRef !== preview.operationRef ||
+      base.effect !== preview.effect ||
+      base.identityGrantRef !== preview.identityGrantRef ||
+      base.status !== "invalidated" ||
+      base.payload.waitingHandoffRef !== undefined ||
+      computePayloadHash(base.payload) !== base.payloadHash ||
+      computePayloadHash({
+        ...base.payload,
+        callbackWindow: preview.payload.callbackWindow,
+        waitingHandoffRef: handoff,
+        waitingLeaseEpoch: live.leaseEpoch,
+      }) !== preview.payloadHash
+    )
+      return false;
+
+    const {
+      rows: [queue],
+    } = await tx.query<CallbackQueueRow>(
+      `SELECT handoff_id, call_id, resource_scope_id, queue_status, handoff_status,
+              cancelled_at, media_ack_at, replaced_by_callback_id
+         FROM voice.handoff
+        WHERE voice_session_id = $1 AND handoff_id = $2
+        FOR SHARE SKIP LOCKED`,
+      [live.voiceSessionId, handoff],
+    );
+    return (
+      queue?.handoff_id === handoff &&
+      queue.call_id === live.callId &&
+      queue.resource_scope_id === live.resourceScopeId &&
+      queue.queue_status === "cancelled" &&
+      queue.handoff_status === "cancelled" &&
+      !!queue.cancelled_at &&
+      !queue.media_ack_at &&
+      !queue.replaced_by_callback_id
+    );
+  }
+
   // Waiting previews are intentionally absent from the active snapshot.
   // Match the sole outstanding proposal against the live queue in this
   // transaction. A concurrent takeover can lock the queue before the session,
@@ -2070,19 +2165,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     intent: VoiceIntentRecord,
     handoffRef: unknown,
   ) {
-    const { rows } = await tx.query<{
-      proposal_ref: string;
-      proposal_version: number;
-      status: string;
-      handoff_id: string;
-      call_id: string;
-      resource_scope_id: string;
-      queue_status: string;
-      handoff_status: string;
-      cancelled_at: Date | null;
-      media_ack_at: Date | null;
-      replaced_by_callback_id: string | null;
-    }>(
+    const { rows } = await tx.query<
+      CallbackQueueRow & {
+        proposal_ref: string;
+        proposal_version: number;
+        status: string;
+      }
+    >(
       `SELECT p.proposal_ref, p.proposal_version, p.status,
               h.handoff_id, h.call_id, h.resource_scope_id,
               h.queue_status, h.handoff_status, h.cancelled_at, h.media_ack_at,
