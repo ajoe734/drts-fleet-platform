@@ -18,6 +18,8 @@ import {
   composeNativeVoiceDuplexSessionFactoryForProvider,
   type NativeVoiceProviderKind,
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
+import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
+import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type {
   NativeVoiceTransportLike,
   NativeAudioDuplexSession,
@@ -448,6 +450,205 @@ function deferred() {
   return { ready, release };
 }
 
+it.each(["socket first", "StasisEnd first", "still live"])(
+  "PBX opening notice with stale AI ownership and %s",
+  async (order) => {
+    const f = fixture();
+    const sessionId = f.session.voice_session_id;
+    const carrier = {
+      application: "drts-voice",
+      channel: { id: "call", name: "PJSIP/carrier-00000001" },
+    };
+    const external = {
+      id: "external",
+      name: "WebSocket/conn/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn" },
+    };
+    // The peer can acknowledge a close after the asynchronous notice finishes.
+    const media = new Wire();
+    media.close.mockImplementation(() => {});
+    const gateway = new PbxGateway(
+      {
+        stasisAppName: carrier.application,
+        carrierEndpointName: "carrier",
+        negotiatedFormat: "ulaw",
+        ariHttpBaseUrl: "https://pbx.invalid",
+        ariWsBaseUrl: "wss://pbx.invalid",
+        ariUsername: "offline",
+        ariPassword: "offline",
+      },
+      {
+        answerChannel: async () => {},
+        hangupChannel: async () => {},
+        createBridge: async (id) => ({ id }),
+        destroyBridge: async () => {},
+        addChannelToBridge: async () => {},
+        removeChannelFromBridge: async () => {},
+        createExternalMediaChannel: async () => external,
+      },
+      {
+        admitCall: async () => ({
+          sessionId,
+          callAuthorityToken: "offline",
+          lineCapability: {
+            token: "offline",
+            tokenType: "Bearer",
+            expiresIn: 120,
+            claims: {
+              iss: "fixture",
+              aud: "voice-tool-gateway",
+              iat: 1700000000,
+              exp: 2100000000,
+              servicePrincipalId: "worker",
+              voiceSessionId: sessionId,
+              resourceScopeId: f.session.resource_scope_id,
+              routeProfileVersion: f.session.route_profile_version,
+              leaseEpoch: f.session.lease_epoch,
+              scopes: ["session_execute"],
+            },
+          },
+        }),
+      },
+      () => media,
+      () => new Wire(),
+    );
+    const notice = deferred();
+    const waitForNotice = vi.fn(() => notice.ready);
+    const read = vi.spyOn(f.api, "getSession");
+    const create = vi.fn(
+      composeNativeVoiceDuplexSessionFactoryForProvider("openai_realtime", {
+        env: { VOICE_NATIVE_REALTIME_API_KEY: "offline" },
+        transportFactory: f.transportFactory,
+      })!,
+    );
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "offline" },
+      beforeAttach: createPbxNativeAttachGate(f.api, waitForNotice),
+      providerRecovery: { api: f.api, signal: new AbortController().signal },
+      createDuplexSession: create,
+    });
+    onTestFinished(() => {
+      bridge.close();
+      gateway.stop();
+      notice.release();
+      media.emit("close", {});
+    });
+    const events: string[] = [];
+    for (const name of ["call.ended", "media.closed"])
+      gateway.on(name, (event) => {
+        expect(event.sessionId).toBe(sessionId);
+        events.push(name);
+      });
+    const ari = gateway.controller;
+    await ari.handleEvent({
+      ...carrier,
+      type: "StasisStart",
+      args: ["100", "200"],
+    });
+    media.emit("message", {
+      data: "MEDIA_START connection_id:conn channel:WebSocket/conn/1 format:ulaw optimal_frame_size:160 ptime:20",
+    });
+    media.emit("message", { data: Buffer.alloc(160, 0x11) });
+    await ari.handleEvent({
+      type: "StasisStart",
+      application: carrier.application,
+      args: [sessionId],
+      channel: external,
+    });
+    await tick();
+    expect(waitForNotice).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+    media.emit("message", { data: Buffer.alloc(160, 0x22) });
+    if (order !== "still live") {
+      if (order === "socket first") media.emit("close", {});
+      await ari.handleEvent({ ...carrier, type: "StasisEnd" });
+      expect(events).toEqual(
+        order === "socket first"
+          ? ["media.closed", "call.ended"]
+          : ["call.ended"],
+      );
+      if (order === "StasisEnd first")
+        expect(media.close).toHaveBeenCalledOnce();
+    }
+    notice.release();
+    await tick();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(f.session).toMatchObject({
+      control_owner: "ai",
+      media_state: "active",
+    });
+    const expected = order === "still live" ? 1 : 0;
+    expect(create).toHaveBeenCalledTimes(expected);
+    if (order === "StasisEnd first") media.emit("close", {});
+    gateway.emit("media.ready", { sessionId });
+    gateway.emit("call.media_attached", { sessionId });
+    await tick(30000);
+    expect(waitForNotice).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledTimes(expected);
+    expect(f.wires).toHaveLength(expected);
+    if (order === "still live") {
+      f.wires[0]!.ready();
+      await tick();
+      expect(bridge.get(sessionId)?.isConnected()).toBe(true);
+      expect(
+        f.wires[0]!.sent.some((s) => s.includes("input_audio_buffer.append")),
+      ).toBe(false);
+    } else expect(bridge.get(sessionId)).toBeUndefined();
+    expect(f.store.reads).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it.each(["call.ended", "call.rejected", "media.closed"])(
+  "PBX terminal event %s retires only the identified session before any late callbacks",
+  async (event) => {
+    const f = await setup();
+    const original = f.wires[0]!;
+    original.ready();
+    const close = vi.spyOn(f.route, "close");
+    for (const sessionId of [undefined, "", " ", "other"])
+      f.pbx.emit(event, { sessionId, channelId: "voice" });
+    expect(f.bridge.get("voice")?.isConnected()).toBe(true);
+    expect(close).not.toHaveBeenCalled();
+    f.pbx.emit(event, { sessionId: "voice" });
+    expect(f.bridge.get("voice")).toBeUndefined();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(original.close).toHaveBeenCalledOnce();
+    for (const name of [event, "media.closed", "call.ended"])
+      f.pbx.emit(name, { sessionId: "voice" });
+    expect(close).toHaveBeenCalledOnce();
+    original.start("late");
+    original.audio("late");
+    original.close();
+    f.attach();
+    inbound(f);
+    await tick(30000);
+    expect(f.bridge.get("voice")).toBeUndefined();
+    expect(f.wires).toHaveLength(1);
+    expect(f.pbx.sendAudio).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it("PBX shutdown drops pending audio and removes only the bridge listeners", async () => {
+  const f = await setup();
+  const observed = vi.fn();
+  f.pbx.on("call.ended", observed);
+  f.pbx.emit("media.ready", { sessionId: "pending" });
+  f.pbx.emit("audio.inbound", {
+    sessionId: "pending",
+    chunk: Buffer.alloc(160),
+  });
+  f.bridge.close();
+  f.bridge.close();
+  expect(f.pbx.eventNames()).toEqual(["call.ended"]);
+  expect(f.pbx.listeners("call.ended")).toEqual([observed]);
+  f.attach();
+  await tick(30000);
+  expect(f.wires).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it.each([
   { voice_session_id: "other" },
   { call_id: "other" },
@@ -478,6 +679,8 @@ it.each([
   "no-ready",
   "explicit",
   "media-closed",
+  "call.ended",
+  "call.rejected",
   "revoked",
   "transfer",
   "shutdown",
@@ -490,6 +693,10 @@ it.each([
   else old.close();
   if (reason === "media-closed")
     f.pbx.emit("media.closed", { sessionId: "voice" });
+  if (reason === "call.ended" || reason === "call.rejected") {
+    f.pbx.emit(reason, { sessionId: "voice" });
+    expect(vi.getTimerCount()).toBe(0);
+  }
   if (reason === "revoked") f.access.abort();
   if (reason === "shutdown") f.bridge.close();
   if (reason === "transfer") {
@@ -679,6 +886,7 @@ it.each([
   "lease",
   "revocation",
   "media.closed",
+  "call.ended",
   "handoff",
   "lost-provider",
 ] as const)(
@@ -703,8 +911,8 @@ it.each([
     if (reason === "lease") f.session.lease_epoch++;
     if (reason === "handoff") f.session.control_owner = "human";
     if (reason === "revocation") f.access.abort();
-    if (reason === "media.closed")
-      f.pbx.emit("media.closed", { sessionId: "voice" });
+    if (reason === "media.closed" || reason === "call.ended")
+      f.pbx.emit(reason, { sessionId: "voice" });
     if (reason === "lost-provider") next.close();
     gate.release();
     await tick(30000);
