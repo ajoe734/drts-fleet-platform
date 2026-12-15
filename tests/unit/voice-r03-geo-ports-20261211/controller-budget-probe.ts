@@ -37,6 +37,11 @@ import { VoiceUsageService } from "../../../apps/api/src/modules/voice-booking/v
 import { VoiceBookingMetricsService } from "../../../apps/api/src/observability/voice-booking-metrics.service";
 
 const address = "測試大樓";
+type Sequence =
+  | "sequential"
+  | "parallel"
+  | "reconnect"
+  | "explicit-budget-control";
 
 // Supply raw rows at the PG boundary. The repository, guard, gateway and
 // authorization service still resolve the session, scope and order access.
@@ -189,6 +194,10 @@ export function createControllerBudgetProbe() {
     new ServiceAreaService(),
     new ServiceProductService(new AuditNotificationService()),
   );
+  const evidence = new VoiceEvidenceService(
+    new VoiceCheckpointRepository(),
+    booking,
+  );
   const controller = new VoiceBookingController(
     new VoiceBookingMetricsService(),
     new VoiceUsageService(),
@@ -210,13 +219,17 @@ export function createControllerBudgetProbe() {
     new VoiceContactService(sessions),
     sessions,
     drafts,
-    new VoiceConfirmationService(
-      booking,
-      new VoiceEvidenceService(new VoiceCheckpointRepository(), booking),
-      drafts,
-    ),
+    new VoiceConfirmationService(booking, evidence, drafts),
+    undefined, // frequent places
+    undefined, // PBX admission
+    undefined, // knowledge retrieval
+    undefined, // policy
+    evidence,
+    undefined, // booking commands
+    locations,
   );
 
+  const generations: number[] = [];
   async function search(n: number, generation = 1, sessionId = voiceSessionId) {
     const body: VoiceToolExecutionRequest = {
       toolCall: {
@@ -244,6 +257,7 @@ export function createControllerBudgetProbe() {
         lastProcessedInputSequence: 1,
       },
     };
+    generations.push(body.trustedContext.providerConnectionGeneration);
     return (await controller.executeToolCall(voiceSessionId, headers, body))
       .data;
   }
@@ -251,6 +265,7 @@ export function createControllerBudgetProbe() {
   function observe() {
     return {
       ...counts,
+      generations: [...generations],
       withTransaction: transactions.mock.calls.length,
       limit,
     };
@@ -277,5 +292,36 @@ export function createControllerBudgetProbe() {
     return Promise.all([1, 2, 3, 4].map((n) => search(n)));
   }
 
-  return { search, observe, parallel, explicitBudgetControl };
+  async function sequence(mode: Sequence) {
+    if (mode === "explicit-budget-control") return explicitBudgetControl();
+    if (mode === "parallel") return parallel();
+    // Reconnect only advances the provider generation on the same voice session.
+    const next = mode === "reconnect" ? 2 : 1;
+    return [
+      await search(1),
+      await search(2),
+      await search(3, next),
+      await search(4, next),
+    ];
+  }
+
+  return { search, observe, sequence };
+}
+
+/** One independent call per run. Leave the three production sequences unwrapped. */
+export async function runControllerBudgetProbe(mode: Sequence) {
+  const probe = createControllerBudgetProbe();
+  const results = await probe.sequence(mode);
+  const candidateCounts = results.map(({ data }) =>
+    Array.isArray(data.candidates) ? data.candidates.length : 0,
+  );
+  return {
+    results,
+    observation: {
+      mode,
+      ...probe.observe(),
+      candidateCounts,
+      candidates: candidateCounts.reduce((sum, count) => sum + count, 0),
+    },
+  };
 }

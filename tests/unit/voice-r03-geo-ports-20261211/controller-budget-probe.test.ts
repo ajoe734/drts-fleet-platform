@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
-import { createControllerBudgetProbe } from "./controller-budget-probe";
+import {
+  createControllerBudgetProbe,
+  runControllerBudgetProbe,
+} from "./controller-budget-probe";
 
 function expectCandidates(results: VoiceToolExecutionResult[]) {
   expect(results).toHaveLength(4);
@@ -32,10 +35,15 @@ describe("R03 resolve_location without budget storage", () => {
     });
   });
 
-  it("keeps all candidates and blocks SearchDestinations with an explicit call budget", async () => {
-    const probe = createControllerBudgetProbe();
-    expectCandidates(await probe.explicitBudgetControl());
-    expect(probe.observe()).toEqual({
+  it("keeps all candidates and blocks SearchDestinations with an explicit call budget", async ({
+    task,
+  }) => {
+    const { observation, results } = await runControllerBudgetProbe(
+      "explicit-budget-control",
+    );
+    Object.assign(task.meta, { observation });
+    expectCandidates(results);
+    expect(observation).toMatchObject({
       requests: 4,
       searches: 4,
       posts: 0,
@@ -43,4 +51,20 @@ describe("R03 resolve_location without budget storage", () => {
       limit: 3,
     });
   });
+
+  it.for(["sequential", "parallel", "reconnect"] as const)(
+    "retains the geocoded candidate on every %s controller search",
+    async (mode, { task }) => {
+      const { observation, results } = await runControllerBudgetProbe(mode);
+      // VOICE-R03-GEO-PORTS-WIRING-20261211: after handleResolveLocation binds
+      // the budget, replace the JSON reporter diagnostic with the control's
+      // zero-POST and four-reservation assertions here.
+      Object.assign(task.meta, { observation });
+      expectCandidates(results);
+      expect(observation.searches).toBe(4);
+      expect(observation.requests).toBe(
+        observation.searches + observation.posts,
+      );
+    },
+  );
 });
