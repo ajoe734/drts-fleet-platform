@@ -1166,6 +1166,22 @@ def latest_workflow_checks(
     if not isinstance(rows, list):
         raise ValueError("Invalid workflow run provenance")
     observed_ids = {action_run_id(check) for check in checks if isinstance(check, dict)} - {None}
+    # A draft-checkpoint run is a different, lesser kind of evidence than a
+    # genuine full-CI run even when both share the same workflow file and
+    # therefore the same (workflow_id, event, head_branch, pr_numbers)
+    # context -- the draft shortcut reports under DRAFT_CHECKPOINT_CHECK_NAME
+    # in place of FULL_CI_CHECK_NAME while the PR is a draft. Folding both
+    # into the same supersession bucket let a later draft-checkpoint run
+    # silently discard an earlier genuine run's checks (including a real
+    # failure) just for being newer, resolving a never-fully-tested
+    # candidate as success (DEV-FIX-1992273A4B060926 F1). Keying each run's
+    # context on whether it reported the draft-checkpoint check keeps the
+    # two kinds of run in separate supersession buckets so neither can
+    # silently stand in for the other.
+    draft_run_ids = {
+        action_run_id(check) for check in checks
+        if isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+    } - {None}
     # A partial rollup may omit the original failure. Require its metadata
     # and apply the same head, branch and supersession rules as visible jobs.
     if required_run_id is not None:
@@ -1191,7 +1207,7 @@ def latest_workflow_checks(
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
-        context = _workflow_context(run)
+        context = _workflow_context(run) + (run_id in draft_run_ids,)
         contexts[run_id] = context
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
@@ -1220,7 +1236,7 @@ def latest_workflow_checks(
             or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs)
         ):
             raise ValueError("Incomplete newer workflow context")
-        context = _workflow_context(run)
+        context = _workflow_context(run) + (run_id in draft_run_ids,)
         previous = latest.get(context)
         if previous is None and not is_pr_run:
             continue
@@ -1307,17 +1323,9 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     checks = observation.get("statusCheckRollup") or []
     if not isinstance(checks, list) or not checks:
         return "queued", ""
-    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
-    if DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names:
-        # Only the draft-checkpoint shortcut has reported so far -- full CI
-        # has not actually run on this head yet. Falling through to the
-        # ordinary per-check/per-run evaluation below would otherwise see
-        # this one check (and the workflow run it belongs to) as a
-        # genuinely COMPLETED/SUCCESS result and resolve "success" from a
-        # candidate that was never actually tested (DEV-FIX-1992273A4B060926 F1).
-        return "running", ""
     if any(
         not isinstance(check, dict)
+        or (check.get("name") is not None and not isinstance(check.get("name"), str))
         or not isinstance(check.get("status") or "", str)
         or not isinstance(check.get("conclusion") or "", str)
         for check in checks
@@ -1329,8 +1337,24 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         # entry is a dict but `status`/`conclusion` is some other JSON type
         # (e.g. an object): `str(check.get("conclusion") or "")` would stringify
         # it into a non-empty, non-matching value that reads as a completed,
-        # non-failing check instead of an unresolved one.
+        # non-failing check instead of an unresolved one. A `name` that is
+        # some other JSON type (e.g. `{}` or `[]`) is unhashable -- building
+        # the name set below before validating it raised a bare `TypeError`
+        # that escaped every per-candidate isolation point above this
+        # function, reaching only the top-level bus handler, which treated
+        # one candidate's malformed field as a global outage and backed off
+        # every other candidate this cycle (DEV-FIX-1992273A4B060926 F1).
         return "running", ""
+    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
+    # Only the draft-checkpoint shortcut may have reported for the ci-integ
+    # workflow so far -- full CI may not have actually run on this head yet.
+    # Do not act on this signal until the failure/pending evaluation below
+    # has run: short-circuiting here on the raw, pre-supersession name set
+    # would also swallow a genuine failure reported by a *different*,
+    # unrelated workflow (e.g. CI/lint) alongside an unrelated draft
+    # checkpoint, masking it as "running" forever instead of surfacing it
+    # (DEV-FIX-1992273A4B060926 F1).
+    draft_only = DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names
     details_url = ""
     failures: dict[int | None, str] = {}
     pending = False
@@ -1372,6 +1396,13 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         # The board stores one run. Never attribute an unlinked failure or
         # failures from distinct workflows to an arbitrary visible job.
         return "failure", next(iter(failures.values())) if len(failures) == 1 else ""
+    if draft_only:
+        # Nothing failed, but the only evidence for the ci-integ workflow
+        # itself is still the draft-checkpoint shortcut -- that is never
+        # candidate evidence (skills/candidate-lifecycle.md,
+        # ci-integ.yml), so this cannot resolve to "success" even though
+        # nothing failed (DEV-FIX-1992273A4B060926 F1).
+        return "running", ""
     return ("running" if pending else "success"), details_url
 
 

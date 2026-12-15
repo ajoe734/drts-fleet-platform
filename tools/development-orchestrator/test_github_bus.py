@@ -986,6 +986,30 @@ class GitHubBusCommandTests(unittest.TestCase):
         )
         self.assertEqual(status, "running")
 
+    def test_candidate_ci_status_does_not_crash_on_an_unhashable_check_name(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 16): a rollup entry's `name`
+        can also be some other JSON type (e.g. `{}` or `[]`). Building the
+        draft-checkpoint name set before validating this raised a bare
+        `TypeError: unhashable type` -- unlike `GitHubBusError`, that
+        exception escaped every per-candidate isolation point in
+        `reconcile_candidate_lifecycle`/`request_candidate_auto_merge` and
+        was caught only by `sync_github_bus`'s top-level handler, which
+        treated this single candidate's malformed field as a global
+        outage and backed off every other candidate for the rest of the
+        cycle."""
+        for name in ({}, []):
+            with self.subTest(name=name):
+                status, _ = github_bus.candidate_ci_status(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "statusCheckRollup": [
+                            {"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        ],
+                    }
+                )
+                self.assertEqual(status, "running")
+
     def test_candidate_ci_status_treats_null_state_as_unresolved_not_closed(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 5): `gh pr view --json state`
         only ever returns OPEN/CLOSED/MERGED. A malformed read with `state`
@@ -4672,7 +4696,20 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.enterContext(
             mock.patch.object(github_bus, "upsert_review_pr", side_effect=self._REAL_UPSERT_REVIEW_PR)
         )
-        self.enterContext(mock.patch.object(github_bus, "branch_has_diff", return_value=False))
+        branch_has_diff_mock = self.enterContext(
+            mock.patch.object(github_bus, "branch_has_diff", return_value=False)
+        )
+        # The real `upsert_review_pr` builds its PR body from the
+        # `review_pr` template before it ever reaches `branch_has_diff` --
+        # without this config it raised `GitHubBusError("Missing
+        # github_bus template config for review_pr")` for both tasks,
+        # caught by `sync_outbound`'s own per-candidate isolation and
+        # logged as `github_review_pr_failed`, so this test passed without
+        # ever actually exercising the real no-commits-yet path it claims
+        # to drive (DEV-FIX-1992273A4B060926 F4).
+        self.config["github_bus"]["templates"] = {
+            "review_pr": "tools/development-orchestrator/templates/github_review_pr.md",
+        }
 
         pr77 = f"https://github.com/{self.REPO}/pull/77"
         pr2 = f"https://github.com/{self.REPO}/pull/2"
@@ -4738,6 +4775,13 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             (self.read_task("REAL-OUTBOUND-HEALTHY-CONTROL")["ci_sha"],
              self.read_task("REAL-OUTBOUND-HEALTHY-CONTROL")["ci_status"]),
             (self.SHA2, "success"),
+        )
+        # Both tasks must have actually reached the real no-commits-yet
+        # branch under test, not short-circuited earlier by a missing
+        # template config (DEV-FIX-1992273A4B060926 F4).
+        self.assertEqual(branch_has_diff_mock.call_count, 2)
+        self.assertEqual(
+            [row["task_id"] for row in self.read_logs() if row["type"] == "github_review_pr_failed"], [],
         )
 
     def test_a_pr_resolved_only_in_the_second_reconciliation_pass_is_not_merged_before_its_reviews_are_checked(
@@ -5719,6 +5763,54 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
             "workflowRuns": [self.run_record(1), self.run_record(2)],
         }
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+
+    def test_stale_failure_is_not_masked_by_a_newer_draft_checkpoint_on_the_same_workflow(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 16): an older genuine `ci-integ`
+        run FAILED on this head; the PR was then reopened as a draft and a
+        newer run on the SAME workflow reported only the
+        `ci-integ (draft checkpoint)` shortcut, which completes
+        COMPLETED/SUCCESS. Both runs share the same
+        (workflow_id, event, head_branch, pr_numbers) supersession context
+        used elsewhere to collapse a stale cancelled rerun into its live
+        replacement -- without separating draft-checkpoint runs from full
+        runs in that same bucket, the newer draft run's "latest wins"
+        supersession silently discarded the older failing run's checks
+        entirely, resolving a candidate that was never actually retested as
+        a false success."""
+        failing_url = f"https://github.com/example/repo/actions/runs/1/job/10"
+        observation = {
+            "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)"),
+                self.check(2, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+            ],
+            "workflowRuns": [self.run_record(1, conclusion="failure"), self.run_record(2)],
+        }
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", failing_url))
+
+    def test_draft_checkpoint_success_does_not_mask_an_unrelated_workflows_failure(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 16): the opposite direction
+        of the same bug. The ci-integ workflow has only reported its
+        draft-checkpoint shortcut so far (not yet real evidence either
+        way), but a completely different, unrelated workflow (e.g.
+        CI/lint) has already reported a genuine FAILURE on this same head.
+        Short-circuiting on the raw, pre-supersession name set as soon as
+        `ci-integ (draft checkpoint)` is present without `ci-integ`
+        previously returned "running" immediately, before the failure
+        evaluation below ever ran -- masking a real, unrelated failure and
+        leaving the candidate stuck reporting "running" (integrating)
+        forever instead of reverting to in_progress on its genuine
+        failure."""
+        failing_url = f"https://github.com/example/repo/actions/runs/3/job/30"
+        observation = {
+            "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(2, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+                self.check(3, "CI/lint", conclusion="FAILURE", workflowName="CI/lint"),
+            ],
+            "workflowRuns": [self.run_record(2), self.run_record(3, workflow_id=8, conclusion="failure")],
+        }
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", failing_url))
 
 if __name__ == "__main__":
     unittest.main()
