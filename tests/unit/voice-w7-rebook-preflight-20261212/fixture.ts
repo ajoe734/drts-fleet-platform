@@ -3,10 +3,12 @@ import { expect, vi } from "vitest";
 import {
   voiceAgentToolCallSchema,
   type OwnedOrderRecord,
+  type BookingRequirements,
 } from "@drts/contracts";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import {
   VoiceBookingRepository,
@@ -45,7 +47,22 @@ export function fixture() {
       serviceProductCode: "taxi_realtime",
     },
   };
+  const passenger = { name: "原乘客", phone: "0911111111" };
   const order = {
+    brandId: scope.brandId,
+    resourceScopeId: scope.scopeId,
+    passenger,
+    bookingRequirements: {
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      bookerContact: { ...passenger },
+      passengerContact: { ...passenger },
+      driverContactRole: "passenger",
+      policyVersion: "fixture-v1",
+      validationReference: "fixture-ref",
+    } as BookingRequirements | undefined,
     orderId: "original",
     status: "created",
     aggregateVersion: 3,
@@ -61,42 +78,10 @@ export function fixture() {
     cancelableUntil: new Date(Date.now() + 600_000).toISOString(),
     cancellationFeeMinor: 75,
   };
-  // The original order's own passenger/booker contact, read by
-  // `prepareReplacement` (finding 3) before a cross-product replacement may
-  // proceed. A getter keeps `luggageCount` in sync with whatever tests set
-  // on `order.luggageCount` directly, instead of going stale against it.
-  // The setter lets a test simulate an order with no verifiable contact
-  // snapshot (`h.order.bookingRequirements = undefined`).
-  let bookingRequirementsOverride:
-    | Record<string, unknown>
-    | null
-    | undefined;
-  // A plain `!== undefined` check on the override cannot distinguish "never
-  // set" from "deliberately set to `undefined`", so an explicit flag tracks
-  // whether the setter below has run at all.
-  let bookingRequirementsOverridden = false;
-  Object.defineProperty(order, "bookingRequirements", {
-    enumerable: true,
-    configurable: true,
-    get() {
-      if (bookingRequirementsOverridden) return bookingRequirementsOverride;
-      return {
-        passengerCount: 1,
-        luggageCount: order.luggageCount,
-        luggageSize: "standard",
-        requiredCapabilities: [],
-        bookerContact: { name: "原乘客", phone: "0911111111" },
-        passengerContact: { name: "原乘客", phone: "0911111111" },
-        driverContactRole: "passenger",
-        policyVersion: "fixture-v1",
-        validationReference: "fixture-ref",
-      };
-    },
-    set(value) {
-      bookingRequirementsOverride = value;
-      bookingRequirementsOverridden = true;
-    },
-  });
+  function setLuggage(count: number) {
+    order.luggageCount = count;
+    order.bookingRequirements!.luggageCount = count;
+  }
   const point = (address: string, lat: number) => ({
     address: { address, lat, lng: 121.55 },
     validUntil: new Date(Date.now() + 300_000).toISOString(),
@@ -231,11 +216,28 @@ export function fixture() {
   Object.assign(repo, {
     withTransaction: async (work: (client: typeof tx) => Promise<unknown>) => {
       if (access.revokeAtTransaction) access.active = false;
-      const before = structuredClone({ slots, proposals, session });
+      const before = structuredClone({
+        slots,
+        proposals,
+        session,
+        intents,
+        events,
+        commands,
+        links: access.links,
+        order,
+      });
       try {
         return await work(tx);
       } catch (error) {
         Object.assign(session, before.session);
+        Object.assign(order, before.order);
+        events.splice(0, events.length, ...before.events);
+        commands.splice(0, commands.length, ...before.commands);
+        access.links.splice(0, access.links.length, ...before.links);
+        intents.clear();
+        for (const [id, value] of before.intents) intents.set(id, value);
+        slots.clear();
+        proposals.clear();
         for (const [id, value] of before.slots) slots.set(id, value);
         for (const [id, value] of before.proposals) proposals.set(id, value);
         throw error;
@@ -274,6 +276,10 @@ export function fixture() {
         );
       return proposals.get(input.proposalRef);
     },
+    findIntentByOperationRef: async (sessionId: string, ref: string) =>
+      [...intents.values()].find(
+        (i) => i.voiceSessionId === sessionId && i.operationRef === ref,
+      ) ?? null,
     findIntentById: async (id: string) => intents.get(id) ?? null,
     findProposalByRef: async (ref: string) => proposals.get(ref) ?? null,
     updateProposalStatus: async (id: string, status: string) => {
@@ -317,7 +323,24 @@ export function fixture() {
     },
   });
   const products = new ServiceProductService(new AuditNotificationService());
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
+  function updateMatrix(
+    edit: (
+      item: ReturnType<typeof vehicleEligibility.listMatrix>[number],
+    ) => void,
+  ) {
+    const items = vehicleEligibility.listMatrix();
+    items.forEach(edit);
+    vehicleEligibility.updateMatrix(
+      { items },
+      { actorId: "operator", actorType: "platform_admin", tenantId: null },
+    );
+  }
   function offerReservation() {
+    updateMatrix((item) => {
+      if (item.supportedProducts.includes("taxi_realtime"))
+        item.supportedProducts.push("taxi_reservation");
+    });
     products.createServiceProduct({
       serviceProductType: "taxi_reservation",
       displayName: "Taxi Reservation",
@@ -366,40 +389,6 @@ export function fixture() {
   );
   const create = vi.fn(async (created: OwnedOrderRecord) => created);
   const caller = { phone: "0900000000" };
-  // Mirrors the formal VehicleEligibilityService.listMatrix() active types
-  // that actually support taxi_realtime/taxi_reservation (finding 2):
-  // ordinary taxi carries 2 pieces of luggage, multi-purpose taxi carries 3.
-  // Tests mutate this array directly to simulate capability drift.
-  const vehicleCapability = (
-    licenseType: string,
-    seatCount: number,
-    luggageCapacity: number,
-  ) => ({
-    capabilityId: "cap_" + licenseType,
-    licenseType,
-    supportedProducts: ["taxi_realtime", "taxi_reservation"],
-    seatCount,
-    luggageCapacity,
-    airportPermit: false,
-    businessDispatchEligible: false,
-    taxiMeterRequired: true,
-    fixedFareAllowed: false,
-    conditionallyAllowed: false,
-    requiredDocuments: [],
-    trainingRequired: false,
-    permitRequired: false,
-    platformForwardingAllowed: false,
-    active: true,
-    effectiveFrom: "2026-01-01T00:00:00Z",
-    effectiveUntil: null,
-    createdAt: "2026-01-01T00:00:00Z",
-    updatedAt: "2026-01-01T00:00:00Z",
-  });
-  const vehicleMatrix = [
-    vehicleCapability("taxi", 4, 2),
-    vehicleCapability("multi_purpose_taxi", 6, 3),
-  ];
-  const vehicleEligibility = { listMatrix: () => vehicleMatrix };
   const ports = new VoiceDomainToolPorts(
     {} as never,
     undefined,
@@ -426,13 +415,6 @@ export function fixture() {
   );
   let sequence = 0;
   const authorized = ["original", "other"];
-  // Mirrors the real `TrustedExecutionContext.providerConnectionGeneration`
-  // the native worker attaches on every tool call: it only changes on an
-  // actual provider reconnect, never alongside the output-fence playback
-  // generation (which advances on each `localClear()` -- see `arm()`'s own
-  // `playbackGeneration` parameter below). Tests set this directly to
-  // exercise a connection that never reconnects across both rebook steps.
-  const connection = { generation: 1 };
   const speech = (source: string) => {
     const slot = slots.get(session.activeConfirmationId ?? "");
     if (!slot) return {};
@@ -477,10 +459,7 @@ export function fixture() {
         resourceScopeId: scope.scopeId,
         ...(name === "respond_to_confirmation" ? speech(utterances[0]!) : {}),
         lastProcessedInputSequence: sequence,
-        // NativeVoiceRoute.handleBargeIn clears the output fence when
-        // the caller starts speaking after the completed playback -- that
-        // is a playback-generation event, never a connection reconnect.
-        providerConnectionGeneration: connection.generation,
+        providerConnectionGeneration: 4,
       } as never,
       authorizedOrderIds: authorized,
       signal,
@@ -579,7 +558,10 @@ export function fixture() {
     enqueue,
     repo,
     slots,
-    connection,
-    vehicleMatrix,
+    confirmation,
+    vehicleEligibility,
+    updateMatrix,
+    setLuggage,
+    events,
   };
 }

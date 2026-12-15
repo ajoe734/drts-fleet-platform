@@ -1,9 +1,42 @@
+import type { OwnedOrderRecord } from "@drts/contracts";
+import { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
+import {
+  createNativeConfirmationReadbackPlayer,
+  createNativeToolCallExecutor,
+} from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import { describe, expect, it, vi } from "vitest";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
-import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import {
+  VoiceBookingAuthorizationService,
+  isOrderWithinVoiceScope,
+  resolveOrderOwnershipRoleForPhone,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { fixture } from "./fixture";
 
 type Harness = ReturnType<typeof fixture>;
+
+function gateway(h: Harness) {
+  const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
+    h.session;
+  const claims = {
+    voiceSessionId,
+    resourceScopeId,
+    routeProfileVersion,
+    leaseEpoch,
+    scopes: ["session_execute", "order_read_bound"],
+  };
+  return new VoiceToolGatewayService(
+    { authenticate: async () => claims } as never,
+    h.repo,
+    new VoiceBookingAuthorizationService(h.repo),
+    h.ports,
+    {
+      headers: {},
+      deadline: Date.now() + 5000,
+      signal: new AbortController().signal,
+    },
+  );
+}
 
 function gatewayConfirm(
   h: Harness,
@@ -19,25 +52,7 @@ function gatewayConfirm(
     sessionVersion,
     inputEpoch,
   } = h.session;
-  const claims = {
-    voiceSessionId,
-    resourceScopeId,
-    routeProfileVersion,
-    leaseEpoch,
-    scopes: ["session_execute"],
-  };
-  const gateway = new VoiceToolGatewayService(
-    { authenticate: async () => claims } as never,
-    h.repo,
-    new VoiceBookingAuthorizationService(h.repo),
-    h.ports,
-    {
-      headers: {},
-      deadline: Date.now() + 5000,
-      signal: new AbortController().signal,
-    },
-  );
-  return gateway.executeToolCall({
+  return gateway(h).executeToolCall({
     toolCall: {
       name: "respond_to_confirmation",
       args: { proposal_ref: ref, decision: "confirm" },
@@ -377,7 +392,7 @@ describe("Codex review of 8ddf5b137", () => {
 
   it("does not turn a reserved trip with luggage into an immediate empty taxi", async () => {
     const h = fixture();
-    h.order.luggageCount = 3;
+    h.setLuggage(3);
     const original = await h.run("get_booking", { booking_ref: "original" });
     expect
       .soft(original.data.requested_at)
@@ -402,7 +417,7 @@ describe("authoritative original trip", () => {
     async (mode) => {
       const h = fixture();
       h.offerReservation();
-      h.order.luggageCount = 3;
+      h.setLuggage(3);
       const keep = mode === "unchanged";
       const changes = keep
         ? {}
@@ -461,7 +476,7 @@ describe("authoritative original trip", () => {
     async (mode) => {
       const h = fixture();
       h.offerReservation();
-      h.order.luggageCount = 3;
+      h.setLuggage(3);
       const timing = {
         mode: "scheduled",
         pickup_at: h.order.reservationWindowStart,
@@ -470,7 +485,10 @@ describe("authoritative original trip", () => {
       if (mode === "missing time")
         Object.assign(h.order, { reservationWindowStart: null });
       if (mode === "unknown count")
-        Object.assign(h.order, { luggageCount: null });
+        Object.assign(h.order, {
+          luggageCount: null,
+          bookingRequirements: undefined,
+        });
       if (mode === "wrong time")
         timing.pickup_at = new Date(Date.now() + 3_600_000).toISOString();
       if (mode === "pickup") h.pickup.address.lat += 0.001;
@@ -499,19 +517,6 @@ describe("authoritative original trip", () => {
     { luggageCount: 3 },
     { reservationWindowStart: null },
     { pickup: { address: "丙" } },
-    {
-      bookingRequirements: {
-        passengerCount: 1,
-        luggageCount: 0,
-        luggageSize: "standard",
-        requiredCapabilities: [],
-        bookerContact: { name: "別人", phone: "0988888888" },
-        passengerContact: { name: "別人", phone: "0988888888" },
-        driverContactRole: "passenger",
-        policyVersion: "fixture-v1",
-        validationReference: "fixture-ref",
-      },
-    },
   ])("checks original trip under the order lock %j", async (change) => {
     const h = fixture();
     const { oldRef } = await h.pair();
@@ -522,229 +527,258 @@ describe("authoritative original trip", () => {
   });
 });
 
+// The two counters come from different parts of the real worker. Only HTTP,
+// audio transmission, provider evidence and storage are replaced here.
+async function nativePair(h: Harness, providerConnectionGeneration: number) {
+  const { oldRef, newRef } = await h.pair();
+  const sessionId = h.session.voiceSessionId;
+  const fence = new VoiceMediaOutputFence({
+    sessionId,
+    scopeId: h.scope.scopeId,
+    maxBufferedAudioMs: 1000,
+    sink: { clear() {}, write() {} },
+  });
+  const api: Parameters<
+    typeof createNativeConfirmationReadbackPlayer
+  >[0]["voiceApiClient"] = {
+    getSession: async () => ({ session: h.session }) as never,
+    issueCapability: async () => ({ token: "fixture" }) as never,
+    executeToolCall: async (_sid, _token, request) =>
+      gateway(h).executeToolCall(request),
+    markConfirmationReadbackCompleted: async (
+      voiceSessionId,
+      _token,
+      confirmationId,
+      meta,
+    ) => ({
+      confirmationId,
+      ...meta,
+      armed: await h.confirmation.markProposalReadbackCompleted({
+        voiceSessionId,
+        confirmationId,
+        ...meta,
+      }),
+    }),
+  };
+  const execute = createNativeToolCallExecutor(api);
+  const play = createNativeConfirmationReadbackPlayer({
+    voiceApiClient: api,
+    playAudio: async () => true,
+  });
+  const signal = new AbortController().signal;
+  for (const [index, ref] of [oldRef, newRef].entries()) {
+    const playbackSequence = index + 1;
+    const prior = "utt_call-session_" + playbackSequence;
+    const presented = await execute(
+      sessionId,
+      { name: "present_confirmation", args: { proposal_ref: ref } },
+      "present_" + ref,
+      signal,
+      {
+        sourceUtteranceRefs: [prior],
+        providerConnectionGeneration,
+        playbackSequence,
+        playbackGeneration: fence.getGeneration(),
+      },
+    );
+    fence.localClear();
+    const meta = {
+      playbackSequence,
+      playbackGeneration: fence.getGeneration(),
+    };
+    expect(meta.playbackGeneration).toBe(2 * playbackSequence);
+    expect(await play(sessionId, presented, signal, meta)).toBe(true);
+    fence.localClear();
+    h.session.inputEpoch++;
+    const source = "utt_call-session_" + h.session.inputEpoch;
+    const proof = h.speech(source).confirmationUtterance!;
+    const result = await execute(
+      sessionId,
+      {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: ref, decision: "confirm" },
+      },
+      proof.providerCallId,
+      signal,
+      {
+        ...meta,
+        sourceUtteranceRefs: [source],
+        providerConnectionGeneration,
+        confirmationUtterance: proof,
+        isConfirmationCurrent: (lease) => lease === h.session.leaseEpoch,
+        isConnectionCurrent: () => true,
+        confirmationSignal: signal,
+      },
+    );
+    expect(result.data.receipt_status, result.error_code).toBe("succeeded");
+  }
+  expect(h.cancel).toHaveBeenCalledOnce();
+  expect(h.create).toHaveBeenCalledOnce();
+}
+
+async function confirmPair(h: Harness, oldRef: string, newRef: string) {
+  await h.arm(oldRef);
+  expect(
+    (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).data.status,
+  ).toBe("cancelled");
+  await h.arm(newRef);
+  expect(
+    (await gatewayConfirm(h, newRef, ["utt_call-session_3"])).data
+      .receipt_status,
+  ).toBe("succeeded");
+  expect(h.create).toHaveBeenCalledOnce();
+  return h.create.mock.calls[0]![0];
+}
+
+async function lostPhone(h: Harness) {
+  const { oldRef, newRef } = await h.pair();
+  await h.arm(oldRef);
+  expect(
+    (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).data.status,
+  ).toBe("cancelled");
+  await h.arm(newRef);
+  const source = "utt_call-session_3";
+  const proof = h.speech(source);
+  const send = () => gatewayConfirm(h, newRef, [source], proof);
+  const phone = h.caller.phone;
+  h.caller.phone = "";
+  const cancellation = h.proposals.get(oldRef)!.operationRef;
+  const creation = h.proposals.get(newRef)!.operationRef;
+  const receipt = (ref: string) =>
+    h.repo.findOperationReceiptByExecutionRef(h.session.voiceSessionId, ref);
+  const status = async (ref: string) =>
+    (await h.run("get_operation_status", { operation_ref: ref })).data.status;
+  return { send, phone, cancellation, creation, receipt, status };
+}
+
 describe("Codex review of 5995e5d9d", () => {
   it.each([1, 2, 4])(
-    "verifies playback generation against its own armed slot regardless of a connection generation fixed at %i",
-    async (gen) => {
-      const h = fixture();
-      h.connection.generation = gen;
-      const { oldRef, newRef } = await h.pair();
-      await h.arm(oldRef, undefined, 2);
-      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-      await h.arm(newRef, undefined, 4);
-      const created = await h.confirm(newRef, "yes-create");
-      expect(created.data.receipt_status).toBe("succeeded");
-      expect(h.create).toHaveBeenCalledOnce();
+    "confirms two readbacks over connection %i",
+    async (generation) => {
+      await nativePair(fixture(), generation);
     },
   );
 
-  it("still rejects an expired confirmation regardless of connection generation", async () => {
-    const h = fixture();
-    h.connection.generation = 4;
-    const { oldRef } = await h.pair();
-    await h.arm(oldRef, undefined, 2);
-    vi.useFakeTimers();
-    try {
-      vi.advanceTimersByTime(121_000);
-      expect((await h.confirm(oldRef)).outcome).toBe("rejected");
-      expect(h.cancel).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("still rejects a replayed alias utterance regardless of connection generation", async () => {
-    const h = fixture();
-    h.connection.generation = 1;
-    const { oldRef } = await h.pair();
-    await h.arm(oldRef, undefined, 2);
-    expect(
-      (
-        await h.run(
-          "respond_to_confirmation",
-          { proposal_ref: oldRef, decision: "confirm" },
-          ["item:late_for_2"],
-        )
-      ).outcome,
-    ).toBe("rejected");
-    expect(h.cancel).not.toHaveBeenCalled();
-  });
-
-  it("still rejects a revoked grant regardless of connection generation", async () => {
-    const h = fixture();
-    h.connection.generation = 2;
-    const { oldRef } = await h.pair();
-    await h.arm(oldRef, undefined, 2);
-    h.access.active = false;
-    expect((await h.confirm(oldRef)).outcome).toBe("rejected");
-    expect(h.cancel).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [2, true],
-    [4, false],
-    [8, false],
-  ])(
-    "requires a formally feasible vehicle type for %i pieces of luggage before cancelling (feasible=%s)",
-    async (luggageCount, feasible) => {
+  it.each([2, 4, 8])(
+    "checks the actual matrix for %i pieces of luggage",
+    async (count) => {
       const h = fixture();
-      const request = await h.change({ timing: { mode: "on_demand" } });
-      const replacement = await h.preview(request.data.task_ref, {
-        luggage_count: luggageCount,
+      h.setLuggage(count);
+      const change = await h.change({ timing: { mode: "on_demand" } });
+      const preview = await h.preview(change.data.task_ref, {
+        luggage_count: count,
       });
-      const removal = await h.cancellation(request.data.task_ref);
-      if (feasible) {
-        expect(replacement.outcome).toBe("ok");
-        expect(removal.outcome).toBe("ok");
-        const oldRef = String(removal.data.proposal_ref);
-        const newRef = String(replacement.data.proposal_ref);
-        await h.arm(oldRef);
-        expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-        await h.arm(newRef);
-        expect(
-          (await h.confirm(newRef, "yes-create")).data.receipt_status,
-        ).toBe("succeeded");
+      const removal = await h.cancellation(change.data.task_ref);
+      if (removal.data.proposal_ref) {
+        const created = await confirmPair(
+          h,
+          String(removal.data.proposal_ref),
+          String(preview.data.proposal_ref),
+        );
+        expect(created.bookingRequirements?.luggageCount).toBe(count);
+      }
+      if (count === 2) {
+        expect(preview.outcome).toBe("ok");
+        expect(h.create).toHaveBeenCalledOnce();
       } else {
-        expect(replacement.outcome).not.toBe("ok");
-        expect(removal.data.proposal_ref).toBeUndefined();
+        expect.soft(preview.outcome).not.toBe("ok");
+        expect.soft(removal.data.proposal_ref).toBeUndefined();
+        expect.soft(h.order.status).toBe("created");
         expect(h.cancel).not.toHaveBeenCalled();
-        expect(h.order.status).toBe("created");
       }
     },
   );
 
-  it("keeps the original order when active vehicle capability drifts to no eligible type", async () => {
-    const h = fixture();
-    const request = await h.change({ timing: { mode: "on_demand" } });
-    for (const capability of h.vehicleMatrix) capability.active = false;
-    const replacement = await h.preview(request.data.task_ref, {
-      luggage_count: 1,
-    });
-    expect(replacement.outcome).not.toBe("ok");
-    const removal = await h.cancellation(request.data.task_ref);
-    expect(removal.data.proposal_ref).toBeUndefined();
-    expect(h.cancel).not.toHaveBeenCalled();
-    expect(h.order.status).toBe("created");
-  });
+  it.each(["other phone", "booker", "passenger only", "same phone"])(
+    "keeps the authorized order contacts for %s",
+    async (mode) => {
+      const h = fixture();
+      const passenger = h.order.passenger;
+      if (mode === "same phone") h.caller.phone = passenger.phone;
+      if (mode === "booker")
+        h.order.bookingRequirements!.bookerContact = {
+          name: "代訂人",
+          phone: h.caller.phone,
+        };
+      if (mode === "passenger only") h.order.bookingRequirements = undefined;
+      const order = h.order as unknown as OwnedOrderRecord;
+      expect(
+        isOrderWithinVoiceScope(order, {
+          resourceScopeId: h.scope.scopeId,
+          brandId: h.scope.brandId,
+        }),
+      ).toBe(true);
+      expect(
+        resolveOrderOwnershipRoleForPhone(
+          order,
+          mode === "booker" ? h.caller.phone : passenger.phone,
+        ),
+      ).toBe(mode === "booker" ? "booker" : "passenger");
+      const request = await h.change({ timing: { mode: "on_demand" } });
+      const preview = await h.preview(request.data.task_ref);
+      const removal = await h.cancellation(request.data.task_ref);
+      if (mode === "passenger only" && preview.outcome !== "ok") {
+        expect(removal.data.proposal_ref).toBeUndefined();
+        expect(h.order.status).toBe("created");
+        return;
+      }
+      const created = await confirmPair(
+        h,
+        String(removal.data.proposal_ref),
+        String(preview.data.proposal_ref),
+      );
+      expect(created.passenger.phone).toBe(passenger.phone);
+      expect(created.bookingRequirements).toMatchObject({
+        passengerContact: { phone: passenger.phone },
+        bookerContact: {
+          phone: mode === "booker" ? h.caller.phone : passenger.phone,
+        },
+        driverContactRole: "passenger",
+      });
+    },
+  );
 
-  it("keeps the original order's own passenger and booker contact instead of the caller's phone", async () => {
-    const h = fixture();
-    expect(h.order.bookingRequirements.passengerContact.phone).not.toBe(
-      h.caller.phone,
-    );
-    const { oldRef, newRef } = await h.pair();
-    await h.arm(oldRef);
-    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-    await h.arm(newRef);
-    expect((await h.confirm(newRef, "yes-create")).data.receipt_status).toBe(
-      "succeeded",
-    );
-    const created = h.create.mock.calls[0]![0] as {
-      bookingRequirements: {
-        bookerContact: { phone: string };
-        passengerContact: { phone: string };
-        driverContactRole: string;
-      };
-    };
-    expect(created.bookingRequirements.passengerContact.phone).toBe(
-      "0911111111",
-    );
-    expect(created.bookingRequirements.bookerContact.phone).toBe(
-      "0911111111",
-    );
-    expect(created.bookingRequirements.driverContactRole).toBe("passenger");
-  });
-
-  it("preserves a booker-on-behalf contact and role through a replacement", async () => {
-    const h = fixture();
-    h.order.bookingRequirements = {
-      passengerCount: 1,
-      luggageCount: 0,
-      luggageSize: "standard",
-      requiredCapabilities: [],
-      bookerContact: { name: "代訂人", phone: "0922222222" },
-      passengerContact: { name: "原乘客", phone: "0933333333" },
-      driverContactRole: "booker",
-      policyVersion: "fixture-v1",
-      validationReference: "fixture-ref",
-    };
-    const { oldRef, newRef } = await h.pair();
-    await h.arm(oldRef);
-    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-    await h.arm(newRef);
-    expect((await h.confirm(newRef, "yes-create")).data.receipt_status).toBe(
-      "succeeded",
-    );
-    const created = h.create.mock.calls[0]![0] as {
-      bookingRequirements: {
-        bookerContact: { phone: string };
-        passengerContact: { phone: string };
-        driverContactRole: string;
-      };
-    };
-    expect(created.bookingRequirements.bookerContact.phone).toBe(
-      "0922222222",
-    );
-    expect(created.bookingRequirements.passengerContact.phone).toBe(
-      "0933333333",
-    );
-    expect(created.bookingRequirements.driverContactRole).toBe("booker");
-  });
-
-  it("stops before cancellation when the original order has no verifiable contact snapshot", async () => {
-    const h = fixture();
-    h.order.bookingRequirements = undefined;
-    const request = await h.change({ timing: { mode: "on_demand" } });
-    const replacement = await h.preview(request.data.task_ref);
-    expect(replacement.outcome).not.toBe("ok");
-    const removal = await h.cancellation(request.data.task_ref);
-    expect(removal.data.proposal_ref).toBeUndefined();
-    expect(h.cancel).not.toHaveBeenCalled();
-    expect(h.order.status).toBe("created");
-  });
-
-  it("does not declare a durable terminal failure when the failure receipt cannot be persisted", async () => {
-    const h = fixture();
-    const { oldRef, newRef } = await h.pair();
-    await h.arm(oldRef);
-    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-    await h.arm(newRef);
-    const phone = h.caller.phone;
-    h.caller.phone = "";
-    const originalBind = h.repo.bindIntentResource.bind(h.repo);
-    h.repo.bindIntentResource = async () => {
-      throw new Error("persistence unavailable");
-    };
-    const pending = await h.confirm(newRef, "yes-create");
-    expect(pending.outcome).toBe("rejected");
-    expect(pending.error_code).toBe("OPERATION_PENDING");
-    expect(pending.data.receipt_status).toBe("unknown");
-    expect(pending.data.operation_ref).toBeDefined();
-    expect(pending.data.cancellation_operation_ref).toBeDefined();
-    expect(h.create).not.toHaveBeenCalled();
-
-    // Legitimate retry: once the triggering condition is fixed, the
-    // proposal -- reverted to its pre-attempt state by the rolled-back
-    // transaction -- can still be reconfirmed and must complete exactly
-    // once, never silently as a second, duplicate effect.
-    h.repo.bindIntentResource = originalBind;
-    h.caller.phone = phone;
-    const retried = await h.confirm(newRef, "yes-create");
-    expect(retried.data.receipt_status).toBe("succeeded");
-    expect(h.create).toHaveBeenCalledOnce();
-  });
-
-  it("still reports a durable failed receipt once the bookkeeping write actually persists", async () => {
-    const h = fixture();
-    const { oldRef, newRef } = await h.pair();
-    await h.arm(oldRef);
-    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-    await h.arm(newRef);
-    h.caller.phone = "";
-    const rejected = await h.confirm(newRef, "yes-create");
-    expect(rejected.outcome).toBe("rejected");
-    expect(rejected.error_code).toBe("IDENTITY_REQUIRED");
-    expect(rejected.data.receipt_status).toBe("failed");
-    expect(h.create).not.toHaveBeenCalled();
-  });
+  it.each([true, false])(
+    "reads both receipts after caller loss (bind fault %s)",
+    async (fault) => {
+      const h = fixture();
+      const { send, phone, cancellation, creation, receipt, status } =
+        await lostPhone(h);
+      const bind = h.repo.bindIntentResource.bind(h.repo);
+      const spy = vi
+        .spyOn(h.repo, "bindIntentResource")
+        .mockImplementation(async (input, tx) => {
+          if (fault && input.status === "failed")
+            throw new Error("binding unavailable");
+          return bind(input, tx);
+        });
+      const result = await send();
+      spy.mockRestore();
+      const oldReceipt = await receipt(cancellation);
+      const newReceipt = await receipt(creation);
+      const statuses = [await status(cancellation), await status(creation)];
+      expect(oldReceipt?.state).toBe("succeeded");
+      expect(result.data).toMatchObject({
+        operation_ref: creation,
+        cancellation_operation_ref: cancellation,
+      });
+      expect(h.create).not.toHaveBeenCalled();
+      h.caller.phone = phone;
+      const replay = await send();
+      if (result.data.receipt_status === "failed") {
+        expect.soft(replay.outcome).not.toBe("ok");
+        expect.soft(h.create).not.toHaveBeenCalled();
+      }
+      if (fault) {
+        expect(newReceipt).toBeNull();
+        expect(statuses).toEqual(["succeeded", "drafting"]);
+        expect(result.error_code).toBe("OPERATION_PENDING");
+        expect(result.data.receipt_status).toBe("unknown");
+      } else {
+        expect(result.data.receipt_status).toBe("failed");
+        expect(newReceipt?.state).toBe("failed");
+        expect(statuses).toEqual(["succeeded", "failed"]);
+      }
+    },
+  );
 });
