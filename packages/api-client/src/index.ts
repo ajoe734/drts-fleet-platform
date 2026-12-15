@@ -4588,9 +4588,13 @@ export class ApiClient {
     );
   }
 
-  async createSubsidyDraft(command: CreateSubsidyDraftCommand) {
+  async createSubsidyDraft(
+    command: CreateSubsidyDraftCommand,
+    idempotencyKey: string,
+  ) {
     return this.post<SubsidyDraft>("/api/platform-admin/subsidy-rules", {
       body: command,
+      idempotencyKey,
     });
   }
 
@@ -4613,10 +4617,11 @@ export class ApiClient {
   async publishSubsidyRule(
     version: number,
     command: PublishSubsidyRuleCommand,
+    idempotencyKey: string,
   ) {
     return this.post<PublishedSubsidyRule>(
       `/api/platform-admin/subsidy-rules/${version}/publish`,
-      { body: command },
+      { body: command, idempotencyKey },
     );
   }
 

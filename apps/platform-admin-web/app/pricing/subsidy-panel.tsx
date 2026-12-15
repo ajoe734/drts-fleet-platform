@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { SubsidyDraft, SubsidyRuleRecord } from "@drts/contracts";
 import {
   CanvasBanner,
@@ -72,6 +72,7 @@ export function SubsidyPanel() {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [reason, setReason] = useState("");
+  const attempt = useRef<{ payload: string; key: string } | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -91,12 +92,22 @@ export function SubsidyPanel() {
   }, [client, reload]);
 
   function open(next: Action) {
+    attempt.current = null;
     const draft = next.mode === "create" ? null : next.draft;
     setFrom(draft ? localInput(draft.effectiveFrom) : "");
     setTo(draft?.effectiveTo ? localInput(draft.effectiveTo) : "");
     setReason("");
     setError(null);
     setAction(next);
+  }
+
+  // Reuse the key if the response was lost and this form is submitted again.
+  function keyFor(command: object) {
+    const payload = JSON.stringify(command);
+    if (attempt.current?.payload !== payload) {
+      attempt.current = { payload, key: crypto.randomUUID() };
+    }
+    return attempt.current.key;
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -113,10 +124,15 @@ export function SubsidyPanel() {
         );
       } else if (action.mode === "publish") {
         if (!reason.trim()) return;
-        result = await client.publishSubsidyRule(action.draft.version, {
+        const command = {
           revision: action.draft.revision,
           reason: reason.trim(),
-        });
+        };
+        result = await client.publishSubsidyRule(
+          action.draft.version,
+          command,
+          keyFor(command),
+        );
       } else {
         const effectiveFrom = utc(from);
         const effectiveTo = to ? utc(to) : null;
@@ -130,7 +146,7 @@ export function SubsidyPanel() {
         const period = { effectiveFrom, effectiveTo };
         result =
           action.mode === "create"
-            ? await client.createSubsidyDraft(period)
+            ? await client.createSubsidyDraft(period, keyFor(period))
             : await client.updateSubsidyDraft(action.draft.version, {
                 ...period,
                 revision: action.draft.revision,
