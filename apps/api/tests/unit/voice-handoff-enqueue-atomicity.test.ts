@@ -8,7 +8,6 @@ import {
 
 import { createCallbackFixture } from "../../../../tests/unit/voice-r03-callback-recipient-20261210/callback-fixture";
 import { verifyCallbackContact } from "../../../../tests/unit/voice-r03-callback-recipient-20261210/verified-callback";
-import { buildTrustedExecutionContext } from "../../../voice-media-worker/src/server/voice-api-client";
 import { VoiceCapabilityGuard } from "../../src/common/auth/voice-capability.guard";
 import { VoiceCapabilityService } from "../../src/common/auth/voice-capability.service";
 import type { DatabaseService } from "../../src/common/db";
@@ -258,8 +257,8 @@ describe("voice handoff queue failures", () => {
   );
 });
 
-// Reuse the R03 SQL transport and external SMS/media fixtures. Keep worker
-// reference generation, gateway parsing, grants and repository bindings real.
+// Model the worker's exec_ prefix at the API boundary. The gateway validates
+// the raw context, including the deliberately oversized execution reference.
 async function waitingCallback() {
   const h = await createCallbackFixture({
     callId: randomUUID(),
@@ -281,12 +280,11 @@ async function waitingCallback() {
     },
   );
   const execute = (toolCall: VoiceAgentToolCall, length: number) => {
-    const trustedContext = buildTrustedExecutionContext({
-      ...context.claims,
-      sessionVersion: h.session.session_version,
-      inputEpoch: h.session.input_epoch,
-      providerResponseId: randomUUID(),
-      providerCallId: randomUUID().padEnd(length - 5, "x"),
+    const providerCallId = randomUUID().padEnd(length - 5, "x");
+    const { trustedContext } = h.ctx(`exec_${providerCallId}`, {
+      providerCallId,
+      sourceUtteranceRefs: [],
+      lastProcessedInputSequence: 0,
     });
     expect(trustedContext.executionRef).toHaveLength(length);
     return gateway.executeToolCall({ toolCall, trustedContext });
