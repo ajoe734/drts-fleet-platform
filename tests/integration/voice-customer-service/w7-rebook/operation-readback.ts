@@ -68,7 +68,7 @@ export type RebookRows = {
   }[];
   events: {
     voice_session_id: string;
-    operation_ref: string;
+    operation_ref: string | null;
     event_type: string;
     public_projection: Record<string, unknown>;
   }[];
@@ -119,7 +119,8 @@ const readbackSql = `
   ), events AS (
     SELECT voice_session_id, operation_ref, event_type, public_projection
     FROM voice.application_event
-    WHERE voice_session_id = $1 AND operation_ref = $6
+    WHERE voice_session_id = $1
+      AND (operation_ref = $6 OR public_projection->>'operation_ref' = $6)
       AND event_type IN ('create_booking_completed', 'create_booking_failed')
   )
   SELECT (SELECT COALESCE(jsonb_agg(s), '[]') FROM sessions s) AS sessions,
@@ -290,10 +291,12 @@ export function classifyRebookOperations(
       (l) => l.voice_session_id === sid && l.call_id === callId,
     ) ||
     !rows.audits.every((a) => a.call_id === callId) ||
+    // Either reference brings the event into scope. Both must agree.
     !rows.events.every(
       (e) =>
         e.voice_session_id === sid &&
-        e.operation_ref === replacement.operationRef,
+        e.operation_ref === replacement.operationRef &&
+        e.public_projection?.operation_ref === replacement.operationRef,
     ) ||
     !distinctIds(rows.receipts.map((r) => r.command_id)) ||
     !distinctIds(rows.orders.map((o) => o.order_id)) ||
@@ -318,11 +321,7 @@ export function classifyRebookOperations(
 
   const [event] = rows.events;
   const projection = event?.public_projection;
-  if (
-    event &&
-    (projection?.effect !== "create_booking" ||
-      projection.operation_ref !== replacement.operationRef)
-  )
+  if (event && projection?.effect !== "create_booking")
     return insufficient("mismatched replacement event");
 
   if (created) {

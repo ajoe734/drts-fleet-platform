@@ -65,7 +65,9 @@ describe("W7 rebook SQL boundary (no database)", () => {
     expect(statement).toContain("voice_session_id = $1 OR call_id = $4");
     expect(statement).toContain("FROM voice.booking_audit_intent");
     expect(statement).toContain(
-      "FROM voice.application_event WHERE voice_session_id = $1 AND operation_ref = $6",
+      "FROM voice.application_event WHERE voice_session_id = $1 " +
+        "AND (operation_ref = $6 OR public_projection->>'operation_ref' = $6) " +
+        "AND event_type IN ('create_booking_completed', 'create_booking_failed') )",
     );
     expect(result).toBe(raw);
     expectInsufficient(result);
@@ -296,6 +298,8 @@ describe("W7 inconsistent evidence with unchanged row counts", () => {
     ["committed", { status: "cancelled" }],
     ["committed", { error_code: "INVALID" }],
     ["committed", { booking_ref: "old" }],
+    ["committed", { operation_ref: "op-cancel" }],
+    ["committed", { operation_ref: null }],
     ["failed", { status: "created" }],
   ] as const)(
     "rejects a %s event contradicting the order with %j",
@@ -404,6 +408,35 @@ describe("W7 partial success and replay", () => {
       expect(() =>
         assertRebookOperations(keys, rows, commandFailure),
       ).toThrow();
+    },
+  );
+
+  it.each([
+    ["committed", "failed"],
+    ["failed", "committed"],
+    ["drafting", "committed"],
+    ["rejected", "committed"],
+  ] as const)(
+    "rejects a %s replacement when an extra %s event names it only in the projection",
+    async (status, extra) => {
+      const rows = snapshot(status);
+      assertRebookOperations(keys, rows, expected[status]);
+      const event = snapshot(extra).events[0]!;
+      for (const operation_ref of [keys.cancellation.operationRef, null]) {
+        const conflict = { ...event, operation_ref };
+        const raw = { ...rows, events: [...rows.events, conflict] };
+        const result = await readRebookOperations(
+          { query: async () => ({ rows: [raw] }) },
+          keys,
+        );
+        expect(result.events).toContainEqual(conflict);
+        expect(classifyRebookOperations(keys, result).state).toBe(
+          "insufficient",
+        );
+        expect(() =>
+          assertRebookOperations(keys, result, expected[status]),
+        ).toThrow();
+      }
     },
   );
 
