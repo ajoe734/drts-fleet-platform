@@ -1466,7 +1466,11 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       return {
         rows: [...locations.values()]
           .filter(
-            (l) => l.voiceSessionId === args[0] && l.locationRef === args[1],
+            (l) =>
+              l.voiceSessionId === args[0] &&
+              (sql.includes("task_ref = $2")
+                ? l.taskRef === args[1]
+                : l.locationRef === args[1]),
           )
           .map((l) => ({ location_task_ref: l.locationTaskRef })),
       };
@@ -7908,5 +7912,582 @@ it.each(["search", "reselect", "refine"])(
       dropoff.location_ref,
     );
     expect(d.rows.size).toBe(1);
+  },
+);
+
+it.each(
+  [true, false].flatMap((confirmed) =>
+    ["same", "omit", "direct"].map((mode) => ({ confirmed, mode })),
+  ),
+)(
+  "VA-R06 AH rejects splitting an edited draft or duplicating its stops after reconnect (confirmed=$confirmed, mode=$mode)",
+  async ({ confirmed, mode }) => {
+    const { f, d, first, search, select, reconnect, args } =
+      await selectedTrip();
+    first.propose("initial", "book", "prepare_booking", args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
+    const a = [...d.proposals.values()][0]!;
+    const next = await select(
+      await search("dropoff", "Elsewhere", args.task_ref),
+    );
+    const trip = { ...args, dropoff_location_ref: next.location_ref };
+    expect(a.status).toBe("invalidated");
+    first.propose("initial", "edit", "prepare_booking", {
+      ...trip,
+      task_ref: mode === "same" ? args.task_ref : undefined,
+    });
+    await tick();
+    if (first.outputs().at(-1)?.[1] === "rejected" && mode !== "same") {
+      expect(d.rows.size).toBe(1);
+      expect(d.proposals.size).toBe(1);
+      const w = await reconnect();
+      const p = restoredPreparation(w);
+      expect(p.args).toMatchObject(trip);
+      if (mode === "direct") {
+        expect((await d.invoke(p, 2, "renew")).outcome).toBe("ok");
+      } else {
+        w.propose("resumed", "renew", p.name, p.args);
+        await tick();
+        expect(w.outputs().at(-1)).toEqual(["renew", "ok"]);
+      }
+      expect(d.rows.size).toBe(1);
+      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+        a.operationRef,
+      );
+      return;
+    }
+    expect(first.outputs().at(-1)).toEqual(["edit", "ok"]);
+    const b = [...d.proposals.values()].at(-1)!;
+    if (confirmed) await confirmProposal(f, d, b.proposalRef);
+    const w = await reconnect();
+    if (mode === "same") {
+      expect(d.rows.size).toBe(1);
+      return;
+    }
+    const p = restoredPreparation(w);
+    expect(p.args).toMatchObject(trip);
+    const result =
+      mode === "direct"
+        ? (await d.invoke(p, 2, "renew")).outcome
+        : (w.propose("resumed", "renew", p.name, p.args),
+          await tick(),
+          w.outputs().at(-1)?.[1]);
+    expect(result).toBe("rejected");
+    expect([...d.proposals.values()].at(-1)!.operationRef).toBe(b.operationRef);
+  },
+);
+
+it.each(
+  [true, false].flatMap((confirmed) =>
+    ["keep", "match", "direct"].map((mode) => ({ confirmed, mode })),
+  ),
+)(
+  "VA-R06 AH allows keeping original departure and rejects retiming to match second departure (confirmed=$confirmed, mode=$mode)",
+  async ({ confirmed, mode }) => {
+    const { f, d, first, reconnect, args } = await selectedTrip();
+    first.propose("initial", "book", "prepare_booking", args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
+    const a = [...d.proposals.values()][0]!;
+    const timing = {
+      mode: "scheduled" as const,
+      pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
+      time_zone: "Asia/Taipei",
+    };
+    first.propose("initial", "later", "prepare_booking", {
+      ...args,
+      task_ref: undefined,
+      timing,
+    });
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["later", "ok"]);
+    const b = [...d.proposals.values()].at(-1)!;
+    if (confirmed) await confirmProposal(f, d, b.proposalRef);
+    const w = await reconnect();
+    const p = restoredPreparation(w);
+    expect(p.name).toBe("prepare_booking");
+    expect(p.args).toMatchObject(args);
+    const call =
+      mode === "keep"
+        ? p
+        : {
+            name: "prepare_booking" as const,
+            args: { ...(p.args as typeof args), timing },
+          };
+    const result =
+      mode === "direct"
+        ? (await d.invoke(call, 2, "renew")).outcome
+        : (w.propose("resumed", "renew", call.name, call.args),
+          await tick(),
+          w.outputs().at(-1)?.[1]);
+    expect(result).toBe(mode === "keep" ? "ok" : "rejected");
+    if (mode === "keep") {
+      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+        a.operationRef,
+      );
+    } else {
+      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+        b.operationRef,
+      );
+    }
+  },
+);
+
+it("VA-R06 AH rejects splitting an edited draft when an independent second trip already shares the new route", async () => {
+  const { d, first, search, select, reconnect, args } = await selectedTrip();
+  first.propose("initial", "book", "prepare_booking", args);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
+  const altPickup = await select(await search("pickup", "Start"));
+  const altDropoff = await select(
+    await search("dropoff", "Elsewhere", altPickup.task_ref),
+  );
+  first.propose("initial", "second", "prepare_booking", {
+    ...args,
+    task_ref: altPickup.task_ref,
+    pickup_location_ref: altPickup.location_ref,
+    dropoff_location_ref: altDropoff.location_ref,
+  });
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["second", "ok"]);
+  const updated = await select(
+    await search("dropoff", "Elsewhere", args.task_ref),
+  );
+  const w = await reconnect();
+  const p = restoredPreparation(w);
+  expect(p.args).toMatchObject({
+    task_ref: args.task_ref,
+    dropoff_location_ref: updated.location_ref,
+  });
+  w.propose("resumed", "renew", p.name, p.args);
+  await tick();
+  expect(w.outputs().at(-1)).toEqual(["renew", "rejected"]);
+  expect(d.rows.size).toBe(2);
+});
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    ["unchanged", "reselect", "changed", "changed-fresh", "updated"].map(
+      (mode) => ({ field, mode }),
+    ),
+  ),
+)(
+  "VA-R06 AI reuses prior prepare call ID once for verified projected revalidation ($field, $mode)",
+  async ({ field, mode }) => {
+    const { f, d, first, search, select, reconnect, pickup, dropoff, args } =
+      await selectedTrip();
+    first.propose("initial", "one", "prepare_booking", args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["one", "ok"]);
+    const a = [...d.proposals.values()][0]!;
+    const old = field === "pickup" ? pickup : dropoff;
+    const row = d.locations.get(old.location_task_ref)!;
+    const next =
+      mode === "unchanged"
+        ? old
+        : mode === "reselect"
+          ? await select({
+              ...old,
+              candidates: [{ candidate_ref: row.selectedCandidateRef! }],
+            })
+          : await select(await search(field, "Elsewhere", args.task_ref));
+    const trip = { ...args, [`${field}_location_ref`]: next.location_ref };
+    if (mode === "updated") {
+      first.propose("initial", "edit", "prepare_booking", trip);
+      await tick();
+      expect(first.outputs().at(-1)).toEqual(["edit", "ok"]);
+    }
+    const w = await reconnect();
+    const p = restoredPreparation(w);
+    expect(p.args).toMatchObject(trip);
+    const id = mode === "changed-fresh" ? "two" : "one";
+    const callsBefore = f.calls.length;
+    w.propose("resumed", id, p.name, p.args);
+    await tick();
+    expect(f.calls.length - callsBefore).toBe(1);
+    expect(w.outputs()).toEqual([[id, "ok"]]);
+    expect([...d.proposals.values()].at(-1)!.operationRef).toBe(a.operationRef);
+    expect(d.rows.size).toBe(1);
+    // Same-generation replay of the reused ID stays fenced.
+    w.propose("resumed", id, p.name, p.args);
+    await tick();
+    expect(f.calls.length - callsBefore).toBe(1);
+    expect(w.outputs()).toEqual([[id, "ok"]]);
+  },
+);
+
+it.each([
+  "stale stop",
+  "wrong task",
+  "partial search",
+  "double reconnect",
+  "old wire",
+  "distinct target",
+] as const)(
+  "VA-R06 AI enforces call ID reuse boundaries (%s)",
+  async (scenario) => {
+    const { f, d, first, search, select, reconnect, args } =
+      await selectedTrip();
+    first.propose("initial", "one", "prepare_booking", args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["one", "ok"]);
+    const original = [...d.proposals.values()][0]!;
+    if (scenario === "partial search") {
+      await search("dropoff", "Elsewhere", args.task_ref);
+      const w = await reconnect();
+      const proj = restoredProjection(w).tasks[0]!;
+      expect(proj.revalidation).toBeUndefined();
+      expect(proj.partial_preparation).toBeDefined();
+      const callsBefore = f.calls.length;
+      w.propose("resumed", "one", "prepare_booking", args);
+      await tick();
+      expect(f.calls.length).toBe(callsBefore);
+      expect(w.outputs()).toEqual([]);
+      return;
+    }
+    const next = await select(
+      await search("dropoff", "Elsewhere", args.task_ref),
+    );
+    const trip = { ...args, dropoff_location_ref: next.location_ref };
+    const w = await reconnect();
+    if (scenario === "double reconnect") {
+      w.close();
+      await tick(500);
+      const w3 = f.wires[2]!;
+      w3.ready();
+      await tick();
+      const p3 = restoredPreparation(w3);
+      expect(p3.args).toMatchObject(trip);
+      w3.start("gen3");
+      w3.propose("gen3", "one", p3.name, p3.args);
+      await tick();
+      expect(w3.outputs()).toEqual([["one", "ok"]]);
+      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+        original.operationRef,
+      );
+      return;
+    }
+    const p = restoredPreparation(w);
+    const callsBefore = f.calls.length;
+    if (scenario === "old wire") {
+      first.propose("initial", "one", p.name, p.args);
+      await tick();
+      expect(f.calls.length).toBe(callsBefore);
+      expect(w.outputs()).toEqual([]);
+      return;
+    }
+    if (scenario === "distinct target") {
+      const otherP = await select(await search("pickup", "Start"));
+      const otherD = await select(
+        await search("dropoff", "Elsewhere", otherP.task_ref),
+      );
+      const beforeOther = f.calls.length;
+      w.propose("resumed", "one", "prepare_booking", {
+        ...args,
+        task_ref: otherP.task_ref,
+        pickup_location_ref: otherP.location_ref,
+        dropoff_location_ref: otherD.location_ref,
+      });
+      await tick();
+      expect(f.calls.length).toBe(beforeOther);
+      // Distinct time (different target) can still reuse call ID "one" without task_ref.
+      w.propose("resumed", "one", "prepare_booking", {
+        ...trip,
+        task_ref: undefined,
+        timing: {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
+          time_zone: "Asia/Taipei",
+        },
+      });
+      await tick();
+      expect(w.outputs().at(-1)).toEqual(["one", "ok"]);
+      expect(d.rows.size).toBe(2);
+      return;
+    }
+    const badArgs =
+      scenario === "stale stop"
+        ? args
+        : { ...(p.args as typeof args), task_ref: "wrong-task" };
+    w.propose("resumed", "one", p.name, badArgs);
+    await tick();
+    expect(f.calls.length).toBe(callsBefore);
+    expect(w.outputs()).toEqual([]);
+  },
+);
+
+it.each(
+  [true, false].flatMap((prepared) =>
+    [
+      "search",
+      "select",
+      "refine",
+      "search-acked",
+      "select-acked",
+      "refine-acked",
+    ].map((mode) => ({ prepared, mode })),
+  ),
+)(
+  "VA-R06 AJ recovers committed location CAS across disconnect without replay (prepared=$prepared, mode=$mode)",
+  async ({ prepared, mode }) => {
+    const { f, d, first, search, reconnect, dropoff, args } =
+      await selectedTrip();
+    if (prepared) {
+      first.propose("initial", "one", "prepare_booking", args);
+      await tick();
+      expect(first.outputs().at(-1)).toEqual(["one", "ok"]);
+    }
+    const refining = mode.startsWith("refine");
+    const searching = mode.startsWith("search") || refining;
+    const acked = mode.endsWith("-acked");
+    const choice = searching
+      ? undefined
+      : await search("dropoff", "Elsewhere", args.task_ref);
+    const gate = deferred();
+    let last: VoiceToolExecutionResult | undefined;
+    let lookup: VoiceToolExecutionResult | undefined;
+    const origExecute = f.store.execute!;
+    f.store.execute = async (request) => {
+      const result = await origExecute(request);
+      if (request.toolCall.name === "resolve_location") {
+        last = result;
+        if (!acked) await gate.ready;
+      }
+      if (
+        request.toolCall.name === "get_operation_status" &&
+        request.toolCall.args.operation_ref === dropoff.location_task_ref
+      ) {
+        lookup = result;
+      }
+      return result;
+    };
+    const edit = refining
+      ? ({
+          mode: "refine",
+          description: "rear",
+          field: "dropoff",
+          location_task_ref: dropoff.location_task_ref,
+          expected_resolution_version: dropoff.resolution_version,
+          clue_updates: [
+            { op: "set", field: "entrance_description", value: "rear" },
+          ],
+        } as const)
+      : searching
+        ? ({
+            mode: "search",
+            field: "dropoff",
+            task_ref: args.task_ref,
+            description: "Elsewhere",
+          } as const)
+        : ({
+            mode: "select",
+            field: "dropoff",
+            location_task_ref: choice!.location_task_ref,
+            expected_resolution_version: choice!.resolution_version,
+            candidate_ref: choice!.candidates[0]!.candidate_ref,
+          } as const);
+    const resolveCallsBefore = f.calls.filter(
+      (c) => c.toolCall.name === "resolve_location",
+    ).length;
+    first.propose("initial", "inflight", "resolve_location", edit);
+    await tick();
+    expect(last?.outcome).toBe(searching ? "needs_input" : "ok");
+    expect(first.outputs().at(-1)?.[0] === "inflight").toBe(acked);
+    const row = d.locations.get(dropoff.location_task_ref)!;
+    expect(row.resolutionVersion).toBe(searching ? 3 : 4);
+    const w = await reconnect();
+    gate.release();
+    await tick();
+    expect(w.outputs()).toEqual([]);
+    expect(
+      f.calls.filter((c) => c.toolCall.name === "resolve_location"),
+    ).toHaveLength(resolveCallsBefore + 1);
+    expect(lookup?.outcome).toBe("ok");
+    expect(lookup?.data.resolution_version).toBe(row.resolutionVersion);
+    const task = restoredProjection(w).tasks[0]!;
+    const current = task.locations?.find((l) => l.field === "dropoff");
+    expect(JSON.stringify(task)).not.toContain(dropoff.location_ref);
+    expect(current).toMatchObject({
+      location_task_ref: dropoff.location_task_ref,
+      resolution_version: row.resolutionVersion,
+    });
+    if (searching) {
+      const expectedCand = (
+        last?.data.candidates as Array<{ candidate_ref: string }>
+      )[0]?.candidate_ref;
+      expect(current?.candidates?.[0]?.candidate_ref).toBe(expectedCand);
+    } else {
+      expect(current?.location_ref).toBe(last?.data.location_ref);
+    }
+  },
+);
+
+it.each([
+  "unsolicited",
+  "skipped",
+  "wrong field",
+  "expired",
+  "revoked",
+] as const)(
+  "VA-R06 AJ rejects unverified or unauthorized location version transitions (%s)",
+  async (scenario) => {
+    const { f, d, dropoff, reconnect } = await selectedTrip();
+    const row = d.locations.get(dropoff.location_task_ref)!;
+    if (scenario === "unsolicited") {
+      row.resolutionVersion += 1;
+      row.locationRef = "locref_unsolicited_next";
+      row.resolvedLocation = {
+        ...row.resolvedLocation,
+        locationRef: row.locationRef,
+      };
+    }
+    if (scenario === "skipped") {
+      const origExecute = f.store.execute!;
+      const gate = deferred();
+      onTestFinished(() => gate.release());
+      f.store.execute = async (req) => {
+        const res = await origExecute(req);
+        if (req.toolCall.name === "resolve_location") {
+          d.locations.get(dropoff.location_task_ref)!.resolutionVersion += 1;
+          await gate.ready;
+        }
+        return res;
+      };
+      f.wires[0]!.propose("initial", "refine", "resolve_location", {
+        mode: "refine",
+        description: "rear",
+        field: "dropoff",
+        location_task_ref: dropoff.location_task_ref,
+        expected_resolution_version: dropoff.resolution_version,
+        clue_updates: [
+          { op: "set", field: "entrance_description", value: "rear" },
+        ],
+      });
+      await tick();
+      const w = await reconnect();
+      expect(
+        restoredProjection(w).tasks[0]!.locations?.find(
+          (l) => l.field === "dropoff",
+        ),
+      ).toBeUndefined();
+      return;
+    }
+    if (scenario === "wrong field") {
+      const origExecute = f.store.execute!;
+      f.store.execute = async (req) => {
+        const res = await origExecute(req);
+        if (
+          req.toolCall.name === "get_operation_status" &&
+          req.toolCall.args.operation_ref === dropoff.location_task_ref
+        ) {
+          return {
+            ...res,
+            data: {
+              ...res.data,
+              field: "pickup",
+              resolution_version: dropoff.resolution_version + 1,
+            },
+          };
+        }
+        return res;
+      };
+    }
+    if (scenario === "expired") {
+      row.expiresAt = new Date(0).toISOString();
+    }
+    if (scenario === "revoked") {
+      f.session.control_owner = "human";
+      f.wires[0]!.close();
+      await tick(250);
+      expect(f.wires).toHaveLength(1);
+      expect(f.route.isConnected()).toBe(false);
+      return;
+    }
+    const w = await reconnect();
+    expect(
+      restoredProjection(w).tasks[0]!.locations?.find(
+        (l) => l.field === "dropoff",
+      ),
+    ).toBeUndefined();
+  },
+);
+
+it.each(
+  [1, 2].flatMap((generation) =>
+    [
+      "prepare_booking_cancellation",
+      "prepare_customer_case",
+      "prepare_refund",
+      "prepare_callback",
+      "prepare_booking_change",
+    ].flatMap((name) =>
+      (["wire", "direct", "independent"] as const).map((mode) => ({
+        generation,
+        name,
+        mode,
+      })),
+    ),
+  ),
+)(
+  "VA-R06 AK rejects binding collecting location task to non-booking tool (gen=$generation, $name, $mode)",
+  async ({ generation, name, mode }) => {
+    const { f, d, first, search, select, reconnect } = await locationCall();
+    const loc = await select(await search("pickup", "Start"));
+    const w = generation === 1 ? first : await reconnect();
+    const response = generation === 1 ? "initial" : "resumed";
+    const baseArgs = {
+      ...(revisions.find((c) => c[0] === name)![1] as Record<string, unknown>),
+    };
+    if (name === "prepare_booking_change") {
+      // Stop-less booking change must not repurpose a collecting location task.
+      baseArgs.changes = {
+        timing: {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
+          time_zone: "Asia/Taipei",
+        },
+      };
+    }
+    if (name === "prepare_callback") {
+      vi.stubEnv(
+        "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+        randomBytes(32).toString("base64"),
+      );
+      vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      baseArgs.contact_ref = await verifyCallbackContact((call) =>
+        d.invoke(call, generation, "verify"),
+      );
+    }
+    const args = {
+      ...baseArgs,
+      task_ref: mode === "independent" ? undefined : loc.task_ref,
+    };
+    const call = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name,
+      args,
+    });
+    const outcome =
+      mode === "direct"
+        ? (await d.invoke(call, generation, "another")).outcome
+        : (w.propose(response, "another", name, args),
+          await tick(),
+          w.outputs().find((p) => p[0] === "another")?.[1]);
+    expect(outcome).toBe(mode === "independent" ? "ok" : "rejected");
+    expect(f.route.isConnected()).toBe(true);
+    expect(d.rows.size).toBe(mode === "independent" ? 1 : 0);
+    expect(d.proposals.size).toBe(mode === "independent" ? 1 : 0);
+    // Original collecting location remains usable for booking.
+    const dropoff = await select(await search("dropoff", "End", loc.task_ref));
+    w.propose(response, "book", "prepare_booking", {
+      ...booking(loc.task_ref),
+      pickup_location_ref: loc.location_ref,
+      dropoff_location_ref: dropoff.location_ref,
+    });
+    await tick();
+    expect(w.outputs().find((p) => p[0] === "book")).toEqual(["book", "ok"]);
   },
 );

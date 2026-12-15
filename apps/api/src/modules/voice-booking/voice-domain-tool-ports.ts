@@ -205,6 +205,29 @@ function distinctStop(previous: unknown, current: unknown) {
   );
 }
 
+function samePlaceEditOnly(previous: unknown, current: unknown) {
+  const field = (value: unknown, key: string) =>
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)[key]
+      : undefined;
+  const a = field(previous, "address");
+  const b = field(current, "address");
+  const placeA = field(previous, "placeId") ?? field(a, "placeId");
+  const placeB = field(current, "placeId") ?? field(b, "placeId");
+  return typeof placeA === "string" && !!placeA.trim() && placeA === placeB;
+}
+
+function distinctTiming(priorTiming: unknown, nextTiming: unknown) {
+  const before = bookingTimingSchema.safeParse(priorTiming);
+  const after = bookingTimingSchema.safeParse(nextTiming);
+  if (!before.success || !after.success) return false;
+  if (before.data.mode !== "scheduled" || after.data.mode !== "scheduled")
+    return before.data.mode !== after.data.mode;
+  const first = Date.parse(before.data.pickup_at);
+  const second = Date.parse(after.data.pickup_at);
+  return Number.isFinite(first) && Number.isFinite(second) && first !== second;
+}
+
 function distinctTrip(prior: VoiceProposalRecord, next: PrepareInput) {
   const before = bookingTimingSchema.safeParse(prior.payload.timing);
   const after = bookingTimingSchema.safeParse(next.payload.timing);
@@ -223,11 +246,7 @@ function distinctTrip(prior: VoiceProposalRecord, next: PrepareInput) {
     )
   )
     return true;
-  if (before.data.mode !== "scheduled" || after.data.mode !== "scheduled")
-    return before.data.mode !== after.data.mode;
-  const first = Date.parse(before.data.pickup_at);
-  const second = Date.parse(after.data.pickup_at);
-  return Number.isFinite(first) && Number.isFinite(second) && first !== second;
+  return distinctTiming(prior.payload.timing, next.payload.timing);
 }
 
 // Never serialize a proposal payload, resolved addresses, financial terms,
@@ -1859,7 +1878,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       tool === "prepare_callback" &&
       (details.payload.replaceHandoffRef || details.payload.waitingHandoffRef);
     let firstGenerationReplay = false;
-    let initialLocation = false;
+    let initialWrite = false;
     if (generation <= 1) {
       // The first wire can edit an existing task too. Only a new operation
       // without an event collision can use the initial allocation path.
@@ -1893,9 +1912,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           (i) => i.operationRef && (i.action === action || i.effect === effect),
         );
       if (!existing && !priorTrip && !priorCase) {
-        // Only the persistent location store has task rows and a call lock.
-        if (!stops || !repo.isEnabled?.()) return save(newOperation);
-        initialLocation = true;
+        // Only the persistent store has snapshot/location rows and a call lock.
+        if (!repo.isEnabled?.()) return save(newOperation);
+        initialWrite = true;
       }
     }
     const needsSnapshot =
@@ -1903,7 +1922,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const restored = needsSnapshot
       ? await this.readSessionTasks(context)
       : undefined;
-    if (needsSnapshot && !restored && !(initialLocation && restored === null))
+    if (needsSnapshot && !restored && !(initialWrite && restored === null))
       return conflict();
     const session = restored?.session ?? (await repo.findSessionById(sid));
     if (!session || session.sessionVersion !== trusted.sessionVersion)
@@ -1978,12 +1997,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         matches.length > 0 &&
         mode === "handoff_wait" &&
         tool === "prepare_callback";
-      if (
-        !restored &&
-        !initialLocation &&
-        !waitingEdit &&
-        !firstGenerationReplay
-      )
+      if (!restored && !initialWrite && !waitingEdit && !firstGenerationReplay)
         return conflict();
       const owners = stops ? await this.selectedStopOwners(tx, sid, stops) : [];
       if (
@@ -2011,9 +2025,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             : !!stops?.task_ref))
       )
         return conflict();
+      if (!task?.operationRef && tool !== "prepare_booking" && !firstChange) {
+        const { rows: taskLocations } = await tx.query<{
+          location_task_ref: string;
+        }>(
+          `SELECT location_task_ref FROM voice.location_task
+           WHERE voice_session_id = $1 AND task_ref = $2 FOR SHARE`,
+          [sid, taskRef],
+        );
+        if (taskLocations.length > 0) return conflict();
+      }
       if (
         tool === "prepare_booking" &&
-        (!task || !sameTask || (!task.operationRef && owners.length))
+        (!task || !sameTask || !!task.operationRef || owners.length > 0)
       ) {
         // Two independently issued searches may describe the same trip.
         // The very same evidence must never issue a second action, even
@@ -2021,11 +2045,88 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const separate = (prior: VoiceProposalRecord) =>
           (sameTask &&
             task &&
+            !task.operationRef &&
             prior.locationEvidenceRefs.length === 2 &&
             prior.locationEvidenceRefs.every(
               (ref, i) => ref !== details.locationEvidenceRefs[i],
             )) ||
           distinctTrip(prior, input);
+        const checkDraftBooking = async (
+          otherTaskRef: string,
+          proposal: VoiceProposalRecord,
+        ): Promise<boolean> => {
+          const borrowsFromOther = owners.some(
+            (row) => row.taskRef === otherTaskRef,
+          );
+          if (
+            borrowsFromOther &&
+            proposal.status === "invalidated" &&
+            !distinctTiming(proposal.payload.timing, details.payload.timing) &&
+            owners.some((row) => {
+              if (row.taskRef !== otherTaskRef) return false;
+              const idx = row.field === "pickup" ? 0 : 1;
+              const key =
+                row.field === "pickup" ? "pickupLocation" : "dropoffLocation";
+              return (
+                proposal.locationEvidenceRefs[idx] !== row.locationRef &&
+                !samePlaceEditOnly(proposal.payload[key], details.payload[key])
+              );
+            })
+          )
+            return false;
+          if (!separate(proposal)) return false;
+          if (proposal.status === "invalidated" && !borrowsFromOther) {
+            const { rows: otherLocs } = await tx.query<{
+              location_task_ref: string;
+            }>(
+              `SELECT location_task_ref FROM voice.location_task
+               WHERE voice_session_id = $1 AND task_ref = $2 FOR SHARE`,
+              [sid, otherTaskRef],
+            );
+            const nextRefs = [...proposal.locationEvidenceRefs];
+            const nextPayload: Record<string, unknown> = {
+              ...proposal.payload,
+            };
+            let updated = false;
+            for (const { location_task_ref } of otherLocs) {
+              const row = await repo.findLocationTaskByRef(
+                location_task_ref,
+                tx,
+              );
+              if (
+                !row ||
+                row.voiceSessionId !== sid ||
+                row.taskRef !== otherTaskRef ||
+                !validSelection(row)
+              )
+                continue;
+              const idx = row.field === "pickup" ? 0 : 1;
+              if (row.locationRef && nextRefs[idx] !== row.locationRef) {
+                const resolved = await this.findLocationByLocationRef(
+                  sid,
+                  row.locationRef,
+                  tx,
+                );
+                if (!resolved) return false;
+                nextRefs[idx] = row.locationRef;
+                nextPayload[
+                  row.field === "pickup" ? "pickupLocation" : "dropoffLocation"
+                ] = resolved;
+                updated = true;
+              }
+            }
+            if (
+              updated &&
+              !separate({
+                ...proposal,
+                locationEvidenceRefs: nextRefs,
+                payload: nextPayload,
+              })
+            )
+              return false;
+          }
+          return true;
+        };
         const compared = new Set<string>();
         for (const saved of tasks) {
           if (saved.kind !== "booking" || !saved.operationRef || saved === task)
@@ -2059,14 +2160,45 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             proposal.operationRef !== saved.operationRef ||
             proposal.proposalRef !== saved.activeProposalRef ||
             proposal.effect !== effect ||
-            !separate(proposal)
+            !(await checkDraftBooking(saved.taskRef, proposal))
           )
             return conflict();
           compared.add(saved.taskRef);
         }
         for (const intent of intents) {
+          if (isDraftIntent(intent)) {
+            if (
+              intent.taskRef === taskRef ||
+              !intent.taskRef ||
+              compared.has(intent.taskRef) ||
+              (intent.effect !== effect && intent.action !== action)
+            )
+              continue;
+            if (
+              intent.voiceSessionId !== sid ||
+              intent.action !== action ||
+              intent.effect !== effect ||
+              !intent.operationRef ||
+              !isUnboundBooking(intent)
+            )
+              return conflict();
+            const [latest] = await this.proposalVersions(tx, intent);
+            const proposal =
+              latest && (await repo.findProposalByRef(latest.proposal_ref, tx));
+            if (
+              !proposal ||
+              proposal.voiceSessionId !== sid ||
+              proposal.intentId !== intent.intentId ||
+              proposal.taskRef !== intent.taskRef ||
+              proposal.operationRef !== intent.operationRef ||
+              proposal.effect !== effect ||
+              !(await checkDraftBooking(intent.taskRef, proposal))
+            )
+              return conflict();
+            compared.add(intent.taskRef);
+            continue;
+          }
           if (
-            isDraftIntent(intent) ||
             (!intent.operationRef && !intent.effect) ||
             (intent.effect !== effect && intent.action !== action)
           )

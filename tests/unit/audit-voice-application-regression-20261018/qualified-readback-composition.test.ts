@@ -221,6 +221,10 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
           rows = locationTasks.filter(
             (t) => t.voice_session_id === args[0] && t.location_ref === args[1],
           );
+        } else if (sql.includes("task_ref = $2")) {
+          rows = locationTasks.filter(
+            (t) => t.voice_session_id === args[0] && t.task_ref === args[1],
+          );
         } else {
           rows = locationTasks;
         }

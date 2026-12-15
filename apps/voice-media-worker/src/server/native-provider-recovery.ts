@@ -169,6 +169,17 @@ function preparationTarget(call: VoiceAgentToolCall) {
   }
 }
 
+function revalidationTarget(call: VoiceAgentToolCall) {
+  if (call.name === "prepare_booking_change") {
+    return JSON.stringify([
+      call.args.booking_ref,
+      call.args.changes.pickup_location_ref ?? null,
+      call.args.changes.dropoff_location_ref ?? null,
+    ]);
+  }
+  return preparationTarget(call);
+}
+
 function canPrepare(task: Task) {
   return ["collecting", "prepared", "awaiting_confirmation"].includes(
     task.status,
@@ -203,6 +214,17 @@ type LocationBinding = {
   locationRef?: string;
 };
 
+type PendingLocationUpdate = {
+  callId: string;
+  voiceSessionId: string;
+  locationTaskRef: string;
+  taskRef: string;
+  field: "pickup" | "dropoff";
+  mode: "search" | "refine" | "select";
+  priorVersion: number;
+  expectedVersion: number;
+};
+
 function locationBinding(
   data: Record<string, unknown>,
 ): LocationBinding | undefined {
@@ -235,7 +257,7 @@ class NativeTasks {
   private readonly known = new Map<string, Task>();
   private readonly effects = new Map<string, string>();
   private readonly targets = new Map<string, string>();
-  private readonly restoredDrafts = new Set<Task>();
+  private readonly restoredDrafts = new Map<Task, string>();
   private readonly locations = new Map<string, LocationBinding>();
   private readonly pendingLocations = new Map<string, Task>();
   private readonly collectingBookings = new Set<string>();
@@ -398,8 +420,10 @@ class NativeTasks {
       this.targets.set(task.taskRef, goal);
       // A later prepare replaces this task object. Its new proposal
       // cannot inherit permission to reuse an older connection's ID.
-      if (task.activeProposalRef && this.retired.has(task.activeProposalRef))
-        this.restoredDrafts.add(task);
+      if (task.activeProposalRef && this.retired.has(task.activeProposalRef)) {
+        const expected = revalidationTarget(revalidation);
+        if (expected) this.restoredDrafts.set(task, expected);
+      }
     }
     return { ...receipt, revalidation };
   }
@@ -479,6 +503,7 @@ class NativeTasks {
       return;
     this.locations.set(ref, binding);
     if (!known) this.collectingBookings.add(taskRef);
+    if (known) this.restoredDrafts.delete(known);
     if (known?.activeProposalRef) this.retire(known.activeProposalRef);
     const task: Task = known ?? {
       taskRef,
@@ -489,16 +514,93 @@ class NativeTasks {
     return task;
   }
 
-  restoreLocation(ref: string, data: Record<string, unknown>, tasks: Task[]) {
+  locationUpdateLookup(
+    voiceSessionId: string,
+    call: VoiceAgentToolCall,
+    callId: string,
+  ): PendingLocationUpdate | undefined {
+    if (call.name !== "resolve_location") return;
+    if (call.args.mode === "refine" || call.args.mode === "select") {
+      const ref = call.args.location_task_ref;
+      const prior = this.locations.get(ref);
+      if (
+        !prior ||
+        prior.field !== call.args.field ||
+        prior.version !== call.args.expected_resolution_version
+      )
+        return;
+      const known = this.known.get(prior.taskRef);
+      const issued = !!known || this.collectingBookings.has(prior.taskRef);
+      if (!issued || (known && !canLocate(known))) return;
+      return {
+        callId,
+        voiceSessionId,
+        locationTaskRef: ref,
+        taskRef: prior.taskRef,
+        field: prior.field,
+        mode: call.args.mode,
+        priorVersion: prior.version,
+        expectedVersion: prior.version + 1,
+      };
+    }
+    if (call.args.mode !== "search" || !call.args.task_ref) return;
+    const taskRef = call.args.task_ref;
+    const field = call.args.field;
+    const matches = [...this.locations.entries()].filter(
+      ([, l]) => l.taskRef === taskRef && l.field === field,
+    );
+    if (matches.length !== 1) return;
+    const [ref, prior] = matches[0]!;
+    const known = this.known.get(prior.taskRef);
+    const issued = !!known || this.collectingBookings.has(prior.taskRef);
+    if (!issued || (known && !canLocate(known))) return;
+    return {
+      callId,
+      voiceSessionId,
+      locationTaskRef: ref,
+      taskRef: prior.taskRef,
+      field: prior.field,
+      mode: "search",
+      priorVersion: prior.version,
+      expectedVersion: prior.version + 1,
+    };
+  }
+
+  restoreLocation(
+    ref: string,
+    data: Record<string, unknown>,
+    tasks: Task[],
+    interrupted?: PendingLocationUpdate,
+  ) {
     const binding = locationBinding(data);
     const prior = this.locations.get(ref);
     if (
       !binding ||
       data.location_task_ref !== ref ||
-      (prior && !isDeepStrictEqual(prior, binding)) ||
       !tasks.some((t) => t.taskRef === binding.taskRef && canLocate(t))
     )
       return;
+    if (prior && !isDeepStrictEqual(prior, binding)) {
+      const matchesInterrupted =
+        !!interrupted &&
+        interrupted.locationTaskRef === ref &&
+        interrupted.taskRef === prior.taskRef &&
+        interrupted.taskRef === binding.taskRef &&
+        interrupted.field === prior.field &&
+        interrupted.field === binding.field &&
+        interrupted.priorVersion === prior.version &&
+        binding.version === interrupted.expectedVersion &&
+        (interrupted.mode === "select"
+          ? validRef(binding.locationRef) &&
+            binding.locationRef !== prior.locationRef &&
+            (data.operational_status === "eligible" ||
+              data.operational_status === "needs_input")
+          : !binding.locationRef && data.operational_status === "not_checked");
+      if (!matchesInterrupted) return;
+      const known = this.known.get(binding.taskRef);
+      if (known?.activeProposalRef) this.retire(known.activeProposalRef);
+      if (known) this.restoredDrafts.delete(known);
+    }
     this.locations.set(ref, binding);
     const clues = Array.isArray(data.current_clues)
       ? data.current_clues.flatMap((c) =>
@@ -549,10 +651,11 @@ class NativeTasks {
   // Keep the authorized draft's non-location terms. Only a verified
   // current field may supply a stop. A partial draft is not a tool call.
   projectPreparation(
+    task: Task,
     call: VoiceAgentToolCall,
-    taskRef: string,
     locations: NonNullable<ReturnType<NativeTasks["restoreLocation"]>>[],
   ) {
+    const taskRef = task.taskRef;
     if (
       call.name !== "prepare_booking" &&
       call.name !== "prepare_booking_change"
@@ -589,11 +692,22 @@ class NativeTasks {
         ? stops
         : { ...call.args, changes: stops };
     const updated = { name: call.name, args };
+    if (!complete) {
+      this.restoredDrafts.delete(task);
+      return {
+        ...(locations.length ? { locations } : {}),
+        partial_preparation: updated,
+      };
+    }
+    const revalidation = voiceAgentToolCallSchema.parse(updated);
+    if (this.restoredDrafts.has(task)) {
+      const expected = revalidationTarget(revalidation);
+      if (expected) this.restoredDrafts.set(task, expected);
+      else this.restoredDrafts.delete(task);
+    }
     return {
       ...(locations.length ? { locations } : {}),
-      ...(complete
-        ? { revalidation: voiceAgentToolCallSchema.parse(updated) }
-        : { partial_preparation: updated }),
+      revalidation,
     };
   }
 
@@ -770,14 +884,15 @@ class NativeTasks {
     const target = preparationTarget(call);
     const previousTarget = this.targets.get(priorTaskRef);
     if (!target || !previousTarget) return false;
+    const restored = this.restoredDrafts.get(prior);
     if ("task_ref" in call.args && call.args.task_ref)
       return (
         call.args.task_ref === priorTaskRef &&
-        target === previousTarget &&
-        canPrepare(prior) &&
-        this.restoredDrafts.has(prior)
+        !!restored &&
+        revalidationTarget(call) === restored &&
+        canPrepare(prior)
       );
-    return target !== previousTarget;
+    return target !== previousTarget && revalidationTarget(call) !== restored;
   }
 
   rejection(
@@ -806,6 +921,27 @@ class NativeTasks {
     const ref = "task_ref" in call.args ? call.args.task_ref : undefined;
     const target = preparationTarget(call);
     const bound = ref ? this.known.get(ref) : undefined;
+    if (
+      ref &&
+      !bound &&
+      this.collectingBookings.has(ref) &&
+      kind !== "booking" &&
+      !(
+        call.name === "prepare_booking_change" &&
+        (call.args.changes.pickup_location_ref ||
+          call.args.changes.dropoff_location_ref)
+      )
+    )
+      return {
+        tool: call.name,
+        outcome: "rejected",
+        error_code: "RESOURCE_NOT_ACCESSIBLE",
+        error_message:
+          "Check the existing operation and reuse its task reference for the same work.",
+        suggested_next_actions: ["get_operation_status"],
+        data: {},
+        correlation_ref: callId,
+      };
     const task =
       bound ??
       (ref && kind === "callback"
@@ -862,6 +998,7 @@ export class NativeProviderRecovery {
   // prepare_* calls are serialized. Only the admitting generation can
   // acknowledge this event. A disconnected HTTP callback cannot clear it.
   private dispatched: ReturnType<typeof preparationLookup>;
+  private dispatchedLocation: PendingLocationUpdate | undefined;
 
   private snapshotVersion = 0;
   private savedOperations: Pick<Task, "taskRef" | "kind" | "operationRef">[] =
@@ -894,6 +1031,18 @@ export class NativeProviderRecovery {
     callId: string,
     generation: number,
   ) {
+    if (call.name === "resolve_location") {
+      const pendingLocation = this.tasks.locationUpdateLookup(
+        this.binding.voiceSessionId,
+        call,
+        callId,
+      );
+      if (pendingLocation) {
+        requireValid(!this.dispatched && !this.dispatchedLocation);
+        this.dispatchedLocation = pendingLocation;
+      }
+      return;
+    }
     const pending = preparationLookup(
       this.binding.voiceSessionId,
       call,
@@ -901,7 +1050,7 @@ export class NativeProviderRecovery {
       generation,
     );
     if (pending) {
-      requireValid(!this.dispatched);
+      requireValid(!this.dispatched && !this.dispatchedLocation);
       this.dispatched = pending;
     }
   }
@@ -1007,6 +1156,16 @@ export class NativeProviderRecovery {
         result.outcome !== "unavailable" && result.outcome !== "pending",
       );
       this.dispatched = undefined;
+    }
+    if (this.dispatchedLocation?.callId === callId) {
+      requireValid(
+        result.outcome !== "pending" &&
+          !(
+            result.outcome === "unavailable" &&
+            result.error_code === "CAPABILITY_UNAVAILABLE"
+          ),
+      );
+      this.dispatchedLocation = undefined;
     }
     if (
       result.outcome === "ok" &&
@@ -1482,6 +1641,7 @@ export class NativeProviderRecovery {
       );
       return { trustedContext, result };
     };
+    const pendingLocation = this.dispatchedLocation;
     const verified = [];
     for (const ref of locationRefs) {
       if (!validRef(ref)) continue;
@@ -1492,7 +1652,15 @@ export class NativeProviderRecovery {
       )
         continue;
       requireValid(result.outcome === "ok");
-      const location = this.tasks.restoreLocation(ref, result.data, tasks);
+      const location = this.tasks.restoreLocation(
+        ref,
+        result.data,
+        tasks,
+        pendingLocation?.locationTaskRef === ref &&
+          pendingLocation.voiceSessionId === voiceSessionId
+          ? pendingLocation
+          : undefined,
+      );
       if (location) verified.push(location);
     }
     const projection = [];
@@ -1533,7 +1701,7 @@ export class NativeProviderRecovery {
       projection.push({
         ...details,
         ...(revalidation
-          ? this.tasks.projectPreparation(revalidation, taskRef, locations)
+          ? this.tasks.projectPreparation(task, revalidation, locations)
           : {}),
         operation_ref: operationRef,
         status,
@@ -1550,6 +1718,7 @@ export class NativeProviderRecovery {
       ? await this.saveTask(repair, stored, signal, check)
       : { session, expiresAt: Date.parse(snapshot.retentionExpiresAt) };
     this.dispatched = undefined;
+    this.dispatchedLocation = undefined;
     // Deliberate allowlist. Never pass through slots, caller history,
     // old proposal IDs, readback content or arbitrary tool result data.
     return {
