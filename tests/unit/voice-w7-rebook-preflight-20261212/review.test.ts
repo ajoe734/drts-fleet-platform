@@ -11,6 +11,9 @@ import {
   isOrderWithinVoiceScope,
   resolveOrderOwnershipRoleForPhone,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { VehicleEligibilityRepository } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
+import { bookingRequirementFailures } from "../../../apps/api/src/modules/vehicle-eligibility/booking-requirements";
 import { fixture } from "./fixture";
 
 type Harness = ReturnType<typeof fixture>;
@@ -1116,3 +1119,332 @@ it.each([
     expect(h.order.status).toBe("created");
   },
 );
+
+// Exercise ORDERCORE through the actual qualification/CAS boundary. Only
+// persistence, the transaction and post-commit projections are local doubles.
+function attachOrderWriter(h: Harness) {
+  const insertVoiceOrder = vi.fn(
+    async (_client: unknown, _order: OwnedOrderRecord) => 1,
+  );
+  const updateOrderWithCas = vi.fn(
+    async (_client: unknown, _order: OwnedOrderRecord) =>
+      h.order.aggregateVersion + 1,
+  );
+  const service: OwnedMobilityService = Object.assign(
+    Object.create(OwnedMobilityService.prototype),
+    {
+      ownedMobilityRepository: {
+        isEnabled: () => true,
+        withTransaction: async (
+          work: (client: unknown) => Promise<unknown>,
+          tx: unknown,
+        ) => work(tx),
+        findOrderForUpdate: async () => ({
+          order: h.order,
+          aggregateVersion: h.order.aggregateVersion,
+        }),
+        updateOrderWithCas,
+        insertVoiceOrder,
+      },
+      applyAuthoritativeOrder: () => undefined,
+      listComplianceGatesForOrder: () => [],
+      resolveDispatchQueueState: () => ({}),
+    },
+  );
+  Object.assign(h.ownedMobility, {
+    commitVoiceOrderMutation: service.commitVoiceOrderMutation.bind(service),
+    createVoiceOrder: service.createVoiceOrder.bind(service),
+  });
+  return { updateOrderWithCas, insertVoiceOrder };
+}
+
+async function ordinaryTaxi() {
+  const seed = fixture();
+  const { oldRef, newRef } = await seed.pair();
+  const created = await confirmPair(seed, oldRef, newRef);
+  const h = fixture();
+  Object.assign(h.order, created, {
+    orderId: "original",
+    cancellationFeeMinor: 75,
+    cancelableUntil: new Date(Date.now() + 600000).toISOString(),
+  });
+  return h;
+}
+
+describe("Codex review of 1a34d986c", () => {
+  describe.each(["edit", "cancel"])("ordinary %s", (action) => {
+    it.each([2, 4, 8])("checks %i bags without task_ref", async (count) => {
+      const h = await ordinaryTaxi();
+      const { updateOrderWithCas } = attachOrderWriter(h);
+      const edit = await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        changes: { luggage_count: count },
+      });
+      const target = action === "cancel" ? await h.cancellation() : edit;
+      if (target.data.proposal_ref) {
+        const ref = String(target.data.proposal_ref);
+        await h.arm(ref);
+        expect(
+          (await gatewayConfirm(h, ref, ["utt_call-session_2"])).data
+            .receipt_status,
+        ).toBe("succeeded");
+      }
+      if (count === 2) {
+        expect(edit.data.effect).toBe("change_booking");
+        if (action === "cancel") expect(h.order.status).toBe("cancelled");
+        else expect(updateOrderWithCas.mock.calls[0]?.[1].luggageCount).toBe(2);
+      } else {
+        expect
+          .soft(
+            updateOrderWithCas.mock.calls.map((call) => call[1].luggageCount),
+          )
+          .toEqual([]);
+        expect.soft(h.order.status).toBe("created");
+        expect.soft(target.data.proposal_ref).toBeUndefined();
+        expect(edit.data.requires_rebooking).toBe(true);
+      }
+    });
+  });
+
+  it("rechecks ordinary edit capacity after playback", async () => {
+    const h = await ordinaryTaxi();
+    const { updateOrderWithCas } = attachOrderWriter(h);
+    const edit = await h.run("prepare_booking_change", {
+      booking_ref: "original",
+      changes: { luggage_count: 3 },
+    });
+    const ref = String(edit.data.proposal_ref);
+    await h.arm(ref);
+    h.updateMatrix((item) => {
+      item.luggageCapacity = 2;
+    });
+    const answer = await gatewayConfirm(h, ref, ["utt_call-session_2"]);
+    expect.soft(updateOrderWithCas).not.toHaveBeenCalled();
+    expect(answer.error_code).toBe("CAPABILITY_UNAVAILABLE");
+  });
+
+  it.each([true, false])(
+    "preserves the passenger at insertVoiceOrder (with ID %s)",
+    async (identified) => {
+      const h = fixture();
+      if (identified)
+        Object.assign(h.order.passenger, {
+          passengerId: "passenger-p",
+          roles: ["passenger"],
+        });
+      const { insertVoiceOrder } = attachOrderWriter(h);
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      expect(
+        (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).data.status,
+      ).toBe("cancelled");
+      await h.arm(newRef);
+      const result = await gatewayConfirm(h, newRef, ["utt_call-session_3"]);
+      expect
+        .soft(insertVoiceOrder.mock.calls[0]?.[1].passenger)
+        .toEqual(h.order.passenger);
+      expect(result.data.receipt_status).toBe("succeeded");
+    },
+  );
+});
+
+async function persistedMatrix(h: Harness, bothRegistered: boolean) {
+  const records = h.vehicleEligibility
+    .listMatrix()
+    .filter((item) => item.supportedProducts.includes("taxi_realtime"));
+  const repository = new VehicleEligibilityRepository({
+    isEnabled: () => true,
+    query: async (_sql: string, params?: [string[]]) => ({
+      rows: params
+        ? [
+            {
+              configured: true,
+              records: structuredClone(
+                records.filter((item) => params[0].includes(item.licenseType)),
+              ),
+            },
+          ]
+        : records.map((record) => ({ record: structuredClone(record) })),
+    }),
+  } as never);
+  Object.assign(h.vehicleEligibility, {
+    repository,
+    regulatoryRegistryService: {
+      listVehicles: () =>
+        records
+          .filter((item) => bothRegistered || item.licenseType === "taxi")
+          .map((item) => ({
+            vehicleId: item.licenseType,
+            supportedServiceBuckets: ["standard_taxi"],
+          })),
+      getVehicleLicenseType: (id: string) => id,
+    },
+  });
+  await h.vehicleEligibility.onModuleInit();
+  return async () => {
+    records.find(
+      (item) => item.licenseType === "multi_purpose_taxi",
+    )!.luggageCapacity = 2;
+    expect(
+      (await repository.loadAll()).map((row) =>
+        bookingRequirementFailures(h.order.bookingRequirements!, row),
+      ),
+    ).toEqual([
+      ["BOOKING_LUGGAGE_CAPACITY_EXCEEDED"],
+      ["BOOKING_LUGGAGE_CAPACITY_EXCEEDED"],
+    ]);
+  };
+}
+
+describe("Codex review of 1a34d986c matrix and expiry", () => {
+  it.each(["preview", "cancel", "create", "both registered", "unchanged"])(
+    "uses the full stored matrix at %s",
+    async (stage) => {
+      const h = fixture();
+      h.setLuggage(3);
+      const reduce = await persistedMatrix(h, stage === "both registered");
+      const change = await h.change({ timing: { mode: "on_demand" } });
+      if (stage === "preview") await reduce();
+      const preview = await h.preview(change.data.task_ref, {
+        luggage_count: 3,
+      });
+      const cancel = await h.cancellation(change.data.task_ref);
+      if (cancel.data.proposal_ref) {
+        const ref = String(cancel.data.proposal_ref);
+        await h.arm(ref);
+        if (stage === "cancel" || stage === "both registered") await reduce();
+        const result = await gatewayConfirm(h, ref, ["utt_call-session_2"]);
+        if (result.data.status === "cancelled") {
+          const newRef = String(preview.data.proposal_ref);
+          await h.arm(newRef);
+          if (stage === "create") await reduce();
+          const created = await gatewayConfirm(h, newRef, [
+            "utt_call-session_3",
+          ]);
+          if (stage === "create")
+            expect
+              .soft(created.data)
+              .toMatchObject({
+                original_status: "cancelled",
+                receipt_status: "failed",
+                cancellation_operation_ref: cancel.data.operation_ref,
+                operation_ref: preview.data.operation_ref,
+              });
+          if (stage === "unchanged")
+            expect(created.data.receipt_status).toBe("succeeded");
+        }
+      }
+      if (stage === "preview")
+        expect.soft(preview.data.proposal_ref).toBeUndefined();
+      expect
+        .soft(h.order.status)
+        .toBe(
+          ["create", "unchanged"].includes(stage) ? "cancelled" : "created",
+        );
+      expect(h.create).toHaveBeenCalledTimes(stage === "unchanged" ? 1 : 0);
+    },
+  );
+
+  it.each([2, 3])(
+    "checks pickup revision with capacity %i",
+    async (capacity) => {
+      const h = fixture();
+      h.offerReservation();
+      h.setLuggage(3);
+      const items = h.vehicleEligibility.listMatrix();
+      const current = items.find(
+        (row) => row.licenseType === "multi_purpose_taxi",
+      )!;
+      items.push({
+        ...current,
+        capabilityId: "pickup-revision",
+        effectiveFrom: new Date(Date.now() + 3600000).toISOString(),
+        luggageCapacity: capacity,
+      });
+      h.vehicleEligibility.updateMatrix(
+        { items },
+        { actorId: "operator", actorType: "platform_admin", tenantId: null },
+      );
+      const task = (await h.change()).data.task_ref;
+      const preview = await h.preview(task, {
+        timing: {
+          mode: "scheduled",
+          pickup_at: h.order.reservationWindowStart,
+          time_zone: "Asia/Taipei",
+        },
+        product_preference: "taxi_reservation",
+        luggage_count: 3,
+      });
+      const removal = await h.cancellation(task);
+      if (removal.data.proposal_ref)
+        await confirmPair(
+          h,
+          String(removal.data.proposal_ref),
+          String(preview.data.proposal_ref),
+        );
+      expect
+        .soft(h.order.status)
+        .toBe(capacity === 3 ? "cancelled" : "created");
+      expect.soft(h.create).toHaveBeenCalledTimes(capacity === 3 ? 1 : 0);
+      expect(preview.outcome === "ok").toBe(capacity === 3);
+    },
+  );
+
+  it.each(["present", "answer"])(
+    "reconciles expiry after cancellation at %s",
+    async (stage) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const h = fixture();
+        const { oldRef, newRef } = await h.pair();
+        const cancel = h.proposals.get(oldRef)!.operationRef;
+        const create = h.proposals.get(newRef)!.operationRef;
+        await h.arm(oldRef);
+        expect(
+          (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).data.status,
+        ).toBe("cancelled");
+        if (stage === "answer") await h.arm(newRef);
+        vi.advanceTimersByTime(121000);
+        const expired =
+          stage === "answer"
+            ? await gatewayConfirm(h, newRef, ["utt_call-session_3"])
+            : await h.present(newRef);
+        expect(expired.error_code).toBe("PROPOSAL_EXPIRED");
+        const data = {
+          original_status: "cancelled",
+          cancellation_operation_ref: cancel,
+          operation_ref: create,
+          receipt_status: "rejected",
+          submitted: false,
+        };
+        expect.soft(expired.data).toMatchObject(data);
+        expect
+          .soft(expired.suggested_next_actions)
+          .toContain("request_handoff");
+        expect
+          .soft(
+            (await h.run("get_operation_status", { operation_ref: create }))
+              .data,
+          )
+          .toMatchObject({
+            ...data,
+            status: "rejected",
+            error_code: "PROPOSAL_EXPIRED",
+          });
+        expect(
+          (await h.run("get_operation_status", { operation_ref: cancel })).data
+            .status,
+        ).toBe("succeeded");
+        expect((await h.confirm(newRef, "yes-create")).outcome).toBe(
+          "rejected",
+        );
+        expect(h.create).not.toHaveBeenCalled();
+        expect(
+          h.events.filter((e) => e.eventType === "create_booking_expired"),
+        ).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});

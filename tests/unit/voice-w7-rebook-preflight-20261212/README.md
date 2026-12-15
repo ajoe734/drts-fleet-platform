@@ -192,3 +192,17 @@ unit=(timeout 120s pnpm exec vitest run --no-cache --maxWorkers=2)
 "${unit[@]}" "$u" tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts tests/unit/voice-w7-sip-replay-prep
 timeout 150s pnpm exec tsc --project "$u/tsconfig.json" --incremental false --noEmit
 ```
+
+## 2026-12-15 Codex 退修 1a34d986c · PR #3887
+
+Codex 審查 `1a34d986cd14f04be8a07c33290b2b7339d7c697`，代次 `84951815de404e2b8d5e16de3242c25b`。以下五種觸發與前次退修不同。對照 VA-B11、對話及工具契約 §§2–4、5.2、6.1–6.3。機器證據在 `/home/lupin/workspace/drts-fleet-platform/.local/voice-w7-rebook-preflight-20261212/review-1a34d986c/20261215T070731Z/`。由 `dispatch.json`、`commands.txt`、`results.txt` 及同名 log 查狀態、命令和退出碼。共用 pnpm 連結失效，僅在本工作樹重接既有快取。
+
+在退修版只加測試與 fixture，Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。執行 `timeout 120s pnpm exec vitest run --no-cache --maxWorkers=2 tests/unit/voice-w7-rebook-preflight-20261212/review.test.ts --reporter=verbose`，`old.log` 退出 1，原 82 過、新 6 過 12 敗，無跳過。包含審查列的 11 敗及額外普通改單播放後降容。沿用授權資料、語音、派送、交易與 DB 回應替身。新測試走正式 gateway、車型 repository、資格、訂單映射和 CAS，資料庫寫入與提交後投影由替身接收。
+
+| 觸發 | 實際重現與修正邊界 |
+| --- | --- |
+| 普通單沒帶 task_ref | 2 件可正常改單及取消。4、8 件進入 `commitVoiceOrderMutation → updateOrderWithCas`，另一條路只聽取消費便取消。3 件在覆誦後降容仍送寫入。準備與執行須看合併需求。 |
+| 只在冊 taxi | `prepareVehicleCapabilities` 未重讀 multi_purpose_taxi。預查前、取消及重訂播放後把 3 件降為 2，三案都取消且建單。兩型在冊及無降容對照通過。 |
+| 預約新版 | `hasReplacementCapacity` 漏查接送時已生效的同牌照新版，容量 2 仍建 3 件，容量 3 對照通過。 |
+| 乘客歸屬 | `createVoiceOrder → applyVoiceBookingQualification → insertVoiceOrder` 遺失原單 ID 與 passenger 角色。無 ID 對照通過。只有姓名電話的嚴格 contact 契約沒有 ID，不能用模型欄位搬運角色。 |
+| 取消成功後過期 | 重訂呈現前或回答前推進 121 秒皆只有 `PROPOSAL_EXPIRED`，查詢仍 drafting 且無事件。需要可查的未提交結果，保留回滾可重試。 |

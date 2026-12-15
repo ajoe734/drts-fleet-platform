@@ -401,6 +401,11 @@ export function fixture({ withMatrix = true } = {}) {
   );
   const create = vi.fn(async (created: OwnedOrderRecord) => created);
   const caller = { phone: "0900000000" };
+  const ownedMobility = {
+    getOrderForRead: async (id: string) => ({ ...order, orderId: id }),
+    cancelOwnedOrder: cancel,
+    createVoiceOrder: create,
+  };
   const ports = new VoiceDomainToolPorts(
     {} as never,
     undefined,
@@ -417,11 +422,7 @@ export function fixture({ withMatrix = true } = {}) {
     undefined,
     undefined,
     {
-      ownedMobility: {
-        getOrderForRead: async (id: string) => ({ ...order, orderId: id }),
-        cancelOwnedOrder: cancel,
-        createVoiceOrder: create,
-      },
+      ownedMobility,
       ...(withMatrix ? { vehicleEligibility } : {}),
     } as never,
   );
@@ -545,6 +546,7 @@ export function fixture({ withMatrix = true } = {}) {
     speech,
     access,
     ports,
+    ownedMobility,
     change,
     preview,
     cancellation,
