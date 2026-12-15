@@ -98,7 +98,14 @@ const CASE_MAP = caseMap([
   caseMapEntry("VA-S03", "VA-S"),
 ]);
 
-function buildScope({ candidateSha, profile, evidenceClass }) {
+// `scopeSeed` lets a test pin two *different* `scopeSha256` values under the
+// exact same `candidateSha`/`profile`/`evidenceClass` -- simulating two
+// distinct data/config pinned scopes (e.g. two separate retest runs), which
+// otherwise this helper always collapses to the one deterministic scope. It
+// only salts the data/config hash inputs, never any field another fixture
+// (e.g. `livePassRecord`'s `db.namespaceHash`) cross-checks against, so the
+// rest of the bundle contract stays unaffected.
+function buildScope({ candidateSha, profile, evidenceClass, scopeSeed = "" }) {
   const provider =
     evidenceClass === DETERMINISTIC ? "deterministic" : "openai_realtime";
   return {
@@ -111,8 +118,8 @@ function buildScope({ candidateSha, profile, evidenceClass }) {
     schemaVersion: "1",
     migrationSha256: hash(`${candidateSha}-${profile}-migration`),
     fixtureSha256,
-    dataSha256: hash(`${candidateSha}-${profile}-data`),
-    configSha256: hash(`${candidateSha}-${profile}-config`),
+    dataSha256: hash(`${candidateSha}-${profile}-data${scopeSeed}`),
+    configSha256: hash(`${candidateSha}-${profile}-config${scopeSeed}`),
     corpusSha256: hash(`${candidateSha}-${profile}-corpus`),
     promptSha256: hash(`${candidateSha}-${profile}-prompt`),
     toolSchemaSha256: hash(`${candidateSha}-${profile}-tools`),
@@ -527,8 +534,9 @@ function attempt({
   record,
   remediation,
   retestOf,
+  scopeSeed,
 }) {
-  const scope = buildScope({ candidateSha, profile, evidenceClass });
+  const scope = buildScope({ candidateSha, profile, evidenceClass, scopeSeed });
   const { bundle, pins } = buildBundle({ scope, caseId, runKey, record });
   return {
     candidateSha,
@@ -1960,6 +1968,180 @@ test("a later live pass with its own verified artifacts, under the same profile,
   assert.deepEqual(reconciled.attempts[0].gaps, []);
 });
 
+test("a verified tagged retest pass is never enough on its own once a later, untagged live pass for the exact same candidate SHA/profile/case supersedes it without its own verified artifacts, for a D2-obligated case", async () => {
+  const d2CaseMap = caseMap([
+    {
+      case_id: "VA-L03",
+      group: "VA-L",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+      ],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const failing = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-tagged-then-unverified-overall-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-tagged-then-unverified-overall-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-016",
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  // The explicitly tagged retest genuinely passes with real verified
+  // artifact bytes -- this is the strongest evidence the fix was retested at
+  // all.
+  const taggedVerifiedRetest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-tagged-then-unverified-overall-tagged-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-tagged-then-unverified-overall-tagged-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-016" },
+  });
+  taggedVerifiedRetest.artifactVerification =
+    await genuineArtifactVerificationFor(taggedVerifiedRetest);
+  // But a *later* attempt, same candidate SHA/profile/case, never tagged as
+  // a retest of anything, is what is actually governing right now -- and it
+  // never submitted its own `artifactVerification`. Checking only the
+  // tagged retest's verified bytes (as an earlier version of
+  // `remediationFulfilled` did) would let this later, unverified-bytes pass
+  // stand in as "the" current, accepted result on the strength of an
+  // artifact verification that was never run against it.
+  const laterUnverifiedUntaggedPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-tagged-then-unverified-overall-untagged-pass",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-tagged-then-unverified-overall-untagged-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  const result = reconcileMilestoneEvidenceForTesting(d2CaseMap, [
+    failing,
+    taggedVerifiedRetest,
+    laterUnverifiedUntaggedPass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(reconciled.attempts[1].artifactsVerified, true);
+  assert.equal(reconciled.attempts[2].formalStatus, "passed");
+  assert.equal(reconciled.attempts[2].artifactsVerified, false);
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "a later, untagged pass without its own verified artifacts must not let an earlier tagged retest's verification vouch for the case's current state",
+  );
+  const liveScope = reconciled.byScope.find(
+    (scope) => scope.candidateSha === CANDIDATE_B,
+  );
+  assert.ok(liveScope.gaps.includes("missing_verified_artifacts"));
+});
+
+test("a verified tagged retest pass followed by a later, untagged live pass that is itself also genuinely verified clears a prior failure's pending remediation verification for a D2-obligated case", async () => {
+  const d2CaseMap = caseMap([
+    {
+      case_id: "VA-L03",
+      group: "VA-L",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+      ],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const failing = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-tagged-then-verified-overall-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-tagged-then-verified-overall-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-017",
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  const taggedVerifiedRetest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-tagged-then-verified-overall-tagged-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-tagged-then-verified-overall-tagged-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-017" },
+  });
+  taggedVerifiedRetest.artifactVerification =
+    await genuineArtifactVerificationFor(taggedVerifiedRetest);
+  // The later, untagged pass that actually governs the case's current state
+  // is, this time, genuinely verified in its own right -- so there is no
+  // longer any unverified-bytes attempt anywhere in the case's current
+  // state, and the remediation is credibly fulfilled.
+  const laterVerifiedUntaggedPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-tagged-then-verified-overall-untagged-pass",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-tagged-then-verified-overall-untagged-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  laterVerifiedUntaggedPass.artifactVerification =
+    await genuineArtifactVerificationFor(laterVerifiedUntaggedPass);
+  const result = reconcileMilestoneEvidenceForTesting(d2CaseMap, [
+    failing,
+    taggedVerifiedRetest,
+    laterVerifiedUntaggedPass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(reconciled.attempts[2].formalStatus, "passed");
+  assert.equal(reconciled.attempts[2].artifactsVerified, true);
+  assert.deepEqual(reconciled.attempts[0].gaps, []);
+});
+
 test("rejects a same-candidate-SHA rerun, even under the correct profile and fix-task tag, as evidence a failure was fixed", () => {
   const d1OnlyCaseMap = caseMap([
     {
@@ -2559,6 +2741,172 @@ test("a multi-case retestScope with every named case initially retested and pass
     reconciledA03.attempts[0].gaps.includes("pending_remediation_verification"),
     "VA-A04's later regression under the claimed retest SHA must prevent VA-A03's original failure from clearing, even though VA-A04 had passed once",
   );
+});
+
+test("a multi-case retestScope is not cleared when each named case only passed under a different pinned scope; no single pinned scope retested the full affected range", async () => {
+  const originalFailure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-cross-scope-splinter-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-cross-scope-splinter-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-018",
+        retestScope: ["VA-L03", "VA-B04"],
+      },
+    },
+  });
+  // VA-L03 is retested, passes, and is genuinely verified -- but under its
+  // own pinned data/config scope ("scope-x").
+  const l03RetestScopeX = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-cross-scope-splinter-retest-x",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-cross-scope-splinter-retest-x",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-018" },
+    scopeSeed: "-scope-x",
+  });
+  l03RetestScopeX.artifactVerification =
+    await genuineArtifactVerificationFor(l03RetestScopeX);
+  // VA-B04 is also retested, passes, and is genuinely verified -- but under
+  // a *different* pinned scope ("scope-y"), never the same pinned scope
+  // VA-L03 was retested under. Read case by case, both named cases in the
+  // claim's `retestScope` show a passing, verified retest under the exact
+  // claimed candidate SHA/profile/fix task -- but neither pinned scope on
+  // its own actually retested the full affected range together, which UAT
+  // §7 requires.
+  const b04RetestScopeY = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-B04",
+    runKey: "va-b04-cross-scope-splinter-retest-y",
+    attemptedAt: "2026-12-14T02:05:00.000Z",
+    record: livePassRecord({
+      runKey: "va-b04-cross-scope-splinter-retest-y",
+      caseId: "VA-B04",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-018" },
+    scopeSeed: "-scope-y",
+  });
+  b04RetestScopeY.artifactVerification =
+    await genuineArtifactVerificationFor(b04RetestScopeY);
+  const result = reconcileMilestoneEvidenceForTesting(CASE_MAP, [
+    originalFailure,
+    l03RetestScopeX,
+    b04RetestScopeY,
+  ]);
+  const reconciledL03 = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.ok(
+    reconciledL03.attempts[0].gaps.includes("pending_remediation_verification"),
+    "two cases each passing under a different pinned scope must never be read as one scope having retested the full retestScope",
+  );
+  const scopeXReport = result.scopeReports.find(
+    (report) =>
+      report.candidateSha === CANDIDATE_B &&
+      report.scopeSha256 === l03RetestScopeX.pins.scopeSha256,
+  );
+  const scopeYReport = result.scopeReports.find(
+    (report) =>
+      report.candidateSha === CANDIDATE_B &&
+      report.scopeSha256 === b04RetestScopeY.pins.scopeSha256,
+  );
+  assert.equal(scopeXReport.counts.passed, 1);
+  assert.equal(scopeXReport.counts.not_run, 2);
+  assert.equal(scopeYReport.counts.passed, 1);
+  assert.equal(scopeYReport.counts.not_run, 2);
+});
+
+test("a multi-case retestScope is cleared once every named case passes, genuinely verified, under the exact same pinned scope", async () => {
+  const originalFailure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-same-scope-retest-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-same-scope-retest-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-019",
+        retestScope: ["VA-L03", "VA-B04"],
+      },
+    },
+  });
+  // Both named cases are retested, genuinely verified, and pass under the
+  // exact same pinned scope ("scope-shared") -- this is the one-scope,
+  // full-retestScope retest UAT §7 actually requires.
+  const l03RetestShared = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-same-scope-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-same-scope-retest-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-019" },
+    scopeSeed: "-scope-shared",
+  });
+  l03RetestShared.artifactVerification =
+    await genuineArtifactVerificationFor(l03RetestShared);
+  const b04RetestShared = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-B04",
+    runKey: "va-b04-same-scope-retest-pass",
+    attemptedAt: "2026-12-14T02:05:00.000Z",
+    record: livePassRecord({
+      runKey: "va-b04-same-scope-retest-pass",
+      caseId: "VA-B04",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-019" },
+    scopeSeed: "-scope-shared",
+  });
+  b04RetestShared.artifactVerification =
+    await genuineArtifactVerificationFor(b04RetestShared);
+  assert.equal(
+    l03RetestShared.pins.scopeSha256,
+    b04RetestShared.pins.scopeSha256,
+    "both retests must genuinely share the same pinned scope for this to be the positive case",
+  );
+  const result = reconcileMilestoneEvidenceForTesting(CASE_MAP, [
+    originalFailure,
+    l03RetestShared,
+    b04RetestShared,
+  ]);
+  const reconciledL03 = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.deepEqual(reconciledL03.attempts[0].gaps, []);
 });
 
 // The retest-group view (`buildRetestIndex`'s `byCase`) only ever looks at

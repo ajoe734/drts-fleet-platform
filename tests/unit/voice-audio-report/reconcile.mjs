@@ -546,8 +546,8 @@ function recordAttempt(attempt, path, state) {
   }
 }
 
-function retestGroupKey(candidateSha, profile, fixTaskId) {
-  return JSON.stringify([candidateSha, profile, fixTaskId]);
+function retestGroupKey(candidateSha, profile, fixTaskId, scopeSha256) {
+  return JSON.stringify([candidateSha, profile, fixTaskId, scopeSha256]);
 }
 
 function latestEntryKey(candidateSha, profile, caseId) {
@@ -578,25 +578,39 @@ function buildLatestEntryIndex(state) {
   return latest;
 }
 
-// Identifies every candidate SHA + profile + fix-task identity a later
-// attempt has ever declared itself a retest of (via the explicit `retestOf`
-// tag), across *all* cases -- grouping is global because a remediation's own
-// `retestScope` can name multiple cases, and whether that claim is fulfilled
-// can only be answered by looking at every named case's history at once, not
-// any single case's history in isolation.
+// Identifies every candidate SHA + profile + fix-task + pinned-scope
+// identity a later attempt has ever declared itself a retest of (via the
+// explicit `retestOf` tag), across *all* cases -- grouping is global because
+// a remediation's own `retestScope` can name multiple cases, and whether
+// that claim is fulfilled can only be answered by looking at every named
+// case's history at once, not any single case's history in isolation.
+//
+// The group identity includes `scopeSha256`, not just candidate SHA +
+// profile + fix task: UAT §7 requires one remediation's full `retestScope`
+// to pass together under a single pinned data/config/scope, never by
+// patchworking each named case's own pass from a *different* pinned scope
+// under the same SHA/profile. Without this, two cases named in the same
+// `retestScope` could each independently pick up a tagged pass recorded
+// against a different `scopeSha256` -- neither pinned scope actually
+// retesting the full affected range -- and still appear, when read case by
+// case, as if the whole `retestScope` had passed together. Keying groups by
+// `scopeSha256` as well means `remediationFulfilled` below can only credit a
+// `retestScope` as fulfilled when every one of its cases passed inside the
+// *same* group, i.e. the same single pinned scope.
 //
 // For each such group, `byCase` records -- for every case that has at least
 // one attempt explicitly tagged `retestOf` this exact `fixTaskId` under that
-// exact candidate SHA + profile (never a case whose only attempt under that
-// SHA/profile is untagged or tagged with a *different* fix task, however
-// unrelated-but-passing it may be) -- the single *latest* (by `attemptedAt`)
-// such attempt. This is deliberately not "the first passing attempt": a
-// candidate SHA's own later, still-correctly-tagged attempt for the same
-// case/profile/fix-task can regress from a pass to a fail/blocked/not_run,
-// and an earlier pass that the SHA's own subsequent attempt superseded must
-// never be read back out as if it were still that SHA's current, governing
-// result for the case. `remediationFulfilled` below only credits a group's
-// case as retested when this latest entry itself is a formal `passed`.
+// exact candidate SHA + profile + pinned scope (never a case whose only
+// attempt under that SHA/profile/scope is untagged or tagged with a
+// *different* fix task, however unrelated-but-passing it may be) -- the
+// single *latest* (by `attemptedAt`) such attempt. This is deliberately not
+// "the first passing attempt": a candidate SHA's own later, still-correctly-
+// tagged attempt for the same case/profile/scope/fix-task can regress from a
+// pass to a fail/blocked/not_run, and an earlier pass that the SHA's own
+// subsequent attempt superseded must never be read back out as if it were
+// still that SHA's current, governing result for the case. `remediationFulfilled`
+// below only credits a group's case as retested when this latest entry
+// itself is a formal `passed`.
 function buildRetestIndex(state) {
   const groups = new Map();
   for (const [, history] of state.caseHistories) {
@@ -606,12 +620,14 @@ function buildRetestIndex(state) {
         entry.candidateSha,
         entry.profile,
         entry.retestOfFixTaskId,
+        entry.scopeSha256,
       );
       if (!groups.has(key)) {
         groups.set(key, {
           candidateSha: entry.candidateSha,
           profile: entry.profile,
           fixTaskId: entry.retestOfFixTaskId,
+          scopeSha256: entry.scopeSha256,
         });
       }
     }
@@ -624,7 +640,8 @@ function buildRetestIndex(state) {
         if (
           entry.candidateSha !== group.candidateSha ||
           entry.profile !== group.profile ||
-          entry.retestOfFixTaskId !== group.fixTaskId
+          entry.retestOfFixTaskId !== group.fixTaskId ||
+          entry.scopeSha256 !== group.scopeSha256
         ) {
           continue;
         }
@@ -681,6 +698,19 @@ function buildRetestIndex(state) {
 // latest is evidence the case has not since regressed under an attempt that
 // never bothered to (or could not truthfully) re-claim the same tag. Neither
 // view alone is trusted in isolation.
+//
+// For a case that owes this report a D2 run, `formalStatus === "passed"`
+// alone -- on either view -- is a structural fact about `evidenceLabel`,
+// never proof the pass's artifact bytes were actually verified. The tagged
+// `retestEntry` and the untagged `overallLatest` can be two different
+// attempts (the tagged retest pass superseded by a later, untagged LIVE
+// pass that never submitted `artifactVerification`), so checking only
+// `retestEntry.artifactsVerified` would let that later, unverified-bytes
+// attempt stand in as "the" current result while only the earlier, already-
+// verified one is actually inspected. Both the explicitly tagged evidence
+// and whatever attempt is genuinely governing right now must each carry
+// their own verified artifact bytes; checking just one can never vouch for
+// the other.
 function remediationFulfilled(entry, retestGroups, state) {
   if (!entry.remediation) return false;
   const { fixTaskId, retestScope } = entry.remediation;
@@ -707,7 +737,8 @@ function remediationFulfilled(entry, retestGroups, state) {
         const scopedCaseEntry = state.caseEntries.get(scopedCaseId);
         return (
           !caseRequiresD2Report(scopedCaseEntry) ||
-          retestEntry.artifactsVerified === true
+          (retestEntry.artifactsVerified === true &&
+            overallLatest.artifactsVerified === true)
         );
       }),
   );
