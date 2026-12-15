@@ -1977,9 +1977,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           (enteringWait &&
             (!details.payload.waitingHandoffRef ||
               (restored && task?.activeProposalRef !== previousRef))) ||
-          !["prepared", "presenting", "awaiting_confirmation"].includes(
-            prior.status,
-          ) ||
+          (prior.status === "invalidated"
+            ? enteringWait ||
+              !(await this.hasCallbackCorrection(tx, live, prior))
+            : !["prepared", "presenting", "awaiting_confirmation"].includes(
+                prior.status,
+              )) ||
           !(Date.parse(prior.expiresAt) > Date.now()) ||
           prior.confirmationPurpose !== details.confirmationPurpose ||
           prior.identityGrantRef !== details.identityGrantRef ||
@@ -2025,6 +2028,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   ) {
     const { rows } = await tx.query<{
       proposal_ref: string;
+      proposal_version: number;
+      status: string;
       handoff_id: string;
       call_id: string;
       resource_scope_id: string;
@@ -2034,21 +2039,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       media_ack_at: Date | null;
       replaced_by_callback_id: string | null;
     }>(
-      `SELECT p.proposal_ref, h.handoff_id, h.call_id, h.resource_scope_id,
+      `SELECT p.proposal_ref, p.proposal_version, p.status,
+              h.handoff_id, h.call_id, h.resource_scope_id,
               h.queue_status, h.handoff_status, h.cancelled_at, h.media_ack_at,
               h.replaced_by_callback_id
          FROM voice.proposal p
          JOIN voice.handoff h ON h.voice_session_id = p.voice_session_id
            AND h.state IN ('queued', 'claimed', 'active')
         WHERE p.voice_session_id = $1 AND p.intent_id = $2 AND p.operation_ref = $3
-          AND p.status <> 'invalidated'
-        LIMIT 2 FOR SHARE OF h SKIP LOCKED`,
+        ORDER BY p.proposal_version DESC
+        FOR SHARE OF h SKIP LOCKED`,
       [session.voiceSessionId, intent.intentId, intent.operationRef],
     );
-    const [row] = rows;
+    // A correction invalidates the latest version. Never fall back to
+    // an older one, or pick a winner among duplicate live proposals.
+    const [row, ...older] = rows;
     if (
-      rows.length !== 1 ||
       !row ||
+      older.some(
+        (p) =>
+          p.proposal_version >= row.proposal_version ||
+          p.status !== "invalidated",
+      ) ||
       row.handoff_id !== handoffRef ||
       row.call_id !== session.callId ||
       row.resource_scope_id !== session.resourceScopeId ||
@@ -2060,6 +2072,46 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     )
       return;
     return row.proposal_ref;
+  }
+
+  // VoiceConfirmationService records the decision on the original slot.
+  // The decision only permits another preview, never confirmation or reuse.
+  private async hasCallbackCorrection(
+    tx: VoiceQueryExecutor,
+    session: VoiceSessionRecord,
+    proposal: VoiceProposalRecord,
+  ) {
+    const {
+      rows: [slot],
+    } = await tx.query<{
+      voice_session_id: string;
+      intent_id: string;
+      action: string;
+      confirmation_purpose: string;
+      snapshot_hash: string;
+      lease_epoch: number;
+      expires_at: Date;
+      decision: string | null;
+      state: string;
+    }>(
+      `SELECT voice_session_id, intent_id, action, confirmation_purpose,
+              snapshot_hash, lease_epoch, expires_at, decision, state
+         FROM voice.confirmation
+        WHERE proposal_id = $1 AND voice_session_id = $2 AND intent_id = $3
+        ORDER BY created_at DESC LIMIT 1`,
+      [proposal.proposalId, session.voiceSessionId, proposal.intentId],
+    );
+    return (
+      slot?.state === "invalidated" &&
+      slot.decision === "correct" &&
+      slot.voice_session_id === session.voiceSessionId &&
+      slot.intent_id === proposal.intentId &&
+      slot.action === proposal.effect &&
+      slot.confirmation_purpose === proposal.confirmationPurpose &&
+      slot.snapshot_hash === proposal.payloadHash &&
+      slot.lease_epoch === session.leaseEpoch &&
+      new Date(slot.expires_at).getTime() > Date.now()
+    );
   }
 
   private async handlePrepareBooking(
