@@ -49,6 +49,22 @@ function fn(value, path) {
   check(typeof value === "function", path, "expected_function");
 }
 
+// Every caught-error-to-string conversion in this module goes through this
+// one function — see the round-8 F2/F4 fix. A bare `String(error)` throws
+// for a value with no usable `Symbol.toPrimitive`/`toString` at all (e.g.
+// `Object.create(null)`, which a driver's `probePreStart` is free to reject
+// with), and a throw from *this* formatting step, inside an already-caught
+// -error branch that exists solely to report a bounded failure, must never
+// itself escape uncaught and leave `entry.spawnOutcome` pending forever.
+function describeError(error) {
+  if (error instanceof Error) return error.message;
+  try {
+    return String(error);
+  } catch {
+    return "non_stringifiable_error";
+  }
+}
+
 // This module never judges build evidence itself — checkBuild (reused below)
 // is the sole authority, including on a missing or malformed value. Accept
 // whatever the caller sent through unexamined; shape, pin and version
@@ -118,6 +134,54 @@ function claimedProcessIdentity(child) {
   }
 }
 
+// The sole, one-shot judgment of whether a handle `driver.spawn()` just
+// returned belongs to a different execution than this round's own — see the
+// round-8 F1 fix. Every prior round's fix tried to detect this *after the
+// fact*, by re-reading `probePreStart`'s own evidence once it disagreed with
+// this round's `runNamespaceHash` — but that evidence is this module's
+// judgment of whether the process it already owns is *healthy*, not a
+// second opinion on who owns it, and a driver's readiness probe can be
+// slow, wrong, or racing a cancel/deadline/exit for reasons that have
+// nothing to do with which execution actually spawned the handle. Checked
+// here, exactly once, synchronously, immediately on `driver.spawn()`'s own
+// return — before `claimedProcessIdentity`, before any listener is
+// attached, before `probePreStart` is ever called even a single time — so
+// no later timing, cancellation, exit, or probe-evidence race can ever
+// cause a signal to reach a handle this check has already rejected.
+//
+// A handle makes no claim either way by simply not exposing `environment`/
+// `runNamespaceHash` own-properties at all (every ordinary test double in
+// this file, and any real driver that does not choose to self-report these
+// — see runtime.md); in that case this function returns `false` and
+// ownership is judged solely by the existing pid/object-identity checks
+// below, exactly as before. A handle that *does* expose either field is
+// held to the same authorized target this round's own `isolation` claim
+// already declared (`isolationShape`, above): a mismatch — or a throw while
+// reading either field, which is exactly as unverifiable as a mismatch — is
+// "unclear or foreign ownership", rejected the same zero-signal way as a
+// proven-foreign handle. See `isolation`'s own `environment`/
+// `runNamespaceHash` fields this mirrors.
+function foreignAtSpawn(child, isolation) {
+  if (child === null || typeof child !== "object") return false;
+  try {
+    if (
+      Object.hasOwn(child, "environment") &&
+      child.environment !== isolation.environment
+    ) {
+      return true;
+    }
+    if (
+      Object.hasOwn(child, "runNamespaceHash") &&
+      child.runNamespaceHash !== isolation.runNamespaceHash
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 // One namespace hash is a single-use identity for exactly one controlled
 // process, for the lifetime of this module instance (i.e. this test/worker
 // process). It is never recycled across rounds and never read back by
@@ -129,9 +193,7 @@ const registry = new Map();
 // `driver.spawn()` (by JS object identity), across every namespace this
 // module instance has ever registered. A `WeakSet`, not a `Set` — see the
 // round-7 F1 resource fix: only `has`/`add`/`delete` are ever used here
-// (never iterated), and a quarantined handle (see `quarantineHandle`) is
-// never removed from this collection at all, by design, for as long as
-// this module instance runs. A strong-reference `Set` would keep every
+// (never iterated). A strong-reference `Set` would keep every
 // such handle (and anything it closes over) reachable forever purely
 // because of this membership check; a `WeakSet` still rejects the exact
 // same object if a driver ever hands it back again (that can only happen
@@ -350,7 +412,7 @@ function attachExitTracking(entry, child) {
   const onError = (error) => {
     if (!entry.terminalInfo) {
       const info = {
-        error: error instanceof Error ? error.message : String(error),
+        error: describeError(error),
       };
       entry.terminalInfo = info;
       flushWaiters(entry.terminalWaiters, info);
@@ -551,14 +613,22 @@ async function pollForObserved(
 // virtual time earlier without ever racing this real timer at all.
 async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   const { now } = entry;
-  const startedAtMs = now();
-  const deadlineAtMs = startedAtMs + timeoutMs;
   // A real, driver-independent deadline this module reads directly — never
   // through `entry.now` — so a poll loop that is spinning through many
   // iterations purely in microtask-land (see the round-5 F3 deadline fix)
   // is still bounded even while the macrotask-phase `backstop` timer below
-  // is starved of any chance to actually fire its callback.
+  // is starved of any chance to actually fire its callback. Read *before*
+  // the very first call to the injected `now()` just below — see the
+  // round-8 F3 fix: `now()` is itself an external, untrusted call that can
+  // take an arbitrary amount of genuine wall-clock time to simply return
+  // (e.g. a synchronous busy-wait simulating slow evidence capture); pinning
+  // this deadline only after that call returns would silently extend this
+  // round's own real-time budget by however long that first call happened
+  // to take, exactly the "treat an external callback's own latency as part
+  // of the deadline" gap this fix closes.
   const realDeadlineAtMs = Date.now() + timeoutMs;
+  const startedAtMs = now();
+  const deadlineAtMs = startedAtMs + timeoutMs;
   const abort = { fired: false, signal: null };
   let resolveAbortSignal;
   abort.signal = new Promise((resolve) => {
@@ -636,25 +706,55 @@ function safeKill(child, signal) {
 // `backstop` covering the whole function at `stopTimeoutMs` — so a hung or
 // broken driver clock can never make this round's own cleanup hang, and an
 // exit confirmed early never leaves a dangling timer resource behind.
+//
+// `realDeadlineAtMs` is read *before* `safeKill`'s very first call — see the
+// round-8 F3 fix. `child.kill()` is an external, untrusted call this
+// function cannot bound from the outside; one that itself blocks
+// synchronously for longer than `stopTimeoutMs` before ever returning must
+// not let that already-elapsed time go unaccounted for simply because every
+// wait below would otherwise start counting a fresh `graceMs`/remaining-ms
+// duration only once this function resumes from that call. Both the grace
+// and kill waits below are sized against *remaining* time to this one fixed
+// deadline, not fresh fixed durations, and a confirmed exit observed only
+// after that deadline has already passed is never read back as success —
+// it still stops the process from being re-signalled or left unmanaged, but
+// is reported `confirmed: false`, exactly like a real timeout. See
+// runtime.md's own "If the process does not confirm its exit within this
+// round's `stopTimeoutMs`... never a false `cancelled`/`stopped`" invariant.
 async function terminate(entry) {
   if (entry.exitInfo) return { confirmed: true, exitInfo: entry.exitInfo };
   const child = entry.process;
   const exited = waitForExit(entry);
   const stopTimeoutMs = entry.stopTimeoutMs;
   const graceMs = Math.min(entry.stopGraceMs, stopTimeoutMs);
+  const realDeadlineAtMs = Date.now() + stopTimeoutMs;
 
   let backstopTimer;
   const backstop = new Promise((resolve) => {
     backstopTimer = setTimeout(
       () => resolve({ settled: false }),
-      stopTimeoutMs + BACKSTOP_HEADROOM_MS,
+      Math.max(realDeadlineAtMs - Date.now(), 0) + BACKSTOP_HEADROOM_MS,
     );
   });
+
+  // A confirmed-but-late exit is reported as a timeout, never backfilled
+  // into success (`confirmed: false`) — but `exitInfo` travels with it
+  // regardless: the process genuinely *is* gone, this module knows it, and
+  // `release()` below still treats that knowledge as grounds to finish its
+  // own cleanup (detach tracking, drop `entry.process`) immediately, rather
+  // than flagging it `lateCleanupPending` for an `onExit` that already fired
+  // and will never fire again. See the round-8 F3 fix.
+  const withinDeadline = (result) =>
+    Date.now() <= realDeadlineAtMs
+      ? result
+      : { confirmed: false, exitInfo: result.exitInfo };
 
   try {
     safeKill(child, "SIGTERM");
 
-    const graceDelay = delay(graceMs);
+    const graceDelay = delay(
+      Math.min(graceMs, Math.max(realDeadlineAtMs - Date.now(), 0)),
+    );
     const afterTerm = await Promise.race([
       exited.then((exitInfo) => ({ settled: true, exitInfo })),
       graceDelay.then(() => ({ settled: false })),
@@ -662,13 +762,15 @@ async function terminate(entry) {
     ]);
     graceDelay.cancel();
     if (afterTerm.settled) {
-      return { confirmed: true, exitInfo: afterTerm.exitInfo };
+      return withinDeadline({
+        confirmed: true,
+        exitInfo: afterTerm.exitInfo,
+      });
     }
 
     if (!entry.exitInfo) safeKill(child, "SIGKILL");
 
-    const remainingMs = Math.max(stopTimeoutMs - graceMs, 0);
-    const killDelay = delay(remainingMs);
+    const killDelay = delay(Math.max(realDeadlineAtMs - Date.now(), 0));
     const afterKill = await Promise.race([
       exited.then((exitInfo) => ({ settled: true, exitInfo })),
       killDelay.then(() => ({ settled: false })),
@@ -676,34 +778,11 @@ async function terminate(entry) {
     ]);
     killDelay.cancel();
     return afterKill.settled
-      ? { confirmed: true, exitInfo: afterKill.exitInfo }
+      ? withinDeadline({ confirmed: true, exitInfo: afterKill.exitInfo })
       : { confirmed: false };
   } finally {
     clearTimeout(backstopTimer);
   }
-}
-
-// Marks this entry's handle as proven to belong to another execution (see
-// the round-7 F1 fix below) and immediately frees every reference this
-// module itself holds to it — *without* ever sending it a signal. Unlike a
-// confirmed `terminate()`, this never calls `releaseClaimedIdentity`: the
-// pid/object claim stays permanently blocked (exactly like a confirmed
-// reused handle), since this module can never prove the claim is safe to
-// release for reuse. Detaching tracking and dropping `entry.process`/
-// `entry.spawnOutcome` here (rather than leaving them set, as the pre-fix
-// code did) is what stops the registry's own forever-retained entry from
-// keeping this handle (and its listeners) reachable for this module
-// instance's entire remaining lifetime. `guardAgainstUnlistenedError` is
-// attached in its place so a later unsolicited "error" from a handle this
-// module is still not touching can never crash the process.
-function quarantineHandle(entry) {
-  entry.quarantined = true;
-  const child = entry.process;
-  entry.detachExitTracking?.();
-  entry.detachExitTracking = null;
-  entry.process = null;
-  entry.spawnOutcome = null;
-  if (child) guardAgainstUnlistenedError(child);
 }
 
 // Releases the one process resource this entry owns. The result promise
@@ -754,43 +833,26 @@ function release(entry) {
         resolveRelease({ confirmed: true });
         return;
       }
-      // This exact entry may have been quarantined (see `quarantineHandle`
-      // and the round-7 F1 fix) by the time this continuation resumes —
-      // including by a call reentrant with (and racing) this very one, e.g.
-      // a caller-supplied `now()`/evidence getter that synchronously called
-      // `cancelRuntime`/`stopRuntime` for this same namespace. Checking the
-      // flag here, immediately before ever calling `terminate()`, is what
-      // stops that already-in-flight `release()` from signalling a handle
-      // this module has since proven was never its own to touch — setting
-      // `entry.quarantined` is always synchronous and always happens before
-      // this function's own next `await`, so it is guaranteed to be visible
-      // here if it was ever going to happen at all for this attempt.
-      if (entry.quarantined) {
-        // Never read `entry.process` here to find the handle to guard — a
-        // concurrent direct call to `quarantineHandle` (the common case:
-        // the very call that set this flag) may have already nulled it.
-        // `child`, captured above from this function's own `spawnOutcome`
-        // read, is this call's own reliable reference regardless of how far
-        // that other cleanup has already progressed.
-        entry.detachExitTracking?.();
-        entry.detachExitTracking = null;
-        entry.process = null;
-        guardAgainstUnlistenedError(child);
-        resolveRelease({ confirmed: true, quarantined: true });
-        return;
-      }
       const result = await terminate(entry);
       // Only detach exit/error tracking, and drop this entry's own process
-      // reference, once termination is actually *confirmed* — see the
-      // round-5 F2/F4 fix: doing either on a merely *attempted* but
-      // unconfirmed stop/cancel (stop_timeout/cancel_timeout) would both
-      // (a) permanently lose the ability to ever learn of a real, later
-      // exit (so `releaseClaimedIdentity` — which reads `entry.process` —
-      // could never run, leaking this pid's claim forever even once the
-      // process genuinely does exit) and (b) remove the "error" listener
-      // from a process this module still cannot prove is gone, risking an
-      // uncaught exception from a later unsolicited "error".
-      if (result.confirmed) {
+      // reference, once this module actually *knows* the process exited —
+      // see the round-5 F2/F4 fix: doing either while that is still
+      // genuinely unknown (stop_timeout/cancel_timeout with no `exitInfo`
+      // at all) would both (a) permanently lose the ability to ever learn
+      // of a real, later exit (so `releaseClaimedIdentity` — which reads
+      // `entry.process` — could never run, leaking this pid's claim forever
+      // even once the process genuinely does exit) and (b) remove the
+      // "error" listener from a process this module still cannot prove is
+      // gone, risking an uncaught exception from a later unsolicited
+      // "error". This reads `result.exitInfo`, not `result.confirmed` — see
+      // the round-8 F3 fix: a confirmed-but-past-deadline exit (`terminate`'s
+      // own `withinDeadline`) reports `confirmed: false` (never backfilled
+      // into a false `stopped`/`cancelled`) while still carrying `exitInfo`,
+      // because this module *does* already know that process is gone; the
+      // `onExit` listener that recorded it already ran once, synchronously,
+      // before `terminate()` itself could even return, so no later `onExit`
+      // will ever come along to finish this cleanup if this branch does not.
+      if (result.exitInfo) {
         entry.detachExitTracking?.();
         entry.detachExitTracking = null;
         entry.process = null;
@@ -815,7 +877,7 @@ function release(entry) {
       resolveRelease({
         confirmed: false,
         reason: "release_error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: describeError(error),
       });
     }
   })();
@@ -832,6 +894,20 @@ function settleStarting(entry, result) {
   if (entry.status === "starting") {
     entry.status = result.status;
     entry.result = result;
+    // Neither closure is ever read again once this entry has left
+    // `starting` — see the round-8 F2 resource fix. `entry.now`/
+    // `entry.sleep` are each read only via a local destructure taken at the
+    // top of `boundedWait`/`pollForObserved` (immune to being nulled out
+    // from under an already-in-flight call) or, for `entry.now`, in the
+    // one synchronous re-check this module's own `startRuntime` makes
+    // *before* this exact commit — never after it. Dropping them here
+    // (not merely dropping `entry.process`) is what lets a `driver.now`/
+    // `driver.sleep` closure that itself captures the spawned handle (e.g.
+    // `driver.now = () => p.spawnTime ?? Date.now()`) stop keeping that
+    // handle reachable through the registry's own permanent retention of
+    // this entry, once this attempt's readiness wait has concluded.
+    entry.now = null;
+    entry.sleep = null;
   }
   return entry.result;
 }
@@ -849,9 +925,12 @@ function outcome(status, extra = {}) {
  * checkPreStart). Never registers a second process under a namespace hash
  * that has already been used, so one round can never adopt, double-start, or
  * clean up a process that belongs to a different round. Also never adopts a
- * process handle whose shape doesn't expose a stable `pid` identity, or
- * whose `pid` (or JS object identity) this module has already claimed under
- * any namespace — a driver that hands back an existing, foreign-round, or
+ * process handle that self-reports (via optional `environment`/
+ * `runNamespaceHash` own-properties) a different authorized target than
+ * this round's own `isolation` claim (`foreignAtSpawn`), one whose shape
+ * doesn't expose a stable `pid` identity, or one whose `pid` (or JS object
+ * identity) this module has already claimed under any namespace — a driver
+ * that hands back a foreign, existing, foreign-round, or
  * differently-wrapped-but-aliased handle is rejected before any listener is
  * attached or any signal is ever sent to it.
  */
@@ -875,7 +954,6 @@ export async function startRuntime(request) {
     status: "starting",
     process: null,
     cancelRequested: false,
-    quarantined: false,
     cancelSignal: new Promise((resolve) => {
       resolveCancelSignal = resolve;
     }),
@@ -930,10 +1008,35 @@ export async function startRuntime(request) {
   // synchronous function body has moved past this point anyway.
   registry.set(runNamespaceHash, entry);
 
-  entry.now = driver.now ?? defaultNow;
-  entry.sleep = driver.sleep ?? defaultSleep;
-  const pollIntervalMs = driver.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  entry.stopGraceMs = driver.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
+  // Each of these four driver fields is already read once above, inside
+  // `driverShape`'s own optional-field validation (`requestShape`, at the
+  // top of this function) — a getter that returns a legitimate value on
+  // that first read but throws on a *second* read of the same property
+  // would otherwise escape here uncaught, straight out of `startRuntime`,
+  // leaving `entry.spawnOutcome` forever unresolved. See the round-8
+  // F2/F4 fix: guarded the same bounded way as every other post
+  // -registration driver read in this function, so a throw here still
+  // settles this entry and never leaves a later `release()` (via
+  // `cancelRuntime`/`stopRuntime`) hanging on a `spawnOutcome` nothing will
+  // ever resolve.
+  let pollIntervalMs;
+  try {
+    entry.now = driver.now ?? defaultNow;
+    entry.sleep = driver.sleep ?? defaultSleep;
+    pollIntervalMs = driver.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    entry.stopGraceMs = driver.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
+  } catch (error) {
+    resolveSpawnOutcome({ child: null });
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "driver_error",
+        detail: describeError(error),
+        runNamespaceHash,
+        candidateSha,
+      }),
+    );
+  }
 
   let buildResult;
   try {
@@ -951,7 +1054,7 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "build_check_error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: describeError(error),
         runNamespaceHash,
         candidateSha,
       }),
@@ -986,7 +1089,30 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "spawn_failed",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: describeError(error),
+        runNamespaceHash,
+        candidateSha,
+      }),
+    );
+  }
+
+  // F1 fix (round-8): this is the one and only point, for this attempt,
+  // that ever judges whether `child` belongs to a different execution —
+  // see `foreignAtSpawn`'s own comment for why this supersedes (and
+  // replaces) every previous round's attempt to derive that same judgment
+  // later, from `probePreStart`'s own evidence. Checked before
+  // `claimedProcessIdentity`, before any listener is ever attached, and
+  // before `probePreStart` is ever called even once — no cancellation,
+  // timeout, or probe-evidence race that happens *after* this point can
+  // ever still cause a signal to reach a handle this check has already
+  // rejected, because none of that code ever runs for this attempt at all.
+  if (foreignAtSpawn(child, isolation)) {
+    guardAgainstUnlistenedError(child);
+    resolveSpawnOutcome({ child: null });
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "process_authorization_mismatch",
         runNamespaceHash,
         candidateSha,
       }),
@@ -1092,7 +1218,7 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "driver_error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: describeError(error),
         runNamespaceHash,
         candidateSha,
         cleanupConfirmed: released.confirmed,
@@ -1134,8 +1260,7 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "pre_start_probe_error",
-        detail:
-          wait.error instanceof Error ? wait.error.message : String(wait.error),
+        detail: describeError(wait.error),
         runNamespaceHash,
         candidateSha,
         cleanupConfirmed: released.confirmed,
@@ -1216,7 +1341,7 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "driver_error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: describeError(error),
         runNamespaceHash,
         candidateSha,
         cleanupConfirmed: released.confirmed,
@@ -1224,47 +1349,20 @@ export async function startRuntime(request) {
     );
   }
 
-  // F1 fix: evidence that this attempt's own observed handle proves it
-  // belongs to a different execution takes absolute priority over every
-  // other outcome below — acted on here, immediately after `checkPreStart`,
-  // before this function ever makes another driver call (`now()`, just
-  // below) or lets a cancel/exit/deadline branch call `release()` for some
-  // other reason. Before the round-7 fix, this exact same evidenceNamespace
-  // check ran only much further down, *after* the cancelRequested/
-  // terminalInfo/deadlinePassed branches below had already had a chance to
-  // release and signal this handle on one of those other grounds — so a
-  // cancellation, a real exit, or a deadline overrun landing (or even being
-  // manufactured, e.g. by a reentrant `now()`) before this point still sent
-  // a signal to a handle this attempt's own evidence had already proven was
-  // never its own. See `quarantineHandle`'s own comment for the other half
-  // of this fix (why a reentrant `release()` already in flight from before
-  // this point must independently respect the same quarantine).
-  if (preStartResult.status !== "pass") {
-    const evidenceNamespace =
-      wait.observed !== null &&
-      typeof wait.observed === "object" &&
-      "runNamespaceHash" in wait.observed
-        ? wait.observed.runNamespaceHash
-        : undefined;
-    if (
-      evidenceNamespace !== undefined &&
-      evidenceNamespace !== runNamespaceHash
-    ) {
-      quarantineHandle(entry);
-      return settleStarting(
-        entry,
-        outcome("failed", {
-          reason: "pre_start_rejected",
-          preStart: preStartResult,
-          runNamespaceHash,
-          candidateSha,
-          cleanupConfirmed: false,
-          cleanupSkipped: "observed_evidence_claims_different_execution",
-        }),
-      );
-    }
-  }
-
+  // F1 fix (round-8): no evidence-based ownership re-check happens here at
+  // all any more. Whether `child` belongs to this round was already decided
+  // exactly once, at spawn time (see `foreignAtSpawn`, called immediately
+  // after `driver.spawn()` returned, long before this point) — a prior
+  // round's fix tried to re-derive that same judgment here instead, from
+  // `preStartResult`/`wait.observed`'s own `runNamespaceHash` field, but
+  // that is this round's readiness judgment of a process it has *already*
+  // confirmed owning, not a second opinion on ownership itself; re-reading
+  // it here (outside this function's own driver-error handling, and after
+  // cancel/exit/deadline branches had already had a chance to signal this
+  // handle on other grounds) is exactly the "重讀證據判定歸屬" pattern the
+  // round-8 review asked to have removed. A rejected pre-start evidence
+  // object — whatever namespace it claims — now always falls through to the
+  // ordinary bounded release/signal below, same as any other `fail` verdict.
   let deadlinePassed;
   try {
     // F3 fix: re-check against a genuine, driver-independent wall-clock
@@ -1281,7 +1379,7 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "driver_error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: describeError(error),
         runNamespaceHash,
         candidateSha,
         cleanupConfirmed: released.confirmed,
@@ -1330,12 +1428,6 @@ export async function startRuntime(request) {
   }
 
   if (preStartResult.status !== "pass") {
-    // The foreign-evidence (`evidenceNamespace` mismatch) case already
-    // returned above, before this function ever reached the cancel/exit/
-    // deadline checks — see the round-7 F1 fix. Reaching here means that
-    // case did not apply (the evidence is either absent or genuinely this
-    // round's own), so every ordinary rejection falls through to a normal
-    // bounded release/signal, exactly as before.
     const released = await release(entry);
     return settleStarting(
       entry,
