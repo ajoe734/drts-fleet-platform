@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { Pool } from "pg";
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -1180,6 +1180,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
     it("completes broadcastOrder and acceptForwardedOrder under max=1 pg Pool without exhausting ambient TX client and serializes concurrent accept vs setOffline on real PG (R16-A / R16-D)", async () => {
       const connectionString = process.env.DATABASE_URL!;
+      const apiRequire = createRequire(
+        new URL("../../apps/api/package.json", import.meta.url),
+      );
+      const { Pool } = apiRequire("pg") as {
+        Pool: new (options: {
+          connectionString: string;
+          max: number;
+          connectionTimeoutMillis: number;
+        }) => NonNullable<ConstructorParameters<typeof DatabaseService>[0]>;
+      };
       const poolMax1 = new Pool({
         connectionString,
         max: 1,
