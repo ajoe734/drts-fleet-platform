@@ -549,7 +549,12 @@ async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
   const searchDropoff = await h.ports.executeToolCall(
     {
       name: "resolve_location",
-      args: { mode: "search", field: "dropoff", description: "Taipei" },
+      args: {
+        mode: "search",
+        field: "dropoff",
+        description: "Taipei",
+        task_ref: String(searchPickup.data.task_ref),
+      },
     },
     h.context,
   );
@@ -573,6 +578,7 @@ async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
     h.context,
   );
   return {
+    taskRef: String(searchPickup.data.task_ref),
     pickupLocationRef: String(selectPickup.data.location_ref),
     dropoffLocationRef: String(selectDropoff.data.location_ref),
   };
@@ -581,13 +587,14 @@ async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
 describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composition (19-tool architecture)", () => {
   it("F1: resolved provider locations feed prepare_booking and present_confirmation, preserving durable contacts and proposals", async () => {
     const h = await harness();
-    const { pickupLocationRef, dropoffLocationRef } =
+    const { taskRef, pickupLocationRef, dropoffLocationRef } =
       await resolveBothLocations(h);
 
     const prepared = await h.ports.executeToolCall(
       {
         name: "prepare_booking",
         args: {
+          task_ref: taskRef,
           pickup_location_ref: pickupLocationRef,
           dropoff_location_ref: dropoffLocationRef,
           timing: { mode: "on_demand" },
@@ -689,13 +696,14 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composi
 
   it("A2 durable luggage and special capability requirements are preserved on the prepared booking proposal", async () => {
     const h = await harness();
-    const { pickupLocationRef, dropoffLocationRef } =
+    const { taskRef, pickupLocationRef, dropoffLocationRef } =
       await resolveBothLocations(h);
 
     const prepared = await h.ports.executeToolCall(
       {
         name: "prepare_booking",
         args: {
+          task_ref: taskRef,
           pickup_location_ref: pickupLocationRef,
           dropoff_location_ref: dropoffLocationRef,
           timing: { mode: "on_demand" },
@@ -823,7 +831,12 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composi
     const searchDropoff = await exec({
       toolCall: {
         name: "resolve_location",
-        args: { mode: "search", field: "dropoff", description: "Taipei" },
+        args: {
+          mode: "search",
+          field: "dropoff",
+          description: "Taipei",
+          task_ref: String(searchPickup.data.task_ref),
+        },
       },
       trustedContext: makeTrustedContext(),
     });
@@ -851,6 +864,7 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composi
       toolCall: {
         name: "prepare_booking",
         args: {
+          task_ref: String(searchPickup.data.task_ref),
           pickup_location_ref: String(selectPickup.data.location_ref),
           dropoff_location_ref: String(selectDropoff.data.location_ref),
           timing: { mode: "on_demand" },

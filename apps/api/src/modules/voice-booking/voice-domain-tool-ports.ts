@@ -47,6 +47,7 @@ import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
   VoiceBookingRepository,
   type VoiceIntentRecord,
+  type VoiceLocationTaskRecord,
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
   type VoiceSessionRecord,
@@ -120,6 +121,33 @@ function caseIntent(intent: VoiceIntentRecord) {
     intent.action === "append_customer_case"
   );
 }
+
+function validSelection(row: VoiceLocationTaskRecord) {
+  return (
+    row.operationalStatus === "eligible" &&
+    row.locationRef &&
+    row.locationRef === row.resolvedLocation?.locationRef &&
+    row.resolutionState === "operationally_validated" &&
+    row.selectedCandidateRef &&
+    !row.rejectedCandidateRefs.includes(row.selectedCandidateRef) &&
+    row.expiresAt &&
+    Date.parse(row.expiresAt) > Date.now() &&
+    Date.parse(String(row.resolvedLocation.validUntil)) > Date.now() &&
+    row.candidates.some(
+      (c) =>
+        c.candidate_ref === row.selectedCandidateRef &&
+        typeof c.candidateId === "string" &&
+        c.candidateId === row.resolvedLocation?.selectedCandidateId,
+    )
+  );
+}
+
+type SelectedStops = {
+  task_ref?: string;
+  pickup_location_ref?: string;
+  dropoff_location_ref?: string;
+  pickup_point_ref?: string;
+};
 
 function isDraftIntent(intent: VoiceIntentRecord) {
   return ["drafting", "collecting", "qualified"].includes(intent.status);
@@ -1617,12 +1645,49 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return { session, snapshot, tasks };
   }
 
+  // location_ref is not unique in V0147. Lock and verify the single
+  // current selection before the first intent write, including on wire one.
+  private async selectedStopOwners(
+    tx: VoiceQueryExecutor,
+    sid: string,
+    stops: SelectedStops,
+  ) {
+    const owners = [];
+    for (const field of ["pickup", "dropoff"] as const) {
+      const ref = stops[`${field}_location_ref`];
+      if (!ref) continue;
+      const { rows } = await tx.query<{ location_task_ref: string }>(
+        `SELECT location_task_ref FROM voice.location_task
+         WHERE voice_session_id = $1 AND location_ref = $2 FOR SHARE`,
+        [sid, ref],
+      );
+      if (rows.length !== 1) return;
+      const key = rows[0]!.location_task_ref;
+      const row = await this.booking!.repository.findLocationTaskByRef(key, tx);
+      if (
+        !row ||
+        row.voiceSessionId !== sid ||
+        row.locationTaskRef !== key ||
+        row.field !== field ||
+        row.locationRef !== ref ||
+        !validSelection(row) ||
+        (field === "pickup" &&
+          stops.pickup_point_ref &&
+          row.pickupPlan?.pickupPointRef !== stops.pickup_point_ref)
+      )
+        return;
+      owners.push(row);
+    }
+    return owners;
+  }
+
   // A provider event identifies a proposal, never the durable action. An
   // existing operation may predate the current task-based allocation rule.
   private async savePreparedProposal(
     tool: keyof typeof prepareTaskKinds,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
     input: PrepareInput,
+    stops?: SelectedStops,
   ): Promise<VoiceProposalRecord | VoiceToolExecutionResult> {
     const { repository: repo } = this.booking!;
     const { claims, trustedContext: trusted, signal } = context;
@@ -1747,6 +1812,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       tool === "prepare_callback" &&
       (details.payload.replaceHandoffRef || details.payload.waitingHandoffRef);
     let firstGenerationReplay = false;
+    let initialLocation = false;
     if (generation <= 1) {
       // The first wire can edit an existing task too. Only a new operation
       // without an event collision can use the initial allocation path.
@@ -1779,23 +1845,35 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         intents?.some(
           (i) => i.operationRef && (i.action === action || i.effect === effect),
         );
-      if (!existing && !priorTrip && !priorCase) return save(newOperation);
+      if (!existing && !priorTrip && !priorCase) {
+        if (!stops) return save(newOperation);
+        initialLocation = true;
+      }
     }
     const needsSnapshot =
       generation > 1 || (!waitingCallback && !firstGenerationReplay);
     const restored = needsSnapshot
       ? await this.readSessionTasks(context)
       : undefined;
-    if (needsSnapshot && !restored) return conflict();
+    if (needsSnapshot && !restored && !initialLocation) return conflict();
     const session = restored?.session ?? (await repo.findSessionById(sid));
     if (!session || session.sessionVersion !== trusted.sessionVersion)
       return conflict();
     const tasks = restored?.tasks ?? [];
     const task = tasks.find((t) => t.taskRef === taskRef);
     const operationRef = task?.operationRef ?? newOperation;
+    const firstChange =
+      tool === "prepare_booking_change" &&
+      task?.kind === "booking" &&
+      task.status === "collecting" &&
+      !task.operationRef &&
+      !task.activeProposalRef &&
+      !task.resourceRefs?.length &&
+      stops?.task_ref === taskRef &&
+      !!input.locationEvidenceRefs.length;
     if (
       (task &&
-        (task.kind !== kind ||
+        ((!firstChange && task.kind !== kind) ||
           !["collecting", "prepared", "awaiting_confirmation"].includes(
             task.status,
           ) ||
@@ -1851,7 +1929,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         matches.length > 0 &&
         mode === "handoff_wait" &&
         tool === "prepare_callback";
-      if (!restored && !waitingEdit && !firstGenerationReplay)
+      if (
+        !restored &&
+        !initialLocation &&
+        !waitingEdit &&
+        !firstGenerationReplay
+      )
+        return conflict();
+      const owners = stops ? await this.selectedStopOwners(tx, sid, stops) : [];
+      if (
+        !owners ||
+        (firstChange &&
+          !owners.every((row) =>
+            restored?.snapshot.content.locationTaskRefs?.includes(
+              row.locationTaskRef,
+            ),
+          ))
+      )
+        return conflict();
+      const sameTask = owners.every((row) => row.taskRef === taskRef);
+      if (!sameTask && (task || stops?.task_ref || tool !== "prepare_booking"))
         return conflict();
       if (!task?.operationRef && !waitingEdit && !firstGenerationReplay) {
         // A provider event that already belongs to another task must not
@@ -1862,6 +1959,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // identity. For unbound requests, including arbitrary task_ref,
         // require evidence of a different trip before allocating an intent.
         if (tool === "prepare_booking" && !task) {
+          const compared = new Set<string>();
           for (const saved of tasks) {
             if (saved.kind !== "booking" || !saved.operationRef) continue;
             const intent = intents.find(
@@ -1896,6 +1994,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               !distinctTrip(proposal, input)
             )
               return conflict();
+            compared.add(saved.taskRef);
           }
           for (const intent of intents) {
             if (
@@ -1935,7 +2034,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               !distinctTrip(consumed, input)
             )
               return conflict();
+            compared.add(intent.taskRef);
           }
+          // Only a proven different journey can reuse a stop from a
+          // prior booking. Unrelated receipts cannot split collecting work.
+          if (!sameTask && !owners.some((row) => compared.has(row.taskRef)))
+            return conflict();
         }
         if (tool === "prepare_customer_case") {
           // Never key a create by the resulting case number. Compare its
@@ -2609,6 +2713,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         confirmationPurpose: "create_booking",
         expiresAt,
       },
+      // V0147 selections carry the repository's operational status.
+      pickupLoc.operationalStatus != null ||
+        dropoffLoc.operationalStatus != null
+        ? args
+        : undefined,
     );
     if ("outcome" in proposal) return proposal;
 
@@ -2790,6 +2899,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         confirmationPurpose: "change_booking",
         expiresAt,
       },
+      args.changes.pickup_location_ref ||
+        args.changes.dropoff_location_ref ||
+        args.task_ref
+        ? { task_ref: args.task_ref, ...args.changes }
+        : undefined,
     );
     if ("outcome" in proposal) return proposal;
 
@@ -5371,19 +5485,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       !["eligible", "needs_input", "not_checked"].includes(
         row.operationalStatus,
       ) ||
-      (row.operationalStatus === "eligible" &&
-        (!row.locationRef ||
-          row.locationRef !== row.resolvedLocation?.locationRef ||
-          row.resolutionState !== "operationally_validated" ||
-          !row.selectedCandidateRef ||
-          row.rejectedCandidateRefs.includes(row.selectedCandidateRef) ||
-          !(Date.parse(String(row.resolvedLocation.validUntil)) > Date.now()) ||
-          !row.candidates.some(
-            (c) =>
-              c.candidate_ref === row.selectedCandidateRef &&
-              typeof c.candidateId === "string" &&
-              c.candidateId === row.resolvedLocation?.selectedCandidateId,
-          )))
+      (row.operationalStatus === "eligible" && !validSelection(row))
     )
       return denied();
     return this.ok(
