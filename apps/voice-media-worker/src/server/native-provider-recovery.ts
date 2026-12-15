@@ -466,15 +466,19 @@ class NativeTasks {
     if (!kind) return;
     const ref = "task_ref" in call.args ? call.args.task_ref : undefined;
     const target = preparationTarget(call);
-    const task = ref
-      ? this.known.get(ref)
-      : [...this.known.values()].find((t) => {
-          if (t.kind !== kind) return false;
-          const existing = this.targets.get(t.taskRef);
-          // Missing target evidence cannot establish distinct new work.
-          return !target || !existing || target === existing;
-        });
-    if (task && (!ref || task.kind !== kind || !canPrepare(task)))
+    const bound = ref ? this.known.get(ref) : undefined;
+    const task =
+      bound ??
+      [...this.known.values()].find((t) => {
+        if (t.kind !== kind) return false;
+        // A new trip can have its own task even on the same route. For
+        // actions on an existing order an unknown ref proves no such thing.
+        if (ref && kind === "booking") return false;
+        const existing = this.targets.get(t.taskRef);
+        // Missing target evidence cannot establish distinct new work.
+        return !target || !existing || target === existing;
+      });
+    if (task && (!bound || task.kind !== kind || !canPrepare(task)))
       return {
         tool: call.name,
         outcome: "rejected",

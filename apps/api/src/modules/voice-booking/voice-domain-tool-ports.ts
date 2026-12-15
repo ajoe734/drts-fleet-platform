@@ -1726,7 +1726,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         return conflict();
       const active = await repo.findActiveSessionConfirmation(sid, tx);
       if (active?.state === "accepted") return conflict();
-      const matches = (await repo.listSessionIntents(sid, tx)).filter(
+      const intents = await repo.listSessionIntents(sid, tx);
+      const matches = intents.filter(
         (i) => i.taskRef === taskRef || i.operationRef === operationRef,
       );
       if (!task?.operationRef) {
@@ -1734,6 +1735,32 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // leave an orphan intent on a proposal_ref conflict.
         if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
           return conflict();
+        // An unbound task (including a provider-supplied reference) cannot
+        // give the same refund a second action key. Compare the original
+        // orders, never a refund/case number written back after commitment.
+        if (tool === "prepare_refund") {
+          for (const prior of intents) {
+            if (
+              prior.effect !== "execute_policy_refund" &&
+              prior.effect !== "submit_refund_review"
+            )
+              continue;
+            if (prior.voiceSessionId !== sid || !prior.operationRef)
+              return conflict();
+            const order = await this.refundOrder(
+              prior,
+              isDraftIntent(prior)
+                ? null
+                : await repo.findOperationReceiptByExecutionRef(
+                    sid,
+                    prior.operationRef,
+                    tx,
+                  ),
+              tx,
+            );
+            if (!order || order === targetResourceRef) return conflict();
+          }
+        }
         return save(operationRef, tx);
       }
       const [intent] = matches;
@@ -4437,66 +4464,72 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return call;
   }
 
-  private async refundTarget(
-    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  private async refundOrder(
     intent: VoiceIntentRecord,
     receipt: VoiceOperationReceiptView | null,
+    executor?: VoiceQueryExecutor,
   ) {
     const { voiceSessionId, intentId, operationRef, taskRef, effect } = intent;
     if (
       !operationRef ||
       !taskRef ||
       intent.action !== effect ||
-      intent.targetResourceType !== "refund" ||
-      !context.claims.scopes?.includes("order_read_bound")
+      intent.targetResourceType !== "refund"
     )
       return;
     const repo = this.booking!.repository;
-    let order: unknown;
-    if (isDraftIntent(intent)) {
-      order = intent.targetResourceRef;
-    } else {
-      // Both refund effects replace target_resource_ref with the result
-      // (refund or case). The consumed proposal retains the original order.
-      if (
-        intent.status !== "committed" ||
-        receipt?.state !== "succeeded" ||
-        receipt.operationRef !== operationRef ||
-        receipt.taskRef !== taskRef ||
-        receipt.effect !== effect ||
-        receipt.resourceRef !== intent.targetResourceRef
-      )
-        return;
-      const proposal = await repo.withTransaction(async (tx) => {
-        const { rows } = await tx.query<{ proposal_ref: string }>(
-          `SELECT proposal_ref FROM voice.proposal
+    if (isDraftIntent(intent)) return intent.targetResourceRef;
+
+    // Both refund effects replace target_resource_ref with the result
+    // (refund or case). The consumed proposal retains the original order.
+    if (
+      intent.status !== "committed" ||
+      receipt?.state !== "succeeded" ||
+      receipt.operationRef !== operationRef ||
+      receipt.taskRef !== taskRef ||
+      receipt.effect !== effect ||
+      receipt.resourceRef !== intent.targetResourceRef
+    )
+      return;
+    const consumed = async (tx: VoiceQueryExecutor) => {
+      const { rows } = await tx.query<{ proposal_ref: string }>(
+        `SELECT proposal_ref FROM voice.proposal
            WHERE voice_session_id = $1 AND intent_id = $2 AND operation_ref = $3
              AND status = 'consumed'
            LIMIT 2`,
-          [voiceSessionId, intentId, operationRef],
-        );
-        if (rows.length !== 1) return;
-        return repo.findProposalByRef(rows[0]!.proposal_ref, tx);
-      });
-      if (
-        !proposal ||
-        proposal.voiceSessionId !== voiceSessionId ||
-        proposal.intentId !== intentId ||
-        proposal.operationRef !== operationRef ||
-        proposal.taskRef !== taskRef ||
-        proposal.effect !== effect ||
-        proposal.status !== "consumed" ||
-        proposal.resourceRefs.length !== 1 ||
-        proposal.resourceRefs[0] !== proposal.payload.bookingRef
-      )
-        return;
-      order = proposal.resourceRefs[0];
-    }
+        [voiceSessionId, intentId, operationRef],
+      );
+      if (rows.length !== 1) return;
+      return repo.findProposalByRef(rows[0]!.proposal_ref, tx);
+    };
+    const proposal = executor
+      ? await consumed(executor)
+      : await repo.withTransaction(consumed);
     if (
-      typeof order !== "string" ||
-      !context.authorizedOrderIds.includes(order)
+      !proposal ||
+      proposal.voiceSessionId !== voiceSessionId ||
+      proposal.intentId !== intentId ||
+      proposal.operationRef !== operationRef ||
+      proposal.taskRef !== taskRef ||
+      proposal.effect !== effect ||
+      proposal.status !== "consumed" ||
+      proposal.resourceRefs.length !== 1 ||
+      proposal.resourceRefs[0] !== proposal.payload.bookingRef
     )
       return;
+    return proposal.resourceRefs[0];
+  }
+
+  private async refundTarget(
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    intent: VoiceIntentRecord,
+    receipt: VoiceOperationReceiptView | null,
+  ) {
+    if (!context.claims.scopes?.includes("order_read_bound")) return;
+    const order = await this.refundOrder(intent, receipt);
+    if (!order || !context.authorizedOrderIds.includes(order)) return;
+    const { voiceSessionId } = intent;
+    const repo = this.booking!.repository;
     const grants = await repo.listActiveIdentityGrants(
       voiceSessionId,
       "refund_access",
