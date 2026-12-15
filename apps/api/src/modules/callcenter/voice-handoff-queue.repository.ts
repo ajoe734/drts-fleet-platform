@@ -221,8 +221,11 @@ export class VoiceHandoffQueueRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
-  async save(item: HandoffQueueItem): Promise<HandoffQueueItem> {
-    const result = await this.databaseService!.query<HandoffRow>(
+  async save(
+    item: HandoffQueueItem,
+    executor: QueueExecutor = this.databaseService!,
+  ): Promise<HandoffQueueItem> {
+    const result = await executor.query<HandoffRow>(
       `INSERT INTO voice.handoff AS handoff (
          handoff_id, voice_session_id, call_id, resource_scope_id, reason,
          state, queue_status, agent_id, priority, target_kind, target,
@@ -289,8 +292,9 @@ export class VoiceHandoffQueueRepository {
 
   async findActiveForSession(
     voiceSessionId: string,
+    executor: QueueExecutor = this.databaseService!,
   ): Promise<HandoffQueueItem | null> {
-    const result = await this.databaseService!.query<HandoffRow>(
+    const result = await executor.query<HandoffRow>(
       `SELECT * FROM voice.handoff
        WHERE voice_session_id = $1 AND state IN ('queued', 'claimed', 'active')
        LIMIT 1`,

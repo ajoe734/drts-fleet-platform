@@ -840,6 +840,7 @@ export class VoiceHandoffService {
     reasonSummary: string;
     customerGoal: string;
     expectedLeaseEpoch: number;
+    signal?: AbortSignal;
   }): Promise<{
     handoffRef: string;
     handoffVersion: number;
@@ -849,120 +850,138 @@ export class VoiceHandoffService {
     session: VoiceSessionRecord;
     queueItem: HandoffQueueItem;
   }> {
-    const session = await this.sessionRepository.findSessionById(
-      command.voiceSessionId,
-    );
-    if (!session || session.dialogState === "closed") {
-      throw new ApiRequestError(
-        404,
-        "VOICE_SESSION_NOT_FOUND",
-        "Voice session unavailable.",
+    const readSession = async (executor?: VoiceQueryExecutor) => {
+      const session = await this.sessionRepository.findSessionById(
+        command.voiceSessionId,
+        executor,
+        executor !== undefined,
       );
-    }
-    if (session.leaseEpoch !== command.expectedLeaseEpoch) {
-      throw new ApiRequestError(
-        409,
-        "VOICE_SESSION_NOT_OWNER",
-        "Lease epoch changed before handoff enqueue.",
-      );
-    }
+      if (!session || session.dialogState === "closed") {
+        throw new ApiRequestError(
+          404,
+          "VOICE_SESSION_NOT_FOUND",
+          "Voice session unavailable.",
+        );
+      }
+      if (session.leaseEpoch !== command.expectedLeaseEpoch) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_SESSION_NOT_OWNER",
+          "Lease epoch changed before handoff enqueue.",
+        );
+      }
 
-    // Reuse any existing open handoff idempotently
-    const existing = await this.handoffQueueService.findActiveForSession(
-      session.voiceSessionId,
-    );
-    if (existing) {
-      const currentStatus = resolvePublicHandoffStatus(existing);
-      return {
-        handoffRef: existing.handoffId,
-        handoffVersion: Math.max(1, session.sessionVersion),
-        status: currentStatus,
-        conversationMode: session.conversationMode ?? "handoff_wait",
-        canCancel: isPublicHandoffCancellable(currentStatus, session),
-        session,
-        queueItem: existing,
-      };
-    }
-
-    if (session.controlOwner !== "ai") {
-      throw new ApiRequestError(
-        409,
-        "VOICE_SESSION_NOT_OWNER",
-        `Cannot enqueue waiting handoff while owned by '${session.controlOwner}'.`,
-      );
-    }
-
-    const updatedSession = await this.sessionRepository.casUpdateSessionControl(
-      session.voiceSessionId,
-      session.sessionVersion,
-      {
-        dialogState: "handoff_wait",
-        conversationMode: "handoff_wait",
-        controlOwner: "ai",
-        confirmationState: "invalidated",
-        activeConfirmationId: null,
-        invalidateConfirmationsForHandoffWait: true,
-      },
-    );
-    if (!updatedSession) {
-      throw new ApiRequestError(
-        409,
-        "VOICE_DRAFT_STALE",
-        "Session modified concurrently while enqueueing handoff.",
-      );
-    }
-
-    const handoffId = randomUUID();
-    const collected = await this.collectedFields(session.voiceSessionId);
-    const summary: HandoffSummary = {
-      handoffId,
-      voiceSessionId: session.voiceSessionId,
-      callId: session.callId,
-      reason: `${command.initiatedBy}: ${command.reasonSummary}`,
-      priority: "normal",
-      nextResponsibleParty: "human_agent",
-      draft: {
-        draftVersion: 1,
-        slots: summarizeDialogueSlots(collected),
-        validationErrors: [],
-      },
-      proof: null,
-      realOrder: null,
-      unknownReceipt: null,
-      rawUtterances: [],
-      candidates: [],
-      createdAt: new Date().toISOString(),
+      return session;
     };
-    const queueItem = await this.handoffQueueService.enqueue({
-      handoffId,
-      voiceSessionId: session.voiceSessionId,
-      callId: session.callId,
-      resourceScopeId: session.resourceScopeId,
-      priority: "normal",
-      reason: command.reasonSummary,
-      summary: {
-        ...summary,
-        initiatedBy: command.initiatedBy,
-        customerGoal: command.customerGoal,
-      },
-    });
-    if (this.assistService) {
+
+    const initial = await readSession();
+    // Snapshot restoration uses the pool. Finish it before holding a client
+    // or a row lock, even when the pool has only one connection.
+    const collected = await this.collectedFields(initial.voiceSessionId);
+
+    const persist = async (executor?: VoiceQueryExecutor) => {
+      // Serialize concurrent requests on the session. After waiting for a
+      // winner, check its lease and reuse its open item. Read the queue
+      // without FOR UPDATE: cancellation and takeover lock the item first.
+      const session = executor ? await readSession(executor) : initial;
+      const existing = await this.handoffQueueService.findActiveForSession(
+        session.voiceSessionId,
+        executor,
+      );
+      if (existing) return { session, queueItem: existing, created: false };
+
+      if (session.controlOwner !== "ai") {
+        throw new ApiRequestError(
+          409,
+          "VOICE_SESSION_NOT_OWNER",
+          `Cannot enqueue waiting handoff while owned by '${session.controlOwner}'.`,
+        );
+      }
+
+      // A different session edit must still lose the original version CAS.
+      command.signal?.throwIfAborted();
+      const updatedSession =
+        await this.sessionRepository.casUpdateSessionControl(
+          session.voiceSessionId,
+          initial.sessionVersion,
+          {
+            dialogState: "handoff_wait",
+            conversationMode: "handoff_wait",
+            controlOwner: "ai",
+            confirmationState: "invalidated",
+            activeConfirmationId: null,
+            invalidateConfirmationsForHandoffWait: true,
+          },
+          executor,
+        );
+      if (!updatedSession) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_DRAFT_STALE",
+          "Session modified concurrently while enqueueing handoff.",
+        );
+      }
+
+      const handoffId = randomUUID();
+      const summary: HandoffSummary = {
+        handoffId,
+        voiceSessionId: session.voiceSessionId,
+        callId: session.callId,
+        reason: `${command.initiatedBy}: ${command.reasonSummary}`,
+        priority: "normal",
+        nextResponsibleParty: "human_agent",
+        draft: {
+          draftVersion: 1,
+          slots: summarizeDialogueSlots(collected),
+          validationErrors: [],
+        },
+        proof: null,
+        realOrder: null,
+        unknownReceipt: null,
+        rawUtterances: [],
+        candidates: [],
+        createdAt: new Date().toISOString(),
+      };
+      const queueItem = await this.handoffQueueService.enqueue(
+        {
+          handoffId,
+          voiceSessionId: session.voiceSessionId,
+          callId: session.callId,
+          resourceScopeId: session.resourceScopeId,
+          priority: "normal",
+          reason: command.reasonSummary,
+          summary: {
+            ...summary,
+            initiatedBy: command.initiatedBy,
+            customerGoal: command.customerGoal,
+          },
+        },
+        executor,
+      );
+      return { session: updatedSession, queueItem, created: true };
+    };
+
+    const { session, queueItem, created } = this.handoffQueueService.durable
+      ? await this.sessionRepository.withTransaction(persist)
+      : await persist();
+    if (created && this.assistService) {
       await this.assistService
         .seedFromVoiceHandoff({
           callId: session.callId,
-          handoffId,
+          handoffId: queueItem.handoffId,
           voiceSessionId: session.voiceSessionId,
           fields: collected,
         })
         .catch(() => undefined);
     }
+    const status = resolvePublicHandoffStatus(queueItem);
     return {
-      handoffRef: handoffId,
-      handoffVersion: updatedSession.sessionVersion,
-      status: "queued",
-      conversationMode: "handoff_wait",
-      canCancel: true,
-      session: updatedSession,
+      handoffRef: queueItem.handoffId,
+      handoffVersion: Math.max(1, session.sessionVersion),
+      status,
+      conversationMode: session.conversationMode ?? "handoff_wait",
+      canCancel: isPublicHandoffCancellable(status, session),
+      session,
       queueItem,
     };
   }

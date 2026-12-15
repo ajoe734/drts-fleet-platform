@@ -54,11 +54,14 @@ export class VoiceHandoffQueueService {
     @Optional() private readonly repository?: VoiceHandoffQueueRepository,
   ) {}
 
-  private get durable() {
+  get durable() {
     return this.repository?.isEnabled() ?? false;
   }
 
-  async enqueue(input: EnqueueHandoffInput): Promise<HandoffQueueItem> {
+  async enqueue(
+    input: EnqueueHandoffInput,
+    executor?: QueueExecutor,
+  ): Promise<HandoffQueueItem> {
     const handoffId = input.handoffId ?? randomUUID();
     const now = new Date().toISOString();
 
@@ -83,7 +86,7 @@ export class VoiceHandoffQueueService {
     };
 
     if (this.durable) {
-      return this.repository!.save(item);
+      return this.repository!.save(item, executor);
     }
     return this.withMemoryUpdate(handoffId, () => {
       const existing = this.items.get(handoffId);
@@ -128,9 +131,10 @@ export class VoiceHandoffQueueService {
   /** The open handoff a session already has, so a repeated request reuses it. */
   async findActiveForSession(
     voiceSessionId: string,
+    executor?: QueueExecutor,
   ): Promise<HandoffQueueItem | null> {
     if (this.durable) {
-      return this.repository!.findActiveForSession(voiceSessionId);
+      return this.repository!.findActiveForSession(voiceSessionId, executor);
     }
     const item = [...this.items.values()].find(
       (candidate) =>
