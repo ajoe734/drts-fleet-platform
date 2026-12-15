@@ -52,7 +52,7 @@
 
 ## 交接與驗證
 
-- #3887 的 `10829b270dbcc38ffc0f3d858822683b085d3b4b` 僅在共用契約增加換車提示。#3968 的 `2c2b06e42d66ea8cdd9d33de4259c72ea054d10b` 同時涉及 Gemini pendingConnect 及 OpenAI 重連、傳輸、播放與事件。兩卡都已推送待 CI，沒有正在寫入的 W7 工作樹。先獨立驗證契約，再修改工具事件。兩次 `git merge-tree --write-tree` 各退出 0，保留上述差異，未合入未審分支。
+- #3887 的 `10829b270dbcc38ffc0f3d858822683b085d3b4b` 在共用契約增加換車提示。#3968 的 `2c2b06e42d66ea8cdd9d33de4259c72ea054d10b` 同時涉及 Gemini pendingConnect 及 OpenAI 重連、傳輸、播放與事件。本卡修改共用參數契約與兩端工具事件。相容性檢查見下表，未合入未審分支。
 - [registry.test.ts](registry.test.ts) 從公開欄位、列舉、指示與界限生成正常資料，逐葉改值、刪鍵，再送真實 argSchema 和完整 tool call。反向列舉 Zod 結構，另測條件、授權及空值。單側漂移實驗分別變更公開人數必填及上限，或在獨立 Zod 分支收緊人數、新增選填鍵及枚舉，原檢查均能偵測。
 - [providers.test.ts](providers.test.ts) 僅模擬 WebSocket。兩端使用正式 session、目錄、事件分派和驗證。含 B01 即時、B02 預約、B03 改時間、B04 取消、三種定位、覆誦與回答。確認退回不產生提案，同 ID 重播不重送，新 ID 更正只產生一次合法提案。未使用實際音訊，未驗證建單、派單、計費或真實通話結果。DEV-4 仍需按原驗收比對呼叫 ID 有效性、參數結果、回覆及模型後續動作，不能推定原八次停頓都是同一原因。
 
@@ -70,18 +70,60 @@ Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、Zod 4.6.7。證據目錄為 `.local
 
 擴大回歸的五項失敗分別為 `voice-llm-redesign.test.ts:997` 和 `uv-native-004.test.ts:602` 的目錄比對，以及 `uv-native-004.test.ts:908,1203,2595` 的驗證器拒絕。後三項使用 `operations/verification/unattended-voice-eval.mjs:283,500` 比對 `JSON.stringify(tools_catalog.tools)` 的 SHA-256。此值不同於加上版本再排序的 `computeVoiceToolRegistryHash()`。
 
-- 舊目錄為 `0f3387f89500272ab3ce854bdc33c17ce36c1749a656a0587860c6bb41954d45`，正式目錄為 `2fe9a0f67cd90064c002001054e79dbaca0b469d6fec671d072ab408df8b1d3c`。
-- 待取得 `tests/fixtures/unattended-voice/models-profiles.json` 寫入範圍後，只同步 `tools_catalog.tools` 與正式產生器，再跑下列檢查。保留原斷言、簽章驗證及模型設定。仍待同 SHA Claude 獨審、完整 CI、受保護 dev 合併及通知 DEV-4。
+### #4039 固定目錄修正與重驗
+
+在 `4c9fb566d940c933da535b9a23bcfc4fffee0002` 重現上述五項失敗。取得寫入範圍後，`c87a76704775b06d626dab66e28c83dc0d17dd20` 只替換 [models-profiles.json](../../fixtures/unattended-voice/models-profiles.json) 的 `tools_catalog.tools`。以工作樹的 `voice-agent-tools.ts` 直接執行 `buildProviderToolCatalog()`，按原順序逐項深比對，另比對序列化字串與雜湊。19 個工具的名稱、類型和業務說明均不變。陣列前 2606 位元組和後 1072 位元組完全相同，保留模型設定、版本和行為政策。整份檔案的摘要會隨陣列改變，簽章、授權檢查和原測試斷言均未修改。
+
+- 原目錄 SHA-256 為 `0f3387f89500272ab3ce854bdc33c17ce36c1749a656a0587860c6bb41954d45`。
+- 從契約原始碼與編譯產物分別產生的工具陣列，以及更新後的固定陣列，序列化後的 SHA-256 均為 `2fe9a0f67cd90064c002001054e79dbaca0b469d6fec671d072ab408df8b1d3c`。此處記錄實算值，驗證時重新產生目錄。
+
+本輪紀錄在 `.local/voice-tool-schema-parity-20261215/4c9fb566d-fixture/`。各組測試分開計數，專項包含在擴大回歸內。以下修正後的測試均零失敗、零略過。
+
+| 驗收情境                          | 修正前後與範圍                                                                                                                                                                                           | 退出碼與證據                                                                                                                                |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| 兩項目錄比對、三項驗證器拒絕      | 原兩檔 78 過、5 敗、0 略過。同步 19 項後原兩檔 83 全過。                                                                                                                                                 | `before-fixture.log` 退出 1，`generate.log`、`after-fixture.log` 退出 0。                                                                   |
+| 雙端更正、重播、B01–B04、單側漂移 | 兩端 session 55 過，加上參數契約共 101 過。                                                                                                                                                              | `providers.log`、`parity.log` 退出 0。                                                                                                      |
+| 擴大回歸與簽章驗證                | 46 檔由 766 過、5 敗改為 771 全過。另跑離線來源收據驗證 58 過。既有轉接替身缺少 `getDialogueSnapshotRestoration` 的警告仍在。                                                                            | `regression.log`、`receipts.log` 退出 0。                                                                                                   |
+| 契約、worker、專項型別與格式      | 測試型別沿用工作樹根 tsconfig 的 paths。Prettier 包含固定目錄。                                                                                                                                          | `contracts.log`、`worker.log`、`test-types.log`、`lint.log`、`format.log` 退出 0。                                                          |
+| #3887、#3968                      | 兩次合併預演均無衝突。#3968 的 patch-id 因鄰近的 OpenAI 註解不同而異，逐檔雙向比對確認雙方增刪行完整保留。Vitest 額外載入預演樹的共用契約與兩個 session，跑專項和既有 Gemini、OpenAI 測試，4 檔 122 過。 | `3968.log` 的含上下文比對退出 1，差異見 `3968-context.diff`。`lines-3887.log`、`lines-3968.log`、`overlap-tests.log` 退出 0。僅驗重疊檔案。 |
+
+候選 SHA、分支及 PR head 由 handoff 記錄。交接後仍需 Claude 同 SHA 獨審、完整 CI 和受保護 dev 合併，再通知 DEV-4。離線的合成簽章和模擬連線不代表真實通話已驗收。
+
+### 重跑命令
 
 ```bash
 D=tests/unit/voice-agent-tool-schema-parity-20261215
 P=apps/voice-media-worker/src/providers/native-voice
 C=packages/contracts/src/voice-agent-tools.ts
+F=tests/fixtures/unattended-voice/models-profiles.json
+timeout 30s pnpm exec tsx -e '
+  const assert = require("node:assert/strict")
+  const { createHash } = require("node:crypto")
+  const { buildProviderToolCatalog } = require("./packages/contracts/src/voice-agent-tools.ts")
+  const actual = buildProviderToolCatalog()
+  const pinned = require("./tests/fixtures/unattended-voice/models-profiles.json").tools_catalog.tools
+  const digest = v => createHash("sha256").update(JSON.stringify(v)).digest("hex")
+  assert.equal(actual.length, 19)
+  assert.equal(pinned.length, actual.length)
+  actual.forEach((tool, i) => assert.deepEqual(pinned[i], tool))
+  assert.equal(JSON.stringify(pinned), JSON.stringify(actual))
+  assert.equal(digest(pinned), digest(actual))
+  console.log(actual.length, digest(actual))
+'
+timeout 180s pnpm exec vitest run --maxWorkers=2 tests/unit/voice-llm-redesign-20261207/voice-llm-redesign.test.ts tests/unit/voice-native-sip-gcp/uv-native-004.test.ts
 timeout 100s pnpm exec vitest run "$D/providers.test.ts"
 timeout 120s pnpm exec vitest run --maxWorkers=2 "$D"
 timeout 300s pnpm exec vitest run --maxWorkers=2 "$D" tests/unit/voice-customer-service/ tests/unit/voice-llm-redesign-20261207/ tests/unit/voice-r03-confirm-utterance-evidence-20261210/ tests/unit/voice-r03-history-order-auth-20261210/ tests/unit/voice-no-pbx-acceptance/scenarios.test.ts tests/unit/voice-native-sip-gcp/uv-native-00{1,4}.test.ts tests/unit/uv-exec-026.test.ts tests/unit/audit-voice-application-regression-20261018/qualified-readback-composition.test.ts
+timeout 120s pnpm exec vitest run tests/contract/unattended-voice-source-receipts.test.ts
 timeout 155s pnpm exec tsc -p packages/contracts/tsconfig.json --incremental false
 timeout 180s pnpm exec tsc -p apps/voice-media-worker/tsconfig.json --noEmit --incremental false
+mkdir -p .local/voice-tool-schema-parity-20261215
+T=.local/voice-tool-schema-parity-20261215/tsconfig.tests.json
+printf '{"extends":"../../tsconfig.json","compilerOptions":{"incremental":false},"include":["../../%s/*.test.ts"]}\n' "$D" > "$T"
+timeout 180s pnpm exec tsc -p "$T"
 timeout 180s pnpm exec eslint "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D/"*.test.ts --max-warnings=0
-timeout 180s pnpm exec prettier --check "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D"
+timeout 180s pnpm exec prettier --check "$C" "$P/"{gemini-live,openai-realtime}-duplex-session.ts "$D" "$F"
+timeout 30s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+timeout 45s git merge-tree --write-tree HEAD 10829b270dbcc38ffc0f3d858822683b085d3b4b
+timeout 45s git merge-tree --write-tree HEAD 2c2b06e42d66ea8cdd9d33de4259c72ea054d10b
 ```
