@@ -3,6 +3,7 @@ import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import { resolve } from "node:path";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -43,7 +44,7 @@ const published = {
 
 // Only the Next shell, identity provider and HTTP boundary are fixtures.
 // The pricing page, canvas controls and ApiClient all run unchanged.
-function mount(
+async function mount(
   options: {
     tab?: string;
     writable?: boolean;
@@ -119,7 +120,11 @@ function mount(
   const Page = load<{ default: React.ComponentType }>(
     resolve(root, "app/pricing/page.tsx"),
   ).default;
-  render(React.createElement(Page));
+  // Flush the workspace load and the subsequent subsidy request before
+  // inspecting controls, including when the test runner is CPU-constrained.
+  await act(async () => {
+    render(React.createElement(Page));
+  });
   return requests;
 }
 
@@ -139,8 +144,8 @@ afterEach(() => {
 
 describe("platform subsidy administration", () => {
   it("creates, edits and publishes the reviewed revision in Taipei time, then reads the history API", async () => {
-    const requests = mount({ empty: true });
-    await waitFor(() => expect(button(create).disabled).toBe(false));
+    const requests = await mount({ empty: true });
+    expect(button(create).disabled).toBe(false);
     expect(button(publish).disabled).toBe(true);
     expect(document.body.textContent).not.toMatch(/sb_v0[45]|輪椅|夜間機場/);
     click(create);
@@ -194,7 +199,7 @@ describe("platform subsidy administration", () => {
     expect(document.body.textContent).not.toMatch(/sb_v0[45]|輪椅|夜間機場/);
   });
   it("confirms deletion of the selected draft only", async () => {
-    const requests = mount();
+    const requests = await mount();
     fireEvent.click(
       await screen.findByRole("button", { name: tt("pricing.deleteDraft") }),
     );
@@ -207,8 +212,8 @@ describe("platform subsidy administration", () => {
     });
   });
   it("preserves the draft when publication conflicts", async () => {
-    mount({ conflict: true });
-    await waitFor(() => expect(button(publish).disabled).toBe(false));
+    await mount({ conflict: true });
+    expect(button(publish).disabled).toBe(false);
     click(publish);
     enter("pricing.subsidy.reason", "確認");
     click("pricing.confirmPublish");
@@ -217,7 +222,7 @@ describe("platform subsidy administration", () => {
     expect(screen.queryByText("principal_admin")).toBeNull();
   });
   it("shows a read-only user the live draft without permitting changes", async () => {
-    mount({ writable: false });
+    await mount({ writable: false });
     await screen.findByText(tt("pricing.status.draft"));
     expect(button(create).disabled).toBe(true);
     expect(button(publish).disabled).toBe(true);
