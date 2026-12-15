@@ -10,6 +10,8 @@ import { MockGeoProvider } from "../../../../apps/api/src/modules/geo/mock-geo.p
 import { VoiceLocationService } from "../../../../apps/api/src/modules/geo/voice-location.service";
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
+import { VehicleEligibilityRepository } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
+import { VehicleEligibilityService } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import type { DatabaseService } from "../../../../apps/api/src/common/db";
 import { VoiceBookingDraftService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
@@ -52,6 +54,8 @@ const migration = (name: string) =>
 // that produces the voice/owned-mobility schema this task's fix touches.
 const PRE_V0147_MIGRATIONS = [
   "V0014__feature_flags.sql",
+  "V0025__vehicle_eligibility_matrix.sql",
+  "V0027__service_product_and_vehicle_eligibility_extensions.sql",
   "V0031__feature_flags_tenant_override_constraint_fix.sql",
   "V0086__voice_persistence_domain_schema.sql",
   "V0087__dispatch_resource_reservations.sql",
@@ -211,6 +215,13 @@ export function createJourneyHarness(shared?: {
       effectiveFrom: "2026-01-01T00:00:00.000Z",
     });
   }
+  const vehicleMatrix = new VehicleEligibilityRepository(database);
+  const vehicleEligibility = new VehicleEligibilityService(
+    {} as never,
+    auditService,
+    vehicleMatrix,
+    products,
+  );
   const drafts = new VoiceBookingDraftService(
     repository,
     new VoiceLocationService(new GeoService(new MockGeoProvider())),
@@ -240,6 +251,8 @@ export function createJourneyHarness(shared?: {
     undefined,
     {
       ownedMobility: service,
+      vehicleEligibility,
+      vehicleMatrix,
       complaints,
       ...(shared ? { paymentRefund: shared.paymentRefund } : {}),
     },
@@ -263,6 +276,13 @@ export function createJourneyHarness(shared?: {
     ]);
     await pool.query(migration("V0036__service_area_geofence_authority.sql"));
     await pool.query(migration("V0145__passenger_knowledge_corpus.sql"));
+    // Both ordinary taxi licenses can serve the journey's two products.
+    const items = vehicleEligibility.listMatrix();
+    for (const row of items) {
+      if (row.supportedProducts.includes("taxi_realtime"))
+        row.supportedProducts.push("taxi_reservation");
+    }
+    await vehicleMatrix.replaceAll(items);
   }
 
   async function close() {

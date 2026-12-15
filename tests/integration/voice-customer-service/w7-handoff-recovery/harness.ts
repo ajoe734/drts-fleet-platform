@@ -52,6 +52,8 @@ import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mob
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import type { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
+import { VehicleEligibilityRepository } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
+import { VehicleEligibilityService } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   VoiceBookingCommandService,
@@ -108,12 +110,10 @@ export const W7_HANDOFF_RECOVERY_CASE_IDS = [
 
 export type W7CaseId = (typeof W7_HANDOFF_RECOVERY_CASE_IDS)[number];
 
-export const W7_MIGRATION_MANIFEST = [
-  "V0009__admin_reporting_audit_and_integrations.sql#admin.audit_logs",
-  "V0139__audit_log_actor_ref.sql",
-  "V0011__phase1_runtime_snapshots.sql",
-  "V0056__multi_taxi_runtime_compliance_closure.sql#phase1_owned_orders+disclosure",
+const ORDERED_VOICE_MIGRATIONS = [
   "V0014__feature_flags.sql",
+  "V0025__vehicle_eligibility_matrix.sql",
+  "V0027__service_product_and_vehicle_eligibility_extensions.sql",
   "V0031__feature_flags_tenant_override_constraint_fix.sql",
   "V0086__voice_persistence_domain_schema.sql",
   "V0087__dispatch_resource_reservations.sql",
@@ -133,25 +133,12 @@ export const W7_MIGRATION_MANIFEST = [
   "V0147__voice_continuous_llm_multi_task.sql",
 ] as const;
 
-const ORDERED_VOICE_MIGRATIONS = [
-  "V0014__feature_flags.sql",
-  "V0031__feature_flags_tenant_override_constraint_fix.sql",
-  "V0086__voice_persistence_domain_schema.sql",
-  "V0087__dispatch_resource_reservations.sql",
-  "V0088__voice_runtime_identity_linkage.sql",
-  "V0089__owned_order_aggregate_version.sql",
-  "V0090__dispatch_assignment_reservation_fence.sql",
-  "V0091__dispatch_reservation_commit_invariant.sql",
-  "V0092__voice_booking_command_proof.sql",
-  "V0093__voice_retention_and_legal_hold.sql",
-  "V0106__voice_dialogue_snapshot.sql",
-  "V0120__voice_callback_attempt_details.sql",
-  "V0121__voice_callback_create_receipt.sql",
-  "V0122__voice_contact_role_revision.sql",
-  "V0125__voice_recording_continuation_event.sql",
-  "V0136__callcenter_ai_assist.sql",
-  "V0146__voice_pbx_admission_stop.sql",
-  "V0147__voice_continuous_llm_multi_task.sql",
+export const W7_MIGRATION_MANIFEST = [
+  "V0009__admin_reporting_audit_and_integrations.sql#admin.audit_logs",
+  "V0139__audit_log_actor_ref.sql",
+  "V0011__phase1_runtime_snapshots.sql",
+  "V0056__multi_taxi_runtime_compliance_closure.sql#phase1_owned_orders+disclosure",
+  ...ORDERED_VOICE_MIGRATIONS,
 ] as const;
 
 export const DEFAULT_VOICE_CAPABILITY_SCOPES: readonly VoiceCapabilityScope[] =
@@ -793,6 +780,13 @@ function buildW7PgHarness(
       effectiveFrom: "2026-01-01T00:00:00.000Z",
     });
   }
+  const vehicleMatrix = new VehicleEligibilityRepository(database);
+  const vehicleEligibility = new VehicleEligibilityService(
+    {} as never,
+    auditService,
+    vehicleMatrix,
+    products,
+  );
   const bookingAreas: Pick<ServiceAreaService, "evaluate"> = {
     evaluate: ({ serviceProductType }) => ({
       decision: "serviceable",
@@ -829,6 +823,8 @@ function buildW7PgHarness(
     undefined,
     {
       ownedMobility,
+      vehicleEligibility,
+      vehicleMatrix,
       otp: otpStub as never,
       callbacks: callbackService,
       handoffService,
@@ -842,8 +838,21 @@ function buildW7PgHarness(
     },
   );
 
-  const seedSession: W7PgHarness["seedSession"] = (options) =>
-    seedW7Session(activePool, options);
+  // Seed once with the first session. Later sessions must see any capacity
+  // changes made after playback, even when sessions overlap.
+  let matrixSeed: Promise<void> | undefined;
+  const seedSession: W7PgHarness["seedSession"] = async (options) => {
+    if (!matrixSeed) {
+      const items = vehicleEligibility.listMatrix();
+      for (const row of items) {
+        if (row.supportedProducts.includes("taxi_realtime"))
+          row.supportedProducts.push("taxi_reservation");
+      }
+      matrixSeed = vehicleMatrix.replaceAll(items);
+    }
+    await matrixSeed;
+    return seedW7Session(activePool, options);
+  };
 
   async function prepareFormalBookingCommand(
     session: SeededSession,
