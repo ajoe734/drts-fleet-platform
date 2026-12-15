@@ -1123,13 +1123,14 @@ it.each([
 // Exercise ORDERCORE through the actual qualification/CAS boundary. Only
 // persistence, the transaction and post-commit projections are local doubles.
 function attachOrderWriter(h: Harness) {
-  const insertVoiceOrder = vi.fn(
-    async (_client: unknown, _order: OwnedOrderRecord) => 1,
-  );
-  const updateOrderWithCas = vi.fn(
-    async (_client: unknown, _order: OwnedOrderRecord) =>
-      h.order.aggregateVersion + 1,
-  );
+  type WriteOrder = (
+    client: unknown,
+    order: OwnedOrderRecord,
+  ) => Promise<number>;
+  const insertVoiceOrder = vi.fn<WriteOrder>().mockResolvedValue(1);
+  const updateOrderWithCas = vi
+    .fn<WriteOrder>()
+    .mockResolvedValue(h.order.aggregateVersion + 1);
   const service: OwnedMobilityService = Object.assign(
     Object.create(OwnedMobilityService.prototype),
     {
@@ -1204,6 +1205,37 @@ describe("Codex review of 1a34d986c", () => {
         expect(edit.data.requires_rebooking).toBe(true);
       }
     });
+  });
+
+  it("accepts extra configured luggage space only when the same license fits the existing passengers", async () => {
+    for (const seats of [2, 3]) {
+      const h = await ordinaryTaxi();
+      const { updateOrderWithCas } = attachOrderWriter(h);
+      h.updateMatrix((item) => {
+        if (item.licenseType === "taxi") {
+          item.luggageCapacity = 4;
+          item.seatCount = seats;
+        }
+      });
+      const edit = await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        changes: { luggage_count: 4 },
+      });
+      if (seats === 2) {
+        expect(edit.data.requires_rebooking).toBe(true);
+        expect((await h.cancellation()).data.proposal_ref).toBeUndefined();
+      } else {
+        const ref = String(edit.data.proposal_ref);
+        await h.arm(ref);
+        expect(
+          (await gatewayConfirm(h, ref, ["utt_call-session_2"])).data
+            .receipt_status,
+        ).toBe("succeeded");
+        expect(
+          updateOrderWithCas.mock.calls[0]?.[1].bookingRequirements,
+        ).toMatchObject({ passengerCount: 3, luggageCount: 4 });
+      }
+    }
   });
 
   it("rechecks ordinary edit capacity after playback", async () => {
