@@ -1,5 +1,9 @@
 import type { TenantInvoiceMailView } from "@drts/contracts";
 import type {
+  OpsRevenueExportDescriptor,
+  OpsRevenueExportQuery,
+} from "@drts/contracts";
+import type {
   VoiceCallbackCreateRequest,
   VoiceContactCorrection,
   VoiceContactRolesView,
@@ -3094,6 +3098,59 @@ export class ApiClient {
   }
 
   // ── Reporting & Filing ──
+
+  async getOpsRevenueExportDescriptor(): Promise<OpsRevenueExportDescriptor> {
+    return this.get<OpsRevenueExportDescriptor>(
+      "/api/ops/revenue/export/descriptor",
+    );
+  }
+
+  async downloadOpsRevenueExport(query: OpsRevenueExportQuery): Promise<Blob> {
+    const params = new URLSearchParams({
+      period: query.period,
+      serviceBucket: query.serviceBucket,
+      vehicleId: query.vehicleId,
+      referenceMs: String(query.referenceMs),
+      startMs: String(query.startMs),
+      endMs: String(query.endMs),
+      snapshot: query.snapshot,
+    });
+    const path = `/api/ops/revenue/export?${params}`;
+    const requestPath = this.pathTransform ? this.pathTransform(path) : path;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    try {
+      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+        method: "GET",
+        cache: "no-store",
+        redirect: "error",
+        headers: {
+          ...this.defaultHeaders,
+          Accept: "text/csv",
+          "X-Request-Id": createRequestToken(),
+        },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        const error = parseApiErrorEnvelope(body);
+        throw new ApiClientError({
+          statusCode: response.status,
+          code: error?.code ?? `HTTP_${response.status}`,
+          message: error?.message ?? "Revenue download failed.",
+          retryable: error?.retryable ?? false,
+          rawBody: body,
+        });
+      }
+      const content = await response.blob();
+      if (content.size === 0 || content.type.split(";")[0] !== "text/csv") {
+        throw new Error("Invalid revenue download.");
+      }
+      return content;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
 
   async createReportJob(
     command: CreateReportJobCommand,
