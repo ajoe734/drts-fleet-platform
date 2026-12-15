@@ -6868,3 +6868,100 @@ it.each([
     expect([...d.proposals.values()].at(-1)?.taskRef).toBe(task.task_ref);
   },
 );
+
+it.each([
+  "unchanged",
+  "once",
+  "twice",
+  "before wait",
+  "invalidated",
+  "missing",
+  "ambiguous",
+  "tampered",
+  "lease",
+  "replacement",
+  "revoked",
+  "unverified queue",
+  "accepted",
+  "expired",
+  "base changed",
+])(
+  "VA-R06 AB verifies the latest callback window after withdrawing from the queue (%s)",
+  async (scenario) => {
+    const { f, d, wire, edit, original, handoffRef, cancel } =
+      await activeCallbackToWait(true, scenario === "before wait");
+    const windows =
+      scenario === "unchanged"
+        ? []
+        : scenario === "twice"
+          ? ["evening", "afternoon"]
+          : ["evening"];
+    for (const window of windows) {
+      wire.propose("handoff", window, "prepare_callback", {
+        ...edit,
+        callback_window: window,
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual([window, "ok"]);
+    }
+    const preview = [...d.proposals.values()].at(-1)!;
+    await cancel();
+    d.state.session.conversationMode = "active";
+    f.store.execute = d.throughGateway;
+    if (scenario === "invalidated") preview.status = "invalidated";
+    if (scenario === "missing") d.proposals.delete(preview.proposalRef);
+    if (scenario === "ambiguous")
+      d.proposals.set("duplicate", { ...preview, proposalRef: "duplicate" });
+    if (scenario === "tampered") preview.payload.callbackWindow = "other";
+    if (scenario === "lease") preview.payload.waitingLeaseEpoch = 10;
+    if (scenario === "replacement")
+      preview.payload.replaceHandoffRef = handoffRef;
+    if (scenario === "revoked") d.grants.length = 0;
+    if (scenario === "unverified queue")
+      vi.spyOn(f.queue, "getHandoffItem").mockResolvedValueOnce(null);
+    if (scenario === "accepted")
+      d.state.confirmation = { state: "accepted", intentId: original.intentId };
+    if (scenario === "expired") preview.status = "expired";
+    if (scenario === "base changed") original.payload.callbackWindow = "other";
+    const before = d.proposals.size;
+    wire.close();
+    await tick(500);
+    const w = f.wires[2]!;
+    w.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+    expect(d.proposals.size).toBe(before);
+    const task = restoredProjection(w).tasks[0]!;
+    expect(task).toMatchObject({
+      operation_ref: original.operationRef,
+      revalidation_required: true,
+    });
+    expect(JSON.stringify(task)).not.toContain(handoffRef);
+    if (
+      ["unchanged", "once", "twice", "before wait", "expired"].includes(
+        scenario,
+      )
+    ) {
+      const call = restoredPreparation(w);
+      expect(call.args).toMatchObject({
+        callback_window: windows.at(-1) ?? "tomorrow",
+      });
+      w.start("resume");
+      w.propose("resume", "renew", call.name, call.args);
+      await tick();
+      expect(w.outputs()).toEqual([["renew", "ok"]]);
+      expect([...d.proposals.values()].at(-1)).toMatchObject({
+        operationRef: original.operationRef,
+        proposalVersion: preview.proposalVersion + 1,
+        payload: {
+          callbackWindow: preview.payload.callbackWindow,
+          replaceHandoffRef: null,
+        },
+      });
+    } else expect(task.revalidation).toBeUndefined();
+    expect(d.rows.size).toBe(1);
+    expect((await f.queue.getHandoffItem(handoffRef))?.status).toBe(
+      "cancelled",
+    );
+  },
+);
