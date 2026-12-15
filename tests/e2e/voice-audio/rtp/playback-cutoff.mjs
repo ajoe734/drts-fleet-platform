@@ -526,23 +526,36 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       );
     },
   );
+  // A claimed positive speech candidate must be backed by the payload this
+  // module can itself decode -- an externally-supplied `speech` object that
+  // was computed for different bytes than the ones actually carried on this
+  // frame (e.g. a fixture mutated after its evidence was derived) is a
+  // contradiction this module can catch without re-deriving VAD: the same
+  // decode-after-silence check already used for the callee leg
+  // (`isAudibleFrame`) applies equally to any single frame regardless of
+  // direction. This is checked against *every* caller arrival -- not only
+  // the one representative (first-arrival) frame `callerFrames` below keeps
+  // for onset detection -- because a later duplicate arrival of the same
+  // sequence can carry `speech` metadata that agrees with the first
+  // arrival's (so the `sameCallerSpeech` consistency check above finds no
+  // contradiction between the two) while that duplicate's *own* payload was
+  // mutated after its evidence was computed; checking only the
+  // representative frame would silently let that duplicate's own mismatch
+  // through uncaught.
+  for (const packet of callerPackets) {
+    const speech = validateCallerSpeech(packet.speech);
+    requireValue(
+      !speech.speechCandidate || isAudibleFrame(packet, profile),
+      "speech_evidence_contradicts_silent_payload",
+    );
+  }
   const callerFrames = [...callerFirstArrivalIndexBySeq.values()].map(
     (index) => {
       const packet = callerPackets[index];
-      const speech = validateCallerSpeech(packet.speech);
-      // A claimed positive speech candidate must be backed by the payload
-      // this module can itself decode -- an externally-supplied `speech`
-      // object that was computed for different bytes than the ones actually
-      // carried on this frame (e.g. a fixture mutated after its evidence was
-      // derived) is a contradiction this module can catch without
-      // re-deriving VAD: the same decode-after-silence check already used
-      // for the callee leg (`isAudibleFrame`) applies equally to any single
-      // frame regardless of direction.
-      requireValue(
-        !speech.speechCandidate || isAudibleFrame(packet, profile),
-        "speech_evidence_contradicts_silent_payload",
-      );
-      return { arrivalMs: packet.arrivalMs, speech };
+      return {
+        arrivalMs: packet.arrivalMs,
+        speech: validateCallerSpeech(packet.speech),
+      };
     },
   );
 
@@ -652,17 +665,25 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       reasons.push(CUTOFF_REASONS.OLD_FRAME_AFTER_NEW_GENERATION_ENDED);
     }
 
-    // The unattributed-gap check covers the full remainder of the observed
-    // capture, not just the span between the two anchors -- an unattributed
-    // frame arriving after both anchors could still be an unidentified
-    // tail of old-generation audio, and a narrower window would miss it.
-    const windowStartMs = Math.min(bargeInStartMs, lastOldFrame.arrivalMs);
-    const windowEndMs = Math.max(...frames.map((frame) => frame.arrivalMs));
+    // The unattributed-gap check covers every callee observation in this
+    // capture -- not just the span between the two anchors, nor only the
+    // remainder after them. An unattributed frame can hide a missed
+    // old-generation observation anywhere the continuity chain below
+    // depends on: after both anchors (an unidentified tail), but just as
+    // much *before* `bargeInStartMs` -- including one reordered to arrive
+    // earlier than any known old-generation frame, or one that used to
+    // carry old-generation attribution before that attribution went
+    // missing. Narrowing the start of this window to `lastOldFrame` (itself
+    // computed only from *attributed* old frames) would let exactly that
+    // last case through: dropping a single known old frame's attribution
+    // removes it from `lastOldFrame`'s own candidate set, which can also
+    // move `lastOldFrame` itself earlier and silently shrink this window
+    // past the very gap that frame's disappearance created -- turning a
+    // previously-unexplained observation gap into a falsely confirmed
+    // clean result simply by making that one frame's evidence invisible to
+    // both this check and the continuity chain below.
     const hasUnattributedInWindow = frames.some(
-      (frame) =>
-        frame.attribution === null &&
-        frame.arrivalMs >= windowStartMs &&
-        frame.arrivalMs <= windowEndMs,
+      (frame) => frame.attribution === null,
     );
     if (hasUnattributedInWindow) {
       reasons.push(CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW);

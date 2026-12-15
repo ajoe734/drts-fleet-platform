@@ -783,6 +783,35 @@ test("S4: a caller frame's claimed speech candidacy is rejected when its own (mu
   );
 });
 
+test("S4 (duplicate arrival): a repeated caller sequence's later arrival must have its own payload checked too, not only the first arrival's", () => {
+  // Both arrivals of the same sequence start with an identical, genuinely
+  // audible payload (byte 49), so their `speech` metadata -- computed once
+  // at construction time -- agrees with each other (the duplicate
+  // `sameCallerSpeech` consistency check above finds no contradiction
+  // between the two). The *second* arrival's payload is then mutated to
+  // silence (the PCMU silence byte) without recomputing `speech` -- the
+  // same stale-evidence defect as S4 above, but on the duplicate arrival
+  // the duplicate-consistency check alone cannot catch: comparing only the
+  // two `speech` objects to each other says nothing about whether either
+  // one still matches its *own* current payload, and the representative
+  // frame `callerFrames` keeps for onset detection is always the *first*
+  // arrival (still unmutated, byte 49), never this second one.
+  const caller = buildCallerTrack({
+    positions: [0, 0],
+    arrivals: [20, 40],
+    payloadByte: () => 49,
+  });
+  caller[1].payload.fill(PCMU_SILENCE_BYTE);
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  assert.throws(
+    () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    /speech_evidence_contradicts_silent_payload/,
+  );
+});
+
 test("S5: a callee payload that is only a length-bearing object, not real bytes, is rejected rather than fabricating clipped samples", () => {
   // `{ length: 160 }` is not a `Uint8Array`; `Uint8Array.from` on it (as
   // `track-analysis.mjs`'s own `reconstructTrackPcm` would do, were this
@@ -1391,6 +1420,50 @@ test("W2: the same isolated old frame, delayed until it coincides exactly with t
   ]);
 });
 
+test("W1 (dropped attribution): dropping the only earlier old frame's attribution must not turn W1's own indeterminate result into a falsely clean one", () => {
+  // Same capture as W1, except p0's attribution (the earlier of only two
+  // old-generation frames) is cleared. `lastOldFrame` is unaffected (it
+  // was always p1, not p0), so a fix that only widened the unattributed
+  // window relative to `lastOldFrame` would still miss this.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, 160, 220],
+    attributionFor: (pos) => (pos === 0 ? null : attribution(pos < 2 ? 1 : 2)),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, -20);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.counts.unattributedFrameCount, 1);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW]);
+});
+
+test("W2 (dropped attribution): the same dropped earlier old frame, with the lone remaining old frame landing exactly on the onset, still must not be confirmed clean", () => {
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, 200, 220],
+    attributionFor: (pos) => (pos === 0 ? null : attribution(pos < 2 ? 1 : 2)),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 20);
+  assert.equal(result.bargeInCutoffMs, 20);
+  assert.equal(result.counts.unattributedFrameCount, 1);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW]);
+});
+
 test("W3: an isolated, reordered, silent old frame landing just before the onset cannot bridge the gap left by the last audible old frame's own much earlier arrival", () => {
   // The old generation's last genuinely audible frame arrived at 40ms; a
   // lower-sequence, silent (0x7f) straggler then arrives at 180ms, just
@@ -1584,10 +1657,12 @@ test("Y1: a lower-sequence old frame reordered in after the anchor has already a
 });
 
 test("Y2: a single hop's extra delay cannot be cancelled by the slack the earlier, on-time hops banked against a single fixed reference", () => {
-  // Five frames (seq0-seq4) each arrive exactly on time, 20ms apart
-  // (80/85/90/95/100ms -- each hop's own arrival delta already tracks its
-  // media advance, so nothing beyond ordinary jitter is in play through
-  // 100ms). The sixth (seq5) then arrives at 180ms: an isolated 80ms
+  // Five frames (seq0-seq4) each arrive 5ms apart (80/85/90/95/100ms) --
+  // comfortably ahead of their 20ms-per-hop media advance, so each hop's
+  // own offset against the fixed reference (seq0 at 80ms) only grows more
+  // negative and stays well within tolerance; nothing beyond this
+  // early-but-bounded arrival is in play through 100ms. The sixth (seq5)
+  // then arrives at 180ms: an isolated 80ms
   // arrival delta for only 20ms of media advance from the fifth frame --
   // 60ms of fresh drift, over the 40ms bound. Comparing only against the
   // single fixed reference (seq0 at 80ms) instead measures seq5's 100ms
@@ -1668,6 +1743,154 @@ test("Y (control): ten frames each arriving exactly on time, 20ms apart, are cer
   assert.equal(result.bargeInCutoffMs, 0);
   assert.equal(result.determinable, true);
   assert.deepEqual(result.reasons, []);
+});
+
+test("Z1: dropping one mid-chain old frame's own attribution must not turn a correctly-indeterminate chain result into a falsely clean one", () => {
+  // The continuity chain above only ever walks *attributed* old frames
+  // (`oldFrames`); the unattributed-window check used to start only at
+  // `min(bargeInStartMs, lastOldFrame.arrivalMs)` -- derived from that same
+  // `lastOldFrame`. With p0@110, p1@115, p2@180 all attributed, the chain
+  // extends from p0 to p1 (5ms arrival delta for 20ms media advance) but
+  // not from p1 to p2 (45ms arrival delta for 20ms media advance, over the
+  // 40ms bound), stopping at p1 -- an 85ms gap to the 200ms onset.
+  // Clearing p1's attribution removes it from `oldFrames` entirely (the
+  // chain then has only p0 and p2, and the p0->p2 hop's own offset is back
+  // inside tolerance) *without moving `lastOldFrame`* (still p2 either
+  // way) -- so the window-based check must not rely on `lastOldFrame` to
+  // notice the frame that went missing.
+  const caller = callerSilentUntilOnset();
+  const positions = [0, 1, 2, 3];
+  const arrivals = [110, 115, 180, 220];
+  const fullAttribution = buildCalleeTrack({
+    positions,
+    arrivals,
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const full = measurePlaybackCutoff(
+    mergeCall(caller, fullAttribution),
+    selector,
+  );
+  assert.equal(full.bargeInStartMs, 200);
+  assert.equal(full.residualAudibleFrameCount, 0);
+  assert.equal(full.cutoffDelayMs, 0);
+  assert.equal(full.bargeInCutoffMs, 0);
+  assert.equal(full.determinable, false);
+  assert.deepEqual(full.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+
+  const p1Dropped = buildCalleeTrack({
+    positions,
+    arrivals,
+    attributionFor: (pos) => (pos === 1 ? null : attribution(pos < 3 ? 1 : 2)),
+  });
+  const dropped = measurePlaybackCutoff(mergeCall(caller, p1Dropped), selector);
+  assert.equal(dropped.bargeInStartMs, full.bargeInStartMs);
+  assert.equal(
+    dropped.residualAudibleFrameCount,
+    full.residualAudibleFrameCount,
+  );
+  assert.equal(dropped.cutoffDelayMs, full.cutoffDelayMs);
+  assert.equal(dropped.bargeInCutoffMs, full.bargeInCutoffMs);
+  assert.equal(dropped.counts.unattributedFrameCount, 1);
+  assert.equal(dropped.determinable, false);
+  assert.deepEqual(dropped.reasons, [CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW]);
+});
+
+test("Z2: the same dropped-attribution gap, with a residual frame still reported but not confirmed", () => {
+  // Same shape as Z1, but p2 arrives exactly at the 200ms onset, so it is
+  // itself a residual frame. Dropping p1's attribution must not promote
+  // that residual from "reported but unconfirmed" to "confirmed clean
+  // interruption" either -- the reported numbers must stay the same, only
+  // `determinable`/`reasons` may change (to flag the missing evidence,
+  // never to clear it).
+  const caller = callerSilentUntilOnset();
+  const positions = [0, 1, 2, 3];
+  const arrivals = [130, 135, 200, 220];
+  const fullAttribution = buildCalleeTrack({
+    positions,
+    arrivals,
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const full = measurePlaybackCutoff(
+    mergeCall(caller, fullAttribution),
+    selector,
+  );
+  assert.equal(full.bargeInStartMs, 200);
+  assert.equal(full.residualAudibleFrameCount, 1);
+  assert.equal(full.cutoffDelayMs, 20);
+  assert.equal(full.bargeInCutoffMs, 20);
+  assert.equal(full.determinable, false);
+  assert.deepEqual(full.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+
+  const p1Dropped = buildCalleeTrack({
+    positions,
+    arrivals,
+    attributionFor: (pos) => (pos === 1 ? null : attribution(pos < 3 ? 1 : 2)),
+  });
+  const dropped = measurePlaybackCutoff(mergeCall(caller, p1Dropped), selector);
+  assert.equal(dropped.bargeInStartMs, full.bargeInStartMs);
+  assert.equal(
+    dropped.residualAudibleFrameCount,
+    full.residualAudibleFrameCount,
+  );
+  assert.equal(dropped.cutoffDelayMs, full.cutoffDelayMs);
+  assert.equal(dropped.bargeInCutoffMs, full.bargeInCutoffMs);
+  assert.equal(dropped.counts.unattributedFrameCount, 1);
+  assert.equal(dropped.determinable, false);
+  assert.deepEqual(dropped.reasons, [CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW]);
+});
+
+test("Z3: a dropped frame reordered in before every other known old frame cannot be bounded by narrowing the window to firstOldFrameArrivalMs either", () => {
+  // p1 (seq1) arrives first, at 100ms -- *before* p0 (seq0) at 110ms, which
+  // is itself the earliest-sequence old frame. Dropping p1's attribution
+  // removes the single earliest observation in the whole capture. A
+  // narrower fix that moved the unattributed-window's start to
+  // `firstOldFrameArrivalMs` (the earliest *attributed* old frame, 110ms
+  // once p1 is dropped) would still miss it, because that boundary itself
+  // moved later as a direct result of the very attribution loss it is
+  // supposed to catch. Only a window anchored to the full observed capture
+  // -- not to any value computed from the remaining attributed frames --
+  // can see it.
+  const caller = callerSilentUntilOnset();
+  const positions = [1, 0, 2, 3];
+  const arrivals = [100, 110, 180, 220];
+  const fullAttribution = buildCalleeTrack({
+    positions,
+    arrivals,
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const full = measurePlaybackCutoff(
+    mergeCall(caller, fullAttribution),
+    selector,
+  );
+  assert.equal(full.bargeInStartMs, 200);
+  assert.equal(full.residualAudibleFrameCount, 0);
+  assert.equal(full.cutoffDelayMs, 0);
+  assert.equal(full.bargeInCutoffMs, 0);
+  assert.equal(full.determinable, false);
+  assert.deepEqual(full.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+
+  const p1Dropped = buildCalleeTrack({
+    positions,
+    arrivals,
+    attributionFor: (pos) => (pos === 1 ? null : attribution(pos < 3 ? 1 : 2)),
+  });
+  const dropped = measurePlaybackCutoff(mergeCall(caller, p1Dropped), selector);
+  assert.equal(dropped.bargeInStartMs, full.bargeInStartMs);
+  assert.equal(
+    dropped.residualAudibleFrameCount,
+    full.residualAudibleFrameCount,
+  );
+  assert.equal(dropped.cutoffDelayMs, full.cutoffDelayMs);
+  assert.equal(dropped.bargeInCutoffMs, full.bargeInCutoffMs);
+  assert.equal(dropped.counts.unattributedFrameCount, 1);
+  assert.equal(dropped.determinable, false);
+  assert.deepEqual(dropped.reasons, [CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW]);
 });
 
 test("source identity: callIdHash and both playbackIdHash selector fields must be real 64-character hex digests, the same format every other *Hash field in this evidence contract already requires", () => {
