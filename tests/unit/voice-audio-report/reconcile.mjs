@@ -186,16 +186,27 @@ function scopeIdentity(candidateSha, profile, scopeSha256) {
 // function of the bundle's own already-public JSON, so matching those
 // values alone -- as earlier review rounds showed -- can be replicated by a
 // caller that never resolved or hashed a single artifact byte. Genuineness
-// is instead tracked by *object identity*: `verifyAttemptArtifacts` below is
-// the only function that can produce a value `recordAttempt` accepts, and it
-// does so by actually calling the real `verifyBundleArtifacts` (performing
-// the byte-level resolve/hash/PCM/echo checks `evidence/store.mjs` defines)
-// and registering its exact return object in this module-private
-// `WeakSet`. A structurally identical object literal built by any other
-// means is never a member of this `WeakSet` and is therefore always
-// rejected -- there is no longer any shape a caller can forge by
-// recomputing public bundle fields.
-const verifiedArtifactAttestations = new WeakSet();
+// is instead tracked by *object identity*, via this module-private
+// `WeakMap`: `verifyAttemptArtifacts` below is the only function that can
+// produce a value `recordAttempt` accepts, and it does so by actually
+// calling the real `verifyBundleArtifacts` (performing the byte-level
+// resolve/hash/PCM/echo checks `evidence/store.mjs` defines).
+//
+// Object identity alone is not enough, though: a plain mutable object
+// registered in a `WeakSet` can still be *mutated in place* after real
+// verification -- e.g. overwriting its own `runSha256`/`scopeSha256`/
+// `planSha256`/`livePasses`/`budgetVerified` fields to match a second,
+// never-verified bundle -- and would still pass a membership-plus
+// -current-fields check for that second bundle, since the check has no
+// record of what was true *at verification time*. This `WeakMap` instead
+// stores a frozen snapshot of the verified digest captured the moment
+// verification happened; `recordAttempt` below compares an attempt's
+// bundle only against that immutable snapshot, never against the returned
+// object's own (potentially mutated) current fields. The returned
+// attestation object is itself frozen too, so there is no supported way to
+// mutate it at all -- but even disregarding that, the snapshot used for
+// comparison can never drift from what was genuinely verified.
+const verifiedArtifactAttestations = new WeakMap();
 
 /**
  * The only supported way to obtain a value for an attempt's
@@ -203,22 +214,25 @@ const verifiedArtifactAttestations = new WeakSet();
  * `verifyBundleArtifacts(bundle, pins, resolveArtifact)` -- the resolver is
  * the caller's own artifact byte source (an in-memory map in tests, the
  * authorized hosted environment's controlled-artifact store in a formal
- * run) -- and returns an attestation object that `recordAttempt` can
- * recognize as genuine. A caller that wants to assert unverified evidence
- * simply omits `artifactVerification` entirely; there is no path to a
- * value this function did not itself produce.
+ * run) -- and returns a frozen attestation object that `recordAttempt` can
+ * recognize as genuine, together with an immutable snapshot of its digest
+ * recorded at this exact moment. A caller that wants to assert unverified
+ * evidence simply omits `artifactVerification` entirely; there is no path
+ * to a value this function did not itself produce, and no way to make its
+ * later behavior diverge from what was true when it was produced.
  */
 export async function verifyAttemptArtifacts(bundle, pins, resolveArtifact) {
   const result = await verifyBundleArtifacts(bundle, pins, resolveArtifact);
-  const attestation = {
+  const snapshot = Object.freeze({
     runSha256: result.runSha256,
     scopeSha256: result.scopeSha256,
     planSha256: result.planSha256,
     livePasses: result.livePasses,
     budgetVerified: result.budgetVerified,
     verifiedArtifactCount: result.verifiedArtifactCount,
-  };
-  verifiedArtifactAttestations.add(attestation);
+  });
+  const attestation = Object.freeze({ ...snapshot });
+  verifiedArtifactAttestations.set(attestation, snapshot);
   return attestation;
 }
 
@@ -399,23 +413,31 @@ function recordAttempt(attempt, path, state) {
   // bytes; `artifactVerification` below is how a caller that genuinely ran
   // `verifyAttemptArtifacts` (which itself calls `evidence/store.mjs`'s real
   // `verifyBundleArtifacts`) hands over that result. Acceptance requires
-  // both (a) `WeakSet` membership -- proof this exact object was produced by
-  // a real, byte-level verification call, never a hand-assembled lookalike
-  // -- and (b) that its `runSha256`/`scopeSha256`/`planSha256` match this
-  // exact bundle's own `validateBundle` summary, since `runSha256` hashes
+  // both (a) a `WeakMap` entry -- proof this exact object was produced by a
+  // real, byte-level verification call, never a hand-assembled lookalike --
+  // and (b) that the *immutable snapshot recorded at verification time*
+  // (never the passed-in object's own, potentially since-mutated, current
+  // fields) has `runSha256`/`scopeSha256`/`planSha256` matching this exact
+  // bundle's own `validateBundle` summary, since `runSha256` hashes
   // `bundle.run` (which transitively hashes every case's full record,
   // including every controlled-artifact reference it carries); a caller
   // cannot attach a genuine attestation obtained for a *different* bundle to
-  // this one. Its absence is treated as unverified rather than as a pass.
+  // this one, and cannot launder that mismatch by mutating the attestation
+  // object's own fields after the fact, since those fields are never what
+  // is compared. Its absence is treated as unverified rather than as a pass.
   const summary = validateBundle(bundle, pins);
+  const verifiedSnapshot =
+    artifactVerification === undefined
+      ? undefined
+      : verifiedArtifactAttestations.get(artifactVerification);
   check(
     artifactVerification === undefined ||
-      (verifiedArtifactAttestations.has(artifactVerification) &&
-        artifactVerification.runSha256 === summary.runSha256 &&
-        artifactVerification.scopeSha256 === summary.scopeSha256 &&
-        artifactVerification.planSha256 === summary.planSha256 &&
-        artifactVerification.livePasses === summary.structuralLivePasses &&
-        artifactVerification.budgetVerified === summary.budgetVerified),
+      (verifiedSnapshot !== undefined &&
+        verifiedSnapshot.runSha256 === summary.runSha256 &&
+        verifiedSnapshot.scopeSha256 === summary.scopeSha256 &&
+        verifiedSnapshot.planSha256 === summary.planSha256 &&
+        verifiedSnapshot.livePasses === summary.structuralLivePasses &&
+        verifiedSnapshot.budgetVerified === summary.budgetVerified),
     `${path}.artifactVerification`,
     "invalid_artifact_verification",
   );
@@ -528,39 +550,56 @@ function retestGroupKey(candidateSha, profile, fixTaskId) {
   return JSON.stringify([candidateSha, profile, fixTaskId]);
 }
 
-// Indexes every `passed`, explicitly `retestOf`-tagged attempt across *all*
-// cases (not just one case's own history) by the exact candidate SHA +
-// profile + fix-task identity it declared itself a retest of. Grouping is
-// global because a remediation's own `retestScope` can name multiple cases,
-// and whether that claim is fulfilled can only be answered by looking at
-// every named case's history at once, not any single case's history in
-// isolation.
+// Identifies every candidate SHA + profile + fix-task identity a later
+// attempt has ever declared itself a retest of (via the explicit `retestOf`
+// tag), across *all* cases -- grouping is global because a remediation's own
+// `retestScope` can name multiple cases, and whether that claim is fulfilled
+// can only be answered by looking at every named case's history at once, not
+// any single case's history in isolation.
+//
+// For each such group, `byCase` records -- for every case, not just those
+// whose attempts happened to carry the `retestOf` tag -- the single *latest*
+// (by `attemptedAt`) attempt under that exact candidate SHA + profile. This
+// is deliberately not "the first passing attempt": a candidate SHA's own
+// later attempt for the same case/profile can regress from a pass to a
+// fail/blocked/not_run, and an earlier pass that the SHA's own subsequent
+// attempt superseded must never be read back out as if it were still that
+// SHA's current, governing result for the case. `remediationFulfilled`
+// below only credits a group's case as retested when this latest entry
+// itself is a formal `passed`.
 function buildRetestIndex(state) {
   const groups = new Map();
-  for (const [caseId, history] of state.caseHistories) {
+  for (const [, history] of state.caseHistories) {
     for (const entry of history) {
-      if (entry.formalStatus !== "passed" || !entry.retestOfFixTaskId) {
-        continue;
-      }
+      if (!entry.retestOfFixTaskId) continue;
       const key = retestGroupKey(
         entry.candidateSha,
         entry.profile,
         entry.retestOfFixTaskId,
       );
-      let group = groups.get(key);
-      if (!group) {
-        group = {
+      if (!groups.has(key)) {
+        groups.set(key, {
           candidateSha: entry.candidateSha,
           profile: entry.profile,
           fixTaskId: entry.retestOfFixTaskId,
-          byCase: new Map(),
-        };
-        groups.set(key, group);
+        });
       }
-      const existing = group.byCase.get(caseId);
-      if (!existing || entry.attemptedAt < existing.attemptedAt) {
-        group.byCase.set(caseId, entry);
+    }
+  }
+  for (const group of groups.values()) {
+    group.byCase = new Map();
+    for (const [caseId, history] of state.caseHistories) {
+      let latest = null;
+      for (const entry of history) {
+        if (
+          entry.candidateSha !== group.candidateSha ||
+          entry.profile !== group.profile
+        ) {
+          continue;
+        }
+        if (!latest || entry.attemptedAt > latest.attemptedAt) latest = entry;
       }
+      if (latest) group.byCase.set(caseId, latest);
     }
   }
   return [...groups.values()];
@@ -590,6 +629,14 @@ function buildRetestIndex(state) {
 // the same-case/known-owner checks in `remediationGaps`). A failure that
 // never named a real fix task, owner or retest scope has no remediation for
 // any later attempt to be a retest of.
+//
+// `group.byCase.get(scopedCaseId)` (see `buildRetestIndex`) is the retest
+// SHA/profile's own *latest* attempt for that case, not merely some earlier
+// attempt that happened to pass -- so this also re-checks `formalStatus ===
+// "passed"` here explicitly: a scoped case whose latest attempt under the
+// claimed retest SHA/profile has since regressed to a fail/blocked/not_run
+// must never be treated as fulfilled just because an earlier attempt under
+// that same SHA/profile once passed.
 function remediationFulfilled(entry, retestGroups, state) {
   if (!entry.remediation) return false;
   const { fixTaskId, retestScope } = entry.remediation;
@@ -600,7 +647,11 @@ function remediationFulfilled(entry, retestGroups, state) {
       group.candidateSha !== entry.candidateSha &&
       retestScope.every((scopedCaseId) => {
         const retestEntry = group.byCase.get(scopedCaseId);
-        if (!retestEntry || !(retestEntry.attemptedAt > entry.attemptedAt)) {
+        if (
+          !retestEntry ||
+          retestEntry.formalStatus !== "passed" ||
+          !(retestEntry.attemptedAt > entry.attemptedAt)
+        ) {
           return false;
         }
         const scopedCaseEntry = state.caseEntries.get(scopedCaseId);

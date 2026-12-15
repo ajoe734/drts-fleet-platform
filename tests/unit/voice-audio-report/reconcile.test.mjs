@@ -2155,3 +2155,247 @@ test("a multi-case retestScope's gap is not cleared until every case the claim n
   const resolvedA03 = resolved.cases.find((entry) => entry.caseId === "VA-A03");
   assert.deepEqual(resolvedA03.attempts[0].gaps, []);
 });
+
+test("a verified artifact attestation cannot be mutated to borrow its genuine identity for a different, unverified bundle", async () => {
+  const d2CaseMap = caseMap([
+    {
+      case_id: "VA-L03",
+      group: "VA-L",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+      ],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const verifiedAttempt = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-genuine-bundle-a",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-genuine-bundle-a",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  const genuine = await genuineArtifactVerificationFor(verifiedAttempt);
+
+  const unverifiedAttempt = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-never-verified-bundle-b",
+    attemptedAt: "2026-12-14T01:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-never-verified-bundle-b",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  const bForgedSummary = validateBundle(
+    unverifiedAttempt.bundle,
+    unverifiedAttempt.pins,
+  );
+
+  // The prior review round's exact minimal reproduction: after `genuine`
+  // passes real verification for bundle A, mutate its own public fields in
+  // place to match bundle B's hashes, keeping the same object identity (so
+  // a membership-only check would still see it as "the genuine object").
+  // `verifyAttemptArtifacts` now returns a frozen object, so the mutation
+  // itself must throw before it can ever reach `recordAttempt`.
+  assert.throws(() => {
+    genuine.runSha256 = bForgedSummary.runSha256;
+  }, TypeError);
+  assert.throws(() => {
+    genuine.scopeSha256 = bForgedSummary.scopeSha256;
+  }, TypeError);
+  assert.throws(() => {
+    genuine.planSha256 = bForgedSummary.planSha256;
+  }, TypeError);
+
+  // Even disregarding the (now-impossible) mutation: the still-A-bound
+  // attestation's internally-tracked verified snapshot was captured at
+  // verification time, never re-read from the mutable object's current
+  // fields, so attaching the untouched object to B's attempt is still
+  // rejected -- B's bytes were never resolved or hashed.
+  unverifiedAttempt.artifactVerification = genuine;
+  const result = reconcileMilestoneEvidenceForTesting(d2CaseMap, [
+    unverifiedAttempt,
+  ]);
+  assert.equal(result.rejected.length, 1);
+  assert.equal(result.rejected[0].code, "invalid_artifact_verification");
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.deepEqual(reconciled.attempts, []);
+});
+
+test("a new candidate SHA's own later failure for the same case/profile/fix-task is never masked by an earlier pass under that same SHA", () => {
+  const d1OnlyCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const originalFailure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-regressed-retest-original-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-regressed-retest-original-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-A03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-007",
+        retestScope: ["VA-A03"],
+      },
+    },
+  });
+  // Under the new candidate SHA, the retest first passes, then -- on a
+  // later attempt, same SHA/profile/fix task -- actually regresses to a
+  // fail. The case's real, current state under this SHA is "failed"; an
+  // earlier pass that this very SHA's own later attempt superseded must
+  // never be read back out as if the remediation succeeded.
+  const retestPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-regressed-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-regressed-retest-pass" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-007" },
+  });
+  const retestRegression = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-regressed-retest-fail",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-regressed-retest-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-007" },
+  });
+  const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
+    originalFailure,
+    retestPass,
+    retestRegression,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
+  assert.equal(reconciled.attempts[2].formalStatus, "failed");
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "an earlier pass that the same retest SHA's own later attempt regressed from must never clear the original failure's gap",
+  );
+  const retestScopeEntry = reconciled.byScope.find(
+    (scope) => scope.candidateSha === CANDIDATE_B,
+  );
+  assert.equal(retestScopeEntry.latestFormalStatus, "failed");
+});
+
+test("a multi-case retestScope with every named case initially retested and passing is not cleared if any one of them later regresses to a fail under the claimed retest SHA", () => {
+  const twoCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+    {
+      case_id: "VA-A04",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const remediation = {
+    "VA-A03": {
+      owner: "VCS-JOURNEYQA-001",
+      fixTaskId: "VOICE-E2E-FAULT-008",
+      retestScope: ["VA-A03", "VA-A04"],
+    },
+  };
+  const failingA03 = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-regress-multiscope-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-regress-multiscope-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation,
+  });
+  const a03Retest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-regress-multiscope-retest",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-regress-multiscope-retest" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-008" },
+  });
+  const a04Retest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A04",
+    runKey: "va-a04-regress-multiscope-retest",
+    attemptedAt: "2026-12-14T02:05:00.000Z",
+    record: passRecord({ runKey: "va-a04-regress-multiscope-retest" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-008" },
+  });
+  // VA-A04 then regresses, under the exact same retest SHA/profile/fix
+  // task, to a fail -- after both cases the claim named had already passed
+  // once.
+  const a04Regression = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A04",
+    runKey: "va-a04-regress-multiscope-fail",
+    attemptedAt: "2026-12-14T02:10:00.000Z",
+    record: failRecord({
+      runKey: "va-a04-regress-multiscope-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-008" },
+  });
+  const result = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
+    failingA03,
+    a03Retest,
+    a04Retest,
+    a04Regression,
+  ]);
+  const reconciledA03 = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.ok(
+    reconciledA03.attempts[0].gaps.includes("pending_remediation_verification"),
+    "VA-A04's later regression under the claimed retest SHA must prevent VA-A03's original failure from clearing, even though VA-A04 had passed once",
+  );
+});
