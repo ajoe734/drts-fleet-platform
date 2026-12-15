@@ -4953,3 +4953,56 @@ it.each(["unissued", "omitted", "other trip"])(
     expect(rows.size).toBe(intents.length);
   },
 );
+
+it("VA-R06 O releases a restarted call ID only after the missing preparation has been verified and saved", async () => {
+  const { f, d, original, gate, resume } = await interruptedPreparation(
+    "prepare_booking_change",
+  );
+  const next = await resume();
+  const call = restoredPreparation(next, 1);
+  next.start("retry");
+  next.propose("retry", "second", call.name, {
+    ...call.args,
+    task_ref: "wrong",
+  });
+  await tick();
+  expect(next.outputs()).toEqual([]);
+  next.propose("retry", "second", call.name, call.args);
+  next.propose("retry", "second", call.name, call.args);
+  gate.release();
+  await tick();
+  expect(next.outputs()).toEqual([["second", "ok"]]);
+  expect(d.rows.size).toBe(2);
+  expect(d.proposals.size).toBe(3);
+  expect(original.status).toBe("invalidated");
+  next.close();
+  await tick(500);
+  const final = f.wires[2]!;
+  final.ready();
+  await tick();
+  expect(restoredProjection(final).tasks[1]?.operation_ref).toBe(
+    original.operationRef,
+  );
+  expect(restoredPreparation(final, 1)).toEqual(call);
+});
+
+it("VA-R06 O keeps the interrupted proposal inaccessible to a normal provider lookup", async () => {
+  const { f, d, original, gate } = await interruptedPreparation(
+    "prepare_booking_change",
+  );
+  f.scopes.push(["session_execute", "order_read_bound"]);
+  const result = await d.invoke(
+    {
+      name: "get_operation_status",
+      args: { operation_ref: original.operationRef },
+    },
+    2,
+    "reconcile_" + original.proposalRef + "_" + randomUUID(),
+  );
+  expect(result.outcome).toBe("ok");
+  expect(result.data.revalidation).toBeUndefined();
+  expect(result.data.reconciled_proposal_ref).toBeUndefined();
+  gate.release();
+  await tick();
+  expect(f.store.writes).toHaveLength(2);
+});
