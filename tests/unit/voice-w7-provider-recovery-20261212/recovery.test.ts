@@ -7740,3 +7740,122 @@ it.each(
     }
   },
 );
+
+it.each(["pickup", "dropoff"] as const)(
+  "VA-R06 AE a change must not silently add the other selected stop (%s)",
+  async (field) => {
+    const { d, first, args, reconnect, search, select } = await selectedTrip();
+    const key =
+      field === "pickup" ? "pickup_location_ref" : "dropoff_location_ref";
+    const request = {
+      task_ref: args.task_ref,
+      booking_ref: "order",
+      changes: { [key]: args[key], passenger_count: 3 },
+    };
+    first.propose("initial", "edit", "prepare_booking_change", request);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["edit", "ok"]);
+    const latest = await select(
+      await search(field, "Elsewhere", args.task_ref),
+    );
+    const wire = await reconnect();
+    const retry = restoredPreparation(wire);
+    expect(retry.args).toEqual({
+      ...request,
+      changes: { passenger_count: 3, [key]: latest.location_ref },
+    });
+    wire.propose("resumed", "renew", retry.name, retry.args);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+    expect(d.rows.size).toBe(1);
+    expect([...d.proposals.values()].at(-1)!.locationEvidenceRefs).toEqual([
+      latest.location_ref,
+    ]);
+  },
+);
+
+it.each(
+  [true, false].flatMap((change) =>
+    [1, 2].map((generation) => ({ change, generation })),
+  ),
+)(
+  "VA-R06 AE refuses to repurpose a bound location task (change=$change, generation=$generation)",
+  async ({ change, generation }) => {
+    const { d, first, args, reconnect } = await selectedTrip();
+    const create = { name: "prepare_booking", args };
+    const modify = {
+      name: "prepare_booking_change",
+      args: {
+        task_ref: args.task_ref,
+        booking_ref: "order",
+        changes: { pickup_location_ref: args.pickup_location_ref },
+      },
+    };
+    const [initial, other] = change
+      ? ([modify, create] as const)
+      : ([create, modify] as const);
+    first.propose("initial", "bind", initial.name, initial.args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["bind", "ok"]);
+    const wire = generation === 1 ? first : await reconnect();
+    wire.propose(
+      generation === 1 ? "initial" : "resumed",
+      "replace",
+      other.name,
+      other.args,
+    );
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["replace", "rejected"]);
+    expect(
+      (
+        await d.invoke(
+          voiceToolExecutionRequestSchema.shape.toolCall.parse(other),
+          generation,
+          "direct",
+        )
+      ).outcome,
+    ).toBe("rejected");
+    expect(d.rows.size).toBe(1);
+    expect(d.proposals.size).toBe(1);
+  },
+);
+
+it("VA-R06 AD a verified second departure can revalidate only its own saved stops and time", async () => {
+  const { f, d, first, args, reconnect } = await selectedTrip();
+  first.propose("initial", "prior", "prepare_booking", args);
+  await tick();
+  await confirmProposal(f, d, [...d.proposals.values()][0]!.proposalRef);
+  const wire = await reconnect();
+  wire.propose("resumed", "later", "prepare_booking", {
+    ...args,
+    task_ref: undefined,
+    timing: {
+      mode: "scheduled",
+      pickup_at: new Date(Date.now() + 86400000).toISOString(),
+      time_zone: "Asia/Taipei",
+    },
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
+  const second = [...d.proposals.values()].at(-1)!;
+  wire.close();
+  await tick(500);
+  const final = f.wires[2]!;
+  final.ready();
+  await tick();
+  const retry = restoredPreparation(final, 1);
+  final.start("last");
+  final.propose("last", "duplicate", retry.name, {
+    ...retry.args,
+    timing: args.timing,
+  });
+  await tick();
+  expect(final.outputs().at(-1)).toEqual(["duplicate", "rejected"]);
+  final.propose("last", "valid", retry.name, retry.args);
+  await tick();
+  expect(final.outputs().at(-1)).toEqual(["valid", "ok"]);
+  expect(d.rows.size).toBe(2);
+  expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+    second.operationRef,
+  );
+});
