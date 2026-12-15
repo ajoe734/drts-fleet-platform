@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { assessRecovery, scheduleFaults } from "./fault-policy.mjs";
+import { FAULT_KINDS, scheduleFaults } from "./fault-policy.mjs";
 
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
@@ -174,4 +174,110 @@ test("recovery one millisecond before the deadline passes, exactly at it fails",
   assert.equal(hangup(data).ok, true);
   data.recovery.atMs = 70;
   assert.equal(hangup(data).reason, "recovery_timeout");
+});
+
+test("seed fixes media positions and same-time priority across all nine faults", () => {
+  const config = { ...plan, faults: FAULT_KINDS, mediaWindow: 3 };
+  const events = [
+    "rtp_frame",
+    "assistant_audio_started",
+    "assistant_audio_started",
+    "rtp_frame",
+    "rtp_frame",
+    "assistant_audio_started",
+    "receipt_committed",
+    "operation_accepted",
+  ].map((type, index) => ({
+    ...accepted,
+    type,
+    atMs: 10 + index,
+    eventId: String(index),
+  }));
+  const first = scheduleFaults(config, events, 17);
+  assert.deepEqual(
+    first.map(({ kind, triggeredAtMs }) => [kind, triggeredAtMs]),
+    [
+      ["barge_in", 11],
+      ["echo", 12],
+      ["rtp_jitter", 13],
+      ["rtp_loss", 14],
+      ["rtp_reorder", 14],
+      ["api_timeout", 16],
+      ["provider_disconnect", 16],
+      ["worker_restart", 17],
+      ["hangup", 17],
+    ],
+  );
+  const repeated = [...events, structuredClone(events[0])];
+  assert.deepEqual(
+    scheduleFaults(
+      { ...config, faults: [...FAULT_KINDS].reverse() },
+      repeated,
+      17,
+    ),
+    first,
+  );
+  const changed = scheduleFaults({ ...config, seed: "other" }, events, 17);
+  assert.notDeepEqual(
+    changed.map((x) => x.triggerId),
+    first.map((x) => x.triggerId),
+  );
+});
+
+test("the caller clock gates the trigger on [start, deadline) without sleeping", () => {
+  const schedule = (nowMs, atMs) =>
+    scheduleFaults(plan, [{ ...accepted, atMs }], nowMs)[0];
+  assert.equal(schedule(10, 9).status, "waiting");
+  assert.equal(schedule(10, 10).status, "triggered");
+  assert.equal(schedule(19, 20).status, "waiting");
+  assert.equal(schedule(20, 20).triggeredAtMs, 20);
+  assert.equal(schedule(29, 29).status, "triggered");
+  assert.equal(schedule(30, 30).status, "timeout");
+  assert.equal(schedule(31, 31).status, "timeout");
+  assert.equal(schedule(31, 29).triggeredAtMs, 29);
+});
+
+test("wrong scope, stale generation or another operation cannot arm a trigger", () => {
+  const events = [
+    { ...accepted, callIdHash: "another" },
+    { ...accepted, generation: 2 },
+    { ...accepted, operationRef: "another", eventId: "other" },
+  ];
+  assert.equal(scheduleFaults(plan, events, 30)[0].status, "timeout");
+  assert.deepEqual(
+    scheduleFaults(plan, [...events, accepted, accepted], 20),
+    scheduleFaults(plan, [accepted], 20),
+  );
+  assert.throws(
+    () => scheduleFaults(plan, [accepted, { ...accepted, atMs: 21 }], 21),
+    /conflicting_event/,
+  );
+  assert.throws(
+    () =>
+      scheduleFaults(
+        plan,
+        [accepted, { ...accepted, eventId: "earlier", atMs: 19 }],
+        21,
+      ),
+    /clock_regression/,
+  );
+});
+
+test("rejects ambiguous schedules, invalid observations and unbounded timeouts", () => {
+  for (const change of [
+    { faults: [] },
+    { faults: ["hangup", "hangup"] },
+    { faults: ["other"] },
+    { seed: "" },
+    { generation: -1 },
+    { mediaWindow: 0 },
+    { triggerTimeoutMs: 0 },
+    { cleanupTimeoutMs: -1 },
+    { recoveryTimeoutMs: Infinity },
+    { recoveryTimeoutMs: Number.MAX_SAFE_INTEGER },
+    { recoveryTimeoutMs: 1.1 },
+  ])
+    assert.throws(() => scheduleFaults({ ...plan, ...change }, [], 20));
+  assert.throws(() => scheduleFaults(plan, [null], 20), /invalid_event/);
+  assert.throws(() => scheduleFaults(plan, [], NaN), /invalid_fault_plan/);
 });
