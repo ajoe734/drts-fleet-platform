@@ -1,3 +1,4 @@
+import { Logger } from "@nestjs/common";
 import type {
   TrustedExecutionContext,
   VoiceAgentToolCall,
@@ -20,6 +21,76 @@ export interface HandoffExecutionContext {
   signal: AbortSignal;
 }
 
+async function requestHandoff(
+  service: Pick<VoiceHandoffService, "enqueueWaitingHandoff">,
+  args: Extract<VoiceAgentToolCall, { name: "request_handoff" }>["args"],
+  binding: Pick<TrustedExecutionContext, "voiceSessionId" | "leaseEpoch">,
+  executionRef: string,
+  signal?: AbortSignal,
+): Promise<VoiceToolExecutionResult> {
+  try {
+    const queued = await service.enqueueWaitingHandoff({
+      voiceSessionId: binding.voiceSessionId,
+      expectedLeaseEpoch: binding.leaseEpoch,
+      initiatedBy: args.initiated_by,
+      reasonSummary: args.reason_summary,
+      customerGoal: args.customer_goal,
+      ...(signal ? { signal } : {}),
+    });
+    return {
+      tool: "request_handoff",
+      outcome: queued.status === "unavailable" ? "unavailable" : "ok",
+      data: {
+        handoff_ref: queued.handoffRef,
+        status: queued.status,
+        handoff_version: queued.handoffVersion,
+        conversation_mode: queued.conversationMode,
+        can_continue_dialogue: queued.conversationMode === "handoff_wait",
+        can_cancel: queued.canCancel,
+        estimated_wait_seconds: null,
+        active_retry: false,
+      },
+      suggested_next_actions: ["get_handoff_status", "cancel_handoff"],
+      correlation_ref: executionRef,
+    };
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof ApiRequestError && error.getStatus() < 500) {
+      return {
+        tool: "request_handoff",
+        outcome: "rejected",
+        error_code:
+          error.code === "VOICE_SESSION_NOT_OWNER"
+            ? "OWNER_CHANGED"
+            : "RESOURCE_NOT_ACCESSIBLE",
+        error_message: error.message,
+        data: {},
+        correlation_ref: executionRef,
+      };
+    }
+
+    // Keep SQL details and caller content out of the model response. A lost
+    // commit acknowledgement also cannot be reported as a confirmed queue.
+    const code =
+      error && typeof error === "object" && "code" in error ? error.code : null;
+    const sqlState =
+      typeof code === "string" && /^[A-Z0-9]{5}$/.test(code) ? code : "unknown";
+    Logger.warn(
+      `request_handoff failed (SQLSTATE=${sqlState})`,
+      "VoiceHandoffToolPorts",
+    );
+    return {
+      tool: "request_handoff",
+      outcome: "unavailable",
+      error_code: "CAPABILITY_UNAVAILABLE",
+      error_message: "目前無法確認轉接，請勿告知來電者已排隊或已接通。",
+      retryable: true,
+      data: { status: "unavailable" },
+      correlation_ref: executionRef,
+    };
+  }
+}
+
 /**
  * Trusted handoff ports backing `request_handoff`, `get_handoff_status`, and
  * `cancel_handoff` through `VoiceHandoffService`.
@@ -38,6 +109,15 @@ export class VoiceHandoffToolPorts {
     context: HandoffExecutionContext,
   ): Promise<VoiceToolExecutionResult> {
     context.signal.throwIfAborted();
+    if (toolCall.name === "request_handoff") {
+      return requestHandoff(
+        this.handoffService,
+        toolCall.args,
+        context.claims,
+        context.trustedContext.executionRef,
+        context.signal,
+      );
+    }
     const session = await this.repository.findSessionById(
       context.claims.voiceSessionId,
     );
@@ -49,32 +129,6 @@ export class VoiceHandoffToolPorts {
       );
     }
     context.signal.throwIfAborted();
-
-    if (toolCall.name === "request_handoff") {
-      const queued = await this.handoffService.enqueueWaitingHandoff({
-        voiceSessionId: context.claims.voiceSessionId,
-        initiatedBy: toolCall.args.initiated_by,
-        reasonSummary: toolCall.args.reason_summary,
-        customerGoal: toolCall.args.customer_goal,
-        expectedLeaseEpoch: context.claims.leaseEpoch,
-      });
-      return {
-        tool: "request_handoff",
-        outcome: queued.status === "unavailable" ? "unavailable" : "ok",
-        data: {
-          handoff_ref: queued.handoffRef,
-          status: queued.status,
-          handoff_version: queued.handoffVersion,
-          conversation_mode: queued.conversationMode,
-          can_continue_dialogue: queued.conversationMode === "handoff_wait",
-          can_cancel: queued.canCancel,
-          estimated_wait_seconds: null,
-          active_retry: false,
-        },
-        suggested_next_actions: ["get_handoff_status", "cancel_handoff"],
-        correlation_ref: context.trustedContext.executionRef,
-      };
-    }
 
     if (toolCall.name === "get_handoff_status") {
       const status = await this.handoffService.getHandoffStatus(
@@ -179,45 +233,12 @@ export function createVoiceHandoffCoordinationPort(
       args,
       ctx: VoiceVerifiedExecutionContext,
     ): Promise<VoiceToolExecutionResult> {
-      try {
-        const queued = await handoffService.enqueueWaitingHandoff({
-          voiceSessionId: ctx.trusted.voiceSessionId,
-          initiatedBy: args.initiated_by,
-          reasonSummary: args.reason_summary,
-          customerGoal: args.customer_goal,
-          expectedLeaseEpoch: ctx.trusted.leaseEpoch,
-        });
-        return {
-          tool: "request_handoff",
-          outcome: queued.status === "unavailable" ? "unavailable" : "ok",
-          data: {
-            handoff_ref: queued.handoffRef,
-            status: queued.status,
-            handoff_version: queued.handoffVersion,
-            conversation_mode: queued.conversationMode,
-            can_continue_dialogue: queued.conversationMode === "handoff_wait",
-            can_cancel: queued.canCancel,
-            estimated_wait_seconds: null,
-          },
-          suggested_next_actions: ["get_handoff_status", "cancel_handoff"],
-          correlation_ref: ctx.trusted.executionRef,
-        };
-      } catch (err) {
-        if (err instanceof ApiRequestError) {
-          return {
-            tool: "request_handoff",
-            outcome: "rejected",
-            error_code:
-              err.code === "VOICE_SESSION_NOT_OWNER"
-                ? "OWNER_CHANGED"
-                : "RESOURCE_NOT_ACCESSIBLE",
-            error_message: err.message,
-            data: {},
-            correlation_ref: ctx.trusted.executionRef,
-          };
-        }
-        throw err;
-      }
+      return requestHandoff(
+        handoffService,
+        args,
+        ctx.trusted,
+        ctx.trusted.executionRef,
+      );
     },
 
     async getHandoffStatus(
