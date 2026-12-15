@@ -2442,12 +2442,15 @@ describe("Codex review of 29162cf4c", () => {
     "registration drift",
     "canonical license",
     "stale task",
+    "enroute pickup",
+    "accepted",
     "during lock",
   ])("actual dispatched vehicle %s", async (mode) => {
     const { h, bundle, timing } = await dispatchedVoiceTaxi(
       mode !== "unassigned",
     );
     const fits = [
+      "accepted",
       "fits two",
       "fits three",
       "canonical license",
@@ -2480,6 +2483,12 @@ describe("Codex review of 29162cf4c", () => {
       }
     }
     if (mode === "stale task") bundle.task.status = "cancelled";
+    if (mode === "accepted" || mode === "enroute pickup") {
+      bundle.assignment.status = "accepted";
+      bundle.task.status = mode === "accepted" ? "accepted" : "enroute_pickup";
+      h.order.status =
+        mode === "accepted" ? "driver_accepted" : "enroute_pickup";
+    }
     if (mode === "unknown vehicle")
       Object.assign(h.vehicleEligibility, {
         regulatoryRegistryService: { getVehicleLicenseType: () => null },
@@ -2499,7 +2508,12 @@ describe("Codex review of 29162cf4c", () => {
       mode === "unassigned" ? {} : assigned,
     );
     const { updateOrderWithCas } = attachOrderWriter(h);
-    const luggage = mode === "fits two" ? 2 : mode === "timing only" ? 1 : 3;
+    const luggage =
+      mode === "fits two" || mode === "accepted"
+        ? 2
+        : mode === "timing only"
+          ? 1
+          : 3;
     const edit = await gatewayChange(h, {
       ...(mode === "bags only" ? {} : { timing }),
       ...(mode === "timing only" ? {} : { luggage_count: luggage }),
@@ -2522,7 +2536,7 @@ describe("Codex review of 29162cf4c", () => {
     }
     if (!fits && !late) expect.soft(edit.data.proposal_ref).toBeUndefined();
     for (const [, written] of updateOrderWithCas.mock.calls) {
-      if (written.status === "assigned") {
+      if (mode !== "unassigned") {
         const service: OwnedMobilityService = Object.assign(
           Object.create(OwnedMobilityService.prototype),
           { vehicleEligibilityService: h.vehicleEligibility },
