@@ -1184,6 +1184,408 @@ test("stopRuntime clears its own grace/backstop timers after an immediate confir
   );
 });
 
+// --- round-4 retained-rejection regressions (Codex2 round-4 review) ------
+//
+// Each case below reproduces a finding the round-4 review demonstrated
+// still reaches against the round-3 fixes, using the exact shape of its
+// repro (restated against this file's own fixtures/doubles). See
+// runtime.md's "Round-4 retained-rejection fixes" table for the SHA this
+// was reopened against.
+
+async function tick(n) {
+  for (let i = 0; i < n; i += 1) await Promise.resolve();
+}
+
+// F3 (new trigger): a passing probe's value can be internally decided by
+// `pollForObserved` several microtask ticks before that decision is ever
+// visible via `inspectRuntime()` or propagates back to the caller. A
+// cancellation, a real exit, or the deadline itself landing in that gap
+// must still win over the already-in-flight "observed" decision, never
+// read back as "ready".
+test("an exit observed after a passing probe's value is already decided internally, but before that decision commits, still fails readiness", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = {
+    spawn: () => process_,
+    probePreStart: () => preStart(ns),
+    pollIntervalMs: 1,
+    // A generous real-timer margin: this round's process already exited
+    // (via the explicit emit below) before terminate() is ever reached, so
+    // grace/kill never race a real signal here — but a small value is still
+    // flake-prone under a loaded test run elsewhere in this file, so this
+    // matches the convention used throughout.
+    stopGraceMs: 200,
+  };
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 15,
+    stopTimeoutMs: 1000,
+  });
+  await tick(5);
+  assert.equal(
+    inspectRuntime(ns).status,
+    "starting",
+    "this probe's value must still be in flight for the repro to be meaningful",
+  );
+  process_.emit("exit", 1, null);
+  const result = await startPromise;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_exited_before_ready");
+});
+
+test("a cancellation landing after a passing probe's value is already decided internally, but before that decision commits, still wins over readiness", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = {
+    spawn: () => process_,
+    probePreStart: () => preStart(ns),
+    pollIntervalMs: 1,
+    // A generous real-timer margin: terminate()'s grace wait races a real
+    // setTimeout against the FakeProcess's setImmediate-scheduled exit, and
+    // a few-ms real timer can occasionally beat setImmediate to the next
+    // loop iteration under a loaded test run, which this test must not
+    // flake on (it asserts exactly one SIGTERM, never an escalation).
+    stopGraceMs: 200,
+  };
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 15,
+    stopTimeoutMs: 1000,
+  });
+  await tick(5);
+  assert.equal(inspectRuntime(ns).status, "starting");
+  const cancelPromise = cancelRuntime(ns);
+  const result = await startPromise;
+  const cancelResult = await cancelPromise;
+  assert.equal(result.status, "cancelled");
+  assert.equal(cancelResult.status, "cancelled");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+test("the deadline passing after a passing probe's value is already decided internally, but before that decision commits, still reports a timeout, not a stale waitedMs success", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  let t = 0;
+  const driver = {
+    spawn: () => process_,
+    probePreStart: () => preStart(ns),
+    now: () => t,
+    pollIntervalMs: 1,
+    // A generous real-timer margin — see the sibling cancellation test
+    // above; `terminate()`'s grace/kill waits are always real timers,
+    // never this driver's own (fake) `now()`.
+    stopGraceMs: 200,
+  };
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 15,
+    stopTimeoutMs: 1000,
+  });
+  await tick(5);
+  assert.equal(inspectRuntime(ns).status, "starting");
+  t = 20;
+  const result = await startPromise;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F3 (new trigger): once this round's bounded wait has already concluded
+// via the real backstop timer (because the driver's own `now()` is stuck
+// and can never reach `deadlineAtMs` on its own), the poll loop itself must
+// stop — not keep silently re-invoking `probePreStart` in the background on
+// a round that has already finished.
+test("the poll loop stops entirely once this round's bounded wait has concluded, even with a driver clock stuck before the deadline", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess({ exitOn: [] });
+  let probeCalls = 0;
+  let resolveFirstProbe;
+  const firstProbe = new Promise((resolve) => {
+    resolveFirstProbe = resolve;
+  });
+  const driver = {
+    spawn: () => process_,
+    probePreStart: () => {
+      probeCalls += 1;
+      return probeCalls === 1 ? firstProbe : Promise.resolve(undefined);
+    },
+    now: () => 0,
+    pollIntervalMs: 1,
+    stopGraceMs: 1,
+  };
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 5,
+    stopTimeoutMs: 5,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.equal(result.cleanupConfirmed, false);
+  assert.equal(probeCalls, 1);
+  resolveFirstProbe(undefined);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(
+    probeCalls,
+    1,
+    "the poll loop must not call probePreStart again once this round's bounded wait has already concluded",
+  );
+});
+
+// F1 (new trigger): an OS pid is eventually recycled. Permanently
+// remembering every pid this module instance has ever claimed would reject
+// a genuinely new, unrelated process that later reuses one — and because
+// this module deliberately never signals a handle it has rejected as
+// reused, that real new process would then never be managed by anyone.
+test("a genuinely new process that reuses a pid already confirmed exited under a different namespace is not falsely rejected", async () => {
+  const nsA = freshNamespace();
+  const nsB = freshNamespace();
+  const processA = new FakeProcess();
+  const driverA = driverFor(processA, { probePreStart: () => preStart(nsA) });
+  await startRuntime({
+    isolation: isolation(nsA),
+    build: build(nsA),
+    driver: driverA,
+    readyTimeoutMs: 1000,
+  });
+  const stoppedA = await stopRuntime(nsA);
+  assert.equal(stoppedA.status, "stopped");
+
+  const processB = new FakeProcess({ pid: processA.pid });
+  const driverB = driverFor(processB, { probePreStart: () => preStart(nsB) });
+  const resultB = await startRuntime({
+    isolation: isolation(nsB),
+    build: build(nsB),
+    driver: driverB,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(resultB.status, "ready");
+  const stoppedB = await stopRuntime(nsB);
+  assert.equal(stoppedB.status, "stopped");
+  assert.deepEqual(processB.calls, ["SIGTERM"]);
+});
+
+// F2/F4 (new trigger): a driver handle whose once()/on() call itself throws
+// for one event must not propagate that throw out of startRuntime — it
+// would otherwise leave `resolveSpawnOutcome` never called and every future
+// release() awaiting it forever.
+test("startRuntime still settles (and stopRuntime still completes) when the driver handle's listener registration throws for one event", async () => {
+  const ns = freshNamespace();
+  const calls = [];
+  const listeners = new Map();
+  const child = {
+    pid: nextPid++,
+    once: (event, cb) => {
+      listeners.set(event, cb);
+    },
+    on: (event, cb) => {
+      if (event === "error") throw new Error("on(error) blew up");
+      listeners.set(event, cb);
+    },
+    removeListener: (event) => {
+      listeners.delete(event);
+    },
+    kill: (signal) => {
+      calls.push(signal);
+      const exit = listeners.get("exit");
+      if (exit) setImmediate(() => exit(null, signal));
+    },
+  };
+  const driver = driverFor(null, {
+    spawn: () => child,
+    probePreStart: () => preStart(ns),
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.status, "ready");
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped.status, "stopped");
+  assert.deepEqual(calls, ["SIGTERM"]);
+});
+
+// F2/F4 (new trigger): a driver handle whose removeListener() throws must
+// not leave release()'s shared promise pending forever (and must not leak
+// an unhandled rejection off its detached IIFE).
+test("stopRuntime still resolves to a bounded result when detaching exit tracking throws", async () => {
+  const ns = freshNamespace();
+  const calls = [];
+  const listeners = new Map();
+  const child = {
+    pid: nextPid++,
+    once: (event, cb) => {
+      listeners.set(event, cb);
+    },
+    on: (event, cb) => {
+      listeners.set(event, cb);
+    },
+    removeListener: () => {
+      throw new Error("removeListener blew up");
+    },
+    kill: (signal) => {
+      calls.push(signal);
+      const exit = listeners.get("exit");
+      if (exit) setImmediate(() => exit(null, signal));
+    },
+  };
+  const driver = driverFor(null, {
+    spawn: () => child,
+    probePreStart: () => preStart(ns),
+  });
+  await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  const result = await stopRuntime(ns);
+  assert.equal(result.status, "stopped");
+  assert.deepEqual(calls, ["SIGTERM"]);
+});
+
+// F2/F4 (new trigger): a `.once("error", ...)` listener is consumed by its
+// first firing — a process whose kill() asynchronously errors on *both* the
+// SIGTERM and the SIGKILL escalation must still have a listener for the
+// second error, or Node's EventEmitter throws it as an uncaught exception.
+test("stopRuntime escalates to SIGKILL without crashing when kill() asynchronously errors on every attempt", async () => {
+  const ns = freshNamespace();
+  class DoubleAsyncErrorProcess extends FakeProcess {
+    kill(signal) {
+      this.calls.push(signal);
+      setImmediate(() => this.emit("error", new Error(`${signal} failed`)));
+    }
+  }
+  const process_ = new DoubleAsyncErrorProcess();
+  const driver = driverFor(process_, {
+    probePreStart: () => preStart(ns),
+    stopGraceMs: 3,
+  });
+  await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+    stopTimeoutMs: 10,
+  });
+  const result = await stopRuntime(ns);
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "stop_timeout");
+  assert.deepEqual(process_.calls, ["SIGTERM", "SIGKILL"]);
+});
+
+// F2/F4 (new trigger): a handle this module refuses to adopt (no
+// verifiable pid) never gets exit tracking — but it must still not be able
+// to crash the whole process if it later emits an unsolicited, asynchronous
+// "error" event with no listener of its own.
+test("a rejected handle lacking a verifiable pid does not crash the process if it later emits an unsolicited error", async () => {
+  const ns = freshNamespace();
+  const emitter = new EventEmitter();
+  const driver = driverFor(null, {
+    spawn: () => ({
+      once: (event, cb) => emitter.once(event, cb),
+      removeListener: (event, cb) => emitter.removeListener(event, cb),
+      kill: () => {},
+    }),
+    probePreStart: () => preStart(ns),
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.reason, "process_identity_missing");
+  emitter.emit("error", new Error("late unsolicited error"));
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+// F2 resource (new trigger): the poll-cadence sleep's own real setTimeout
+// (this module's default clock, used whenever no driver.sleep is injected)
+// must be cleared the instant a cancellation wins the race against it,
+// instead of being left to fire on its own up to a full pollIntervalMs
+// later.
+test("cancelRuntime clears the poll-cadence sleep's own real timer instead of leaving it to fire later", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const baseline = process
+    .getActiveResourcesInfo()
+    .filter((resource) => resource === "Timeout").length;
+  const driver = {
+    spawn: () => process_,
+    probePreStart: () => undefined,
+    pollIntervalMs: 250,
+  };
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 300,
+  });
+  // Let the first probe (which returns undefined) run and fall through into
+  // the poll-cadence sleep before cancelling.
+  await new Promise((resolve) => setImmediate(resolve));
+  const duringPoll = process
+    .getActiveResourcesInfo()
+    .filter((resource) => resource === "Timeout").length;
+  assert.ok(
+    duringPoll > baseline,
+    "the poll-cadence sleep must be an active real timer for this repro to be meaningful",
+  );
+  const cancelled = await cancelRuntime(ns);
+  assert.equal(cancelled.status, "cancelled");
+  await startPromise;
+  const afterCancel = process
+    .getActiveResourcesInfo()
+    .filter((resource) => resource === "Timeout").length;
+  assert.equal(
+    afterCancel,
+    baseline,
+    `expected the poll-cadence sleep's real timer to be cleared on cancel (baseline=${baseline}, duringPoll=${duringPoll}, afterCancel=${afterCancel})`,
+  );
+});
+
+// F5 (new trigger): `release()` must notify its own shared promise that a
+// process handle has been taken ownership of using a value that is never
+// itself treated as a thenable — a handle that happens to define its own
+// `then()` (delegating to its own "exit" event) must not make that
+// notification chase the handle's exit instead of simply carrying it,
+// which would deadlock release() before terminate() is ever reached.
+test("stopRuntime still signals a driver handle that is itself a thenable, instead of deadlocking on it", async () => {
+  const ns = freshNamespace();
+  class ThenableProcess extends FakeProcess {
+    then(resolve) {
+      this.once("exit", resolve);
+    }
+  }
+  const process_ = new ThenableProcess();
+  const driver = driverFor(process_, { probePreStart: () => preStart(ns) });
+  const started = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(started.status, "ready");
+  const stoppedAt = Date.now();
+  const result = await stopRuntime(ns);
+  assert.ok(
+    Date.now() - stoppedAt < 500,
+    "stop must not deadlock on a driver handle that is itself a thenable",
+  );
+  assert.equal(result.status, "stopped");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
 // --- inspectRuntime -----------------------------------------------------
 
 test("inspectRuntime reports undefined for a namespace this module has never seen", () => {
