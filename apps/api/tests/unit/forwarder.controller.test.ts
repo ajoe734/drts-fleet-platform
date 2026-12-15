@@ -14669,4 +14669,632 @@ describe("ForwarderController", () => {
       ).toEqual([driverA]);
     }
   });
+
+  it("loads V0012 driver/vehicle/contract/policy/exclusivity/supply-pair through RegulatoryRegistryRepository so dynamic testDriverId passes broadcastOrder and serializes broadcast vs setOffline (R17-P)", async () => {
+    const testDriverId = "drv-pg-r16a-unit-001";
+    const testVehicleId = "veh-pg-r16a-unit-001";
+    const testPlateNo = "PG-UNIT001";
+    const testContractId = "ctr-pg-r16a-unit-001";
+    const testPolicyId = "pol-pg-r16a-unit-001";
+    const idObj: BootstrapRequestIdentity = {
+      ...driverIdentity(testDriverId),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+    const futureIso = new Date(
+      Date.now() + 365 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const nowIso = new Date().toISOString();
+
+    const storedDrivers = new Map<string, Record<string, unknown>>();
+    const storedVehicles = new Map<string, Record<string, unknown>>();
+    const storedSupplyPairs = new Map<string, Record<string, unknown>>();
+    const storedContracts = new Map<string, Record<string, unknown>>();
+    const storedPolicies = new Map<string, Record<string, unknown>>();
+    const storedExclusivities = new Map<string, Record<string, unknown>>();
+    const storedPresence = new Map<string, Record<string, unknown>>();
+    const storedOrders = new Map<string, Record<string, unknown>>();
+
+    const executeSql = (sql: string, params?: unknown[]) => {
+      if (
+        /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT)/i.test(
+          sql.trim(),
+        )
+      ) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("INSERT INTO reg.phase1_registry_drivers")) {
+        storedDrivers.set(
+          String(params?.[0]),
+          JSON.parse(String(params?.[5])) as Record<string, unknown>,
+        );
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO reg.phase1_registry_vehicles")) {
+        storedVehicles.set(
+          String(params?.[0]),
+          JSON.parse(String(params?.[6])) as Record<string, unknown>,
+        );
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO reg.phase1_registry_supply_pairs")) {
+        storedSupplyPairs.set(
+          String(params?.[0]),
+          JSON.parse(String(params?.[5])) as Record<string, unknown>,
+        );
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO reg.phase1_registry_contracts")) {
+        storedContracts.set(
+          String(params?.[0]),
+          JSON.parse(String(params?.[5])) as Record<string, unknown>,
+        );
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO reg.phase1_registry_policies")) {
+        storedPolicies.set(
+          String(params?.[0]),
+          JSON.parse(String(params?.[5])) as Record<string, unknown>,
+        );
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO reg.phase1_registry_exclusivities")) {
+        storedExclusivities.set(
+          String(params?.[0]),
+          JSON.parse(String(params?.[4])) as Record<string, unknown>,
+        );
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("WITH vehicles AS MATERIALIZED")) {
+        const bucket = String(params?.[0]);
+        const vehicles = [...storedVehicles.values()].filter((v) =>
+          Array.isArray(v.supportedServiceBuckets)
+            ? (v.supportedServiceBuckets as string[]).includes(bucket)
+            : false,
+        );
+        const vehicleIds = new Set(vehicles.map((v) => String(v.vehicleId)));
+        const pairs = [...storedSupplyPairs.values()].filter((p) =>
+          vehicleIds.has(String(p.vehicleId)),
+        );
+        const driverIds = new Set(pairs.map((p) => String(p.driverId)));
+        const drivers = [...storedDrivers.values()].filter((d) =>
+          driverIds.has(String(d.driverId)),
+        );
+        const contracts = [...storedContracts.values()].filter((c) =>
+          vehicleIds.has(String(c.vehicleId)),
+        );
+        const policies = [...storedPolicies.values()].filter((p) =>
+          vehicleIds.has(String(p.vehicleId)),
+        );
+        const exclusivities = [...storedExclusivities.values()].filter((e) =>
+          vehicleIds.has(String(e.vehicleId)),
+        );
+        const wrap = (arr: Record<string, unknown>[]) =>
+          arr.map((record) => ({ record }));
+        return {
+          rows: [
+            {
+              vehicles: vehicles.map((record) => ({
+                vehicle_id: record.vehicleId,
+                record,
+                canonical_vehicle_id: null,
+                license_class: null,
+                vehicle_form: null,
+              })),
+              drivers: wrap(drivers),
+              pairs: wrap(pairs),
+              contracts: wrap(contracts),
+              policies: wrap(policies),
+              exclusivities: wrap(exclusivities),
+              disclosures: [],
+              credentials: [],
+              locations: [],
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM reg.phase1_registry_vehicles")) {
+        return {
+          rows: [...storedVehicles.values()].map((record) => ({ record })),
+          rowCount: storedVehicles.size,
+        };
+      }
+      if (
+        sql.includes("FROM reg.phase1_registry_drivers") &&
+        sql.includes("FOR UPDATE")
+      ) {
+        return {
+          rows: [{ driver_id: String(params?.[0] ?? testDriverId) }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM reg.phase1_registry_drivers")) {
+        return {
+          rows: [...storedDrivers.values()].map((record) => ({ record })),
+          rowCount: storedDrivers.size,
+        };
+      }
+      if (sql.includes("FROM reg.phase1_registry_supply_pairs")) {
+        return {
+          rows: [...storedSupplyPairs.values()].map((record) => ({ record })),
+          rowCount: storedSupplyPairs.size,
+        };
+      }
+      if (sql.includes("FROM reg.phase1_registry_contracts")) {
+        return {
+          rows: [...storedContracts.values()].map((record) => ({ record })),
+          rowCount: storedContracts.size,
+        };
+      }
+      if (sql.includes("FROM reg.phase1_registry_policies")) {
+        return {
+          rows: [...storedPolicies.values()].map((record) => ({ record })),
+          rowCount: storedPolicies.size,
+        };
+      }
+      if (sql.includes("FROM reg.phase1_registry_exclusivities")) {
+        return {
+          rows: [...storedExclusivities.values()].map((record) => ({ record })),
+          rowCount: storedExclusivities.size,
+        };
+      }
+      if (sql.includes("ops.phase1_driver_matching_suppressions")) {
+        if (sql.includes("EXISTS (")) {
+          return { rows: [{ held: false }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("ops.phase1_platform_presence")) {
+        if (sql.includes("INSERT INTO ops.phase1_platform_presence")) {
+          const pDriverId = String(params?.[0]);
+          const pPlatformCode = String(params?.[1]);
+          const rawJson = params?.[10];
+          const parsedRecord =
+            typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+          const row = {
+            driver_id: pDriverId,
+            platform_code: pPlatformCode,
+            account_id: params?.[2] ?? null,
+            online_status: String(params?.[3] ?? "offline"),
+            eligibility: String(params?.[4] ?? "pending"),
+            token_expires_at: params?.[5] ?? null,
+            reauth_required: Boolean(params?.[6]),
+            last_online_at: params?.[7] ?? null,
+            last_offline_at: params?.[8] ?? null,
+            last_heartbeat_at: params?.[9] ?? null,
+            updated_at: new Date().toISOString(),
+            record: parsedRecord,
+          };
+          storedPresence.set(`${pDriverId}:${pPlatformCode}`, row);
+          return { rows: [row], rowCount: 1 };
+        }
+        if (sql.includes("UPDATE ops.phase1_platform_presence")) {
+          const pDriverId = String(params?.[0]);
+          const pPlatformCode = String(params?.[1]);
+          const existing = storedPresence.get(`${pDriverId}:${pPlatformCode}`);
+          if (!existing) return { rows: [], rowCount: 0 };
+          const nextStatus = sql.includes("online_status = 'online'")
+            ? "online"
+            : sql.includes("online_status = 'offline'")
+              ? "offline"
+              : String(existing.online_status);
+          const hasExplicitExpiry = params && params.length >= 9;
+          const nextTokenExpiry = hasExplicitExpiry
+            ? params[3]
+            : existing.token_expires_at;
+          const nextReauthRequired = hasExplicitExpiry
+            ? Boolean(params[4])
+            : Boolean(existing.reauth_required);
+          const existingRec =
+            typeof existing.record === "string"
+              ? (JSON.parse(existing.record) as Record<string, unknown>)
+              : { ...(existing.record as Record<string, unknown>) };
+          const updatedRow = {
+            ...existing,
+            online_status: nextStatus,
+            token_expires_at: nextTokenExpiry,
+            reauth_required: nextReauthRequired,
+            updated_at: new Date().toISOString(),
+            record: {
+              ...existingRec,
+              status: nextStatus,
+              reauthRequired: nextReauthRequired,
+              tokenExpiresAt: nextTokenExpiry
+                ? String(nextTokenExpiry)
+                : null,
+            },
+          };
+          storedPresence.set(`${pDriverId}:${pPlatformCode}`, updatedRow);
+          return { rows: [updatedRow], rowCount: 1 };
+        }
+        if (sql.includes("SELECT driver_id, platform_code")) {
+          const pDriverId = String(params?.[0]);
+          const rows = [...storedPresence.values()].filter(
+            (row) => row.driver_id === pDriverId,
+          );
+          return { rows, rowCount: rows.length };
+        }
+      }
+      if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+        const mirrorOrderId = String(params?.[0]);
+        const incoming = JSON.parse(String(params?.[6])) as Record<
+          string,
+          unknown
+        >;
+        storedOrders.set(mirrorOrderId, incoming);
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+        return { rows: [], rowCount: 1 };
+      }
+      const handled = handleForwardedOrderClaimAndReadbackQuery(sql, params, {
+        get: (id) => storedOrders.get(id),
+        set: (id, rec) => storedOrders.set(id, rec),
+        values: () => storedOrders.values(),
+      });
+      return handled ?? { rows: [], rowCount: 0 };
+    };
+
+    class MockPgClient extends EventEmitter {
+      connect(cb?: (err?: Error | null) => void) {
+        queueMicrotask(() => cb?.(null));
+      }
+      query(
+        textOrConfig: string | { text: string; values?: unknown[] },
+        valuesOrCb?: unknown[] | ((err: Error | null, res?: unknown) => void),
+        maybeCb?: (err: Error | null, res?: unknown) => void,
+      ) {
+        const sql =
+          typeof textOrConfig === "string" ? textOrConfig : textOrConfig.text;
+        const values = Array.isArray(valuesOrCb)
+          ? valuesOrCb
+          : typeof textOrConfig === "object"
+            ? textOrConfig.values
+            : undefined;
+        const cb = typeof valuesOrCb === "function" ? valuesOrCb : maybeCb;
+        const promise = new Promise((resolve) => {
+          setImmediate(() => resolve(executeSql(sql, values)));
+        });
+        if (cb) {
+          promise.then(
+            (res) => cb(null, res),
+            (err) => cb(err as Error),
+          );
+          return undefined;
+        }
+        return promise;
+      }
+      end(cb?: (err?: Error | null) => void) {
+        queueMicrotask(() => cb?.(null));
+      }
+    }
+
+    const pool = new Pool({
+      max: 1,
+      connectionTimeoutMillis: 250,
+      Client: MockPgClient as never,
+    });
+    const db = new DatabaseService(pool);
+    const registries: RegulatoryRegistryService[] = [];
+
+    const buildRuntime = async (loadSupply: boolean) => {
+      const auditNotificationService = new AuditNotificationService();
+      const registryRepo = new RegulatoryRegistryRepository(db);
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepo,
+      );
+      registries.push(regulatoryRegistryService);
+      if (loadSupply) {
+        await regulatoryRegistryService.onModuleInit();
+        await regulatoryRegistryService.prepareDispatchSupply("standard_taxi");
+      }
+      const forwarderRepository = new ForwarderRepository(db);
+      const presenceRepository = new PlatformPresenceRepository(db);
+      const driverLeaveRepository = new DriverLeaveRepository(db);
+      const driverLeaveService = new DriverLeaveService(driverLeaveRepository);
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        presenceRepository,
+        forwarderService,
+        driverLeaveService,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+      return {
+        regulatoryRegistryService,
+        forwarderService,
+        presenceController,
+        controller,
+      };
+    };
+
+    try {
+      // 1. Pre-fix symptom: driver-only row without V0012 supply pairing/loading -> 400 before TX
+      const unseeded = await buildRuntime(false);
+      const boundPre = await unseeded.presenceController.bindAccount(
+        idObj,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        "req-r17p-bind-pre",
+      );
+      await unseeded.presenceController.setOnline(
+        idObj,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: boundPre.data.accountId,
+          expectedBindingEpoch: boundPre.data.bindingEpoch,
+        },
+        undefined,
+        "req-r17p-on-pre",
+      );
+      const preOrder = await unseeded.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "ext-r17p-pre",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r17p-ing-pre",
+      );
+      await expect(
+        unseeded.forwarderService.broadcastOrder(
+          preOrder.mirrorOrderId,
+          { candidateDriverIds: [testDriverId] },
+          "req-r17p-bcast-pre",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+
+      // 2. Full V0012 seeding + onModuleInit/prepareDispatchSupply -> candidate eligible, broadcast & accept succeed, broadcast vs setOffline consistent
+      await new RegulatoryRegistryRepository(db).persistChanges({
+        drivers: [
+          {
+            driverId: testDriverId,
+            name: "PG R16A Driver",
+            supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
+            workState: "available",
+            licensesValid: true,
+            licenseExpiry: futureIso,
+            professionalDriverLicenseExpiry: futureIso,
+            taxiDriverRegistrationExpiry: futureIso,
+            lifecycleStatus: "active",
+            eligibilityBlockedReasons: [],
+            dispatchEligible: true,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            activatedAt: nowIso,
+            suspendedAt: null,
+            retiredAt: null,
+            profileUpdatedAt: null,
+            deviceBindings: [],
+          },
+        ],
+        vehicles: [
+          {
+            vehicleId: testVehicleId,
+            plateNo: testPlateNo,
+            licenseType: "multi_purpose_taxi",
+            operatingArea: "taichung-port",
+            supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
+            dispatchableFlag: true,
+            exclusivityApproved: true,
+            insuranceStatus: "valid",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            supplyLifecycle: {
+              contract: {
+                contractId: testContractId,
+                lifecycleStatus: "active",
+                startAt: "2026-01-01T00:00:00.000Z",
+                endAt: futureIso,
+                updatedAt: nowIso,
+              },
+              insurance: {
+                policyId: testPolicyId,
+                lifecycleStatus: "active",
+                startAt: "2026-01-01T00:00:00.000Z",
+                endAt: futureIso,
+                updatedAt: nowIso,
+              },
+              exclusivity: {
+                lifecycleStatus: "active",
+                declarationStatus: "submitted",
+                declarationFileId: "file-pg-unit-001",
+                reviewStatus: "approved",
+                operatorId: "partner-pg-unit",
+                providerName: "Acme Dispatch",
+                effectiveStart: "2026-01-01T00:00:00.000Z",
+                effectiveEnd: futureIso,
+                reviewedAt: "2026-01-01T00:00:00.000Z",
+                updatedAt: nowIso,
+              },
+              dispatch: {
+                eligible: true,
+                blockedReasons: [],
+                evaluatedAt: nowIso,
+              },
+              offboarding: {
+                status: "none",
+                reason: null,
+                requestedAt: null,
+                effectiveAt: null,
+                completedAt: null,
+                requestedBy: null,
+                debrandingRequired: false,
+                debrandingStatus: "not_required",
+                debrandingDueAt: null,
+                debrandingCompletedAt: null,
+                debrandingTicketId: null,
+                notes: null,
+              },
+              lastTrace: null,
+            },
+          },
+        ],
+        contracts: [
+          {
+            contractId: testContractId,
+            vehicleId: testVehicleId,
+            partnerId: "partner-pg-unit",
+            partnerType: "enterprise_partner",
+            contractType: "service_fleet_contract",
+            operatingAreaId: "taichung-port",
+            serviceScope: "standard_taxi",
+            startAt: "2026-01-01T00:00:00.000Z",
+            endAt: futureIso,
+            status: "active",
+            lifecycleStatus: "active",
+            approvedBy: "platform-admin-demo-001",
+            approvedAt: "2026-01-01T00:00:00.000Z",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        policies: [
+          {
+            policyId: testPolicyId,
+            vehicleId: testVehicleId,
+            policyNo: "POL-PG-UNIT-001",
+            insuranceType: "passenger_liability",
+            insurerName: "Demo Insurance",
+            coverageAmount: 3000000,
+            startAt: "2026-01-01T00:00:00.000Z",
+            endAt: futureIso,
+            status: "active",
+            lifecycleStatus: "active",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        exclusivities: [
+          {
+            vehicleId: testVehicleId,
+            declarationStatus: "submitted",
+            declarationFileId: "file-pg-unit-001",
+            reviewStatus: "approved",
+            lifecycleStatus: "active",
+            reviewerId: "platform-admin-demo-001",
+            reviewedAt: "2026-01-01T00:00:00.000Z",
+            exclusiveOperatorId: "partner-pg-unit",
+            exclusiveProviderName: "Acme Dispatch",
+            effectiveStart: "2026-01-01T00:00:00.000Z",
+            effectiveEnd: futureIso,
+            terminationReason: null,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        supplyPairs: [
+          {
+            vehicleId: testVehicleId,
+            driverId: testDriverId,
+            etaMinutes: 8,
+          },
+        ],
+      });
+
+      const writer = await buildRuntime(true);
+      const peer = await buildRuntime(true);
+      expect(
+        writer.regulatoryRegistryService
+          .getEligibleCandidates("standard_taxi")
+          .some((c) => c.driverId === testDriverId),
+      ).toBe(true);
+
+      const bcastOk = await writer.forwarderService.broadcastOrder(
+        preOrder.mirrorOrderId,
+        { candidateDriverIds: [testDriverId] },
+        "req-r17p-bcast-ok",
+      );
+      expect(bcastOk.candidateDriverIds).toEqual([testDriverId]);
+
+      const accOk = await writer.controller.acceptForwardedOrder(
+        preOrder.mirrorOrderId,
+        idObj,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r17p-acc-ok",
+      );
+      expect(accOk.data.outcome).toBe("accept_pending");
+
+      const raceOrder = await writer.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "ext-r17p-race",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r17p-ing-race",
+      );
+      const [bcastRace, offRace] = await Promise.allSettled([
+        writer.forwarderService.broadcastOrder(
+          raceOrder.mirrorOrderId,
+          { candidateDriverIds: [testDriverId] },
+          "req-r17p-race-bcast",
+        ),
+        peer.presenceController.setOffline(
+          idObj,
+          {
+            platformCode: "forwarder_sandbox",
+            expectedAccountId: boundPre.data.accountId,
+            expectedBindingEpoch: boundPre.data.bindingEpoch,
+          },
+          undefined,
+          "req-r17p-race-off",
+        ),
+      ]);
+      expect(offRace.status).toBe("fulfilled");
+      if (bcastRace.status === "fulfilled") {
+        expect(bcastRace.value.candidateDriverIds).toEqual([testDriverId]);
+        await expect(
+          writer.controller.acceptForwardedOrder(
+            raceOrder.mirrorOrderId,
+            idObj,
+            { expectedOfferEpoch: 1 } as never,
+            "req-r17p-race-acc-after-off",
+          ),
+        ).rejects.toMatchObject({
+          status: 403,
+          code: "ACTION_NOT_AUTHORIZED",
+        });
+      } else {
+        expect(bcastRace.reason).toMatchObject({
+          status: 400,
+          code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+        });
+      }
+    } finally {
+      for (const reg of registries) {
+        await reg.onModuleDestroy();
+      }
+      await db.onModuleDestroy();
+    }
+  });
 });

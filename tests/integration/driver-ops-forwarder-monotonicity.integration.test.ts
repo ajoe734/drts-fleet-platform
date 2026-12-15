@@ -1178,7 +1178,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }
     });
 
-    it("completes broadcastOrder and acceptForwardedOrder under max=1 pg Pool without exhausting ambient TX client and serializes concurrent accept vs setOffline on real PG (R16-A / R16-D)", async () => {
+    it("completes broadcastOrder and acceptForwardedOrder under max=1 pg Pool without exhausting ambient TX client and serializes concurrent accept/broadcast vs setOffline on real PG (R16-A / R16-D / R17-P)", async () => {
       const connectionString = process.env.DATABASE_URL!;
       const apiRequire = createRequire(
         new URL("../../apps/api/package.json", import.meta.url),
@@ -1199,45 +1199,169 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const dbPeer = new DatabaseService();
       databases.push(dbMax1, dbPeer);
 
-      const testDriverId = `drv-pg-r16a-${randomUUID()}`;
+      const suffix = randomUUID();
+      const testDriverId = `drv-pg-r16a-${suffix}`;
+      const testVehicleId = `veh-pg-r16a-${suffix}`;
+      const testPlateNo = `PG-${suffix.slice(0, 8).toUpperCase()}`;
+      const testContractId = `ctr-pg-r16a-${suffix}`;
+      const testPolicyId = `pol-pg-r16a-${suffix}`;
       const testDriverIdObj: BootstrapRequestIdentity = {
         ...driverIdentity(testDriverId),
       };
       const validExpiry = new Date(
         Date.now() + 96 * 60 * 60 * 1000,
       ).toISOString();
+      const futureIso = new Date(
+        Date.now() + 365 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+      const nowIso = new Date().toISOString();
+      const registries: RegulatoryRegistryService[] = [];
 
-      await dbPeer.query(
-        `
-          INSERT INTO reg.phase1_registry_drivers (
-            driver_id,
-            full_name,
-            work_state,
-            licenses_valid,
-            updated_at,
-            record
-          ) VALUES (
-            $1,
-            'PG R16A Driver',
-            'active',
-            true,
-            NOW(),
-            $2::jsonb
-          )
-          ON CONFLICT (driver_id) DO NOTHING
-        `,
-        [
-          testDriverId,
-          JSON.stringify({
+      await new RegulatoryRegistryRepository(dbPeer).persistChanges({
+        drivers: [
+          {
             driverId: testDriverId,
-            fullName: "PG R16A Driver",
-            workState: "active",
-            licensesValid: true,
+            name: "PG R16A Driver",
             supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
-            eligibility: "eligible",
-          }),
+            workState: "available",
+            licensesValid: true,
+            licenseExpiry: futureIso,
+            professionalDriverLicenseExpiry: futureIso,
+            taxiDriverRegistrationExpiry: futureIso,
+            lifecycleStatus: "active",
+            eligibilityBlockedReasons: [],
+            dispatchEligible: true,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            activatedAt: nowIso,
+            suspendedAt: null,
+            retiredAt: null,
+            profileUpdatedAt: null,
+            deviceBindings: [],
+          },
         ],
-      );
+        vehicles: [
+          {
+            vehicleId: testVehicleId,
+            plateNo: testPlateNo,
+            licenseType: "multi_purpose_taxi",
+            operatingArea: "taichung-port",
+            supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
+            dispatchableFlag: true,
+            exclusivityApproved: true,
+            insuranceStatus: "valid",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            supplyLifecycle: {
+              contract: {
+                contractId: testContractId,
+                lifecycleStatus: "active",
+                startAt: "2026-01-01T00:00:00.000Z",
+                endAt: futureIso,
+                updatedAt: nowIso,
+              },
+              insurance: {
+                policyId: testPolicyId,
+                lifecycleStatus: "active",
+                startAt: "2026-01-01T00:00:00.000Z",
+                endAt: futureIso,
+                updatedAt: nowIso,
+              },
+              exclusivity: {
+                lifecycleStatus: "active",
+                declarationStatus: "submitted",
+                declarationFileId: `file-pg-${suffix.slice(0, 8)}`,
+                reviewStatus: "approved",
+                operatorId: "partner-pg-r16a",
+                providerName: "Acme Dispatch",
+                effectiveStart: "2026-01-01T00:00:00.000Z",
+                effectiveEnd: futureIso,
+                reviewedAt: "2026-01-01T00:00:00.000Z",
+                updatedAt: nowIso,
+              },
+              dispatch: {
+                eligible: true,
+                blockedReasons: [],
+                evaluatedAt: nowIso,
+              },
+              offboarding: {
+                status: "none",
+                reason: null,
+                requestedAt: null,
+                effectiveAt: null,
+                completedAt: null,
+                requestedBy: null,
+                debrandingRequired: false,
+                debrandingStatus: "not_required",
+                debrandingDueAt: null,
+                debrandingCompletedAt: null,
+                debrandingTicketId: null,
+                notes: null,
+              },
+              lastTrace: null,
+            },
+          },
+        ],
+        contracts: [
+          {
+            contractId: testContractId,
+            vehicleId: testVehicleId,
+            partnerId: "partner-pg-r16a",
+            partnerType: "enterprise_partner",
+            contractType: "service_fleet_contract",
+            operatingAreaId: "taichung-port",
+            serviceScope: "standard_taxi",
+            startAt: "2026-01-01T00:00:00.000Z",
+            endAt: futureIso,
+            status: "active",
+            lifecycleStatus: "active",
+            approvedBy: "platform-admin-demo-001",
+            approvedAt: "2026-01-01T00:00:00.000Z",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        policies: [
+          {
+            policyId: testPolicyId,
+            vehicleId: testVehicleId,
+            policyNo: `POL-PG-${suffix.slice(0, 8).toUpperCase()}`,
+            insuranceType: "passenger_liability",
+            insurerName: "Demo Insurance",
+            coverageAmount: 3000000,
+            startAt: "2026-01-01T00:00:00.000Z",
+            endAt: futureIso,
+            status: "active",
+            lifecycleStatus: "active",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        exclusivities: [
+          {
+            vehicleId: testVehicleId,
+            declarationStatus: "submitted",
+            declarationFileId: `file-pg-${suffix.slice(0, 8)}`,
+            reviewStatus: "approved",
+            lifecycleStatus: "active",
+            reviewerId: "platform-admin-demo-001",
+            reviewedAt: "2026-01-01T00:00:00.000Z",
+            exclusiveOperatorId: "partner-pg-r16a",
+            exclusiveProviderName: "Acme Dispatch",
+            effectiveStart: "2026-01-01T00:00:00.000Z",
+            effectiveEnd: futureIso,
+            terminationReason: null,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        supplyPairs: [
+          {
+            vehicleId: testVehicleId,
+            driverId: testDriverId,
+            etaMinutes: 8,
+          },
+        ],
+      });
 
       try {
         const buildPgRuntime = async (db: DatabaseService) => {
@@ -1248,6 +1372,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
             auditNotificationService,
             new DriverProfileService(auditNotificationService),
             registryRepo,
+          );
+          registries.push(regulatoryRegistryService);
+          await regulatoryRegistryService.onModuleInit();
+          await regulatoryRegistryService.prepareDispatchSupply(
+            "standard_taxi",
           );
           const forwarderRepository = new ForwarderRepository(db);
           const presenceRepository = new PlatformPresenceRepository(db);
@@ -1280,6 +1409,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             presenceService,
           );
           return {
+            regulatoryRegistryService,
             forwarderService,
             presenceController,
             controller,
@@ -1289,6 +1419,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
         const writer = await buildPgRuntime(dbMax1);
         const peer = await buildPgRuntime(dbPeer);
+        expect(
+          writer.regulatoryRegistryService
+            .getEligibleCandidates("standard_taxi")
+            .some((c) => c.driverId === testDriverId),
+        ).toBe(true);
 
         const bound = await writer.presenceController.bindAccount(
           testDriverIdObj,
@@ -1382,7 +1517,79 @@ describe.skipIf(!process.env.DATABASE_URL)(
             code: "ACTION_NOT_AUTHORIZED",
           });
         }
+
+        // Re-online and test concurrent broadcastOrder vs setOffline across max=1 writer and peer pool
+        const reOnline = await writer.presenceController.setOnline(
+          testDriverIdObj,
+          {
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: validExpiry,
+            expectedAccountId: bound.data.accountId,
+            expectedBindingEpoch: bound.data.bindingEpoch ?? null,
+          },
+          undefined,
+          `req-pg-r16a-re-on-${testDriverId}`,
+        );
+        const order3 = await writer.forwarderService.ingestExternalOrder(
+          {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+            externalOrderId: `ext-pg-r16a-3-${randomUUID()}`,
+            payload: {
+              ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+              serviceBucket: "standard_taxi",
+            },
+          },
+          "req-pg-r16a-ing-3",
+        );
+        createdMirrorOrderIds.push(order3.mirrorOrderId);
+
+        const [bcastOutcome, bcastOfflineOutcome] = await Promise.allSettled([
+          writer.forwarderService.broadcastOrder(
+            order3.mirrorOrderId,
+            { candidateDriverIds: [testDriverId] },
+            "req-pg-r16a-race-bcast",
+          ),
+          peer.presenceController.setOffline(
+            testDriverIdObj,
+            {
+              platformCode: "forwarder_sandbox",
+              expectedAccountId: reOnline.data.accountId,
+              expectedBindingEpoch: reOnline.data.bindingEpoch ?? null,
+            },
+            undefined,
+            "req-pg-r16a-race-bcast-off",
+          ),
+        ]);
+        expect(bcastOfflineOutcome.status).toBe("fulfilled");
+        const order3Row = await new ForwarderRepository(dbPeer).findOrderByMirrorId(
+          order3.mirrorOrderId,
+        );
+        if (bcastOutcome.status === "fulfilled") {
+          expect(bcastOutcome.value.candidateDriverIds).toEqual([testDriverId]);
+          expect(order3Row?.status).toBe("broadcasted");
+          await expect(
+            writer.controller.acceptForwardedOrder(
+              order3.mirrorOrderId,
+              testDriverIdObj,
+              { expectedOfferEpoch: 1 } as never,
+              "req-pg-r16a-race-bcast-acc",
+            ),
+          ).rejects.toMatchObject({
+            status: 403,
+            code: "ACTION_NOT_AUTHORIZED",
+          });
+        } else {
+          expect(bcastOutcome.reason).toMatchObject({
+            status: 400,
+            code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+          });
+          expect(order3Row?.status).toBe("received");
+          expect(order3Row?.candidateDriverIds).toEqual([]);
+        }
       } finally {
+        for (const registry of registries) {
+          await registry.onModuleDestroy();
+        }
         await dbPeer.query(
           "DELETE FROM ops.phase1_platform_presence WHERE driver_id = $1",
           [testDriverId],
@@ -1394,6 +1601,26 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await dbPeer.query(
           "DELETE FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
           [testDriverId],
+        );
+        await dbPeer.query(
+          "DELETE FROM reg.phase1_registry_supply_pairs WHERE driver_id = $1 OR vehicle_id = $2",
+          [testDriverId, testVehicleId],
+        );
+        await dbPeer.query(
+          "DELETE FROM reg.phase1_registry_exclusivities WHERE vehicle_id = $1",
+          [testVehicleId],
+        );
+        await dbPeer.query(
+          "DELETE FROM reg.phase1_registry_policies WHERE vehicle_id = $1",
+          [testVehicleId],
+        );
+        await dbPeer.query(
+          "DELETE FROM reg.phase1_registry_contracts WHERE vehicle_id = $1",
+          [testVehicleId],
+        );
+        await dbPeer.query(
+          "DELETE FROM reg.phase1_registry_vehicles WHERE vehicle_id = $1",
+          [testVehicleId],
         );
         await dbPeer.query(
           "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = $1",
