@@ -45,9 +45,9 @@
 
 ## 4. 管理介面與發佈交易
 
-原規格核對於 `47ec132e0` 完成，24 個連結、Prettier 與空白檢查通過。2026-12-15 以 `610d5af78d638c78b8a8c5f5c56624a199d32911` 為實作基線，核對 migrations、分配表與 GitHub 開放中 PR 的變更檔案，最高為 V0148。先在 `f58b218d2` 記錄決議與初始分配 V0149，再新增補貼規則表。
+原規格核對於 `47ec132e0` 完成，24 個連結、Prettier 與空白檢查通過。2026-12-15 以 `610d5af78d638c78b8a8c5f5c56624a199d32911` 為實作基線，核對 migrations、分配表與 GitHub 開放中 PR 的變更檔案，最高為 V0148。先在 `f58b218d2` 記錄決議與初始分配，再新增補貼規則表。
 
-交審前複查時，[PR #4034](https://github.com/ajoe734/drts-fleet-platform/pull/4034) 已使用 V0149 並送審。查核 `dev` 的 `421322ca8` 與當時全部 241 個開放 PR 的 head，僅 #4034 與 #3758 使用 V0149，沒有更高的 migration 或分配。先在 `1dca13a05` 將本任務的[分配](../04-uat/system-remediation-20260906/schema-allocation.json)改為 V0150，再將尚未合併的[補貼規則 migration](../../infra/migrations/V0150__subsidy_rules.sql) 改名，SQL 內容不變。
+交審前複查時，[PR #4034](https://github.com/ajoe734/drts-fleet-platform/pull/4034) 已使用 V0149 並送審。第一次核對 241 個開放 PR 時發現 #3758 與該 PR 重號。先在 `1dca13a05` 將本任務的[分配](../04-uat/system-remediation-20260906/schema-allocation.json)改為 V0150，再將尚未合併的[補貼規則 migration](../../infra/migrations/V0150__subsidy_rules.sql) 改名，SQL 內容不變。
 
 [SubsidyRuleController](../../apps/api/src/modules/subsidy-rule/subsidy-rule.controller.ts) 使用既有 [platform-admin 路由政策](../../apps/api/src/common/auth/auth.policy.ts)。查詢需 `foundation:read`，操作需 `foundation:write`。唯一政策種類為 `platform_discount_reimbursement`。管理者只輸入生效區間與發佈理由，[契約](../../packages/contracts/src/subsidy-rule.ts) 拒絕額外政策參數或自填身分。
 
@@ -71,12 +71,31 @@
 | 驗收項                                                   | 依據與舊版行為                                                                                                                                        | 修正與結果                                                                                                                                                                                                                       | 待驗項                                                                              |
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | 第一版只管理平台優惠補差                                 | §1–3 與 `47ec132e0` 的八項問題。舊補貼及歷史分頁產生兩筆示範                                                                                          | 已刪除示範列、金額文案和虛構發佈者。訂單、合作方權益、對帳、結算均未改。UI 測試核對空表與發布紀錄                                                                                                                                | 不包含實際入帳                                                                      |
-| API、操作身分與輸入                                      | 基線無此 API。[測試](../../apps/api/tests/unit/subsidy-rule.test.ts) 呼叫 BootstrapAuthGuard 及正式 controller                                        | 六條路由的管理員與跨租戶案例、唯讀寫入拒絕、無效期間、額外政策欄位、身分覆寫、缺理由等 14 項通過                                                                                                                                 | 本機無 DATABASE_URL，PG 1 項跳過                                                    |
+| API、操作身分與輸入                                      | 基線無此 API。[測試](../../apps/api/tests/unit/subsidy-rule.test.ts) 呼叫 BootstrapAuthGuard 及正式 controller                                        | 六條路由的管理員與跨租戶案例、唯讀寫入拒絕、無效期間、額外政策欄位、身分覆寫、缺理由、等值時區與儲存失效等 16 項通過                                                                                                             | 本機無 DATABASE_URL，PG 1 項跳過                                                    |
 | 草稿競爭、發佈、稽核與版本                               | [V0150](../../infra/migrations/V0150__subsidy_rules.sql) 無初始列，沿用 V0009、V0139 稽核欄位                                                         | 同一測試檔的 PG 案例使用正式 repository，含過期修訂、稽核寫入失敗回滾、首尾相接、重疊、無迄日、歷史與變更拒絕。以外層交易回滾測試資料                                                                                            | 須讀取 hosted CI 在正式 migrations 後的 Product API unit tests 結果，未宣稱本機通過 |
 | 後台操作與歷史                                           | `dba5fe695` 以 [UI 案例](../../apps/platform-admin-web/tests/unit/admin-subsidy-rule.test.ts) 的 `-t 'creates, edits'` 重現有寫入權仍停用建立，exit 1 | [SubsidyPanel](../../apps/platform-admin-web/app/pricing/subsidy-panel.tsx)、PricingPage 與 ApiClient 實際運作，僅替換 Next 外殼、身分及 HTTP 邊界。驗證台北時間、增修刪、理由、衝突、歷史讀取與唯讀，連同舊司機費率共 11 項通過 | jsdom 元件測試，未跑瀏覽器或 E2E                                                    |
 | `admin_subsidy_rules_20261211_merged_with_ci_and_review` | 原草稿 PR #3758 的文件檢查不涵蓋產品                                                                                                                  | 已完成下列本機檢查                                                                                                                                                                                                               | 等候同 SHA CI、Claude2 獨立審查、合併及驗收紀錄                                     |
 
-### 重跑方式與結果
+### 5.1 改號後驗證（2026-12-15）
+
+- 以 `gh api --paginate 'repos/{owner}/{repo}/pulls?state=open&per_page=100'` 取得 243 個開放 PR 的 head。逐一以 `git ls-tree` 及 `git show` 核對各自的 `infra/migrations` 和分配表。基線 `421322ca8` 最高為 V0148。除 #3758 舊版和 #4034 外，沒有其他 SQL 或分配占用更高版號。#4034 的 `14fe4a8fb6b0239989b732d8e13d686251084e45` 新增語音 SQL，未修改配號表。該檔仍由原任務負責。
+- `git diff 95bcdce11..c689e090f` 涵蓋配號、SQL 改名、repository 和測試註解及本文，共五檔。未提交修改為零。`2e3ec8b7a` 合併 `origin/dev`，未改寫舊提交。`public_fare_management_allocations` 的本任務只有一筆，版號及檔名與磁碟上的 `V0150__subsidy_rules.sql` 相符。全庫搜尋舊 SQL 檔名無命中。
+- 將 #4034 的 `V0149__voice_handoff_reason_capacity.sql` 與各版的補貼 SQL 分別置於同一空目錄。用下列 Bash 指令只讀取 [db-apply.sh](../../operations/database/db-apply.sh) 中的正式函式。舊版 `95bcdce11` 讀出兩筆同號，唯一性檢查 exit 1。改號後 `2e3ec8b7a` 讀出 V0149 與 V0150 各一筆，exit 0。`cmp` 比對新舊補貼 SQL，exit 0，SHA-256 均為 `2e224b72b38dce7e714791eead29fe5e2a5ae7cecf001d82f411bc8383ffb380`。這項檢查不執行 SQL。
+
+```bash
+# MIGRATIONS_DIR 指向該組兩份 SQL 的目錄
+source <(sed -n '/^load_migration_metadata() {$/,/^}$/p' operations/database/db-apply.sh)
+load_migration_metadata
+trap 'rm -f "$MIGRATION_METADATA_FILE"' EXIT
+cat "$MIGRATION_METADATA_FILE"
+awk -F '\t' 'seen[$1]++ {exit 1}' "$MIGRATION_METADATA_FILE"
+```
+
+- `2e3ec8b7a` 依 §5.2 重跑後台兩檔，11 項通過。根目錄五檔另加 `tests/unit/system-remediation/sr-qa-finance-001/c076-fee-plan-pricing.test.ts`，統一用 `timeout 300s`、`--no-file-parallelism --testTimeout=30000`，六檔共 93 項通過。合約與授權套件建置、API、client 及後台型別檢查均 exit 0。
+- `7ade84f9e` 增補兩項 API 測試。兩個不同時區的端點代表同一瞬間時，新增及修改均遭拒。使用未連接儲存的正式 AuditLogRepository 呼叫六個 API，包含有效的發布命令，均由正式 SubsidyRuleRepository 回傳 503。以 §5.2 API 指令加 `--reporter=verbose` 重跑，16 項通過、1 項 PG 跳過。ESLint 與 i18n 均 exit 0。本機去重共 **120 通過、1 跳過**。交付提交只更新本文。
+- 舊版 `95bcdce11` 的 Ops runs `49535901175`、`49535901212` 已通過，CI `49535901242` 與 integration trunk `49535901228` 在本輪查詢時仍排隊。這些 run 均不作為新版證據。新版需在 [CI](../../.github/workflows/ci.yml) 核對兩個 Product API unit tests shard 的 Apply migrations、測試結果及 JSON 報告，確認 `publishes disjoint immutable versions and the matching audit atomically` 實際通過。完整 `ci-integ` 由交接後的 GitHub bus 觸發，另需同 SHA 綠燈、Claude2 核准及合併證據。
+
+### 5.2 初版重跑方式與結果
 
 使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。從工作樹根目錄執行。開發 VM 未啟動服務、PG、Docker 或瀏覽器，未安裝依賴或部署。
 
