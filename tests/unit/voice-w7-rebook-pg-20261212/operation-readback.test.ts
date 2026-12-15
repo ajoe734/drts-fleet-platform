@@ -362,6 +362,37 @@ describe("W7 partial success and replay", () => {
     source: "command_receipt",
     errorCode: "BOOKING_REQUIREMENTS_INVALID",
   } as const;
+  const expected = {
+    committed: { state: "succeeded", orderId: "new" },
+    failed: {
+      state: "failed",
+      source: "application_event",
+      errorCode: "INVALID",
+    },
+    rejected: commandFailure,
+    drafting: { state: "drafting" },
+  } as const;
+
+  it.each([
+    ["committed", 1],
+    ["committed", 0],
+    ["failed", 0],
+    ["rejected", 0],
+    ["drafting", 0],
+  ] as const)(
+    "requires synchronous success v1 for a %s replacement with receipt [%i]",
+    (status, index) => {
+      const rows = snapshot(status);
+      assertRebookOperations(keys, rows, expected[status]);
+      for (const version of [3, 2]) {
+        rows.receipts[index]!.result_version = version;
+        expect(classifyRebookOperations(keys, rows).state).toBe("insufficient");
+        expect(() =>
+          assertRebookOperations(keys, rows, expected[status]),
+        ).toThrow();
+      }
+    },
+  );
 
   it.each([1, 3])(
     "treats a rejected receipt at result_version %i as insufficient",
@@ -398,11 +429,7 @@ describe("W7 partial success and replay", () => {
 
   it("requires matching durable failure evidence for a rejected confirmation without a physical receipt", () => {
     const rows = snapshot("failed");
-    assertRebookOperations(keys, rows, {
-      state: "failed",
-      source: "application_event",
-      errorCode: "INVALID",
-    });
+    assertRebookOperations(keys, rows, expected.failed);
     const event = rows.events[0]!;
     for (const patch of [
       { operation_ref: "op-cancel" },
@@ -427,7 +454,7 @@ describe("W7 partial success and replay", () => {
 
   it("distinguishes the clean receipt-less draft from a failed or unknown result", () => {
     const rows = snapshot("drafting");
-    assertRebookOperations(keys, rows, { state: "drafting" });
+    assertRebookOperations(keys, rows, expected.drafting);
     expect(() => assertRebookOperations(keys, rows, commandFailure)).toThrow();
     for (const status of [
       "pending",
@@ -461,10 +488,7 @@ describe("W7 partial success and replay", () => {
     "detects a second order on retry with intent %s despite an intact first receipt",
     (voice_intent_id) => {
       const rows = snapshot("committed");
-      assertRebookOperations(keys, rows, {
-        state: "succeeded",
-        orderId: "new",
-      });
+      assertRebookOperations(keys, rows, expected.committed);
       rows.orders.push({
         ...rows.orders[1]!,
         voice_intent_id,

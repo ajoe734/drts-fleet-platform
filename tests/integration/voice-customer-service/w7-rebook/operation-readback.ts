@@ -196,6 +196,8 @@ function matchesCreation(
     (intent.target_resource_type === null ||
       intent.target_resource_type === "order") &&
     receipt?.status === "succeeded" &&
+    // Both journey confirmations insert succeeded at v1. Replay reuses it.
+    receipt.result_version === 1 &&
     receipt.order_id === orderId &&
     receipt.error_code === null &&
     order?.order_id === orderId &&
@@ -281,8 +283,7 @@ export function classifyRebookOperations(
       (r) =>
         r.call_id === callId &&
         r.brand_id === brandId &&
-        r.action === "create_owned_order" &&
-        r.result_version > 0,
+        r.action === "create_owned_order",
     ) ||
     !rows.orders.every((o) => o.call_id === callId) ||
     !rows.links.every(
@@ -354,8 +355,7 @@ export function classifyRebookOperations(
   if (
     create.status === "rejected" &&
     receipt?.status === "rejected" &&
-    // Only the runner rejects, advancing pending v1 once. A synchronous
-    // confirmation can insert a succeeded receipt directly at v1.
+    // Only the runner rejects, advancing pending v1 once.
     receipt.result_version === 2 &&
     receipt.order_id === null &&
     receipt.error_code?.trim() &&
