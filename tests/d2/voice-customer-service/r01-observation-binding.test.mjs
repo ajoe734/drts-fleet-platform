@@ -153,6 +153,7 @@ function apiObservationFor({
   turn = API_TURN_A,
   statusCode = 200,
   outcome = "ok",
+  errorCode,
 } = {}) {
   return {
     kind: "tool_execution",
@@ -163,6 +164,7 @@ function apiObservationFor({
     ...(turn !== undefined ? { provider_turn_sha256: turn } : {}),
     status_code: statusCode,
     outcome,
+    ...(errorCode !== undefined ? { error_code: errorCode } : {}),
   };
 }
 
@@ -896,6 +898,270 @@ test("a second tool_dispatched marker for the same call under a DIFFERENT genera
   assert.equal(
     result.reason,
     "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+// --- Codex round-4 reopen, finding 1: a missing delta (or a sibling row's
+// missing fields) must only block a PASS, never swallow an
+// already-witnessed duplicate-dispatch, order-violation, or failed-API
+// check for the stages that ARE present. ---
+
+test("[P,C,R,S] with no argument_delta at all: dispatch observed before complete fails instead of staying not_run (finding 1, round 4)", () => {
+  const [, c, p, r, s] = fullCall();
+  const result = run([p, c, r, s], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[P,C,R,S] with no delta is not masked by a different call's genuine bound pass in the same case (finding 1, round 4)", () => {
+  const [, c, p, r, s] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const violatingCall = [p, c, r, s];
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [...violatingCall, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[C,P,R,P,R,S] with no delta: a duplicated dispatch/response for the call fails instead of staying not_run (finding 1, round 4)", () => {
+  const [, c, p, r, s] = fullCall();
+  const result = run(
+    [c, p, r, { ...p, elapsed_ms: 1 }, { ...r, elapsed_ms: 1 }, s],
+    {
+      apiObservations: [apiObservationFor(), apiObservationFor()],
+    },
+  );
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[C,P,R,S] with no delta: a rejected apiObservations outcome fails instead of staying not_run (finding 1, round 4)", () => {
+  const [, c, p, r, s] = fullCall();
+  const result = run([c, p, r, s], {
+    apiObservations: [apiObservationFor({ outcome: "rejected" })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[C,P,R,S] with a rejected apiObservations outcome and no delta is not masked by a different call's genuine bound pass (finding 1, round 4)", () => {
+  const [, c, p, r, s] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const violatingCall = [c, p, r, s];
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [...violatingCall, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A, outcome: "rejected" }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("[D,P,C,R] fails the dispatch-order invariant; appending a genuine tool_result_sent missing tool_name/turn (MAX_BINDINGS eviction shape) still fails, not not_run (finding 1, round 4, minimal equivalent of the 512-eviction repro)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const brokenS = omit(s, "tool_name", "provider_turn_sha256");
+  const withoutS = run([d, p, c, r], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(withoutS.status, "fail");
+  assert.equal(
+    withoutS.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+  const withBrokenS = run([d, p, c, r, brokenS], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(withBrokenS.status, "fail");
+  assert.equal(
+    withBrokenS.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+// --- Codex round-4 reopen, finding 2: a genuine error_code on an
+// apiObservations entry is a witnessed dispatch failure even when
+// status_code/outcome otherwise look successful. ---
+
+test("an apiObservations entry with HTTP 200, outcome=needs_input and a genuine error_code (LOCATION_AMBIGUOUS) fails instead of passing (finding 2, round 4)", () => {
+  const result = run(fullCall(), {
+    apiObservations: [
+      apiObservationFor({
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("an apiObservations entry with outcome=needs_input and NO error_code still passes (finding 2, round 4 regression guard)", () => {
+  const result = run(fullCall(), {
+    apiObservations: [apiObservationFor({ outcome: "needs_input" })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("a genuine error_code on one call's apiObservations entry is not masked by a different call's genuine bound pass (finding 2, round 4)", () => {
+  const violatingCall = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [...violatingCall, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({
+        callId: CALL_A,
+        outcome: "needs_input",
+        errorCode: "LOCATION_AMBIGUOUS",
+      }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+// --- Codex round-4 reopen, finding 3: digests must be genuine 64-hex
+// sha256 output (not merely non-empty), `sequence` must be a positive
+// integer, and same-rank events (multiple deltas) must still have their
+// own `sequence` agree with witnessed order. ---
+
+test('an apiObservations entry with a non-hex provider_turn_sha256 (e.g. "turn-1") stays unverified, not passed (finding 3, round 4)', () => {
+  const result = run(fullCall(), {
+    apiObservations: [apiObservationFor({ turn: "turn-1" })],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("D/C/S sharing a single space as connection_sha256 (non-empty but not a hex digest) stays unverified, not passed (finding 3, round 4)", () => {
+  const events = fullCall().map((event) =>
+    event.connection_sha256 !== undefined
+      ? { ...event, connection_sha256: " " }
+      : event,
+  );
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("D/C/S sharing a single space as provider_turn_sha256 (non-empty but not a hex digest) stays unverified, not passed (finding 3, round 4)", () => {
+  const events = fullCall().map((event) =>
+    event.provider_turn_sha256 !== undefined
+      ? { ...event, provider_turn_sha256: " " }
+      : event,
+  );
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("D.sequence=0 is not a positive sequence and stays unverified, not passed (finding 3, round 4)", () => {
+  const events = fullCall();
+  const deltaIdx = events.findIndex((e) => e.event_type === "argument_delta");
+  events[deltaIdx] = { ...events[deltaIdx], sequence: 0 };
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("two argument_delta chunks with genuinely increasing own sequence numbers (2,3) stay a valid positive case (finding 3, round 4 baseline)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const d1 = { ...d, sequence: 2 };
+  const d2 = { ...d, sequence: 3 };
+  const cSeq = { ...c, sequence: 4 };
+  const sSeq = { ...s, sequence: 5 };
+  const result = run([d1, d2, cSeq, p, r, sSeq], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("two argument_delta chunks with swapped own sequence numbers (3,2 instead of 2,3) fail even though array order is unchanged (finding 3, round 4)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const d1 = { ...d, sequence: 3 };
+  const d2 = { ...d, sequence: 2 };
+  const cSeq = { ...c, sequence: 4 };
+  const sSeq = { ...s, sequence: 5 };
+  const result = run([d1, d2, cSeq, p, r, sSeq], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("two argument_delta chunks sharing the identical sequence number (not strictly increasing) fail (finding 3, round 4)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const d1 = { ...d, sequence: 2 };
+  const d2 = { ...d, sequence: 2 };
+  const cSeq = { ...c, sequence: 4 };
+  const sSeq = { ...s, sequence: 5 };
+  const result = run([d1, d2, cSeq, p, r, sSeq], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
   );
 });
 

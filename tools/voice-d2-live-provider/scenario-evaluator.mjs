@@ -3,9 +3,15 @@ import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
 
-const CALL_DIGEST = /^[0-9a-f]{64}$/;
-const isCallDigest = (value) =>
-  typeof value === "string" && CALL_DIGEST.test(value);
+// Every call/connection/turn identity on both sides (native-provider-
+// observation.ts's `digest()` and api-observer-proxy.mjs's `hashOpaqueId`)
+// is a sha256 hex digest -- 64 lowercase hex characters. A value that is
+// merely non-empty (e.g. a single space, or a literal "turn-1") was never
+// actually produced by either hashing path and must not be accepted as
+// proof of identity.
+const HEX_DIGEST = /^[0-9a-f]{64}$/;
+const isHexDigest = (value) =>
+  typeof value === "string" && HEX_DIGEST.test(value);
 
 // VA-R01 (OpenAI) requires honest, single-call evidence: argument_delta ->
 // arguments_complete -> tool_dispatched -> api_response_received ->
@@ -57,18 +63,27 @@ const isCallDigest = (value) =>
 // into a fake pass; this groups provider-wire events by call identity first,
 // and now additionally requires at least one argument_delta actually be
 // present in the group (not just absent-from-a-`.some()` check) before it
-// can ever be considered for a pass.
+// can ever be considered for a pass. That delta requirement -- like a
+// sibling row's missing fields -- only blocks a PASS for the group; it must
+// never short-circuit the duplicate-dispatch, ordering, or API-outcome
+// checks below, since a call missing its delta (or missing a field on one
+// row) can still carry a fully witnessed violation on the rows that ARE
+// present.
 //
 // Every pairwise ordering constraint between whatever stages ARE present
 // (argument_delta < arguments_complete < tool_dispatched <
 // api_response_received < tool_result_sent) is checked on both array
 // position and -- where both sides carry it -- `sequence`, and checked
-// BEFORE gating on completeness. A missing final stage (e.g. no
-// tool_result_sent yet) must never hide an already-witnessed reordering
-// among the stages that did arrive, and array position alone is not
-// authoritative: `sequence` is the real per-connection ordering signal, so
-// two events swapped only on `sequence` (not array position) must still
-// fail.
+// BEFORE gating on completeness or field validity. A missing final stage
+// (e.g. no tool_result_sent yet), a sibling row's missing fields, or a
+// missing delta must never hide an already-witnessed reordering among the
+// stages that did arrive, and array position alone is not authoritative:
+// `sequence` is the real per-connection ordering signal, so two events
+// swapped only on `sequence` (not array position) must still fail. This
+// also applies within the SAME stage rank: multiple argument_delta chunks
+// for one call are compared against each other too, so two deltas whose own
+// `sequence` numbers disagree with the order they were witnessed in still
+// fail even though neither is required to formally precede the other.
 //
 // It scans ALL call groups before deciding: a witnessed violation
 // (contamination, order violation, or a failed/duplicated/unbound API
@@ -102,12 +117,20 @@ const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
   "succeeded",
 ]);
 
+// api-observer-proxy.mjs's projectToolExecutionObservation only ever sets
+// `error_code` when the backend's own response body carried one (e.g.
+// voice-location.service.ts's LOCATION_AMBIGUOUS on a 200/needs_input
+// response -- cases-86.json's allowed_error_codes=[] for that case proves
+// such a response is never an accepted outcome). A genuine error_code is
+// itself proof the backend flagged this exact dispatch, regardless of how
+// permissive status_code/outcome otherwise look.
 function isSuccessfulDispatchObservation(obs) {
   return (
     typeof obs.status_code === "number" &&
     obs.status_code >= 200 &&
     obs.status_code < 300 &&
-    SUCCESSFUL_DISPATCH_OUTCOMES.has(obs.outcome)
+    SUCCESSFUL_DISPATCH_OUTCOMES.has(obs.outcome) &&
+    !obs.error_code
   );
 }
 
@@ -126,22 +149,23 @@ function hasValidGeneration(obs) {
   );
 }
 function hasValidProviderTurn(obs) {
-  return (
-    typeof obs.provider_turn_sha256 === "string" &&
-    obs.provider_turn_sha256.length > 0
-  );
+  return isHexDigest(obs.provider_turn_sha256);
 }
 
 // Each provider-wire event must carry its OWN required fields; a Set across
 // the whole call group would let one event's value paper over a sibling
-// event that never actually carried it.
+// event that never actually carried it. `connection_sha256` and
+// `provider_turn_sha256` must be genuine sha256 hex digests (never merely
+// non-empty -- a value like " " or "turn-1" was never produced by
+// native-provider-observation.ts's `digest()`), and `sequence` must be a
+// positive safe integer (the real per-connection counter starts at 1, never
+// 0 or negative).
 function hasRequiredDeltaFields(event) {
   return (
-    typeof event.connection_sha256 === "string" &&
-    event.connection_sha256.length > 0 &&
+    isHexDigest(event.connection_sha256) &&
     Number.isSafeInteger(event.sequence) &&
-    typeof event.provider_turn_sha256 === "string" &&
-    event.provider_turn_sha256.length > 0
+    event.sequence > 0 &&
+    isHexDigest(event.provider_turn_sha256)
   );
 }
 function hasRequiredBoundFields(event) {
@@ -156,16 +180,16 @@ function hasRequiredBoundFields(event) {
 // real transport; array position (`index`) is only the order the caller
 // happened to list events in. An ordering is honest only when both agree
 // wherever `sequence` is present on both sides.
+function sequenceDisagreesWithIndex(earlier, later) {
+  return (
+    typeof earlier.event.sequence === "number" &&
+    typeof later.event.sequence === "number" &&
+    !(earlier.event.sequence < later.event.sequence)
+  );
+}
 function violatesOrder(before, after) {
   if (!(before.index < after.index)) return true;
-  if (
-    typeof before.event.sequence === "number" &&
-    typeof after.event.sequence === "number" &&
-    !(before.event.sequence < after.event.sequence)
-  ) {
-    return true;
-  }
-  return false;
+  return sequenceDisagreesWithIndex(before, after);
 }
 
 function evaluateArgumentDispatchBinding(
@@ -187,7 +211,7 @@ function evaluateArgumentDispatchBinding(
   const byCall = new Map();
   caseEvents.forEach((event, index) => {
     if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
-    if (!isCallDigest(event.call_id_sha256)) return;
+    if (!isHexDigest(event.call_id_sha256)) return;
     const bucket = byCall.get(event.call_id_sha256) ?? [];
     bucket.push({ event, index });
     byCall.set(event.call_id_sha256, bucket);
@@ -220,22 +244,30 @@ function evaluateArgumentDispatchBinding(
 
     // Per-event field presence (not a group-wide Set that ignores
     // `undefined`): a call whose own fields were never genuinely emitted
-    // stays unverified rather than borrowing a sibling event's value.
-    const missingOwnFields = rows.some(({ event }) =>
+    // stays unverified -- but ONLY blocks a pass, it must never short-
+    // circuit the violation checks below, which must still fire on
+    // whatever rows ARE present even when a sibling row in this same group
+    // is missing fields or was evicted (e.g. a MAX_BINDINGS tool_result_sent
+    // with no bound tool_name/turn must never swallow an already-witnessed
+    // dispatch-before-complete reordering among the OTHER rows).
+    const fieldValidRows = rows.filter(({ event }) =>
       event.event_type === "argument_delta"
-        ? !hasRequiredDeltaFields(event)
-        : !hasRequiredBoundFields(event),
+        ? hasRequiredDeltaFields(event)
+        : hasRequiredBoundFields(event),
     );
-    if (missingOwnFields) continue;
+    const allRowsFieldValid = fieldValidRows.length === rows.length;
 
+    // Context consistency is only meaningful across rows that actually
+    // carry their own required fields -- a row missing a field must never
+    // be read as "a different value" from a sibling that genuinely has one.
     const connectionIds = new Set(
-      rows.map(({ event }) => event.connection_sha256),
+      fieldValidRows.map(({ event }) => event.connection_sha256),
     );
     const turnIds = new Set(
-      rows.map(({ event }) => event.provider_turn_sha256),
+      fieldValidRows.map(({ event }) => event.provider_turn_sha256),
     );
     const toolNames = new Set(
-      rows
+      fieldValidRows
         .filter(({ event }) => event.event_type !== "argument_delta")
         .map(({ event }) => event.tool_name),
     );
@@ -246,14 +278,9 @@ function evaluateArgumentDispatchBinding(
       continue;
     }
 
-    // A call group with no argument_delta at all was never actually
-    // witnessed streaming its arguments -- unverified, not a free pass via
-    // an empty `.some()`.
     const deltaRows = rows.filter(
       ({ event }) => event.event_type === "argument_delta",
     );
-    if (deltaRows.length === 0) continue;
-
     const completeRow = rows.find(
       ({ event }) => event.event_type === "arguments_complete",
     );
@@ -261,6 +288,12 @@ function evaluateArgumentDispatchBinding(
       ({ event }) => event.event_type === "tool_result_sent",
     );
     const [toolName] = toolNames;
+
+    // ---- Hard violation checks: these must run on whatever stages ARE
+    // present regardless of a missing delta or a sibling row's missing
+    // fields -- a witnessed duplicate dispatch, reordering, or failed API
+    // outcome is conclusive evidence on its own and must never be gated
+    // behind "is this call's evidence otherwise complete enough to pass".
 
     // Duplicate bridge markers for this call's correlation -- checked
     // BEFORE any generation filtering, so a second dispatch/response for
@@ -300,7 +333,12 @@ function evaluateArgumentDispatchBinding(
 
     // Every pairwise ordering constraint among whatever stages are already
     // present, checked before gating on completeness -- a witnessed
-    // reordering must never be hidden behind a stage that never arrived.
+    // reordering must never be hidden behind a stage that never arrived
+    // (or a stage whose fields were never genuinely bound). Same-rank rows
+    // (multiple argument_delta chunks) are compared too: their own
+    // `sequence` numbers must still agree with the order they were
+    // witnessed in, even though neither one is "required" to precede the
+    // other by stage.
     const slots = [
       ...deltaRows.map((row) => ({ rank: -1, row })),
       completeRow && { rank: 0, row: completeRow },
@@ -309,10 +347,20 @@ function evaluateArgumentDispatchBinding(
       resultRow && { rank: 3, row: resultRow },
     ].filter(Boolean);
     let orderViolationHere = false;
-    for (const a of slots) {
-      for (const b of slots) {
-        if (a.rank < b.rank && violatesOrder(a.row, b.row)) {
-          orderViolationHere = true;
+    for (let i = 0; i < slots.length; i += 1) {
+      for (let j = i + 1; j < slots.length; j += 1) {
+        const a = slots[i];
+        const b = slots[j];
+        if (a.rank < b.rank) {
+          if (violatesOrder(a.row, b.row)) orderViolationHere = true;
+        } else if (b.rank < a.rank) {
+          if (violatesOrder(b.row, a.row)) orderViolationHere = true;
+        } else {
+          const [earlier, later] =
+            a.row.index < b.row.index ? [a.row, b.row] : [b.row, a.row];
+          if (sequenceDisagreesWithIndex(earlier, later)) {
+            orderViolationHere = true;
+          }
         }
       }
     }
@@ -335,23 +383,21 @@ function evaluateArgumentDispatchBinding(
       hasValidProviderTurn(obs);
 
     if (validDispatchObs && !isSuccessfulDispatchObservation(obs)) {
-      // A failed/rejected dispatch for this exact call contradicts a
-      // timeline that claims tool_result_sent -- never masked as "not_run".
+      // A failed/rejected/error-coded dispatch for this exact call
+      // contradicts a timeline that claims tool_result_sent -- never masked
+      // as "not_run".
       sawApiDispatchViolation = true;
       continue;
     }
 
-    if (!toolName || !completeRow || !resultRow) {
-      // Dispatch may already be bound, but the provider side of this call
-      // is not yet fully bracketed -- stays unverified for now.
-      continue;
-    }
+    // ---- Soft gates: missing delta / missing own fields / incomplete
+    // binding only block a PASS for this group (stays unverified) -- no
+    // violation was witnessed above, so there is nothing to fail on.
+    if (!allRowsFieldValid) continue;
+    if (deltaRows.length === 0) continue;
+    if (!toolName || !completeRow || !resultRow) continue;
     if (!validDispatchObs) continue;
-
-    if (!dispatchRow || !responseRow) {
-      // Dispatch is bound but not yet witnessed on the timeline.
-      continue;
-    }
+    if (!dispatchRow || !responseRow) continue;
     if (
       dispatchRow.event.generation !== obs.generation ||
       responseRow.event.generation !== obs.generation
