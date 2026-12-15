@@ -22,7 +22,7 @@ import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-bookin
 // Storage, asserted phone, ORDERCORE and follow-up delivery are local doubles.
 // Real tool parsing, formal qualification, product policy, service area,
 // confirmation transitions, row mapping and receipt projections run offline.
-export function fixture() {
+export function fixture({ withMatrix = true } = {}) {
   const sid = "call-session";
   const session = {
     voiceSessionId: sid,
@@ -323,7 +323,12 @@ export function fixture() {
     },
   });
   const products = new ServiceProductService(new AuditNotificationService());
-  const vehicleEligibility = new VehicleEligibilityService({} as never);
+  const vehicleEligibility = new VehicleEligibilityService(
+    {} as never,
+    undefined,
+    undefined,
+    products,
+  );
   function updateMatrix(
     edit: (
       item: ReturnType<typeof vehicleEligibility.listMatrix>[number],
@@ -410,7 +415,7 @@ export function fixture() {
         cancelOwnedOrder: cancel,
         createVoiceOrder: create,
       },
-      vehicleEligibility,
+      ...(withMatrix ? { vehicleEligibility } : {}),
     } as never,
   );
   let sequence = 0;

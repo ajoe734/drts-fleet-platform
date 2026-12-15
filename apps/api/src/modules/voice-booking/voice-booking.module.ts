@@ -93,9 +93,6 @@ import {
     // `@Optional()` constructor injection into `VoiceBookingController`,
     // which builds `VoiceDomainToolPorts` by hand for the 19-tool gateway.
     VoicePassengerKnowledgeModule,
-    // VOICE-W7-REBOOK-PREFLIGHT-20261212: makes `VehicleEligibilityService`
-    // available the same way, for the cross-product replacement preview's
-    // vehicle-capacity feasibility check.
     VehicleEligibilityModule,
   ],
   controllers: [

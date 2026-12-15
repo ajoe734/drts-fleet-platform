@@ -506,11 +506,6 @@ export class VoiceBookingController {
     private readonly passengerOtpService?: PassengerOtpService,
     @Optional()
     private readonly voiceCallbackService?: VoiceCallbackService,
-    /** VOICE-W7-REBOOK-PREFLIGHT-20261212 finding 2: `prepare_booking`'s
-     * cross-product replacement preview needs the formal, currently active
-     * vehicle-type capability matrix to check numeric luggage/passenger
-     * capacity before cancelling the original order -- appended at the end
-     * so existing positional constructor calls elsewhere are unaffected. */
     @Optional()
     private readonly vehicleEligibilityService?: VehicleEligibilityService,
   ) {}

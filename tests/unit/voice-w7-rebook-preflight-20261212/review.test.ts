@@ -828,3 +828,72 @@ describe("independent readback and connection evidence", () => {
     },
   );
 });
+
+describe("replacement capacity", () => {
+  it("refuses to infer capacity without the matrix service", async () => {
+    const h = fixture({ withMatrix: false });
+    const request = await h.change({ timing: { mode: "on_demand" } });
+    expect((await h.preview(request.data.task_ref)).outcome).toBe(
+      "unavailable",
+    );
+    expect(
+      (await h.cancellation(request.data.task_ref)).data.proposal_ref,
+    ).toBeUndefined();
+  });
+
+  it.each([
+    "inactive",
+    "expired",
+    "future",
+    "seats",
+    "conditional",
+    "product",
+    "meter",
+  ])("rechecks %s capability after cancellation playback", async (mode) => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    await h.arm(oldRef);
+    h.updateMatrix((item) => {
+      if (mode === "inactive") item.active = false;
+      if (mode === "expired")
+        item.effectiveUntil = new Date(Date.now() - 1000).toISOString();
+      if (mode === "future")
+        item.effectiveFrom = new Date(Date.now() + 3600000).toISOString();
+      if (mode === "seats") item.seatCount = 2;
+      if (mode === "conditional") item.conditionallyAllowed = true;
+      if (mode === "product") item.supportedProducts = [];
+      if (mode === "meter") item.taxiMeterRequired = false;
+    });
+    expect(
+      (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).outcome,
+    ).toBe("rejected");
+    expect(h.order.status).toBe("created");
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
+  it("honors configured extra capacity, then checks it again at creation", async () => {
+    const h = fixture();
+    h.setLuggage(4);
+    h.updateMatrix((item) => {
+      if (item.licenseType === "taxi") item.luggageCapacity = 4;
+    });
+    const request = await h.change({ timing: { mode: "on_demand" } });
+    const preview = await h.preview(request.data.task_ref, {
+      luggage_count: 4,
+    });
+    const removal = await h.cancellation(request.data.task_ref);
+    const oldRef = String(removal.data.proposal_ref);
+    const newRef = String(preview.data.proposal_ref);
+    await h.arm(oldRef);
+    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+    await h.arm(newRef);
+    h.updateMatrix((item) => {
+      item.luggageCapacity = 2;
+    });
+    expect(
+      (await gatewayConfirm(h, newRef, ["utt_call-session_3"])).data
+        .receipt_status,
+    ).toBe("failed");
+    expect(h.create).not.toHaveBeenCalled();
+  });
+});

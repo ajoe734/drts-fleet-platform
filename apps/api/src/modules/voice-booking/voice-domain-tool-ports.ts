@@ -1614,6 +1614,46 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
+  // A type-level feasibility check, not a reservation of a driver or car.
+  // listMatrix orders revisions newest first for each license type.
+  private hasReplacementCapacity(result: {
+    bookingRequirements: BookingRequirements;
+    bookingQualification: BookingQualification;
+  }) {
+    const vehicles = this.domain?.vehicleEligibility;
+    const q = result.bookingQualification;
+    const product = vehicles?.getRuntimeServiceProductDefinition(
+      q.serviceProductCode,
+    );
+    if (!vehicles || !product?.active) return false;
+    const now = Date.now();
+    const through = Math.max(now, Date.parse(q.requestedAt));
+    const seen = new Set<string>();
+    return vehicles.listMatrix().some((capability) => {
+      if (
+        !capability.active ||
+        seen.has(capability.licenseType) ||
+        !(Date.parse(capability.effectiveFrom) <= now) ||
+        !(
+          capability.effectiveUntil === null ||
+          Date.parse(capability.effectiveUntil) > now
+        )
+      )
+        return false;
+      seen.add(capability.licenseType);
+      return (
+        (capability.effectiveUntil === null ||
+          Date.parse(capability.effectiveUntil) > through) &&
+        product.allowedLicenseTypes.includes(capability.licenseType) &&
+        capability.supportedProducts.includes(q.serviceProductCode) &&
+        (!product.meterRequired || capability.taxiMeterRequired) &&
+        (!product.fixedFareAllowed || capability.fixedFareAllowed) &&
+        bookingRequirementFailures(result.bookingRequirements, capability)
+          .length === 0
+      );
+    });
+  }
+
   private async qualifyReplacement(
     payload: Record<string, unknown>,
     locations: string[],
@@ -1658,39 +1698,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       phone,
       timing.mode === "scheduled" ? timing.pickup_at : new Date().toISOString(),
     );
-    let result: {
-      bookingRequirements: BookingRequirements;
-      bookingQualification: BookingQualification;
-    };
     try {
-      result = await this.booking.drafts.qualifyResolved(sid, command, tx);
+      const result = await this.booking.drafts.qualifyResolved(
+        sid,
+        command,
+        tx,
+      );
+      await this.domain.vehicleEligibility?.prepareVehicleCapabilities(
+        "standard_taxi",
+      );
+      return this.hasReplacementCapacity(result) ? result : null;
     } catch (err) {
       if (err instanceof ApiRequestError) return null;
       throw err;
     }
-    // qualifyResolved only runs validateBookingRequirements, the human-
-    // handling gate (passenger count > 4 / non-standard luggage size /
-    // capability list) -- it never checks a numeric luggageCount against
-    // any vehicle's actual capacity (SD §6.4 keeps that check at dispatch
-    // time, since no driver/vehicle is assigned yet at preview time). A
-    // replacement must additionally be feasible against the formal,
-    // currently active vehicle type matrix for the target product, or the
-    // original order must be preserved rather than cancelled for a plan no
-    // vehicle type can actually carry.
-    if (this.domain?.vehicleEligibility) {
-      const matrix = this.domain.vehicleEligibility.listMatrix();
-      const feasible = matrix.some(
-        (capability) =>
-          capability.active &&
-          capability.supportedProducts.includes(
-            result.bookingQualification.serviceProductCode,
-          ) &&
-          bookingRequirementFailures(result.bookingRequirements, capability)
-            .length === 0,
-      );
-      if (!feasible) return null;
-    }
-    return result;
   }
 
   private async prepareReplacement(
@@ -3374,6 +3395,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         bookingQualification: BookingQualification;
       };
       try {
+        if (rebook)
+          await this.domain.vehicleEligibility?.prepareVehicleCapabilities(
+            "standard_taxi",
+          );
         qualifyResult = await this.booking!.drafts.qualifyResolved(
           sid,
           bookingCommand(
@@ -3399,7 +3424,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (
         rebook &&
-        (qualificationHash(qualifyResult) !== rebook.qualificationHash ||
+        (!this.hasReplacementCapacity(qualifyResult) ||
+          qualificationHash(qualifyResult) !== rebook.qualificationHash ||
           !(Date.parse(rebook.expiresAt) > Date.now()))
       ) {
         return {
@@ -4094,6 +4120,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             "Cancellation fee or policy changed after preview; please re-confirm.",
         };
       }
+      let replacementQualification: Awaited<
+        ReturnType<VoiceDomainToolPorts["qualifyReplacement"]>
+      > = null;
       if (rebook) {
         const replacement = await repo.findProposalByRef(
           rebookRefs(rebook.attemptRef).create,
@@ -4120,6 +4149,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             message: "新方案已失效，未取消原訂單。",
           };
         }
+        replacementQualification = qualified;
       }
       // The checks above ran against `currentOrder`, read before this call
       // took the `FOR UPDATE` lock -- a stale-read race, not a guarantee.
@@ -4130,7 +4160,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const verifyAggregatePrecondition = (lockedOrder: OwnedOrderRecord) => {
         if (
           rebook &&
-          (originalConditions(lockedOrder) !== rebook.originalHash ||
+          (!replacementQualification ||
+            !this.hasReplacementCapacity(replacementQualification) ||
+            originalConditions(lockedOrder) !== rebook.originalHash ||
             !(Date.parse(rebook.expiresAt) > Date.now()))
         ) {
           throw new ApiRequestError(
