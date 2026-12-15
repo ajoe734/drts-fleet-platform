@@ -5,6 +5,8 @@ import {
   callbackOtpProvider,
   verifyCallbackContact,
 } from "../voice-r03-callback-recipient-20261210/verified-callback";
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
@@ -29,6 +31,7 @@ import type {
   NativeAudioDuplexSession,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import {
+  type NativeVoiceCallBridgeOptions,
   attachNativeVoiceCallBridge,
   createPbxNativeAttachGate,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
@@ -333,13 +336,7 @@ async function setup(
     transportFactory,
   })!;
   const playReadback = vi
-    .fn<
-      (
-        session: string,
-        result: unknown,
-        signal: AbortSignal,
-      ) => Promise<boolean>
-    >()
+    .fn<NonNullable<NativeVoiceCallBridgeOptions["playConfirmationReadback"]>>()
     .mockResolvedValue(false);
   let adapter!: NativeAudioDuplexSession;
   const bridge = attachNativeVoiceCallBridge(pbx, {
@@ -3366,5 +3363,330 @@ it.each(["correlation", "handoff", "status"])(
     expect(wire.outputs()).toEqual([["request", "ok"]]);
     await tick(1000);
     expect(f.wires).toHaveLength(1);
+  },
+);
+
+// The callback SQL transport and worker HTTP transport share a single call.
+// Synchronize both ways, including resolveInput's version bump after a write.
+async function queuedCallback(media: string, replace = true, book = true) {
+  const leg = admitted();
+  const h = await createCallbackFixture({
+    callId: "call",
+    inputEpoch: 0,
+    claims: {
+      iss: "drts_voice_capability_issuer",
+      aud: "voice-tool-gateway",
+      exp: Math.floor(Date.now() / 1000) + 300,
+      servicePrincipalId: "voice-worker",
+      voiceSessionId: "voice",
+      resourceScopeId: "scope",
+      routeProfileVersion: 2,
+      leaseEpoch: 0,
+      scopes: ["session_execute", "handoff_request", "order_read_bound"],
+    },
+  });
+  Object.assign(h.session, leg.session, { media_state: media });
+  Object.assign(leg.session, h.session);
+  const f = await setup("openai_realtime", leg);
+  const wire = f.wires[0]!;
+  const d = domain(f);
+  const bookingExecute = f.store.execute!;
+  wire.ready();
+  if (book) {
+    wire.start("original");
+    wire.propose("original", "book", "prepare_booking", booking("next"));
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["book", "ok"]);
+    wire.frame({
+      type: "response.done",
+      response: { id: "original", status: "completed", output: [] },
+    });
+  }
+
+  const results: VoiceToolExecutionResult[] = [];
+  f.store.execute = async (request) => {
+    const { toolCall, trustedContext } = request;
+    if (
+      toolCall.name === "get_operation_status" &&
+      toolCall.args.operation_ref === d.intents[0]?.operationRef
+    )
+      return bookingExecute(request);
+    Object.assign(h.session, f.session);
+    const result = await h.ports.executeToolCall(
+      toolCall,
+      h.ctx(trustedContext.executionRef, trustedContext),
+    );
+    Object.assign(f.session, h.session);
+    results.push(result);
+    return result;
+  };
+  f.playReadback.mockImplementation(
+    async (voiceSessionId, result, _signal, meta) => {
+      const ok = await h.confirmationService.markProposalReadbackCompleted({
+        voiceSessionId,
+        confirmationId: String(result.data.confirmation_id),
+        playbackSequence: meta!.playbackSequence,
+        playbackGeneration: meta!.playbackGeneration,
+      });
+      if (ok) {
+        meta!.onReadbackFrameTransmitted?.(makeSpeechMuLawFrame(921));
+        meta!.onReadbackFrameTransmitted?.(makeSpeechMuLawFrame(501));
+        meta!.onArmed?.(0);
+      }
+      Object.assign(f.session, h.session);
+      return ok;
+    },
+  );
+  wire.start("waiting");
+  wire.propose("waiting", "request", "request_handoff", {
+    initiated_by: "customer_request",
+    reason_summary: "agent",
+    customer_goal: "booking",
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["request", "ok"]);
+  const handoffRef = String(results.at(-1)!.data.handoff_ref);
+  expect(f.session.conversation_mode).toBe("handoff_wait");
+  const args = {
+    contact_ref: await h.verify(),
+    callback_window: "今天稍後",
+    pending_goal: "請專員回撥",
+    ...(replace ? { replace_handoff_ref: handoffRef } : {}),
+  };
+  wire.propose("waiting", "preview", "prepare_callback", args);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+  expect(f.store.writes).toHaveLength(book ? 1 : 0);
+  const prepared = results.at(-1)!.data;
+  const operationRef = String(prepared.operation_ref);
+  const proposalRef = String(prepared.proposal_ref);
+  const confirm = async () => {
+    wire.propose("waiting", "present", "present_confirmation", {
+      proposal_ref: proposalRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["present", "ok"]);
+    wire.frame({
+      type: "response.done",
+      response: { id: "waiting", status: "completed", output: [] },
+    });
+    f.pbx.emit("audio.inbound", {
+      sessionId: "voice",
+      chunk: makeSpeechMuLawFrame(),
+    });
+    for (let i = 0; i < 30; i++) inbound(f);
+    await tick();
+    const metadata = wire.sent
+      .map((s) => JSON.parse(s))
+      .reverse()
+      .find(
+        (frame) => frame.type === "response.create" && frame.response?.metadata,
+      )?.response.metadata;
+    expect(metadata).toBeDefined();
+    wire.frame({
+      type: "response.created",
+      response: { id: "answer", status: "in_progress", metadata },
+    });
+    const decision = { proposal_ref: proposalRef, decision: "confirm" };
+    wire.propose("answer", "confirm", "respond_to_confirmation", decision);
+    wire.frame({
+      type: "response.done",
+      response: {
+        id: "answer",
+        status: "completed",
+        metadata,
+        output: [
+          {
+            type: "function_call",
+            name: "respond_to_confirmation",
+            id: "item-confirm",
+            call_id: "confirm",
+            arguments: JSON.stringify(decision),
+          },
+        ],
+      },
+    });
+    await tick();
+    expect(h.tasks).toHaveLength(1);
+    const receipt = results.at(-1)!;
+    expect(receipt).toMatchObject({
+      outcome: "ok",
+      data: {
+        operation_ref: operationRef,
+        receipt_status: "succeeded",
+        effect: "schedule_callback",
+        replaced_handoff_ref: replace ? handoffRef : null,
+        callback_ref: expect.any(String),
+      },
+    });
+    return receipt.data.callback_ref;
+  };
+  return {
+    f,
+    h,
+    d,
+    wire,
+    confirm,
+    args,
+    results,
+    handoffRef,
+    operationRef,
+    proposalRef,
+  };
+}
+
+it.each(["connecting", "active"])(
+  "VA-R06 J keeps tools after a confirmed replacement on %s",
+  async (media) => {
+    const { f, wire, confirm, operationRef, results } =
+      await queuedCallback(media);
+    const callbackRef = await confirm();
+    expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
+    expect(f.session).toMatchObject({
+      control_owner: "ai",
+      dialog_state: "collecting",
+      conversation_mode: "active",
+      media_state: media,
+    });
+    wire.start("after");
+    wire.propose("after", "status", "get_operation_status", {
+      operation_ref: operationRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["status", "ok"]);
+    expect(results.at(-1)?.data).toMatchObject({
+      operation_ref: operationRef,
+      status: "succeeded",
+      resource_ref: callbackRef,
+    });
+    expect(f.route.isConnected()).toBe(true);
+  },
+);
+
+it.each(["connecting", "active"])(
+  "VA-R06 K reconciles the replacement and unfinished booking on %s",
+  async (media) => {
+    const { f, h, d, wire, confirm, args, operationRef, proposalRef } =
+      await queuedCallback(media);
+    const callbackRef = await confirm();
+    expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
+    wire.close();
+    await tick(250);
+    expect(f.wires).toHaveLength(2);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+    expect(f.store.writes.at(-1)?.content.tasks).toMatchObject([
+      {
+        kind: "booking",
+        operationRef: d.intents[0]!.operationRef,
+        status: "prepared",
+      },
+      {
+        kind: "callback",
+        operationRef,
+        status: "succeeded",
+        resourceRefs: [callbackRef],
+        activeProposalRef: null,
+      },
+    ]);
+    expect(restoredPreparation(next)).toMatchObject({
+      name: "prepare_booking",
+      args: booking("next"),
+    });
+    expect(restoredProjection(next).tasks[1]).toMatchObject({
+      operation_ref: operationRef,
+      status: "succeeded",
+      resource_ref: callbackRef,
+      revalidation_required: false,
+    });
+    expect(
+      f.calls
+        .filter((c) => c.trustedContext.providerConnectionGeneration === 2)
+        .map((c) => c.toolCall),
+    ).toEqual(
+      [d.intents[0]!.operationRef, operationRef].map((operation_ref) => ({
+        name: "get_operation_status",
+        args: { operation_ref },
+      })),
+    );
+    next.start("resumed");
+    next.propose("resumed", "repeat", "prepare_callback", args);
+    next.propose("resumed", "stale", "present_confirmation", {
+      proposal_ref: proposalRef,
+    });
+    await tick();
+    expect(next.outputs()).toEqual([
+      ["repeat", "rejected"],
+      ["stale", "rejected"],
+    ]);
+    expect(
+      f.calls.filter((c) => c.toolCall.name === "prepare_callback"),
+    ).toHaveLength(1);
+    expect(h.tasks).toHaveLength(1);
+  },
+);
+
+it.each([false, true])(
+  "VA-R06 K restores a change after cancelling the wait (preview=%s)",
+  async (preview) => {
+    const { f, wire, cancel, handoffRef } = await queueOnAdmittedLeg(false);
+    const handoff = f.store.execute!;
+    const d = domain(f);
+    const execute = f.store.execute!;
+    f.store.execute = (req) =>
+      req.toolCall.name === "cancel_handoff" ? handoff(req) : execute(req);
+    d.state.session.conversationMode = "handoff_wait";
+    if (preview) {
+      vi.stubEnv(
+        "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+        randomBytes(32).toString("base64"),
+      );
+      vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+      onTestFinished(() => vi.unstubAllEnvs());
+      const contact_ref = await verifyCallbackContact((call) =>
+        d.invoke(call, 1, "verify"),
+      );
+      wire.propose("handoff", "preview", "prepare_callback", {
+        contact_ref,
+        callback_window: "tomorrow",
+        pending_goal: "support",
+        replace_handoff_ref: handoffRef,
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+      expect(f.store.writes).toHaveLength(0);
+    }
+    await cancel();
+    f.store.execute = execute;
+    d.state.session.conversationMode = "active";
+    if (preview) {
+      wire.propose("handoff", "retired", "present_confirmation", {
+        proposal_ref: [...d.proposals.keys()][0],
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["retired", "rejected"]);
+      expect(
+        f.calls.some((c) => c.toolCall.name === "present_confirmation"),
+      ).toBe(false);
+    }
+    wire.propose("handoff", "change", "prepare_booking_change", changes);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["change", "ok"]);
+    expect(f.store.writes.at(-1)?.content.tasks?.map((t) => t.kind)).toEqual([
+      "booking_change",
+    ]);
+    wire.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+    expect(restoredPreparation(next)).toMatchObject({
+      name: "prepare_booking_change",
+      args: changes,
+    });
+    expect(restoredProjection(next).tasks).toHaveLength(1);
   },
 );
