@@ -617,7 +617,7 @@ describe("normal Driver committed bilingual presentation", () => {
     ).toHaveLength(reads);
   });
 
-  it("keeps the same canonical task/order, historical visited geometry, current future stops, proof draft and single 15-second refresh when switching locale", async () => {
+  it("keeps the same canonical task/order, historical visited geometry, current future stops, proof draft and single 3-second refresh when switching locale", async () => {
     vi.useFakeTimers();
     const { task, order } = routeFixture();
     const originals = structuredClone({ task, order });
@@ -658,8 +658,11 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(ports.location.mock.calls).toHaveLength(heartbeatCalls);
     expect(vi.getTimerCount()).toBe(timerCount);
     expect({ task, order }).toEqual(originals);
+    // Trip polls /trip every 3s (refresh tier T1 Fast per
+    // driver-app-design-handoff-packet-20260525.md §3.2); advance exactly
+    // one poll interval and expect exactly one additional read.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(3_000);
     });
     await flush();
     expect(

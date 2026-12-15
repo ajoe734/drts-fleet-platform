@@ -2340,18 +2340,26 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
 
   it("locks Trip forwarded accept & reject when staleAfterMs expires (+6000ms) or after POST TypeError, until fresh live reload (R4-E)", async () => {
     let failPosts = true;
+    // Trip polls /trip every 3s now (refresh tier T1 Fast), which keeps
+    // task-views fresh well under staleAfterMs=5000 during healthy
+    // connectivity. To exercise the staleness lockout itself, simulate a
+    // network outage (poll fetches fail, same as the R3-B "network
+    // disconnect" tests above) until the test explicitly reconnects.
+    let taskViewsOnline = true;
     const postCalls: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
       const nowIso = new Date().toISOString();
       if (url.includes("/api/driver/tasks")) {
+        if (!taskViewsOnline) throw new TypeError("Network request failed");
         return new Response(JSON.stringify({ data: { items: [] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       }
       if (url.includes("/api/driver/task-views")) {
+        if (!taskViewsOnline) throw new TypeError("Network request failed");
         return new Response(
           JSON.stringify({
             data: {
@@ -2379,6 +2387,7 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
         );
       }
       if (url.includes("/api/platform-presence")) {
+        if (!taskViewsOnline) throw new TypeError("Network request failed");
         return new Response(
           JSON.stringify({
             data: {
@@ -2453,7 +2462,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     try {
       await flushFake();
 
-      // 1. Advance +6000ms (past staleAfterMs=5000) BEFORE the 15s poll -> buttons must disable & send 0 POSTs
+      // 1. Disconnect, then advance +6000ms (past staleAfterMs=5000) with no
+      // successful poll able to land -> buttons must disable & send 0 POSTs
+      taskViewsOnline = false;
       await act(async () => {
         vi.advanceTimersByTime(6_000);
       });
@@ -2469,7 +2480,8 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       expect(expiredReject?.props.disabled).toBe(true);
       expect(postCalls).toHaveLength(0);
 
-      // 2. Refresh with live fresh view, then fail accept POST with TypeError -> 2nd press must send 0 extra POSTs
+      // 2. Reconnect, refresh with live fresh view, then fail accept POST with TypeError -> 2nd press must send 0 extra POSTs
+      taskViewsOnline = true;
       await act(async () => {
         vi.advanceTimersByTime(10_000);
       });

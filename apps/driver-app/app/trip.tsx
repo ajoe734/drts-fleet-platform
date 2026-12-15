@@ -2402,6 +2402,7 @@ export default function TripScreen() {
         isTemporaryTripRefreshError(presenceReadError);
 
       const commitTask = () => {
+        const previousView = taskViewDetailRef.current;
         taskDetailRef.current = resolvedTask;
         taskViewDetailRef.current = resolvedView;
         setTaskDetail(resolvedTask);
@@ -2444,7 +2445,17 @@ export default function TripScreen() {
           // the accept/reject buttons become actionable again, so any
           // cached receipt from the earlier round (accept OR reject) is now
           // stale and must not keep showing against the new round's button.
-          if (resolvedTask && resolvedView?.localStatus === "broadcasted") {
+          // Require an observed transition INTO `broadcasted` (previous
+          // commit for this same task was NOT already `broadcasted`) --
+          // otherwise an action's own immediate post-success reload, which
+          // may still read back `broadcasted` before the backend reflects
+          // the action, would wipe the receipt it just set.
+          if (
+            resolvedTask &&
+            resolvedView?.localStatus === "broadcasted" &&
+            previousView?.taskId === resolvedTask.taskId &&
+            previousView?.localStatus !== "broadcasted"
+          ) {
             setScopedActionReceipt((current) =>
               current && current.taskId === resolvedTask.taskId
                 ? null
