@@ -1442,6 +1442,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     Intent & { intentId: string; status: string; boundOrderId?: string }
   >();
   const receipts = new Map<string, object>();
+  const confirmations = new Map<string, Record<string, unknown>>();
   const proposals = new Map<
     string,
     Proposal & { proposalId: string; status: string }
@@ -1460,6 +1461,41 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   // Feed the repository its database rows, including the result reference
   // written by bindIntentResource. No precomputed refund receipt.
   const query = vi.fn(async (sql: string, args: unknown[]) => {
+    // Keep the V0086/V0147 binding written by present and the decision
+    // written by respond, independently of the simulated live playback slot.
+    if (sql.includes("INSERT INTO voice.confirmation")) {
+      confirmations.set(String(args[0]), {
+        voice_session_id: args[1],
+        intent_id: args[2],
+        action: args[4],
+        snapshot_hash: args[5],
+        lease_epoch: args[9],
+        expires_at: new Date(String(args[11])),
+        proposal_id: args[12],
+        confirmation_purpose: args[13],
+        state: "readback_playing",
+      });
+    }
+    if (
+      sql.includes("UPDATE voice.confirmation") &&
+      sql.includes("decision = $2")
+    ) {
+      Object.assign(confirmations.get(String(args[0]))!, {
+        state: "invalidated",
+        decision: args[1],
+      });
+    }
+    if (
+      sql.includes("FROM voice.confirmation") &&
+      sql.includes("ORDER BY created_at DESC")
+    ) {
+      return {
+        rows: [...confirmations.values()]
+          .reverse()
+          .filter((c) => c.proposal_id === args[0])
+          .slice(0, 1),
+      };
+    }
     if (sql.includes("UPDATE voice.intent")) {
       const row = [...rows.values()].find((r) => r.intentId === args[0])!;
       Object.assign(row, {
@@ -1508,9 +1544,19 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       if (!active) return { rows: [] };
       return {
         rows: [...proposals.values()]
-          .filter((p) => p.intentId === args[1] && p.status !== "invalidated")
+          .filter(
+            (p) =>
+              p.voiceSessionId === args[0] &&
+              p.intentId === args[1] &&
+              p.operationRef === args[2] &&
+              (!sql.includes("p.status <> 'invalidated'") ||
+                p.status !== "invalidated"),
+          )
+          .sort((a, b) => b.proposalVersion - a.proposalVersion)
           .map((p) => ({
             proposal_ref: p.proposalRef,
+            proposal_version: p.proposalVersion,
+            status: p.status,
             handoff_id: active.handoffId,
             call_id: active.callId,
             resource_scope_id: active.resourceScopeId,
@@ -1729,6 +1775,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     });
   return {
     intents,
+    confirmations,
     throughGateway,
     grants,
     rows,
@@ -5552,3 +5599,158 @@ it.each(
     );
   },
 );
+
+async function correctWaitingPreview(
+  recovered: boolean,
+  replace: boolean,
+  correct = true,
+) {
+  const preview = await waitingPreview(recovered, replace);
+  const { wire, d, original } = preview;
+  const old = {
+    name: "present_confirmation",
+    args: { proposal_ref: original.proposalRef },
+  } as const;
+  const generation = recovered ? 2 : 1;
+  const presented = await d.invoke(old, generation, "read");
+  expect(presented.outcome).toBe("ok");
+  const confirmationId = String(presented.data.confirmation_id);
+  d.state.confirmation = {
+    confirmationId,
+    state: "awaiting_answer",
+    intentId: original.intentId,
+    proposalId: original.proposalId,
+    confirmationPurpose: original.confirmationPurpose,
+  };
+  const stored = d.confirmations.get(confirmationId)!;
+  if (correct) {
+    wire.propose("handoff", "correct", "respond_to_confirmation", {
+      proposal_ref: original.proposalRef,
+      decision: "correct",
+    });
+    await tick();
+    const out = wire.sent
+      .map((s) => JSON.parse(s))
+      .find((frame) => frame.item?.call_id === "correct");
+    expect(JSON.parse(out.item.output)).toMatchObject({
+      outcome: "ok",
+      data: { decision_status: "corrected" },
+    });
+    expect(original.status).toBe("invalidated");
+    expect(stored).toMatchObject({ state: "invalidated", decision: "correct" });
+    d.state.confirmation = null;
+  }
+  return { ...preview, old, stored, confirmationId, generation };
+}
+
+it.each(
+  [false, true].flatMap((recovered) =>
+    [false, true].flatMap((replace) =>
+      [false, true].map((correct) => [recovered, replace, correct] as const),
+    ),
+  ),
+)(
+  "VA-R06 U reschedules a waiting preview (recovered=%s, replacement=%s, corrected=%s)",
+  async (recovered, replace, correct) => {
+    const {
+      f,
+      wire,
+      d,
+      original,
+      edit,
+      handoffRef,
+      old,
+      confirmationId,
+      generation,
+    } = await correctWaitingPreview(recovered, replace, correct);
+    wire.propose("handoff", "edit", "prepare_callback", edit);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["edit", "ok"]);
+    expect(d.proposals.size).toBe(3);
+    const updated = [...d.proposals.values()].at(-1)!;
+    expect(updated).toMatchObject({
+      status: "prepared",
+      proposalVersion: 2,
+      operationRef: original.operationRef,
+      taskRef: original.taskRef,
+      payload: { callbackWindow: "evening" },
+    });
+    expect(updated.proposalRef).not.toBe(original.proposalRef);
+    expect((await d.invoke(old, generation, "old")).error_code).toBe(
+      "PROPOSAL_EXPIRED",
+    );
+    d.state.confirmation = null;
+    const read = await d.invoke(
+      {
+        name: "present_confirmation",
+        args: { proposal_ref: updated.proposalRef },
+      },
+      generation,
+      "new",
+    );
+    expect(read.outcome).toBe("ok");
+    expect(read.data.confirmation_id).not.toBe(confirmationId);
+    expect((await f.queue.findActiveForSession("voice"))?.handoffId).toBe(
+      handoffRef,
+    );
+    expect(d.rows.get(original.operationRef)?.status).toBe("collecting");
+    expect(f.store.writes).toHaveLength(1);
+  },
+);
+
+it.each([
+  "missing",
+  "reject",
+  "wrong intent",
+  "wrong session",
+  "wrong purpose",
+  "wrong hash",
+  "wrong lease",
+  "wrong proposal",
+  "expired confirmation",
+  "expired proposal",
+  "newer invalidation",
+  "committed",
+  "withdrawn",
+  "takeover",
+  "revoked",
+  "goal",
+  "replace",
+])("VA-R06 U refuses to reuse a correction after %s", async (scenario) => {
+  const { f, d, original, stored, edit, handoffRef } =
+    await correctWaitingPreview(true, false);
+  if (scenario === "missing") d.confirmations.clear();
+  if (scenario === "reject") stored.decision = "reject";
+  if (scenario === "wrong intent") stored.intent_id = "other";
+  if (scenario === "wrong session") stored.voice_session_id = "other";
+  if (scenario === "wrong purpose") stored.confirmation_purpose = "other";
+  if (scenario === "wrong hash") stored.snapshot_hash = "other";
+  if (scenario === "wrong lease") stored.lease_epoch = 9;
+  if (scenario === "wrong proposal") stored.proposal_id = "other";
+  if (scenario === "expired confirmation") stored.expires_at = new Date(0);
+  if (scenario === "expired proposal")
+    original.expiresAt = new Date(0).toISOString();
+  if (scenario === "newer invalidation") {
+    const updated = await d.invoke(
+      { name: "prepare_callback", args: edit },
+      2,
+      "first-edit",
+    );
+    expect(updated.outcome).toBe("ok");
+    d.proposals.get(String(updated.data.proposal_ref))!.status = "invalidated";
+    edit.callback_window = "morning";
+  }
+  if (scenario === "committed")
+    d.rows.get(original.operationRef)!.status = "committed";
+  if (scenario === "withdrawn") await f.queue.complete(handoffRef);
+  if (scenario === "takeover") await f.queue.requestBridge(handoffRef);
+  if (scenario === "revoked") d.grants.length = 0;
+  if (scenario === "goal") edit.pending_goal = "different";
+  if (scenario === "replace") edit.replace_handoff_ref = handoffRef;
+  const count = d.intents.length;
+  expect(
+    (await d.invoke({ name: "prepare_callback", args: edit }, 2, "edit"))
+      .outcome,
+  ).toBe("rejected");
+  expect(d.intents).toHaveLength(count);
+});
