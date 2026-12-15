@@ -188,7 +188,9 @@ export class ForwarderService implements OnModuleInit {
 
   private platformPresenceProvider?: ForwarderPlatformPresenceProvider;
 
-  private platformPresenceSyncSnapshotProvider?: ForwarderPlatformPresenceSyncSnapshotProvider;
+  private platformPresenceSyncSnapshotProvider?:
+    | ForwarderPlatformPresenceSyncSnapshotProvider
+    | undefined;
 
   constructor(
     private readonly regulatoryRegistryService: RegulatoryRegistryService,
