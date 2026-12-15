@@ -1412,11 +1412,43 @@ export class ForwarderService implements OnModuleInit {
 
       if (this.isRepositoryReadbackEnabled()) {
         canonical = await this.refreshOrderFromRepository(orderId);
-        // This readback is itself an async gap: a matching suppression can
-        // become active for one of our already-filtered candidates while it
-        // is in flight. Re-check suppression state against the latest scope
-        // one more time before committing, instead of silently reusing the
-        // pre-readback candidate list.
+        // This readback is itself an async gap: a candidate can go offline
+        // or receive a matching suppression while it is in flight. Re-check
+        // both live platform presence and suppression state before committing.
+        const postReadbackPresenceEligible: string[] = [];
+        for (const driverId of candidateDriverIds) {
+          const presenceOrPromise = this.getDriverPlatformPresence(
+            driverId,
+            canonical.platformCode,
+          );
+          const presence =
+            presenceOrPromise &&
+            typeof (
+              presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
+            ).then === "function"
+              ? await presenceOrPromise
+              : (presenceOrPromise as PlatformPresenceRecord | null);
+          const presenceMeta = this.resolvePresenceBlockMeta(
+            presence,
+            canonical.platformCode,
+            hasPresenceAuthority,
+          );
+          if (presenceMeta.cannotReceiveOrders) {
+            continue;
+          }
+          postReadbackPresenceEligible.push(driverId);
+        }
+        candidateDriverIds = postReadbackPresenceEligible;
+        if (candidateDriverIds.length === 0) {
+          throw new ApiRequestError(
+            HttpStatus.BAD_REQUEST,
+            "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+            "Forwarded order broadcast requires at least one locally eligible driver.",
+            {
+              orderId,
+            },
+          );
+        }
         const finalSuppressions =
           this.regulatoryRegistryService.prepareMatchingSuppressions?.();
         if (

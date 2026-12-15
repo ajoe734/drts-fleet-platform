@@ -10331,18 +10331,12 @@ describe("ForwarderController", () => {
           loadDriverMatchingSuppressions: async () => [],
         } as never,
       );
-      const vehicleEligibilityService = new VehicleEligibilityService(
-        regulatoryRegistryService,
-        auditNotificationService,
-      );
       const sandboxAdapter = new SandboxAdapter();
       const forwarderService = new ForwarderService(
         regulatoryRegistryService,
         auditNotificationService,
         [sandboxAdapter],
         forwarderRepository,
-        undefined,
-        vehicleEligibilityService,
       );
       await forwarderService.onModuleInit();
       const presenceService = new PlatformPresenceService(
@@ -10385,7 +10379,7 @@ describe("ForwarderController", () => {
           externalOrderId,
           payload: {
             ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
-            serviceBucket: "standard_taxi",
+            serviceBucket: "business_dispatch",
           },
         },
         `req-r15d-ing-${externalOrderId}`,
