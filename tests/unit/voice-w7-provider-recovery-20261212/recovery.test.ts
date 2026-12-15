@@ -10,6 +10,7 @@ import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20
 import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
+import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -1498,6 +1499,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       scopeId: "scope",
       version: 1,
       brandId: "brand",
+      runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
       status: "active",
     }),
     findResolvedLocationByRef: async (
@@ -1625,6 +1627,16 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       },
     });
   f.store.execute = execute;
+  const throughGateway = (request: VoiceToolExecutionRequest) =>
+    new VoiceToolGatewayService(
+      {
+        authenticate: async () => ({ ...claims, scopes: f.scopes.at(-1) }),
+      } as never,
+      repository as never,
+      { listAuthorizedOrderIds: async () => state.authorizedOrders } as never,
+      ports,
+      { headers: {}, deadline: Date.now() + 10000, signal: f.access.signal },
+    ).executeToolCall(request);
   const invoke = (toolCall: VoiceAgentToolCall, generation = 2, id = "two") =>
     execute({
       toolCall,
@@ -1638,6 +1650,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     });
   return {
     intents,
+    throughGateway,
     rows,
     proposals,
     state,
@@ -3943,5 +3956,140 @@ it.each(["booking", "callback", "resource", "version"])(
     await tick();
     expect(f.adapter.isTerminated()).toBe(true);
     expect(f.wires[1]!.sent.join("")).not.toContain("dialogue_restored");
+  },
+);
+
+async function lookupRefund(
+  eligibility: "eligible_auto" | "review_required",
+  when: "before booking" | "after booking" | "after recovery",
+) {
+  const completed = await completedRefund(eligibility);
+  const { f, d, proposal, resultRef } = completed;
+  f.store.execute = d.throughGateway;
+  let wire = f.wires[0]!;
+  wire.ready();
+  wire.start("initial");
+  const lookup = async (response: string) => {
+    const version = f.session.session_version;
+    const writes = f.store.writes.length;
+    wire.propose(response, "lookup", "get_operation_status", {
+      operation_ref: proposal.operationRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["lookup", "ok"]);
+    const output = wire.sent
+      .map((s) => JSON.parse(s))
+      .find((x) => x.item?.call_id === "lookup");
+    expect(JSON.parse(output.item.output).data).toMatchObject({
+      task_ref: proposal.taskRef,
+      operation_ref: proposal.operationRef,
+      status: "succeeded",
+      effect: proposal.effect,
+      resource_ref: resultRef,
+      target_booking_ref: "order",
+    });
+    expect(f.session.session_version).toBe(version);
+    expect(f.store.writes).toHaveLength(writes);
+  };
+  if (when === "before booking") await lookup("initial");
+  wire.propose("initial", "trip", "prepare_booking", {
+    ...booking(""),
+    task_ref: undefined,
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["trip", "ok"]);
+  if (when === "after recovery") wire = await replaceWire(f);
+  if (when !== "before booking")
+    await lookup(when === "after recovery" ? "resumed" : "initial");
+  return { ...completed, wire };
+}
+
+it.each(["eligible_auto", "review_required"] as const)(
+  "VA-R06 L refuses a new task reference for the reconciled %s order before allocating an intent",
+  async (eligibility) => {
+    const { f, d, proposal, resultRef } = await lookupRefund(
+      eligibility,
+      "before booking",
+    );
+    const wire = await replaceWire(f);
+    expect(restoredProjection(wire).tasks).toContainEqual(
+      expect.objectContaining({
+        operation_ref: proposal.operationRef,
+        status: "succeeded",
+        resource_ref: resultRef,
+      }),
+    );
+    for (const [id, task_ref, booking_ref] of [
+      ["original", proposal.taskRef, "order"],
+      ["omitted", undefined, "order"],
+      ["distinct", undefined, "other"],
+      ["unknown", "unissued-ref", "order"],
+    ] as const) {
+      wire.propose("resumed", id, "prepare_refund", {
+        task_ref,
+        booking_ref,
+        reason: "duplicate",
+      });
+      await tick();
+    }
+    expect(wire.outputs()).toEqual([
+      ["original", "rejected"],
+      ["omitted", "rejected"],
+      ["distinct", "ok"],
+      ["unknown", "rejected"],
+    ]);
+    expect(
+      f.calls.filter((c) => c.toolCall.name === "prepare_refund"),
+    ).toHaveLength(1);
+    expect(d.rows.size).toBe(3);
+    expect(d.proposals.size).toBe(3);
+    expect(
+      d.executeRefund.mock.calls.length + d.submitReview.mock.calls.length,
+    ).toBe(1);
+    const draft = [...d.proposals.values()].at(-1)!;
+    wire.propose("resumed", "edit", "prepare_refund", {
+      task_ref: draft.taskRef,
+      booking_ref: "other",
+      reason: "updated",
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["edit", "ok"]);
+    expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+      draft.operationRef,
+    );
+    expect(d.rows.size).toBe(3);
+  },
+);
+
+it.each(["eligible_auto", "review_required"] as const)(
+  "VA-R06 L checks the original %s action under the session lock even without the worker guard",
+  async (eligibility) => {
+    const { f, d } = await lookupRefund(eligibility, "before booking");
+    await replaceWire(f);
+    for (const task_ref of ["unissued-ref", undefined]) {
+      const result = await d.invoke(
+        {
+          name: "prepare_refund",
+          args: { task_ref, booking_ref: "order", reason: "duplicate" },
+        },
+        2,
+        task_ref ?? "omitted",
+      );
+      expect(result.outcome).toBe("rejected");
+    }
+    expect(d.intents).toHaveLength(2);
+    expect(d.proposals.size).toBe(2);
+    expect(
+      (
+        await d.invoke(
+          {
+            name: "prepare_refund",
+            args: { booking_ref: "other", reason: "duplicate" },
+          },
+          2,
+          "another",
+        )
+      ).outcome,
+    ).toBe("ok");
   },
 );
