@@ -30,17 +30,13 @@ import {
   type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
-import type { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
-import type { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
 import type { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
-import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
-import type { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
-import type { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
@@ -2650,7 +2646,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       return { req, res };
     }
 
-    function createControllerLifecycleFixture(options?: {
+    async function createControllerLifecycleFixture(options?: {
       player?: Parameters<typeof createR03Bridge>[2];
       onLock?: (sql: string) => Promise<void>;
       onRespondCommitted?: (controls: {
@@ -2665,138 +2661,52 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         deliver: () => ReturnType<VoiceBookingController["executeToolCall"]>;
       }) => Promise<Response>;
     }) {
-      const stack = createRealConfirmationStack();
-      const proposal = stack.getProposal("prop_r03_1")!;
-      proposal.effect = "schedule_callback" as never;
-      proposal.confirmationPurpose = "schedule_callback";
-      (proposal as unknown as Record<string, unknown>).taskRef = "task_ctrl_1";
-      (proposal as unknown as Record<string, unknown>).resourceRefs = [];
-      (proposal as unknown as Record<string, unknown>).locationEvidenceRefs =
-        [];
-      (proposal as unknown as Record<string, unknown>).payload = {
-        callbackWindow: "今天稍後",
-        pendingGoal: "確認接送地址",
-      };
-
-      const baseRepo = (
-        stack.confirmationService as unknown as {
-          repository: VoiceBookingRepository;
-        }
-      ).repository;
-      let committedCallbackId: string | null = null;
-      let transaction: Promise<unknown> | undefined;
-      const origWithTx = baseRepo.withTransaction.bind(baseRepo);
-      const repoRecord = baseRepo as unknown as Record<string, unknown>;
-      repoRecord.withTransaction = async <T>(
-        fn: Parameters<VoiceBookingRepository["withTransaction"]>[0],
-      ) =>
-        origWithTx(async (tx) => {
-          const wrappedTx = {
-            query: async (sql: string, params?: unknown[]) => {
-              // A write also has to acquire the row lock if no locking read
-              // preceded it. Block the first attempt, as PostgreSQL would.
-              if (
-                sql.includes("FOR UPDATE") ||
-                sql.includes("SET state = 'consumed'")
-              ) {
-                await options?.onLock?.(sql);
-              }
-              if (
-                sql.includes("FROM voice.confirmation") &&
-                sql.includes("WHERE voice_session_id = $1 AND proposal_id = $2")
-              ) {
-                const match = [...stack.getConfirmations()]
-                  .reverse()
-                  .find((c) => c.proposalId === params?.[1]);
-                return {
-                  rows: match
-                    ? [{ confirmation_id: match.confirmationId }]
-                    : [],
-                  rowCount: match ? 1 : 0,
-                };
-              }
-              if (committedCallbackId && sql.includes("FROM voice.intent")) {
-                return {
-                  rows: [
-                    {
-                      intent_id: proposal.intentId,
-                      task_ref: "task_ctrl_1",
-                      operation_ref: proposal.operationRef,
-                      action: "schedule_callback",
-                      effect: "schedule_callback",
-                      target_resource_type: "callback",
-                      target_resource_ref: committedCallbackId,
-                      bound_order_id: null,
-                      intent_status: "committed",
-                      intent_updated_at: "2026-12-14T00:00:00.000Z",
-                      command_id: null,
-                      brand_id: "brand-ctrl-1",
-                      call_id: "call-r03-f02-1",
-                      receipt_status: "succeeded",
-                      order_id: null,
-                      result_version: 1,
-                      error_code: null,
-                      receipt_updated_at: "2026-12-14T00:00:00.000Z",
-                    },
-                  ],
-                  rowCount: 1,
-                };
-              }
-              return tx.query(sql, params);
-            },
-          };
-          transaction = fn(wrappedTx as never);
-          return transaction;
-        }) as Promise<T>;
-      repoRecord.findResourceScopeById = async (scopeId: string) =>
-        scopeId === SCOPE_ID
-          ? {
-              scopeId: SCOPE_ID,
-              brandId: "brand-ctrl-1",
-              status: "active",
-              runtimeMapping: {},
-            }
-          : null;
-      repoRecord.bindIntentResource = async (input: {
-        targetResourceRef?: string;
-      }) => {
-        if (input.targetResourceRef) {
-          committedCallbackId = input.targetResourceRef;
-        }
-      };
-      repoRecord.upsertCallResourceLink = async () => undefined;
-      repoRecord.appendApplicationEvent = async () => undefined;
-
-      const sessionRepository = {
-        findAssertedCallerPhone: async () => "0912345678",
-      } as unknown as VoiceSessionRepository;
-      const callbacks = new VoiceCallbackService(sessionRepository);
-      const callbackTasks = (
-        callbacks as unknown as { tasks: Map<string, unknown> }
-      ).tasks;
-
       const capabilityEnvelope = makeCapabilityEnvelope("tok-ctrl-1");
+      const stack = await createCallbackFixture({
+        claims: capabilityEnvelope.claims,
+        callId: "call-r03-f02-1",
+        inputEpoch: 0,
+        onLock: options?.onLock,
+      });
+      const prepared = await stack.execute({
+        name: "prepare_callback",
+        args: {
+          contact_ref: await stack.verify(),
+          callback_window: "今天稍後",
+          pending_goal: "確認接送地址",
+        },
+      });
+      expect(prepared).toMatchObject({
+        outcome: "ok",
+        data: { proposal_ref: expect.any(String) },
+      });
+      const proposalRef = String(prepared.data.proposal_ref);
+      // Observe the service promise so lock-delay tests can wait past HTTP abort.
+      const response = vi.spyOn(
+        stack.confirmationService,
+        "respondToProposalConfirmation",
+      );
       const guard = {
         authenticate: async () => capabilityEnvelope.claims,
       } as unknown as VoiceCapabilityGuard;
-      const authorization = {
-        listAuthorizedOrderIds: async () => [],
-      } as unknown as VoiceBookingAuthorizationService;
+      const authorization = new VoiceBookingAuthorizationService(
+        stack.repository,
+      );
       const controller = new VoiceBookingController(
         {} as never,
         {} as never,
         undefined,
         undefined,
         guard,
-        {} as VoiceSessionService,
-        baseRepo,
+        stack.sessions,
+        stack.repository,
         authorization,
-        {} as VoiceHandoffService,
+        stack.handoffService,
         undefined,
         undefined,
         undefined,
-        {} as VoiceContactService,
-        sessionRepository,
+        stack.contacts,
+        stack.sessionRepository,
         {} as VoiceBookingDraftService,
         stack.confirmationService,
         undefined,
@@ -2810,7 +2720,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         undefined,
         undefined,
         undefined,
-        callbacks,
+        stack.callbacks,
       );
 
       const trackedControls: Array<ReturnType<typeof createHttpMocks>> = [];
@@ -2867,7 +2777,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         | "executeToolCall"
         | "markConfirmationReadbackCompleted"
       > = {
-        getSession: async () => ({ session: stack.getSessionState() }) as never,
+        getSession: async () =>
+          ({
+            session: (await stack.repository.findSessionById(SESSION_ID))!,
+          }) as never,
         issueCapability: async () => capabilityEnvelope,
         executeToolCall: httpClient.executeToolCall.bind(httpClient),
         markConfirmationReadbackCompleted: async (
@@ -2892,8 +2805,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         controller,
         bridge,
         trackedControls,
-        transaction: () => transaction,
-        callbackCount: () => callbackTasks.size,
+        proposalRef,
+        transaction: () => response.mock.results.at(-1)?.value,
+        callbackCount: () => stack.tasks.length,
         listenerTotal: () =>
           trackedControls.reduce(
             (sum, { req, res }) =>
@@ -2910,10 +2824,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       player: NonNullable<Parameters<typeof createR03Bridge>[2]>,
       echoFrames: () => Uint8Array[],
     ) {
-      const { bridge, stack, callbackCount } = createControllerLifecycleFixture(
-        { player },
-      );
-      const args = { proposal_ref: "prop_r03_1" };
+      const { bridge, stack, callbackCount, proposalRef } =
+        await createControllerLifecycleFixture({ player });
+      const args = { proposal_ref: proposalRef };
       const confirm = () =>
         bridge.tool({
           name: "respond_to_confirmation",
@@ -2977,9 +2890,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       "accepts a fresh short answer after %s plays the same 52000 samples %i time(s)",
       async (kind, times) => {
         const { sent, player } = mandarinReadback(kind, 52000, 52000);
-        const { bridge, stack, callbackCount } =
-          createControllerLifecycleFixture({ player });
-        const args = { proposal_ref: "prop_r03_1" };
+        const { bridge, stack, callbackCount, proposalRef } =
+          await createControllerLifecycleFixture({ player });
+        const args = { proposal_ref: proposalRef };
         try {
           for (let seq = 1; seq <= times; seq++) {
             await bridge.tool({ name: "present_confirmation", args });
@@ -3019,7 +2932,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     );
 
     it("ignores normal post-body req close (complete=true) and normal res close, commits once, and cleans up listeners", async () => {
-      const f = createControllerLifecycleFixture({
+      const f = await createControllerLifecycleFixture({
         fetchHandler: async ({ req, res, deliver }) => {
           req.complete = true;
           req.emit("close");
@@ -3032,7 +2945,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       try {
         await f.bridge.tool({
           name: "present_confirmation",
-          args: { proposal_ref: "prop_r03_1" },
+          args: { proposal_ref: f.proposalRef },
         });
         await f.bridge.played(1);
         f.bridge.speech(329);
@@ -3040,10 +2953,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
 
         const res = await f.bridge.tool({
           name: "respond_to_confirmation",
-          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          args: { proposal_ref: f.proposalRef, decision: "confirm" },
         });
         expect(res.outcome).toBe("ok");
-        expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        expect(f.stack.getProposal(f.proposalRef)?.status).toBe("consumed");
         expect(f.callbackCount()).toBe(1);
         expect(f.listenerTotal()).toBe(0);
       } finally {
@@ -3056,7 +2969,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       let deliveryPromise:
         | ReturnType<VoiceBookingController["executeToolCall"]>
         | undefined;
-      const f = createControllerLifecycleFixture({
+      const f = await createControllerLifecycleFixture({
         fetchHandler: async ({ rawReq, signal, deliver }) => {
           const parsed = voiceToolExecutionRequestSchema.parse(rawReq);
           if (
@@ -3076,7 +2989,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       try {
         await f.bridge.tool({
           name: "present_confirmation",
-          args: { proposal_ref: "prop_r03_1" },
+          args: { proposal_ref: f.proposalRef },
         });
         await f.bridge.played(1);
         f.bridge.speech();
@@ -3084,7 +2997,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
 
         const first = await f.bridge.tool({
           name: "respond_to_confirmation",
-          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          args: { proposal_ref: f.proposalRef, decision: "confirm" },
         });
         expect(first).toMatchObject({
           outcome: "pending",
@@ -3094,7 +3007,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         await Promise.resolve();
 
         expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
-        expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+        expect(f.stack.getProposal(f.proposalRef)?.status).toBe(
           "awaiting_confirmation",
         );
         expect(f.callbackCount()).toBe(0);
@@ -3104,12 +3017,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         const second = await f.bridge.tool(
           {
             name: "respond_to_confirmation",
-            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+            args: { proposal_ref: f.proposalRef, decision: "confirm" },
           },
           f.bridge.requests[1]!.requestId,
         );
         expect(second.outcome).toBe("ok");
-        expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        expect(f.stack.getProposal(f.proposalRef)?.status).toBe("consumed");
         expect(f.callbackCount()).toBe(1);
         expect(f.listenerTotal()).toBe(0);
       } finally {
@@ -3136,7 +3049,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         });
         let blockedSql = "";
         let httpSignal: AbortSignal | undefined;
-        const f = createControllerLifecycleFixture({
+        const f = await createControllerLifecycleFixture({
           onLock: async (sql) => {
             if (lockActive && sql.includes(`voice.${target}`)) {
               blockedSql = sql;
@@ -3155,7 +3068,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         try {
           await f.bridge.tool({
             name: "present_confirmation",
-            args: { proposal_ref: "prop_r03_1" },
+            args: { proposal_ref: f.proposalRef },
           });
           await f.bridge.played(1);
           f.bridge.speech();
@@ -3164,12 +3077,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           lockActive = true;
           const pendingRespond = f.bridge.tool({
             name: "respond_to_confirmation",
-            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+            args: { proposal_ref: f.proposalRef, decision: "confirm" },
           });
           await enteredLock;
           const transaction = f.transaction();
           expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
-          expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+          expect(f.stack.getProposal(f.proposalRef)?.status).toBe(
             "awaiting_confirmation",
           );
           expect(f.callbackCount()).toBe(0);
@@ -3208,7 +3121,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           expect(blockedSql).toContain("FOR UPDATE");
 
           expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
-          expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+          expect(f.stack.getProposal(f.proposalRef)?.status).toBe(
             "awaiting_confirmation",
           );
           expect(f.callbackCount()).toBe(0);
@@ -3219,12 +3132,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
             const second = await f.bridge.tool(
               {
                 name: "respond_to_confirmation",
-                args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+                args: { proposal_ref: f.proposalRef, decision: "confirm" },
               },
               f.bridge.requests[1]!.requestId,
             );
             expect(second.outcome).toBe("ok");
-            expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+            expect(f.stack.getProposal(f.proposalRef)?.status).toBe("consumed");
             expect(f.callbackCount()).toBe(1);
           } else if (trigger === "provider_onset") {
             f.bridge.speech(329);
@@ -3233,12 +3146,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
             const second = await f.bridge.tool(
               {
                 name: "respond_to_confirmation",
-                args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+                args: { proposal_ref: f.proposalRef, decision: "confirm" },
               },
               f.bridge.requests[1]!.requestId,
             );
             expect(second.outcome).toBe("ok");
-            expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+            expect(f.stack.getProposal(f.proposalRef)?.status).toBe("consumed");
             expect(f.callbackCount()).toBe(1);
           }
         } finally {
@@ -3252,7 +3165,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       let releaseLock: (() => void) | undefined;
       let lockEntered: (() => void) | undefined;
       let lockActive = false;
-      const f = createControllerLifecycleFixture({
+      const f = await createControllerLifecycleFixture({
         onLock: async () => {
           if (lockActive) {
             lockEntered?.();
@@ -3265,7 +3178,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       try {
         await f.bridge.tool({
           name: "present_confirmation",
-          args: { proposal_ref: "prop_r03_1" },
+          args: { proposal_ref: f.proposalRef },
         });
         await f.bridge.played(1);
         f.bridge.speech();
@@ -3300,7 +3213,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         const reqBody = {
           toolCall: {
             name: "respond_to_confirmation",
-            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+            args: { proposal_ref: f.proposalRef, decision: "confirm" },
           },
           trustedContext,
         };
@@ -3373,7 +3286,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           expect(req.listenerCount("aborted")).toBe(0);
           expect(req.listenerCount("close")).toBe(0);
           expect(res.listenerCount("close")).toBe(0);
-          expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+          expect(f.stack.getProposal(f.proposalRef)?.status).toBe(
             "awaiting_confirmation",
           );
           expect(f.callbackCount()).toBe(0);
@@ -3395,7 +3308,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       });
       let lockActive = false;
 
-      const f = createControllerLifecycleFixture({
+      const f = await createControllerLifecycleFixture({
         onLock: async () => {
           if (lockActive) {
             lockEntered();
@@ -3406,7 +3319,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       try {
         await f.bridge.tool({
           name: "present_confirmation",
-          args: { proposal_ref: "prop_r03_1" },
+          args: { proposal_ref: f.proposalRef },
         });
         await f.bridge.played(1);
         f.bridge.speech();
@@ -3457,7 +3370,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           {
             toolCall: {
               name: "respond_to_confirmation",
-              args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+              args: { proposal_ref: f.proposalRef, decision: "confirm" },
             },
             trustedContext: ctx,
           },
@@ -3480,7 +3393,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         await Promise.resolve();
 
         expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
-        expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+        expect(f.stack.getProposal(f.proposalRef)?.status).toBe(
           "awaiting_confirmation",
         );
         expect(f.callbackCount()).toBe(0);
@@ -3496,7 +3409,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
 
     it("preserves durable receipt without rolling back when HTTP disconnects after API commit, and replays idempotently", async () => {
       let abortedOnce = false;
-      const f = createControllerLifecycleFixture({
+      const f = await createControllerLifecycleFixture({
         fetchHandler: async ({ rawReq, signal, res, deliver }) => {
           const parsed = voiceToolExecutionRequestSchema.parse(rawReq);
           const envelope = await deliver();
@@ -3518,7 +3431,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       try {
         await f.bridge.tool({
           name: "present_confirmation",
-          args: { proposal_ref: "prop_r03_1" },
+          args: { proposal_ref: f.proposalRef },
         });
         await f.bridge.played(1);
         f.bridge.speech();
@@ -3526,19 +3439,19 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
 
         const res = await f.bridge.tool({
           name: "respond_to_confirmation",
-          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          args: { proposal_ref: f.proposalRef, decision: "confirm" },
         });
         expect(res).toMatchObject({
           outcome: "pending",
           error_code: "OPERATION_PENDING",
         });
-        expect(f.stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        expect(f.stack.getProposal(f.proposalRef)?.status).toBe("consumed");
         expect(f.callbackCount()).toBe(1);
         expect(f.listenerTotal()).toBe(0);
 
         const replay = await f.bridge.tool({
           name: "respond_to_confirmation",
-          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          args: { proposal_ref: f.proposalRef, decision: "confirm" },
         });
         expect(replay).toMatchObject({
           outcome: "ok",

@@ -436,6 +436,48 @@ export class VoiceContactService {
     return this.getEffectiveContacts(voiceSessionId);
   }
 
+  /** Revisions are ordered across all roles, including changes behind a
+   * default recipient pointer. Capture the ledger version before readback. */
+  async getCallbackContactVersion(
+    voiceSessionId: string,
+  ): Promise<number | null> {
+    if (!this.isDbBacked()) return null;
+    const rows =
+      await this.sessionRepository!.listContactRoleRevisions(voiceSessionId);
+    return rows.at(-1)?.revisionNumber ?? null;
+  }
+
+  /** The confirmation transaction holds the session lock. Never start a
+   * second transaction or publish the uncommitted recipient to the cache. */
+  async bindConfirmedCallbackRecipient(
+    voiceSessionId: string,
+    expectedVersion: number,
+    phone: string,
+    confirmationId: string,
+    executor: VoiceQueryExecutor,
+  ) {
+    const state = await this.coldReconstructState(voiceSessionId, executor);
+    if (
+      !state ||
+      state.latestRevisionNumber !== expectedVersion ||
+      !phone.trim() ||
+      !confirmationId.trim()
+    ) {
+      throw new ApiRequestError(
+        409,
+        "CALLBACK_CONTACT_REVISION_CHANGED",
+        "The callback contact changed. Prepare a new confirmation.",
+      );
+    }
+    return this.appendCallbackRecipient(
+      state,
+      { name: "回撥聯絡人", phone },
+      confirmationId,
+      "schedule_callback",
+      executor,
+    );
+  }
+
   /** Called under the session lock by callback creation. Consent is scoped to
    * the immutable inbound number selected when the PBX offer was authorised. */
   async bindPbxCallbackCaller(
@@ -445,24 +487,59 @@ export class VoiceContactService {
     executor: VoiceQueryExecutor,
   ): Promise<number> {
     const state = await this.coldReconstructState(voiceSessionId, executor);
-    const caller = state?.revisions.filter((revision) => revision.role === "caller").at(-1);
-    if (!state || !caller || caller.revision !== expectedCallerRevision || !consentRef.trim()) {
-      throw new ApiRequestError(409, "CALLBACK_CONTACT_REVISION_CHANGED", "The PBX offer no longer binds the canonical caller.");
+    const caller = state?.revisions
+      .filter((revision) => revision.role === "caller")
+      .at(-1);
+    if (
+      !state ||
+      !caller ||
+      caller.revision !== expectedCallerRevision ||
+      !consentRef.trim()
+    ) {
+      throw new ApiRequestError(
+        409,
+        "CALLBACK_CONTACT_REVISION_CHANGED",
+        "The PBX offer no longer binds the canonical caller.",
+      );
     }
-    const previous = state.revisions.filter((revision) => revision.role === "callbackRecipient").at(-1);
+    const binding = await this.appendCallbackRecipient(
+      state,
+      caller,
+      consentRef,
+      "pbx_unanswered_callback_opt_in",
+      executor,
+    );
+    return binding.contactRevisionNumber;
+  }
+
+  private async appendCallbackRecipient(
+    state: VoiceContactState,
+    recipient: ContactInfo,
+    consentRef: string,
+    reason: string,
+    executor: VoiceQueryExecutor,
+  ) {
+    const previous = state.revisions
+      .filter((revision) => revision.role === "callbackRecipient")
+      .at(-1);
     const revision: ContactRevision = {
       revision: state.latestRevisionNumber + 1,
       role: "callbackRecipient",
-      name: caller.name,
-      phone: caller.phone,
+      name: recipient.name,
+      phone: recipient.phone,
       consentRef,
-      reason: "pbx_unanswered_callback_opt_in",
+      reason,
       roleSource: "explicit",
       updatedAt: new Date().toISOString(),
       replacedRevision: previous?.revision ?? null,
     };
-    await this.persistRevision(voiceSessionId, revision, this.requireEncryptionKey(), executor);
-    return revision.revision;
+    await this.persistRevision(
+      state.voiceSessionId,
+      revision,
+      this.requireEncryptionKey(),
+      executor,
+    );
+    return { contactRevisionNumber: revision.revision, consentRef };
   }
 
   /** Consume only the current durable turn's typed contact data. A proposal
