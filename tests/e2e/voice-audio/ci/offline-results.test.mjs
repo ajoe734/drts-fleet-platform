@@ -281,7 +281,7 @@ test("passes", () => assert.ok(true));
       const events = await runNodeFixture(dir, filename);
       const { files } = mapNodeTestResults(events, [filename], {
         cwd: dir,
-        processOutcomeFor: () => "crashed",
+        processOutcomeFor: () => "failed",
       });
       assert.equal(remapRows(files, filename)[0].status, "failed");
     },
@@ -374,6 +374,151 @@ test("passes", () => {});
   );
 });
 
+test("a describe's own throwing after() fails that suite but can leave the file's own test:summary.success misleadingly true, and the mapper rejects the contradiction rather than trusting it", async () => {
+  const filename = "node-suite-hook-fail.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-suite-hook-",
+    {
+      [filename]: `
+import { describe, it, after } from "node:test";
+describe("outer", () => {
+  it("leaf", () => {});
+  after(() => { throw new Error("boom"); });
+});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const suiteFail = events.find(
+        (event) =>
+          event.type === "test:fail" && event.data?.details?.type === "suite",
+      );
+      assert.ok(suiteFail, "Node must report the suite's own hook failure");
+      assert.equal(suiteFail.data.details.error.failureType, "hookFailed");
+      const summary = events.find(
+        (event) => event.type === "test:summary" && event.data?.file,
+      );
+      assert.equal(
+        summary.data.success,
+        true,
+        "Node really does report this file's own summary as successful despite the suite failure",
+      );
+
+      assert.throws(
+        () => mapNodeTestResults(events, [filename], { cwd: dir }),
+        {
+          name: "EvidenceError",
+        },
+      );
+    },
+  );
+});
+
+test("the same file reporting more than one of its own test:summary events is rejected rather than resolved by keeping the last one", async () => {
+  const filename = "node-duplicate-summary.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-dup-summary-",
+    {
+      [filename]: `
+import { test } from "node:test";
+test("passes", () => {});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const doubled = [...events, ...events];
+      assert.throws(
+        () => mapNodeTestResults(doubled, [filename], { cwd: dir }),
+        { name: "EvidenceError" },
+      );
+    },
+  );
+});
+
+test("groupFiles never de-duplicates repeated file rows: the same relativeModuleId appearing twice in testModules produces two files rows, not one", () => {
+  function fakeVitestModule(relativeModuleId, status) {
+    const module = {
+      type: "module",
+      relativeModuleId,
+      state: () => status,
+    };
+    const testCase = {
+      type: "test",
+      name: "case",
+      parent: module,
+      options: { mode: "run" },
+      result: () => ({ state: status }),
+    };
+    module.children = { allTests: () => [testCase] };
+    return module;
+  }
+  const mapped = mapVitestTestResults([
+    fakeVitestModule("dup.test.ts", "passed"),
+    fakeVitestModule("dup.test.ts", "passed"),
+  ]);
+  assert.equal(mapped.tests.length, 2);
+  assert.equal(mapped.files.length, 2);
+  assert.ok(mapped.files.every((row) => row.file === "dup.test.ts"));
+});
+
+test("an unrecognised Vitest module.state() is rejected rather than silently folded into failed", () => {
+  const module = {
+    type: "module",
+    relativeModuleId: "weird.test.ts",
+    state: () => "weird_unknown_state",
+  };
+  const testCase = {
+    type: "test",
+    name: "case",
+    parent: module,
+    options: { mode: "run" },
+    result: () => ({ state: "passed" }),
+  };
+  module.children = { allTests: () => [testCase] };
+  assert.throws(() => mapVitestTestResults([module]), {
+    name: "EvidenceError",
+  });
+});
+
+test("a Node run covering only one of two independently tracked files is rejected end to end by discoverOfflineFiles(trackedFiles), never silently accepted", async () => {
+  const present = "node-present.test.mjs";
+  const dropped = "node-dropped.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-e2e-missing-file-",
+    {
+      [present]: `
+import { test } from "node:test";
+test("passes", () => {});
+`,
+    },
+    async (dir) => {
+      // Only `present` is ever actually registered with `run()`; `dropped`
+      // is part of the independently known (COMPOSE-supplied) file tree but
+      // produced no events at all, exactly like a runner that silently
+      // drops a whole tracked file.
+      const events = await runNodeFixture(dir, present);
+      const identities = remapRows(
+        collectNodeTestIdentities(events, [present], { cwd: dir }),
+        present,
+      );
+      const trackedFiles = [
+        asRepoFile(present, present),
+        asRepoFile(dropped, dropped),
+      ];
+      assert.throws(
+        () =>
+          buildOfflinePlan({
+            candidateSha,
+            files: discoverOfflineFiles(trackedFiles),
+            tests: identities,
+            missingModules: [],
+          }),
+        { name: "EvidenceError" },
+      );
+    },
+  );
+});
+
 test("Vitest's native task id disambiguates identical it.each titles that file and title alone cannot", async () => {
   const { createVitest } = await import("vitest/node");
   const filename = "vitest-each.test.ts";
@@ -397,77 +542,88 @@ describe("suite", () => {
 `,
     },
     async (dir) => {
-      async function collectTestModules() {
-        // Vitest sets `process.exitCode = 1` on a failing run as a side
-        // effect of its own reporting, which otherwise leaks into this
-        // in-process `node --test` run's own exit status.
-        const exitCodeBefore = process.exitCode;
-        const ctx = await createVitest("test", {
-          root: dir,
-          watch: false,
-          reporters: [],
-          include: [filename],
-        });
-        try {
-          await ctx.start();
-          return [...ctx.state.getTestModules()];
-        } finally {
-          await ctx.close();
-          process.exitCode = exitCodeBefore;
-        }
-      }
-
-      // Collection and the credited execution come from two independent
-      // runs; the plan never reuses the credited run's own statuses.
-      const collectionModules = await collectTestModules();
-      const identities = remapRows(
-        collectVitestTestIdentities(collectionModules),
-        filename,
-      );
-      const eachRows = identities.filter((row) =>
-        row.namePath.at(-1).startsWith("rejects an invalid atMs"),
-      );
-      assert.equal(eachRows.length, 2);
-      assert.notEqual(eachRows[0].testId, eachRows[1].testId);
-      assert.deepEqual(eachRows[0].namePath, eachRows[1].namePath);
-
-      const plan = buildOfflinePlan({
-        candidateSha,
-        files: filesFromTests(identities),
-        tests: identities,
-        missingModules: [],
+      // Vitest sets `process.exitCode = 1` on a failing run as a side
+      // effect of its own reporting, which otherwise leaks into this
+      // in-process `node --test` run's own exit status.
+      const exitCodeBefore = process.exitCode;
+      const ctx = await createVitest("test", {
+        root: dir,
+        watch: false,
+        reporters: [],
+        include: [filename],
       });
+      try {
+        // `ctx.collect()` resolves every module and case without running
+        // any case body at all (verified against Vitest 4.1.4: every case
+        // and its module both still read "pending"); this - never a second
+        // `ctx.start()` whose results happen to get read for names only -
+        // is the genuinely independent, pre-execution collection call.
+        const { testModules: collectionModules } = await ctx.collect();
+        assert.ok(
+          collectionModules.every((module) => module.state() === "pending"),
+          "ctx.collect() must never execute a case body",
+        );
+        const identities = remapRows(
+          collectVitestTestIdentities(collectionModules),
+          filename,
+        );
+        const eachRows = identities.filter((row) =>
+          row.namePath.at(-1).startsWith("rejects an invalid atMs"),
+        );
+        assert.equal(eachRows.length, 2);
+        assert.notEqual(eachRows[0].testId, eachRows[1].testId);
+        assert.deepEqual(eachRows[0].namePath, eachRows[1].namePath);
 
-      const executionModules = await collectTestModules();
-      const mapped = mapVitestTestResults(executionModules);
-      const tests = remapRows(mapped.tests, filename);
-      const files = remapRows(mapped.files, filename);
-      const byTestId = new Map(tests.map((row) => [row.testId, row.status]));
-      assert.equal(
-        new Set(eachRows.map((row) => byTestId.get(row.testId))).size,
-        1,
-      );
-      assert.ok(eachRows.every((row) => byTestId.get(row.testId) === "passed"));
-      const byLeaf = new Map(
-        tests.map((row) => [row.namePath.at(-1), row.status]),
-      );
-      assert.equal(byLeaf.get("skips me"), "skipped");
-      assert.equal(byLeaf.get("todo me"), "todo");
-      assert.equal(byLeaf.get("fails"), "failed");
+        // The plan's file denominator comes from the independent tracked
+        // file tree, never from `filesFromTests(identities)`.
+        const trackedFiles = [asRepoFile(filename, filename)];
+        const plan = buildOfflinePlan({
+          candidateSha,
+          files: discoverOfflineFiles(trackedFiles),
+          tests: identities,
+          missingModules: [],
+        });
 
-      const report = {
-        candidateSha,
-        planSha256: plan.planSha256,
-        status: "passed",
-        files,
-        tests,
-      };
-      const verdict = verifyOfflineReport(plan, report);
-      assert.equal(verdict.offlinePassed, false);
-      assert.deepEqual(verdict.issues, ["file_not_passed", "test_not_passed"]);
-      assert.equal(verdict.passed, 2);
-      assert.equal(verdict.failed, 1);
-      assert.equal(verdict.skipped, 1);
+        await ctx.start();
+        const executionModules = [...ctx.state.getTestModules()];
+        const mapped = mapVitestTestResults(executionModules);
+        const tests = remapRows(mapped.tests, filename);
+        const files = remapRows(mapped.files, filename);
+        const byTestId = new Map(tests.map((row) => [row.testId, row.status]));
+        assert.equal(
+          new Set(eachRows.map((row) => byTestId.get(row.testId))).size,
+          1,
+        );
+        assert.ok(
+          eachRows.every((row) => byTestId.get(row.testId) === "passed"),
+        );
+        const byLeaf = new Map(
+          tests.map((row) => [row.namePath.at(-1), row.status]),
+        );
+        assert.equal(byLeaf.get("skips me"), "skipped");
+        assert.equal(byLeaf.get("todo me"), "todo");
+        assert.equal(byLeaf.get("fails"), "failed");
+
+        const report = {
+          candidateSha,
+          planSha256: plan.planSha256,
+          status: "passed",
+          files,
+          tests,
+        };
+        const verdict = verifyOfflineReport(plan, report);
+        assert.equal(verdict.offlinePassed, false);
+        assert.deepEqual(verdict.issues, [
+          "file_not_passed",
+          "test_not_passed",
+        ]);
+        assert.equal(verdict.passed, 2);
+        assert.equal(verdict.failed, 1);
+        assert.equal(verdict.skipped, 1);
+      } finally {
+        await ctx.close();
+        process.exitCode = exitCodeBefore;
+      }
     },
   );
 });
@@ -569,13 +725,67 @@ test("Vitest identity conversion rejects anything that is not a genuine module o
   });
 });
 
+test("a Vitest collection covering only one of two independently tracked files is rejected end to end by discoverOfflineFiles(trackedFiles), never silently accepted", async () => {
+  const { createVitest } = await import("vitest/node");
+  const present = "vitest-present.test.ts";
+  const dropped = "vitest-dropped.test.ts";
+  await withFixtureDir(
+    "voice-offline-results-vitest-e2e-missing-file-",
+    {
+      [present]: `
+import { it, expect } from "vitest";
+it("passes", () => { expect(true).toBe(true); });
+`,
+    },
+    async (dir) => {
+      const ctx = await createVitest("test", {
+        root: dir,
+        watch: false,
+        reporters: [],
+        include: [present, dropped],
+      });
+      try {
+        // `dropped` never exists on disk, exactly like a runner whose own
+        // file resolution silently drops a whole tracked file: Vitest's
+        // own collection simply never reports it, resolving only `present`.
+        const { testModules } = await ctx.collect();
+        assert.deepEqual(
+          testModules.map((module) => module.relativeModuleId),
+          [present],
+        );
+        const identities = remapRows(
+          collectVitestTestIdentities(testModules),
+          present,
+        );
+        const trackedFiles = [
+          asRepoFile(present, present),
+          asRepoFile(dropped, dropped),
+        ];
+        assert.throws(
+          () =>
+            buildOfflinePlan({
+              candidateSha,
+              files: discoverOfflineFiles(trackedFiles),
+              tests: identities,
+              missingModules: [],
+            }),
+          { name: "EvidenceError" },
+        );
+      } finally {
+        await ctx.close();
+      }
+    },
+  );
+});
+
 // Reproduces the exact scenarios the review flagged against a real
 // `unittest.TestResult` subclass that tracks `addSuccess` itself (the base
 // class has no such attribute at all): an empty suite, a suite that only
-// ran one of two collected ids, and a case with a skipping `subTest`.
+// ran one of two collected ids, a case run twice, subtests whose own params
+// repr or message contain parentheses, and a `tearDownClass` that raises.
 function runPythonProbe() {
   const script = `
-import json, re, unittest
+import json, unittest
 
 class Sample(unittest.TestCase):
     def test_a(self):
@@ -583,6 +793,19 @@ class Sample(unittest.TestCase):
     def test_b(self):
         with self.subTest(i=1):
             self.skipTest("sub skip")
+    def test_pair(self):
+        with self.subTest(pair=(1, 2)):
+            self.fail("nested paren params")
+    def test_msg_pair(self):
+        with self.subTest(msg="m (x)", pair=(1, 2)):
+            self.fail("msg and nested paren params")
+
+class TearDownClassFails(unittest.TestCase):
+    def test_ok(self):
+        pass
+    @classmethod
+    def tearDownClass(cls):
+        raise RuntimeError("boom in tearDownClass")
 
 class CustomResult(unittest.TestResult):
     def __init__(self):
@@ -614,6 +837,9 @@ full = list(loader.loadTestsFromTestCase(Sample))
 by_id = {t.id(): t for t in full}
 test_ids = [t.id() for t in full]
 test_a = by_id[test_ids[0]]
+test_pair = [t for t in full if t.id().endswith("test_pair")][0]
+test_msg_pair = [t for t in full if t.id().endswith("test_msg_pair")][0]
+tdc_tests = list(loader.loadTestsFromTestCase(TearDownClassFails))
 
 print(json.dumps({
     "testIds": test_ids,
@@ -621,6 +847,9 @@ print(json.dumps({
     "onlyA": run([test_a]),
     "aTwice": run([test_a, test_a]),
     "full": run(full),
+    "subtestParens": run([test_pair]),
+    "subtestMsgParens": run([test_msg_pair]),
+    "tearDownClassFails": run(tdc_tests),
 }))
 `;
   const stdout = execFileSync("python3", ["-B", "-c", script], {
@@ -630,46 +859,153 @@ print(json.dumps({
   return JSON.parse(stdout);
 }
 
-test("Python's wasSuccessful/testsRun never substitute for a per-case recorded outcome: an empty or partially-run suite earns no false passes", () => {
+test("Python's wasSuccessful/testsRun never substitute for a per-case recorded outcome: a partially-run suite leaves the un-run id absent rather than defaulting it to passed", () => {
   const probe = runPythonProbe();
   const [testA, testB] = probe.testIds;
   const file = `${fixtureRoot}/test_sample.py`;
 
   // Naive logic ("nothing failed/skipped/errored, so it must have passed")
-  // is exactly what the review reproduced: all three real scenarios below
-  // report `wasSuccessful: true`, yet only one of them genuinely ran every
-  // collected case.
+  // is exactly what the review reproduced: both real scenarios below report
+  // `wasSuccessful: true`, yet neither genuinely ran every collected case.
   assert.equal(probe.empty.wasSuccessful, true);
   assert.equal(probe.empty.testsRun, 0);
   assert.equal(probe.onlyA.wasSuccessful, true);
   assert.equal(probe.onlyA.testsRun, 1);
   assert.equal(probe.aTwice.testsRun, 2);
 
+  // An empty suite resolves zero cases at all - the mapper itself rejects
+  // that directly, independent of whatever `buildOfflinePlan` later does
+  // with the (still independently collected) `testIds`.
   assert.throws(
-    () => mapPythonTestResults(file, probe.testIds, probe.empty),
+    () => mapPythonTestResults(file, probe.testIds, probe.empty, "completed"),
     { name: "EvidenceError" },
     "an empty suite must not credit either collected case",
   );
-  assert.throws(
-    () => mapPythonTestResults(file, probe.testIds, probe.onlyA),
-    { name: "EvidenceError" },
-    "the id that never ran must not default to passed",
-  );
 
-  // Running the same collected id twice is genuine, duplicated evidence,
-  // not a reason to reject it.
-  const dup = mapPythonTestResults(file, [testA], probe.aTwice);
-  assert.equal(dup.tests[0].status, "passed");
+  // `testB` never ran: it is simply absent from `onlyA.tests` rather than
+  // defaulted to passed. Its absence is still rejected end to end, but by
+  // `buildOfflinePlan`'s own `missing_test` detection against the
+  // independently collected identities - never by this mapper guessing at
+  // a status for an id it never saw any evidence for.
+  const onlyA = mapPythonTestResults(
+    file,
+    probe.testIds,
+    probe.onlyA,
+    "completed",
+  );
+  assert.deepEqual(
+    onlyA.tests.map((row) => row.namePath.at(-1)),
+    [testA.split(".").pop()],
+  );
+  const identities = collectPythonTestIdentities(file, probe.testIds);
+  const plan = buildOfflinePlan({
+    candidateSha,
+    files: [file],
+    tests: identities,
+    missingModules: [],
+  });
+  const onlyAVerdict = verifyOfflineReport(plan, {
+    candidateSha,
+    planSha256: plan.planSha256,
+    status: "passed",
+    files: onlyA.files,
+    tests: onlyA.tests,
+  });
+  assert.equal(onlyAVerdict.offlinePassed, false);
+  assert.ok(onlyAVerdict.issues.includes("missing_test"));
+
+  // Running the same collected id twice is genuine, duplicated evidence -
+  // both runs are kept as their own row, not merged into one, so a
+  // single-case plan correctly flags the second occurrence as a duplicate
+  // rather than crediting it quietly.
+  const dup = mapPythonTestResults(file, [testA], probe.aTwice, "completed");
+  assert.equal(dup.tests.length, 2);
+  assert.ok(dup.tests.every((row) => row.status === "passed"));
+  const dupPlan = buildOfflinePlan({
+    candidateSha,
+    files: [file],
+    tests: [{ file, namePath: pythonNamePath(testA) }],
+    missingModules: [],
+  });
+  const dupVerdict = verifyOfflineReport(dupPlan, {
+    candidateSha,
+    planSha256: dupPlan.planSha256,
+    status: "passed",
+    files: dup.files,
+    tests: dup.tests,
+  });
+  assert.equal(dupVerdict.offlinePassed, false);
+  assert.ok(dupVerdict.issues.includes("duplicate_test"));
 
   // A subTest skip reports its own id with a " (i=1)" suffix and never
   // lets `addSuccess` fire for the parent; that must fold onto the parent
   // case rather than letting it default to passed.
-  const full = mapPythonTestResults(file, probe.testIds, probe.full);
+  const full = mapPythonTestResults(
+    file,
+    probe.testIds,
+    probe.full,
+    "completed",
+  );
   const byLeaf = new Map(
     full.tests.map((row) => [row.namePath.at(-1), row.status]),
   );
   assert.equal(byLeaf.get(testA.split(".").pop()), "passed");
   assert.equal(byLeaf.get(testB.split(".").pop()), "skipped");
+});
+
+function pythonNamePath(testId) {
+  return testId.split(".");
+}
+
+test("a subtest whose own params repr nests parentheses, or combines a [msg] segment with nested parentheses, still folds onto its real parent id rather than failing to match at all", () => {
+  const probe = runPythonProbe();
+  const file = `${fixtureRoot}/test_sample.py`;
+  const pairId = probe.testIds.find((id) => id.endsWith("test_pair"));
+  const msgPairId = probe.testIds.find((id) => id.endsWith("test_msg_pair"));
+
+  const pair = mapPythonTestResults(
+    file,
+    [pairId],
+    probe.subtestParens,
+    "completed",
+  );
+  assert.equal(pair.tests.length, 1);
+  assert.deepEqual(pair.tests[0].namePath, pythonNamePath(pairId));
+  assert.equal(pair.tests[0].status, "failed");
+
+  const msgPair = mapPythonTestResults(
+    file,
+    [msgPairId],
+    probe.subtestMsgParens,
+    "completed",
+  );
+  assert.equal(msgPair.tests.length, 1);
+  assert.deepEqual(msgPair.tests[0].namePath, pythonNamePath(msgPairId));
+  assert.equal(msgPair.tests[0].status, "failed");
+});
+
+test("an _ErrorHolder id for a raised tearDownClass is never mistaken for a real case; it fails the whole file even though the real case inside it passed", () => {
+  const probe = runPythonProbe();
+  const file = `${fixtureRoot}/test_sample.py`;
+  const testIds = ["__main__.TearDownClassFails.test_ok"];
+
+  assert.equal(
+    probe.tearDownClassFails.errors[0],
+    "tearDownClass (__main__.TearDownClassFails)",
+  );
+  const mapped = mapPythonTestResults(
+    file,
+    testIds,
+    probe.tearDownClassFails,
+    "completed",
+  );
+  assert.equal(mapped.tests.length, 1);
+  assert.equal(mapped.tests[0].status, "passed");
+  assert.equal(
+    mapped.files[0].status,
+    "failed",
+    "the raised tearDownClass must fail the file even though its real case passed",
+  );
 });
 
 test("Python's base TestResult never lists passes directly; status is derived from explicit recorded events, never by elimination", () => {
@@ -706,7 +1042,12 @@ test("Python's base TestResult never lists passes directly; status is derived fr
     [module, "SampleCase", "test_passes"],
   );
 
-  const { tests, files } = mapPythonTestResults(file, testIds, outcome);
+  const { tests, files } = mapPythonTestResults(
+    file,
+    testIds,
+    outcome,
+    "completed",
+  );
   const byLeaf = new Map(tests.map((row) => [row.namePath.at(-1), row.status]));
   assert.equal(byLeaf.get("test_passes"), "passed");
   assert.equal(byLeaf.get("test_skips"), "skipped");
@@ -741,15 +1082,19 @@ test("two modules sharing a class and method name keep distinct namePaths end to
   const fileB = `${fixtureRoot}/test_b.py`;
   const testIdsA = ["a.Sample.test_case"];
   const testIdsB = ["b.Sample.test_case"];
-  const outcome = { successes: ["a.Sample.test_case", "b.Sample.test_case"] };
+  // Each file is its own Python process with its own `TestResult`; the two
+  // outcomes are kept separate (never a single shared object) so neither
+  // call's rows can pick up the other file's id.
+  const outcomeA = { successes: ["a.Sample.test_case"] };
+  const outcomeB = { successes: ["b.Sample.test_case"] };
 
   const identitiesA = collectPythonTestIdentities(fileA, testIdsA);
   const identitiesB = collectPythonTestIdentities(fileB, testIdsB);
   assert.deepEqual(identitiesA[0].namePath, ["a", "Sample", "test_case"]);
   assert.deepEqual(identitiesB[0].namePath, ["b", "Sample", "test_case"]);
 
-  const mappedA = mapPythonTestResults(fileA, testIdsA, outcome);
-  const mappedB = mapPythonTestResults(fileB, testIdsB, outcome);
+  const mappedA = mapPythonTestResults(fileA, testIdsA, outcomeA, "completed");
+  const mappedB = mapPythonTestResults(fileB, testIdsB, outcomeB, "completed");
 
   const plan = buildOfflinePlan({
     candidateSha,
