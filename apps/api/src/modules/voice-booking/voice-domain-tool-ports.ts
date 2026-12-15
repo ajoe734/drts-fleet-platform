@@ -1712,7 +1712,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const event = await repo.findProposalByRef?.(proposalRef);
       if (event && (!existing || event.intentId !== existing.intentId))
         return conflict();
-      firstGenerationReplay = !!event;
+      // Booking comparisons always require the stored trip set. A replay
+      // for another tool may arrive before its first snapshot is written.
+      firstGenerationReplay = tool !== "prepare_booking" && !!event;
       // A historical lookup can also carry create_owned_order. Only a
       // durable booking operation can own a trip receipt.
       const priorTrip =
@@ -4929,7 +4931,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           resourceScopeId: claims.resourceScopeId,
           orderId: call.args.booking_ref,
           expectedGrantRef: proposal.identityGrantRef,
-          executor,
+          ...(executor ? { executor } : {}),
         });
         if (!auth.authorized) return;
         break;
