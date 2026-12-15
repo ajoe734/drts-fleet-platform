@@ -42,6 +42,14 @@ export const MAX_EVIDENCE_BYTES = 2 * 1024 * 1024;
 export const SHA_PATTERN = /^[0-9a-f]{40}$/i;
 export const OPAQUE_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 export const HTTPS_URL_PATTERN = /^https:\/\/[^\s"'<>]+$/;
+// Accepts a GitHub Actions run URL, optionally pointing at a specific job or
+// attempt within that run - deploy-dev.yml's deploy and
+// operational-candidate-acceptance jobs legitimately live under the same
+// run, so the shared-dev-deploy and operational-acceptance references are
+// never required to be byte-identical, only each independently shaped like
+// a real run.
+export const GITHUB_ACTIONS_RUN_URL_PATTERN =
+  /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/actions\/runs\/[0-9]+(?:\/(?:job\/[0-9]+|attempts\/[0-9]+))?$/;
 
 export const PLATFORMS = ["android", "ios"];
 export const CHANNEL_NAMES = ["sms", "email"];
@@ -90,15 +98,25 @@ const SENSITIVE_SUBSTRING_PATTERNS = [
     re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
   },
   {
+    // apps/api/src/modules/driver-onboarding/driver-onboarding-transport.ts
+    // puts the activation token in a URL *fragment* (`#token=...`), not a
+    // query string, specifically so ordinary mail/link scanners that only
+    // follow `?`/`&` don't see it. The scanner has to recognize that same
+    // shape, or a real activation link leaks straight through as "just an
+    // opaque https URL".
     code: "ACTIVATION_LINK",
-    re: /driver[-_]?(?:activate|device)[^\s"']{0,160}[?&][^\s"']+/i,
+    re: /driver[-_]?(?:activate|device)[^\s"']{0,160}[?&#][^\s"']+/i,
   },
 ];
-// Whole-value patterns: a field that is *entirely* a six-digit registration
-// code or a 43-character base64url activation token (the exact shapes
-// issued by DriverDeviceSessionService) is rejected even though neither
-// looks like an email/phone/link.
-const SIX_DIGIT_CODE_PATTERN = /^\d{6}$/;
+// Whole-value / boundary patterns: a field containing a six-digit
+// registration code or a 43-character base64url activation token (the
+// exact shapes issued by DriverDeviceSessionService) is rejected even
+// though neither looks like an email/phone/link. The six-digit pattern uses
+// alnum boundaries rather than a whole-string anchor, so a disguised code
+// such as "code-000000" is still caught; it cannot match inside a longer
+// unbroken alphanumeric run such as a 40-character SHA or an opaque id,
+// since those have no non-alnum boundary for the lookaround to land on.
+const SIX_DIGIT_CODE_PATTERN = /(?<![A-Za-z0-9])\d{6}(?![A-Za-z0-9])/;
 const ACTIVATION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 function scanRawText(text) {
@@ -199,16 +217,30 @@ export function isHttpsUrl(value) {
   );
 }
 
+// A run reference must resolve to an actual GitHub Actions run, not merely
+// any https URL - "https://example.invalid/" satisfies isHttpsUrl() but
+// cannot be offline-correlated against a real run at all.
+export function isGithubActionsRunUrl(value) {
+  return isHttpsUrl(value) && GITHUB_ACTIONS_RUN_URL_PATTERN.test(value);
+}
+
 function isBooleanOrNull(value) {
   return value === null || typeof value === "boolean";
 }
 
-export function resolveExpectedSha(explicitSha) {
+// repoRoot is overridable (beyond this script's own location) purely so
+// tests can force git resolution to fail deterministically, without
+// touching this repository's own .git.
+export function resolveExpectedSha(explicitSha, repoRoot = REPO_ROOT) {
   if (explicitSha) return explicitSha;
   try {
     return execSync("git rev-parse HEAD", {
-      cwd: REPO_ROOT,
+      cwd: repoRoot,
       encoding: "utf-8",
+      // Never let git's own "fatal: not a git repository" noise leak onto
+      // this gate's stderr; a resolution failure is reported via the
+      // EXPECTED_SHA_UNRESOLVABLE failure code instead.
+      stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch {
     return null;
@@ -234,7 +266,8 @@ export function validateProvenance(bundle) {
       failures.push(`${label}_SHAPE_INVALID`);
       return;
     }
-    if (!isHttpsUrl(run.run_url)) failures.push(`${label}_RUN_URL_INVALID`);
+    if (!isGithubActionsRunUrl(run.run_url))
+      failures.push(`${label}_RUN_URL_INVALID`);
     if (!isFullSha(run.sha)) failures.push(`${label}_SHA_INVALID`);
     else if (run.sha.toLowerCase() !== candidateSha.toLowerCase()) {
       failures.push(`${label}_SHA_MISMATCH`);
@@ -353,6 +386,65 @@ function validateCaseShape(entry) {
   return true;
 }
 
+// Statuses that never, by themselves, back an attested actual_receipt=true:
+// everything except the two vendor-handoff statuses. A channel claiming
+// actual_receipt=true while its provider_status is e.g. "skipped" or
+// "failed" is an internal contradiction, not just a case of the provider
+// not having handed the message off yet.
+const NON_DELIVERY_PROVIDER_STATUSES = new Set(
+  PROVIDER_STATUSES.filter((status) => !VENDOR_HANDOFF_STATUSES.has(status)),
+);
+
+/**
+ * Validates a single channel's own evidence (masking consistency and
+ * actual-receipt exclusions/contradictions). Applied to *both* sms and
+ * email on every case - not only whichever channel a scenario's binding
+ * happened over - because the dual-channel UAT contract dispatches both
+ * notifications for the same controlled invitation and operations must
+ * independently prove both sides, not just the one that ended up bound.
+ */
+function evaluateChannelReceipt(name, channel, exclusions, contradictions) {
+  const expectedMaskedStatus = channel.attempted ? "masked" : "not_applicable";
+  if (channel.masked_status !== expectedMaskedStatus) {
+    contradictions.push(`MASKED_STATUS_INVALID:${name}`);
+  }
+
+  if (channel.actual_receipt === null) {
+    // A provider "accepted"/"delivered" status is never, by itself, an
+    // attested actual receipt - the evidence bundle must say so explicitly
+    // via actual_receipt, independent of the provider status.
+    exclusions.push(
+      VENDOR_HANDOFF_STATUSES.has(channel.provider_status)
+        ? `VENDOR_ACCEPTED_ONLY:${name}`
+        : `UNTESTED:${name}`,
+    );
+  } else if (channel.actual_receipt === false) {
+    exclusions.push(`NOT_RECEIVED:${name}`);
+  } else if (NON_DELIVERY_PROVIDER_STATUSES.has(channel.provider_status)) {
+    contradictions.push(
+      `RECEIPT_WITH_${channel.provider_status.toUpperCase()}_PROVIDER:${name}`,
+    );
+  }
+
+  if (!channel.attempted && channel.actual_receipt === true) {
+    contradictions.push(`RECEIPT_WITHOUT_ATTEMPT:${name}`);
+  }
+}
+
+// replay_rejection and existing_session_not_replaced both describe an
+// action taken against one specific channel's link/code on a real device;
+// neither can be counted as demonstrated from result booleans alone without
+// recording which channel was used and that it was actually attempted.
+function requireAttemptedChannelUsed(entry, missing, prefix) {
+  if (entry.channel_used !== "sms" && entry.channel_used !== "email") {
+    missing.push(`${prefix}_CHANNEL_USED_MISSING`);
+    return;
+  }
+  if (!entry.channels[entry.channel_used].attempted) {
+    missing.push(`${prefix}_NOT_ATTEMPTED`);
+  }
+}
+
 /**
  * Evaluates one case's own fields (not yet cross-referenced against sibling
  * cases). Returns the exclusion reasons (why it cannot count toward
@@ -379,38 +471,20 @@ function evaluateCaseOwnFields(entry, candidateSha) {
     exclusions.push("SIGNING_RELATION_UNVERIFIED");
 
   const relevantChannel = CHANNEL_FOR_SCENARIO[entry.scenario];
-  if (relevantChannel) {
-    const channel = entry.channels[relevantChannel];
-    if (channel.actual_receipt === null) {
-      // A provider "accepted"/"delivered" status is never, by itself, an
-      // attested actual receipt - the evidence bundle must say so
-      // explicitly via actual_receipt, independent of the provider status.
-      exclusions.push(
-        VENDOR_HANDOFF_STATUSES.has(channel.provider_status)
-          ? "VENDOR_ACCEPTED_ONLY"
-          : "UNTESTED",
-      );
-    } else if (channel.actual_receipt === false) {
-      exclusions.push("NOT_RECEIVED");
-    }
-    if (
-      channel.actual_receipt === true &&
-      channel.provider_status === "failed"
-    ) {
-      contradictions.push("RECEIPT_WITH_FAILED_PROVIDER");
-    }
-    if (
-      channel.actual_receipt === true &&
-      channel.provider_status === "expired"
-    ) {
-      contradictions.push("RECEIPT_WITH_EXPIRED_PROVIDER");
-    }
-  }
   for (const name of CHANNEL_NAMES) {
-    const channel = entry.channels[name];
-    if (!channel.attempted && channel.actual_receipt === true) {
-      contradictions.push(`RECEIPT_WITHOUT_ATTEMPT:${name}`);
-    }
+    evaluateChannelReceipt(
+      name,
+      entry.channels[name],
+      exclusions,
+      contradictions,
+    );
+  }
+
+  if (entry.cold_start === true && entry.background_return === true) {
+    // A single launch cannot simultaneously be "app wasn't running" and
+    // "app resumed from the background" - these describe mutually
+    // exclusive device states for the same activation attempt.
+    contradictions.push("COLD_START_AND_BACKGROUND_RETURN_BOTH_TRUE");
   }
 
   if (entry.binding_outcome.bound && !entry.signing_relation_verified) {
@@ -434,6 +508,12 @@ function evaluateCaseOwnFields(entry, candidateSha) {
   ) {
     contradictions.push("EXISTING_SESSION_REPLACED");
   }
+  if (entry.binding_outcome.bound && !entry.binding_outcome.one_time_enforced) {
+    // A completed bind that does not itself confirm one-time enforcement
+    // does not demonstrate the UAT contract's core "一次性" guarantee, even
+    // though the bind happened.
+    missing.push("ONE_TIME_ENFORCEMENT_NOT_CONFIRMED");
+  }
 
   // Scenario-specific required fields, only meaningful once the case is not
   // already excluded/contradictory for an unrelated reason.
@@ -452,6 +532,8 @@ function evaluateCaseOwnFields(entry, candidateSha) {
       if (entry.platform !== "ios") missing.push("WRONG_PLATFORM_FOR_SCENARIO");
       if (entry.background_return !== true)
         missing.push("BACKGROUND_RETURN_NOT_CONFIRMED");
+      if (entry.channel_used !== relevantChannel)
+        missing.push("CHANNEL_USED_MISMATCH");
       if (!entry.binding_outcome.bound) missing.push("BINDING_NOT_CONFIRMED");
       break;
     }
@@ -462,6 +544,7 @@ function evaluateCaseOwnFields(entry, candidateSha) {
       // sibling case below, not against this case's own `bound` field.
       if (entry.binding_outcome.replay_rejected !== true)
         missing.push("REPLAY_REJECTION_NOT_CONFIRMED");
+      requireAttemptedChannelUsed(entry, missing, "REPLAY");
       break;
     }
     case "existing_session_not_replaced": {
@@ -470,6 +553,7 @@ function evaluateCaseOwnFields(entry, candidateSha) {
       if (entry.binding_outcome.existing_session_preserved !== true) {
         missing.push("EXISTING_SESSION_PRESERVATION_NOT_CONFIRMED");
       }
+      requireAttemptedChannelUsed(entry, missing, "EXISTING_SESSION");
       break;
     }
     default:
@@ -487,11 +571,15 @@ function deriveStatus({ exclusions, contradictions, missing }) {
 }
 
 /**
- * Evaluates every case: own-fields pass first, then a cross-case pass that
- * requires a replay_rejection case to point (via invitation_ref) at a
- * sibling case that actually completed the original bind, and that detects
- * the same invitation/channel being consumed as a first-use bind more than
- * once (double counting one physical receipt as two independent cases).
+ * Evaluates every case: own-fields pass first, then two cross-case passes,
+ * in an order that matters. Duplicate first-use bind consumption for the
+ * same invitation (across *any* channel, not just the same one - a single
+ * invitation can only ever be bound once, however it was clicked) is
+ * detected before the replay-rejection cross-check runs, so that a replay
+ * case can never be pointed at an "original" bind that is itself already
+ * contradictory because of that very duplication. Running them in the
+ * other order let a replay stay marked "verified" against a sibling binding
+ * that pass 2 was about to invalidate.
  */
 export function evaluateCases(cases, candidateSha) {
   const seenCaseIds = new Set();
@@ -529,8 +617,30 @@ export function evaluateCases(cases, candidateSha) {
     });
   });
 
-  // Cross-case pass 1: replay_rejection must reference a sibling case (same
-  // invitation_ref, different case_id) that itself verified a completed bind.
+  // Cross-case pass 1: the same invitation cannot be the first-use bind
+  // consumption for more than one non-replay case, regardless of which
+  // channel each case used - driver-device-session.service.ts consumes a
+  // one-time bind per *invitation*, not per invitation+channel, so the same
+  // invitation being bound once via sms and once via email is just as much
+  // a double consumption as binding it twice via the same channel.
+  const consumptionKeys = new Map();
+  for (const item of evaluated) {
+    if (item.scenario === "replay_rejection" || !item.bound) continue;
+    const key = item.invitation_ref;
+    if (!consumptionKeys.has(key)) consumptionKeys.set(key, []);
+    consumptionKeys.get(key).push(item);
+  }
+  for (const group of consumptionKeys.values()) {
+    if (group.length <= 1) continue;
+    for (const item of group)
+      item.contradictions.push("DUPLICATE_BINDING_CONSUMPTION");
+  }
+
+  // Cross-case pass 2 (must run after pass 1): replay_rejection must
+  // reference a sibling case (same invitation_ref, different case_id) that
+  // itself verified a completed bind - checked after duplicate-consumption
+  // contradictions are already attached, so a sibling that pass 1 just
+  // invalidated can never still read back as "verified" here.
   for (const item of evaluated) {
     if (item.scenario !== "replay_rejection") continue;
     const originalBound = evaluated.some(
@@ -542,26 +652,6 @@ export function evaluateCases(cases, candidateSha) {
     );
     if (!originalBound)
       item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
-  }
-
-  // Cross-case pass 2: the same invitation+channel cannot be the first-use
-  // bind consumption for more than one non-replay case.
-  const consumptionKeys = new Map();
-  for (const item of evaluated) {
-    if (
-      item.scenario === "replay_rejection" ||
-      !item.bound ||
-      !item.channel_used
-    )
-      continue;
-    const key = `${item.invitation_ref}:${item.channel_used}`;
-    if (!consumptionKeys.has(key)) consumptionKeys.set(key, []);
-    consumptionKeys.get(key).push(item);
-  }
-  for (const group of consumptionKeys.values()) {
-    if (group.length <= 1) continue;
-    for (const item of group)
-      item.contradictions.push("DUPLICATE_BINDING_CONSUMPTION");
   }
 
   const report = evaluated.map((item) => ({
@@ -663,8 +753,12 @@ export function evaluateBundle(bundle, options = {}) {
  * Top-level entry point: safely reads the evidence file, rejects it outright
  * (without ever echoing the offending content) if either the raw text or the
  * parsed tree contains a raw phone number, email address, six-digit code,
- * activation token or activation-link-shaped query string, then delegates to
- * evaluateBundle.
+ * activation token or activation-link-shaped query string or fragment, then
+ * resolves the expected candidate SHA (failing closed, rather than silently
+ * skipping the check, if no --expected-sha was given and git cannot resolve
+ * HEAD either) and delegates to evaluateBundle. `options.repoRoot` is only
+ * for tests that need to force git resolution to fail deterministically; it
+ * is not exposed as a CLI flag.
  */
 export function runDriverOnboardingAcceptanceGate(options = {}) {
   const evidencePath = options.evidencePath;
@@ -702,7 +796,13 @@ export function runDriverOnboardingAcceptanceGate(options = {}) {
     };
   }
 
-  const expectedSha = resolveExpectedSha(options.expectedSha);
+  const expectedSha = resolveExpectedSha(options.expectedSha, options.repoRoot);
+  if (!expectedSha) {
+    // Never silently skip the candidate-SHA cross-check: if no
+    // --expected-sha was given and git itself could not resolve HEAD, that
+    // is a failure to verify, not an implicit pass.
+    return { ok: false, failures: ["EXPECTED_SHA_UNRESOLVABLE"], report: null };
+  }
   return evaluateBundle(parsed, { expectedSha });
 }
 
@@ -737,7 +837,10 @@ Run with a timeout, e.g.: timeout 30s node check-driver-onboarding-acceptance.mj
 Options:
   --evidence <path>      Path to the de-identified evidence JSON bundle (required)
   --expected-sha <sha>   Candidate SHA to validate against (default: git rev-parse HEAD)
-  --output <path>        Optional path to write the JSON aggregate report
+  --output <path>        Optional path to write the JSON aggregate report.
+                         Refuses to overwrite an existing file (this gate is
+                         read-only: it never mutates evidence or any other
+                         file that already exists).
   --help, -h             Show this help message
 `);
 }
@@ -793,13 +896,28 @@ async function main() {
     }
   }
 
+  let outputWriteFailed = false;
   if (options.output && report) {
-    fs.writeFileSync(
-      options.output,
-      JSON.stringify({ ok, failures, report }, null, 2),
-      "utf-8",
-    );
-    console.log(`\nSaved aggregate report to ${options.output}`);
+    try {
+      // "wx" creates the file only if it does not already exist, so
+      // --output can never overwrite the evidence file itself (even when
+      // pointed at the same path) or any other pre-existing file.
+      fs.writeFileSync(
+        options.output,
+        JSON.stringify({ ok, failures, report }, null, 2),
+        { encoding: "utf-8", flag: "wx" },
+      );
+      console.log(`\nSaved aggregate report to ${options.output}`);
+    } catch (err) {
+      if (err && err.code === "EEXIST") {
+        outputWriteFailed = true;
+        console.error(
+          `\n[FAIL] --output refuses to overwrite an existing file: ${options.output}`,
+        );
+      } else {
+        throw err;
+      }
+    }
   }
 
   console.log(
@@ -817,7 +935,7 @@ async function main() {
     "notify drivers, contact mail/SMS providers, or mutate DRV-ONB-012's acceptance record.",
   );
 
-  process.exit(ok ? 0 : 1);
+  process.exit(ok && !outputWriteFailed ? 0 : 1);
 }
 
 const invokedDirectly =

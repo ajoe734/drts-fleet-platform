@@ -7,6 +7,7 @@ export const MAX_EVIDENCE_BYTES: number;
 export const SHA_PATTERN: RegExp;
 export const OPAQUE_ID_PATTERN: RegExp;
 export const HTTPS_URL_PATTERN: RegExp;
+export const GITHUB_ACTIONS_RUN_URL_PATTERN: RegExp;
 
 export const PLATFORMS: string[];
 export const CHANNEL_NAMES: string[];
@@ -99,13 +100,20 @@ export interface GateOptions {
   evidencePath?: string;
   expectedSha?: string | null;
   output?: string;
+  // Test-only override for where resolveExpectedSha runs `git rev-parse
+  // HEAD`; not a CLI flag.
+  repoRoot?: string;
 }
 
 export function exactFields(value: unknown, keys: string[]): boolean;
 export function isFullSha(value: unknown): boolean;
 export function isOpaqueId(value: unknown): boolean;
 export function isHttpsUrl(value: unknown): boolean;
-export function resolveExpectedSha(explicitSha?: string | null): string | null;
+export function isGithubActionsRunUrl(value: unknown): boolean;
+export function resolveExpectedSha(
+  explicitSha?: string | null,
+  repoRoot?: string,
+): string | null;
 export function validateProvenance(bundle: unknown): string[];
 export function evaluateCases(
   cases: unknown[],

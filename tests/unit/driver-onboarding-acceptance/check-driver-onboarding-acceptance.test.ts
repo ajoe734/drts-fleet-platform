@@ -12,6 +12,8 @@ import {
   isFullSha,
   isOpaqueId,
   isHttpsUrl,
+  isGithubActionsRunUrl,
+  resolveExpectedSha,
   SCENARIOS,
 } from "../../../operations/verification/check-driver-onboarding-acceptance.mjs";
 
@@ -20,8 +22,9 @@ const SCRIPT_PATH = path.resolve(
   "../../../operations/verification/check-driver-onboarding-acceptance.mjs",
 );
 
-// No digits at all, so it can never accidentally match the PHONE_NUMBER
-// sensitive-content pattern the way a realistic-looking numeric SHA could.
+// No digits at all, so it can never accidentally match the PHONE_NUMBER or
+// SIX_DIGIT_CODE sensitive-content patterns the way a realistic-looking
+// numeric SHA could.
 const CANDIDATE_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
 
@@ -63,6 +66,13 @@ function baseCase(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// Every scenario case below carries fully attested receipt on *both*
+// channels: the dual-channel UAT contract dispatches SMS and Email for the
+// same controlled invitation on first approval, and operations must prove
+// both sides received it independently of which channel ultimately bound
+// the device (docs/04-uat/driver-onboarding-dual-channel-acceptance.md's
+// "首次核可" row).
+
 function androidSmsColdStart(invitationRef: string) {
   return baseCase({
     case_id: `android-${invitationRef}`,
@@ -72,8 +82,8 @@ function androidSmsColdStart(invitationRef: string) {
     cold_start: true,
     channel_used: "sms",
     channels: {
-      sms: channel({ actual_receipt: true }),
-      email: channel({ actual_receipt: null }),
+      sms: channel(),
+      email: channel(),
     },
     binding_outcome: {
       bound: true,
@@ -93,8 +103,8 @@ function iosEmailColdStart(invitationRef: string) {
     cold_start: true,
     channel_used: "email",
     channels: {
-      sms: channel({ actual_receipt: null }),
-      email: channel({ actual_receipt: true }),
+      sms: channel(),
+      email: channel(),
     },
     binding_outcome: {
       bound: true,
@@ -114,8 +124,8 @@ function iosEmailBackgroundReturn(invitationRef: string) {
     background_return: true,
     channel_used: "email",
     channels: {
-      sms: channel({ actual_receipt: null }),
-      email: channel({ actual_receipt: true }),
+      sms: channel(),
+      email: channel(),
     },
     binding_outcome: {
       bound: true,
@@ -134,8 +144,8 @@ function replayRejection(invitationRef: string) {
     platform: "ios",
     channel_used: "email",
     channels: {
-      sms: channel({ actual_receipt: null }),
-      email: channel({ actual_receipt: true }),
+      sms: channel(),
+      email: channel(),
     },
     binding_outcome: {
       bound: false,
@@ -152,6 +162,11 @@ function existingSessionNotReplaced(invitationRef: string) {
     invitation_ref: invitationRef,
     scenario: "existing_session_not_replaced",
     platform: "android",
+    channel_used: "sms",
+    channels: {
+      sms: channel(),
+      email: channel(),
+    },
     binding_outcome: {
       bound: false,
       one_time_enforced: true,
@@ -217,11 +232,54 @@ describe("DRV-ONB-012-DEV: structural helpers", () => {
     expect(isHttpsUrl("http://github.com/org/repo/actions/runs/1")).toBe(false);
     expect(isHttpsUrl("https://user:pass@github.com/org/repo")).toBe(false);
   });
+
+  it("isGithubActionsRunUrl requires an actual GitHub Actions run path", () => {
+    expect(
+      isGithubActionsRunUrl(
+        "https://github.com/example-org/drts-fleet-platform/actions/runs/1001",
+      ),
+    ).toBe(true);
+    // deploy-dev.yml's deploy and operational-candidate-acceptance jobs
+    // legitimately live under the same run; a job-specific sub-path must
+    // still be accepted.
+    expect(
+      isGithubActionsRunUrl(
+        "https://github.com/example-org/drts-fleet-platform/actions/runs/1001/job/222",
+      ),
+    ).toBe(true);
+    expect(isGithubActionsRunUrl("https://example.invalid/")).toBe(false);
+    expect(
+      isGithubActionsRunUrl(
+        "http://github.com/example-org/drts-fleet-platform/actions/runs/1001",
+      ),
+    ).toBe(false);
+  });
+
+  it("resolveExpectedSha returns null when git cannot resolve HEAD in the given root", () => {
+    const nonGitDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-no-git-"),
+    );
+    try {
+      expect(resolveExpectedSha(undefined, nonGitDir)).toBeNull();
+      expect(resolveExpectedSha(CANDIDATE_SHA, nonGitDir)).toBe(CANDIDATE_SHA);
+    } finally {
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("DRV-ONB-012-DEV: validateProvenance", () => {
   it("requires the shared dev deploy, operational acceptance and both signing artifacts to share the candidate SHA", () => {
     const bundle = buildValidBundle();
+    expect(validateProvenance(bundle)).toEqual([]);
+  });
+
+  it("accepts the shared dev deploy and operational acceptance run referencing the same run, different jobs", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/1";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/2";
     expect(validateProvenance(bundle)).toEqual([]);
   });
 
@@ -255,6 +313,15 @@ describe("DRV-ONB-012-DEV: validateProvenance", () => {
     expect(validateProvenance(bundle)).toContain(
       "SHARED_DEV_DEPLOY_RUN_URL_INVALID",
     );
+  });
+
+  it("flags a run URL that is not a real GitHub Actions run path, even though it is https", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url = "https://example.invalid/";
+    (bundle.operational_acceptance as any).run_url = "https://example.invalid/";
+    const failures = validateProvenance(bundle);
+    expect(failures).toContain("SHARED_DEV_DEPLOY_RUN_URL_INVALID");
+    expect(failures).toContain("OPERATIONAL_ACCEPTANCE_RUN_URL_INVALID");
   });
 });
 
@@ -314,6 +381,88 @@ describe("DRV-ONB-012-DEV: evaluateBundle - full dual-channel correlation", () =
   });
 });
 
+describe("DRV-ONB-012-DEV: dual-channel receipt applies to both sides, not just the scenario's own channel", () => {
+  it("excludes a case whose non-primary (secondary) channel was never tested", () => {
+    const bundle = buildValidBundle();
+    // ios_email_cold_start's own channel is email; sms is the untested
+    // secondary channel here, and was previously never checked at all.
+    (bundle.cases[1] as any).channels.sms.actual_receipt = null;
+    (bundle.cases[1] as any).channels.sms.provider_status = "queued";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "ios-cold-inv-002",
+    );
+    expect(caseReport?.exclusions).toContain("UNTESTED:sms");
+    expect(result.report?.missing_scenarios).toContain("ios_email_cold_start");
+    expect(result.ok).toBe(false);
+  });
+
+  it("excludes a case whose secondary channel only shows vendor acceptance, not an attested receipt", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[1] as any).channels.sms.actual_receipt = null;
+    (bundle.cases[1] as any).channels.sms.provider_status = "delivered";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "ios-cold-inv-002",
+    );
+    expect(caseReport?.exclusions).toContain("VENDOR_ACCEPTED_ONLY:sms");
+    expect(result.ok).toBe(false);
+  });
+
+  it("excludes a case whose secondary channel explicitly reports no receipt", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[1] as any).channels.sms.actual_receipt = false;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "ios-cold-inv-002",
+    );
+    expect(caseReport?.exclusions).toContain("NOT_RECEIVED:sms");
+    expect(result.ok).toBe(false);
+  });
+
+  it("the whole bundle fails when no single invitation ever shows both channels genuinely received, even though every scenario's own channel is individually fine", () => {
+    // Mirrors the base fixture's own invitations having their secondary
+    // channel nulled out one at a time: no invitation anywhere in the
+    // bundle ever has sms and email actual_receipt both true.
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).channels.email.actual_receipt = null; // inv-001
+    (bundle.cases[3] as any).channels.sms.actual_receipt = null; // inv-001 (replay)
+    (bundle.cases[1] as any).channels.sms.actual_receipt = null; // inv-002
+    (bundle.cases[2] as any).channels.sms.actual_receipt = null; // inv-003
+    (bundle.cases[4] as any).channels.email.actual_receipt = null; // inv-004
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    expect(
+      result.report?.cases.every((c: any) => c.status !== "verified"),
+    ).toBe(true);
+  });
+
+  it("flags masking that is not actually masked for an attempted channel", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).channels.sms.masked_status = "not_applicable";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain("MASKED_STATUS_INVALID:sms");
+    expect(caseReport?.status).toBe("contradictory");
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags a receipt claimed while the provider reports the message was skipped", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).channels.sms.provider_status = "skipped";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "RECEIPT_WITH_SKIPPED_PROVIDER:sms",
+    );
+    expect(result.ok).toBe(false);
+  });
+});
+
 describe("DRV-ONB-012-DEV: cases that must not be counted as complete", () => {
   it("excludes a drill (rehearsal) number and leaves its scenario uncovered", () => {
     const bundle = buildValidBundle();
@@ -363,7 +512,7 @@ describe("DRV-ONB-012-DEV: cases that must not be counted as complete", () => {
     const caseReport = result.report?.cases.find(
       (c: any) => c.case_id === "android-inv-001",
     );
-    expect(caseReport?.exclusions).toContain("UNTESTED");
+    expect(caseReport?.exclusions).toContain("UNTESTED:sms");
     expect(result.report?.missing_scenarios).toContain(
       "android_sms_cold_start",
     );
@@ -377,7 +526,7 @@ describe("DRV-ONB-012-DEV: cases that must not be counted as complete", () => {
     const caseReport = result.report?.cases.find(
       (c: any) => c.case_id === "android-inv-001",
     );
-    expect(caseReport?.exclusions).toContain("VENDOR_ACCEPTED_ONLY");
+    expect(caseReport?.exclusions).toContain("VENDOR_ACCEPTED_ONLY:sms");
     expect(result.report?.missing_scenarios).toContain(
       "android_sms_cold_start",
     );
@@ -433,7 +582,7 @@ describe("DRV-ONB-012-DEV: internal contradictions", () => {
       (c: any) => c.case_id === "android-inv-001",
     );
     expect(caseReport?.contradictions).toContain(
-      "RECEIPT_WITH_FAILED_PROVIDER",
+      "RECEIPT_WITH_FAILED_PROVIDER:sms",
     );
   });
 
@@ -476,6 +625,22 @@ describe("DRV-ONB-012-DEV: internal contradictions", () => {
     expect(result.ok).toBe(false);
   });
 
+  it("flags a case claiming both a cold start and a background return simultaneously", () => {
+    const bundle = buildValidBundle();
+    const bgCase = bundle.cases.find(
+      (c: any) => c.scenario === "ios_email_background_return",
+    ) as any;
+    bgCase.cold_start = true; // background_return is already true
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "ios_email_background_return",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "COLD_START_AND_BACKGROUND_RETURN_BOTH_TRUE",
+    );
+    expect(result.ok).toBe(false);
+  });
+
   it("flags the same invitation+channel consumed as a first-use bind in two independent cases", () => {
     const bundle = buildValidBundle();
     const secondConsumption = androidSmsColdStart("inv-001");
@@ -487,6 +652,55 @@ describe("DRV-ONB-012-DEV: internal contradictions", () => {
     );
     expect(duplicated?.length).toBe(2);
     expect(result.ok).toBe(false);
+  });
+
+  it("flags the same invitation consumed as a first-use bind across two different channels", () => {
+    const bundle = buildValidBundle();
+    // The same controlled invitation gets first-bound via both sms (case 0)
+    // and email (case 1) - a single invitation can only be bound once,
+    // however it was clicked, so a channel-scoped dedup key would miss this.
+    (bundle.cases[1] as any).invitation_ref = (
+      bundle.cases[0] as any
+    ).invitation_ref;
+    const result = evaluateBundle(bundle);
+    const duplicated = result.report?.cases.filter((c: any) =>
+      c.contradictions.includes("DUPLICATE_BINDING_CONSUMPTION"),
+    );
+    expect(duplicated?.length).toBe(2);
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe("DRV-ONB-012-DEV: one-time enforcement must actually be confirmed", () => {
+  it("flags a bound case that does not confirm one-time enforcement", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).binding_outcome.one_time_enforced = false;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(caseReport?.missing).toContain("ONE_TIME_ENFORCEMENT_NOT_CONFIRMED");
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects a bundle where no bound case confirms one-time enforcement", () => {
+    const bundle = buildValidBundle();
+    for (const c of bundle.cases) {
+      (c as any).binding_outcome.one_time_enforced = false;
+    }
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    // Every scenario whose case actually bound a device is no longer
+    // verified; replay_rejection/existing_session_not_replaced never bind,
+    // so one_time_enforced is not meaningful for them and they are
+    // unaffected.
+    expect(result.report?.missing_scenarios).toEqual(
+      expect.arrayContaining([
+        "android_sms_cold_start",
+        "ios_email_cold_start",
+        "ios_email_background_return",
+      ]),
+    );
   });
 });
 
@@ -519,6 +733,128 @@ describe("DRV-ONB-012-DEV: replay rejection must reference a real prior bind", (
       "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
     );
     expect(caseReport?.status).toBe("verified");
+  });
+
+  it("does not mark a replay case verified when its only sibling binding is itself a duplicate consumption", () => {
+    // Before the cross-case passes were reordered, the duplicate-consumption
+    // contradiction on the sibling bind was attached *after* the replay
+    // check had already read that sibling as "verified".
+    const bundle = buildValidBundle();
+    const duplicate = androidSmsColdStart("inv-001");
+    (duplicate as any).case_id = "android-inv-001-second-device";
+    bundle.cases.push(duplicate as any);
+    const result = evaluateBundle(bundle);
+    const replayReport = result.report?.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    );
+    expect(replayReport?.status).not.toBe("verified");
+    expect(replayReport?.missing).toContain(
+      "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("marks a replay-rejection case incomplete when it does not record which channel was replayed", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    ) as any;
+    replayCase.channel_used = null;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    );
+    expect(caseReport?.missing).toContain("REPLAY_CHANNEL_USED_MISSING");
+    expect(result.ok).toBe(false);
+  });
+
+  it("marks a replay-rejection case incomplete when the replayed channel was never actually attempted", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    ) as any;
+    replayCase.channels.email.attempted = false;
+    replayCase.channels.email.actual_receipt = null;
+    replayCase.channels.email.masked_status = "not_applicable";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    );
+    expect(caseReport?.missing).toContain("REPLAY_NOT_ATTEMPTED");
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe("DRV-ONB-012-DEV: real-device scenario fields cannot be swapped or dropped", () => {
+  it("flags a background-return case whose channel_used does not match the scenario's channel", () => {
+    const bundle = buildValidBundle();
+    const bgCase = bundle.cases.find(
+      (c: any) => c.scenario === "ios_email_background_return",
+    ) as any;
+    bgCase.channel_used = "sms";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "ios_email_background_return",
+    );
+    expect(caseReport?.missing).toContain("CHANNEL_USED_MISMATCH");
+    expect(result.report?.missing_scenarios).toContain(
+      "ios_email_background_return",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("marks an existing-session case incomplete when it does not record which channel's link was clicked", () => {
+    const bundle = buildValidBundle();
+    const existingCase = bundle.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    ) as any;
+    existingCase.channel_used = null;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    );
+    expect(caseReport?.missing).toContain(
+      "EXISTING_SESSION_CHANNEL_USED_MISSING",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("marks an existing-session case incomplete when no channel click was actually attempted", () => {
+    const bundle = buildValidBundle();
+    const existingCase = bundle.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    ) as any;
+    existingCase.channels.sms.attempted = false;
+    existingCase.channels.sms.actual_receipt = null;
+    existingCase.channels.sms.masked_status = "not_applicable";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    );
+    expect(caseReport?.missing).toContain("EXISTING_SESSION_NOT_ATTEMPTED");
+    expect(result.ok).toBe(false);
+  });
+
+  it("marks an existing-session case incomplete when both sides never attempted and never received anything", () => {
+    const bundle = buildValidBundle();
+    const existingCase = bundle.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    ) as any;
+    existingCase.channel_used = null;
+    for (const name of ["sms", "email"]) {
+      existingCase.channels[name].attempted = false;
+      existingCase.channels[name].actual_receipt = null;
+      existingCase.channels[name].masked_status = "not_applicable";
+      existingCase.channels[name].provider_status = null;
+    }
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    );
+    expect(caseReport?.missing).toContain(
+      "EXISTING_SESSION_CHANNEL_USED_MISSING",
+    );
+    expect(result.ok).toBe(false);
   });
 });
 
@@ -591,6 +927,24 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     expect(result.failures).toEqual([]);
   });
 
+  it("fails closed end-to-end when --expected-sha is omitted and git cannot resolve HEAD", () => {
+    const evidencePath = writeEvidence(buildValidBundle());
+    const nonGitDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-no-git-gate-"),
+    );
+    try {
+      const result = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        repoRoot: nonGitDir,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.failures).toContain("EXPECTED_SHA_UNRESOLVABLE");
+      expect(result.report).toBeNull();
+    } finally {
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects a raw phone number without echoing it back", () => {
     const bundle = buildValidBundle();
     (bundle.cases[0] as any).invitation_ref = "0912345678";
@@ -639,6 +993,28 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     ]);
   });
 
+  it("rejects the real activation-link shape, which uses a URL fragment rather than a query string", () => {
+    // apps/api/.../driver-onboarding-transport.ts puts the token after `#`,
+    // not `?`/`&`, specifically to keep it out of ordinary link scanners.
+    const bundle = buildValidBundle();
+    const syntheticToken = "A".repeat(43);
+    (bundle.shared_dev_deploy as any).run_url =
+      `https://api.smarttransport.tw/driver-activate#token=${syntheticToken}`;
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      "SENSITIVE_CONTENT_REJECTED:ACTIVATION_LINK",
+    ]);
+    expect(result.report).toBeNull();
+    for (const failure of result.failures) {
+      expect(failure).not.toContain(syntheticToken);
+    }
+  });
+
   it("rejects a bare six-digit registration code even when JSON-structurally valid", () => {
     const bundle = buildValidBundle();
     (bundle.cases[0] as any).invitation_ref = "123456";
@@ -651,6 +1027,25 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     expect(result.failures).toEqual([
       "SENSITIVE_CONTENT_REJECTED:SIX_DIGIT_CODE",
     ]);
+  });
+
+  it("rejects a six-digit code disguised with a prefix, without echoing it back", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).case_id = "code-000000";
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      "SENSITIVE_CONTENT_REJECTED:SIX_DIGIT_CODE",
+    ]);
+    expect(result.report).toBeNull();
+    for (const failure of result.failures) {
+      expect(failure).not.toContain("code-000000");
+      expect(failure).not.toContain("000000");
+    }
   });
 
   it("rejects a bare 43-character activation-token-shaped value", () => {
@@ -767,5 +1162,83 @@ describe("DRV-ONB-012-DEV: CLI entry point", () => {
       expect(err.status).toBe(1);
     }
     expect(threw).toBe(true);
+  });
+
+  it("writes the aggregate report to a brand-new --output path", () => {
+    const evidencePath = writeEvidence(buildValidBundle());
+    const outputPath = path.join(tempDir, "report.json");
+    const output = execFileSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        "--evidence",
+        evidencePath,
+        "--expected-sha",
+        CANDIDATE_SHA,
+        "--output",
+        outputPath,
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(output).toContain(`Saved aggregate report to ${outputPath}`);
+    const saved = JSON.parse(fs.readFileSync(outputPath, "utf-8"));
+    expect(saved.ok).toBe(true);
+  });
+
+  it("refuses to overwrite an existing file via --output, even the evidence file itself", () => {
+    const evidencePath = writeEvidence(buildValidBundle());
+    const originalBytes = fs.readFileSync(evidencePath, "utf-8");
+    let threw = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--evidence",
+          evidencePath,
+          "--expected-sha",
+          CANDIDATE_SHA,
+          "--output",
+          evidencePath,
+        ],
+        { encoding: "utf-8" },
+      );
+    } catch (err: any) {
+      threw = true;
+      expect(err.status).toBe(1);
+      expect(err.stderr).toContain(
+        "--output refuses to overwrite an existing file",
+      );
+    }
+    expect(threw).toBe(true);
+    // The evidence file itself must be byte-for-byte untouched.
+    expect(fs.readFileSync(evidencePath, "utf-8")).toBe(originalBytes);
+  });
+
+  it("refuses to overwrite an unrelated pre-existing file via --output", () => {
+    const evidencePath = writeEvidence(buildValidBundle());
+    const outputPath = path.join(tempDir, "pre-existing.json");
+    fs.writeFileSync(outputPath, "not a report", "utf-8");
+    let threw = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--evidence",
+          evidencePath,
+          "--expected-sha",
+          CANDIDATE_SHA,
+          "--output",
+          outputPath,
+        ],
+        { encoding: "utf-8" },
+      );
+    } catch (err: any) {
+      threw = true;
+      expect(err.status).toBe(1);
+    }
+    expect(threw).toBe(true);
+    expect(fs.readFileSync(outputPath, "utf-8")).toBe("not a report");
   });
 });
