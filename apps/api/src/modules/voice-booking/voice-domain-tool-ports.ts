@@ -2266,20 +2266,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
       let request;
       try {
-        request = await repo.appendApplicationEvent({
-          eventRef: this.deterministicRef(
-            "rebook",
-            sid,
-            "prepare_booking_change",
-            corr,
-          ),
-          voiceSessionId: sid,
-          taskRef: replacementTask,
-          eventType: rebookEvent,
-          resourceVersion: String(order.aggregateVersion),
-          publicProjection: projection,
-          occurredAt: new Date().toISOString(),
-          verifyUnderSessionLock: async (tx) => {
+        request = await repo.appendApplicationEvent(
+          {
+            eventRef: this.deterministicRef(
+              "rebook",
+              sid,
+              "prepare_booking_change",
+              corr,
+            ),
+            voiceSessionId: sid,
+            taskRef: replacementTask,
+            eventType: rebookEvent,
+            resourceVersion: String(order.aggregateVersion),
+            publicProjection: projection,
+            occurredAt: new Date().toISOString(),
+          },
+          undefined,
+          async (tx) => {
             const current = await repo.findSessionById(sid, tx);
             const liveScope = await repo.findResourceScopeById(
               scope.scopeId,
@@ -2345,7 +2348,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 "原單已變更或要求已過期，請重新查詢。",
               );
           },
-        });
+        );
       } catch (err) {
         if (!(err instanceof ApiRequestError)) throw err;
         return this.rejected(
