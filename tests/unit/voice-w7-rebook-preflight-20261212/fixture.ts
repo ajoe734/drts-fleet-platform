@@ -591,6 +591,7 @@ export function fixture({ withMatrix = true } = {}) {
     locked,
     scope,
     setActive,
+    products,
     offerReservation,
     pickup,
     dropoff,

@@ -2051,6 +2051,9 @@ describe("Codex review of 10829b270", () => {
 // projection. No grant, scope, contact, product or order ID is added to it.
 async function dispatchedVoiceTaxi(assigned = true) {
   const h = fixture();
+  Object.assign(h.vehicleEligibility, {
+    regulatoryRegistryService: { getVehicleLicenseType: (id: string) => id },
+  });
   h.access.active = false;
   h.offerReservation();
   h.updateMatrix((row) => {
@@ -2266,6 +2269,326 @@ describe("10829b270 same-call source", () => {
           .proposal_ref,
       ).toBeUndefined();
       expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
+    },
+  );
+});
+
+function gatewayChange(h: Harness, changes: object, task?: unknown) {
+  const {
+    voiceSessionId,
+    resourceScopeId,
+    routeProfileVersion,
+    leaseEpoch,
+    sessionVersion,
+    inputEpoch,
+  } = h.session;
+  return gateway(h).executeToolCall({
+    toolCall: {
+      name: "prepare_booking_change",
+      args: { booking_ref: h.order.orderId, task_ref: task, changes },
+    },
+    trustedContext: {
+      voiceSessionId,
+      resourceScopeId,
+      routeProfileVersion,
+      leaseEpoch,
+      sessionVersion,
+      inputEpoch,
+      controlOwner: "ai",
+      providerConnectionGeneration: 4,
+      providerResponseId: "response_change",
+      providerCallId: "call_change",
+      executionRef: task ? "edit_replacement" : "edit_order",
+      sourceUtteranceRefs: ["utt_call-session_1"],
+      lastProcessedInputSequence: 12,
+    },
+  });
+}
+
+async function armedTaxiReplacement(drift?: string, lock?: number) {
+  const { h, bundle, timing, preview, insertVoiceOrder } =
+    await dispatchedVoiceTaxi();
+  const policy = (active: boolean, effectiveUntil: string | null = null) =>
+    h.products.upsertRuntimeProfilePolicy({
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      active,
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveUntil,
+    });
+  if (drift === "window")
+    timing.pickup_at = new Date(Date.now() + 301000).toISOString();
+  if (drift === "expiry")
+    policy(true, new Date(Date.now() + 1000).toISOString());
+  const invalidate = () => {
+    if (drift === "disable") policy(false);
+    else vi.advanceTimersByTime(2000);
+  };
+  let loads = 0;
+  let answering = false;
+  const writer = cancellationWriter(
+    h,
+    async () => {
+      if (answering && ++loads === lock) invalidate();
+    },
+    {
+      assignment: bundle.assignment,
+      task: bundle.task,
+      dispatchJobs: [bundle.dispatchJob],
+    },
+  );
+  const change = await gatewayChange(h, { timing, luggage_count: 3 });
+  const task = change.data.task_ref;
+  expect(change.data.requires_rebooking).toBe(true);
+  const replacement = await preview(task);
+  expect(replacement.outcome).toBe("ok");
+  const cancellation = await h.cancellation(task, h.order.orderId);
+  expect(cancellation.outcome).toBe("ok");
+  const oldRef = String(cancellation.data.proposal_ref);
+  const newRef = String(replacement.data.proposal_ref);
+  await h.arm(oldRef, ["utt_call-session_2"]);
+  answering = true;
+  return {
+    h,
+    task,
+    oldRef,
+    newRef,
+    writer,
+    insertVoiceOrder,
+    invalidate,
+    cancelOp: cancellation.data.operation_ref,
+    createOp: replacement.data.operation_ref,
+    cancel: () => gatewayConfirm(h, oldRef, ["utt_call-session_3"]),
+  };
+}
+
+describe("Codex review of 29162cf4c", () => {
+  describe.each(["window", "disable", "expiry"])("saleability %s", (drift) => {
+    it.each(["before", "lock", "last read", "after", "stable"])(
+      "checks at %s",
+      async (phase) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          const {
+            h,
+            writer,
+            cancel,
+            newRef,
+            insertVoiceOrder,
+            invalidate,
+            cancelOp,
+            createOp,
+          } = await armedTaxiReplacement(
+            drift,
+            phase === "lock" ? 1 : phase === "last read" ? 2 : undefined,
+          );
+          if (phase === "before") invalidate();
+          const first = await cancel();
+          const committed = phase === "after" || phase === "stable";
+          if (phase === "after") invalidate();
+          if (first.data.status === "cancelled") {
+            await h.arm(newRef, ["utt_call-session_3"]);
+            const second = await gatewayConfirm(h, newRef, [
+              "utt_call-session_4",
+            ]);
+            expect(second.data.receipt_status).toBe(
+              phase === "stable" ? "succeeded" : "failed",
+            );
+            if (phase !== "stable") {
+              expect(second.data).toMatchObject({
+                cancellation_operation_ref: cancelOp,
+                operation_ref: createOp,
+              });
+              expect(second.error_code).toBe(
+                drift === "window"
+                  ? "PICKUP_NOT_SERVICEABLE"
+                  : "CAPABILITY_UNAVAILABLE",
+              );
+            }
+          }
+          expect
+            .soft(writer.updateOrderWithCas)
+            .toHaveBeenCalledTimes(Number(committed));
+          expect
+            .soft(writer.releaseDispatchResourceReservations)
+            .toHaveBeenCalledTimes(Number(committed));
+          expect
+            .soft(h.order.status)
+            .toBe(committed ? "cancelled" : "assigned");
+          expect(insertVoiceOrder).toHaveBeenCalledTimes(
+            phase === "stable" ? 2 : 1,
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+  });
+
+  it.each([
+    "timing and bags",
+    "bags only",
+    "fits two",
+    "fits three",
+    "unassigned",
+    "timing only",
+    "reduced",
+    "reassigned",
+    "version",
+    "unknown vehicle",
+    "during lock",
+  ])("actual dispatched vehicle %s", async (mode) => {
+    const { h, bundle, timing } = await dispatchedVoiceTaxi(
+      mode !== "unassigned",
+    );
+    const fits = [
+      "fits two",
+      "fits three",
+      "unassigned",
+      "timing only",
+    ].includes(mode);
+    const late = ["reduced", "reassigned", "version", "during lock"].includes(
+      mode,
+    );
+    const capacity = (count: number) =>
+      h.updateMatrix((row) => {
+        if (row.licenseType === "multi_purpose_taxi")
+          row.supportedProducts = ["taxi_realtime", "taxi_reservation"];
+        if (row.licenseType === "taxi") row.luggageCapacity = count;
+      });
+    capacity(mode === "fits three" || late ? 3 : 2);
+    if (mode === "unknown vehicle")
+      Object.assign(h.vehicleEligibility, {
+        regulatoryRegistryService: { getVehicleLicenseType: () => null },
+      });
+    const assigned = {
+      assignment: bundle.assignment,
+      task: bundle.task,
+      dispatchJobs: [bundle.dispatchJob],
+      assignmentVersion: 1,
+    };
+    let answering = false;
+    const writer = cancellationWriter(
+      h,
+      async () => {
+        if (answering && mode === "during lock") capacity(2);
+      },
+      mode === "unassigned" ? {} : assigned,
+    );
+    const { updateOrderWithCas } = attachOrderWriter(h);
+    const luggage = mode === "fits two" ? 2 : mode === "timing only" ? 1 : 3;
+    const edit = await gatewayChange(h, {
+      ...(mode === "bags only" ? {} : { timing }),
+      ...(mode === "timing only" ? {} : { luggage_count: luggage }),
+    });
+    if (fits || late) expect(edit.data.effect).toBe("change_booking");
+    if (edit.data.proposal_ref) {
+      const ref = String(edit.data.proposal_ref);
+      await h.arm(ref, ["utt_call-session_2"]);
+      if (mode === "reduced") capacity(2);
+      if (mode === "reassigned") assigned.assignmentVersion++;
+      if (mode === "version")
+        h.updateMatrix((row) => {
+          if (row.licenseType === "taxi") row.seatCount++;
+        });
+      answering = true;
+      const result = await gatewayConfirm(h, ref, ["utt_call-session_3"]);
+      expect.soft(result.data.receipt_status === "succeeded").toBe(fits);
+    }
+    if (!fits && !late) expect.soft(edit.data.proposal_ref).toBeUndefined();
+    for (const [, written] of updateOrderWithCas.mock.calls) {
+      if (written.status === "assigned") {
+        const service: OwnedMobilityService = Object.assign(
+          Object.create(OwnedMobilityService.prototype),
+          { vehicleEligibilityService: h.vehicleEligibility },
+        );
+        expect
+          .soft(
+            bookingRequirementFailures(
+              written.bookingRequirements!,
+              h.vehicleEligibility.resolveRuntimeVehicleCapability(
+                bundle.assignment.vehicleId,
+              ),
+            ),
+          )
+          .toEqual([]);
+        expect
+          .soft(
+            service["bookingRequirementCandidateAllowed"](
+              written,
+              bundle.assignment.vehicleId,
+            ),
+          )
+          .toBe(true);
+      }
+      expect(written.luggageCount).toBe(luggage);
+    }
+    expect.soft(updateOrderWithCas).toHaveBeenCalledTimes(Number(fits));
+    expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
+    expect(writer.releaseDispatchResourceReservations).not.toHaveBeenCalled();
+  });
+
+  it.each(["before", "at append", "after", "at append without task"])(
+    "orders correction %s against cancellation",
+    async (phase) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const { h, task, cancel, cancelOp, createOp, newRef, writer } =
+          await armedTaxiReplacement();
+        const correction = () =>
+          gatewayChange(
+            h,
+            { luggage_count: 4 },
+            phase.endsWith("without task") ? undefined : task,
+          );
+        const commit = async () =>
+          expect((await cancel()).data.status).toBe("cancelled");
+        if (phase === "before") {
+          expect((await correction()).outcome).toBe("ok");
+          expect((await cancel()).outcome).toBe("rejected");
+          expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
+          return;
+        }
+        if (phase === "after") await commit();
+        else {
+          const append = h.repo.appendApplicationEvent.bind(h.repo);
+          vi.spyOn(h.repo, "appendApplicationEvent").mockImplementation(
+            async (...args) => {
+              if (args[0].eventType === "booking_replacement_requested")
+                await commit();
+              return append(...args);
+            },
+          );
+        }
+        expect.soft((await correction()).outcome).toBe("rejected");
+        expect
+          .soft(
+            h.events.filter(
+              (e) => e.eventType === "booking_replacement_requested",
+            ),
+          )
+          .toHaveLength(1);
+        expect
+          .soft((await h.present(newRef, ["utt_call-session_3"])).outcome)
+          .toBe("ok");
+        vi.advanceTimersByTime(121000);
+        const data = {
+          operation_ref: createOp,
+          cancellation_operation_ref: cancelOp,
+          submitted: false,
+          receipt_status: "rejected",
+        };
+        expect.soft((await h.present(newRef)).data).toMatchObject(data);
+        expect
+          .soft(
+            (await h.run("get_operation_status", { operation_ref: createOp }))
+              .data,
+          )
+          .toMatchObject({ ...data, status: "rejected" });
+        expect(writer.updateOrderWithCas).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
 });
