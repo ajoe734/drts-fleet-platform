@@ -160,22 +160,37 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
           },
         ];
       } else if (sql.includes("INSERT INTO voice.intent")) {
-        const existing = intents.find((item) => item.operation_ref === args[2]);
+        const [
+          voiceSessionId,
+          action,
+          taskRef,
+          operationRef,
+          effect,
+          targetResourceType,
+          targetResourceRef,
+          status,
+        ] = args;
+        const existing = intents.find(
+          (item) =>
+            operationRef != null &&
+            item.voice_session_id === voiceSessionId &&
+            item.operation_ref === operationRef,
+        );
         if (existing) {
           rows = [existing];
         } else {
           const row = {
             intent_id: `intent-${intents.length + 1}`,
-            voice_session_id: args[0],
-            task_ref: args[1] ?? `task-${intents.length + 1}`,
-            operation_ref: args[2] ?? `op-${intents.length + 1}`,
-            action: args[3] ?? "create_owned_order",
-            effect: args[4] ?? "create_booking",
-            target_resource_type: args[5] ?? null,
-            target_resource_ref: args[6] ?? null,
+            voice_session_id: voiceSessionId,
+            action,
+            task_ref: taskRef,
+            operation_ref: operationRef,
+            effect,
+            target_resource_type: targetResourceType,
+            target_resource_ref: targetResourceRef,
             current_draft_version: 0,
             bound_order_id: null,
-            status: "collecting",
+            status,
             created_at: NOW,
             updated_at: NOW,
           };
