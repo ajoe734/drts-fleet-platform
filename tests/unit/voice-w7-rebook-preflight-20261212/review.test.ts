@@ -12,6 +12,7 @@ import {
   resolveOrderOwnershipRoleForPhone,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { VehicleEligibilityRepository } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
 import { bookingRequirementFailures } from "../../../apps/api/src/modules/vehicle-eligibility/booking-requirements";
 import { fixture } from "./fixture";
@@ -1278,6 +1279,100 @@ describe("Codex review of 1a34d986c", () => {
       expect(result.data.receipt_status).toBe("succeeded");
     },
   );
+
+  it.each(["name", "phone"] as const)(
+    "does not cancel for an identified passenger with a different confirmed %s",
+    async (field) => {
+      const h = fixture();
+      Object.assign(h.order.passenger, {
+        passengerId: "passenger-p",
+        roles: ["passenger"],
+      });
+      h.order.bookingRequirements!.passengerContact[field] =
+        field === "name" ? "另一人" : "0988888888";
+      const change = await h.change({ timing: { mode: "on_demand" } });
+      expect((await h.preview(change.data.task_ref)).outcome).toBe(
+        "unavailable",
+      );
+      expect(
+        (await h.cancellation(change.data.task_ref)).data.proposal_ref,
+      ).toBeUndefined();
+      expect(h.cancel).not.toHaveBeenCalled();
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["different ID", "mutated role"])(
+    "rejects a returned passenger with a %s and keeps independent receipts",
+    async (mismatch) => {
+      const h = fixture();
+      Object.assign(h.order.passenger, {
+        passengerId: "passenger-p",
+        roles: ["passenger"],
+      });
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+      h.create.mockImplementationOnce(async (order) => {
+        if (mismatch === "different ID")
+          return {
+            ...order,
+            passenger: { ...order.passenger, passengerId: "another" },
+          };
+        order.passenger.roles = ["employee"];
+        return order;
+      });
+      await h.arm(newRef);
+      const result = await gatewayConfirm(h, newRef, ["utt_call-session_3"]);
+      expect(result.error_code).toBe("ORDER_VERSION_CHANGED");
+      const cancellation = h.proposals.get(oldRef)!.operationRef;
+      const creation = h.proposals.get(newRef)!.operationRef;
+      expect(result.data).toMatchObject({
+        cancellation_operation_ref: cancellation,
+        operation_ref: creation,
+        receipt_status: "failed",
+      });
+      const receipt = (ref: string) =>
+        h.repo.findOperationReceiptByExecutionRef(
+          h.session.voiceSessionId,
+          ref,
+        );
+      expect(await receipt(cancellation)).toMatchObject({ state: "succeeded" });
+      expect(await receipt(creation)).toMatchObject({ state: "failed" });
+      expect(h.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps ordinary creation contact-only even if a matching profile has an ID", async () => {
+    const h = fixture();
+    const { insertVoiceOrder } = attachOrderWriter(h);
+    const preview = await h.preview(undefined);
+    expect(preview.data.effect).toBe("create_booking");
+    const ref = String(preview.data.proposal_ref);
+    await h.arm(ref);
+    expect((await gatewayConfirm(h, ref, ["utt_call-session_2"])).outcome).toBe(
+      "ok",
+    );
+    const inserted = insertVoiceOrder.mock.calls[0]![1];
+    const contact = { name: "Voice Caller", phone: h.caller.phone };
+    expect(inserted.passenger).toEqual(contact);
+    expect(
+      applyVoiceBookingQualification(
+        {
+          ...inserted,
+          passenger: {
+            ...contact,
+            passengerId: "unverified",
+            roles: ["passenger"],
+          },
+        },
+        {
+          bookingRequirements: inserted.bookingRequirements!,
+          bookingQualification: inserted.bookingQualification!,
+        },
+      ).passenger,
+    ).toEqual(contact);
+  });
 });
 
 async function persistedMatrix(h: Harness, bothRegistered: boolean) {

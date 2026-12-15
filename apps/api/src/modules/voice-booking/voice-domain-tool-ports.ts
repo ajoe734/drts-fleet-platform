@@ -58,6 +58,7 @@ import {
   type ResolveLocationToolInput,
 } from "../geo/voice-location.service";
 import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import { verifiedRebookPassengerHash } from "../owned-mobility/voice-booking-qualification";
 import {
   DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
   OwnedMobilityRepository,
@@ -3352,6 +3353,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ...(roles?.length ? { roles: [...roles] } : {}),
         };
       }
+      // Capture the authorized profile before handing the mutable order to
+      // the writer. The returned order must match this same snapshot.
+      const originalPassengerHash = originalPassenger
+        ? computePayloadHash(originalPassenger)
+        : undefined;
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
       const [pickupRef, dropoffRef] = proposal.locationEvidenceRefs;
@@ -3508,6 +3514,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         pickup: qualification.pickup.address,
         dropoff: qualification.dropoff.address,
         passenger: originalPassenger ?? requirements.passengerContact,
+        ...(originalPassengerHash
+          ? { [verifiedRebookPassengerHash]: originalPassengerHash }
+          : {}),
         luggageCount: requirements.luggageCount,
         notes:
           typeof payload.passengerInstructions === "string"
@@ -3568,8 +3577,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           created.voiceIntentId !== proposal.intentId ||
           created.callId !== callId ||
           created.serviceProductCode !== rebook.product ||
-          computePayloadHash(created.passenger) !==
-            computePayloadHash(originalPassenger))
+          computePayloadHash(created.passenger) !== originalPassengerHash)
       ) {
         return {
           ok: false,
