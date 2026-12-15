@@ -52,6 +52,7 @@ const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
 const inScope = (event, plan, generation = plan.generation) =>
   event?.callIdHash === plan.callIdHash &&
+  event.sessionIdHash === plan.sessionIdHash &&
   event.generation === generation &&
   nat(event.atMs);
 
@@ -67,6 +68,7 @@ export function scheduleFaults(plan, events, nowMs) {
   const {
     seed,
     callIdHash,
+    sessionIdHash,
     generation,
     operationRef,
     faults,
@@ -77,6 +79,7 @@ export function scheduleFaults(plan, events, nowMs) {
   if (
     !id(seed) ||
     !id(callIdHash) ||
+    !id(sessionIdHash) ||
     !id(operationRef) ||
     !nat(generation) ||
     !nat(nowMs) ||
@@ -146,6 +149,7 @@ export function scheduleFaults(plan, events, nowMs) {
         on,
         occurrence,
         callIdHash,
+        sessionIdHash,
         generation,
         operationRef,
         handoff: handoff && { ...handoff },
@@ -173,4 +177,311 @@ export function scheduleFaults(plan, events, nowMs) {
         a.priority - b.priority ||
         FAULT_KINDS.indexOf(a.kind) - FAULT_KINDS.indexOf(b.kind),
     );
+}
+
+// Mandatory counters from evidence v2. Missing counters are not zeros.
+const resources = [
+  "openChannels",
+  "openBridges",
+  "openExternalMedia",
+  "openProviderSessions",
+  "orphanedFixtures",
+  "orphanedOffers",
+  "orphanedRecordings",
+];
+
+function checkCleanup(trigger, observed, nowMs) {
+  const { cleanup, recovery, fault } = observed;
+  if (!cleanup)
+    return nowMs >= trigger.cleanupDeadlineMs ? "timeout" : "missing";
+  if (
+    cleanup.callIdHash !== trigger.callIdHash ||
+    !nat(cleanup.atMs) ||
+    cleanup.atMs > nowMs ||
+    cleanup.atMs <
+      Math.max(
+        trigger.triggeredAtMs ?? trigger.startedAtMs,
+        fault?.atMs ?? 0,
+        recovery?.atMs ?? 0,
+      )
+  )
+    return "invalid";
+  if (cleanup.atMs >= trigger.cleanupDeadlineMs) return "timeout";
+  if (!resources.every((key) => nat(cleanup[key]))) return "incomplete";
+  return resources.every((key) => cleanup[key] === 0) ? "clean" : "leaked";
+}
+
+// createdBooking has already verified command, confirmation and order cardinality
+// in the database. Bind those reads to the independent authorized query result.
+function sameReceipt(trigger, before, recovery) {
+  const after = recovery.booking;
+  const commands = recovery.commands;
+  if (
+    !Array.isArray(commands) ||
+    commands.length !== 1 ||
+    recovery.durableCommitCount !== 1 ||
+    recovery.unexpectedWrites !== 0
+  )
+    return false;
+  const [command] = commands;
+  return (
+    command?.status === "succeeded" &&
+    command.callIdHash === trigger.callIdHash &&
+    command.action === "create_owned_order" &&
+    command.action === before.action &&
+    id(command.commandId) &&
+    command.commandId === before.receiptId &&
+    id(command.intentId) &&
+    command.intentId === before.intentId &&
+    id(command.orderId) &&
+    command.orderId === before.orderId &&
+    positive(command.resultVersion) &&
+    command.resultVersion === before.receiptVersion &&
+    before.operationRef === trigger.operationRef &&
+    id(before.dispatchWorkId) &&
+    id(before.qualificationSha256) &&
+    id(before.requirementsSha256) &&
+    before.hangup === null &&
+    id(before.callState) &&
+    before.callState !== "closed" &&
+    positive(before.orderVersion) &&
+    before.orderVersion >= before.receiptVersion &&
+    positive(after?.orderVersion) &&
+    after.orderVersion >= before.orderVersion &&
+    [
+      "action",
+      "intentId",
+      "operationRef",
+      "confirmationId",
+      "proposalVersion",
+      "receiptId",
+      "receiptVersion",
+      "orderId",
+      "dispatchWorkId",
+      "qualificationSha256",
+      "requirementsSha256",
+    ].every((key) => before[key] === after[key])
+  );
+}
+
+function verifiedReplay(trigger, observed, readback) {
+  const { before, fault, closed, recovery } = observed;
+  if (trigger.kind !== "hangup")
+    return (
+      closed == null &&
+      recovery.booking.hangup === null &&
+      id(recovery.booking.callState) &&
+      recovery.booking.callState !== "closed"
+    );
+
+  if (
+    !inScope(closed, trigger) ||
+    closed.atMs < fault.atMs ||
+    closed.atMs > recovery.atMs ||
+    !id(closed.booking?.hangup?.eventId) ||
+    !id(closed.booking.hangup.workId) ||
+    !id(closed.booking.hangup.workPayloadSha256) ||
+    typeof readback?.assertHangupReplay !== "function"
+  )
+    return false;
+
+  // Let the API-DB assertion handle finalization between snapshots. Comparing
+  // whole snapshots here would reject a legitimate first recording binding.
+  try {
+    return (
+      readback.assertHangupReplay(
+        before.booking,
+        closed.booking,
+        recovery.booking,
+      ) === undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
+function acknowledged(expected, actual) {
+  if (expected === null) return actual === null;
+  return (
+    actual?.handoffId === expected.handoffId &&
+    actual.queueStatus === "connected" &&
+    actual.publicStatus === "connected" &&
+    actual.owner === "human" &&
+    actual.lease === expected.lease &&
+    positive(actual.reboundLease) &&
+    actual.reboundLease + 1 === actual.lease &&
+    actual.mediaAckVersion === expected.mediaAckVersion &&
+    id(actual.mediaAckAt) &&
+    Number.isFinite(Date.parse(actual.mediaAckAt)) &&
+    positive(actual.sessionVersion) &&
+    positive(actual.callerToAgentPackets) &&
+    positive(actual.agentToCallerPackets)
+  );
+}
+
+function observedFault(kind, fault) {
+  switch (kind) {
+    case "rtp_loss":
+      return positive(fault.lostPacketCount);
+    case "rtp_jitter":
+      return Number.isFinite(fault.jitterMs) && fault.jitterMs > 0;
+    case "rtp_reorder":
+      return positive(fault.reorderedPacketCount);
+    case "barge_in":
+      return fault.assistantPlaying === true && fault.outputCleared === true;
+    case "worker_restart":
+      return id(fault.workerIdHash);
+    default:
+      return true;
+  }
+}
+
+function observedRecovery(trigger, fault, recovery, booking) {
+  if (recovery.type === "audio_resumed")
+    return (
+      positive(recovery.receivedFrameCount) &&
+      recovery.echoAssessment === "checked_non_echo"
+    );
+  switch (trigger.kind) {
+    case "provider_disconnect": {
+      const { snapshot, staleConfirmation } = recovery;
+      return (
+        snapshot?.sessionIdHash === trigger.sessionIdHash &&
+        snapshot.generation === recovery.generation &&
+        snapshot.operationRef === trigger.operationRef &&
+        snapshot.receiptId === booking.receiptId &&
+        snapshot.orderId === booking.orderId &&
+        inScope(staleConfirmation, trigger) &&
+        staleConfirmation.atMs > fault.atMs &&
+        staleConfirmation.atMs <= recovery.atMs &&
+        staleConfirmation.outcome === "rejected" &&
+        staleConfirmation.reason === "stale_generation"
+      );
+    }
+    case "worker_restart":
+      return (
+        id(recovery.workerIdHash) &&
+        recovery.workerIdHash !== fault.workerIdHash
+      );
+    case "api_timeout":
+      return (
+        recovery.lookup === "get_operation_status" &&
+        recovery.operationRef === trigger.operationRef
+      );
+    default:
+      return true;
+  }
+}
+
+// Pass the existing api-db/readback.ts module as the last argument. No I/O or
+// timer runs here. A scheduled trigger alone never proves injection or recovery.
+export function assessRecovery(trigger, observed, nowMs, readback) {
+  if (!nat(nowMs) || !FAULT_KINDS.includes(trigger?.kind))
+    throw new TypeError("invalid_assessment");
+  const { confirmation, before, fault, recovery } = observed ?? {};
+  const [, effect, target, category] = rules[trigger.kind];
+  const cleanup = checkCleanup(trigger, observed ?? {}, nowMs);
+  let lastSuccessfulStage = null;
+  let recoveryMs = null;
+  const fail = (firstFailedStage, reason, failureCategory = category) => ({
+    ok: false,
+    lastSuccessfulStage,
+    firstFailedStage,
+    failureCategory,
+    reason,
+    recoveryMs,
+    cleanup,
+  });
+
+  if (
+    trigger.status !== "triggered" ||
+    !id(trigger.triggerId) ||
+    !nat(trigger.triggeredAtMs) ||
+    trigger.triggeredAtMs > nowMs ||
+    trigger.triggeredAtMs < trigger.startedAtMs ||
+    trigger.triggeredAtMs >= trigger.triggerDeadlineMs
+  )
+    return fail(
+      "trigger",
+      nowMs >= trigger.triggerDeadlineMs
+        ? "trigger_timeout"
+        : "missing_trigger",
+    );
+  lastSuccessfulStage = "trigger";
+
+  if (
+    !inScope(before, trigger) ||
+    before.atMs > trigger.triggeredAtMs ||
+    !before.booking
+  )
+    return fail("baseline", "missing_booking", "TRANSACTION_RECEIPT");
+  lastSuccessfulStage = "baseline";
+  if (
+    !inScope(confirmation, trigger) ||
+    confirmation.decision !== "confirm" ||
+    !id(confirmation.confirmationId) ||
+    confirmation.confirmationId !== before.booking.confirmationId ||
+    !positive(confirmation.proposalVersion) ||
+    confirmation.proposalVersion !== before.booking.proposalVersion ||
+    !nat(confirmation.playbackGeneration) ||
+    confirmation.playbackGeneration !== before.playbackGeneration ||
+    confirmation.atMs > before.atMs ||
+    !nat(confirmation.expiresMs) ||
+    confirmation.atMs >= confirmation.expiresMs
+  )
+    return fail("confirmation", "invalid_confirmation", "CONFIRMATION");
+  lastSuccessfulStage = "confirmation";
+
+  const expired = nowMs >= trigger.recoveryDeadlineMs;
+  if (!fault) return fail("fault", expired ? "fault_timeout" : "missing_fault");
+  if (
+    !inScope(fault, trigger) ||
+    fault.type !== effect ||
+    fault.triggerId !== trigger.triggerId ||
+    fault.atMs < trigger.triggeredAtMs ||
+    fault.atMs > nowMs ||
+    !observedFault(trigger.kind, fault)
+  )
+    return fail("fault", "invalid_fault");
+  if (fault.atMs >= trigger.recoveryDeadlineMs)
+    return fail("fault", "fault_timeout");
+  lastSuccessfulStage = "fault";
+
+  const generation =
+    trigger.generation + (trigger.kind === "provider_disconnect" ? 1 : 0);
+  if (!recovery)
+    return fail("recovery", expired ? "recovery_timeout" : "missing_recovery");
+  if (
+    !inScope(recovery, trigger, generation) ||
+    recovery.type !== target ||
+    recovery.atMs <= fault.atMs ||
+    recovery.atMs > nowMs
+  )
+    return fail("recovery", "invalid_recovery");
+  recoveryMs = recovery.atMs - trigger.triggeredAtMs;
+  if (recovery.atMs >= trigger.recoveryDeadlineMs)
+    return fail("recovery", "recovery_timeout");
+  if (!observedRecovery(trigger, fault, recovery, before.booking))
+    return fail("recovery", "missing_recovery_proof");
+  lastSuccessfulStage = "recovery";
+
+  if (!sameReceipt(trigger, before.booking, recovery))
+    return fail("receipt", "receipt_mismatch", "TRANSACTION_RECEIPT");
+  if (!verifiedReplay(trigger, observed, readback))
+    return fail("receipt", "replay_mismatch", "TRANSACTION_RECEIPT");
+  lastSuccessfulStage = "receipt";
+  if (!acknowledged(trigger.handoff, recovery.handoff))
+    return fail("handoff", "unverified_connection", "HANDOFF");
+  if (trigger.handoff) lastSuccessfulStage = "handoff";
+  if (cleanup !== "clean")
+    return fail("cleanup", "cleanup_" + cleanup, "WORKER_SESSION");
+  return {
+    ok: true,
+    lastSuccessfulStage: "cleanup",
+    firstFailedStage: null,
+    failureCategory: null,
+    reason: null,
+    recoveryMs,
+    cleanup,
+  };
 }

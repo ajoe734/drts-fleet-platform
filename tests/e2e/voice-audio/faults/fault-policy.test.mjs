@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { FAULT_KINDS, scheduleFaults } from "./fault-policy.mjs";
+import {
+  assessRecovery,
+  FAULT_KINDS,
+  scheduleFaults,
+} from "./fault-policy.mjs";
 
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
@@ -26,7 +30,7 @@ const readback = createRequire(import.meta.url)("../api-db/readback.ts");
 alias.deregister();
 
 const callIdHash = "a".repeat(64);
-const scope = { callIdHash, generation: 3 };
+const scope = { callIdHash, sessionIdHash: "b".repeat(64), generation: 3 };
 const plan = {
   ...scope,
   seed: "r09",
@@ -94,10 +98,11 @@ function observations() {
       confirmationId: "confirmation",
       proposalVersion: 2,
       decision: "confirm",
+      playbackGeneration: 7,
       atMs: 13,
       expiresMs: 19,
     },
-    before: { ...scope, atMs: 19, booking },
+    before: { ...scope, atMs: 20, playbackGeneration: 7, booking },
     fault: { ...scope, atMs: 21, triggerId: "accepted", type: "sip_bye" },
     closed: { ...scope, atMs: 23, booking: closed },
     recovery: {
