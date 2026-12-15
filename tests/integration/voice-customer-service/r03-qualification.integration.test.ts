@@ -15,6 +15,7 @@ import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   lockRebookProducts,
+  lockTaxiLicense,
   readCapacity,
 } from "../../../apps/api/src/modules/voice-booking/voice-rebook-capacity";
 import { recordRebookFailure } from "../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation";
@@ -63,11 +64,12 @@ const migration = (name: string) =>
 // task needs the real `voice.location_task.pickup_plan`/`operational_status`
 // columns V0147 creates the table with).
 const MIGRATIONS = [
+  "V0012__phase1_remaining_runtime_snapshots.sql",
   "V0014__feature_flags.sql",
   "V0025__vehicle_eligibility_matrix.sql",
   "V0027__service_product_and_vehicle_eligibility_extensions.sql",
-  "V0057__runtime_profile_service_product_policy.sql",
   "V0031__feature_flags_tenant_override_constraint_fix.sql",
+  "V0057__runtime_profile_service_product_policy.sql",
   "V0086__voice_persistence_domain_schema.sql",
   "V0087__dispatch_resource_reservations.sql",
   "V0088__voice_runtime_identity_linkage.sql",
@@ -89,6 +91,7 @@ async function applyBaseSchemasAndMigrations(
   targetPool: InstanceType<typeof Pool>,
 ) {
   await targetPool.query(`CREATE SCHEMA ops; CREATE SCHEMA crm; CREATE SCHEMA admin;
+    CREATE SCHEMA reg; CREATE SCHEMA billing;
     CREATE FUNCTION admin.touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS
     $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;`);
   await targetPool.query(migration("V0011__phase1_runtime_snapshots.sql"));
@@ -703,6 +706,28 @@ describe.skipIf(!connectionString)(
       } finally {
         await vehicleMatrix.replaceAll(original);
       }
+    });
+
+    it("keeps the assigned taxi registration stable until commit", async () => {
+      const vehicleId = randomUUID();
+      await pool.query(
+        `INSERT INTO reg.phase1_registry_vehicles
+          (vehicle_id, plate_no, operating_area, dispatchable_flag, insurance_status, updated_at, record)
+         VALUES ($1, $1, 'test', true, 'valid', now(), $2::jsonb)`,
+        [vehicleId, JSON.stringify({ vehicleId, licenseType: "taxi" })],
+      );
+      const writer = () =>
+        repository.withTransaction(async (tx) => {
+          await tx.query(
+            "SELECT vehicle_id FROM reg.phase1_registry_vehicles WHERE vehicle_id=$1 FOR UPDATE NOWAIT",
+            [vehicleId],
+          );
+        });
+      await repository.withTransaction(async (tx) => {
+        expect(await lockTaxiLicense(tx, vehicleId)).toBe("taxi");
+        await expect(writer()).rejects.toMatchObject({ code: "55P03" });
+      });
+      await writer();
     });
 
     it.each([

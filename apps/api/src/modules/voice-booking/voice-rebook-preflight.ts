@@ -13,6 +13,7 @@ import {
   capacityForLicense,
   hasBookingCapacity,
   lockRebookProducts,
+  lockTaxiLicense,
   type CapacityRequest,
   readCapacity,
   type CapacitySources,
@@ -117,19 +118,42 @@ export async function assessChange(
       ? { kind: "edit" }
       : { kind: "replace" };
   }
-  const decision = await repo
+  return repo
     .withTransaction(async (tx) => {
       const state = await lockAssignedChange(order, code, sources, tx);
-      return state && assignedChangeHash(order, state, next);
+      if (state) {
+        const dispatchHash = assignedChangeHash(order, state, next);
+        if (dispatchHash) return { kind: "edit" as const, dispatchHash };
+        if (
+          changingNeeds &&
+          replacementDispatchHash(
+            order,
+            state.locked,
+            bookingRequirements,
+            state.capacity,
+          )
+        )
+          return { kind: "replace" as const };
+      }
+      return { kind: "handoff" as const };
     })
-    .catch(() => null);
-  if (decision) return { kind: "edit", dispatchHash: decision };
-  return { kind: changingNeeds ? "replace" : "handoff" };
+    .catch(() => ({ kind: "handoff" as const }));
 }
 
-type CancellationBundle = Awaited<
-  ReturnType<OwnedMobilityRepository["loadOrderCancellationForUpdate"]>
->;
+export async function lockDispatch(
+  orders: OwnedMobilityRepository,
+  tx: VoiceQueryExecutor,
+  orderId: string,
+) {
+  const bundle = await orders.loadOrderCancellationForUpdate(tx, orderId);
+  const vehicleId = bundle.assignment?.vehicleId;
+  const registeredLicense = vehicleId
+    ? await lockTaxiLicense(tx, vehicleId)
+    : null;
+  return { ...bundle, registeredLicense };
+}
+
+type CancellationBundle = Awaited<ReturnType<typeof lockDispatch>>;
 
 // An assignment, task and dispatch job must still identify the same
 // vehicle and trip. A class that happens to fit elsewhere is irrelevant.
@@ -152,6 +176,10 @@ function dispatchEvidence(
     original.serviceProductCode !== bookingQualification.serviceProductCode ||
     !assignment ||
     !task ||
+    !Number.isSafeInteger(assignmentVersion) ||
+    assignmentVersion < 1 ||
+    task.status !==
+      (original.status === "assigned" ? "pending_acceptance" : "accepted") ||
     assignment.status !==
       (original.status === "assigned" ? "assigned" : "accepted") ||
     assignment.orderId !== original.orderId ||
@@ -168,6 +196,10 @@ function dispatchEvidence(
         job.dispatchJobId === assignment.dispatchJobId &&
         job.orderId === original.orderId,
     ) ||
+    computePayloadHash(assignment.bookingQualification) !==
+      computePayloadHash(bookingQualification) ||
+    computePayloadHash(task.bookingQualification) !==
+      computePayloadHash(bookingQualification) ||
     computePayloadHash(assignment.bookingRequirements) !==
       computePayloadHash(bookingRequirements) ||
     computePayloadHash(task.bookingRequirements) !==
@@ -180,6 +212,7 @@ function dispatchEvidence(
   if (
     !vehicle ||
     vehicle.vehicleId !== assignment.vehicleId ||
+    vehicle.licenseType !== locked.registeredLicense ||
     bookingRequirementFailures(bookingRequirements, vehicle).length
   )
     return null;
@@ -235,7 +268,7 @@ export async function lockAssignedChange(
 ) {
   const { ownedMobilityRepository: orders, products } = sources;
   if (!orders || !products || !order.bookingQualification) return null;
-  const locked = await orders.loadOrderCancellationForUpdate(tx, order.orderId);
+  const locked = await lockDispatch(orders, tx, order.orderId);
   if (!locked?.assignment) return null;
   const capacity = await readCapacity(sources, tx);
   if (!capacity) return null;

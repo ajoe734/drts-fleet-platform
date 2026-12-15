@@ -23,6 +23,7 @@ import {
   assignedChangeHash,
   isDispatched,
   lockAssignedChange,
+  lockDispatch,
   replacementDispatchHash,
   isRebook,
   latestRequest,
@@ -1725,7 +1726,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const orders = this.domain.ownedMobilityRepository;
         if (!orders) return null;
         const lock = (client: VoiceQueryExecutor) =>
-          orders.loadOrderCancellationForUpdate(client, original.orderId);
+          lockDispatch(orders, client, original.orderId);
         locked = tx
           ? await lock(tx)
           : await this.booking.repository.withTransaction(lock);

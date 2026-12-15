@@ -19,6 +19,33 @@ export async function lockRebookProducts(tx: VoiceQueryExecutor) {
   );
 }
 
+// Match RegulatoryRegistryRepository.findDispatchSupplyContext. The
+// runtime registry is a projection. Lock its source row and, for records
+// without a license, the canonical class it inherits. Only ordinary taxi
+// classes are eligible for this voice workflow.
+export async function lockTaxiLicense(
+  tx: VoiceQueryExecutor,
+  vehicleId: string,
+) {
+  const { rows } = await tx.query<{ license_type: string | null }>(
+    `SELECT record->>'licenseType' AS license_type
+     FROM reg.phase1_registry_vehicles WHERE vehicle_id = $1 FOR SHARE`,
+    [vehicleId],
+  );
+  if (!rows[0]) return null;
+  if (rows[0].license_type !== null) return rows[0].license_type;
+  const canonical = await tx.query<{ license_class: string }>(
+    `SELECT license_class FROM reg.vehicles WHERE vehicle_id::text = $1 FOR SHARE`,
+    [vehicleId],
+  );
+  const code = canonical.rows[0]?.license_class;
+  return code === "multi_taxi"
+    ? "multi_purpose_taxi"
+    : code === "taxi"
+      ? code
+      : null;
+}
+
 export interface CapacitySources {
   products?: ServiceProductService;
   vehicleEligibility?: VehicleEligibilityService;
