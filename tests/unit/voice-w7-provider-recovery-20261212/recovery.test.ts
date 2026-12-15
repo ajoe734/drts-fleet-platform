@@ -2577,3 +2577,63 @@ it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
     expect(d.rows.size).toBe(2);
   },
 );
+
+it.each([
+  "proposal session",
+  "intent",
+  "target task",
+  "effect",
+  "consumed",
+  "rebook",
+  "invalid timing",
+  "receipt",
+  "scope",
+  "lease",
+  "read only",
+])("VA-R06 F omits draft inputs on conflicting %s", async (reason) => {
+  const { f, proposal, row, state, invoke } = await preparedDomain();
+  f.scopes.push(
+    reason === "read only"
+      ? ["order_read_bound"]
+      : ["session_execute", "order_read_bound"],
+  );
+  if (reason === "proposal session") proposal.voiceSessionId = "another";
+  if (reason === "intent") proposal.intentId = "another";
+  if (reason === "target task") proposal.taskRef = "another";
+  if (reason === "effect") proposal.effect = "cancel_booking";
+  if (reason === "consumed") proposal.status = "consumed";
+  if (reason === "rebook") proposal.payload.rebook = true;
+  if (reason === "invalid timing")
+    proposal.payload.timing = { mode: "on_demand", internal: "private" };
+  if (reason === "receipt") state.command = { status: "pending" };
+  if (reason === "scope") state.session.resourceScopeId = "another";
+  if (reason === "lease") state.session.leaseEpoch = 4;
+  const result = await invoke({
+    name: "get_operation_status",
+    args: { operation_ref: row.operationRef },
+  });
+  expect(result.outcome).toBe("ok");
+  expect(result.data.revalidation).toBeUndefined();
+  expect(JSON.stringify(result.data)).not.toContain("pickup");
+});
+
+it.each([
+  { name: "prepare_booking", args: booking("other") },
+  {
+    name: "prepare_booking",
+    args: { ...booking("next"), grant_ref: "private" },
+  },
+  { name: "prepare_refund", args: refund },
+  { name: "present_confirmation", args: { proposal_ref: "old-proposal" } },
+])(
+  "VA-R06 F refuses an inconsistent or unsafe revalidation %j",
+  async (revalidation) => {
+    const f = await setup();
+    f.statusOverride.revalidation = revalidation;
+    const wire = await drop(f);
+    wire.ready();
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(wire.sent.join("")).not.toContain("APPLICATION_EVENT");
+  },
+);

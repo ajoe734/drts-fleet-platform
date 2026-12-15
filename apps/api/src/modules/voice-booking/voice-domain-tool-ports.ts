@@ -4300,7 +4300,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       !restored ||
       restored.session.callId !== live.callId ||
       resolveSessionConversationMode(restored.session) !== "active" ||
-      restored.snapshot.content.handoff
+      restored.snapshot.content.handoff ||
+      (restored.snapshot.content.conversationMode &&
+        restored.snapshot.content.conversationMode !== "active")
     )
       return;
     const matches = restored.tasks.filter(
@@ -4326,6 +4328,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       proposal.taskRef !== task.taskRef ||
       proposal.operationRef !== task.operationRef ||
       proposal.effect !== intent.effect ||
+      intent.action !==
+        (proposal.effect === "create_booking"
+          ? "create_owned_order"
+          : proposal.effect) ||
       proposal.payload.rebook ||
       ![
         "prepared",
@@ -4348,9 +4354,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return;
     switch (call.name) {
       case "prepare_booking_change":
-      case "prepare_booking_cancellation":
+      case "prepare_booking_cancellation": {
         if (call.args.booking_ref !== intent.targetResourceRef) return;
+        const auth = await new VoiceBookingAuthorizationService(
+          repo,
+          this.domain?.ownedMobilityRepository,
+        ).resolveOrderMutationAuthorization({
+          voiceSessionId: intent.voiceSessionId,
+          resourceScopeId: claims.resourceScopeId,
+          orderId: call.args.booking_ref,
+          expectedGrantRef: proposal.identityGrantRef,
+        });
+        if (!auth.authorized) return;
         break;
+      }
       case "prepare_refund": {
         const grants = await repo.listActiveIdentityGrants(
           intent.voiceSessionId,
