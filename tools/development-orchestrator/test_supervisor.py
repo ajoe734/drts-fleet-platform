@@ -3168,7 +3168,7 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
             self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
             self.assertEqual(wake.call_count, 2)
 
-    def _acceptance_observation(self, state, task, run_id, now, **overrides):
+    def _acceptance_observation(self, state, task, run_id, now, config=None, **overrides):
         worker = {"run_id": run_id, "task_id": task["id"], "agent_id": "codex"}
         outcome = {"role": "owner", "outcome": "progress", "command": "progress", **overrides}
         task_map = {task["id"]: task}
@@ -3177,9 +3177,62 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
                        candidate_generation=task.get("candidate_generation"))
         task.setdefault("worker_outcomes", {})[run_id] = outcome
         self.assertTrue(supervisor.consume_progress_outcome(
-            {}, worker, outcome, now=now, state=state, task=task, task_map=task_map,
+            config or {}, worker, outcome, now=now, state=state, task=task, task_map=task_map,
         ))
         return worker
+
+    def test_poll_policy_applies_to_terminal_worker_and_pruned_history(self):
+        config = {"supervisor": {"acceptance_poll_seconds": 600}}
+        state = {}
+        task = self._task(required_acceptance=["missing"])
+        for index in range(6):
+            worker = self._acceptance_observation(state, task, str(index), self.START, config=config)
+            self.assertEqual(self._wait_seconds(worker, self.START), 120 if index == 0 else 600)
+        for workers in ({}, {"last": worker}):
+            for age in (599, 600):
+                self.assertEqual(supervisor.redispatch_is_deferred(
+                    workers, task["id"], "Codex", now=self.START + timedelta(seconds=age),
+                    config=config, task=task, tasks_by_id={task["id"]: task},
+                ), age < 600)
+        for value in (0, -1, True, None, "broken", 10**30):
+            self.assertEqual(supervisor.acceptance_poll_seconds(
+                {"supervisor": {"acceptance_poll_seconds": value}}), 6 * 3600)
+
+    def test_configured_poll_controls_ready_dispatch_priority_and_standby(self):
+        task = self._task(required_acceptance=["missing"], candidate_generation="g",
+                          reviewed_sha="a"*40, ci_sha="a"*40, ci_status="success", merge_sha="b"*40)
+        now = datetime.now(timezone.utc) - timedelta(hours=1)
+        for run in ("one", "two"):
+            self._acceptance_observation({}, task, run, now)
+        tasks = {task["id"]: task}
+        config = {
+            "agents": {"codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}},
+            "ready_dispatcher": {"enabled": True, "max_tasks_per_agent": 1},
+            "supervisor": {},
+        }
+        other = {"task_id": "BUILD", "agent_id": "codex", "status": "running",
+                 "request_snapshot": {"reason": "owned_ready_dispatch"}}
+        helper = {"task_statuses": ["acceptance"], "acceptance_fallbacks": {"Codex": ["Claude"]}}
+        with (
+            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+            mock.patch.object(supervisor, "queue_delivery_event", return_value=True),
+            mock.patch.object(supervisor, "load_provider_report", return_value={}),
+            mock.patch.object(supervisor, "provider_info_for_agent", return_value={"auth_ready": True}),
+        ):
+            for seconds, eligible in ((7200, False), (1800, True)):
+                config["supervisor"]["acceptance_poll_seconds"] = seconds
+                state = {"workers": {}, "queue": {"events": {}}}
+                self.assertEqual(supervisor.dispatch_ready_tasks(config, state, provider_report={}), eligible)
+                self.assertEqual(supervisor.higher_priority_ready_task_exists(
+                    config, other, tasks, state={"workers": {"build": other}}), eligible)
+                with mock.patch.object(supervisor, "is_agent_dispatch_paused", return_value=True):
+                    claim = supervisor.proactive_claim_plan_for_idle_agent(
+                        config, task=task, task_map=tasks, idle_agent_name="Claude",
+                        idle_agent_names=["Claude"], agent_loads={}, helper_settings=helper,
+                        state={"workers": {}, "provider_pauses": {"codex": {"kind": "quota"}}},
+                    )
+                    self.assertEqual(bool(claim), eligible)
 
     def test_repeated_acceptance_wait_wakes_on_receipt_or_bounded_probe(self):
         state = {}

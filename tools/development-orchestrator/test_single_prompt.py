@@ -50,8 +50,10 @@ class SinglePromptTests(unittest.TestCase):
         return queue.list_pending(self.config)["pending"]
 
     def test_only_prompt_queues_and_missing_id_never_implies_reuse(self):
-        self.assertEqual(self.hook()["permissionDecision"], "ask")
-        self.assertIsNone(self.hook("PermissionRequest"))
+        with mock.patch.object(broker, "find_resume_override") as override:
+            self.assertEqual(self.hook()["permissionDecision"], "ask")
+            self.assertIsNone(self.hook("PermissionRequest"))
+            override.assert_not_called()
         self.assertEqual(self.pending(), [])
         self.assertEqual(self.prompt(), "deny")  # timeout
         self.assertEqual(len(self.pending()), 1)

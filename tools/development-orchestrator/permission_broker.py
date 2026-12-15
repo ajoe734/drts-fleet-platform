@@ -2894,7 +2894,8 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
             # response emitted. Claude Code's own permission prompt decides,
             # exactly as it would in a checkout without these hooks.
             return 0
-        active_override = find_resume_override(
+        prompt_owner = os.environ.get("ORCH_MCP_APPROVAL")
+        active_override = None if prompt_owner else find_resume_override(
             config,
             session_id=session_id,
             tool_name=tool_name,
@@ -2922,10 +2923,8 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
         effective_decision = decision["decision"]
         effective_reason = decision["reason"]
         matched_approval_id = None
-        prompt_owner = os.environ.get("ORCH_MCP_APPROVAL")
         if prompt_owner:
             # Neither the hook nor a previous command may grant the new prompt.
-            active_override = None
             if history_match and history_match.get("decision") == "allow":
                 history_match = None
             if prompt_owner == "unavailable" and decision["decision"] == "defer":
