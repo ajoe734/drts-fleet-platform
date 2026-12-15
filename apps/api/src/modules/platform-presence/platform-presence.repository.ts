@@ -66,19 +66,24 @@ export class PlatformPresenceRepository {
     return this.db?.isEnabled() ?? false;
   }
 
-  async listByDriver(driverId: string): Promise<PlatformPresenceRecord[]> {
-    if (!this.isEnabled()) return [];
+  async listByDriver(
+    driverId: string,
+    executor: Pick<DatabaseService, "query"> = this.db!,
+    lock = false,
+  ): Promise<PlatformPresenceRecord[]> {
+    if (!this.isEnabled() && executor === this.db) return [];
+    if (!executor) return [];
 
     // A read failure must surface as an error, not as "no presence data":
     // a caller (bind/unbind/online/etc.) that silently treated it as an
     // empty result would misreport a bound driver as not_bound.
-    const result = await this.db!.query<PresenceRow>(
+    const result = await executor.query<PresenceRow>(
       `SELECT driver_id, platform_code, account_id, online_status, eligibility,
               token_expires_at, reauth_required, last_online_at, last_offline_at,
               last_heartbeat_at, updated_at, record
        FROM ops.phase1_platform_presence
        WHERE driver_id = $1
-       ORDER BY platform_code`,
+       ORDER BY platform_code${lock ? " FOR UPDATE" : ""}`,
       [driverId],
     );
 
@@ -542,13 +547,15 @@ export class PlatformPresenceRepository {
   async hasActiveIncidentHold(
     driverId: string,
     target?: MatchingSuppressionScopeTarget,
+    executor: Pick<DatabaseService, "query"> = this.db!,
   ): Promise<boolean> {
-    if (!this.isEnabled()) return false;
+    if (!this.isEnabled() && executor === this.db) return false;
+    if (!executor) return false;
 
     const platformCode = target?.platformCode?.trim().toLowerCase() || null;
     const serviceBucket = target?.serviceBucket?.trim().toLowerCase() || null;
 
-    const result = await this.db!.query<{ held: boolean }>(
+    const result = await executor.query<{ held: boolean }>(
       `SELECT EXISTS (
          SELECT 1 FROM ops.phase1_driver_matching_suppressions
          WHERE driver_id = $1
@@ -582,10 +589,12 @@ export class PlatformPresenceRepository {
 
   async listDriverMatchingSuppressions(
     driverId: string,
+    executor: Pick<DatabaseService, "query"> = this.db!,
   ): Promise<PersistedDriverMatchingSuppression[]> {
-    if (!this.isEnabled()) return [];
+    if (!this.isEnabled() && executor === this.db) return [];
+    if (!executor) return [];
 
-    const result = await this.db!.query<PersistedSuppressionRowInput>(
+    const result = await executor.query<PersistedSuppressionRowInput>(
       `SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
        FROM ops.phase1_driver_matching_suppressions
        WHERE driver_id = $1

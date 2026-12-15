@@ -1065,6 +1065,85 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
       expect(persistedRow?.acceptRelayClaims?.[driverB]).toBeUndefined();
       expect(persistedRow?.driverActionAudits).toEqual([rejectAuditB]);
+
+      // 3) R15-A/B/C: atomic dispatched-state protection & transaction coordination on real PG
+      const dispatchedOrderId = trackOrderId("FWD-pg-r15c-dispatched");
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: dispatchedOrderId,
+            externalOrderId: `ext-${dispatchedOrderId}`,
+            status: "broadcasted",
+            offerEpoch: 1,
+            candidateDriverIds: [driverA],
+            updatedAt: "2026-12-15T00:01:00.000Z",
+          }),
+        ],
+      });
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: dispatchedOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-r15c-1",
+          instanceId: "inst-pg-1",
+          claimId: "claim-r15c-1",
+        }),
+      ).toBe("acquired");
+
+      const txResult = await repoA.withTransaction(async (executor) => {
+        const locked = await repoA.findOrderByMirrorId(
+          dispatchedOrderId,
+          executor,
+          true,
+        );
+        expect(locked?.mirrorOrderId).toBe(dispatchedOrderId);
+        return repoA.markAcceptRelayDispatched(
+          {
+            mirrorOrderId: dispatchedOrderId,
+            offerEpoch: 1,
+            driverId: driverA,
+            instanceId: "inst-pg-1",
+            claimId: "claim-r15c-1",
+            dispatchedAt: "2026-12-15T00:01:01.000Z",
+          },
+          executor,
+        );
+      });
+      expect(txResult.executed).toBe(true);
+      if (txResult.executed) {
+        expect(txResult.value?.acceptRelayClaims?.[driverA]?.state).toBe(
+          "dispatched",
+        );
+      }
+
+      // Release must NOT remove an already-dispatched claim
+      await repoA.releaseAcceptRelayClaim({
+        mirrorOrderId: dispatchedOrderId,
+        offerEpoch: 1,
+        driverId: driverA,
+        instanceId: "inst-pg-1",
+        claimId: "claim-r15c-1",
+      });
+
+      // Even after +20001ms, a dispatched claim blocks same-round reclaim (held_by_other)
+      const nowSpy = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(Date.now() + 20_001);
+      try {
+        expect(
+          await repoB.claimAcceptRelay({
+            mirrorOrderId: dispatchedOrderId,
+            offerEpoch: 1,
+            driverId: driverA,
+            requestId: "req-pg-r15c-1",
+            instanceId: "inst-pg-2",
+            claimId: "claim-r15c-2",
+          }),
+        ).toBe("held_by_other");
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   },
 );

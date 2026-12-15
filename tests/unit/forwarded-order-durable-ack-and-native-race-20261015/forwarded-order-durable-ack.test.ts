@@ -72,6 +72,75 @@ function handleForwardedOrderClaimAndReadbackSql(
   }
   if (
     text.includes("UPDATE") &&
+    text.includes("'state', 'dispatched'")
+  ) {
+    const mirrorOrderId = String(values?.[0]);
+    const instanceId = String(values?.[1]);
+    const offerEpoch = Number(values?.[2]);
+    const driverId = String(values?.[3]);
+    const claimId = String(values?.[4]);
+    const dispatchedAt = String(values?.[5]);
+    const existing = store.get(mirrorOrderId);
+    if (!existing) {
+      return { rows: [], rowCount: 0 };
+    }
+    const orderEligible =
+      existing.status === "broadcasted" &&
+      resolveEffectiveEpochInSqlStub(existing) === offerEpoch &&
+      Array.isArray(existing.candidateDriverIds) &&
+      (existing.candidateDriverIds as string[]).includes(driverId);
+    if (!orderEligible) {
+      return { rows: [], rowCount: 0 };
+    }
+    const existingClaims = existing.acceptRelayClaims as
+      | Record<
+          string,
+          {
+            offerEpoch?: number;
+            driverId?: string;
+            instanceId?: string;
+            claimId?: string;
+            state?: string;
+          }
+        >
+      | null
+      | undefined;
+    const existingClaim =
+      existingClaims && typeof existingClaims === "object"
+        ? existingClaims[driverId]
+        : undefined;
+    if (
+      existingClaim &&
+      typeof existingClaim === "object" &&
+      existingClaim.instanceId === instanceId &&
+      Number(existingClaim.offerEpoch) === offerEpoch &&
+      existingClaim.driverId === driverId &&
+      existingClaim.claimId === claimId &&
+      (existingClaim.state ?? "claimed") !== "dispatched"
+    ) {
+      const updated = JSON.parse(JSON.stringify(existing)) as Record<
+        string,
+        unknown
+      >;
+      const nextClaims = {
+        ...((updated.acceptRelayClaims as Record<string, Record<string, unknown>>) ?? {}),
+      };
+      nextClaims[driverId] = {
+        ...(nextClaims[driverId] ?? {}),
+        state: "dispatched",
+        dispatchedAt,
+      };
+      updated.acceptRelayClaims = nextClaims;
+      store.set(mirrorOrderId, updated);
+      return {
+        rows: [{ record: JSON.parse(JSON.stringify(updated)) }],
+        rowCount: 1,
+      };
+    }
+    return { rows: [], rowCount: 0 };
+  }
+  if (
+    text.includes("UPDATE") &&
     text.includes("#- ARRAY['acceptRelayClaims'")
   ) {
     const mirrorOrderId = String(values?.[0]);
@@ -88,6 +157,7 @@ function handleForwardedOrderClaimAndReadbackSql(
             driverId?: string;
             instanceId?: string;
             claimId?: string;
+            state?: string;
           }
         >
       | null
@@ -103,7 +173,8 @@ function handleForwardedOrderClaimAndReadbackSql(
       existingClaim.instanceId === instanceId &&
       Number(existingClaim.offerEpoch) === offerEpoch &&
       existingClaim.driverId === driverId &&
-      existingClaim.claimId === claimId
+      existingClaim.claimId === claimId &&
+      (existingClaim.state ?? "claimed") !== "dispatched"
     ) {
       const updated = JSON.parse(JSON.stringify(existing)) as Record<
         string,
@@ -151,6 +222,7 @@ function handleForwardedOrderClaimAndReadbackSql(
             offerEpoch?: number;
             driverId?: string;
             claimedAt?: string;
+            state?: string;
           }
         >
       | null
@@ -164,13 +236,14 @@ function handleForwardedOrderClaimAndReadbackSql(
       typeof mapClaim !== "object" ||
       Number(mapClaim.offerEpoch) !== offerEpoch ||
       mapClaim.driverId !== driverId ||
-      !mapClaim.claimedAt ||
-      mapClaim.claimedAt < staleBefore;
+      ((mapClaim.state ?? "claimed") !== "dispatched" &&
+        (!mapClaim.claimedAt || mapClaim.claimedAt < staleBefore));
     const legacyClaim = existing.acceptRelayClaim as
       | {
           offerEpoch?: number;
           driverId?: string;
           claimedAt?: string;
+          state?: string;
         }
       | null
       | undefined;
@@ -179,8 +252,8 @@ function handleForwardedOrderClaimAndReadbackSql(
       typeof legacyClaim !== "object" ||
       Number(legacyClaim.offerEpoch) !== offerEpoch ||
       legacyClaim.driverId !== driverId ||
-      !legacyClaim.claimedAt ||
-      legacyClaim.claimedAt < staleBefore;
+      ((legacyClaim.state ?? "claimed") !== "dispatched" &&
+        (!legacyClaim.claimedAt || legacyClaim.claimedAt < staleBefore));
     if (!mapClaimAvailable || !legacyClaimAvailable) {
       return { rows: [], rowCount: 0 };
     }

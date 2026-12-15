@@ -97,6 +97,75 @@ function handleForwardedOrderClaimAndReadbackQuery(
 ): { rows: unknown[]; rowCount: number } | null {
   if (
     sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+    sql.includes("'state', 'dispatched'")
+  ) {
+    const mirrorOrderId = String(params?.[0]);
+    const instanceId = String(params?.[1]);
+    const offerEpoch = Number(params?.[2]);
+    const driverId = String(params?.[3]);
+    const claimId = String(params?.[4]);
+    const dispatchedAt = String(params?.[5]);
+    const existing = store.get(mirrorOrderId);
+    if (!existing) {
+      return { rows: [], rowCount: 0 };
+    }
+    const orderEligible =
+      existing.status === "broadcasted" &&
+      resolveEffectiveEpochInSqlStub(existing) === offerEpoch &&
+      Array.isArray(existing.candidateDriverIds) &&
+      (existing.candidateDriverIds as string[]).includes(driverId);
+    if (!orderEligible) {
+      return { rows: [], rowCount: 0 };
+    }
+    const existingClaims = existing.acceptRelayClaims as
+      | Record<
+          string,
+          {
+            offerEpoch?: number;
+            driverId?: string;
+            instanceId?: string;
+            claimId?: string;
+            state?: string;
+          }
+        >
+      | null
+      | undefined;
+    const existingClaim =
+      existingClaims && typeof existingClaims === "object"
+        ? existingClaims[driverId]
+        : undefined;
+    if (
+      existingClaim &&
+      typeof existingClaim === "object" &&
+      existingClaim.instanceId === instanceId &&
+      Number(existingClaim.offerEpoch) === offerEpoch &&
+      existingClaim.driverId === driverId &&
+      existingClaim.claimId === claimId &&
+      (existingClaim.state ?? "claimed") !== "dispatched"
+    ) {
+      const updated = JSON.parse(JSON.stringify(existing)) as Record<
+        string,
+        unknown
+      >;
+      const nextClaims = {
+        ...((updated.acceptRelayClaims as Record<string, Record<string, unknown>>) ?? {}),
+      };
+      nextClaims[driverId] = {
+        ...(nextClaims[driverId] ?? {}),
+        state: "dispatched",
+        dispatchedAt,
+      };
+      updated.acceptRelayClaims = nextClaims;
+      store.set(mirrorOrderId, updated);
+      return {
+        rows: [{ record: JSON.parse(JSON.stringify(updated)) }],
+        rowCount: 1,
+      };
+    }
+    return { rows: [], rowCount: 0 };
+  }
+  if (
+    sql.includes("UPDATE ops.phase1_forwarded_orders") &&
     sql.includes("#- ARRAY['acceptRelayClaims'")
   ) {
     const mirrorOrderId = String(params?.[0]);
@@ -113,6 +182,7 @@ function handleForwardedOrderClaimAndReadbackQuery(
             driverId?: string;
             instanceId?: string;
             claimId?: string;
+            state?: string;
           }
         >
       | null
@@ -128,7 +198,8 @@ function handleForwardedOrderClaimAndReadbackQuery(
       existingClaim.instanceId === instanceId &&
       Number(existingClaim.offerEpoch) === offerEpoch &&
       existingClaim.driverId === driverId &&
-      existingClaim.claimId === claimId
+      existingClaim.claimId === claimId &&
+      (existingClaim.state ?? "claimed") !== "dispatched"
     ) {
       const updated = JSON.parse(JSON.stringify(existing)) as Record<
         string,
@@ -179,6 +250,7 @@ function handleForwardedOrderClaimAndReadbackQuery(
             offerEpoch?: number;
             driverId?: string;
             claimedAt?: string;
+            state?: string;
           }
         >
       | null
@@ -192,13 +264,14 @@ function handleForwardedOrderClaimAndReadbackQuery(
       typeof mapClaim !== "object" ||
       Number(mapClaim.offerEpoch) !== offerEpoch ||
       mapClaim.driverId !== driverId ||
-      !mapClaim.claimedAt ||
-      mapClaim.claimedAt < staleBefore;
+      ((mapClaim.state ?? "claimed") !== "dispatched" &&
+        (!mapClaim.claimedAt || mapClaim.claimedAt < staleBefore));
     const legacyClaim = existing.acceptRelayClaim as
       | {
           offerEpoch?: number;
           driverId?: string;
           claimedAt?: string;
+          state?: string;
         }
       | null
       | undefined;
@@ -207,8 +280,8 @@ function handleForwardedOrderClaimAndReadbackQuery(
       typeof legacyClaim !== "object" ||
       Number(legacyClaim.offerEpoch) !== offerEpoch ||
       legacyClaim.driverId !== driverId ||
-      !legacyClaim.claimedAt ||
-      legacyClaim.claimedAt < staleBefore;
+      ((legacyClaim.state ?? "claimed") !== "dispatched" &&
+        (!legacyClaim.claimedAt || legacyClaim.claimedAt < staleBefore));
     if (!mapClaimAvailable || !legacyClaimAvailable) {
       return { rows: [], rowCount: 0 };
     }
@@ -9188,5 +9261,1469 @@ describe("ForwarderController", () => {
         ),
       ).toBe(true);
     }
+  });
+
+  it("blocks acceptForwardedOrder and relayDriverAccept with 0 adapter calls when same-scope suppression or offline transition happens while paused at post-claim findOrderByMirrorId after setImmediate (R15-A)", async () => {
+    const driverA = "drv-demo-001";
+    const readWriteIdentity: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupR15AHarness = async (options: {
+      externalOrderId: string;
+      suppressionBucket: "standard_taxi" | "business_dispatch";
+    }) => {
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
+      let suppressionActive = false;
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: vi.fn(async () => {
+          if (!suppressionActive) return [];
+          const nowIso = new Date().toISOString();
+          const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+          return [
+            {
+              source_incident_id: `inc-r15a-${options.externalOrderId}`,
+              driver_id: driverA,
+              active: true,
+              reason_code: "INCIDENT_SUPPRESSION",
+              expires_at: expiresAt,
+              lifted_at: null,
+              updated_at: nowIso,
+              record: {
+                suppressionId: `incident:inc-r15a-${options.externalOrderId}`,
+                sourceIncidentId: `inc-r15a-${options.externalOrderId}`,
+                driverId: driverA,
+                reasonCode: "INCIDENT_SUPPRESSION",
+                active: true,
+                platformCode: "forwarder_sandbox",
+                serviceBucket: options.suppressionBucket,
+                expiresAt,
+                liftedAt: null,
+                updatedAt: nowIso,
+              },
+            },
+          ];
+        }),
+      };
+
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepoStub as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+
+      const createInstance = async () => {
+        const sandboxAdapter = new SandboxAdapter();
+        const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          auditNotificationService,
+          [sandboxAdapter],
+          forwarderRepository,
+          undefined,
+          vehicleEligibilityService,
+        );
+        await forwarderService.onModuleInit();
+        const presenceService = new PlatformPresenceService(
+          undefined,
+          forwarderService,
+          undefined,
+          sandboxAdapter,
+        );
+        const presenceController = new PlatformPresenceController(
+          presenceService,
+          auditNotificationService,
+        );
+        const controller = new ForwarderController(
+          forwarderService,
+          auditNotificationService,
+          regulatoryRegistryService,
+          presenceService,
+        );
+        return {
+          forwarderService,
+          presenceService,
+          presenceController,
+          controller,
+          acceptSpy,
+        };
+      };
+
+      const writer = await createInstance();
+      const bound = await writer.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-r15a-bind-${options.externalOrderId}`,
+      );
+      await writer.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r15a-on-${options.externalOrderId}`,
+      );
+      const ingested = await writer.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: options.externalOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-r15a-ing-${options.externalOrderId}`,
+      );
+      await writer.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r15a-bcast-${options.externalOrderId}`,
+      );
+
+      return {
+        storedOrders,
+        forwarderRepository,
+        auditNotificationService,
+        regulatoryRegistryService,
+        bound,
+        writer,
+        ingested,
+        setSuppressionActive: (active: boolean) => {
+          suppressionActive = active;
+        },
+      };
+    };
+
+    const pausePostClaimMirrorRead = (
+      forwarderRepository: ForwarderRepository,
+    ) => {
+      let claimAcquired = false;
+      let paused = false;
+      let pausedResolve!: () => void;
+      const pausedPromise = new Promise<void>((r) => {
+        pausedResolve = r;
+      });
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseGate = r;
+      });
+      const origClaim =
+        forwarderRepository.claimAcceptRelay.bind(forwarderRepository);
+      vi.spyOn(forwarderRepository, "claimAcceptRelay").mockImplementation(
+        async (input) => {
+          const outcome = await origClaim(input);
+          if (outcome === "acquired") {
+            claimAcquired = true;
+          }
+          return outcome;
+        },
+      );
+      const origFindByMirror =
+        forwarderRepository.findOrderByMirrorId.bind(forwarderRepository);
+      vi.spyOn(forwarderRepository, "findOrderByMirrorId").mockImplementation(
+        async (mirrorOrderId) => {
+          if (claimAcquired && !paused) {
+            paused = true;
+            pausedResolve();
+            await gate;
+          }
+          return origFindByMirror(mirrorOrderId);
+        },
+      );
+      return { pausedPromise, releaseGate };
+    };
+
+    // Case 1: Same-scope suppression activates while paused at post-claim findOrderByMirrorId (after setImmediate)
+    for (const entrypoint of ["accept", "relay"] as const) {
+      const h = await setupR15AHarness({
+        externalOrderId: `r15a-supp-${entrypoint}`,
+        suppressionBucket: "standard_taxi",
+      });
+      const { pausedPromise, releaseGate } = pausePostClaimMirrorRead(
+        h.forwarderRepository,
+      );
+      const actionPromise =
+        entrypoint === "accept"
+          ? h.writer.controller.acceptForwardedOrder(
+              h.ingested.mirrorOrderId,
+              readWriteIdentity,
+              {},
+              `req-r15a-supp-${entrypoint}`,
+            )
+          : h.writer.controller.relayDriverAccept(
+              h.ingested.mirrorOrderId,
+              { driverId: driverA },
+              `req-r15a-supp-${entrypoint}`,
+            );
+
+      await pausedPromise;
+      await new Promise((r) => setImmediate(r));
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+
+      h.setSuppressionActive(true);
+      releaseGate();
+
+      await expect(actionPromise).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        h.regulatoryRegistryService.hasActiveMatchingSuppression(
+          driverA,
+          Date.now(),
+          {
+            platformCode: "forwarder_sandbox",
+            serviceBucket: "standard_taxi",
+            failClosedOnUnknownScope: true,
+          },
+        ),
+      ).toBe(true);
+      expect(
+        h.auditNotificationService
+          .listAuditLogs()
+          .filter(
+            (entry) =>
+              entry.resourceId === h.ingested.mirrorOrderId &&
+              entry.requestId === `req-r15a-supp-${entrypoint}`,
+          ),
+      ).toHaveLength(0);
+
+      // Own claim was released; lifting suppression lets retry succeed
+      h.setSuppressionActive(false);
+      const retry =
+        entrypoint === "accept"
+          ? await h.writer.controller.acceptForwardedOrder(
+              h.ingested.mirrorOrderId,
+              readWriteIdentity,
+              {},
+              `req-r15a-supp-retry-${entrypoint}`,
+            )
+          : await h.writer.controller.relayDriverAccept(
+              h.ingested.mirrorOrderId,
+              { driverId: driverA },
+              `req-r15a-supp-retry-${entrypoint}`,
+            );
+      expect(
+        "outcome" in retry.data ? retry.data.outcome : retry.data.status,
+      ).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // Case 2: Platform setOffline completes while paused at post-claim findOrderByMirrorId (after setImmediate)
+    for (const entrypoint of ["accept", "relay"] as const) {
+      const h = await setupR15AHarness({
+        externalOrderId: `r15a-off-${entrypoint}`,
+        suppressionBucket: "standard_taxi",
+      });
+      const { pausedPromise, releaseGate } = pausePostClaimMirrorRead(
+        h.forwarderRepository,
+      );
+      const actionPromise =
+        entrypoint === "accept"
+          ? h.writer.controller.acceptForwardedOrder(
+              h.ingested.mirrorOrderId,
+              readWriteIdentity,
+              {},
+              `req-r15a-off-${entrypoint}`,
+            )
+          : h.writer.controller.relayDriverAccept(
+              h.ingested.mirrorOrderId,
+              { driverId: driverA },
+              `req-r15a-off-${entrypoint}`,
+            );
+
+      await pausedPromise;
+      await new Promise((r) => setImmediate(r));
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+
+      const offlineRes = await h.writer.presenceController.setOffline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          expectedAccountId: h.bound.data.accountId,
+          expectedBindingEpoch: h.bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r15a-setoff-${entrypoint}`,
+      );
+      expect(offlineRes.data.status).toBe("offline");
+      const detail = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        undefined,
+        `req-r15a-detail-${entrypoint}`,
+      );
+      expect(
+        detail.data.availableActions?.find((a) => a.action === "accept")
+          ?.enabled,
+      ).toBe(false);
+
+      releaseGate();
+
+      await expect(actionPromise).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        h.auditNotificationService
+          .listAuditLogs()
+          .filter(
+            (entry) =>
+              entry.resourceId === h.ingested.mirrorOrderId &&
+              entry.requestId === `req-r15a-off-${entrypoint}`,
+          ),
+      ).toHaveLength(0);
+
+      // Going back online allows retry to succeed (claim was released)
+      await h.writer.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: h.bound.data.accountId,
+          expectedBindingEpoch: h.bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r15a-reon-${entrypoint}`,
+      );
+      const retry =
+        entrypoint === "accept"
+          ? await h.writer.controller.acceptForwardedOrder(
+              h.ingested.mirrorOrderId,
+              readWriteIdentity,
+              {},
+              `req-r15a-off-retry-${entrypoint}`,
+            )
+          : await h.writer.controller.relayDriverAccept(
+              h.ingested.mirrorOrderId,
+              { driverId: driverA },
+              `req-r15a-off-retry-${entrypoint}`,
+            );
+      expect(
+        "outcome" in retry.data ? retry.data.outcome : retry.data.status,
+      ).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // Positive control: no incident and different-bucket suppression still succeed
+    {
+      const h = await setupR15AHarness({
+        externalOrderId: "r15a-other-bucket",
+        suppressionBucket: "business_dispatch",
+      });
+      const { pausedPromise, releaseGate } = pausePostClaimMirrorRead(
+        h.forwarderRepository,
+      );
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r15a-pos",
+      );
+      await pausedPromise;
+      await new Promise((r) => setImmediate(r));
+      h.setSuppressionActive(true);
+      releaseGate();
+      const res = await acceptPromise;
+      expect(res.data.outcome).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("blocks dispatch in reverse race when paused on post-claim loadDriverMatchingSuppressions after setImmediate across re-broadcast, reject, cancel, and stale claim takeover (R15-B)", async () => {
+    const driverA = "drv-demo-001";
+    const readWriteIdentity: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupR15BHarness = async (externalOrderId: string) => {
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
+      const auditNotificationService = new AuditNotificationService();
+      let suppressionLoadsAfterClaim = 0;
+      let claimAcquired = false;
+      let pausedResolve!: () => void;
+      const pausedPromise = new Promise<void>((r) => {
+        pausedResolve = r;
+      });
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseGate = r;
+      });
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: vi.fn(async () => {
+          if (claimAcquired) {
+            suppressionLoadsAfterClaim += 1;
+            if (suppressionLoadsAfterClaim === 1) {
+              pausedResolve();
+              await gate;
+            }
+          }
+          return [];
+        }),
+      };
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepoStub as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sharedPresenceMemory = new Map<
+        string,
+        Map<string, Record<string, unknown>>
+      >();
+
+      const createInstance = async () => {
+        const sandboxAdapter = new SandboxAdapter();
+        const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          auditNotificationService,
+          [sandboxAdapter],
+          forwarderRepository,
+          undefined,
+          vehicleEligibilityService,
+        );
+        await forwarderService.onModuleInit();
+        const presenceService = new PlatformPresenceService(
+          undefined,
+          forwarderService,
+          undefined,
+          sandboxAdapter,
+        );
+        (
+          presenceService as unknown as {
+            memory: Map<string, Map<string, Record<string, unknown>>>;
+          }
+        ).memory = sharedPresenceMemory;
+        const presenceController = new PlatformPresenceController(
+          presenceService,
+          auditNotificationService,
+        );
+        const controller = new ForwarderController(
+          forwarderService,
+          auditNotificationService,
+          regulatoryRegistryService,
+          presenceService,
+        );
+        return {
+          forwarderService,
+          presenceService,
+          presenceController,
+          controller,
+          acceptSpy,
+        };
+      };
+
+      const writer = await createInstance();
+      const bound = await writer.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-r15b-bind-${externalOrderId}`,
+      );
+      await writer.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r15b-on-${externalOrderId}`,
+      );
+      const ingested = await writer.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-r15b-ing-${externalOrderId}`,
+      );
+      await writer.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, "drv-demo-004"] },
+        `req-r15b-bcast-${externalOrderId}`,
+      );
+
+      const origClaim =
+        forwarderRepository.claimAcceptRelay.bind(forwarderRepository);
+      let armedOnce = false;
+      vi.spyOn(forwarderRepository, "claimAcceptRelay").mockImplementation(
+        async (input) => {
+          const outcome = await origClaim(input);
+          if (outcome === "acquired" && !armedOnce) {
+            armedOnce = true;
+            claimAcquired = true;
+          }
+          return outcome;
+        },
+      );
+
+      return {
+        storedOrders,
+        forwarderRepository,
+        writer,
+        createInstance,
+        ingested,
+        pausedPromise,
+        releaseGate,
+      };
+    };
+
+    // Case 1: Same-driver re-broadcast while paused on 2nd loadDriverMatchingSuppressions -> 409, 0 adapter calls
+    {
+      const h = await setupR15BHarness("r15b-rebroadcast");
+      const peer = await h.createInstance();
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r15b-1",
+      );
+      await h.pausedPromise;
+      await new Promise((r) => setImmediate(r));
+      await peer.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, "drv-demo-004"] },
+        "req-r15b-1-peer",
+      );
+      h.releaseGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 409,
+        code: "FORWARDED_OFFER_SUPERSEDED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // Case 2: Same-driver reject while paused on 2nd loadDriverMatchingSuppressions -> 404, 0 adapter calls
+    {
+      const h = await setupR15BHarness("r15b-reject");
+      const peer = await h.createInstance();
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r15b-2",
+      );
+      await h.pausedPromise;
+      await new Promise((r) => setImmediate(r));
+      await peer.controller.rejectForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        { reason: "declined" },
+        "req-r15b-2-peer",
+      );
+      h.releaseGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // Case 3: syncNativeStatus(cancelled_by_platform) while paused on 2nd loadDriverMatchingSuppressions -> 404, 0 adapter calls
+    {
+      const h = await setupR15BHarness("r15b-cancel");
+      const peer = await h.createInstance();
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r15b-3",
+      );
+      await h.pausedPromise;
+      await new Promise((r) => setImmediate(r));
+      await peer.forwarderService.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "cancelled_by_platform" },
+        "req-r15b-3-peer",
+      );
+      h.releaseGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // Case 4: Advance Date to claimedAt + 20001ms and acquire new claim via repo.claimAcceptRelay -> 0 adapter calls & new holder preserved
+    {
+      const h = await setupR15BHarness("r15b-takeover");
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r15b-4",
+      );
+      await h.pausedPromise;
+      await new Promise((r) => setImmediate(r));
+
+      const stored = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptRelayClaims?: Record<string, { claimedAt?: string }>;
+      };
+      const claimedAtMs = Date.parse(
+        stored.acceptRelayClaims?.[driverA]?.claimedAt ?? "",
+      );
+      const dateSpy = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(claimedAtMs + 20_001);
+      try {
+        const peerClaimOutcome = await h.forwarderRepository.claimAcceptRelay({
+          mirrorOrderId: h.ingested.mirrorOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-r15b-4-new",
+          instanceId: "inst-peer-r15b-4",
+          claimId: "claim-r15b-4-new",
+        });
+        expect(peerClaimOutcome).toBe("acquired");
+        h.releaseGate();
+
+        await expect(acceptPromise).rejects.toMatchObject({
+          status: 502,
+          code: "FORWARDER_ACCEPT_RELAY_FAILED",
+        });
+        expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+        const postReleaseClaim = await h.forwarderRepository.claimAcceptRelay({
+          mirrorOrderId: h.ingested.mirrorOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-r15b-4-probe",
+          instanceId: "inst-probe",
+          claimId: "claim-r15b-4-probe",
+        });
+        expect(postReleaseClaim).toBe("held_by_other");
+      } finally {
+        dateSpy.mockRestore();
+      }
+    }
+  });
+
+  it("blocks duplicate adapter.accept on same-round retry after claimedAt + 20001ms when writer already dispatched adapter.accept and only its return is pending (R15-C)", async () => {
+    const driverA = "drv-demo-001";
+    const readWriteIdentity: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupR15CHarness = async (externalOrderId: string) => {
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async () => [],
+        } as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sharedPresenceMemory = new Map<
+        string,
+        Map<string, Record<string, unknown>>
+      >();
+
+      const createInstance = async () => {
+        const sandboxAdapter = new SandboxAdapter();
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          auditNotificationService,
+          [sandboxAdapter],
+          forwarderRepository,
+          undefined,
+          vehicleEligibilityService,
+        );
+        await forwarderService.onModuleInit();
+        const presenceService = new PlatformPresenceService(
+          undefined,
+          forwarderService,
+          undefined,
+          sandboxAdapter,
+        );
+        (
+          presenceService as unknown as {
+            memory: Map<string, Map<string, Record<string, unknown>>>;
+          }
+        ).memory = sharedPresenceMemory;
+        const presenceController = new PlatformPresenceController(
+          presenceService,
+          auditNotificationService,
+        );
+        const controller = new ForwarderController(
+          forwarderService,
+          auditNotificationService,
+          regulatoryRegistryService,
+          presenceService,
+        );
+        return {
+          sandboxAdapter,
+          forwarderService,
+          presenceController,
+          controller,
+        };
+      };
+
+      const writer = await createInstance();
+      const peer = await createInstance();
+      const bound = await writer.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-r15c-bind-${externalOrderId}`,
+      );
+      await writer.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r15c-on-${externalOrderId}`,
+      );
+      const ingested = await writer.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-r15c-ing-${externalOrderId}`,
+      );
+      await writer.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r15c-bcast-${externalOrderId}`,
+      );
+      return { storedOrders, writer, peer, ingested };
+    };
+
+    for (const offsetMs of [20_001, 19_999] as const) {
+      const h = await setupR15CHarness(`r15c-${offsetMs}`);
+      let adapterExecutedResolve!: () => void;
+      const adapterExecutedPromise = new Promise<void>((r) => {
+        adapterExecutedResolve = r;
+      });
+      let releaseReturn!: () => void;
+      const returnGate = new Promise<void>((r) => {
+        releaseReturn = r;
+      });
+      const acceptCalls: string[] = [];
+      const origWriterAccept = h.writer.sandboxAdapter.accept.bind(
+        h.writer.sandboxAdapter,
+      );
+      vi.spyOn(h.writer.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          acceptCalls.push(`writer:${input.driverId}`);
+          const res = await origWriterAccept(input);
+          adapterExecutedResolve();
+          await returnGate;
+          return res;
+        },
+      );
+      const origPeerAccept = h.peer.sandboxAdapter.accept.bind(
+        h.peer.sandboxAdapter,
+      );
+      vi.spyOn(h.peer.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          acceptCalls.push(`peer:${input.driverId}`);
+          return origPeerAccept(input);
+        },
+      );
+
+      const writerPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        `req-r15c-same-${offsetMs}`,
+      );
+      await adapterExecutedPromise;
+
+      const stored = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptRelayClaims?: Record<string, { claimedAt?: string }>;
+      };
+      const claimedAtMs = Date.parse(
+        stored.acceptRelayClaims?.[driverA]?.claimedAt ?? "",
+      );
+      const dateSpy = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(claimedAtMs + offsetMs);
+      try {
+        const peerPromise = h.peer.controller.acceptForwardedOrder(
+          h.ingested.mirrorOrderId,
+          readWriteIdentity,
+          {},
+          `req-r15c-same-${offsetMs}`,
+        );
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setTimeout(r, 80));
+
+        releaseReturn();
+        const [writerRes, peerRes] = await Promise.all([
+          writerPromise,
+          peerPromise,
+        ]);
+        expect(writerRes.data.outcome).toBe("accept_pending");
+        expect(peerRes.data.outcome).toBe("accept_pending");
+        expect(peerRes.data.actionReceipt?.auditId).toBe(
+          writerRes.data.actionReceipt?.auditId,
+        );
+        expect(acceptCalls).toHaveLength(1);
+      } finally {
+        dateSpy.mockRestore();
+      }
+    }
+  });
+
+  it("executes atomic driver -> presence -> order FOR UPDATE transaction and commits markAcceptRelayDispatched before releasing locks and calling adapter.accept (R15-ABC-TX)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+    const storedOrders = new Map<string, Record<string, unknown>>();
+    const txLog: string[] = [];
+    let releasedCount = 0;
+
+    const executeQuery = async (sql: string, params?: unknown[]) => {
+      if (sql.includes("reg.phase1_registry_drivers") && sql.includes("FOR UPDATE")) {
+        txLog.push("lock:driver");
+        return { rows: [{ driver_id: driverA }], rowCount: 1 };
+      }
+      if (sql.includes("ops.phase1_driver_matching_suppressions")) {
+        txLog.push("read:suppressions");
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+        const mirrorOrderId = String(params?.[0]);
+        const incoming = JSON.parse(String(params?.[6])) as Record<string, unknown>;
+        storedOrders.set(mirrorOrderId, incoming);
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (
+        sql.includes("ops.phase1_forwarded_orders") &&
+        sql.includes("FOR UPDATE")
+      ) {
+        txLog.push("lock:order");
+      } else if (sql.includes("'state', 'dispatched'")) {
+        txLog.push("cas:dispatched");
+      }
+      const handled = handleForwardedOrderClaimAndReadbackQuery(sql, params, {
+        get: (id) => storedOrders.get(id),
+        set: (id, rec) => storedOrders.set(id, rec),
+        values: () => storedOrders.values(),
+      });
+      return handled ?? { rows: [], rowCount: 0 };
+    };
+
+    const dbStub = {
+      isEnabled: () => true,
+      query: vi.fn(executeQuery),
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
+            txLog.push(`tx:${sql}`);
+            return { rows: [], rowCount: 0 };
+          }
+          return executeQuery(sql, params);
+        }),
+        release: vi.fn(() => {
+          releasedCount += 1;
+          txLog.push("tx:release");
+        }),
+      })),
+    };
+
+    const forwarderRepository = new ForwarderRepository(dbStub as never);
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (
+          _driverId?: string,
+          executor?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+        ) => {
+          if (executor) {
+            await executor.query(
+              "SELECT source_incident_id FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+              [driverA],
+            );
+          }
+          return [];
+        },
+        lockDriverMatchingAuthority: async (
+          driverId: string,
+          executor: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+        ) => {
+          await executor.query(
+            "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
+            [driverId],
+          );
+          await executor.query(
+            "SELECT source_incident_id FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+            [driverId],
+          );
+          return [];
+        },
+      } as never,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const acceptSpy = vi.spyOn(sandboxAdapter, "accept").mockImplementation(
+      async (input) => {
+        // TX must already be committed & released BEFORE adapter.accept runs
+        expect(txLog).toContain("tx:COMMIT");
+        expect(txLog).toContain("tx:release");
+        txLog.push("adapter:accept");
+        return SandboxAdapter.prototype.accept.call(sandboxAdapter, input);
+      },
+    );
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+      forwarderRepository,
+    );
+    await forwarderService.onModuleInit();
+    const presenceService = new PlatformPresenceService(
+      undefined,
+      forwarderService,
+      undefined,
+      sandboxAdapter,
+    );
+    const presenceController = new PlatformPresenceController(
+      presenceService,
+      auditNotificationService,
+    );
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+      presenceService,
+    );
+
+    const bound = await presenceController.bindAccount(
+      idA,
+      { platformCode: "forwarder_sandbox" },
+      undefined,
+      "req-r15tx-bind",
+    );
+    await presenceController.setOnline(
+      idA,
+      {
+        platformCode: "forwarder_sandbox",
+        tokenExpiresAt: validExpiry,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: bound.data.bindingEpoch,
+      },
+      undefined,
+      "req-r15tx-on",
+    );
+    const ingested = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r15-abc-tx",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "standard_taxi",
+        },
+      },
+      "req-r15tx-ing",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r15tx-b1",
+    );
+
+    const res = await controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      idA,
+      {},
+      "req-r15tx-acc",
+    );
+    expect(res.data.outcome).toBe("accept_pending");
+    expect(acceptSpy).toHaveBeenCalledTimes(1);
+    expect(releasedCount).toBe(1);
+    expect(txLog.indexOf("tx:BEGIN")).toBeLessThan(txLog.indexOf("lock:driver"));
+    expect(txLog.indexOf("lock:driver")).toBeLessThan(txLog.indexOf("lock:order"));
+    expect(txLog.indexOf("lock:order")).toBeLessThan(txLog.indexOf("cas:dispatched"));
+    expect(txLog.indexOf("cas:dispatched")).toBeLessThan(txLog.indexOf("tx:COMMIT"));
+    expect(txLog.indexOf("tx:COMMIT")).toBeLessThan(txLog.indexOf("adapter:accept"));
+  });
+
+  it("re-verifies driver platform presence after final findOrderByIdentity during broadcastOrder and aborts with NO_ELIGIBLE_FORWARDER_CANDIDATES without writing epoch 2 (R15-D)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const idB: BootstrapRequestIdentity = {
+      ...driverIdentity(driverB),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupR15DHarness = async (externalOrderId: string) => {
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async () => [],
+        } as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+        undefined,
+        vehicleEligibilityService,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        undefined,
+        forwarderService,
+        undefined,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+
+      const bindOnline = async (id: BootstrapRequestIdentity) => {
+        const bound = await presenceController.bindAccount(
+          id,
+          { platformCode: "forwarder_sandbox" },
+          undefined,
+          `req-r15d-bind-${id.actorId}-${externalOrderId}`,
+        );
+        await presenceController.setOnline(
+          id,
+          {
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: validExpiry,
+            expectedAccountId: bound.data.accountId,
+            expectedBindingEpoch: bound.data.bindingEpoch,
+          },
+          undefined,
+          `req-r15d-on-${id.actorId}-${externalOrderId}`,
+        );
+        return bound;
+      };
+      const boundA = await bindOnline(idA);
+      await bindOnline(idB);
+
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        `req-r15d-ing-${externalOrderId}`,
+      );
+      await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r15d-bcast1-${externalOrderId}`,
+      );
+
+      return {
+        storedOrders,
+        forwarderRepository,
+        forwarderService,
+        presenceController,
+        boundA,
+        ingested,
+      };
+    };
+
+    // Case 1: Pause 2nd findOrderByIdentity on re-broadcast -> setOffline -> NO_ELIGIBLE_FORWARDER_CANDIDATES & offerEpoch remains 1
+    {
+      const h = await setupR15DHarness("r15d-offline");
+      let findIdentityCalls = 0;
+      let pausedResolve!: () => void;
+      const pausedPromise = new Promise<void>((r) => {
+        pausedResolve = r;
+      });
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseGate = r;
+      });
+      const origFindByIdentity = h.forwarderRepository.findOrderByIdentity.bind(
+        h.forwarderRepository,
+      );
+      vi.spyOn(
+        h.forwarderRepository,
+        "findOrderByIdentity",
+      ).mockImplementation(async (platformCode, externalOrderId) => {
+        findIdentityCalls += 1;
+        if (findIdentityCalls === 2) {
+          pausedResolve();
+          await gate;
+        }
+        return origFindByIdentity(platformCode, externalOrderId);
+      });
+
+      const rebroadcastPromise = h.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r15d-bcast2-offline",
+      );
+      await pausedPromise;
+      await h.presenceController.setOffline(
+        idA,
+        {
+          platformCode: "forwarder_sandbox",
+          expectedAccountId: h.boundA.data.accountId,
+          expectedBindingEpoch: h.boundA.data.bindingEpoch,
+        },
+        undefined,
+        "req-r15d-setoff",
+      );
+      releaseGate();
+
+      await expect(rebroadcastPromise).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+      expect(
+        (h.storedOrders.get(h.ingested.mirrorOrderId) as { offerEpoch?: number })
+          .offerEpoch,
+      ).toBe(1);
+    }
+
+    // Case 2: Mixed candidates [driverA, driverB] -> driverA goes offline at 2nd findOrderByIdentity -> only [driverB] written on epoch 2
+    {
+      const h = await setupR15DHarness("r15d-mixed");
+      let findIdentityCalls = 0;
+      let pausedResolve!: () => void;
+      const pausedPromise = new Promise<void>((r) => {
+        pausedResolve = r;
+      });
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseGate = r;
+      });
+      const origFindByIdentity = h.forwarderRepository.findOrderByIdentity.bind(
+        h.forwarderRepository,
+      );
+      vi.spyOn(
+        h.forwarderRepository,
+        "findOrderByIdentity",
+      ).mockImplementation(async (platformCode, externalOrderId) => {
+        findIdentityCalls += 1;
+        if (findIdentityCalls === 2) {
+          pausedResolve();
+          await gate;
+        }
+        return origFindByIdentity(platformCode, externalOrderId);
+      });
+
+      const rebroadcastPromise = h.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r15d-bcast2-mixed",
+      );
+      await pausedPromise;
+      await h.presenceController.setOffline(
+        idA,
+        {
+          platformCode: "forwarder_sandbox",
+          expectedAccountId: h.boundA.data.accountId,
+          expectedBindingEpoch: h.boundA.data.bindingEpoch,
+        },
+        undefined,
+        "req-r15d-setoff-mixed",
+      );
+      releaseGate();
+
+      const res = await rebroadcastPromise;
+      expect(res.candidateDriverIds).toEqual([driverB]);
+      expect(
+        (h.storedOrders.get(h.ingested.mirrorOrderId) as { offerEpoch?: number })
+          .offerEpoch,
+      ).toBe(2);
+    }
+
+    // Case 3: Positive control — stays online -> returns [driverA] and writes epoch 2
+    {
+      const h = await setupR15DHarness("r15d-online");
+      const res = await h.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r15d-bcast2-online",
+      );
+      expect(res.candidateDriverIds).toEqual([driverA]);
+      expect(
+        (h.storedOrders.get(h.ingested.mirrorOrderId) as { offerEpoch?: number })
+          .offerEpoch,
+      ).toBe(2);
+    }
+  });
+
+  it("emits offerEpoch on task views, validates expectedOfferEpoch on accept/reject (409 on stale round), and resets nativeStatus on re-broadcast (R15-E)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+    const { forwarderRepository } = createR12EClaimRaceHarness();
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => [],
+      } as never,
+    );
+    const vehicleEligibilityService = new VehicleEligibilityService(
+      regulatoryRegistryService,
+      auditNotificationService,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+      forwarderRepository,
+      undefined,
+      vehicleEligibilityService,
+    );
+    await forwarderService.onModuleInit();
+    const presenceService = new PlatformPresenceService(
+      undefined,
+      forwarderService,
+      undefined,
+      sandboxAdapter,
+    );
+    const presenceController = new PlatformPresenceController(
+      presenceService,
+      auditNotificationService,
+    );
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+      presenceService,
+    );
+
+    const bound = await presenceController.bindAccount(
+      idA,
+      { platformCode: "forwarder_sandbox" },
+      undefined,
+      "req-r15e-bind",
+    );
+    await presenceController.setOnline(
+      idA,
+      {
+        platformCode: "forwarder_sandbox",
+        tokenExpiresAt: validExpiry,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: bound.data.bindingEpoch,
+      },
+      undefined,
+      "req-r15e-on",
+    );
+
+    const ingested = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r15e-round-binding",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "standard_taxi",
+        },
+      },
+      "req-r15e-ing",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r15e-b1",
+    );
+
+    const list1 = await controller.listDriverTaskViews(
+      idA,
+      undefined,
+      "req-r15e-list1",
+    );
+    const view1 = list1.data.items.find(
+      (item) => item.taskId === ingested.mirrorOrderId,
+    ) as (typeof list1.data.items)[number] & { offerEpoch?: number | null };
+    expect(view1?.offerEpoch).toBe(1);
+
+    // Round 1 accept -> syncNativeStatus(lost_race, new pickup) -> Round 2 re-broadcast
+    const accept1 = await controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      idA,
+      { expectedOfferEpoch: 1 } as never,
+      "req-r15e-acc1",
+    );
+    expect(accept1.data.outcome).toBe("accept_pending");
+
+    await forwarderService.syncNativeStatus(
+      ingested.mirrorOrderId,
+      {
+        nativeStatus: "lost_race",
+        payload: { pickupSummary: "第二輪上車點" },
+      },
+      "req-r15e-sync-lost",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r15e-b2",
+    );
+
+    const list2 = await controller.listDriverTaskViews(
+      idA,
+      undefined,
+      "req-r15e-list2",
+    );
+    const view2 = list2.data.items.find(
+      (item) => item.taskId === ingested.mirrorOrderId,
+    ) as (typeof list2.data.items)[number] & { offerEpoch?: number | null };
+    expect(view2?.offerEpoch).toBe(2);
+    expect(view2?.localStatus).toBe("broadcasted");
+    expect(view2?.nativeStatus).toBeNull();
+    expect(view2?.pickupSummary).toBe("第二輪上車點");
+    expect(
+      view2?.availableActions?.find((a) => a.action === "accept")?.enabled,
+    ).toBe(true);
+
+    const detail2 = await controller.getDriverTaskView(
+      ingested.mirrorOrderId,
+      idA,
+      undefined,
+      "req-r15e-det2",
+    );
+    const detail2View = detail2.data as typeof detail2.data & {
+      offerEpoch?: number | null;
+    };
+    expect(detail2View.offerEpoch).toBe(2);
+    expect(detail2View.nativeStatus).toBeNull();
+
+    // Stale expectedOfferEpoch: 1 on reject and accept must throw 409 FORWARDED_OFFER_SUPERSEDED without mutating epoch 2
+    await expect(
+      controller.rejectForwardedOrder(
+        ingested.mirrorOrderId,
+        idA,
+        { reason: "declined", expectedOfferEpoch: 1 } as never,
+        "req-r15e-stale-rej",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "FORWARDED_OFFER_SUPERSEDED",
+    });
+    await expect(
+      controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r15e-stale-acc",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "FORWARDED_OFFER_SUPERSEDED",
+    });
+    expect(
+      forwarderService.getDriverActionAudit(
+        ingested.mirrorOrderId,
+        driverA,
+        "reject",
+        2,
+      ),
+    ).toBeNull();
+
+    // Matching expectedOfferEpoch: 2 succeeds cleanly
+    const reject2 = await controller.rejectForwardedOrder(
+      ingested.mirrorOrderId,
+      idA,
+      { reason: "declined", expectedOfferEpoch: 2 } as never,
+      "req-r15e-ok-rej",
+    );
+    expect(reject2.data.outcome).toBe("rejected");
+    expect(
+      forwarderService.getDriverActionAudit(
+        ingested.mirrorOrderId,
+        driverA,
+        "reject",
+        2,
+      )?.offerEpoch,
+    ).toBe(2);
   });
 });

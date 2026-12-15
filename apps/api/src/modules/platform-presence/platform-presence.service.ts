@@ -108,8 +108,12 @@ export class PlatformPresenceService implements OnModuleInit {
       typeof this.forwarderService.registerPlatformPresenceProvider === "function"
     ) {
       this.forwarderService.registerPlatformPresenceProvider(
-        (driverId, platformCode) =>
-          this.getDriverPlatformPresenceForForwarder(driverId, platformCode),
+        (driverId, platformCode, options) =>
+          this.getDriverPlatformPresenceForForwarder(
+            driverId,
+            platformCode,
+            options,
+          ),
       );
     }
   }
@@ -117,8 +121,16 @@ export class PlatformPresenceService implements OnModuleInit {
   async getDriverPlatformPresenceForForwarder(
     driverId: string,
     platformCode: PlatformCode,
+    options?: {
+      executor?: Pick<import("../../common/db").DatabaseService, "query">;
+      lock?: boolean;
+    },
   ): Promise<PlatformPresenceRecord | null> {
-    const presences = await this.listStoredForDriver(driverId);
+    const presences = await this.listStoredForDriver(
+      driverId,
+      options?.executor,
+      options?.lock,
+    );
     const record = presences.find((item) => item.platformCode === platformCode);
     if (!record) {
       if (this.requiresAccountBinding(platformCode)) {
@@ -126,7 +138,11 @@ export class PlatformPresenceService implements OnModuleInit {
       }
       return null;
     }
-    const context = await this.resolveSuspensionContext(driverId);
+    const context = await this.resolveSuspensionContext(
+      driverId,
+      undefined,
+      options?.executor,
+    );
     const adapterHealth = this.listAdapterHealthSafely();
     const adapterStatus = this.mapAdapterStatus(
       record.platformCode,
@@ -143,10 +159,12 @@ export class PlatformPresenceService implements OnModuleInit {
 
   private async listStoredForDriver(
     driverId: string,
+    executor?: Pick<import("../../common/db").DatabaseService, "query">,
+    lock = false,
   ): Promise<PlatformPresenceRecord[]> {
     const map = this.memory.get(driverId);
     const records = this.dbEnabled()
-      ? await this.repo!.listByDriver(driverId)
+      ? await this.repo!.listByDriver(driverId, executor, lock)
       : map
         ? Array.from(map.values())
         : [];
@@ -1449,6 +1467,7 @@ export class PlatformPresenceService implements OnModuleInit {
   private async resolveSuspensionContext(
     driverId: string,
     target?: MatchingSuppressionScopeTarget,
+    executor?: Pick<import("../../common/db").DatabaseService, "query">,
   ): Promise<{
     onLeave: boolean;
     incidentHeld: boolean;
@@ -1456,6 +1475,23 @@ export class PlatformPresenceService implements OnModuleInit {
   }> {
     const hasListFn =
       typeof this.repo?.listDriverMatchingSuppressions === "function";
+    if (executor) {
+      // Execute sequentially on a transactional PoolClient rather than
+      // Promise.all to avoid concurrent query contention on one PG client.
+      const onLeave =
+        (await this.driverLeaveService?.isDriverOnLeave(driverId)) ?? false;
+      const incidentHeld =
+        (await this.repo?.hasActiveIncidentHold(driverId, target, executor)) ??
+        false;
+      const persistedSuppressions = hasListFn
+        ? await this.repo!.listDriverMatchingSuppressions(driverId, executor)
+        : null;
+      return {
+        onLeave: Boolean(onLeave),
+        incidentHeld: Boolean(incidentHeld),
+        persistedSuppressions: persistedSuppressions ?? null,
+      };
+    }
     const [onLeave, incidentHeld, persistedSuppressions] = await Promise.all([
       this.driverLeaveService?.isDriverOnLeave(driverId) ?? Promise.resolve(false),
       this.repo?.hasActiveIncidentHold(driverId, target) ??

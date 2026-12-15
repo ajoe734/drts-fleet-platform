@@ -91,6 +91,33 @@ export class ForwarderRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
+  async withTransaction<T>(
+    fn: (executor: Pick<DatabaseService, "query">) => Promise<T>,
+  ): Promise<{ executed: true; value: T } | { executed: false }> {
+    if (
+      !this.isEnabled() ||
+      typeof this.databaseService?.connect !== "function"
+    ) {
+      return { executed: false };
+    }
+    const client = await this.databaseService.connect();
+    try {
+      await client.query("BEGIN");
+      const value = await fn(client);
+      await client.query("COMMIT");
+      return { executed: true, value };
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // preserve original failure
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async loadState(): Promise<ForwarderState> {
     if (!this.isEnabled()) {
       return {
@@ -445,17 +472,22 @@ export class ForwarderRepository {
 
   async findOrderByMirrorId(
     mirrorOrderId: string,
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+    lock = false,
   ): Promise<ForwardedOrderRecord | null> {
-    if (!this.isEnabled()) {
+    if (!this.isEnabled() && executor === this.databaseService) {
+      return null;
+    }
+    if (!executor) {
       return null;
     }
 
-    const result = await this.databaseService!.query<JsonRecordRow>(
+    const result = await executor.query<JsonRecordRow>(
       `
         SELECT record
         FROM ops.phase1_forwarded_orders
         WHERE mirror_order_id = $1
-        LIMIT 1
+        LIMIT 1${lock ? " FOR UPDATE" : ""}
       `,
       [mirrorOrderId],
     );
@@ -478,14 +510,21 @@ export class ForwarderRepository {
    * release from an expired prior acquisition can ever collide with a
    * newer holder.
    *
+   * Claims start in `state: "claimed"` and transition to `state: "dispatched"`
+   * right before `adapter.accept` is invoked (`markAcceptRelayDispatched`).
+   * A `"dispatched"` claim is NEVER stale-reclaimed on timeout by a same-round
+   * retry (`COALESCE(state, 'claimed') <> 'dispatched'`), preventing duplicate
+   * external adapter dispatches when the writer is still awaiting adapter return.
+   *
    * The conditional UPDATE's WHERE clause requires the ORDER's own live
    * status/round/candidate eligibility AND claim vacancy/staleness to hold
    * atomically in one SQL statement. In persistence mode, `rowCount === 0`
    * NEVER fails open to `"acquired"`: one authoritative readback classifies
-   * the row as `"held_by_other"` (active non-stale claim for this round+driver),
-   * `"already_completed"` (already moved past `broadcasted` with this driver
-   * accepted), or `"not_acquired"` (missing row, round/candidate mismatch,
-   * other non-broadcasted state, or unexpected zero-row CAS).
+   * the row as `"held_by_other"` (active non-stale or already-dispatched claim
+   * for this round+driver), `"already_completed"` (already moved past
+   * `broadcasted` with this driver accepted), or `"not_acquired"` (missing row,
+   * round/candidate mismatch, other non-broadcasted state, or unexpected
+   * zero-row CAS).
    */
   async claimAcceptRelay(input: {
     mirrorOrderId: string;
@@ -506,6 +545,8 @@ export class ForwarderRepository {
       requestId: input.requestId,
       instanceId: input.instanceId,
       claimId: input.claimId,
+      state: "claimed",
+      dispatchedAt: null,
       claimedAt: new Date().toISOString(),
     };
     const staleBefore = new Date(
@@ -539,8 +580,13 @@ export class ForwarderRepository {
               false
             )
             OR (record->'acceptRelayClaims'->$4::text->>'driverId') IS DISTINCT FROM $4::text
-            OR (record->'acceptRelayClaims'->$4::text->>'claimedAt') IS NULL
-            OR (record->'acceptRelayClaims'->$4::text->>'claimedAt')::timestamptz < $5::timestamptz
+            OR (
+              COALESCE(record->'acceptRelayClaims'->$4::text->>'state', 'claimed') <> 'dispatched'
+              AND (
+                (record->'acceptRelayClaims'->$4::text->>'claimedAt') IS NULL
+                OR (record->'acceptRelayClaims'->$4::text->>'claimedAt')::timestamptz < $5::timestamptz
+              )
+            )
           )
           AND (
             record->'acceptRelayClaim' IS NULL
@@ -552,8 +598,13 @@ export class ForwarderRepository {
               false
             )
             OR (record->'acceptRelayClaim'->>'driverId') IS DISTINCT FROM $4::text
-            OR (record->'acceptRelayClaim'->>'claimedAt') IS NULL
-            OR (record->'acceptRelayClaim'->>'claimedAt')::timestamptz < $5::timestamptz
+            OR (
+              COALESCE(record->'acceptRelayClaim'->>'state', 'claimed') <> 'dispatched'
+              AND (
+                (record->'acceptRelayClaim'->>'claimedAt') IS NULL
+                OR (record->'acceptRelayClaim'->>'claimedAt')::timestamptz < $5::timestamptz
+              )
+            )
           )
       `,
       [
@@ -593,7 +644,8 @@ export class ForwarderRepository {
       currentClaim &&
       currentClaim.offerEpoch === input.offerEpoch &&
       currentClaim.driverId === input.driverId &&
-      currentClaim.claimedAt >= staleBefore
+      (currentClaim.state === "dispatched" ||
+        currentClaim.claimedAt >= staleBefore)
     ) {
       return "held_by_other";
     }
@@ -601,25 +653,100 @@ export class ForwarderRepository {
   }
 
   /**
+   * Atomically promotes our own `"claimed"` accept relay claim to `"dispatched"`
+   * while verifying the order is still `broadcasted`, on `offerEpoch`, has
+   * `driverId` in `candidateDriverIds`, and we still hold the exact `claimId`.
+   * Returns the updated canonical `ForwardedOrderRecord` when committed, or
+   * `null` if any precondition or claim ownership changed concurrently.
+   */
+  async markAcceptRelayDispatched(
+    input: {
+      mirrorOrderId: string;
+      offerEpoch: number;
+      driverId: string;
+      instanceId: string;
+      claimId: string;
+      dispatchedAt: string;
+    },
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+  ): Promise<ForwardedOrderRecord | null> {
+    if (!this.isEnabled() && executor === this.databaseService) {
+      return null;
+    }
+    if (!executor) {
+      return null;
+    }
+    const result = await executor.query<JsonRecordRow>(
+      `
+        UPDATE ops.phase1_forwarded_orders
+        SET record = jsonb_set(
+          record,
+          ARRAY['acceptRelayClaims', $4::text],
+          (record->'acceptRelayClaims'->$4::text) || jsonb_build_object(
+            'state', 'dispatched',
+            'dispatchedAt', $6::text
+          ),
+          true
+        )
+        WHERE mirror_order_id = $1
+          AND status = 'broadcasted'
+          AND ${buildEffectiveOfferEpochSql("record", "status")} = $3::bigint
+          AND (record->'candidateDriverIds') ? $4::text
+          AND jsonb_typeof(record->'acceptRelayClaims') = 'object'
+          AND jsonb_typeof(record->'acceptRelayClaims'->$4::text) = 'object'
+          AND (record->'acceptRelayClaims'->$4::text->>'instanceId') = $2::text
+          AND jsonb_typeof(record->'acceptRelayClaims'->$4::text->'offerEpoch') = 'number'
+          AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch') ~ '^[0-9]+$'
+          AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch')::bigint = $3::bigint
+          AND (record->'acceptRelayClaims'->$4::text->>'driverId') = $4::text
+          AND (record->'acceptRelayClaims'->$4::text->>'claimId') = $5::text
+          AND COALESCE(record->'acceptRelayClaims'->$4::text->>'state', 'claimed') <> 'dispatched'
+        RETURNING record
+      `,
+      [
+        input.mirrorOrderId,
+        input.instanceId,
+        input.offerEpoch,
+        input.driverId,
+        input.claimId,
+        input.dispatchedAt,
+      ],
+    );
+    const row = result.rows[0];
+    return row
+      ? this.parseRecord<ForwardedOrderRecord>(
+          row.record,
+          "ops.phase1_forwarded_orders",
+        )
+      : null;
+  }
+
+  /**
    * Best-effort release of OUR OWN accept-relay claim, used when a
    * post-claim re-check invalidates an in-flight accept before adapter
    * dispatch. The WHERE clause requires every possession field of the claim
    * to still match the exact acquisition (`instanceId` + `offerEpoch` +
-   * `driverId` + `claimId`) so a delayed release from an earlier expired
-   * acquisition can never clear a newer holder's claim — even on the same
-   * process instance, and never clears another driver's concurrent claim.
+   * `driverId` + `claimId`) AND `state <> 'dispatched'`, so neither a
+   * delayed release from an earlier expired acquisition nor a pre-dispatch
+   * cleanup can ever clear a newer holder's or already-dispatched claim.
    */
-  async releaseAcceptRelayClaim(input: {
-    mirrorOrderId: string;
-    offerEpoch: number;
-    driverId: string;
-    instanceId: string;
-    claimId: string;
-  }): Promise<void> {
-    if (!this.isEnabled()) {
+  async releaseAcceptRelayClaim(
+    input: {
+      mirrorOrderId: string;
+      offerEpoch: number;
+      driverId: string;
+      instanceId: string;
+      claimId: string;
+    },
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+  ): Promise<void> {
+    if (!this.isEnabled() && executor === this.databaseService) {
       return;
     }
-    await this.databaseService!.query(
+    if (!executor) {
+      return;
+    }
+    await executor.query(
       `
         UPDATE ops.phase1_forwarded_orders
         SET record = CASE
@@ -637,6 +764,7 @@ export class ForwarderRepository {
           AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch')::bigint = $3::bigint
           AND (record->'acceptRelayClaims'->$4::text->>'driverId') = $4::text
           AND (record->'acceptRelayClaims'->$4::text->>'claimId') = $5::text
+          AND COALESCE(record->'acceptRelayClaims'->$4::text->>'state', 'claimed') <> 'dispatched'
       `,
       [
         input.mirrorOrderId,

@@ -7143,6 +7143,12 @@ export interface ForwardedOrderAcceptRelayClaim {
   // same-process concurrent callers nor a delayed release from an earlier
   // expired acquisition can collide with a newer claim holder.
   claimId?: string;
+  // Distinguishes pre-dispatch `"claimed"` (recoverable after staleness timeout
+  // if the holder crashed before calling the adapter) from `"dispatched"` (external
+  // adapter.accept has been committed for dispatch and must NOT be reclaimed
+  // on timeout by a same-round retry).
+  state?: "claimed" | "dispatched";
+  dispatchedAt?: string | null;
   claimedAt: string;
 }
 
