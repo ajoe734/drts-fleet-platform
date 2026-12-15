@@ -56,6 +56,8 @@ const results = await Promise.all(
 // 重播同一前綴時重呼 executeFault 只會讀回既有 record，不會重送邊界。
 // assessExecutedRecovery 沿用正式 assessRecovery，另拒絕 fault.atMs 早於
 // execution.dispatchedAtMs（首次實際邊界呼叫）的證據；登記、結算或重播時刻不能取代實呼。
+// 首次執行所用的不可變 trigger 快照同時固定評估用 handoff 與期限；重播的
+// 排程結果必須與該快照全等，否則回 execution_trigger_mismatch 而不給恢復信用。
 ```
 
 `plan` 包含非空字串 `seed`、`callIdHash`、`sessionIdHash`、`operationRef`，非負整數 `generation`、`startedAtMs`，正整數 `triggerTimeoutMs`、`recoveryTimeoutMs`、`cleanupTimeoutMs`，以及不重複的 `faults` 陣列。沒有席位交接須明列 `handoff: null`，有交接則預先固定 `{ handoffId, lease, mediaAckVersion }`。ID 依同一 run 的關聯方式比對，保留原始讀回在受控記憶體內。不可把 schedule、業務 ID、原始聲音或憑證寫入公開診斷。
@@ -109,7 +111,7 @@ if (record.status !== "ineligible")
 
 去重鍵由 `runIdHash`、`trigger.callIdHash`、`sessionIdHash`、`generation`、`operationRef`、`kind` 及 `triggerId` 以 `JSON.stringify` 編碼成單一字串（而非以分隔字元 `join`）：任一欄位本身若含有分隔字元，單純 `join` 會讓兩組不同的元組拼出同一個字串而互相覆蓋；`JSON.stringify` 的引號與逸出規則讓每個欄位邊界保持無歧義，即使欄位值本身帶有任意控制字元也不會碰撞。這與 §0.7 要求的隔離維度一致：錯通話、錯 session、錯代次、別筆操作或不同故障種類都落在不同鍵，互不影響、互不阻塞。同一鍵不論是在第一次邊界呼叫已完成後才重播，或是在仍進行中時就並行再送一次，`executeFault` 都只回傳同一筆既有 record（附帶同一個 `promise`），邊界函式只會被呼叫一次——這正是直接逐次呼叫邊界會造成的重複副作用。
 
-`executeFault` 將首次實際呼叫邊界的單調時刻留在 `dispatchedAtMs`（未呼叫為 `null`）。正式接法用 `assessExecutedRecovery` 沿用 `assessRecovery` 全部判定，但拒絕 `fault.atMs < dispatchedAtMs`；不能用較早的 BYE／恢復證據，或登記、結算、重播時刻，冒充此次派送造成的故障。`executeFault` 在派送邊界前會把呼叫當下的 `trigger` 及非空 `handoff` 複製凍結成快照，去重鍵與實際交給邊界的物件都固定在這份快照上；呼叫端若在登記之後、邊界真正呼叫之前，原地改寫了同一個 `trigger` 物件（例如把同一個可變欄位重複用於下一個代次的排程結果），不會回頭污染已登記的這一次派送——快照與即時物件分離正是為了阻擋這種登記時機與派送內容不一致的情形。
+`executeFault` 將首次實際呼叫邊界的單調時刻留在 `dispatchedAtMs`（未呼叫為 `null`）。正式接法用 `assessExecutedRecovery` 沿用 `assessRecovery` 全部判定，但拒絕 `fault.atMs < dispatchedAtMs`；不能用較早的 BYE／恢復證據，或登記、結算、重播時刻，冒充此次派送造成的故障。先按首次派送固定的 trigger 快照評估，並拒絕與該快照不全等的傳入 trigger（`execution_trigger_mismatch`）；同鍵重播不能放寬 handoff 或期限，同內容新物件可以晚重評。時序錯誤以正式故障分類呈現（例如掛斷為 `SIP_SIGNALING`，細節為 `fault_before_dispatch`），且若 baseline／confirmation 已先失敗不改寫首敗；後續 recovery／receipt／handoff／cleanup 失敗也不能蓋過 fault 時序首敗，清理結果仍獨立呈現。`executeFault` 在派送邊界前會把呼叫當下的 `trigger` 及非空 `handoff` 複製凍結成快照，去重鍵與實際交給邊界的物件都固定在這份快照上；呼叫端若在登記之後、邊界真正呼叫之前，原地改寫了同一個 `trigger` 物件（例如把同一個可變欄位重複用於下一個代次的排程結果），不會回頭污染已登記的這一次派送——快照與即時物件分離正是為了阻擋這種登記時機與派送內容不一致的情形。
 
 record 的 `status` 依序經過 `"pending"`（已登記，但結果尚未確定——此時不得視為成功）到終態之一：`"succeeded"`、`"failed"`（邊界 reject 一般錯誤）、`"cancelled"`（邊界 reject `FaultExecutionCancelled`，或在邊界真正開始前就被 `cancelFault` 攔截，兩者都表示這次不該執行而非執行失敗）或 `"unknown"`（見下段）。`dispatched` 欄位只在邊界真正開始呼叫的那一刻才從 `false` 變成 `true`——登記（`ledger` 已有這筆 record）與派送（邊界函式真的被呼叫）是兩個不同時間點，兩者之間有一個微任務的間隙（見下段取消）。`lastSuccessfulStage`／`firstFailedStage` 取值於 `"registered"`、`"dispatched"`、`"settled"`（`EXECUTION_STAGES`）或 `"dispatch"`／`"boundary"`（`firstFailedStage` 的實際值），與 `assessRecovery` 既有欄位同構，方便沿用同一套檢視習慣。不符合 `status: "triggered"` 的輸入回傳 `status: "ineligible"`，`dispatched` 為 `false`，邊界完全不會被呼叫；`reason` 為 `"waiting"`、`"timeout"`、`"not_triggered"` 之一，或是下段的 `"recovery_timeout"`。
 
@@ -121,7 +123,7 @@ record 的 `status` 依序經過 `"pending"`（已登記，但結果尚未確定
 
 `awaitFaultSettlement(record, deadlineSignal)` 是前述單筆逾時判定的正式對外介面：直接 `await record.promise` 在邊界永遠不回應時會無限等待，這個函式改成與呼叫端自備的 `deadlineSignal`（一個在呼叫端自己的單調時鐘抵達所選截止時刻時才會 resolve、附帶當下 `nowMs` 的 promise）賽跑，保證回傳不晚於那個截止時刻；本模組本身不啟動任何計時器，時鐘推進的動作完全由呼叫端持有與觸發。若截止訊號先到且 record 仍是 `"pending"` 且已過 `cleanupDeadlineMs`，就依與 `sweepFaultLedger` 相同的規則處理（已派送為 `unknown`，未派送為 `ineligible`）；若邊界先真的結算，依結算時刻分類並回傳真實結果或逾期 unknown；同刻的微任務排序不會讓逾期變成功。回傳同一 record，後到結果寫入 `lateResult`，不會重送或掩蓋首敗。
 
-一般 reject（包括無值、`null`、`0`）和同步 throw（包括 `false`、`null`）均為 `failed`，無錯誤訊息時 reason 為 `boundary_rejected`；只有 `FaultExecutionCancelled` 是 `cancelled`。同步 return `null` 或 Promise resolve `undefined` 仍是成功。截止後的拒絕保留 `unknown` 首敗並另記 `lateResult.status: "failed"`，不因拒絕值為 falsy 而變成成功。
+一般 reject（包括無值、`null`、`0`）和同步 throw（包括 `false`、`null`）均為 `failed`，無錯誤訊息（包括 `new Error("")`）時 reason 為 `boundary_rejected`，原始拒絕值仍留在 `error`；只有 `FaultExecutionCancelled` 是 `cancelled`。對 foreign thenable 僅讀取一次 `then` 並以原物件作接收者，在 Promise 結算時才讀時鐘；同步值仍在邊界返回當下結算。同步 return `null` 或 Promise resolve `undefined` 仍是成功。截止後的拒絕保留 `unknown` 首敗並另記 `lateResult.status: "failed"`，不因拒絕值為 falsy 而變成成功。
 
 這整個帳本只活在目前行程的記憶體裡，是同一 run 內的最佳努力去重，不是跨程序的冪等保證；行程重啟後 ledger 清空，不代表之前已執行過的觸發事件還能被辨識。若呼叫端需要跨程序的冪等，須自行在邊界那一側用等同去重鍵（`runIdHash` + 通話 + session + 代次 + 操作 + 故障種類 + `triggerId`）做持久化約束，這不是本模組能補足或聲稱已達成的保證。
 

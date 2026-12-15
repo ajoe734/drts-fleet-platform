@@ -1246,7 +1246,7 @@ test("official readback rejects fault evidence predating the first real boundary
       assert.equal(evaluate(85).reason, "fault_before_dispatch");
       assert.equal(evaluate(85).firstFailedStage, "fault");
       assert.equal(evaluate(85).lastSuccessfulStage, "confirmation");
-      assert.equal(evaluate(85).failureCategory, "FAULT_TIMING");
+      assert.equal(evaluate(85).failureCategory, "SIP_SIGNALING");
       assert.equal(evaluate(85).recoveryMs, null);
       const invalid = {
         ...observations,
@@ -1276,6 +1276,306 @@ test("official readback rejects fault evidence predating the first real boundary
     );
     assert.equal(calls, 1);
   }
+});
+
+test("executed assessment pins the original trigger across mutation, replay and distinct occurrences", async () => {
+  const first = scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
+  const alternatives = [
+    scheduleFaults(
+      { ...hangupPlan, generation: 4 },
+      [{ ...hangupAccepted, generation: 4 }],
+      20,
+    )[0],
+    scheduleFaults(
+      { ...hangupPlan, callIdHash: "c".repeat(64) },
+      [{ ...hangupAccepted, callIdHash: "c".repeat(64) }],
+      20,
+    )[0],
+    scheduleFaults(
+      { ...hangupPlan, sessionIdHash: "d".repeat(64) },
+      [{ ...hangupAccepted, sessionIdHash: "d".repeat(64) }],
+      20,
+    )[0],
+    scheduleFaults(
+      { ...hangupPlan, operationRef: "other" },
+      [{ ...hangupAccepted, operationRef: "other" }],
+      20,
+    )[0],
+    scheduleFaults(
+      hangupPlan,
+      [{ ...hangupAccepted, eventId: "other" }],
+      20,
+    )[0],
+    scheduleFaults(
+      { ...hangupPlan, faults: ["worker_restart"] },
+      [hangupAccepted],
+      20,
+    )[0],
+  ];
+  for (const other of alternatives) {
+    const ledger = createFaultExecutionLedger();
+    const original = structuredClone(other);
+    const calls = [];
+    const record = executeFault(
+      ledger,
+      runIdHash,
+      other,
+      {
+        [other.kind]: (snapshot) => {
+          calls.push(snapshot);
+          return "ok";
+        },
+      },
+      20,
+    );
+    Object.assign(other, first);
+    await record.promise;
+    assert.deepEqual(calls, [original]);
+    assert.equal(getFaultRecord(ledger, runIdHash, other), null);
+    assert.equal(
+      assessExecutedRecovery(record, other, hangupObservations(), 72, readback)
+        .ok,
+      false,
+    );
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        original,
+        hangupObservations(),
+        72,
+        readback,
+      ).ok,
+      false,
+    );
+  }
+
+  for (const overrides of [
+    { handoff: { handoffId: "h1", lease: 2, mediaAckVersion: 3 } },
+    { recoveryTimeoutMs: 49 },
+    { cleanupTimeoutMs: 1 },
+  ]) {
+    const ledger = createFaultExecutionLedger();
+    const plan = { ...hangupPlan, ...overrides };
+    const trigger = scheduleFaults(plan, [hangupAccepted], 20)[0];
+    const gate = deferred();
+    const clock = mutableClock(20);
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      {
+        hangup: () => {
+          calls++;
+          return gate.promise;
+        },
+      },
+      clock,
+    );
+    await Promise.resolve();
+    clock.advanceTo(21);
+    gate.resolve("ok");
+    await record.promise;
+    const observations = hangupObservations();
+    const expected = overrides.handoff
+      ? "unverified_connection"
+      : overrides.recoveryTimeoutMs
+        ? "recovery_timeout"
+        : "cleanup_timeout";
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        structuredClone(trigger),
+        observations,
+        72,
+        readback,
+      ).reason,
+      expected,
+    );
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        structuredClone(trigger),
+        observations,
+        85,
+        readback,
+      ).reason,
+      expected,
+    );
+    const replay = scheduleFaults(hangupPlan, [hangupAccepted], 85)[0];
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        replay,
+        {
+          hangup: () => {
+            calls++;
+          },
+        },
+        clock,
+      ),
+      record,
+    );
+    const assessment = assessExecutedRecovery(
+      record,
+      replay,
+      observations,
+      85,
+      readback,
+    );
+    assert.equal(assessment.ok, false);
+    assert.equal(assessment.reason, "execution_trigger_mismatch");
+    assert.equal(calls, 1);
+  }
+  const ledger = createFaultExecutionLedger();
+  const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
+  const record = executeFault(
+    ledger,
+    runIdHash,
+    trigger,
+    { hangup: () => "ok" },
+    20,
+  );
+  await record.promise;
+  assert.equal(
+    assessExecutedRecovery(
+      record,
+      structuredClone(trigger),
+      hangupObservations(),
+      85,
+      readback,
+    ).ok,
+    true,
+  );
+});
+
+test("earliest fault timing failure survives downstream receipt, handoff, recovery and cleanup failures", async () => {
+  const ledger = createFaultExecutionLedger();
+  const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
+  const clock = mutableClock(20);
+  const record = executeFaultWithClock(
+    ledger,
+    runIdHash,
+    trigger,
+    { hangup: () => "ok" },
+    clock,
+  );
+  clock.advanceTo(22);
+  await record.promise;
+  const alterations = [
+    (o) => {
+      o.cleanup.openChannels = 1;
+    },
+    (o) => {
+      delete o.recovery;
+    },
+    (o) => {
+      o.recovery.durableCommitCount = 2;
+    },
+    (o) => {
+      o.recovery.handoff = { publicStatus: "connected" };
+    },
+    (o) => {
+      delete o.cleanup;
+    },
+  ];
+  for (const [index, change] of alterations.entries()) {
+    const observations = hangupObservations();
+    change(observations);
+    const assessment = assessExecutedRecovery(
+      record,
+      trigger,
+      observations,
+      72,
+      readback,
+    );
+    assert.equal(assessment.reason, "fault_before_dispatch", `case ${index}`);
+    assert.equal(assessment.firstFailedStage, "fault");
+    assert.equal(assessment.lastSuccessfulStage, "confirmation");
+    assert.equal(assessment.failureCategory, "SIP_SIGNALING");
+    assert.equal(assessment.recoveryMs, null);
+    assert.equal(
+      assessment.cleanup,
+      index === 0 ? "leaked" : index === 4 ? "missing" : "clean",
+    );
+  }
+  for (const [field, expected] of [
+    ["before", "baseline"],
+    ["confirmation", "confirmation"],
+  ]) {
+    const observations = hangupObservations();
+    delete observations[field];
+    assert.equal(
+      assessExecutedRecovery(record, trigger, observations, 72, readback)
+        .firstFailedStage,
+      expected,
+    );
+  }
+});
+
+test("thenables read then exactly once, preserve receiver and settle like native Promise resolution", async () => {
+  for (const reject of [true, false]) {
+    let reads = 0;
+    let invoked = 0;
+    const thenable = {
+      get then() {
+        if (++reads === 1)
+          return function (resolve, rejectResult) {
+            assert.equal(this, thenable);
+            invoked++;
+            if (reject) rejectResult(new Error("refused"));
+            else resolve("ok");
+          };
+        return undefined;
+      },
+    };
+    const record = executeFault(
+      createFaultExecutionLedger(),
+      runIdHash,
+      triggeredFor("hangup", 20, 20),
+      { hangup: () => thenable },
+      20,
+    );
+    await record.promise;
+    assert.equal(reads, 1);
+    assert.equal(invoked, 1);
+    assert.equal(record.status, reject ? "failed" : "succeeded");
+    assert.equal(record.reason, reject ? "refused" : null);
+  }
+  for (const failure of [new Error(), new Error(""), undefined]) {
+    const record = executeFault(
+      createFaultExecutionLedger(),
+      runIdHash,
+      triggeredFor("hangup", 20, 20),
+      { hangup: () => Promise.reject(failure) },
+      20,
+    );
+    await record.promise;
+    assert.equal(record.status, "failed");
+    assert.equal(record.reason, "boundary_rejected");
+    assert.equal(record.error, failure);
+  }
+  let getterReads = 0;
+  const getterError = new Error("getter_refused");
+  const getterRecord = executeFault(
+    createFaultExecutionLedger(),
+    runIdHash,
+    triggeredFor("hangup", 20, 20),
+    {
+      hangup: () => ({
+        get then() {
+          getterReads++;
+          throw getterError;
+        },
+      }),
+    },
+    20,
+  );
+  await getterRecord.promise;
+  assert.equal(getterReads, 1);
+  assert.equal(getterRecord.status, "failed");
+  assert.equal(getterRecord.error, getterError);
 });
 
 test("queued dispatch rechecks recovery deadline and respects pre-dispatch sweep", async () => {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { assessRecovery, FAULT_KINDS } from "./fault-policy.mjs";
 
 // This module executes a `scheduleFaults` trigger at most once per run. It
@@ -192,7 +193,7 @@ function settleBoundary(record, now, outcome, rejected, error) {
     record.status =
       error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
     record.ok = false;
-    record.reason = error?.message ?? "boundary_rejected";
+    record.reason = error?.message || "boundary_rejected";
   } else {
     record.status = "succeeded";
     record.ok = true;
@@ -281,6 +282,10 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
   }
 
   const record = pendingRecord(key, snapshot, nowMs);
+  // Assessment must use the exact context sent to the boundary, not a later
+  // schedule result (or a caller-mutated object). Keep this pin immutable even
+  // though the observable record's status/cleanup fields evolve over time.
+  Object.defineProperty(record, "triggerSnapshot", { value: snapshot });
   ledger.byKey.set(key, record);
 
   record.promise = Promise.resolve().then(() => {
@@ -301,15 +306,23 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     let result;
     try {
       result = boundary(snapshot);
-      if (
-        result !== null &&
-        result !== undefined &&
-        typeof result.then === "function"
-      )
-        return Promise.resolve(result).then(
-          (outcome) => settleBoundary(record, now, outcome, false, null),
-          (error) => settleBoundary(record, now, null, true, error),
-        );
+      // Read `then` only once. Promise.resolve(result) would read it again
+      // for a foreign thenable; an accessor can return different functions
+      // on successive reads (including undefined) and silently lose a reject.
+      // Assimilate the captured method asynchronously with its original
+      // receiver, retaining native Promise resolution/rejection semantics.
+      if (result !== null && result !== undefined) {
+        const then = result.then;
+        if (fn(then))
+          return Promise.resolve({
+            then(resolve, reject) {
+              then.call(result, resolve, reject);
+            },
+          }).then(
+            (outcome) => settleBoundary(record, now, outcome, false, null),
+            (error) => settleBoundary(record, now, null, true, error),
+          );
+      }
     } catch (error) {
       return settleBoundary(record, now, null, true, error);
     }
@@ -332,21 +345,50 @@ export function assessExecutedRecovery(
   readback,
 ) {
   if (record.status !== "succeeded" || record.firstFailedStage) return record;
-  const assessment = assessRecovery(trigger, observed, nowMs, readback);
-  if (
-    assessment.ok &&
-    (!nat(record.dispatchedAtMs) ||
-      observed?.fault?.atMs < record.dispatchedAtMs)
-  )
+  const snapshot = record.triggerSnapshot;
+  if (!snapshot) throw new TypeError("invalid_record");
+  const assessment = assessRecovery(snapshot, observed, nowMs, readback);
+  if (!isDeepStrictEqual(trigger, snapshot)) {
+    // A different scheduling context must not claim this occurrence's result,
+    // even when its dedupe key happens to match. Never widen the original
+    // handoff or deadlines on a replay. Keep cleanup from the original proof.
+    const faultCategory = assessRecovery(
+      snapshot,
+      { ...observed, fault: null },
+      nowMs,
+      readback,
+    ).failureCategory;
     return {
       ...assessment,
       ok: false,
-      lastSuccessfulStage: "confirmation",
-      firstFailedStage: "fault",
-      failureCategory: "FAULT_TIMING",
-      reason: "fault_before_dispatch",
+      lastSuccessfulStage: null,
+      firstFailedStage: "trigger",
+      failureCategory: faultCategory,
+      reason: "execution_trigger_mismatch",
       recoveryMs: null,
     };
+  }
+  if (
+    !nat(record.dispatchedAtMs) ||
+    observed?.fault?.atMs < record.dispatchedAtMs
+  ) {
+    // Re-run only the fault gate with its observation withheld: this keeps
+    // earlier baseline/confirmation failures ahead of the timing failure,
+    // regardless of later receipt, handoff or cleanup errors. Cleanup remains
+    // the independent verdict from the unmodified official assessment.
+    const beforeFault = assessRecovery(
+      snapshot,
+      { ...observed, fault: null },
+      nowMs,
+      readback,
+    );
+    if (beforeFault.firstFailedStage === "fault")
+      return {
+        ...beforeFault,
+        reason: "fault_before_dispatch",
+        cleanup: assessment.cleanup,
+      };
+  }
   return assessment;
 }
 
