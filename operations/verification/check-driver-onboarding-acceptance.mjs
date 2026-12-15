@@ -384,13 +384,24 @@ function extractGithubRepo(value) {
 }
 
 // Matches a `git remote get-url origin` value in either the HTTPS or SSH
-// form GitHub issues, with or without a trailing ".git" - purely offline
-// (reads this checkout's own local git config; never contacts the network).
+// form GitHub issues - purely offline (reads this checkout's own local git
+// config; never contacts the network). A trailing ".git" is stripped from
+// the raw URL *before* this pattern runs (see extractGithubRepoFromRemoteUrl
+// below), not matched by an optional group inside the pattern itself: the
+// repo-name character class below legitimately allows "." (real GitHub repo
+// names can contain dots), so an optional `(?:\.git)?` placed after a greedy
+// capture group never gets a chance to match anything - the greedy group
+// itself consumes the literal ".git" as part of the "repo" capture, silently
+// producing "owner/repo.git" instead of "owner/repo".
 const GIT_REMOTE_GITHUB_PATTERN =
-  /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\.git)?\/?$/;
+  /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\/?$/;
 function extractGithubRepoFromRemoteUrl(remoteUrl) {
   if (typeof remoteUrl !== "string") return null;
-  const match = GIT_REMOTE_GITHUB_PATTERN.exec(remoteUrl.trim());
+  const trimmed = remoteUrl.trim();
+  const withoutGitSuffix = trimmed.endsWith(".git")
+    ? trimmed.slice(0, -".git".length)
+    : trimmed;
+  const match = GIT_REMOTE_GITHUB_PATTERN.exec(withoutGitSuffix);
   return match ? `${match[1]}/${match[2]}`.toLowerCase() : null;
 }
 
@@ -477,9 +488,12 @@ export function validateProvenance(bundle, options = {}) {
   //
   // Checking the two run URLs only against *each other* is not enough
   // either: both can be consistently substituted with the same unrelated
-  // repository and still "agree". When an offline-verifiable expected
-  // repository is available (options.expectedRepo), both run URLs are
-  // checked against it directly instead of merely against each other.
+  // repository and still "agree". An offline-verifiable expected repository
+  // (options.expectedRepo) is therefore required for this check to mean
+  // anything; when it cannot be established at all (no --expected-repo and
+  // git could not resolve this checkout's own origin either), that is a
+  // failure to verify, not an implicit pass via a weaker mutual-match-only
+  // fallback.
   const sharedRunUrl = bundle.shared_dev_deploy?.run_url;
   const operationalRunUrl = bundle.operational_acceptance?.run_url;
   if (
@@ -496,8 +510,8 @@ export function validateProvenance(bundle, options = {}) {
       if (operationalRepo !== expectedRepo) {
         failures.push("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
       }
-    } else if (sharedRepo !== operationalRepo) {
-      failures.push("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
+    } else {
+      failures.push("EXPECTED_REPO_UNRESOLVABLE");
     }
   }
 
@@ -831,6 +845,40 @@ function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
   ) {
     contradictions.push("EXISTING_SESSION_REPLACED");
   }
+
+  // An explicit replay_rejected === false or existing_session_preserved ===
+  // false is itself a demonstrated failure of the UAT contract's one-time-
+  // use/session-integrity guarantee (UAT:16/18), regardless of which
+  // scenario label the case happens to carry - not only when the case's own
+  // scenario matches. A successful sibling case elsewhere must never
+  // silently offset either one (DRV-ONB-012-DEV finding #2).
+  if (entry.binding_outcome.replay_rejected === false) {
+    contradictions.push("REPLAY_NOT_REJECTED");
+  }
+  if (entry.binding_outcome.existing_session_preserved === false) {
+    contradictions.push("EXISTING_SESSION_NOT_PRESERVED");
+  }
+  // replay_rejected and existing_session_preserved describe two mutually
+  // exclusive explanations for why the *same* single activation attempt
+  // never completed a fresh bind: either the request actually reached the
+  // server and was rejected as a replay of an already-consumed invitation
+  // (replay_rejected), or the client already held a session and returned
+  // early without ever submitting anything
+  // (apps/driver-app/lib/api-client.ts:851-858's already-logged-in
+  // short-circuit, existing_session_preserved) - never both for one
+  // attempt. A client-side intercept that never reached the server is not
+  // itself proof of the server's one-time-use rejection (and vice versa),
+  // so a case claiming a definite (non-null) outcome for *both* fields at
+  // once is internally contradictory, whatever those two values are.
+  if (
+    entry.binding_outcome.replay_rejected !== null &&
+    entry.binding_outcome.existing_session_preserved !== null
+  ) {
+    contradictions.push(
+      "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+    );
+  }
+
   if (entry.binding_outcome.bound && !entry.binding_outcome.one_time_enforced) {
     // A completed bind that does not itself confirm one-time enforcement
     // does not demonstrate the UAT contract's core "一次性" guarantee, even
@@ -900,14 +948,10 @@ function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
       // separate, successful original bind is cross-checked against a
       // sibling case below, not against this case's own `bound` field.
       //
-      // An explicit replay_rejected === false is itself a demonstrated
-      // failure of the UAT contract's one-time-use guarantee (UAT:16/18) -
-      // it must be a contradiction, not merely "missing" evidence that a
-      // successful sibling case elsewhere could silently offset. Only a
-      // genuinely unknown/untested outcome (null) is "missing".
-      if (entry.binding_outcome.replay_rejected === false) {
-        contradictions.push("REPLAY_NOT_REJECTED");
-      } else if (entry.binding_outcome.replay_rejected !== true) {
+      // An explicit false is already a universal contradiction above
+      // (REPLAY_NOT_REJECTED); only a genuinely unknown/untested outcome
+      // (null) is "missing" here.
+      if (entry.binding_outcome.replay_rejected === null) {
         missing.push("REPLAY_REJECTION_NOT_CONFIRMED");
       }
       requireAttemptedChannelUsed(entry, missing, "REPLAY");
@@ -917,15 +961,10 @@ function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
       // A `bound === true` claim here is already flagged as the
       // EXISTING_SESSION_REPLACED contradiction above.
       //
-      // Same reasoning as replay_rejected above: an explicit
-      // existing_session_preserved === false is a demonstrated failure
-      // (UAT:16/18 - the original session was not preserved, even without
-      // a new device ever getting bound) and must be a contradiction, never
-      // just "missing" evidence a sibling success could offset. Only null
-      // (genuinely untested) is "missing".
-      if (entry.binding_outcome.existing_session_preserved === false) {
-        contradictions.push("EXISTING_SESSION_NOT_PRESERVED");
-      } else if (entry.binding_outcome.existing_session_preserved !== true) {
+      // Same reasoning as replay_rejected above: an explicit false is
+      // already a universal contradiction (EXISTING_SESSION_NOT_PRESERVED);
+      // only null (genuinely untested) is "missing" here.
+      if (entry.binding_outcome.existing_session_preserved === null) {
         missing.push("EXISTING_SESSION_PRESERVATION_NOT_CONFIRMED");
       }
       requireAttemptedChannelUsed(entry, missing, "EXISTING_SESSION");
@@ -946,15 +985,16 @@ function deriveStatus({ exclusions, contradictions, missing }) {
 }
 
 /**
- * Evaluates every case: own-fields pass first, then two cross-case passes,
- * in an order that matters. Duplicate first-use bind consumption for the
- * same invitation (across *any* channel, not just the same one - a single
- * invitation can only ever be bound once, however it was clicked) is
- * detected before the replay-rejection cross-check runs, so that a replay
- * case can never be pointed at an "original" bind that is itself already
- * contradictory because of that very duplication. Running them in the
- * other order let a replay stay marked "verified" against a sibling binding
- * that pass 2 was about to invalidate.
+ * Evaluates every case: own-fields pass first, then several cross-case
+ * passes, in an order that matters. Every pass that can invalidate a
+ * sibling case's own bound/verified status (duplicate first-use
+ * consumption, same-invitation-channel receipt divergence, a complete
+ * receipt_ref/binding_ref value claimed under more than one invitation, and
+ * duplicate-receipt taint) runs *before* the replay-rejection cross-check,
+ * so a replay can never be pointed at an "original" bind that one of those
+ * earlier passes is about to invalidate. Running the replay check earlier
+ * let it read a sibling as still "verified" the instant before a later pass
+ * invalidated it (DRV-ONB-012-DEV finding #3).
  */
 export function evaluateCases(cases, candidateSha, signingArtifacts) {
   const seenCaseIds = new Set();
@@ -1031,44 +1071,7 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       item.contradictions.push("DUPLICATE_BINDING_CONSUMPTION");
   }
 
-  // Cross-case pass 2 (must run after pass 1): replay_rejection must
-  // reference a sibling case (same invitation_ref, different case_id) that
-  // itself verified a completed bind - checked after duplicate-consumption
-  // contradictions are already attached, so a sibling that pass 1 just
-  // invalidated can never still read back as "verified" here.
-  for (const item of evaluated) {
-    if (item.scenario !== "replay_rejection") continue;
-    const original = evaluated.find(
-      (other) =>
-        other.case_id !== item.case_id &&
-        other.invitation_ref === item.invitation_ref &&
-        other.bound === true &&
-        deriveStatus(other) === "verified",
-    );
-    if (!original) {
-      item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
-    } else if (item.replayOfBindingRef !== original.bindingRef) {
-      // The replay must reference the *specific* evidence of the original
-      // bind it is replaying, not merely any verified sibling that happens
-      // to share the same invitation_ref.
-      item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
-    } else {
-      item.originalChannelUsed = original.channel_used;
-      if (
-        original.channel_used &&
-        item.channel_used === original.channel_used
-      ) {
-        // docs/04-uat/driver-onboarding-dual-channel-acceptance.md's replay
-        // row specifically requires a *cross-channel* replay (e.g. Android
-        // SMS first-bind, then replay via Email) - a same-channel retry
-        // against the same original bind does not demonstrate that, even
-        // though it correctly references the right original binding_ref.
-        item.missing.push("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
-      }
-    }
-  }
-
-  // Cross-case pass 3: the same invitation+channel's receipt_ref must be
+  // Cross-case pass 2: the same invitation+channel's receipt_ref must be
   // identical across every case that attempted it -
   // driver-onboarding-delivery.service.ts enqueues exactly one outbox row
   // (one real receipt) per (invitation, channel); two *different* non-null
@@ -1095,9 +1098,9 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     }
   }
 
-  // Cross-case pass 4: the exact same complete receipt_ref/binding_ref
+  // Cross-case pass 3: the exact same complete receipt_ref/binding_ref
   // *value* must never be claimed under more than one distinct
-  // invitation_ref. Pass 3 above only ever compares within a single
+  // invitation_ref. Pass 2 above only ever compares within a single
   // invitation_ref's own group (keyed by `${invitation_ref}::${channel}`),
   // so it cannot see two *different* invitation_ref labels that each
   // independently reference the exact same ref string - e.g. invitation A
@@ -1138,7 +1141,7 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     }
   }
 
-  // Cross-case pass 5: a duplicate_receipt_observed flag on any case for an
+  // Cross-case pass 4: a duplicate_receipt_observed flag on any case for an
   // invitation taints every sibling case claiming evidence for that same
   // invitation - a duplicated receipt means the invitation's own outbox row
   // was not cleanly single, so a sibling cannot still read back as a
@@ -1159,6 +1162,51 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       !item.duplicateReceiptObserved
     ) {
       item.contradictions.push("DUPLICATE_RECEIPT_OBSERVED_FOR_INVITATION");
+    }
+  }
+
+  // Cross-case pass 5 (must run after passes 1-4 above): replay_rejection
+  // must reference a sibling case (same invitation_ref, different case_id)
+  // that itself verified a completed bind - checked only after every
+  // contradiction that could invalidate that sibling's own bound/verified
+  // status is already attached (duplicate consumption, cross-invitation
+  // receipt/binding reuse, duplicate-receipt taint), so a sibling that any
+  // of those passes just invalidated can never still read back as
+  // "verified" here (DRV-ONB-012-DEV finding #3).
+  for (const item of evaluated) {
+    if (item.scenario !== "replay_rejection") continue;
+    const original = evaluated.find(
+      (other) =>
+        other.case_id !== item.case_id &&
+        other.invitation_ref === item.invitation_ref &&
+        other.bound === true &&
+        deriveStatus(other) === "verified",
+    );
+    if (!original) {
+      item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
+    } else if (item.replayOfBindingRef === null) {
+      // Already flagged as missing by evaluateCaseOwnFields
+      // (REPLAY_ORIGINAL_BINDING_REF_MISSING) - a missing reference is not,
+      // by itself, evidence that it points at the *wrong* binding
+      // (DRV-ONB-012-DEV finding #5).
+    } else if (item.replayOfBindingRef !== original.bindingRef) {
+      // The replay must reference the *specific* evidence of the original
+      // bind it is replaying, not merely any verified sibling that happens
+      // to share the same invitation_ref.
+      item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
+    } else {
+      item.originalChannelUsed = original.channel_used;
+      if (
+        original.channel_used &&
+        item.channel_used === original.channel_used
+      ) {
+        // docs/04-uat/driver-onboarding-dual-channel-acceptance.md's replay
+        // row specifically requires a *cross-channel* replay (e.g. Android
+        // SMS first-bind, then replay via Email) - a same-channel retry
+        // against the same original bind does not demonstrate that, even
+        // though it correctly references the right original binding_ref.
+        item.missing.push("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
+      }
     }
   }
 
@@ -1185,7 +1233,13 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
   const report = evaluated.map((item) => ({
     case_id: item.case_id,
     scenario: item.scenario,
-    status: deriveStatus(item),
+    // A shape-invalid case's status ("invalid") is set directly where it is
+    // first pushed above and must never be recomputed here: its
+    // exclusions/contradictions/missing arrays are always empty (there was
+    // no valid case to evaluate any of those against), so deriveStatus on
+    // them would otherwise fall through to its "verified" default
+    // (DRV-ONB-012-DEV finding #4).
+    status: item.status === "invalid" ? "invalid" : deriveStatus(item),
     exclusions: item.exclusions,
     contradictions: item.contradictions,
     missing: item.missing,
@@ -1353,11 +1407,12 @@ export function runDriverOnboardingAcceptanceGate(options = {}) {
     // is a failure to verify, not an implicit pass.
     return { ok: false, failures: ["EXPECTED_SHA_UNRESOLVABLE"], report: null };
   }
-  // Best-effort, offline-only: resolved from this checkout's own
-  // `git remote get-url origin` (or an explicit --expected-repo override).
-  // Unlike expectedSha, this does not fail closed when unresolvable -
-  // validateProvenance simply falls back to its weaker mutual-match-only
-  // check in that case, same as before this option existed.
+  // Offline-only: resolved from this checkout's own `git remote get-url
+  // origin` (or an explicit --expected-repo override). Unlike expectedSha,
+  // a null result here is not itself returned as a top-level failure - it
+  // is passed through to validateProvenance, which fails closed with
+  // EXPECTED_REPO_UNRESOLVABLE on its own if the bundle actually has run
+  // URLs that need checking against it.
   const expectedRepo = resolveExpectedGithubRepo(
     options.expectedRepo,
     options.repoRoot,

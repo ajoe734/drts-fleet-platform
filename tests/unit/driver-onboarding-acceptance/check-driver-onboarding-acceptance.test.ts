@@ -348,7 +348,7 @@ describe("DRV-ONB-012-DEV: structural helpers", () => {
 describe("DRV-ONB-012-DEV: validateProvenance", () => {
   it("requires the shared dev deploy, operational acceptance and both signing artifacts to share the candidate SHA", () => {
     const bundle = buildValidBundle();
-    expect(validateProvenance(bundle)).toEqual([]);
+    expect(validateProvenance(bundle, { expectedRepo: REAL_REPO })).toEqual([]);
   });
 
   it("accepts the shared dev deploy and operational acceptance run referencing the same run, different jobs", () => {
@@ -357,7 +357,33 @@ describe("DRV-ONB-012-DEV: validateProvenance", () => {
       "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/1";
     (bundle.operational_acceptance as any).run_url =
       "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/2";
-    expect(validateProvenance(bundle)).toEqual([]);
+    expect(
+      validateProvenance(bundle, {
+        expectedRepo: "example-org/drts-fleet-platform",
+      }),
+    ).toEqual([]);
+  });
+
+  // DRV-ONB-012-DEV finding #1 (Codex re-review, 2026-12-15): an
+  // unresolvable expected repository must never fall back to a
+  // mutual-match-only check - both run URLs can be consistently
+  // substituted with the same unrelated repository and still "agree" with
+  // each other, which a purely relative check cannot tell apart from the
+  // real repository.
+  it("fails closed with EXPECTED_REPO_UNRESOLVABLE when no expected repository can be established at all, even though both run URLs agree with each other", () => {
+    const bundle = buildValidBundle();
+    expect(validateProvenance(bundle)).toContain("EXPECTED_REPO_UNRESOLVABLE");
+  });
+
+  it("fails closed with EXPECTED_REPO_UNRESOLVABLE when both run URLs are consistently substituted with the same unrelated repository and no expected repository is known", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1001";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1002";
+    const failures = validateProvenance(bundle);
+    expect(failures).toContain("EXPECTED_REPO_UNRESOLVABLE");
+    expect(failures).not.toContain("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
   });
 
   it("flags a shared dev deploy SHA that diverges from the candidate SHA", () => {
@@ -401,30 +427,47 @@ describe("DRV-ONB-012-DEV: validateProvenance", () => {
     expect(failures).toContain("OPERATIONAL_ACCEPTANCE_RUN_URL_INVALID");
   });
 
-  it("flags an operational acceptance run pointing at a different repository than the shared dev deploy run, even though both are individually valid run URLs", () => {
+  it("flags an operational acceptance run pointing at a different repository than the expected one, even though shared_dev_deploy is correct and both are individually valid run URLs", () => {
     const bundle = buildValidBundle();
     (bundle.operational_acceptance as any).run_url =
       "https://github.com/example-org/unrelated/actions/runs/1002";
-    expect(validateProvenance(bundle)).toContain(
+    expect(validateProvenance(bundle, { expectedRepo: REAL_REPO })).toContain(
       "OPERATIONAL_ACCEPTANCE_REPO_MISMATCH",
     );
   });
 
-  it("does not flag the same repository referenced via the same run but a different job", () => {
+  it("flags both run URLs reversed into each other's place when the expected repository check is applied in both directions", () => {
+    // Same two (expected, actual) repo pairs as the previous test, but with
+    // shared_dev_deploy and operational_acceptance's mismatches swapped -
+    // the check must catch a mismatch regardless of which of the two run
+    // URLs carries it.
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1001";
+    const failures = validateProvenance(bundle, { expectedRepo: REAL_REPO });
+    expect(failures).toContain("SHARED_DEV_DEPLOY_REPO_MISMATCH");
+    expect(failures).not.toContain("OPERATIONAL_ACCEPTANCE_REPO_MISMATCH");
+  });
+
+  it("does not flag the same repository referenced via the same run but a different job, when checked against the correct expected repository", () => {
     const bundle = buildValidBundle();
     (bundle.shared_dev_deploy as any).run_url =
       "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/1";
     (bundle.operational_acceptance as any).run_url =
       "https://github.com/example-org/drts-fleet-platform/actions/runs/9001/job/2";
-    expect(validateProvenance(bundle)).not.toContain(
-      "OPERATIONAL_ACCEPTANCE_REPO_MISMATCH",
-    );
+    expect(
+      validateProvenance(bundle, {
+        expectedRepo: "example-org/drts-fleet-platform",
+      }),
+    ).toEqual([]);
   });
 });
 
 describe("DRV-ONB-012-DEV: evaluateBundle - full dual-channel correlation", () => {
   it("accepts a fully compliant evidence bundle covering all five required scenarios", () => {
-    const result = evaluateBundle(buildValidBundle());
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
     expect(result.ok).toBe(true);
     expect(result.failures).toEqual([]);
     expect(result.report?.missing_scenarios).toEqual([]);
@@ -1004,6 +1047,120 @@ describe("DRV-ONB-012-DEV: bound and replay-rejected/existing-session-preserved 
   });
 });
 
+// DRV-ONB-012-DEV finding #2 (Codex re-review, 2026-12-15): replay_rejected
+// and existing_session_preserved describe two mutually exclusive
+// explanations for why the very same single activation attempt never
+// completed a fresh bind. A client-side already-logged-in short-circuit
+// (apps/driver-app/lib/api-client.ts:851-858 - existing_session_preserved)
+// never reaches the server at all, so it is not itself proof of the
+// server's one-time-use rejection (replay_rejected), and vice versa; a case
+// claiming a definite outcome for both at once must never be counted as
+// having demonstrated either one.
+describe("DRV-ONB-012-DEV: an already-logged-in client-side intercept must not be counted as a completed server-side replay rejection, or vice versa (finding #2)", () => {
+  it("flags the sms->email replay case as contradictory, and drops replay_rejection coverage, when it also claims existing_session_preserved: true", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    ) as any;
+    replayCase.binding_outcome.existing_session_preserved = true;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+    );
+    expect(caseReport?.status).not.toBe("verified");
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags both replay directions as contradictory when both replay cases also claim existing_session_preserved: true", () => {
+    const bundle = buildValidBundle();
+    for (const caseId of ["replay-inv-001", "replay-inv-002-email-to-sms"]) {
+      const replayCase = bundle.cases.find(
+        (c: any) => c.case_id === caseId,
+      ) as any;
+      replayCase.binding_outcome.existing_session_preserved = true;
+    }
+    const result = evaluateBundle(bundle);
+    for (const caseId of ["replay-inv-001", "replay-inv-002-email-to-sms"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(caseReport?.contradictions).toContain(
+        "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+      );
+    }
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags the existing-session case as contradictory, and drops existing_session_not_replaced coverage, when it also claims replay_rejected: true", () => {
+    const bundle = buildValidBundle();
+    const existingCase = bundle.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    ) as any;
+    existingCase.binding_outcome.replay_rejected = true;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+    );
+    expect(result.report?.scenario_coverage.existing_session_not_replaced).toBe(
+      false,
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("still flags EXISTING_SESSION_NOT_PRESERVED when a replay case explicitly records the existing session as not preserved, on top of the mutual-exclusivity contradiction", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    ) as any;
+    replayCase.binding_outcome.existing_session_preserved = false;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "EXISTING_SESSION_NOT_PRESERVED",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+    );
+    expect(caseReport?.status).toBe("contradictory");
+    expect(result.ok).toBe(false);
+  });
+
+  it("does not flag either replay direction when existing_session_preserved correctly stays null (not applicable) on both (baseline positive case)", () => {
+    const result = evaluateBundle(buildValidBundle());
+    for (const caseId of ["replay-inv-001", "replay-inv-002-email-to-sms"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(caseReport?.contradictions).not.toContain(
+        "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+      );
+      expect(caseReport?.status).toBe("verified");
+    }
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(true);
+  });
+
+  it("does not flag the existing-session case when replay_rejected correctly stays null (not applicable) (baseline positive case)", () => {
+    const result = evaluateBundle(buildValidBundle());
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "existing_session_not_replaced",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "REPLAY_REJECTION_AND_EXISTING_SESSION_MUTUALLY_EXCLUSIVE",
+    );
+    expect(caseReport?.status).toBe("verified");
+  });
+});
+
 // DRV-ONB-012-DEV finding #3 (Codex review, 2026-12-15): a complete
 // receipt_ref/binding_ref value must belong to exactly one invitation - an
 // invitation_ref that itself embeds a fake "__<middle>__<suffix>" sequence
@@ -1044,7 +1201,9 @@ describe("DRV-ONB-012-DEV: a composite correlation ref cannot be engineered to m
     // Sanity check: the baseline fixture's own replay cases intentionally
     // reuse their own invitation's receipt_ref/binding_ref evidence, which
     // must stay accepted - this finding is about *cross*-invitation sharing.
-    const result = evaluateBundle(buildValidBundle());
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
     expect(result.ok).toBe(true);
   });
 });
@@ -1079,7 +1238,9 @@ describe("DRV-ONB-012-DEV: both cross-channel replay directions (UAT rows 16 and
   });
 
   it("credits replay_rejection coverage once both directions are each demonstrated by a verified case (the baseline fixture)", () => {
-    const result = evaluateBundle(buildValidBundle());
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
     expect(result.ok).toBe(true);
     expect(result.report?.scenario_coverage.replay_rejection).toBe(true);
   });
@@ -1102,6 +1263,63 @@ describe("DRV-ONB-012-DEV: resolveExpectedGithubRepo", () => {
 
   it("resolves this checkout's own real origin remote", () => {
     expect(resolveExpectedGithubRepo(undefined, REPO_ROOT)).toBe(REAL_REPO);
+  });
+
+  // DRV-ONB-012-DEV finding #1 (Codex re-review, 2026-12-15):
+  // GIT_REMOTE_GITHUB_PATTERN's second capture group's character class
+  // allows "." (real repo names can contain dots), so a greedy capture
+  // swallowed an optional ".git" suffix as part of the repo name itself
+  // instead of it ever reaching the (then-unreachable) `(?:\.git)?` group -
+  // resolveExpectedGithubRepo must strip it regardless of which clone form
+  // (HTTPS or SSH) carries it, and must resolve the exact same repo whether
+  // or not the suffix is present at all.
+  describe("normalizes the HTTPS/SSH clone URL's optional .git suffix", () => {
+    function gitRepoWithOrigin(remoteUrl: string) {
+      const dir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "drv-onb-012-dev-origin-suffix-"),
+      );
+      execFileSync("git", ["init", "--quiet"], { cwd: dir });
+      execFileSync("git", ["remote", "add", "origin", remoteUrl], {
+        cwd: dir,
+      });
+      return dir;
+    }
+
+    it("strips a trailing .git suffix from an HTTPS origin remote", () => {
+      const dir = gitRepoWithOrigin("https://github.com/Owner/Repo.git");
+      try {
+        expect(resolveExpectedGithubRepo(undefined, dir)).toBe("owner/repo");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("resolves the same repository from an HTTPS origin remote without a .git suffix", () => {
+      const dir = gitRepoWithOrigin("https://github.com/Owner/Repo");
+      try {
+        expect(resolveExpectedGithubRepo(undefined, dir)).toBe("owner/repo");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("strips a trailing .git suffix from an SSH origin remote", () => {
+      const dir = gitRepoWithOrigin("git@github.com:Owner/Repo.git");
+      try {
+        expect(resolveExpectedGithubRepo(undefined, dir)).toBe("owner/repo");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("resolves the same repository from an SSH origin remote without a .git suffix", () => {
+      const dir = gitRepoWithOrigin("git@github.com:Owner/Repo");
+      try {
+        expect(resolveExpectedGithubRepo(undefined, dir)).toBe("owner/repo");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });
 
@@ -1186,6 +1404,35 @@ describe("DRV-ONB-012-DEV: provenance must verify against an offline-known expec
       expectedRepo: "some-other-org/some-other-repo",
     });
     expect(result.ok).toBe(true);
+  });
+
+  // DRV-ONB-012-DEV finding #1 (Codex re-review, 2026-12-15): omitting
+  // --expected-repo while the origin itself cannot be resolved either (no
+  // git repository at all) must never fall back to the weaker mutual-match
+  // check - both run URLs here consistently agree on the same unrelated
+  // repository, which a purely relative check cannot distinguish from the
+  // real one.
+  it("fails closed end-to-end when --expected-repo is omitted and the origin cannot be resolved at all, instead of silently accepting two run URLs that merely agree with each other", () => {
+    const bundle = buildValidBundle();
+    (bundle.shared_dev_deploy as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1001";
+    (bundle.operational_acceptance as any).run_url =
+      "https://github.com/example-org/unrelated/actions/runs/1002";
+    const evidencePath = writeEvidence(bundle);
+    const nonGitDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-no-origin-gate-"),
+    );
+    try {
+      const result = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        repoRoot: nonGitDir,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.failures).toContain("EXPECTED_REPO_UNRESOLVABLE");
+    } finally {
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1338,7 +1585,9 @@ describe("DRV-ONB-012-DEV: two different receipts for the same invitation and ch
   });
 
   it("does not flag a legitimate replay that reuses the exact same receipt_ref as the original", () => {
-    const result = evaluateBundle(buildValidBundle());
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
     expect(
       result.report?.cases.some((c: any) =>
         c.contradictions.includes("DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL"),
@@ -1350,7 +1599,9 @@ describe("DRV-ONB-012-DEV: two different receipts for the same invitation and ch
 
 describe("DRV-ONB-012-DEV: de-identified correlation indices catch cross-invitation misappropriation, receipt reuse and wrong artifacts", () => {
   it("accepts the baseline bundle, where every receipt_ref/binding_ref/expected_build_ref already correctly correlates to its own invitation and platform", () => {
-    const result = evaluateBundle(buildValidBundle());
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
     expect(result.ok).toBe(true);
   });
 
@@ -1442,6 +1693,108 @@ describe("DRV-ONB-012-DEV: de-identified correlation indices catch cross-invitat
       "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
     );
     expect(caseReport?.status).toBe("verified");
+  });
+});
+
+// DRV-ONB-012-DEV finding #3 (Codex re-review, 2026-12-15): the
+// cross-invitation binding_ref ownership check (now pass 3) previously ran
+// *after* the replay cross-check (then pass 2), so a replay could still
+// read its "original" sibling as verified the instant before that later
+// pass invalidated it for sharing its binding_ref with a different
+// invitation.
+describe("DRV-ONB-012-DEV: a replay cannot stay verified against an 'original' bind that cross-invitation binding_ref reuse has already invalidated (finding #3)", () => {
+  it("drops the sms->email replay to not-verified when its own original bind (inv-001) shares its binding_ref with a different invitation (inv-003)", () => {
+    const bundle = buildValidBundle();
+    const original = bundle.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    ) as any;
+    const otherBind = bundle.cases.find(
+      (c: any) => c.case_id === "ios-bg-inv-003",
+    ) as any;
+    otherBind.binding_outcome.binding_ref =
+      original.binding_outcome.binding_ref;
+    const result = evaluateBundle(bundle);
+    const flaggedOwners = result.report?.cases
+      .filter((c: any) =>
+        c.contradictions.includes("BINDING_REF_MULTIPLE_INVITATION_OWNERS"),
+      )
+      .map((c: any) => c.case_id);
+    expect(flaggedOwners).toEqual(
+      expect.arrayContaining(["android-inv-001", "ios-bg-inv-003"]),
+    );
+    const replayReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(replayReport?.status).not.toBe("verified");
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+  });
+
+  it("produces the same result when the binding_ref copy direction is reversed (inv-003's original value copied onto inv-001 instead)", () => {
+    const bundle = buildValidBundle();
+    const original = bundle.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    ) as any;
+    const otherBind = bundle.cases.find(
+      (c: any) => c.case_id === "ios-bg-inv-003",
+    ) as any;
+    original.binding_outcome.binding_ref =
+      otherBind.binding_outcome.binding_ref;
+    const result = evaluateBundle(bundle);
+    const replayReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(replayReport?.status).not.toBe("verified");
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+  });
+});
+
+// DRV-ONB-012-DEV finding #5 (Codex re-review, 2026-12-15): a null
+// replay_of_binding_ref was independently flagged as MISSING by
+// evaluateCaseOwnFields *and* as a MISMATCH by the cross-case replay check
+// (null !== any real binding_ref), producing a contradictory result for
+// what is actually just incomplete evidence.
+describe("DRV-ONB-012-DEV: a missing replay_of_binding_ref is incomplete, never also flagged as pointing at the wrong binding (finding #5)", () => {
+  it("marks the replay case incomplete, not contradictory, when replay_of_binding_ref is null even though a verified original bind exists", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    ) as any;
+    replayCase.binding_outcome.replay_of_binding_ref = null;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(caseReport?.missing).toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISSING",
+    );
+    expect(caseReport?.contradictions).not.toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
+    );
+    expect(caseReport?.status).toBe("incomplete");
+    expect(result.report?.scenario_coverage.replay_rejection).toBe(false);
+    expect(result.ok).toBe(false);
+  });
+
+  it("still flags a genuinely wrong (non-null) replay_of_binding_ref as a mismatch, not merely incomplete", () => {
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    ) as any;
+    replayCase.binding_outcome.replay_of_binding_ref = bindingRef("inv-004");
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001",
+    );
+    expect(caseReport?.contradictions).toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
+    );
+    expect(caseReport?.missing).not.toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISSING",
+    );
+    expect(caseReport?.status).toBe("contradictory");
+    expect(result.ok).toBe(false);
   });
 });
 
@@ -1918,7 +2271,7 @@ describe("DRV-ONB-012-DEV: build artifact references cannot embed a disguised to
 
   it("still accepts a realistic, short build_ref", () => {
     const bundle = buildValidBundle();
-    expect(validateProvenance(bundle)).toEqual([]);
+    expect(validateProvenance(bundle, { expectedRepo: REAL_REPO })).toEqual([]);
   });
 });
 
@@ -2006,6 +2359,82 @@ describe("DRV-ONB-012-DEV: identifier fields cannot embed a disguised token/sess
   it("rejects an identifier at or beyond the 43-character activation-token length, even without any prefix", () => {
     expect(isCaseIdentifier("A".repeat(42))).toBe(true);
     expect(isCaseIdentifier("A".repeat(43))).toBe(false);
+  });
+});
+
+// DRV-ONB-012-DEV finding #4 (Codex re-review, 2026-12-15): a shape-invalid
+// case's status was set to "invalid" where it is first pushed, but the
+// final report map unconditionally recomputed status via deriveStatus on
+// that same (always-empty) exclusions/contradictions/missing - which falls
+// through to deriveStatus's "verified" default, silently overwriting
+// "invalid" and making the CLI print `[VERIFIED] (invalid)`.
+describe("DRV-ONB-012-DEV: a shape-invalid case must never report as verified (finding #4)", () => {
+  const tempDir = path.join(os.tmpdir(), "drv-onb-012-dev-invalid-case-tests");
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeEvidence(value: unknown) {
+    const evidencePath = path.join(
+      tempDir,
+      `evidence-${Date.now()}-${Math.random()}.json`,
+    );
+    fs.writeFileSync(evidencePath, JSON.stringify(value), "utf-8");
+    return evidencePath;
+  }
+
+  it("reports status 'invalid', not 'verified', with case_id/scenario kept null, when a case fails shape validation (missing platform)", () => {
+    const bundle = buildValidBundle();
+    delete (bundle.cases[2] as any).platform;
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    expect(result.failures).toContain("CASE_SHAPE_INVALID:2");
+    const caseReport = result.report?.cases[2];
+    expect(caseReport?.status).toBe("invalid");
+    expect(caseReport?.case_id).toBeNull();
+    expect(caseReport?.scenario).toBeNull();
+  });
+
+  it("reports status 'invalid' for a double-underscore invitation_ref (the previously-reviewed symptom of the same defect)", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[2] as any).invitation_ref = "inv__double__underscore";
+    const result = evaluateBundle(bundle);
+    expect(result.failures).toContain("CASE_SHAPE_INVALID:2");
+    const caseReport = result.report?.cases[2];
+    expect(caseReport?.status).toBe("invalid");
+  });
+
+  it("prints [INVALID], never [VERIFIED] (invalid), for a shape-invalid case through the CLI", () => {
+    const bundle = buildValidBundle();
+    delete (bundle.cases[2] as any).platform;
+    const evidencePath = writeEvidence(bundle);
+    let threw = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--evidence",
+          evidencePath,
+          "--expected-sha",
+          CANDIDATE_SHA,
+        ],
+        { encoding: "utf-8" },
+      );
+    } catch (err: any) {
+      threw = true;
+      expect(err.status).toBe(1);
+      expect(err.stdout).toContain("[INVALID] (invalid) scenario=(unknown)");
+      // The other five legitimately-verified cases still print [VERIFIED];
+      // only this exact (previously buggy) combination must never appear.
+      expect(err.stdout).not.toContain("[VERIFIED] (invalid)");
+    }
+    expect(threw).toBe(true);
   });
 });
 
