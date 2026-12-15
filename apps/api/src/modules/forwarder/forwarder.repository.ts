@@ -14,6 +14,63 @@ type JsonRecordRow = {
 
 const ACCEPT_RELAY_CLAIM_STALE_AFTER_MS = 20_000;
 
+export function resolveEffectiveForwardedOfferEpoch(
+  order: Pick<
+    ForwardedOrderRecord,
+    "status" | "offerEpoch" | "driverActionAudits"
+  >,
+): number {
+  const persistedEpoch =
+    typeof order.offerEpoch === "number" &&
+    Number.isFinite(order.offerEpoch) &&
+    order.offerEpoch > 0
+      ? order.offerEpoch
+      : 0;
+  const maxAuditEpoch = (order.driverActionAudits ?? []).reduce(
+    (max, entry) =>
+      typeof entry.offerEpoch === "number" && entry.offerEpoch > max
+        ? entry.offerEpoch
+        : max,
+    0,
+  );
+  return Math.max(
+    persistedEpoch,
+    maxAuditEpoch,
+    order.status !== "received" ? 1 : 0,
+  );
+}
+
+function buildEffectiveOfferEpochSql(
+  recordExpr: string,
+  statusExpr: string,
+): string {
+  return `GREATEST(
+    CASE
+      WHEN jsonb_typeof(${recordExpr}->'offerEpoch') = 'number'
+        AND (${recordExpr}->>'offerEpoch') ~ '^[0-9]+$'
+      THEN (${recordExpr}->>'offerEpoch')::bigint
+      ELSE 0
+    END,
+    COALESCE(
+      (
+        SELECT MAX((audit_entry->>'offerEpoch')::bigint)
+        FROM jsonb_array_elements(
+          CASE
+            WHEN jsonb_typeof(${recordExpr}->'driverActionAudits') = 'array'
+            THEN ${recordExpr}->'driverActionAudits'
+            ELSE '[]'::jsonb
+          END
+        ) AS audit_entry
+        WHERE jsonb_typeof(audit_entry) = 'object'
+          AND jsonb_typeof(audit_entry->'offerEpoch') = 'number'
+          AND (audit_entry->>'offerEpoch') ~ '^[0-9]+$'
+      ),
+      0
+    ),
+    CASE WHEN ${statusExpr} <> 'received' THEN 1 ELSE 0 END
+  )`;
+}
+
 export type ForwarderState = {
   forwardedOrders: ForwardedOrderRecord[];
   adapterHealth: AdapterHealthRecord[];
@@ -103,7 +160,22 @@ export class ForwarderRepository {
               status = EXCLUDED.status,
               created_at = EXCLUDED.created_at,
               updated_at = EXCLUDED.updated_at,
-              record = EXCLUDED.record
+              record = CASE
+                WHEN EXCLUDED.status = 'broadcasted'
+                  AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+                  AND jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims') = 'object'
+                THEN jsonb_set(
+                  EXCLUDED.record,
+                  '{acceptRelayClaims}',
+                  ops.phase1_forwarded_orders.record->'acceptRelayClaims',
+                  true
+                )
+                WHEN EXCLUDED.status = 'broadcasted'
+                  AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+                  AND COALESCE(jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims'), 'null') <> 'object'
+                THEN EXCLUDED.record - 'acceptRelayClaims'
+                ELSE EXCLUDED.record
+              END
             WHERE EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at
               AND GREATEST(
                 CASE
@@ -442,13 +514,34 @@ export class ForwarderRepository {
     const result = await this.databaseService!.query(
       `
         UPDATE ops.phase1_forwarded_orders
-        SET record = jsonb_set(record, '{acceptRelayClaim}', $2::jsonb, true)
+        SET record = jsonb_set(
+          CASE
+            WHEN jsonb_typeof(record->'acceptRelayClaims') = 'object' THEN record
+            ELSE jsonb_set(record, '{acceptRelayClaims}', '{}'::jsonb, true)
+          END,
+          ARRAY['acceptRelayClaims', $4::text],
+          $2::jsonb,
+          true
+        )
         WHERE mirror_order_id = $1
           AND status = 'broadcasted'
-          AND jsonb_typeof(record->'offerEpoch') = 'number'
-          AND (record->>'offerEpoch') ~ '^[0-9]+$'
-          AND (record->>'offerEpoch')::bigint = $3::bigint
-          AND (record->'candidateDriverIds') ? $4
+          AND ${buildEffectiveOfferEpochSql("record", "status")} = $3::bigint
+          AND (record->'candidateDriverIds') ? $4::text
+          AND (
+            record->'acceptRelayClaims' IS NULL
+            OR jsonb_typeof(record->'acceptRelayClaims') <> 'object'
+            OR (record->'acceptRelayClaims'->$4::text) IS NULL
+            OR jsonb_typeof(record->'acceptRelayClaims'->$4::text) <> 'object'
+            OR NOT COALESCE(
+              jsonb_typeof(record->'acceptRelayClaims'->$4::text->'offerEpoch') = 'number'
+              AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch') ~ '^[0-9]+$'
+              AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch')::bigint = $3::bigint,
+              false
+            )
+            OR (record->'acceptRelayClaims'->$4::text->>'driverId') IS DISTINCT FROM $4::text
+            OR (record->'acceptRelayClaims'->$4::text->>'claimedAt') IS NULL
+            OR (record->'acceptRelayClaims'->$4::text->>'claimedAt')::timestamptz < $5::timestamptz
+          )
           AND (
             record->'acceptRelayClaim' IS NULL
             OR jsonb_typeof(record->'acceptRelayClaim') <> 'object'
@@ -458,7 +551,7 @@ export class ForwarderRepository {
               AND (record->'acceptRelayClaim'->>'offerEpoch')::bigint = $3::bigint,
               false
             )
-            OR (record->'acceptRelayClaim'->>'driverId') IS DISTINCT FROM $4
+            OR (record->'acceptRelayClaim'->>'driverId') IS DISTINCT FROM $4::text
             OR (record->'acceptRelayClaim'->>'claimedAt') IS NULL
             OR (record->'acceptRelayClaim'->>'claimedAt')::timestamptz < $5::timestamptz
           )
@@ -478,7 +571,8 @@ export class ForwarderRepository {
     if (!current) {
       return "not_acquired";
     }
-    const orderRoundMatches = current.offerEpoch === input.offerEpoch;
+    const orderRoundMatches =
+      resolveEffectiveForwardedOfferEpoch(current) === input.offerEpoch;
     const candidateEligible = current.candidateDriverIds.includes(
       input.driverId,
     );
@@ -490,7 +584,11 @@ export class ForwarderRepository {
         ? "already_completed"
         : "not_acquired";
     }
-    const currentClaim = current.acceptRelayClaim;
+    const currentClaim =
+      current.acceptRelayClaims?.[input.driverId] ??
+      (current.acceptRelayClaim?.driverId === input.driverId
+        ? current.acceptRelayClaim
+        : null);
     if (
       currentClaim &&
       currentClaim.offerEpoch === input.offerEpoch &&
@@ -509,7 +607,7 @@ export class ForwarderRepository {
    * to still match the exact acquisition (`instanceId` + `offerEpoch` +
    * `driverId` + `claimId`) so a delayed release from an earlier expired
    * acquisition can never clear a newer holder's claim — even on the same
-   * process instance.
+   * process instance, and never clears another driver's concurrent claim.
    */
   async releaseAcceptRelayClaim(input: {
     mirrorOrderId: string;
@@ -524,15 +622,21 @@ export class ForwarderRepository {
     await this.databaseService!.query(
       `
         UPDATE ops.phase1_forwarded_orders
-        SET record = jsonb_set(record, '{acceptRelayClaim}', 'null'::jsonb, true)
+        SET record = CASE
+          WHEN jsonb_typeof(record->'acceptRelayClaim') = 'object'
+            AND (record->'acceptRelayClaim'->>'claimId') = $5
+          THEN (record #- ARRAY['acceptRelayClaims', $4::text]) - 'acceptRelayClaim'
+          ELSE record #- ARRAY['acceptRelayClaims', $4::text]
+        END
         WHERE mirror_order_id = $1
-          AND jsonb_typeof(record->'acceptRelayClaim') = 'object'
-          AND (record->'acceptRelayClaim'->>'instanceId') = $2
-          AND jsonb_typeof(record->'acceptRelayClaim'->'offerEpoch') = 'number'
-          AND (record->'acceptRelayClaim'->>'offerEpoch') ~ '^[0-9]+$'
-          AND (record->'acceptRelayClaim'->>'offerEpoch')::bigint = $3::bigint
-          AND (record->'acceptRelayClaim'->>'driverId') = $4
-          AND (record->'acceptRelayClaim'->>'claimId') = $5
+          AND jsonb_typeof(record->'acceptRelayClaims') = 'object'
+          AND jsonb_typeof(record->'acceptRelayClaims'->$4::text) = 'object'
+          AND (record->'acceptRelayClaims'->$4::text->>'instanceId') = $2::text
+          AND jsonb_typeof(record->'acceptRelayClaims'->$4::text->'offerEpoch') = 'number'
+          AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch') ~ '^[0-9]+$'
+          AND (record->'acceptRelayClaims'->$4::text->>'offerEpoch')::bigint = $3::bigint
+          AND (record->'acceptRelayClaims'->$4::text->>'driverId') = $4::text
+          AND (record->'acceptRelayClaims'->$4::text->>'claimId') = $5::text
       `,
       [
         input.mirrorOrderId,

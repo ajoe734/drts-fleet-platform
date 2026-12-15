@@ -25,6 +25,7 @@ import type {
   EngageForwarderManualFallbackCommand,
   ForwardedDriverActionOutcome,
   ForwardedDriverActionResponse,
+  ForwardedOrderAcceptRelayClaim,
   ForwardedOrderDriverActionAuditBinding,
   ForwardedOrderRecord,
   ForwardedOrderStatus,
@@ -55,6 +56,7 @@ import {
 } from "./forwarder-adapter.interface";
 import {
   ForwarderRepository,
+  resolveEffectiveForwardedOfferEpoch,
   type PersistForwarderChanges,
 } from "./forwarder.repository";
 import { GRAB_TAIWAN_PLATFORM_CODE } from "./grab-taiwan.adapter";
@@ -1445,6 +1447,7 @@ export class ForwarderService implements OnModuleInit {
       draft.status = "broadcasted";
       draft.acceptedDriverId = null;
       draft.acceptRelayClaim = null;
+      draft.acceptRelayClaims = null;
       draft.candidateDriverIds = [...candidateDriverIds];
       if (canonical.status === "sync_failed") {
         draft.lastSyncError = null;
@@ -1702,23 +1705,18 @@ export class ForwarderService implements OnModuleInit {
   }
 
   private resolveRestoredOfferEpoch(order: ForwardedOrderRecord): number {
-    const persistedEpoch =
-      typeof order.offerEpoch === "number" &&
-      Number.isFinite(order.offerEpoch) &&
-      order.offerEpoch > 0
-        ? order.offerEpoch
-        : 0;
-    const maxAuditEpoch = (order.driverActionAudits ?? []).reduce(
-      (max, entry) =>
-        typeof entry.offerEpoch === "number" && entry.offerEpoch > max
-          ? entry.offerEpoch
-          : max,
-      0,
-    );
-    return Math.max(
-      persistedEpoch,
-      maxAuditEpoch,
-      order.status !== "received" ? 1 : 0,
+    return resolveEffectiveForwardedOfferEpoch(order);
+  }
+
+  private getAcceptRelayClaimForDriver(
+    order: ForwardedOrderRecord,
+    driverId: string,
+  ): ForwardedOrderAcceptRelayClaim | null {
+    return (
+      order.acceptRelayClaims?.[driverId] ??
+      (order.acceptRelayClaim?.driverId === driverId
+        ? order.acceptRelayClaim
+        : null)
     );
   }
 
@@ -1887,6 +1885,10 @@ export class ForwarderService implements OnModuleInit {
                 !this.areAcceptRelayClaimsEqual(
                   persisted.acceptRelayClaim,
                   local.acceptRelayClaim,
+                ) ||
+                !this.areAcceptRelayClaimMapsEqual(
+                  persisted.acceptRelayClaims,
+                  local.acceptRelayClaims,
                 ))))));
 
     if (shouldAdoptPersisted) {
@@ -1947,6 +1949,28 @@ export class ForwarderService implements OnModuleInit {
       (left.claimId ?? null) === (right.claimId ?? null) &&
       left.claimedAt === right.claimedAt
     );
+  }
+
+  private areAcceptRelayClaimMapsEqual(
+    left: ForwardedOrderRecord["acceptRelayClaims"],
+    right: ForwardedOrderRecord["acceptRelayClaims"],
+  ): boolean {
+    const leftEntries = Object.entries(left ?? {});
+    const rightEntries = Object.entries(right ?? {});
+    if (leftEntries.length !== rightEntries.length) {
+      return false;
+    }
+    for (const [driverId, leftClaim] of leftEntries) {
+      if (
+        !this.areAcceptRelayClaimsEqual(
+          leftClaim,
+          right?.[driverId] ?? null,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private hydrateOrderAuditState(order: ForwardedOrderRecord): void {
@@ -2203,7 +2227,9 @@ export class ForwarderService implements OnModuleInit {
       ? await this.refreshOrderFromRepository(orderId)
       : this.requireOrder(orderId);
     const currentOfferEpoch =
-      expectedOfferEpoch ?? this.orderOfferEpochs.get(orderId) ?? 0;
+      expectedOfferEpoch ??
+      this.orderOfferEpochs.get(orderId) ??
+      this.resolveRestoredOfferEpoch(forwardedOrder);
     if (expectedOfferEpoch !== undefined) {
       this.assertOfferEpochMatchesOrThrow(
         forwardedOrder,
@@ -2475,7 +2501,10 @@ export class ForwarderService implements OnModuleInit {
             claimId,
           });
         const ownsCurrentClaim = (order: ForwardedOrderRecord): boolean => {
-          const activeClaim = order.acceptRelayClaim;
+          const activeClaim = this.getAcceptRelayClaimForDriver(
+            order,
+            command.driverId,
+          );
           return Boolean(
             activeClaim &&
             activeClaim.claimId === claimId &&
@@ -2765,6 +2794,7 @@ export class ForwarderService implements OnModuleInit {
         draft.status = "accept_pending";
         draft.acceptedDriverId = command.driverId;
         draft.acceptRelayClaim = null;
+        draft.acceptRelayClaims = null;
         draft.lastSyncError = null;
         if (!draft.manualFallback.required) {
           draft.manualFallback = {
@@ -3412,6 +3442,8 @@ export class ForwarderService implements OnModuleInit {
 
     draft.status = "sync_failed";
     draft.acceptedDriverId = acceptedDriverId ?? draft.acceptedDriverId;
+    draft.acceptRelayClaim = null;
+    draft.acceptRelayClaims = null;
     draft.lastSyncError = lastSyncError;
     if (!draft.manualFallback.required) {
       draft.manualFallback = {
@@ -4060,6 +4092,17 @@ export class ForwarderService implements OnModuleInit {
         ? {
             acceptRelayClaim: normalized.acceptRelayClaim
               ? { ...normalized.acceptRelayClaim }
+              : null,
+          }
+        : {}),
+      ...(normalized.acceptRelayClaims !== undefined
+        ? {
+            acceptRelayClaims: normalized.acceptRelayClaims
+              ? Object.fromEntries(
+                  Object.entries(normalized.acceptRelayClaims).map(
+                    ([driverId, claim]) => [driverId, { ...claim }],
+                  ),
+                )
               : null,
           }
         : {}),

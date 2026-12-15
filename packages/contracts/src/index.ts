@@ -7126,6 +7126,7 @@ export interface ForwardedOrderRecord {
   // can detect an in-progress (or just-completed) claim via one more
   // read/write of this row instead of calling the adapter a second time.
   acceptRelayClaim?: ForwardedOrderAcceptRelayClaim | null;
+  acceptRelayClaims?: Record<string, ForwardedOrderAcceptRelayClaim> | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -785,13 +785,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
           UPDATE ops.phase1_forwarded_orders
           SET record = jsonb_set(
             record,
-            '{acceptRelayClaim,claimedAt}',
+            ARRAY['acceptRelayClaims', $3::text, 'claimedAt'],
             to_jsonb($2::text),
             true
           )
           WHERE mirror_order_id = $1
         `,
-        [directOrderId, new Date(Date.now() - 60_000).toISOString()],
+        [directOrderId, new Date(Date.now() - 60_000).toISOString(), driverA],
       );
 
       expect(
@@ -854,7 +854,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             status: "broadcasted",
             offerEpoch: 2,
             candidateDriverIds: [driverA],
-            acceptRelayClaim: null,
+            acceptRelayClaims: null,
             updatedAt: "2026-12-15T00:00:02.000Z",
           }),
         ],
@@ -870,6 +870,201 @@ describe.skipIf(!process.env.DATABASE_URL)(
           claimId: "claim-4",
         }),
       ).toBe("not_acquired");
+    });
+
+    it("supports legacy broadcasted rows without offerEpoch/audits/claims and isolates per-driver claims across concurrent same-round persistChanges on real PostgreSQL (R14-L & R14-E)", async () => {
+      const driverA = "drv-demo-001";
+      const driverB = "drv-demo-004";
+
+      // 1) R14-L: legacy broadcasted row (no offerEpoch, no driverActionAudits, no acceptRelayClaim(s))
+      const legacyOrderId = trackOrderId("FWD-pg-r14l-legacy");
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: legacyOrderId,
+            externalOrderId: `ext-${legacyOrderId}`,
+            status: "broadcasted",
+            candidateDriverIds: [driverA],
+            updatedAt: "2026-12-15T00:00:01.000Z",
+          }),
+        ],
+      });
+
+      // Wrong epoch is still rejected (0-row CAS -> not_acquired)
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: legacyOrderId,
+          offerEpoch: 2,
+          driverId: driverA,
+          requestId: "req-pg-r14l-wrong-epoch",
+          instanceId: "inst-b",
+          claimId: "claim-r14l-wrong",
+        }),
+      ).toBe("not_acquired");
+
+      // Effective epoch 1 acquires cleanly
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: legacyOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-r14l-1",
+          instanceId: "inst-a",
+          claimId: "claim-r14l-1",
+        }),
+      ).toBe("acquired");
+
+      const legacyAudit1 = buildAuditBinding({
+        auditId: "aud-pg-r14l-1",
+        requestId: "req-pg-r14l-1",
+        driverId: driverA,
+        offerEpoch: 1,
+        action: "accept",
+      });
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: legacyOrderId,
+            externalOrderId: `ext-${legacyOrderId}`,
+            status: "accept_pending",
+            acceptedDriverId: driverA,
+            offerEpoch: 1,
+            candidateDriverIds: [driverA],
+            driverActionAudits: [legacyAudit1],
+            acceptRelayClaims: null,
+            updatedAt: "2026-12-15T00:00:02.000Z",
+          }),
+        ],
+      });
+
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: legacyOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-r14l-1",
+          instanceId: "inst-b",
+          claimId: "claim-r14l-retry",
+        }),
+      ).toBe("already_completed");
+
+      // Audit monotonicity remains enforced on the migrated legacy row
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId: legacyOrderId,
+              externalOrderId: `ext-${legacyOrderId}`,
+              status: "accept_pending",
+              acceptedDriverId: driverA,
+              offerEpoch: 1,
+              candidateDriverIds: [driverA],
+              driverActionAudits: [],
+              updatedAt: "2026-12-15T00:00:03.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      // 2) R14-E-① & R14-E-②: multi-driver claim isolation + preservation across same-round persistChanges
+      const raceOrderId = trackOrderId("FWD-pg-r14e-claims");
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: raceOrderId,
+            externalOrderId: `ext-${raceOrderId}`,
+            status: "broadcasted",
+            offerEpoch: 1,
+            candidateDriverIds: [driverA, driverB],
+            updatedAt: "2026-12-15T00:00:10.000Z",
+          }),
+        ],
+      });
+
+      // Driver A and Driver B acquire claims concurrently via separate DB connections without overwriting each other
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: raceOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-r14e-A",
+          instanceId: "inst-1",
+          claimId: "claim-r14e-A-1",
+        }),
+      ).toBe("acquired");
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: raceOrderId,
+          offerEpoch: 1,
+          driverId: driverB,
+          requestId: "req-pg-r14e-B",
+          instanceId: "inst-2",
+          claimId: "claim-r14e-B-1",
+        }),
+      ).toBe("acquired");
+
+      // Retrying Driver A via connection B still sees A's claim intact (held_by_other)
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: raceOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-r14e-A",
+          instanceId: "inst-3",
+          claimId: "claim-r14e-A-3",
+        }),
+      ).toBe("held_by_other");
+
+      // Releasing Driver B's claim leaves Driver A's claim intact
+      await repoB.releaseAcceptRelayClaim({
+        mirrorOrderId: raceOrderId,
+        offerEpoch: 1,
+        driverId: driverB,
+        instanceId: "inst-2",
+        claimId: "claim-r14e-B-1",
+      });
+
+      // Same-round broadcasted persistChanges (simulating Driver B reject) must preserve Driver A's in-flight claim
+      const rejectAuditB = buildAuditBinding({
+        auditId: "aud-pg-r14e-B-rej",
+        requestId: "req-pg-r14e-B-rej",
+        driverId: driverB,
+        offerEpoch: 1,
+        action: "reject",
+        actionName: "reject_forwarded_order",
+      });
+      await repoB.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: raceOrderId,
+            externalOrderId: `ext-${raceOrderId}`,
+            status: "broadcasted",
+            offerEpoch: 1,
+            candidateDriverIds: [driverA],
+            driverActionAudits: [rejectAuditB],
+            acceptRelayClaims: null,
+            updatedAt: "2026-12-15T00:00:11.000Z",
+          }),
+        ],
+      });
+
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: raceOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-r14e-A",
+          instanceId: "inst-3",
+          claimId: "claim-r14e-A-retry",
+        }),
+      ).toBe("held_by_other");
+
+      const persistedRow = await repoA.findOrderByMirrorId(raceOrderId);
+      expect(persistedRow?.acceptRelayClaims?.[driverA]?.claimId).toBe(
+        "claim-r14e-A-1",
+      );
+      expect(persistedRow?.acceptRelayClaims?.[driverB]).toBeUndefined();
+      expect(persistedRow?.driverActionAudits).toEqual([rejectAuditB]);
     });
   },
 );

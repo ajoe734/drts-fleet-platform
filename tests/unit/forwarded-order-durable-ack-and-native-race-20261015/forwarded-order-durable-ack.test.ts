@@ -35,6 +35,28 @@ function driverIdentity(driverId: string): BootstrapRequestIdentity {
  * claim UPDATE (`claimAcceptRelay` / `releaseAcceptRelayClaim`) and readback
  * SELECTs (`WHERE mirror_order_id`, `WHERE platform_code`, bulk `loadState()`).
  */
+function resolveEffectiveEpochInSqlStub(
+  record: Record<string, unknown>,
+): number {
+  const persisted =
+    typeof record.offerEpoch === "number" &&
+    Number.isFinite(record.offerEpoch) &&
+    record.offerEpoch > 0
+      ? record.offerEpoch
+      : 0;
+  const audits = Array.isArray(record.driverActionAudits)
+    ? (record.driverActionAudits as Array<{ offerEpoch?: unknown }>)
+    : [];
+  const maxAudit = audits.reduce(
+    (max, entry) =>
+      typeof entry?.offerEpoch === "number" && entry.offerEpoch > max
+        ? entry.offerEpoch
+        : max,
+    0,
+  );
+  return Math.max(persisted, maxAudit, record.status !== "received" ? 1 : 0);
+}
+
 function handleForwardedOrderClaimAndReadbackSql(
   text: string,
   values: readonly unknown[] | undefined,
@@ -48,22 +70,29 @@ function handleForwardedOrderClaimAndReadbackSql(
   if (!text.includes("ops.phase1_forwarded_orders")) {
     return null;
   }
-  if (text.includes("UPDATE") && text.includes("'null'::jsonb")) {
+  if (text.includes("UPDATE") && text.includes("#- ARRAY['acceptRelayClaims'")) {
     const mirrorOrderId = String(values?.[0]);
     const instanceId = String(values?.[1]);
     const offerEpoch = Number(values?.[2]);
     const driverId = String(values?.[3]);
     const claimId = String(values?.[4]);
     const existing = store.get(mirrorOrderId);
-    const existingClaim = existing?.acceptRelayClaim as
-      | {
-          offerEpoch?: number;
-          driverId?: string;
-          instanceId?: string;
-          claimId?: string;
-        }
+    const existingClaims = existing?.acceptRelayClaims as
+      | Record<
+          string,
+          {
+            offerEpoch?: number;
+            driverId?: string;
+            instanceId?: string;
+            claimId?: string;
+          }
+        >
       | null
       | undefined;
+    const existingClaim =
+      existingClaims && typeof existingClaims === "object"
+        ? existingClaims[driverId]
+        : undefined;
     if (
       existing &&
       existingClaim &&
@@ -77,13 +106,24 @@ function handleForwardedOrderClaimAndReadbackSql(
         string,
         unknown
       >;
-      updated.acceptRelayClaim = null;
+      const nextClaims = {
+        ...((updated.acceptRelayClaims as Record<string, unknown>) ?? {}),
+      };
+      delete nextClaims[driverId];
+      updated.acceptRelayClaims = nextClaims;
+      if (
+        updated.acceptRelayClaim &&
+        typeof updated.acceptRelayClaim === "object" &&
+        (updated.acceptRelayClaim as { claimId?: string }).claimId === claimId
+      ) {
+        delete updated.acceptRelayClaim;
+      }
       store.set(mirrorOrderId, updated);
       return { rows: [], rowCount: 1 };
     }
     return { rows: [], rowCount: 0 };
   }
-  if (text.includes("UPDATE") && text.includes("acceptRelayClaim")) {
+  if (text.includes("UPDATE") && text.includes("acceptRelayClaims")) {
     const mirrorOrderId = String(values?.[0]);
     const claim = JSON.parse(String(values?.[1])) as Record<string, unknown>;
     const offerEpoch = Number(values?.[2]);
@@ -95,15 +135,35 @@ function handleForwardedOrderClaimAndReadbackSql(
     }
     const orderEligible =
       existing.status === "broadcasted" &&
-      typeof existing.offerEpoch === "number" &&
-      Number.isFinite(existing.offerEpoch) &&
-      existing.offerEpoch === offerEpoch &&
+      resolveEffectiveEpochInSqlStub(existing) === offerEpoch &&
       Array.isArray(existing.candidateDriverIds) &&
       (existing.candidateDriverIds as string[]).includes(driverId);
     if (!orderEligible) {
       return { rows: [], rowCount: 0 };
     }
-    const existingClaim = existing.acceptRelayClaim as
+    const existingClaims = existing.acceptRelayClaims as
+      | Record<
+          string,
+          {
+            offerEpoch?: number;
+            driverId?: string;
+            claimedAt?: string;
+          }
+        >
+      | null
+      | undefined;
+    const mapClaim =
+      existingClaims && typeof existingClaims === "object"
+        ? existingClaims[driverId]
+        : undefined;
+    const mapClaimAvailable =
+      !mapClaim ||
+      typeof mapClaim !== "object" ||
+      Number(mapClaim.offerEpoch) !== offerEpoch ||
+      mapClaim.driverId !== driverId ||
+      !mapClaim.claimedAt ||
+      mapClaim.claimedAt < staleBefore;
+    const legacyClaim = existing.acceptRelayClaim as
       | {
           offerEpoch?: number;
           driverId?: string;
@@ -111,21 +171,28 @@ function handleForwardedOrderClaimAndReadbackSql(
         }
       | null
       | undefined;
-    const claimAvailable =
-      !existingClaim ||
-      typeof existingClaim !== "object" ||
-      Number(existingClaim.offerEpoch) !== offerEpoch ||
-      existingClaim.driverId !== driverId ||
-      !existingClaim.claimedAt ||
-      existingClaim.claimedAt < staleBefore;
-    if (!claimAvailable) {
+    const legacyClaimAvailable =
+      !legacyClaim ||
+      typeof legacyClaim !== "object" ||
+      Number(legacyClaim.offerEpoch) !== offerEpoch ||
+      legacyClaim.driverId !== driverId ||
+      !legacyClaim.claimedAt ||
+      legacyClaim.claimedAt < staleBefore;
+    if (!mapClaimAvailable || !legacyClaimAvailable) {
       return { rows: [], rowCount: 0 };
     }
     const updated = JSON.parse(JSON.stringify(existing)) as Record<
       string,
       unknown
     >;
-    updated.acceptRelayClaim = claim;
+    const nextClaims =
+      updated.acceptRelayClaims &&
+      typeof updated.acceptRelayClaims === "object" &&
+      !Array.isArray(updated.acceptRelayClaims)
+        ? { ...(updated.acceptRelayClaims as Record<string, unknown>) }
+        : {};
+    nextClaims[driverId] = claim;
+    updated.acceptRelayClaims = nextClaims;
     store.set(mirrorOrderId, updated);
     return { rows: [], rowCount: 1 };
   }
