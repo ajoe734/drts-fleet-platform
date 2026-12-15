@@ -1254,10 +1254,27 @@ def reconcile_candidate_lifecycle(
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
             continue
-        number = candidate_pr_for_task(config, bus_state, repo, task)
-        if not number:
+        try:
+            number = candidate_pr_for_task(config, bus_state, repo, task)
+            if not number:
+                continue
+            observation = candidate_pr_observation(repo, number)
+        except GitHubBusOffline:
+            # Connectivity/global-outage signals still apply to every
+            # candidate this round; let the caller apply the usual backoff.
+            raise
+        except GitHubBusError as exc:
+            # A single candidate's malformed or missing GitHub read must not
+            # abort reconciliation for every other candidate in this round.
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_sync_deferred",
+                    "task_id": task.get("id"),
+                    "message": trim_text(f"Cannot verify candidate PR: {exc}", 600),
+                },
+            )
             continue
-        observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
         if retry:
             # Failure sent the task to its owner. Only the same, strictly verified
@@ -1398,7 +1415,20 @@ def request_candidate_auto_merge(
             continue
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             continue
-        number = candidate_pr_for_task(config, bus_state, repo, task)
+        try:
+            number = candidate_pr_for_task(config, bus_state, repo, task)
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": trim_text(f"Cannot resolve candidate PR: {exc}", 600),
+                },
+            )
+            continue
         if not number:
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
@@ -1406,6 +1436,8 @@ def request_candidate_auto_merge(
             continue
         try:
             observation = candidate_pr_observation(repo, number)
+        except GitHubBusOffline:
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
@@ -1806,7 +1838,21 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         number = pr_ref.get("number")
         if not number:
             continue
-        reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
+        try:
+            reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            write_activity_log(
+                config,
+                {
+                    "type": "github_pr_reviews_sync_deferred",
+                    "task_id": task.get("id"),
+                    "message": trim_text(f"Cannot fetch PR reviews: {exc}", 600),
+                    "github_pr": number,
+                },
+            )
+            continue
         if not isinstance(reviews, list):
             continue
         allowed = allowed_logins(config, task)

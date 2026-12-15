@@ -898,6 +898,306 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertFalse(changed)
         run_ai_status.assert_not_called()
 
+    def test_reconcile_isolates_one_candidates_bad_pr_data_and_still_syncs_the_rest(self) -> None:
+        """DEV-FIX-1992273A4B060926: a single malformed PR observation must not
+        abort reconciliation for every other review/integrating candidate."""
+        failing_task = {
+            "id": "FAIL-001",
+            "status": "integrating",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/fail-001",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/501",
+        }
+        # No pr_url: exercises the unbound branch-search path alongside the
+        # isolated failure, per the acceptance scenario.
+        healthy_task = {
+            "id": "OK-002",
+            "status": "integrating",
+            "candidate_sha": "b" * 40,
+            "candidate_branch": "codex/ok-002",
+            "pr_url": "",
+        }
+        bus_state = {"tasks": {}}
+        found_pr = {
+            "number": 502,
+            "url": "https://github.com/ajoe734/pantheon/pull/502",
+            "headRefName": "codex/ok-002",
+            "headRefOid": "b" * 40,
+            "state": "OPEN",
+        }
+        healthy_observation = {
+            "url": "https://github.com/ajoe734/pantheon/pull/502",
+            "state": "OPEN",
+            "headRefName": "codex/ok-002",
+            "headRefOid": "b" * 40,
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+            "statusCheckRollup": [
+                {
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/ajoe734/pantheon/actions/runs/77",
+                }
+            ],
+        }
+
+        def observation_side_effect(repo: str, number: int):
+            if number == 501:
+                raise github_bus.GitHubBusError("GitHub did not return PR #501 metadata")
+            self.assertEqual(number, 502)
+            return healthy_observation
+
+        with (
+            mock.patch.object(github_bus, "find_existing_pr", return_value=found_pr),
+            mock.patch.object(github_bus, "candidate_pr_observation", side_effect=observation_side_effect),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            changed = github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [failing_task, healthy_task]}, "ajoe734/pantheon"
+            )
+
+        self.assertTrue(changed)
+        run_ai_status.assert_called_once()
+        self.assertEqual(run_ai_status.call_args.args[2], "OK-002")
+        deferred_logs = [
+            call for call in write_activity_log.call_args_list
+            if call.args[1]["type"] == "github_candidate_sync_deferred"
+        ]
+        self.assertEqual(len(deferred_logs), 1)
+        self.assertEqual(deferred_logs[0].args[1]["task_id"], "FAIL-001")
+        self.assertIn("GitHub did not return PR #501 metadata", deferred_logs[0].args[1]["message"])
+
+    def test_reconcile_repeated_isolated_failure_does_not_duplicate_transactions(self) -> None:
+        """Three consecutive sync rounds: the broken candidate keeps failing
+        the same way and the healthy candidate is reconciled exactly once,
+        never retried or re-transacted once it is already up to date."""
+        failing_task = {
+            "id": "FAIL-001",
+            "status": "review",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/fail-001",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/501",
+        }
+        healthy_task = {
+            "id": "OK-002",
+            "status": "review",
+            "candidate_sha": "b" * 40,
+            "candidate_branch": "codex/ok-002",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/502",
+            "ci_sha": "b" * 40,
+            "ci_status": "success",
+            "ci_run_url": "https://github.com/ajoe734/pantheon/actions/runs/77",
+        }
+        healthy_observation = {
+            "url": "https://github.com/ajoe734/pantheon/pull/502",
+            "state": "OPEN",
+            "headRefName": "codex/ok-002",
+            "headRefOid": "b" * 40,
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+            "statusCheckRollup": [
+                {
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/ajoe734/pantheon/actions/runs/77",
+                }
+            ],
+        }
+
+        def observation_side_effect(repo: str, number: int):
+            if number == 501:
+                raise github_bus.GitHubBusError("GitHub did not return PR #501 metadata")
+            return healthy_observation
+
+        bus_state = {"tasks": {}}
+        with (
+            mock.patch.object(github_bus, "candidate_pr_observation", side_effect=observation_side_effect),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            for _ in range(3):
+                github_bus.reconcile_candidate_lifecycle(
+                    self.config, bus_state, {"tasks": [failing_task, healthy_task]}, "ajoe734/pantheon"
+                )
+
+        # The healthy candidate was already fully observed on round one; its
+        # unchanged, already-recorded observation must not re-fire a transaction.
+        run_ai_status.assert_not_called()
+        deferred_logs = [
+            call for call in write_activity_log.call_args_list
+            if call.args[1]["type"] == "github_candidate_sync_deferred"
+        ]
+        self.assertEqual(len(deferred_logs), 3)
+        self.assertTrue(all(call.args[1]["task_id"] == "FAIL-001" for call in deferred_logs))
+
+    def test_reconcile_still_raises_global_offline_instead_of_isolating_it(self) -> None:
+        """Connectivity/global outages are not a single-candidate concern and
+        must keep aborting the round so the caller applies offline backoff."""
+        offline_task = {
+            "id": "OFFLINE-001",
+            "status": "review",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/offline-001",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/501",
+        }
+        unreached_task = {
+            "id": "UNREACHED-002",
+            "status": "review",
+            "candidate_sha": "b" * 40,
+            "candidate_branch": "codex/unreached-002",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/502",
+        }
+        with (
+            mock.patch.object(
+                github_bus, "candidate_pr_observation",
+                side_effect=github_bus.GitHubBusOffline("GitHub CLI timed out"),
+            ),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.reconcile_candidate_lifecycle(
+                    self.config, {"tasks": {}}, {"tasks": [offline_task, unreached_task]}, "ajoe734/pantheon"
+                )
+
+        run_ai_status.assert_not_called()
+
+    def test_auto_merge_isolates_a_single_candidates_pr_lookup_failure(self) -> None:
+        failing_task = {
+            "id": "FAIL-001",
+            "status": "integrating",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/fail-001",
+            "reviewed_sha": "a" * 40,
+            "ci_sha": "a" * 40,
+            "ci_status": "success",
+        }
+        healthy_task = {
+            "id": "OK-002",
+            "status": "integrating",
+            "candidate_sha": "b" * 40,
+            "candidate_branch": "codex/ok-002",
+            "reviewed_sha": "b" * 40,
+            "ci_sha": "b" * 40,
+            "ci_status": "success",
+        }
+        config = {"github_bus": {"auto_merge": {"enabled": True}}}
+        bus_state = {
+            "tasks": {
+                "OK-002": {
+                    "review_pr": {"number": 12, "branch": "codex/ok-002", "head_sha": "b" * 40},
+                }
+            }
+        }
+
+        original_candidate_pr_for_task = github_bus.candidate_pr_for_task
+
+        def candidate_pr_side_effect(cfg, state, repo, task):
+            if task["id"] == "FAIL-001":
+                raise github_bus.GitHubBusError("GitHub did not return search results")
+            return original_candidate_pr_for_task(cfg, state, repo, task)
+
+        with (
+            mock.patch.object(github_bus, "candidate_pr_for_task", side_effect=candidate_pr_side_effect),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "b" * 40}),
+            mock.patch.object(github_bus, "run_gh") as run_gh,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            changed = github_bus.request_candidate_auto_merge(
+                config, bus_state, {"tasks": [failing_task, healthy_task]}, "ajoe734/pantheon"
+            )
+
+        self.assertTrue(changed)
+        run_gh.assert_called_once_with(["pr", "merge", "12", "--repo", "ajoe734/pantheon", "--auto", "--squash"])
+        deferred_logs = [
+            call for call in write_activity_log.call_args_list
+            if call.args[1]["type"] == "candidate_auto_merge_deferred"
+        ]
+        self.assertEqual(len(deferred_logs), 1)
+        self.assertEqual(deferred_logs[0].args[1]["task_id"], "FAIL-001")
+
+    def test_auto_merge_still_raises_global_offline_instead_of_isolating_it(self) -> None:
+        task = {
+            "id": "OFFLINE-001",
+            "status": "integrating",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "codex/offline-001",
+            "reviewed_sha": "a" * 40,
+            "ci_sha": "a" * 40,
+            "ci_status": "success",
+        }
+        config = {"github_bus": {"auto_merge": {"enabled": True}}}
+        with mock.patch.object(
+            github_bus, "candidate_pr_for_task",
+            side_effect=github_bus.GitHubBusOffline("GitHub CLI timed out"),
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.request_candidate_auto_merge(
+                    config, {"tasks": {}}, {"tasks": [task]}, "ajoe734/pantheon"
+                )
+
+    def test_poll_pr_reviews_isolates_a_single_candidates_fetch_failure(self) -> None:
+        status = {
+            "tasks": [
+                {"id": "FAIL-001", "status": "review", "candidate_sha": "a" * 40},
+                {
+                    "id": "OK-002",
+                    "status": "review",
+                    "owner": "Codex",
+                    "reviewer": "Claude",
+                    "candidate_sha": "b" * 40,
+                    "candidate_branch": "codex/ok-002",
+                    "next": "ready for review",
+                },
+            ]
+        }
+        bus_state = {
+            "processed_review_ids": [],
+            "tasks": {
+                "FAIL-001": {"review_pr": {"number": 501}},
+                "OK-002": {"review_pr": {"number": 502}},
+            },
+        }
+
+        def gh_json_side_effect(args):
+            if "501" in args[1]:
+                raise github_bus.GitHubBusError("HTTP 502 while fetching PR reviews")
+            return [
+                {
+                    "id": 999,
+                    "state": "APPROVED",
+                    "body": "",
+                    "user": {"login": "ajoe734"},
+                    "commit_id": "b" * 40,
+                }
+            ]
+
+        with (
+            mock.patch.object(github_bus, "gh_json", side_effect=gh_json_side_effect),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            changed = github_bus.poll_pr_reviews(self.config, bus_state, status, "ajoe734/pantheon")
+
+        self.assertTrue(changed)
+        run_ai_status.assert_called_once()
+        self.assertEqual(run_ai_status.call_args.args[2], "OK-002")
+        deferred_logs = [
+            call for call in write_activity_log.call_args_list
+            if call.args[1]["type"] == "github_pr_reviews_sync_deferred"
+        ]
+        self.assertEqual(len(deferred_logs), 1)
+        self.assertEqual(deferred_logs[0].args[1]["task_id"], "FAIL-001")
+
+    def test_poll_pr_reviews_still_raises_global_offline_instead_of_isolating_it(self) -> None:
+        status = {"tasks": [{"id": "OFFLINE-001", "status": "review", "candidate_sha": "a" * 40}]}
+        bus_state = {"tasks": {"OFFLINE-001": {"review_pr": {"number": 501}}}}
+        with mock.patch.object(
+            github_bus, "gh_json", side_effect=github_bus.GitHubBusOffline("GitHub CLI timed out"),
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.poll_pr_reviews(self.config, bus_state, status, "ajoe734/pantheon")
+
     def test_historic_merge_only_writes_new_ci_or_reviewed_merge_evidence(self) -> None:
         sha = "a" * 40
         merge_sha = "b" * 40
