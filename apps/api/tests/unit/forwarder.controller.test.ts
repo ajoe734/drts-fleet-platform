@@ -10300,6 +10300,9 @@ describe("ForwarderController", () => {
       "req-r15tx-b1",
     );
 
+    txLog.length = 0;
+    releasedCount = 0;
+
     const res = await controller.acceptForwardedOrder(
       ingested.mirrorOrderId,
       idA,
@@ -10749,5 +10752,536 @@ describe("ForwarderController", () => {
         2,
       )?.offerEpoch,
     ).toBe(2);
+  });
+
+  it("keeps broadcastOrder presence, matching suppression, offerEpoch, and persistence consistent across final prepareMatchingSuppressions and TX locks (R16-D)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const idB: BootstrapRequestIdentity = {
+      ...driverIdentity(driverB),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const setupR16DHarness = async (externalOrderId: string) => {
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
+      const auditNotificationService = new AuditNotificationService();
+      let persistedSuppressions: Array<Record<string, unknown>> = [];
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async (targetDriverId?: string) =>
+            targetDriverId
+              ? persistedSuppressions.filter(
+                  (row) => row.driver_id === targetDriverId,
+                )
+              : [...persistedSuppressions],
+        } as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        undefined,
+        forwarderService,
+        undefined,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+
+      const bindOnline = async (id: BootstrapRequestIdentity) => {
+        const bound = await presenceController.bindAccount(
+          id,
+          { platformCode: "forwarder_sandbox" },
+          undefined,
+          `req-r16d-bind-${id.actorId}-${externalOrderId}`,
+        );
+        await presenceController.setOnline(
+          id,
+          {
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: validExpiry,
+            expectedAccountId: bound.data.accountId,
+            expectedBindingEpoch: bound.data.bindingEpoch,
+          },
+          undefined,
+          `req-r16d-on-${id.actorId}-${externalOrderId}`,
+        );
+        return bound;
+      };
+      const boundA = await bindOnline(idA);
+      await bindOnline(idB);
+
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        `req-r16d-ing-${externalOrderId}`,
+      );
+      await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r16d-bcast1-${externalOrderId}`,
+      );
+
+      return {
+        storedOrders,
+        forwarderRepository,
+        regulatoryRegistryService,
+        forwarderService,
+        presenceController,
+        boundA,
+        ingested,
+        setSuppressions: (rows: Array<Record<string, unknown>>) => {
+          persistedSuppressions = rows;
+        },
+      };
+    };
+
+    // Case 1: Single candidate [driverA] -> on 2nd broadcastOrder's 3rd prepareMatchingSuppressions, setOffline(driverA) completes first -> 400 & offerEpoch stays 1
+    {
+      const h = await setupR16DHarness("r16d-single-offline");
+      let prepCallsInSecondBroadcast = 0;
+      const origPrepare =
+        h.regulatoryRegistryService.prepareMatchingSuppressions.bind(
+          h.regulatoryRegistryService,
+        );
+      vi.spyOn(
+        h.regulatoryRegistryService,
+        "prepareMatchingSuppressions",
+      ).mockImplementation(async (driverId?: string) => {
+        prepCallsInSecondBroadcast += 1;
+        if (prepCallsInSecondBroadcast === 3) {
+          await h.presenceController.setOffline(
+            idA,
+            {
+              platformCode: "forwarder_sandbox",
+              expectedAccountId: h.boundA.data.accountId,
+              expectedBindingEpoch: h.boundA.data.bindingEpoch,
+            },
+            undefined,
+            "req-r16d-setoff-1",
+          );
+        }
+        return origPrepare(driverId);
+      });
+
+      await expect(
+        h.forwarderService.broadcastOrder(
+          h.ingested.mirrorOrderId,
+          { candidateDriverIds: [driverA] },
+          "req-r16d-bcast2-single",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+      const stored = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        offerEpoch?: number;
+        candidateDriverIds?: string[];
+      };
+      expect(stored.offerEpoch).toBe(1);
+      expect(stored.candidateDriverIds).toEqual([driverA]);
+    }
+
+    // Case 2: Mixed candidates [driverA, driverB] -> 3rd prepareMatchingSuppressions completes setOffline(driverA) -> epoch 2 only keeps [driverB]
+    {
+      const h = await setupR16DHarness("r16d-mixed-offline");
+      let prepCallsInSecondBroadcast = 0;
+      const origPrepare =
+        h.regulatoryRegistryService.prepareMatchingSuppressions.bind(
+          h.regulatoryRegistryService,
+        );
+      vi.spyOn(
+        h.regulatoryRegistryService,
+        "prepareMatchingSuppressions",
+      ).mockImplementation(async (driverId?: string) => {
+        prepCallsInSecondBroadcast += 1;
+        if (prepCallsInSecondBroadcast === 3) {
+          await h.presenceController.setOffline(
+            idA,
+            {
+              platformCode: "forwarder_sandbox",
+              expectedAccountId: h.boundA.data.accountId,
+              expectedBindingEpoch: h.boundA.data.bindingEpoch,
+            },
+            undefined,
+            "req-r16d-setoff-2",
+          );
+        }
+        return origPrepare(driverId);
+      });
+
+      const res = await h.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r16d-bcast2-mixed",
+      );
+      expect(res.candidateDriverIds).toEqual([driverB]);
+      const stored = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        offerEpoch?: number;
+        candidateDriverIds?: string[];
+      };
+      expect(stored.offerEpoch).toBe(2);
+      expect(stored.candidateDriverIds).toEqual([driverB]);
+    }
+
+    // Case 3: Positive always-online control -> writes epoch 2 with [driverA, driverB]
+    {
+      const h = await setupR16DHarness("r16d-online-both");
+      const res = await h.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r16d-bcast2-online",
+      );
+      expect(res.candidateDriverIds).toEqual([driverA, driverB]);
+      expect(
+        (
+          h.storedOrders.get(h.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
+      ).toBe(2);
+    }
+
+    // Case 4: Same-bucket suppression activates right before/during final presence check -> single fails 400 (epoch 1), mixed keeps [driverB]
+    {
+      const hSingle = await setupR16DHarness("r16d-supp-single");
+      let prepCallsSingle = 0;
+      const origPrepareSingle =
+        hSingle.regulatoryRegistryService.prepareMatchingSuppressions.bind(
+          hSingle.regulatoryRegistryService,
+        );
+      vi.spyOn(
+        hSingle.regulatoryRegistryService,
+        "prepareMatchingSuppressions",
+      ).mockImplementation(async (driverId?: string) => {
+        prepCallsSingle += 1;
+        if (prepCallsSingle === 3) {
+          hSingle.setSuppressions([
+            {
+              source_incident_id: "inc-r16d-1",
+              driver_id: driverA,
+              active: true,
+              reason_code: "DISPATCH_HOLD",
+              expires_at: validExpiry,
+              lifted_at: null,
+              updated_at: new Date().toISOString(),
+              record: {
+                sourceIncidentId: "inc-r16d-1",
+                driverId: driverA,
+                active: true,
+                reasonCode: "DISPATCH_HOLD",
+                platformCode: "forwarder_sandbox",
+                serviceBucket: "business_dispatch",
+                expiresAt: validExpiry,
+                liftedAt: null,
+              },
+            },
+          ]);
+        }
+        return origPrepareSingle(driverId);
+      });
+      await expect(
+        hSingle.forwarderService.broadcastOrder(
+          hSingle.ingested.mirrorOrderId,
+          { candidateDriverIds: [driverA] },
+          "req-r16d-bcast2-supp-single",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+      expect(
+        (
+          hSingle.storedOrders.get(hSingle.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
+      ).toBe(1);
+
+      const hMixed = await setupR16DHarness("r16d-supp-mixed");
+      let prepCallsMixed = 0;
+      const origPrepareMixed =
+        hMixed.regulatoryRegistryService.prepareMatchingSuppressions.bind(
+          hMixed.regulatoryRegistryService,
+        );
+      vi.spyOn(
+        hMixed.regulatoryRegistryService,
+        "prepareMatchingSuppressions",
+      ).mockImplementation(async (driverId?: string) => {
+        prepCallsMixed += 1;
+        if (prepCallsMixed === 3) {
+          hMixed.setSuppressions([
+            {
+              source_incident_id: "inc-r16d-2",
+              driver_id: driverA,
+              active: true,
+              reason_code: "DISPATCH_HOLD",
+              expires_at: validExpiry,
+              lifted_at: null,
+              updated_at: new Date().toISOString(),
+              record: {
+                sourceIncidentId: "inc-r16d-2",
+                driverId: driverA,
+                active: true,
+                reasonCode: "DISPATCH_HOLD",
+                platformCode: "forwarder_sandbox",
+                serviceBucket: "business_dispatch",
+                expiresAt: validExpiry,
+                liftedAt: null,
+              },
+            },
+          ]);
+        }
+        return origPrepareMixed(driverId);
+      });
+      const resMixed = await hMixed.forwarderService.broadcastOrder(
+        hMixed.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r16d-bcast2-supp-mixed",
+      );
+      expect(resMixed.candidateDriverIds).toEqual([driverB]);
+      expect(
+        (
+          hMixed.storedOrders.get(hMixed.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
+      ).toBe(2);
+    }
+
+    // Case 5: Different-bucket (standard_taxi) suppression control on business_dispatch order -> driverA remains eligible & receives epoch 2
+    {
+      const h = await setupR16DHarness("r16d-diff-bucket");
+      h.setSuppressions([
+        {
+          source_incident_id: "inc-r16d-diff",
+          driver_id: driverA,
+          active: true,
+          reason_code: "DISPATCH_HOLD",
+          expires_at: validExpiry,
+          lifted_at: null,
+          updated_at: new Date().toISOString(),
+          record: {
+            sourceIncidentId: "inc-r16d-diff",
+            driverId: driverA,
+            active: true,
+            reasonCode: "DISPATCH_HOLD",
+            platformCode: "forwarder_sandbox",
+            serviceBucket: "standard_taxi",
+            expiresAt: validExpiry,
+            liftedAt: null,
+          },
+        },
+      ]);
+      const res = await h.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r16d-bcast2-diff-bucket",
+      );
+      expect(res.candidateDriverIds).toEqual([driverA]);
+      expect(
+        (
+          h.storedOrders.get(h.ingested.mirrorOrderId) as {
+            offerEpoch?: number;
+          }
+        ).offerEpoch,
+      ).toBe(2);
+    }
+
+    // Case 6: Transactional PG-path test verifying driver -> presence -> order lock order + atomic persistChanges on executor
+    {
+      const storedOrders = new Map<string, Record<string, unknown>>();
+      const txLog: string[] = [];
+      const executeQuery = async (sql: string, params?: unknown[]) => {
+        if (
+          sql.includes("reg.phase1_registry_drivers") &&
+          sql.includes("FOR UPDATE")
+        ) {
+          txLog.push(`lock:driver:${String(params?.[0])}`);
+          return { rows: [{ driver_id: String(params?.[0]) }], rowCount: 1 };
+        }
+        if (sql.includes("ops.phase1_driver_matching_suppressions")) {
+          txLog.push("read:suppressions");
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+          txLog.push("write:order");
+          const mirrorOrderId = String(params?.[0]);
+          const incoming = JSON.parse(String(params?.[6])) as Record<
+            string,
+            unknown
+          >;
+          storedOrders.set(mirrorOrderId, incoming);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+          txLog.push("write:adapter_health");
+          return { rows: [], rowCount: 1 };
+        }
+        if (
+          sql.includes("ops.phase1_forwarded_orders") &&
+          sql.includes("FOR UPDATE")
+        ) {
+          txLog.push("lock:order");
+        }
+        const handled = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => storedOrders.get(id),
+            set: (id, rec) => storedOrders.set(id, rec),
+            values: () => storedOrders.values(),
+          },
+        );
+        return handled ?? { rows: [], rowCount: 0 };
+      };
+      const dbStub = {
+        isEnabled: () => true,
+        query: vi.fn(executeQuery),
+        connect: vi.fn(async () => ({
+          query: vi.fn(async (sql: string, params?: unknown[]) => {
+            if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
+              txLog.push(`tx:${sql}`);
+              return { rows: [], rowCount: 0 };
+            }
+            return executeQuery(sql, params);
+          }),
+          release: vi.fn(() => {
+            txLog.push("tx:release");
+          }),
+        })),
+      };
+      const forwarderRepository = new ForwarderRepository(dbStub as never);
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async (
+            _driverId?: string,
+            executor?: {
+              query: (sql: string, params?: unknown[]) => Promise<unknown>;
+            },
+          ) => {
+            if (executor) {
+              await executor.query(
+                "SELECT source_incident_id FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+                [driverA],
+              );
+            }
+            return [];
+          },
+          lockDriverMatchingAuthority: async (
+            driverId: string,
+            executor: {
+              query: (sql: string, params?: unknown[]) => Promise<unknown>;
+            },
+          ) => {
+            await executor.query(
+              "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
+              [driverId],
+            );
+            await executor.query(
+              "SELECT source_incident_id FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+              [driverId],
+            );
+            return [];
+          },
+        } as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        undefined,
+        forwarderService,
+        undefined,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const bound = await presenceController.bindAccount(
+        idA,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        "req-r16d-tx-bind",
+      );
+      await presenceController.setOnline(
+        idA,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r16d-tx-on",
+      );
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r16d-tx-order",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-r16d-tx-ing",
+      );
+      txLog.length = 0;
+      const bcast = await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r16d-tx-bcast",
+      );
+      expect(bcast.candidateDriverIds).toEqual([driverA]);
+      expect(txLog.indexOf("tx:BEGIN")).toBeGreaterThanOrEqual(0);
+      expect(txLog.indexOf("tx:BEGIN")).toBeLessThan(
+        txLog.indexOf(`lock:driver:${driverA}`),
+      );
+      expect(txLog.indexOf(`lock:driver:${driverA}`)).toBeLessThan(
+        txLog.indexOf("lock:order"),
+      );
+      expect(txLog.indexOf("lock:order")).toBeLessThan(
+        txLog.indexOf("write:order"),
+      );
+      expect(txLog.indexOf("write:order")).toBeLessThan(
+        txLog.indexOf("tx:COMMIT"),
+      );
+    }
   });
 });

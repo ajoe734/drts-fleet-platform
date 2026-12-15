@@ -159,76 +159,120 @@ export class ForwarderRepository {
     };
   }
 
-  async persistChanges(changes: PersistForwarderChanges) {
-    if (!this.isEnabled()) {
+  async persistChanges(
+    changes: PersistForwarderChanges,
+    executor?: Pick<DatabaseService, "query">,
+  ) {
+    if (!this.isEnabled() && !executor) {
       return;
     }
+    const queryRunner = executor ?? this.databaseService!;
 
-    const writes: Promise<unknown>[] = [];
-
-    for (const order of changes.forwardedOrders ?? []) {
-      writes.push(
-        this.databaseService!.query(
-          `
-            INSERT INTO ops.phase1_forwarded_orders (
-              mirror_order_id,
-              platform_code,
-              external_order_id,
-              status,
-              created_at,
-              updated_at,
-              record
-            ) VALUES (
-              $1, $2, $3, $4, $5, $6, $7::jsonb
-            )
-            ON CONFLICT (mirror_order_id) DO UPDATE SET
-              platform_code = EXCLUDED.platform_code,
-              external_order_id = EXCLUDED.external_order_id,
-              status = EXCLUDED.status,
-              created_at = EXCLUDED.created_at,
-              updated_at = EXCLUDED.updated_at,
-              record = CASE
-                WHEN EXCLUDED.status = 'broadcasted'
-                  AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
-                  AND jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims') = 'object'
-                THEN jsonb_set(
-                  EXCLUDED.record,
-                  '{acceptRelayClaims}',
-                  ops.phase1_forwarded_orders.record->'acceptRelayClaims',
-                  true
-                )
-                WHEN EXCLUDED.status = 'broadcasted'
-                  AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
-                  AND COALESCE(jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims'), 'null') <> 'object'
-                THEN EXCLUDED.record - 'acceptRelayClaims'
-                ELSE EXCLUDED.record
-              END
-            WHERE EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at
-              AND GREATEST(
-                CASE
-                  WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
-                    AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
-                  THEN (EXCLUDED.record->>'offerEpoch')::bigint
-                  ELSE 0
-                END,
-                COALESCE(
-                  (
-                    SELECT MAX((audit_entry->>'offerEpoch')::bigint)
-                    FROM jsonb_array_elements(
-                      CASE
-                        WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
-                        THEN EXCLUDED.record->'driverActionAudits'
-                        ELSE '[]'::jsonb
-                      END
-                    ) AS audit_entry
-                    WHERE jsonb_typeof(audit_entry) = 'object'
-                      AND jsonb_typeof(audit_entry->'offerEpoch') = 'number'
-                      AND (audit_entry->>'offerEpoch') ~ '^[0-9]+$'
-                  ),
-                  0
+    const runOrderUpsert = async (order: ForwardedOrderRecord) => {
+      const result = await queryRunner.query(
+        `
+          INSERT INTO ops.phase1_forwarded_orders (
+            mirror_order_id,
+            platform_code,
+            external_order_id,
+            status,
+            created_at,
+            updated_at,
+            record
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7::jsonb
+          )
+          ON CONFLICT (mirror_order_id) DO UPDATE SET
+            platform_code = EXCLUDED.platform_code,
+            external_order_id = EXCLUDED.external_order_id,
+            status = EXCLUDED.status,
+            created_at = EXCLUDED.created_at,
+            updated_at = EXCLUDED.updated_at,
+            record = CASE
+              WHEN EXCLUDED.status = 'broadcasted'
+                AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+                AND jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims') = 'object'
+              THEN jsonb_set(
+                EXCLUDED.record,
+                '{acceptRelayClaims}',
+                ops.phase1_forwarded_orders.record->'acceptRelayClaims',
+                true
+              )
+              WHEN EXCLUDED.status = 'broadcasted'
+                AND ${buildEffectiveOfferEpochSql("EXCLUDED.record", "EXCLUDED.status")} = ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+                AND COALESCE(jsonb_typeof(ops.phase1_forwarded_orders.record->'acceptRelayClaims'), 'null') <> 'object'
+              THEN EXCLUDED.record - 'acceptRelayClaims'
+              ELSE EXCLUDED.record
+            END
+          WHERE EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at
+            AND GREATEST(
+              CASE
+                WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                THEN (EXCLUDED.record->>'offerEpoch')::bigint
+                ELSE 0
+              END,
+              COALESCE(
+                (
+                  SELECT MAX((audit_entry->>'offerEpoch')::bigint)
+                  FROM jsonb_array_elements(
+                    CASE
+                      WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
+                      THEN EXCLUDED.record->'driverActionAudits'
+                      ELSE '[]'::jsonb
+                    END
+                  ) AS audit_entry
+                  WHERE jsonb_typeof(audit_entry) = 'object'
+                    AND jsonb_typeof(audit_entry->'offerEpoch') = 'number'
+                    AND (audit_entry->>'offerEpoch') ~ '^[0-9]+$'
                 ),
-                CASE WHEN EXCLUDED.status <> 'received' THEN 1 ELSE 0 END
-              ) >= GREATEST(
+                0
+              ),
+              CASE WHEN EXCLUDED.status <> 'received' THEN 1 ELSE 0 END
+            ) >= GREATEST(
+              CASE
+                WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
+                  AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$'
+                THEN (ops.phase1_forwarded_orders.record->>'offerEpoch')::bigint
+                ELSE 0
+              END,
+              COALESCE(
+                (
+                  SELECT MAX((audit_entry->>'offerEpoch')::bigint)
+                  FROM jsonb_array_elements(
+                    CASE
+                      WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'driverActionAudits') = 'array'
+                      THEN ops.phase1_forwarded_orders.record->'driverActionAudits'
+                      ELSE '[]'::jsonb
+                    END
+                  ) AS audit_entry
+                  WHERE jsonb_typeof(audit_entry) = 'object'
+                    AND jsonb_typeof(audit_entry->'offerEpoch') = 'number'
+                    AND (audit_entry->>'offerEpoch') ~ '^[0-9]+$'
+                ),
+                0
+              ),
+              CASE WHEN ops.phase1_forwarded_orders.status <> 'received' THEN 1 ELSE 0 END
+            )
+            AND (
+              NOT COALESCE(
+                jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
+                AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$',
+                false
+              )
+              OR COALESCE(
+                jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$',
+                false
+              )
+            )
+            AND (
+              NOT COALESCE(
+                jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$',
+                false
+              )
+              OR (EXCLUDED.record->>'offerEpoch')::bigint >= GREATEST(
                 CASE
                   WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
                     AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$'
@@ -253,161 +297,131 @@ export class ForwarderRepository {
                 ),
                 CASE WHEN ops.phase1_forwarded_orders.status <> 'received' THEN 1 ELSE 0 END
               )
-              AND (
-                NOT COALESCE(
-                  jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
-                  AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$',
-                  false
-                )
-                OR COALESCE(
-                  jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
-                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$',
-                  false
-                )
-              )
-              AND (
-                NOT COALESCE(
-                  jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
-                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$',
-                  false
-                )
-                OR (EXCLUDED.record->>'offerEpoch')::bigint >= GREATEST(
-                  CASE
-                    WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
-                      AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$'
-                    THEN (ops.phase1_forwarded_orders.record->>'offerEpoch')::bigint
-                    ELSE 0
-                  END,
-                  COALESCE(
-                    (
-                      SELECT MAX((audit_entry->>'offerEpoch')::bigint)
-                      FROM jsonb_array_elements(
-                        CASE
-                          WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'driverActionAudits') = 'array'
-                          THEN ops.phase1_forwarded_orders.record->'driverActionAudits'
-                          ELSE '[]'::jsonb
-                        END
-                      ) AS audit_entry
-                      WHERE jsonb_typeof(audit_entry) = 'object'
-                        AND jsonb_typeof(audit_entry->'offerEpoch') = 'number'
-                        AND (audit_entry->>'offerEpoch') ~ '^[0-9]+$'
-                    ),
-                    0
-                  ),
-                  CASE WHEN ops.phase1_forwarded_orders.status <> 'received' THEN 1 ELSE 0 END
-                )
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM jsonb_array_elements(
-                  CASE
-                    WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'driverActionAudits') = 'array'
-                    THEN ops.phase1_forwarded_orders.record->'driverActionAudits'
-                    ELSE '[]'::jsonb
-                  END
-                ) AS existing_audit
-                WHERE jsonb_typeof(existing_audit) = 'object'
-                  AND jsonb_typeof(existing_audit->'offerEpoch') = 'number'
-                  AND (existing_audit->>'offerEpoch') ~ '^[0-9]+$'
-                  AND NULLIF(existing_audit->>'driverId', '') IS NOT NULL
-                  AND NULLIF(existing_audit->>'action', '') IS NOT NULL
-                  AND (
-                    NOT EXISTS (
-                      SELECT 1
-                      FROM jsonb_array_elements(
-                        CASE
-                          WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
-                          THEN EXCLUDED.record->'driverActionAudits'
-                          ELSE '[]'::jsonb
-                        END
-                      ) AS incoming_audit
-                      WHERE jsonb_typeof(incoming_audit) = 'object'
-                        AND jsonb_typeof(incoming_audit->'offerEpoch') = 'number'
-                        AND (incoming_audit->>'offerEpoch') ~ '^[0-9]+$'
-                        AND (incoming_audit->>'offerEpoch')::bigint = (existing_audit->>'offerEpoch')::bigint
-                        AND (incoming_audit->>'driverId') IS NOT DISTINCT FROM (existing_audit->>'driverId')
-                        AND (incoming_audit->>'action') IS NOT DISTINCT FROM (existing_audit->>'action')
-                        AND (incoming_audit->>'auditId') IS NOT DISTINCT FROM (existing_audit->>'auditId')
-                        AND (incoming_audit->>'requestId') IS NOT DISTINCT FROM (existing_audit->>'requestId')
-                        AND (incoming_audit->>'actionName') IS NOT DISTINCT FROM (existing_audit->>'actionName')
-                    )
-                    OR EXISTS (
-                      SELECT 1
-                      FROM jsonb_array_elements(
-                        CASE
-                          WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
-                          THEN EXCLUDED.record->'driverActionAudits'
-                          ELSE '[]'::jsonb
-                        END
-                      ) AS conflicting_audit
-                      WHERE jsonb_typeof(conflicting_audit) = 'object'
-                        AND jsonb_typeof(conflicting_audit->'offerEpoch') = 'number'
-                        AND (conflicting_audit->>'offerEpoch') ~ '^[0-9]+$'
-                        AND (conflicting_audit->>'offerEpoch')::bigint = (existing_audit->>'offerEpoch')::bigint
-                        AND (conflicting_audit->>'driverId') IS NOT DISTINCT FROM (existing_audit->>'driverId')
-                        AND (conflicting_audit->>'action') IS NOT DISTINCT FROM (existing_audit->>'action')
-                        AND (
-                          (conflicting_audit->>'auditId') IS DISTINCT FROM (existing_audit->>'auditId')
-                          OR (conflicting_audit->>'requestId') IS DISTINCT FROM (existing_audit->>'requestId')
-                          OR (conflicting_audit->>'actionName') IS DISTINCT FROM (existing_audit->>'actionName')
-                        )
-                    )
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE
+                  WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'driverActionAudits') = 'array'
+                  THEN ops.phase1_forwarded_orders.record->'driverActionAudits'
+                  ELSE '[]'::jsonb
+                END
+              ) AS existing_audit
+              WHERE jsonb_typeof(existing_audit) = 'object'
+                AND jsonb_typeof(existing_audit->'offerEpoch') = 'number'
+                AND (existing_audit->>'offerEpoch') ~ '^[0-9]+$'
+                AND NULLIF(existing_audit->>'driverId', '') IS NOT NULL
+                AND NULLIF(existing_audit->>'action', '') IS NOT NULL
+                AND (
+                  NOT EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements(
+                      CASE
+                        WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
+                        THEN EXCLUDED.record->'driverActionAudits'
+                        ELSE '[]'::jsonb
+                      END
+                    ) AS incoming_audit
+                    WHERE jsonb_typeof(incoming_audit) = 'object'
+                      AND jsonb_typeof(incoming_audit->'offerEpoch') = 'number'
+                      AND (incoming_audit->>'offerEpoch') ~ '^[0-9]+$'
+                      AND (incoming_audit->>'offerEpoch')::bigint = (existing_audit->>'offerEpoch')::bigint
+                      AND (incoming_audit->>'driverId') IS NOT DISTINCT FROM (existing_audit->>'driverId')
+                      AND (incoming_audit->>'action') IS NOT DISTINCT FROM (existing_audit->>'action')
+                      AND (incoming_audit->>'auditId') IS NOT DISTINCT FROM (existing_audit->>'auditId')
+                      AND (incoming_audit->>'requestId') IS NOT DISTINCT FROM (existing_audit->>'requestId')
+                      AND (incoming_audit->>'actionName') IS NOT DISTINCT FROM (existing_audit->>'actionName')
                   )
-              )
-          `,
-          [
-            order.mirrorOrderId,
-            order.platformCode,
-            order.externalOrderId,
-            order.status,
-            order.createdAt,
-            order.updatedAt,
-            JSON.stringify(order),
-          ],
-        ).then((result) => {
-          // rowCount === 0 happens when the row already existed and the
-          // monotonicity/preservation WHERE guard above rejected the update
-          // (an equal-or-newer timestamp, higher effective offerEpoch, or
-          // existing driverActionAudits binding would be regressed, dropped, or
-          // overwritten). Postgres resolves a 0-row conditional UPSERT without
-          // throwing, so surfacing rowCount === 0 as an explicit error ensures
-          // callers route it through honest-uncertain/markSyncFailed handling
-          // instead of reporting silent success for an unapplied stale draft.
-          if ((result.rowCount ?? 0) === 0) {
-            throw new Error(
-              `forwarded order ${order.mirrorOrderId} write did not apply: canonical row already has newer timestamp, higher effective offerEpoch, or conflicting/protected driverActionAudits`,
-            );
-          }
-        }),
+                  OR EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements(
+                      CASE
+                        WHEN jsonb_typeof(EXCLUDED.record->'driverActionAudits') = 'array'
+                        THEN EXCLUDED.record->'driverActionAudits'
+                        ELSE '[]'::jsonb
+                      END
+                    ) AS conflicting_audit
+                    WHERE jsonb_typeof(conflicting_audit) = 'object'
+                      AND jsonb_typeof(conflicting_audit->'offerEpoch') = 'number'
+                      AND (conflicting_audit->>'offerEpoch') ~ '^[0-9]+$'
+                      AND (conflicting_audit->>'offerEpoch')::bigint = (existing_audit->>'offerEpoch')::bigint
+                      AND (conflicting_audit->>'driverId') IS NOT DISTINCT FROM (existing_audit->>'driverId')
+                      AND (conflicting_audit->>'action') IS NOT DISTINCT FROM (existing_audit->>'action')
+                      AND (
+                        (conflicting_audit->>'auditId') IS DISTINCT FROM (existing_audit->>'auditId')
+                        OR (conflicting_audit->>'requestId') IS DISTINCT FROM (existing_audit->>'requestId')
+                        OR (conflicting_audit->>'actionName') IS DISTINCT FROM (existing_audit->>'actionName')
+                      )
+                  )
+                )
+            )
+        `,
+        [
+          order.mirrorOrderId,
+          order.platformCode,
+          order.externalOrderId,
+          order.status,
+          order.createdAt,
+          order.updatedAt,
+          JSON.stringify(order),
+        ],
       );
+      // rowCount === 0 happens when the row already existed and the
+      // monotonicity/preservation WHERE guard above rejected the update
+      // (an equal-or-newer timestamp, higher effective offerEpoch, or
+      // existing driverActionAudits binding would be regressed, dropped, or
+      // overwritten). Postgres resolves a 0-row conditional UPSERT without
+      // throwing, so surfacing rowCount === 0 as an explicit error ensures
+      // callers route it through honest-uncertain/markSyncFailed handling
+      // instead of reporting silent success for an unapplied stale draft.
+      if ((result.rowCount ?? 0) === 0) {
+        throw new Error(
+          `forwarded order ${order.mirrorOrderId} write did not apply: canonical row already has newer timestamp, higher effective offerEpoch, or conflicting/protected driverActionAudits`,
+        );
+      }
+    };
+
+    const runAdapterHealthUpsert = async (adapter: AdapterHealthRecord) => {
+      await queryRunner.query(
+        `
+          INSERT INTO ops.phase1_adapter_health (
+            platform_code,
+            status,
+            last_checked_at,
+            record
+          ) VALUES (
+            $1, $2, $3, $4::jsonb
+          )
+          ON CONFLICT (platform_code) DO UPDATE SET
+            status = EXCLUDED.status,
+            last_checked_at = EXCLUDED.last_checked_at,
+            record = EXCLUDED.record
+        `,
+        [
+          adapter.platformCode,
+          adapter.status,
+          adapter.lastCheckedAt,
+          JSON.stringify(adapter),
+        ],
+      );
+    };
+
+    if (executor) {
+      for (const order of changes.forwardedOrders ?? []) {
+        await runOrderUpsert(order);
+      }
+      for (const adapter of changes.adapterHealth ?? []) {
+        await runAdapterHealthUpsert(adapter);
+      }
+      return;
     }
 
-    for (const adapter of changes.adapterHealth ?? []) {
-      writes.push(
-        this.databaseService!.query(
-          `
-            INSERT INTO ops.phase1_adapter_health (
-              platform_code,
-              status,
-              last_checked_at,
-              record
-            ) VALUES (
-              $1, $2, $3, $4::jsonb
-            )
-            ON CONFLICT (platform_code) DO UPDATE SET
-              status = EXCLUDED.status,
-              last_checked_at = EXCLUDED.last_checked_at,
-              record = EXCLUDED.record
-          `,
-          [
-            adapter.platformCode,
-            adapter.status,
-            adapter.lastCheckedAt,
-            JSON.stringify(adapter),
-          ],
-        ),
-      );
-    }
+    const writes: Promise<unknown>[] = [
+      ...(changes.forwardedOrders ?? []).map((order) => runOrderUpsert(order)),
+      ...(changes.adapterHealth ?? []).map((adapter) =>
+        runAdapterHealthUpsert(adapter),
+      ),
+    ];
 
     // Promise.allSettled (not Promise.all): a batch must not report
     // done/failed until every one of its own writes has actually landed.

@@ -117,6 +117,43 @@ export class PlatformPresenceService implements OnModuleInit {
           ),
       );
     }
+    if (
+      this.forwarderService &&
+      typeof this.forwarderService
+        .registerPlatformPresenceSyncSnapshotProvider === "function"
+    ) {
+      this.forwarderService.registerPlatformPresenceSyncSnapshotProvider(
+        (driverId, platformCode) =>
+          this.getDriverPlatformPresenceSnapshotSync(driverId, platformCode),
+      );
+    }
+  }
+
+  getDriverPlatformPresenceSnapshotSync(
+    driverId: string,
+    platformCode: PlatformCode,
+  ): PlatformPresenceRecord | null | undefined {
+    if (this.dbEnabled() || this.driverLeaveService) {
+      return undefined;
+    }
+    const record = this.memory.get(driverId)?.get(platformCode);
+    if (!record) {
+      if (this.requiresAccountBinding(platformCode)) {
+        return this.buildNotBoundRecord(driverId, platformCode, false);
+      }
+      return null;
+    }
+    const adapterHealth = this.listAdapterHealthSafely();
+    const adapterStatus = this.mapAdapterStatus(
+      record.platformCode,
+      adapterHealth,
+    );
+    return this.decoratePresenceRecord(
+      record,
+      { onLeave: false, incidentHeld: false },
+      adapterStatus,
+      { canWrite: false },
+    );
   }
 
   async getDriverPlatformPresenceForForwarder(

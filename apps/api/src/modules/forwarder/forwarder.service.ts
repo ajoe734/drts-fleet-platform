@@ -109,6 +109,11 @@ export type ForwarderPlatformPresenceProvider = (
   },
 ) => Promise<PlatformPresenceRecord | null> | PlatformPresenceRecord | null;
 
+export type ForwarderPlatformPresenceSyncSnapshotProvider = (
+  driverId: string,
+  platformCode: PlatformCode,
+) => PlatformPresenceRecord | null | undefined;
+
 @Injectable()
 export class ForwarderService implements OnModuleInit {
   private readonly logger = new Logger(ForwarderService.name);
@@ -180,6 +185,8 @@ export class ForwarderService implements OnModuleInit {
 
   private platformPresenceProvider?: ForwarderPlatformPresenceProvider;
 
+  private platformPresenceSyncSnapshotProvider?: ForwarderPlatformPresenceSyncSnapshotProvider;
+
   constructor(
     private readonly regulatoryRegistryService: RegulatoryRegistryService,
     private readonly auditNotificationService: AuditNotificationService,
@@ -200,6 +207,7 @@ export class ForwarderService implements OnModuleInit {
     @Optional()
     private readonly platformPresenceService?: {
       getDriverPlatformPresenceForForwarder?: ForwarderPlatformPresenceProvider;
+      getDriverPlatformPresenceSnapshotSync?: ForwarderPlatformPresenceSyncSnapshotProvider;
     },
   ) {}
 
@@ -207,6 +215,31 @@ export class ForwarderService implements OnModuleInit {
     provider: ForwarderPlatformPresenceProvider,
   ): void {
     this.platformPresenceProvider = provider;
+  }
+
+  registerPlatformPresenceSyncSnapshotProvider(
+    provider: ForwarderPlatformPresenceSyncSnapshotProvider,
+  ): void {
+    this.platformPresenceSyncSnapshotProvider = provider;
+  }
+
+  getDriverPlatformPresenceSnapshotSync(
+    driverId: string,
+    platformCode: PlatformCode,
+  ): PlatformPresenceRecord | null | undefined {
+    if (this.platformPresenceSyncSnapshotProvider) {
+      return this.platformPresenceSyncSnapshotProvider(driverId, platformCode);
+    }
+    if (
+      typeof this.platformPresenceService
+        ?.getDriverPlatformPresenceSnapshotSync === "function"
+    ) {
+      return this.platformPresenceService.getDriverPlatformPresenceSnapshotSync(
+        driverId,
+        platformCode,
+      );
+    }
+    return undefined;
   }
 
   getDriverPlatformPresence(
@@ -1410,104 +1443,373 @@ export class ForwarderService implements OnModuleInit {
         );
       }
 
-      if (this.isRepositoryReadbackEnabled()) {
-        canonical = await this.refreshOrderFromRepository(orderId);
-        // This readback is itself an async gap: a candidate can go offline
-        // or receive a matching suppression while it is in flight. Re-check
-        // both live platform presence and suppression state before committing.
-        const postReadbackPresenceEligible: string[] = [];
-        for (const driverId of candidateDriverIds) {
-          const presenceOrPromise = this.getDriverPlatformPresence(
-            driverId,
-            canonical.platformCode,
-          );
-          const presence =
-            presenceOrPromise &&
-            typeof (
-              presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
-            ).then === "function"
-              ? await presenceOrPromise
-              : (presenceOrPromise as PlatformPresenceRecord | null);
-          const presenceMeta = this.resolvePresenceBlockMeta(
-            presence,
-            canonical.platformCode,
-            hasPresenceAuthority,
-          );
-          if (presenceMeta.cannotReceiveOrders) {
-            continue;
-          }
-          postReadbackPresenceEligible.push(driverId);
-        }
-        candidateDriverIds = postReadbackPresenceEligible;
-        if (candidateDriverIds.length === 0) {
-          throw new ApiRequestError(
-            HttpStatus.BAD_REQUEST,
-            "NO_ELIGIBLE_FORWARDER_CANDIDATES",
-            "Forwarded order broadcast requires at least one locally eligible driver.",
-            {
-              orderId,
-            },
-          );
-        }
-        const finalSuppressions =
-          this.regulatoryRegistryService.prepareMatchingSuppressions?.();
-        if (
-          finalSuppressions &&
-          typeof (finalSuppressions as PromiseLike<unknown>).then === "function"
-        ) {
-          await finalSuppressions;
-        }
-        const finalNowMs = Date.now();
-        candidateDriverIds = candidateDriverIds.filter(
-          (driverId) =>
-            !(
-              this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
-                driverId,
-                finalNowMs,
-                suppressionTarget,
-              ) ?? false
-            ),
+      const throwNoEligibleCandidates = (): never => {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+          "Forwarded order broadcast requires at least one locally eligible driver.",
+          {
+            orderId,
+          },
         );
-        if (candidateDriverIds.length === 0) {
-          throw new ApiRequestError(
-            HttpStatus.BAD_REQUEST,
-            "NO_ELIGIBLE_FORWARDER_CANDIDATES",
-            "Forwarded order broadcast requires at least one locally eligible driver.",
-            {
-              orderId,
-            },
+      };
+
+      const filterEligibleViaSyncSnapshots = (
+        drivers: readonly string[],
+        platformCode: PlatformCode,
+      ): string[] => {
+        const nowMs = Date.now();
+        return drivers.filter((driverId) => {
+          if (
+            this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+              driverId,
+              nowMs,
+              suppressionTarget,
+            ) ??
+            false
+          ) {
+            return false;
+          }
+          const syncPresence = this.getDriverPlatformPresenceSnapshotSync(
+            driverId,
+            platformCode,
           );
+          if (syncPresence !== undefined) {
+            const syncMeta = this.resolvePresenceBlockMeta(
+              syncPresence,
+              platformCode,
+              hasPresenceAuthority,
+            );
+            if (syncMeta.cannotReceiveOrders) {
+              return false;
+            }
+          }
+          return true;
+        });
+      };
+
+      const buildDraftForBroadcast = (
+        baseOrder: ForwardedOrderRecord,
+        drivers: readonly string[],
+      ) => {
+        const draft = this.cloneOrder(baseOrder);
+        const nextOfferEpoch =
+          Math.max(
+            this.orderOfferEpochs.get(baseOrder.mirrorOrderId) ?? 0,
+            this.resolveRestoredOfferEpoch(baseOrder),
+          ) + 1;
+        draft.offerEpoch = nextOfferEpoch;
+        draft.status = "broadcasted";
+        draft.acceptedDriverId = null;
+        draft.acceptRelayClaim = null;
+        draft.acceptRelayClaims = null;
+        draft.lastNativeStatus = null;
+        if ("nativeStatus" in draft.authoritativeSnapshot) {
+          const cleanedSnapshot = { ...draft.authoritativeSnapshot };
+          delete cleanedSnapshot.nativeStatus;
+          draft.authoritativeSnapshot = cleanedSnapshot;
+        }
+        draft.candidateDriverIds = [...drivers];
+        if (baseOrder.status === "sync_failed") {
+          draft.lastSyncError = null;
+          draft.manualFallback = {
+            ...draft.manualFallback,
+            required: false,
+          };
+        }
+        draft.updatedAt = this.nextMonotonicUpdatedAt(baseOrder);
+        const adapterHealth = this.updateAdapterHealth(
+          draft.platformCode,
+          this.buildHealthyAdapterHealthPatch(draft.platformCode),
+        );
+        return { draft, nextOfferEpoch, adapterHealth };
+      };
+
+      let txOutcome:
+        | {
+            executed: true;
+            value:
+              | { kind: "no_candidates" }
+              | {
+                  kind: "committed";
+                  draft: ForwardedOrderRecord;
+                  nextOfferEpoch: number;
+                };
+          }
+        | { executed: false } = { executed: false };
+
+      if (typeof this.forwarderRepository?.withTransaction === "function") {
+        let txDraft: ForwardedOrderRecord | null = null;
+        let txPersistAttempted = false;
+        try {
+          txOutcome = await this.forwarderRepository.withTransaction<
+            | { kind: "no_candidates" }
+            | {
+                kind: "committed";
+                draft: ForwardedOrderRecord;
+                nextOfferEpoch: number;
+              }
+          >(async (executor) => {
+            const lockOrderDrivers = [...new Set(candidateDriverIds)].sort();
+            const txEligibleSet = new Set<string>();
+            for (const driverId of lockOrderDrivers) {
+              let driverSuppressed = false;
+              if (
+                typeof this.regulatoryRegistryService
+                  .assertCurrentMatchingSuppressionClear === "function"
+              ) {
+                try {
+                  const res =
+                    this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
+                      driverId,
+                      executor,
+                      suppressionTarget,
+                    );
+                  if (
+                    res &&
+                    typeof (res as PromiseLike<unknown>).then === "function"
+                  ) {
+                    await res;
+                  }
+                } catch (error) {
+                  if (
+                    error instanceof ApiRequestError &&
+                    error.code === "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT"
+                  ) {
+                    driverSuppressed = true;
+                  } else {
+                    throw error;
+                  }
+                }
+              } else {
+                await executor.query(
+                  "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
+                  [driverId],
+                );
+                driverSuppressed =
+                  this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+                    driverId,
+                    Date.now(),
+                    suppressionTarget,
+                  ) ?? false;
+              }
+              if (driverSuppressed) {
+                continue;
+              }
+              const presenceOrPromise = this.getDriverPlatformPresence(
+                driverId,
+                canonical.platformCode,
+                { executor, lock: true },
+              );
+              const presence =
+                presenceOrPromise &&
+                typeof (
+                  presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
+                ).then === "function"
+                  ? await presenceOrPromise
+                  : (presenceOrPromise as PlatformPresenceRecord | null);
+              const presenceMeta = this.resolvePresenceBlockMeta(
+                presence,
+                canonical.platformCode,
+                hasPresenceAuthority,
+              );
+              if (!presenceMeta.cannotReceiveOrders) {
+                txEligibleSet.add(driverId);
+              }
+            }
+            const txOrder =
+              (await this.forwarderRepository!.findOrderByMirrorId(
+                orderId,
+                executor,
+                true,
+              )) ?? canonical;
+            const finalDrivers = candidateDriverIds.filter((driverId) =>
+              txEligibleSet.has(driverId),
+            );
+            if (finalDrivers.length === 0) {
+              return { kind: "no_candidates" };
+            }
+            const { draft, nextOfferEpoch, adapterHealth } =
+              buildDraftForBroadcast(txOrder, finalDrivers);
+            this.clearStaleMirrorWriteAckUncertainty(draft);
+            txDraft = draft;
+            txPersistAttempted = true;
+            await this.forwarderRepository!.persistChanges(
+              {
+                forwardedOrders: [this.cloneOrder(draft)],
+                adapterHealth: [{ ...adapterHealth }],
+              },
+              executor,
+            );
+            return { kind: "committed", draft, nextOfferEpoch };
+          });
+        } catch (error) {
+          if (txPersistAttempted && txDraft) {
+            const detail =
+              error instanceof Error ? error.message : String(error);
+            this.forwarderRepository.reportPersistenceFailure(
+              error,
+              "broadcast_forwarded_order",
+            );
+            const { persisted } = await this.markSyncFailed(
+              txDraft,
+              {
+                errorCode: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+                errorMessage: `Durable persistence ACK was not received for broadcast_forwarded_order: ${detail}`,
+                retryable: true,
+                manualFallbackReason:
+                  "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
+              },
+              requestId,
+            );
+            throw new ApiRequestError(
+              HttpStatus.BAD_GATEWAY,
+              "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+              "Forwarded order mirror write was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
+              {
+                orderId: (txDraft as ForwardedOrderRecord).mirrorOrderId,
+                context: "broadcast_forwarded_order",
+                persisted,
+              },
+              true,
+            );
+          }
+          throw error;
         }
       }
-      const draft = this.cloneOrder(canonical);
-      const nextOfferEpoch =
-        Math.max(
-          this.orderOfferEpochs.get(canonical.mirrorOrderId) ?? 0,
-          this.resolveRestoredOfferEpoch(canonical),
-        ) + 1;
-      draft.offerEpoch = nextOfferEpoch;
-      draft.status = "broadcasted";
-      draft.acceptedDriverId = null;
-      draft.acceptRelayClaim = null;
-      draft.acceptRelayClaims = null;
-      draft.lastNativeStatus = null;
-      if ("nativeStatus" in draft.authoritativeSnapshot) {
-        const cleanedSnapshot = { ...draft.authoritativeSnapshot };
-        delete cleanedSnapshot.nativeStatus;
-        draft.authoritativeSnapshot = cleanedSnapshot;
-      }
-      draft.candidateDriverIds = [...candidateDriverIds];
-      if (canonical.status === "sync_failed") {
-        draft.lastSyncError = null;
-        draft.manualFallback = {
-          ...draft.manualFallback,
-          required: false,
+
+      if (txOutcome.executed) {
+        if (txOutcome.value.kind === "no_candidates") {
+          throwNoEligibleCandidates();
+        }
+        const committedTx = txOutcome.value.draft;
+        this.commitOrder(committedTx);
+        this.orderOfferEpochs.set(
+          committedTx.mirrorOrderId,
+          txOutcome.value.nextOfferEpoch,
+        );
+        this.orderAcceptRequestIds.delete(committedTx.mirrorOrderId);
+        this.recordAudit(
+          {
+            actorId: null,
+            actorType: "system",
+            tenantId: null,
+            moduleName: "forwarder",
+            actionName: "broadcast_forwarded_order",
+            resourceType: "forwarded_order",
+            resourceId: committedTx.mirrorOrderId,
+            newValuesSummary: {
+              status: committedTx.status,
+              candidateDriverIds: committedTx.candidateDriverIds,
+            },
+          },
+          requestId,
+        );
+
+        return {
+          mirrorOrderId: committedTx.mirrorOrderId,
+          status: committedTx.status,
+          candidateDriverIds: [...committedTx.candidateDriverIds],
         };
       }
-      draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
-      const adapterHealth = this.updateAdapterHealth(
-        draft.platformCode,
-        this.buildHealthyAdapterHealthPatch(draft.platformCode),
+
+      if (this.isRepositoryReadbackEnabled()) {
+        let previousFingerprint: string | null = null;
+        for (let pass = 0; pass < 4; pass += 1) {
+          canonical = await this.refreshOrderFromRepository(orderId);
+          const postReadbackPresenceEligible: string[] = [];
+          const presenceFingerprints: string[] = [];
+          let passAwaitedPresence = false;
+          for (const driverId of candidateDriverIds) {
+            const presenceOrPromise = this.getDriverPlatformPresence(
+              driverId,
+              canonical.platformCode,
+            );
+            let presence: PlatformPresenceRecord | null;
+            if (
+              presenceOrPromise &&
+              typeof (
+                presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>
+              ).then === "function"
+            ) {
+              passAwaitedPresence = true;
+              presence = await presenceOrPromise;
+            } else {
+              presence = presenceOrPromise as PlatformPresenceRecord | null;
+            }
+            const presenceMeta = this.resolvePresenceBlockMeta(
+              presence,
+              canonical.platformCode,
+              hasPresenceAuthority,
+            );
+            if (presenceMeta.cannotReceiveOrders) {
+              continue;
+            }
+            postReadbackPresenceEligible.push(driverId);
+            presenceFingerprints.push(
+              `${driverId}:${presence?.status ?? ""}:${presence?.bindingState ?? ""}:${presence?.bindingEpoch ?? ""}:${String(presence?.canReceiveOrders ?? "")}`,
+            );
+          }
+          candidateDriverIds = postReadbackPresenceEligible;
+          if (candidateDriverIds.length === 0) {
+            throwNoEligibleCandidates();
+          }
+          let awaitedFinalSuppressions = false;
+          const finalSuppressions =
+            this.regulatoryRegistryService.prepareMatchingSuppressions?.();
+          if (
+            finalSuppressions &&
+            typeof (finalSuppressions as PromiseLike<unknown>).then ===
+              "function"
+          ) {
+            awaitedFinalSuppressions = true;
+            await finalSuppressions;
+          }
+          candidateDriverIds = filterEligibleViaSyncSnapshots(
+            candidateDriverIds,
+            canonical.platformCode,
+          );
+          if (candidateDriverIds.length === 0) {
+            throwNoEligibleCandidates();
+          }
+          const hasSyncSnapshotAuthority = candidateDriverIds.every(
+            (driverId) =>
+              this.getDriverPlatformPresenceSnapshotSync(
+                driverId,
+                canonical.platformCode,
+              ) !== undefined,
+          );
+          if (hasSyncSnapshotAuthority || !awaitedFinalSuppressions) {
+            if (!passAwaitedPresence || hasSyncSnapshotAuthority) {
+              break;
+            }
+          }
+          const nextFingerprint = `${canonical.updatedAt}|${this.resolveRestoredOfferEpoch(canonical)}|${presenceFingerprints.join(",")}|${candidateDriverIds.join(",")}`;
+          if (previousFingerprint === nextFingerprint) {
+            break;
+          }
+          previousFingerprint = nextFingerprint;
+        }
+      } else {
+        candidateDriverIds = filterEligibleViaSyncSnapshots(
+          candidateDriverIds,
+          canonical.platformCode,
+        );
+        if (candidateDriverIds.length === 0) {
+          throwNoEligibleCandidates();
+        }
+      }
+
+      candidateDriverIds = filterEligibleViaSyncSnapshots(
+        candidateDriverIds,
+        canonical.platformCode,
+      );
+      if (candidateDriverIds.length === 0) {
+        throwNoEligibleCandidates();
+      }
+      const { draft, nextOfferEpoch, adapterHealth } = buildDraftForBroadcast(
+        canonical,
+        candidateDriverIds,
       );
       const committed = await this.persistOrFail(
         draft,
