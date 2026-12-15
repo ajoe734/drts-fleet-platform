@@ -148,7 +148,7 @@ B 的 `infra/migrations/V0147__voice_continuous_llm_multi_task.sql` SHA256 仍�
 1. 依[候選選取規則](../voice-customer-service-release-candidate.md)核對最終 dev 完整 SHA、同版審查和 CI。重查全部合併祖先與 SMS，重建 §3 完整 `--name-status` 清單，記錄 F3 失效範圍。不得固定沿用 12 檔或 223 案。
 2. 按 §2、§5 重算各卡應有檔案與案例。對每檔記錄最終 checkout、run、job、artifact、清單列、案名、實跑、通過、失敗及略過數。缺件、版本不符、少案、失敗或略過均停止凍結，回報具體缺口。另核對 `VCS-DBQA-001` 原獨審紀錄（看板 `next` 記 Claude 於 2026-12-09 05:58:51 UTC 核准，[F2 五案對照](../voice-customer-service-dbqa-evidence-f2-20261209.md)），原核准僅供追溯。
 3. 從既有 deploy-dev 取同版部署證據。若取後續版本，先以 `git diff --exit-code "$final" "$deployed" -- apps packages infra` 驗證零差異。記錄 API、voice-media-worker revision、native 旗標和 `VOICE_BOOKING_RESULT_DELIVERY`，再更新候選 manifest 和 [readiness](../voice-customer-service-current-readiness.md)。
-4. B 缺少 `docs/04-uat/voice-llm-verification-response-r03-20261210.md`。[#3743](https://github.com/ajoe734/drts-fleet-platform/pull/3743) 查詢時仍開啟，head 為 `8b3531d5a9f1e4de8ea3aedf9b7da138f4784436`。先確認該 PR 合併與落點，再從合併版續寫 R03-RESP-02 §1，逐項填入 PR、merge SHA、同一觸發情境的修前／修後結果及未驗範圍。仍未合併時由母卡報 Supervisor 協調，保留複驗者欄位。本卡未改回覆、母卡或其他候選，未部署、未對外留言。
+4. B 尚未收錄 [R03-RESP-02 回覆稿 §1](https://github.com/ajoe734/drts-fleet-platform/blob/8b3531d5a9f1e4de8ea3aedf9b7da138f4784436/docs/04-uat/voice-llm-verification-response-r03-20261210.md#L7)。查詢時 [#3743](https://github.com/ajoe734/drts-fleet-platform/pull/3743) 仍開啟，連結指向該 PR 的 head `8b3531d5a9f1e4de8ea3aedf9b7da138f4784436`。先確認該 PR 合併與落點，再從合併版續寫 R03-RESP-02 §1，逐項填入 PR、merge SHA、同一觸發情境的修前／修後結果及未驗範圍。仍未合併時由母卡報 Supervisor 協調，保留複驗者欄位。本卡未改回覆、母卡或其他候選，未部署、未對外留言。
 
 ## 5. 逐案核對
 
@@ -527,7 +527,7 @@ B 的 `infra/migrations/V0147__voice_continuous_llm_multi_task.sql` SHA256 仍�
 <details>
 <summary>展開 2026-12-14 的原文。下列「目前」均指 A，包含當時尚待查明的 #3818 和 #3743。</summary>
 
-```text
+<pre>
 # F4 凍結前核對紀錄
 
 核對基準 `aea58cbceab57f81d36c26865d765488ff424f9f`。看板時間 2026-12-14T10:04:25Z。
@@ -554,7 +554,7 @@ F3 仍有效。此清單只核對 Git 版本與測試檔案，未選定 F4。
 
 ## 重新選版時的核對方式
 
-對每個合併版本執行 `git merge-base --is-ancestor <merge_sha> <F4>`，再確認 F4 位於 dev。以 `git diff --name-status 0fe49a47744d726aae819ca0aeff1a2d9c17ef8d <F4> -- apps packages infra` 產生完整差異。目前基準相對 F3 的統計為 296 files changed, 79530 insertions(+), 5135 deletions(-)。
+對每個合併版本執行 `git merge-base --is-ancestor &lt;merge_sha&gt; &lt;F4&gt;`，再確認 F4 位於 dev。以 `git diff --name-status 0fe49a47744d726aae819ca0aeff1a2d9c17ef8d &lt;F4&gt; -- apps packages infra` 產生完整差異。目前基準相對 F3 的統計為 296 files changed, 79530 insertions(+), 5135 deletions(-)。
 
 目前基準下符合 R03 收集規則的檔案如下。選版時重新列舉，逐一對照各卡應有案例與同 SHA hosted 原始紀錄。
 
@@ -586,9 +586,9 @@ F3 仍有效。此清單只核對 Git 版本與測試檔案，未選定 F4。
 
 DBQA V0147 五案及所有 R03 整合測試須逐項記錄 run、job、artifact、通過與跳過數。任何缺件、失敗或跳過皆暫停凍結。部署證據另核對 API、worker revision 與旗標，後續版本須先證明產品差異為空。
 
-本基準缺少 `docs/04-uat/voice-llm-verification-response-r03-20261210.md`。先核對 #3743 合併及文件落點，再由合併版續寫 R03-RESP-02。
+本基準缺少 `<a href="https://github.com/ajoe734/drts-fleet-platform/blob/8b3531d5a9f1e4de8ea3aedf9b7da138f4784436/docs/04-uat/voice-llm-verification-response-r03-20261210.md">docs/04-uat/voice-llm-verification-response-r03-20261210.md</a>`。先核對 #3743 合併及文件落點，再由合併版續寫 R03-RESP-02。
 
 本機原回覆分支與 origin/claude/voice-llm-r03-response-20261210 的追蹤版本均為 `8b3531d5a9f1e4de8ea3aedf9b7da138f4784436`。此文件仍未進入基準，保留原工作樹，避免跨 PR 複製。
-```
+</pre>
 
 </details>
