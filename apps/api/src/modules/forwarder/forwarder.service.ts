@@ -1588,7 +1588,11 @@ export class ForwarderService implements OnModuleInit {
           }
         }
 
-        this.assertRejectDescriptorEnabledOrThrow(canonical, presence, driverId);
+        this.assertRejectDescriptorEnabledOrThrow(
+          canonical,
+          presence,
+          driverId,
+        );
         const finalSyncPresence = this.getDriverPlatformPresenceSnapshotSync(
           driverId,
           canonical.platformCode,
@@ -1631,7 +1635,11 @@ export class ForwarderService implements OnModuleInit {
               continue;
             }
           }
-          return handlePersistConflictOrFailure(draft, error, effectiveRequestId);
+          return handlePersistConflictOrFailure(
+            draft,
+            error,
+            effectiveRequestId,
+          );
         }
         this.commitOrder(draft);
         return finalizeCommittedReject(
@@ -1645,7 +1653,11 @@ export class ForwarderService implements OnModuleInit {
         HttpStatus.BAD_GATEWAY,
         "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
         "Forwarded order mirror write was not durably acknowledged; manual readback/reconciliation is required before treating this as complete.",
-        { orderId: taskId, context: "reject_forwarded_order", persisted: false },
+        {
+          orderId: taskId,
+          context: "reject_forwarded_order",
+          persisted: false,
+        },
         true,
       );
     });
@@ -3908,7 +3920,9 @@ export class ForwarderService implements OnModuleInit {
         const memoryPreDispatch =
           (this.activeOrderLockCount.get(orderId) ?? 0) === 0
             ? applyMemoryPreDispatch()
-            : await this.withLock(orderId, async () => applyMemoryPreDispatch());
+            : await this.withLock(orderId, async () =>
+                applyMemoryPreDispatch(),
+              );
         if (memoryPreDispatch.kind === "earlyReturn") {
           return memoryPreDispatch.result;
         }
@@ -4154,7 +4168,10 @@ export class ForwarderService implements OnModuleInit {
               attempt < 3 ? current : undefined,
             );
           } catch (error) {
-            if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+            if (
+              error instanceof ForwardedOrderWriteConflictError &&
+              attempt < 3
+            ) {
               continue;
             }
             throw error;
@@ -4263,7 +4280,10 @@ export class ForwarderService implements OnModuleInit {
             attempt < 3 ? canonical : undefined,
           );
         } catch (error) {
-          if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+          if (
+            error instanceof ForwardedOrderWriteConflictError &&
+            attempt < 3
+          ) {
             continue;
           }
           throw error;
@@ -4562,11 +4582,12 @@ export class ForwarderService implements OnModuleInit {
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
               async (executor) => {
-                const txRow = await this.forwarderRepository!.findOrderByMirrorId(
-                  orderId,
-                  executor,
-                  true,
-                );
+                const txRow =
+                  await this.forwarderRepository!.findOrderByMirrorId(
+                    orderId,
+                    executor,
+                    true,
+                  );
                 const effectiveCanonical = txRow
                   ? this.mergePersistedOrderState(
                       this.cloneOrder(canonical),
@@ -4598,7 +4619,10 @@ export class ForwarderService implements OnModuleInit {
               );
             }
           } catch (error) {
-            if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+            if (
+              error instanceof ForwardedOrderWriteConflictError &&
+              attempt < 3
+            ) {
               const progressed = await this.readLatestConflictingOrder(
                 orderId,
                 canonical,
@@ -4656,7 +4680,10 @@ export class ForwarderService implements OnModuleInit {
             attempt < 3 ? canonical : undefined,
           );
         } catch (error) {
-          if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+          if (
+            error instanceof ForwardedOrderWriteConflictError &&
+            attempt < 3
+          ) {
             continue;
           }
           throw error;
@@ -4874,11 +4901,12 @@ export class ForwarderService implements OnModuleInit {
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
               async (executor) => {
-                const txRow = await this.forwarderRepository!.findOrderByMirrorId(
-                  orderId,
-                  executor,
-                  true,
-                );
+                const txRow =
+                  await this.forwarderRepository!.findOrderByMirrorId(
+                    orderId,
+                    executor,
+                    true,
+                  );
                 const effectiveCanonical = txRow
                   ? this.mergePersistedOrderState(
                       this.cloneOrder(canonical),
@@ -4910,7 +4938,10 @@ export class ForwarderService implements OnModuleInit {
               );
             }
           } catch (error) {
-            if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+            if (
+              error instanceof ForwardedOrderWriteConflictError &&
+              attempt < 3
+            ) {
               const progressed = await this.readLatestConflictingOrder(
                 orderId,
                 canonical,
@@ -4968,7 +4999,10 @@ export class ForwarderService implements OnModuleInit {
             attempt < 3 ? canonical : undefined,
           );
         } catch (error) {
-          if (error instanceof ForwardedOrderWriteConflictError && attempt < 3) {
+          if (
+            error instanceof ForwardedOrderWriteConflictError &&
+            attempt < 3
+          ) {
             continue;
           }
           throw error;

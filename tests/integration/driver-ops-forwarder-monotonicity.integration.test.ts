@@ -1561,9 +1561,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
           ),
         ]);
         expect(bcastOfflineOutcome.status).toBe("fulfilled");
-        const order3Row = await new ForwarderRepository(dbPeer).findOrderByMirrorId(
-          order3.mirrorOrderId,
-        );
+        const order3Row = await new ForwarderRepository(
+          dbPeer,
+        ).findOrderByMirrorId(order3.mirrorOrderId);
         if (bcastOutcome.status === "fulfilled") {
           expect(bcastOutcome.value.candidateDriverIds).toEqual([testDriverId]);
           expect(order3Row?.status).toBe("broadcasted");

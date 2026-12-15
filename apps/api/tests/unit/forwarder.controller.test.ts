@@ -12936,7 +12936,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-1-detA",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
     }
 
     // Subcase 2: Reverse (B ACKs first -> confirm A -> release A)
@@ -13003,7 +13006,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-2-detB",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
     }
 
     // Subcase 3: Both A and B ACK first -> confirm B
@@ -13083,7 +13089,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-3-detA",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
     }
 
     // Subcase 4: ID-less confirm first -> named confirm B second -> follow-up completed without ID preserves B
@@ -13131,7 +13140,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-4-detA-mid",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
       await expect(
         h.peer.controller.getDriverTaskView(
           h.ingested.mirrorOrderId,
@@ -13139,7 +13151,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-4-detB-mid",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
 
       // Follow-up named confirm B must find B's preserved dispatched claim and award B
       await h.peer.controller.syncNativeStatus(
@@ -13171,7 +13186,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-4-detA-final",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
 
       // Positive control: follow-up completed sync without acceptedDriverId preserves B
       await h.peer.controller.syncNativeStatus(
@@ -13225,7 +13243,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-4b-detA-mid",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
       await expect(
         h.peer.controller.getDriverTaskView(
           h.ingested.mirrorOrderId,
@@ -13233,7 +13254,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-4b-detB-mid",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
 
       await h.peer.controller.syncNativeStatus(
         h.ingested.mirrorOrderId,
@@ -13269,7 +13293,10 @@ describe("ForwarderController", () => {
           undefined,
           "req-r17c1-4b-detA-final",
         ),
-      ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
     }
   });
 
@@ -13300,7 +13327,10 @@ describe("ForwarderController", () => {
     };
 
     // Subcase 1 & 2: reportSyncFailure(ACK_TIMEOUT) -> visible sync_failed/blocked -> syncNativeStatus or completeReconciliation confirms A
-    for (const resolver of ["syncNativeStatus", "completeReconciliation"] as const) {
+    for (const resolver of [
+      "syncNativeStatus",
+      "completeReconciliation",
+    ] as const) {
       const h = await setupR16MultiInstanceHarness(`r17c2-fail-${resolver}`);
       const gate = installBlockedAccept(h.writer.sandboxAdapter);
 
@@ -13460,7 +13490,9 @@ describe("ForwarderController", () => {
 
     const setupNoDbRuntime = async (
       driversToBind: string[],
-      serviceBucket: "standard_taxi" | "business_dispatch" = "business_dispatch",
+      serviceBucket:
+        | "standard_taxi"
+        | "business_dispatch" = "business_dispatch",
     ) => {
       const db = new DatabaseService();
       const auditNotificationService = new AuditNotificationService();
@@ -13620,9 +13652,9 @@ describe("ForwarderController", () => {
         status: 400,
         code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
       });
-      expect(rt.forwarderService.getOrderOfferEpoch(ingested.mirrorOrderId)).toBe(
-        1,
-      );
+      expect(
+        rt.forwarderService.getOrderOfferEpoch(ingested.mirrorOrderId),
+      ).toBe(1);
     }
 
     // Case 1b: 2nd broadcastOrder([A, B]) -> setOffline(A) while reading leave for B -> epoch 2 keeps only [B]
@@ -13652,9 +13684,9 @@ describe("ForwarderController", () => {
         "req-dbc1b-bcast2",
       );
       expect(res.candidateDriverIds).toEqual([driverB]);
-      expect(rt.forwarderService.getOrderOfferEpoch(ingested.mirrorOrderId)).toBe(
-        2,
-      );
+      expect(
+        rt.forwarderService.getOrderOfferEpoch(ingested.mirrorOrderId),
+      ).toBe(2);
     }
 
     // Case 1c: acceptForwardedOrder from controller -> setOffline(A) on 3rd findByDriver -> 403 & 0 adapter calls
@@ -13980,12 +14012,14 @@ describe("ForwarderController", () => {
       const gate = new Promise<void>((r) => {
         release = r;
       });
-      vi.spyOn(rt.sandboxAdapter, "accept").mockImplementation(async (input) => {
-        const res = await origAccept(input);
-        enteredResolve();
-        await gate;
-        return res;
-      });
+      vi.spyOn(rt.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          const res = await origAccept(input);
+          enteredResolve();
+          await gate;
+          return res;
+        },
+      );
       const accPromise = rt.controller.acceptForwardedOrder(
         rt.ingested.mirrorOrderId,
         idA,
@@ -14085,7 +14119,11 @@ describe("ForwarderController", () => {
           if (sql.includes("EXISTS (")) {
             const nowMs = Date.now();
             const held = storedSuppressions.some((row) => {
-              if (row.driver_id !== String(params?.[0]) || !row.active || row.lifted_at) {
+              if (
+                row.driver_id !== String(params?.[0]) ||
+                !row.active ||
+                row.lifted_at
+              ) {
                 return false;
               }
               if (row.reason_code === "DRIVER_ON_LEAVE") return false;
@@ -14095,8 +14133,7 @@ describe("ForwarderController", () => {
                   ? Date.parse(row.record.effectiveStart)
                   : Number.NaN;
               return (
-                exp > nowMs &&
-                (!Number.isFinite(startRaw) || startRaw <= nowMs)
+                exp > nowMs && (!Number.isFinite(startRaw) || startRaw <= nowMs)
               );
             });
             return { rows: [{ held }], rowCount: 1 };
@@ -14902,9 +14939,7 @@ describe("ForwarderController", () => {
               ...existingRec,
               status: nextStatus,
               reauthRequired: nextReauthRequired,
-              tokenExpiresAt: nextTokenExpiry
-                ? String(nextTokenExpiry)
-                : null,
+              tokenExpiresAt: nextTokenExpiry ? String(nextTokenExpiry) : null,
             },
           };
           storedPresence.set(`${pDriverId}:${pPlatformCode}`, updatedRow);

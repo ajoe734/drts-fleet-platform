@@ -1687,7 +1687,9 @@ describe("ForwarderService", () => {
     ).toThrow(
       expect.objectContaining({
         response: expect.objectContaining({
-          error: expect.objectContaining({ code: "DRIVER_TASK_VIEW_NOT_FOUND" }),
+          error: expect.objectContaining({
+            code: "DRIVER_TASK_VIEW_NOT_FOUND",
+          }),
         }),
       }),
     );
@@ -1697,7 +1699,9 @@ describe("ForwarderService", () => {
     ).toThrow(
       expect.objectContaining({
         response: expect.objectContaining({
-          error: expect.objectContaining({ code: "DRIVER_TASK_VIEW_NOT_FOUND" }),
+          error: expect.objectContaining({
+            code: "DRIVER_TASK_VIEW_NOT_FOUND",
+          }),
         }),
       }),
     );
@@ -1731,16 +1735,16 @@ describe("ForwarderService", () => {
       candidateDriverIds: ["drv-new-4"],
     });
     expect(
-      service
-        .listDriverTaskViews("drv-cand-1")
-        .map((item) => item.taskId),
+      service.listDriverTaskViews("drv-cand-1").map((item) => item.taskId),
     ).toEqual([lostOrder.mirrorOrderId]);
     expect(() =>
       service.getDriverTaskView("drv-cand-1", cancelledOrder.mirrorOrderId),
     ).toThrow(
       expect.objectContaining({
         response: expect.objectContaining({
-          error: expect.objectContaining({ code: "DRIVER_TASK_VIEW_NOT_FOUND" }),
+          error: expect.objectContaining({
+            code: "DRIVER_TASK_VIEW_NOT_FOUND",
+          }),
         }),
       }),
     );
@@ -1755,7 +1759,9 @@ describe("ForwarderService", () => {
 
   it("scopes suppression by platformCode and serviceBucket in direct ForwarderService.broadcastOrder and exposes orderSummary.serviceBucket (R4-G)", async () => {
     const driverId = "drv-demo-001";
-    const futureExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const futureExpiry = new Date(
+      Date.now() + 24 * 60 * 60 * 1000,
+    ).toISOString();
     let suppressionRows: Array<Record<string, unknown>> = [
       {
         source_incident_id: "EXT-GRAB-SVC-1",
@@ -1795,7 +1801,9 @@ describe("ForwarderService", () => {
     );
     const sandboxAdapter = new SandboxAdapter();
     const grabAdapter = new SandboxAdapter();
-    Object.defineProperty(grabAdapter, "platformCode", { value: "grab_taiwan" });
+    Object.defineProperty(grabAdapter, "platformCode", {
+      value: "grab_taiwan",
+    });
 
     for (const withEligibility of [false, true]) {
       const service = new ForwarderService(
@@ -1831,12 +1839,16 @@ describe("ForwarderService", () => {
         externalOrderId: `sbx-r4g-svc-${String(withEligibility)}`,
         payload: { serviceBucket: "business_dispatch" },
       });
-      const sbxBroadcast = await service.broadcastOrder(sbxOrder.mirrorOrderId, {
-        candidateDriverIds: [driverId],
-      });
+      const sbxBroadcast = await service.broadcastOrder(
+        sbxOrder.mirrorOrderId,
+        {
+          candidateDriverIds: [driverId],
+        },
+      );
       expect(sbxBroadcast.candidateDriverIds).toEqual([driverId]);
       expect(
-        service.getDriverTaskView(driverId, sbxOrder.mirrorOrderId).orderSummary,
+        service.getDriverTaskView(driverId, sbxOrder.mirrorOrderId)
+          .orderSummary,
       ).toMatchObject({
         orderId: sbxOrder.mirrorOrderId,
         serviceBucket: "business_dispatch",
@@ -1897,9 +1909,12 @@ describe("ForwarderService", () => {
       externalOrderId: "sbx-r4g-std-allowed",
       payload: { serviceBucket: "standard_taxi" },
     });
-    const stdBroadcast = await bucketService.broadcastOrder(stdOrder.mirrorOrderId, {
-      candidateDriverIds: [driverId],
-    });
+    const stdBroadcast = await bucketService.broadcastOrder(
+      stdOrder.mirrorOrderId,
+      {
+        candidateDriverIds: [driverId],
+      },
+    );
     expect(stdBroadcast.candidateDriverIds).toEqual([driverId]);
   });
 
@@ -1930,11 +1945,9 @@ describe("ForwarderService", () => {
       return origAccept(input);
     });
 
-    const service = new ForwarderService(
-      registry,
-      auditNotificationService,
-      [sandboxAdapter],
-    );
+    const service = new ForwarderService(registry, auditNotificationService, [
+      sandboxAdapter,
+    ]);
     await service.onModuleInit();
 
     const ingested = await service.ingestExternalOrder({
