@@ -43,8 +43,43 @@
 - [billing-settlement.service.ts](../../apps/api/src/modules/billing-settlement/billing-settlement.service.ts) 的 `createStatementLine`（L4525 起）將 trip subsidy 加入 driver net；`createReimbursementItems` 依 `platformFundedDiscount` 建項，並非從 subsidy 欄位直接建項。`mapLiveTripToSettlementSnapshot`（L4859 起）對 card-benefit trip 建立 `platformFundedDiscount`，`subsidy` 為 0。這證明欄位不能直接互換，**不表示本任務要更改或已驗證這些結算行為**。
 - [settlement-matrix.ts](../../apps/api/src/modules/billing-settlement/settlement-matrix.ts) 的 `partner_airport`、`forwarded_shadow`；[settlement-statement.types.ts](../../apps/api/src/modules/billing-settlement/settlement-statement.types.ts) 的 `SettlementStatementLine`：合作方補貼與司機收入各有帳務方向及權威，不能僅因同名而共用。
 
-## 4. 實作與驗收紀錄
+## 4. 管理介面與發佈交易
 
-原規格核對於 `47ec132e0` 完成，24 個文件連結、Prettier 與空白檢查通過，當時未執行產品測試。2026-12-15 以 `610d5af78d638c78b8a8c5f5c56624a199d32911` 為實作基線，核對 migrations、分配表及 GitHub open PR 的變更檔案，最高為 V0148，預留 V0149。尚無實作候選或退修紀錄。
+原規格核對於 `47ec132e0` 完成，24 個連結、Prettier 與空白檢查通過。2026-12-15 以 `610d5af78d638c78b8a8c5f5c56624a199d32911` 為實作基線，核對 migrations、分配表與 GitHub 開放中 PR 的變更檔案，最高為 V0148。先在 `f58b218d2` 記錄決議與 [V0149 分配](../04-uat/system-remediation-20260906/schema-allocation.json)，再新增 [正式 migration](../../infra/migrations/V0149__subsidy_rules.sql)。
 
-`admin_subsidy_rules_20261211_merged_with_ci_and_review` 尚待同一候選的 CI、獨立審查、合併與驗收紀錄。
+[SubsidyRuleController](../../apps/api/src/modules/subsidy-rule/subsidy-rule.controller.ts) 使用既有 [platform-admin 路由政策](../../apps/api/src/common/auth/auth.policy.ts)。查詢需 `foundation:read`，操作需 `foundation:write`。唯一政策種類為 `platform_discount_reimbursement`。管理者只輸入生效區間與發佈理由，[契約](../../packages/contracts/src/subsidy-rule.ts) 拒絕額外政策參數或自填身分。
+
+| /api/platform-admin/subsidy-rules | 行為                                                                         |
+| --------------------------------- | ---------------------------------------------------------------------------- |
+| GET                               | 全部草稿與已發佈版本                                                         |
+| GET /versions                     | 依發佈時間倒序列出已發佈版本，含操作者、理由、稽核 ID 及期間                 |
+| POST                              | 以 effectiveFrom 與選填 effectiveTo 建草稿，伺服器分配 version，刪除後不重用 |
+| PATCH /:version                   | 以 revision 核對草稿，更新區間並遞增 revision                                |
+| DELETE /:version?revision=…       | 只刪除對應修訂的草稿                                                         |
+| POST /:version/publish            | 核對 revision，去除 reason 前後空白，從 CurrentIdentity 取得平台管理員並發佈 |
+
+[SubsidyRuleRepository](../../apps/api/src/modules/subsidy-rule/subsidy-rule.repository.ts) 直接讀寫 `billing.subsidy_rules`。草稿遭其他人修改、刪除或已發佈時回傳 409 `SUBSIDY_DRAFT_CHANGED`。PG 以 GiST 排除約束處理並行發佈，重疊回傳 409 `SUBSIDY_PERIOD_OVERLAP`，保留草稿。例如台北時間 1 月 1 日零時到 2 月 1 日零時的版本可銜接 2 月 1 日零時起的版本，提早一秒即衝突。
+
+發佈與 [AuditLogRepository.append](../../apps/api/src/modules/audit-notification/audit-log.repository.ts) 在同一個 DatabaseService 交易中提交或回滾。保留 audit_id 和完整發佈快照，依 [V0080](../../infra/migrations/V0080__audit_log_immutability.sql) 維持既有稽核封存邊界，不加阻擋封存的跨表外鍵。無持久化儲存時回傳 503，畫面停用操作且不代入示範列。
+
+## 5. 逐項驗證
+
+前次為規格阻礙，無退修候選。產品碼為 `2ec4bacbfa226e2c195eacdd35ea3a0dcc304981`，`4be676f9d24e91af717e1e68992ce3e4597861d8` 只將介面測試改成等待 React 完成初始載入。交付提交僅補本文，完整候選 SHA 以 PR #3758 及任務狀態為準。
+
+| 驗收項                                                   | 依據與舊版行為                                                                                                                                        | 修正與結果                                                                                                                                                                                                                       | 待驗項                                                                              |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 第一版只管理平台優惠補差                                 | §1–3 與 `47ec132e0` 的八項問題。舊補貼及歷史分頁產生兩筆示範                                                                                          | 已刪除示範列、金額文案和虛構發佈者。訂單、合作方權益、對帳、結算均未改。UI 測試核對空表與發布紀錄                                                                                                                                | 不包含實際入帳                                                                      |
+| API、操作身分與輸入                                      | 基線無此 API。[測試](../../apps/api/tests/unit/subsidy-rule.test.ts) 呼叫 BootstrapAuthGuard 及正式 controller                                        | 六條路由的管理員與跨租戶案例、唯讀寫入拒絕、無效期間、額外政策欄位、身分覆寫、缺理由等 14 項通過                                                                                                                                 | 本機無 DATABASE_URL，PG 1 項跳過                                                    |
+| 草稿競爭、發佈、稽核與版本                               | [V0149](../../infra/migrations/V0149__subsidy_rules.sql) 無初始列，沿用 V0009、V0139 稽核欄位                                                         | 同一測試檔的 PG 案例使用正式 repository，含過期修訂、稽核寫入失敗回滾、首尾相接、重疊、無迄日、歷史與變更拒絕。以外層交易回滾測試資料                                                                                            | 須讀取 hosted CI 在正式 migrations 後的 Product API unit tests 結果，未宣稱本機通過 |
+| 後台操作與歷史                                           | `dba5fe695` 以 [UI 案例](../../apps/platform-admin-web/tests/unit/admin-subsidy-rule.test.ts) 的 `-t 'creates, edits'` 重現有寫入權仍停用建立，exit 1 | [SubsidyPanel](../../apps/platform-admin-web/app/pricing/subsidy-panel.tsx)、PricingPage 與 ApiClient 實際運作，僅替換 Next 外殼、身分及 HTTP 邊界。驗證台北時間、增修刪、理由、衝突、歷史讀取與唯讀，連同舊司機費率共 11 項通過 | jsdom 元件測試，未跑瀏覽器或 E2E                                                    |
+| `admin_subsidy_rules_20261211_merged_with_ci_and_review` | 原草稿 PR #3758 的文件檢查不涵蓋產品                                                                                                                  | 已完成下列本機檢查                                                                                                                                                                                                               | 等候同 SHA CI、Claude2 獨立審查、合併及驗收紀錄                                     |
+
+### 重跑方式與結果
+
+使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。從工作樹根目錄執行。開發 VM 未啟動服務、PG、Docker 或瀏覽器，未安裝依賴或部署。
+
+- `timeout 150s node_modules/.bin/vitest run --root apps/api --config ../../vitest.config.ts tests/unit/subsidy-rule.test.ts`，exit 0，14 通過、1 跳過。載入根設定以解析本工作樹的共用套件。
+- `timeout 360s pnpm --filter @drts/platform-admin-web exec vitest run tests/unit/admin-subsidy-rule.test.ts tests/unit/admin-pricing-driver-fee-publish.test.ts --no-file-parallelism --testTimeout=30000`，exit 0，11 通過。初次串接時，錯誤 fixture 缺 retryable 與 trace_id，且工作區載入提示過早消失。已依正式錯誤格式修正 fixture，並等候清單回傳。合併回歸時曾在初次載入與預設 5 秒上限逾時（exit 1），改用 React act 等候初始讀取及 30 秒單例上限重跑。
+- `timeout 210s node_modules/.bin/vitest run --no-file-parallelism tests/unit/pricing-draft-and-publish-reason-20261015 tests/unit/system-remediation/sr-qa-governance-001/c103-partner-schemes-pricing.test.ts tests/unit/system-remediation/sr-recovery-contracts-20260911 tests/unit/system-remediation/sr-partner-notify-con-20260917 tests/unit/push-channel-sd-20261006`，86 通過，既有乘客定價 3 項超過 5 秒，exit 1。以 `timeout 300s node_modules/.bin/vitest run tests/unit/pricing-draft-and-publish-reason-20261015 --testTimeout=30000 --no-file-parallelism` 重跑完整失敗檔，4 項全通過，exit 0。五檔去重共 89 項通過。
+- `timeout 200s pnpm --filter @drts/contracts build`、`timeout 100s pnpm --filter @drts/control-plane-auth build` 及 `timeout 300s node_modules/.bin/tsc -p <config> --noEmit --incremental false`（apps/api/tsconfig.json、packages/api-client/tsconfig.typecheck.json、apps/platform-admin-web/tsconfig.json）均 exit 0。
+- 變更的 TS／TSX 以 `timeout 180s node_modules/.bin/eslint <files> --max-warnings=0` 檢查，`timeout 180s node tools/ci/i18n-guard.mjs` 掃描 809 個檔案，均 exit 0。格式、文件連結、提交 trailer 與差異檢查另於交付時核對。
