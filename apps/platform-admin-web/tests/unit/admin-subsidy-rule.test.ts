@@ -183,7 +183,7 @@ describe("platform subsidy administration", () => {
     expect(requests.at(-1)).toEqual({
       method: "PATCH",
       path: base + "/7",
-      key: null,
+      key: expect.stringMatching(/\S/),
       body: {
         revision: 1,
         effectiveFrom: draft.effective_from,
@@ -214,9 +214,11 @@ describe("platform subsidy administration", () => {
   it("reuses a lost create request's key until the payload changes or the form is reopened", async () => {
     const requests = await mount({ empty: true, loseCreateResponse: true });
     async function save() {
+      const count = requests.length;
       await act(async () => {
         click("common.save");
       });
+      expect(requests).toHaveLength(count + 1);
       expect(screen.getByText(tt("pricing.subsidy.failed"))).toBeTruthy();
       const request = requests.at(-1);
       expect(request).toMatchObject({
@@ -260,17 +262,21 @@ describe("platform subsidy administration", () => {
     await screen.findByText(tt("pricing.subsidy.overlap"));
     expect(field("pricing.subsidy.reason").value).toBe("確認");
     expect(screen.queryByText("principal_admin")).toBeNull();
-    const first = requests.at(-1)?.key;
-    expect(first).toMatch(/\S/);
     await act(async () => {
       click("pricing.confirmPublish");
     });
-    expect(requests.at(-1)?.key).toBe(first);
     enter("pricing.subsidy.reason", "更新理由");
     await act(async () => {
       click("pricing.confirmPublish");
     });
-    expect(requests.at(-1)?.key).not.toBe(first);
+    const keys = requests
+      .filter((r) => r.path === base + "/7/publish")
+      .map((r) => r.key);
+    expect(keys).toHaveLength(3);
+    expect(keys[0]).toMatch(/\S/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).toMatch(/\S/);
+    expect(keys[2]).not.toBe(keys[0]);
   });
   it("shows a read-only user the live draft without permitting changes", async () => {
     await mount({ writable: false });
