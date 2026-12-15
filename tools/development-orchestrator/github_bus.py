@@ -540,6 +540,16 @@ def find_existing_pr(repo: str, branch: str, base: str) -> dict[str, Any] | None
         # fresh branch search even once the real PR became findable
         # (DEV-FIX-1992273A4B060926).
         raise GitHubBusError("GitHub returned a PR list entry for a different head branch")
+    number = _coerce_pr_number(row.get("number"))
+    if str(row.get("url") or "") != f"https://github.com/{repo}/pull/{number}":
+        # A `url` that does not name the exact repo/number just matched is a
+        # malformed/foreign read, not this PR's real identity --
+        # `candidate_pr_observation` already rejects the same shape for
+        # `pr view`; `pr list` needs the same guard so a fabricated string
+        # cannot reach the board cache or an activity-log `github_url`
+        # field as if it were this PR's canonical URL
+        # (DEV-FIX-1992273A4B060926 F1/F3).
+        raise GitHubBusError("GitHub returned a PR list entry with a mismatched url")
     return row
 
 
@@ -833,6 +843,21 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if not cached_pr_matches_candidate(pr_ref, branch, candidate_sha):
         pr_ref = None
         entry["review_pr"] = None
+    elif pr_ref.get("number"):
+        # This cache has no `pr_url` binding (the bound-handoff branch above
+        # already returned): it is only self-consistent with this task's own
+        # branch/sha fields, never re-confirmed against GitHub since it was
+        # written. Sending `pr edit`/`--add-reviewer`/`pr ready` straight to
+        # it let a stale or wrong-branch number take those actions on a
+        # foreign PR before the mismatch was ever noticed -- the identity
+        # check below (and the later ready-check re-observation) only ran
+        # for PRs this call itself just created or re-discovered
+        # (DEV-FIX-1992273A4B060926 F1/F3). A confirmed mismatch is treated
+        # exactly like any other cache miss, below.
+        live = candidate_pr_observation(repo, int(pr_ref["number"]))
+        if live.get("headRefOid") != candidate_sha or live.get("headRefName") != branch:
+            pr_ref = None
+            entry["review_pr"] = None
     variables = {
         "marker": COMMENT_MARKER,
         "task_id": task["id"],
@@ -1539,6 +1564,20 @@ def reconcile_candidate_lifecycle(
             # Otherwise a WIP anchor can silently replace a reviewed SHA and
             # cause CI or auto-merge to describe the wrong commit.
             entry = task_bus_entry(bus_state, str(task["id"]))
+            if not str(task.get("pr_url") or "").strip():
+                # This candidate's PR identity came from the mutable
+                # cache/branch-search path (`candidate_pr_for_task`), not an
+                # immutable `pr_url` binding. A bound PR legitimately drifts
+                # ahead of `candidate_sha` between handoffs (the comment
+                # above), but an unbound cache has no such standing -- once
+                # GitHub's head no longer matches, keeping the cached number
+                # would let `cached_pr_matches_candidate` keep treating it as
+                # a self-consistent hit (it stores this task's own
+                # branch/sha, not GitHub's) forever, repeating the same
+                # wrong-or-stale PR read every future round instead of
+                # falling back to a fresh branch search
+                # (DEV-FIX-1992273A4B060926).
+                entry.pop("review_pr", None)
             mismatch = {"candidate_sha": candidate_sha, "head_sha": head_sha, "pr": number}
             if entry.get("candidate_head_mismatch") != mismatch:
                 entry["candidate_head_mismatch"] = mismatch
@@ -2248,6 +2287,18 @@ def poll_pr_reviews(
     for task in status.get("tasks", []):
         if str(task.get("status") or "").lower() not in REVIEW_POLL_STATUSES:
             continue
+        if unverified_candidates is not None and str(task.get("id")) in unverified_candidates:
+            # An earlier reconciliation pass this same cycle could not
+            # confirm this candidate's PR identity (e.g. its `pr view` read
+            # was malformed, or its cached number no longer matched GitHub's
+            # observed branch/head). The board's cached `review_pr` number
+            # is exactly the value that reconciliation just failed to
+            # confirm -- querying its reviews and acting on them (approve/
+            # reopen) here would trust that same unconfirmed identity a
+            # second time in the same round, instead of leaving this
+            # candidate's reviews genuinely unchecked until identity is
+            # reconfirmed (DEV-FIX-1992273A4B060926).
+            continue
         entry = (bus_state.get("tasks", {}) or {}).get(task["id"]) or {}
         pr_ref = entry.get("review_pr") or {}
         number = pr_ref.get("number")
@@ -2343,22 +2394,46 @@ def poll_pr_reviews(
             review_sha = review.get("commit_id")
             review_sha = review_sha.strip() if isinstance(review_sha, str) else ""
             if review_sha and review_sha != candidate_sha:
-                # A `commit_id` naming a definite, present commit other
-                # than the current candidate is settled history: whatever
-                # this review's outcome, GitHub permanently attached it to
-                # a commit this handoff has already superseded (or that
-                # predates it), and it can never become applicable to the
-                # current candidate. Dedup it -- unlike the genuinely
-                # ambiguous missing-commit_id case below, re-marking the
-                # round unverified for it every future poll the PR keeps
-                # reporting the same old entry previously blocked a
-                # legitimate, already-processed same-version signoff
-                # elsewhere in this very response from ever reaching
-                # auto-merge. This applies regardless of `state_value`
-                # (APPROVED/CHANGES_REQUESTED/DISMISSED/anything else): an
-                # old DISMISSED entry is just as permanently moot as an old
-                # CHANGES_REQUESTED one (DEV-FIX-1992273A4B060926).
-                seen.add(key)
+                if not re.fullmatch(r"[0-9a-f]{40}", review_sha):
+                    # A `commit_id` that is present but not a well-formed
+                    # 40-hex SHA carries no real commit identity -- it is
+                    # genuinely ambiguous, exactly like a missing commit_id
+                    # below, never a *definite* other commit. Treating it as
+                    # settled history (the branch below) previously let a
+                    # real CHANGES_REQUESTED silently drop as permanently
+                    # moot on malformed data, clearing the way for
+                    # auto-merge to treat the candidate as clean
+                    # (DEV-FIX-1992273A4B060926). Don't submit an
+                    # inapplicable transaction, and don't dedupe it away --
+                    # retry once GitHub reports a well-formed `commit_id`.
+                    if unverified_candidates is not None:
+                        unverified_candidates.add(str(task.get("id")))
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "github_pr_review_commit_mismatch",
+                            "task_id": task["id"],
+                            "message": f"PR #{number} review {review_id} commit does not match the current candidate; not acting on it.",
+                            "github_pr": number,
+                        },
+                    )
+                    continue
+                # A well-formed `commit_id` naming a definite, present
+                # commit other than the current candidate is not applicable
+                # to it right now -- but it is not necessarily permanently
+                # moot either: a later handoff can promote this exact same
+                # commit to be the new candidate_sha (e.g. the owner pushed
+                # it before an out-of-band handoff, or it becomes the next
+                # generation's SHA). Permanently deduping by `review_id`
+                # alone here discarded that generation's legitimate signoff
+                # the moment `candidate_sha` caught up to it, because this
+                # same key was already marked `seen` while an earlier
+                # candidate held the branch (DEV-FIX-1992273A4B060926).
+                # Leave it unprocessed and don't dedupe; only act on it (and
+                # dedupe) once it genuinely matches the current candidate,
+                # below. This applies regardless of `state_value`
+                # (APPROVED/CHANGES_REQUESTED/DISMISSED/anything else): none
+                # of them are applicable to a different commit.
                 write_activity_log(
                     config,
                     {
