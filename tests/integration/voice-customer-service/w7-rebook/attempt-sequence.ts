@@ -15,8 +15,8 @@ export type RebookAttemptObservation = {
 // The classifier already enforces identity, uniqueness and exact counts in
 // each read. Check retention by value because jsonb_agg has no row ordering.
 // Only the unbound draft can acquire a result without losing prior evidence.
-// A rejection has a terminal command (SD §7.1), a failed confirmation an
-// append-only event (V0147). Neither observation grants permission to retry.
+// A rejection has a terminal command (SD §7.1). A failed confirmation has
+// an append-only event (V0147). Neither observation grants permission to retry.
 function assertRetained(before: RebookRows, after: RebookRows, label: string) {
   const retained = {
     ...before,
@@ -38,10 +38,12 @@ function assertRetained(before: RebookRows, after: RebookRows, label: string) {
 }
 
 /**
- * VOICE-W7-REBOOK-PG-20261212: use the same pre-confirmation keys for every
- * readRebookOperations(h.read(), keys) after cancellation. Supply expectations
- * from the observed tool responses (including the replay's own booking_ref).
- * The hosted test must separately show the fault and the retry/replay calls.
+ * For VOICE-W7-REBOOK-PG-20261212, pass chronological results of independent
+ * readRebookOperations(h.read(), keys) calls after cancellation. Keep the
+ * same proposal keys and check each response's own booking_ref on success.
+ * The committed cancel intent and the original creation command are separate.
+ * A clean draft alone cannot prove a rollback. The hosted test must also
+ * show the fault, tool responses and actual retry/replay calls.
  */
 export function assertRebookAttemptSequence(
   keys: RebookKeys,
