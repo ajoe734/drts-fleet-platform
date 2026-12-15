@@ -1,3 +1,12 @@
+import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
+import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
+import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
+import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
+import apiClient from "../../../../../apps/voice-media-worker/src/server/voice-api-client.ts";
+import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
+import { setImmediate as drain } from "node:timers/promises";
+
+import { observeVertex, providerDiagnostics } from "./provider-trace.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -793,14 +802,6 @@ test("stalls distinguish missing responses, ASR, unmapped questions, and handoff
 // Real Vertex framing, Gemini session, scheduling, tool executor and HTTP
 // serialization. Only the socket, admission inputs and HTTP peer are local.
 // Stop at the observed request with a transport failure, never resolve Geo.
-import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
-import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
-import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
-import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
-import apiClient from "../../../../../apps/voice-media-worker/src/server/voice-api-client.ts";
-import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
-import { setImmediate as drain } from "node:timers/promises";
-
 const vertex = {
   provider: "gemini_vertex",
   project: profile.project,
@@ -980,6 +981,20 @@ const wireCases = [
     "INVALID_TOOL_ARGUMENTS",
     0,
   ],
+  [
+    "location omitted",
+    locationCall("no-args", undefined),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  [
+    "location null",
+    locationCall("null", null),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
   ["blank ID", locationCall(" ", missing), false, null, 0],
   [
     "long ID",
@@ -998,31 +1013,231 @@ const wireCases = [
   ],
 ];
 
+function diagnostics() {
+  const messages = [];
+  return {
+    messages,
+    wrap: (Socket) =>
+      observeVertex(Socket, {
+        endpoint,
+        contracts,
+        publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
+        stop: () => messages.push({ stop: true }),
+      }),
+    rows(api = []) {
+      assert.ok(!messages.some((msg) => msg.stop));
+      const rows = providerDiagnostics(
+        messages.filter((msg) => msg.trace),
+        api,
+      );
+      assert.ok(!JSON.stringify(messages).includes(privateMarker));
+      assert.ok(!JSON.stringify(rows).includes(privateMarker));
+      assert.ok(!/[a-f0-9]{64}/.test(JSON.stringify(rows)));
+      assert.ok(formatSafeStructuredLog(rows) === JSON.stringify(rows));
+      return rows;
+    },
+  };
+}
+
 test("Gemini schema, actual sends and API ingress are separate observations", async (t) => {
-  const { normal, report, confirmation } = localVertex(t);
+  const trace = diagnostics();
+  const plain = localVertex(t);
+  const { normal, report } = localVertex(t, trace.wrap);
   for (const [label, call, accepted, code, requests] of wireCases) {
     const before = report.api.length;
     const sent = normal.replies().length;
-    const parsed = contracts.voiceAgentToolCallSchema.safeParse({
-      name: call.name,
-      args: call.args ?? {},
-    });
+    plain.normal.calls(call);
     normal.calls(call);
     await drain();
     const replies = normal.replies().slice(sent);
-    assert.equal(parsed.success, accepted, label);
     assert.equal(replies.length, Number(code !== null), label);
     assert.equal(replies[0]?.response.error_code ?? null, code, label);
     assert.equal(report.api.length - before, requests, label);
-    if (requests) assert.equal(report.api.at(-1).kind, "tool_execution");
+    const row = trace.rows(report.api).at(-1);
+    assert.equal(row.accepted, accepted, label);
+    assert.equal(
+      row.response,
+      !code
+        ? "none"
+        : code === "INVALID_TOOL_ARGUMENTS"
+          ? "invalid_arguments"
+          : "other",
+      label,
+    );
+    assert.equal(row.api, requests ? "observed" : "not_observed", label);
+  }
+  normal.close();
+  await drain();
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, wireCases.length);
+  assert.ok(JSON.stringify(normal.sent) === JSON.stringify(plain.normal.sent));
+  assert.deepEqual(report.api, plain.report.api);
+  for (const [index, row] of rows.entries()) {
+    assert.equal(row.sequence, index + 2);
+    assert.equal(row.role, "dialogue");
+    assert.equal(row.repeated, [1, 3].includes(index));
+    const next = rows[index + 1];
+    assert.equal(
+      row.next,
+      !next ? "stopped" : row.tool === next.tool ? "retry" : "other_tool",
+    );
     t.diagnostic(
-      `${label} accepted=${parsed.success} reply=${code ?? "none"} api=${requests}`,
+      `${wireCases[index][0]} accepted=${row.accepted} reply=${row.response} next=${row.next} api=${row.api}`,
     );
   }
+  assert.equal(rows[0].mode, "search");
+  assert.deepEqual(rows[0].issues, [
+    { code: "invalid_type", path: ["args", "description"] },
+  ]);
+  assert.equal(rows[4].args_shape, "omitted");
+  assert.equal(rows[5].args_shape, "null");
+  assert.deepEqual(rows[6].issues, [
+    { code: "unrecognized_keys", path: ["unknown_key"] },
+  ]);
+  assert.equal(rows[9].id_shape, "invalid");
+  assert.equal(rows[10].id_shape, "too_long");
+  assert.deepEqual(
+    rows.at(-1).fields.find((f) => f.key === "description"),
+    { key: "description", empty: true },
+  );
+});
+
+test("Gemini confirmation and dialogue never share IDs, responses, or next turns", async (t) => {
+  const trace = diagnostics();
+  const { normal, report, confirmation } = localVertex(t, trace.wrap);
   const child = await confirmation();
-  const count = normal.replies().length;
-  child.calls({ id: "first", name: "respond_to_confirmation", args: {} });
+  normal.calls(locationCall(privateMarker, missing));
+  child.calls({ id: privateMarker, name: "respond_to_confirmation", args: {} });
+  normal.calls(locationCall("corrected", complete));
   await drain();
   assert.equal(child.replies().length, 0);
-  assert.equal(normal.replies().length, count);
+  assert.equal(normal.replies().length, 2);
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, 3);
+  const [first, last] = rows.filter((r) => r.socket === 1);
+  const isolated = rows.find((r) => r.socket === 2);
+  assert.equal(first.sequence, isolated.sequence);
+  assert.equal(first.response, "invalid_arguments");
+  assert.equal(first.next, "retry");
+  assert.equal(last.api, "observed");
+  assert.equal(isolated.role, "confirmation");
+  assert.equal(isolated.repeated, false);
+  assert.equal(isolated.accepted, false);
+  assert.equal(isolated.response, "none");
+  assert.equal(isolated.next, "stopped");
+  assert.equal(isolated.api, "unknown");
+  assert.equal(report.api.length, 1);
+});
+
+test("Gemini send failure and unknown input never imply corrective feedback", async (t) => {
+  const trace = diagnostics();
+  const { normal, report } = localVertex(t, trace.wrap);
+  normal.calls({
+    id: privateMarker,
+    name: privateMarker,
+    args: { mode: privateMarker },
+  });
+  normal.failSend = true;
+  normal.calls(
+    locationCall("bad", { mode: privateMarker, description: privateMarker }),
+  );
+  await drain();
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].tool, "unknown");
+  assert.ok(
+    rows.every(
+      (row) =>
+        row.mode === "unknown" && !row.accepted && row.response === "none",
+    ),
+  );
+  assert.equal(normal.replies().length, 0);
+  assert.equal(report.api.length, 0);
+});
+
+test("Blob decoding orders observation only and never stalls another Vertex socket", async () => {
+  const trace = diagnostics();
+  class Peer extends EventTarget {
+    sent = [];
+    send(data) {
+      this.sent.push(data);
+    }
+  }
+  const Socket = trace.wrap(Peer);
+  const a = new Socket(endpoint),
+    b = new Socket(endpoint);
+  const gate = Promise.withResolvers();
+  class Late extends Blob {
+    async text() {
+      await gate.promise;
+      return super.text();
+    }
+  }
+  const first = new Late([
+    JSON.stringify({
+      setupComplete: {},
+      toolCall: { functionCalls: [locationCall(privateMarker, missing)] },
+    }),
+  ]);
+  const second = JSON.stringify({
+    serverContent: {
+      turnComplete: true,
+      modelTurn: { parts: [{ text: privateMarker }] },
+    },
+  });
+  const raw = [];
+  a.addEventListener("message", ({ data }) => raw.push(data));
+  const emit = (peer, data) =>
+    peer.dispatchEvent(new MessageEvent("message", { data }));
+  emit(a, first);
+  const reply = JSON.stringify({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: privateMarker,
+          name: "resolve_location",
+          response: {
+            outcome: "invalid_input",
+            error_code: "INVALID_TOOL_ARGUMENTS",
+            retryable: true,
+            error_message: privateMarker,
+          },
+        },
+      ],
+    },
+  });
+  a.send(reply);
+  emit(a, second);
+  emit(
+    b,
+    new TextEncoder().encode(
+      JSON.stringify({
+        setupComplete: {},
+        usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+      }),
+    ).buffer,
+  );
+  assert.ok(raw[0] === first && raw[1] === second && a.sent[0] === reply);
+  await drain();
+  assert.ok(trace.messages.some((m) => m.socket === 2 && m.ready));
+  assert.ok(
+    trace.messages.some((m) => m.socket === 2 && m.usage?.micros === 540),
+  );
+  assert.ok(
+    !trace.messages.some(
+      (m) => m.socket === 1 && (m.ready || m.complete || m.trace),
+    ),
+  );
+  gate.resolve();
+  await drain();
+  assert.deepEqual(
+    trace.messages
+      .filter((m) => m.socket === 1 && (m.ready || m.complete))
+      .map((m) => !!m.ready),
+    [true, false],
+  );
+  const [row] = trace.rows();
+  assert.equal(row.sequence, 1);
+  assert.equal(row.response, "invalid_arguments");
+  assert.equal(row.next, "model_turn");
 });
