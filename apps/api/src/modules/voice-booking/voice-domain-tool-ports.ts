@@ -106,6 +106,16 @@ function isDraftIntent(intent: VoiceIntentRecord) {
   return ["drafting", "collecting", "qualified"].includes(intent.status);
 }
 
+// Booking creation may declare its eventual resource type before any
+// order exists. Neither representation may already identify an order.
+function isUnboundBooking(intent: VoiceIntentRecord) {
+  return (
+    intent.boundOrderId == null &&
+    intent.targetResourceRef == null &&
+    (intent.targetResourceType == null || intent.targetResourceType === "order")
+  );
+}
+
 // Never serialize a proposal payload, resolved addresses, financial terms,
 // grant, confirmation or callback destination into the provider context.
 function publicPreparation(proposal: VoiceProposalRecord) {
@@ -1563,9 +1573,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       intent.operationRef === operationRef &&
       intent.action === action &&
       intent.effect === effect &&
-      !intent.boundOrderId &&
-      (intent.targetResourceType ?? null) === (targetResourceType ?? null) &&
-      (intent.targetResourceRef ?? null) === (targetResourceRef ?? null);
+      (tool === "prepare_booking"
+        ? isUnboundBooking(intent)
+        : !intent.boundOrderId &&
+          (intent.targetResourceType ?? null) === (targetResourceType ?? null) &&
+          (intent.targetResourceRef ?? null) === (targetResourceRef ?? null));
     const save = async (
       operationRef: string,
       tx?: VoiceQueryExecutor,
@@ -4362,6 +4374,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     )
       return;
     switch (call.name) {
+      case "prepare_booking":
+        if (!isUnboundBooking(intent)) return;
+        break;
       case "prepare_booking_change":
       case "prepare_booking_cancellation": {
         if (call.args.booking_ref !== intent.targetResourceRef) return;
