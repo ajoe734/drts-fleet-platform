@@ -5,6 +5,7 @@ import { PassThrough } from "node:stream";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
   profile,
+  phrases,
   authorizeBudget,
   callCost,
   nextTurn,
@@ -15,7 +16,8 @@ import {
 import { priorSpend } from "./prior-spend.mjs";
 import { geocode } from "./maps.mjs";
 import { capture } from "./media.mjs";
-import { verdict, until } from "./conversation.mjs";
+import { checkClips, intelligible } from "./caller.mjs";
+import { verdict, until, stallCode } from "./conversation.mjs";
 import db from "./database.ts";
 import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -654,4 +656,136 @@ test("production worker caches stage-one identity, admission placeholder cannot 
     query: async () => ({ rows: [{ record: { callerPhone: "unknown" } }] }),
   });
   assert.equal(await repo.findAssertedCallerPhone("test"), null);
+});
+
+test("unrestricted recognition must identify the requested service, both roads and opposite decisions", () => {
+  for (const [key, phrase] of Object.entries(phrases)) {
+    assert.equal(intelligible(key, phrase), true, key);
+    assert.equal(intelligible(key, " "), false, key);
+    assert.equal(intelligible(key, "其他需求"), false, key);
+  }
+  assert.ok(intelligible("request", "我要 叫 一台 计程车"));
+  assert.ok(!intelligible("request", "查 一下 计程车"));
+  assert.ok(!intelligible("route", phrases.pickup));
+  assert.ok(!intelligible("route", phrases.dropoff));
+  assert.ok(!intelligible("confirm", phrases.reject));
+  assert.ok(!intelligible("reject", phrases.confirm));
+});
+
+test("preflight checks the exact queued frames once, rejects partial recognition, emits no text or bytes", async () => {
+  const summary = {};
+  const names = Object.keys(phrases);
+  const source = names.map((_, i) => Buffer.alloc(321, 10 + i));
+  const render = async () =>
+    Object.fromEntries(
+      names.map((key, i) => [key, source[i].toString("base64")]),
+    );
+  const inputs = [];
+  const clips = await checkClips(summary, render, async (bytes) => {
+    const name = names[inputs.length];
+    inputs.push(bytes);
+    return phrases[name];
+  });
+  assert.equal(clips.size, names.length);
+  for (const [i, name] of names.entries()) {
+    assert.deepEqual(Buffer.concat(clips.get(name)), inputs[i]);
+    assert.deepEqual(
+      inputs[i],
+      Buffer.concat([source[i], Buffer.alloc(159, 255)]),
+    );
+  }
+  const privateText = "private@example.invalid";
+  let index = 0;
+  await assert.rejects(
+    checkClips(summary, render, async () => {
+      const name = names[index++];
+      return name === "reject" ? privateText : phrases[name];
+    }),
+    /caller_check/,
+  );
+  assert.equal(index, names.length);
+  const { caller } = JSON.parse(formatSafeStructuredLog(summary));
+  assert.deepEqual(Object.keys(caller).sort(), [
+    "checks",
+    "model_sha256",
+    "synthesizer",
+  ]);
+  assert.match(caller.model_sha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(
+    caller.checks,
+    Object.fromEntries(names.map((key) => [key, key !== "reject"])),
+  );
+});
+
+test("caller synthesis or recognition errors stop before any corpus is returned", async () => {
+  let attempts = 0;
+  const summary = {};
+  await assert.rejects(
+    checkClips(
+      summary,
+      async () => {
+        attempts++;
+        throw Error("not_available");
+      },
+      assert.fail,
+    ),
+    /not_available/,
+  );
+  assert.equal(attempts, 1);
+  assert.ok(Object.values(summary.caller.checks).every((passed) => !passed));
+  await assert.rejects(
+    checkClips(
+      summary,
+      async () => ({ request: Buffer.alloc(320, 255).toString("base64") }),
+      assert.fail,
+    ),
+    /synthesis/,
+  );
+  await assert.rejects(
+    checkClips(
+      summary,
+      async () => ({ request: Buffer.alloc(320, 11).toString("base64") }),
+      async () => {
+        throw Error("recognition");
+      },
+    ),
+    /recognition/,
+  );
+});
+
+test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {
+  const args = {
+    ...pending,
+    session: { ...pending.session, confirmation_state: "absent" },
+  };
+  assert.equal(nextTurn({ ...args, question: " " }), null);
+  assert.equal(nextTurn({ ...args, question: "天氣如何" }), null);
+  assert.equal(
+    nextTurn({ ...args, question: "從哪出發要去哪裡", history: ["request"] }),
+    "route",
+  );
+  assert.equal(nextTurn({ ...args, question: "请问从哪里出发" }), "pickup");
+  const timeout = {
+    error: new DOMException("", "TimeoutError"),
+    completed: 0,
+    packets: 0,
+  };
+  assert.equal(stallCode(timeout), "model_no_response");
+  assert.equal(stallCode({ ...timeout, completed: 1 }), "model_no_audio");
+  assert.equal(stallCode({ ...timeout, packets: 1 }), "model_incomplete");
+  assert.equal(
+    stallCode({ ...timeout, session: { dialog: "handoff_wait" } }),
+    "handoff_wait",
+  );
+  for (const [reason, code] of [
+    ["recognition", "recognizer_error"],
+    ["asr_empty", "asr_empty"],
+    ["no_branch", "no_branch"],
+    ["needs_input_loop", "branch_limit"],
+    ["private@example.invalid", "turn_error"],
+  ])
+    assert.equal(
+      stallCode({ error: Error(reason), completed: 1, packets: 1 }),
+      code,
+    );
 });
