@@ -6,7 +6,11 @@ import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
+import { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
 import { VoiceCapabilityService } from "../../../apps/api/src/common/auth/voice-capability.service";
+import { CallcenterFrequentPlacesService } from "../../../apps/api/src/modules/callcenter-assist/frequent-places.service";
+import type { ResolveLocationToolInput } from "../../../apps/api/src/modules/geo/voice-location.service";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { createVoiceBookingCreateToolPort } from "../../../apps/api/src/modules/voice-booking/voice-booking-create-tools";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
@@ -560,7 +564,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     process.env.JWT_SECRET = "uv-pbx-002-unit-test-secret-at-least-32-chars!";
   });
 
-  it("carries the Stasis caller through PBX admission to prepare_booking", async () => {
+  function stasisFixture(caller: string) {
     const repository = fakeRepository({
       bindings: [LINE_BINDING],
       resourceScope: RESOURCE_SCOPE,
@@ -591,7 +595,6 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       undefined,
       service,
     );
-    const caller = "+12025550123";
     const client = new VoiceApiClient(
       {
         baseUrl: "https://voice.invalid",
@@ -619,15 +622,21 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       { admitCall: (request) => client.admitPbxCall(request) },
       CONTROLLER_OPTIONS,
     );
+    const sessions = new VoiceSessionRepository({
+      isEnabled: () => true,
+      query: repository.db.query,
+    } as never);
+    return { repository, sessions, ari, controller };
+  }
+
+  it("carries the Stasis caller through PBX admission to prepare_booking", async () => {
+    const caller = "+12025550123";
+    const { repository, sessions, ari, controller } = stasisFixture(caller);
     const start = inboundStasisStart("chan-book", LINE_BINDING.dnis, caller);
     start.channel.caller = { number: "+12025550124" };
     await controller.handleEvent(start);
     expect(ari.calls).toContain("answer:chan-book");
     const session = repository.db.sessions.get("carrier-trunk:chan-book")!;
-    const sessions = new VoiceSessionRepository({
-      isEnabled: () => true,
-      query: repository.db.query,
-    } as never);
     // Only exercise the phone gate. Qualification, location and proposal
     // persistence downstream are exercised against PostgreSQL in r03.
     const qualify = vi.fn().mockResolvedValue({
@@ -699,6 +708,231 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(withoutPhone.error_code).toBe("IDENTITY_REQUIRED");
     expect(qualify).toHaveBeenCalledOnce();
   });
+
+  const address = (suffix: string) => `測試路${suffix}號`;
+
+  async function admitLocationCall({
+    hidden,
+    history,
+    unrelatedGrant = false,
+  }: {
+    hidden: boolean;
+    history: string;
+    unrelatedGrant?: boolean;
+  }) {
+    const caller = "0900000001";
+    const { repository, sessions, ari, controller } = stasisFixture(caller);
+    await controller.handleEvent(
+      inboundStasisStart(
+        "chan-geo",
+        LINE_BINDING.dnis,
+        hidden ? "anonymous" : caller,
+      ),
+    );
+    expect(ari.calls).toContain("answer:chan-geo");
+    const row = repository.db.sessions.get("carrier-trunk:chan-geo")!;
+    const session = {
+      lineBindingId: row.line_binding_id,
+      callId: row.call_id,
+      voiceSessionId: row.voice_session_id,
+      resourceScopeId: row.resource_scope_id,
+      routeProfileVersion: row.route_profile_version,
+      leaseEpoch: row.lease_epoch,
+      providerCallId: row.provider_call_id,
+      sessionVersion: 1,
+      controlOwner: "ai" as const,
+      dialogState: "active",
+    };
+    const { voiceSessionId } = session;
+    expect(
+      (await sessions.findAssertedCallerPhone(voiceSessionId)) ===
+        (hidden ? null : caller),
+    ).toBe(true);
+
+    // Keep real authorization, aggregation and candidate selection. Only
+    // substitute storage and the five same-district provider results.
+    type LocationWrite = Parameters<
+      VoiceBookingRepository["upsertLocationTask"]
+    >[0];
+    const tasks = new Map<
+      string,
+      LocationWrite & { resolutionVersion: number }
+    >();
+    const repo = {
+      findSessionById: async (id: string) =>
+        id === voiceSessionId ? session : null,
+      findResourceScopeById: async () => RESOURCE_SCOPE,
+      listCallResourceLinks: async () => [],
+      listActiveIdentityGrants: async () =>
+        unrelatedGrant
+          ? [
+              {
+                voiceSessionId,
+                purpose: "booking_access",
+                accountVerified: true,
+                allowedResourceRefs: ["another-booking"],
+                revokedAt: null,
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              },
+            ]
+          : [],
+      findLocationTaskByRef: async (ref: string) => tasks.get(ref) ?? null,
+      upsertLocationTask: async (input: LocationWrite) => {
+        const saved = {
+          ...input,
+          resolutionVersion: (input.expectedVersion ?? 0) + 1,
+        };
+        tasks.set(input.locationTaskRef, saved);
+        return saved;
+      },
+      invalidateProposalsForTask: async () => 0,
+    } as unknown as VoiceBookingRepository;
+    const findRecentPickupsByPhone = vi.fn(async (variants: string[]) =>
+      variants.includes(caller)
+        ? [
+            {
+              pickup: { address: address(history), lat: 25, lng: 121 },
+              createdAt: new Date().toISOString(),
+            },
+          ]
+        : [],
+    );
+    const geo = {
+      health: () => ({
+        status: "healthy",
+        mode: "external",
+        failClosed: false,
+      }),
+      search: vi.fn(async () => ({
+        degraded: false,
+        candidates: [..."甲乙丙丁戊"].map((suffix) => ({
+          candidateId: suffix,
+          displayName: address(suffix),
+          address: address(suffix),
+          district: "測試區",
+        })),
+      })),
+    };
+    const api = new VoiceBookingController(
+      {} as never,
+      {} as never,
+      undefined,
+      capabilityIssuer,
+      new VoiceCapabilityGuard(capabilityIssuer, repo),
+      {} as never,
+      repo,
+      new VoiceBookingAuthorizationService(repo),
+      {} as never,
+      undefined,
+      geo as never,
+      undefined,
+      {} as never,
+      sessions,
+      {} as never,
+      {} as never,
+      new CallcenterFrequentPlacesService({
+        findRecentPickupsByPhone,
+      } as never),
+    );
+    const capability = capabilityIssuer.issue(
+      systemIdentity("ari-controller-1"),
+      {
+        voiceSessionId,
+        resourceScopeId: session.resourceScopeId,
+        routeProfileVersion: session.routeProfileVersion,
+        leaseEpoch: session.leaseEpoch,
+        scopes: ["session_execute", "address_resolve"],
+      },
+    );
+    async function resolve(args: ResolveLocationToolInput) {
+      const { data: result } = await api.executeToolCall(
+        voiceSessionId,
+        { authorization: "Bearer " + capability.token },
+        {
+          toolCall: { name: "resolve_location", args },
+          trustedContext: buildTrustedExecutionContext({
+            ...session,
+            executionRef: randomUUID(),
+          }),
+        },
+      );
+      expect(result.outcome, result.error_code).toBe("needs_input");
+      expect(JSON.stringify(result).includes(caller)).toBe(false);
+      return result.data;
+    }
+    return { resolve, geo, findRecentPickupsByPhone };
+  }
+
+  describe.each(["pickup", "dropoff"] as const)(
+    "%s location hints after admission",
+    (field) => {
+      it.each([
+        { scenario: "anonymous", hidden: true, history: "丁" },
+        { scenario: "unmatched history", hidden: false, history: "己" },
+        { scenario: "fourth candidate", hidden: false, history: "丁" },
+        { scenario: "fifth candidate", hidden: false, history: "戊" },
+        {
+          scenario: "a grant for another booking",
+          hidden: false,
+          history: "丁",
+          unrelatedGrant: true,
+        },
+      ])(
+        "uses only current search and refine clues with $scenario",
+        async (scenario) => {
+          const { resolve, geo, findRecentPickupsByPhone } =
+            await admitLocationCall(scenario);
+          const description = "測試路";
+          const search = await resolve({ mode: "search", field, description });
+          const refine = await resolve({
+            mode: "refine",
+            field,
+            description,
+            location_task_ref: String(search.location_task_ref),
+            expected_resolution_version: Number(search.resolution_version),
+            clue_updates: [{ op: "set", field: "locality", value: "測試區" }],
+          });
+          for (const [mode, result] of Object.entries({ search, refine })) {
+            expect
+              .soft(result.candidates, mode)
+              .toMatchObject(
+                [..."甲乙丙"].map((suffix) => ({ label: address(suffix) })),
+              );
+            expect
+              .soft(result.discriminating_questions, mode)
+              .toEqual([
+                expect.stringContaining("測試路甲號／測試路乙號／測試路丙號"),
+              ]);
+            expect
+              .soft(/測試路[丁戊]號/.test(JSON.stringify(result)), mode)
+              .toBe(false);
+          }
+          // A caller can still identify a lower-ranked result on this call.
+          const explicit = await resolve({
+            mode: "refine",
+            field,
+            description,
+            location_task_ref: String(refine.location_task_ref),
+            expected_resolution_version: Number(refine.resolution_version),
+            clue_updates: [
+              {
+                op: "set",
+                field: "entrance_description",
+                value: address("戊"),
+              },
+            ],
+          });
+          expect(explicit.candidates).toMatchObject([
+            { label: address("戊") },
+            { label: address("甲") },
+            { label: address("乙") },
+          ]);
+          expect(geo.search).toHaveBeenCalledTimes(3);
+          expect(findRecentPickupsByPhone.mock.calls.length).toBe(0);
+        },
+      );
+    },
+  );
 
   it("keeps the first caller assertion, including unknown, across replicas and changed retries", async () => {
     const repository = fakeRepository({
