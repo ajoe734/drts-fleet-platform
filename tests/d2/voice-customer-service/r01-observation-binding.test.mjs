@@ -1,25 +1,42 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
 
 // Real contract shapes used by this suite (see tools/voice-d2-live-provider/
 // scenario-evaluator.mjs for the citations):
 //
 // - argument_delta / arguments_complete / tool_result_sent come from
-//   apps/voice-media-worker/src/.../native-provider-observation.ts. All three
-//   carry call_id_sha256 + connection_sha256; arguments_complete and
-//   tool_result_sent also carry tool_name and provider_turn_sha256.
-//   argument_delta never carries tool_name; none of the three ever carry a
+//   apps/voice-media-worker/src/.../native-provider-observation.ts. All
+//   three carry call_id_sha256 + connection_sha256 + a strictly increasing
+//   per-connection `sequence` + provider_turn_sha256 (hex digest).
+//   arguments_complete and tool_result_sent also carry tool_name;
+//   argument_delta never carries tool_name. None of the three ever carry a
 //   `generation` field (the provider wire has no concept of connection
 //   generation -- that is tracked only on the API side).
 // - tool_dispatched / api_response_received come from
 //   tools/voice-d2-live-provider/live-observation-bridge.mjs's
 //   onApiRequest/onApiObservation. They NEVER carry call_id_sha256,
-//   connection_sha256 or tool_name -- only correlation_sha256 (the request's
-//   call_id_sha256, or a session-scoped fallback) and generation.
+//   connection_sha256, tool_name or `sequence` -- only correlation_sha256
+//   (the request's call_id_sha256, or a session-scoped fallback) and an
+//   OPTIONAL generation (present only when the request carried a genuine
+//   positive-integer providerConnectionGeneration).
 // - apiObservations entries come from api-observer-proxy.mjs's
 //   projectToolExecutionObservation: kind/case_id/call_id_sha256/tool_name/
-//   generation/status_code/outcome.
+//   generation/provider_turn_sha256/status_code/outcome. `generation` and
+//   `provider_turn_sha256` are present only when the real request carried a
+//   genuine positive providerConnectionGeneration / a genuine turn id (never
+//   the per-call `resp_${callId}` default).
+function digest(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function omit(event, ...keys) {
+  const rest = { ...event };
+  for (const key of keys) delete rest[key];
+  return rest;
+}
+
 const case_id = "VA-R01";
 const CALL_A = "1".repeat(64);
 const CALL_B = "2".repeat(64);
@@ -27,8 +44,10 @@ const CONN_A = "a".repeat(64);
 const CONN_B = "b".repeat(64);
 const TOOL = "search_service_knowledge";
 const TOOL_B = "get_booking";
-const TURN_A = "turn-1".padEnd(64, "0");
-const TURN_B = "turn-2".padEnd(64, "0");
+const TURN_A = digest("provider-turn-a");
+const TURN_B = digest("provider-turn-b");
+const API_TURN_A = digest("api-turn-a");
+const API_TURN_B = digest("api-turn-b");
 
 const run = (events, overrides = {}) =>
   evaluateAllCases({
@@ -40,13 +59,19 @@ const run = (events, overrides = {}) =>
     ...overrides,
   })[case_id];
 
-function delta({ callId = CALL_A, connectionId = CONN_A, turn = TURN_A } = {}) {
+function delta({
+  callId = CALL_A,
+  connectionId = CONN_A,
+  turn = TURN_A,
+  sequence = 1,
+} = {}) {
   return {
     case_id,
     event_type: "argument_delta",
     call_id_sha256: callId,
     connection_sha256: connectionId,
     provider_turn_sha256: turn,
+    sequence,
   };
 }
 
@@ -55,6 +80,7 @@ function complete({
   connectionId = CONN_A,
   toolName = TOOL,
   turn = TURN_A,
+  sequence = 3,
 } = {}) {
   return {
     case_id,
@@ -63,6 +89,7 @@ function complete({
     connection_sha256: connectionId,
     tool_name: toolName,
     provider_turn_sha256: turn,
+    sequence,
   };
 }
 
@@ -71,7 +98,7 @@ function dispatched({ callId = CALL_A, generation = 1 } = {}) {
     case_id,
     event_type: "tool_dispatched",
     correlation_sha256: callId,
-    generation,
+    ...(generation !== undefined ? { generation } : {}),
   };
 }
 
@@ -80,7 +107,7 @@ function apiResponseReceived({ callId = CALL_A, generation = 1 } = {}) {
     case_id,
     event_type: "api_response_received",
     correlation_sha256: callId,
-    generation,
+    ...(generation !== undefined ? { generation } : {}),
   };
 }
 
@@ -89,6 +116,7 @@ function resultSent({
   connectionId = CONN_A,
   toolName = TOOL,
   turn = TURN_A,
+  sequence = 5,
 } = {}) {
   return {
     case_id,
@@ -97,6 +125,7 @@ function resultSent({
     connection_sha256: connectionId,
     tool_name: toolName,
     provider_turn_sha256: turn,
+    sequence,
   };
 }
 
@@ -115,12 +144,13 @@ function fullCall(opts = {}) {
 
 // A real `apiObservations` entry, shaped like api-observer-proxy.mjs's
 // projectToolExecutionObservation output: kind/case_id/call_id_sha256/
-// tool_name/generation/status_code/outcome.
+// tool_name/generation/provider_turn_sha256/status_code/outcome.
 function apiObservationFor({
   caseIdOverride = case_id,
   callId = CALL_A,
   generation = 1,
   toolName = TOOL,
+  turn = API_TURN_A,
   statusCode = 200,
   outcome = "ok",
 } = {}) {
@@ -128,8 +158,9 @@ function apiObservationFor({
     kind: "tool_execution",
     case_id: caseIdOverride,
     call_id_sha256: callId,
-    generation,
+    ...(generation !== undefined ? { generation } : {}),
     tool_name: toolName,
+    ...(turn !== undefined ? { provider_turn_sha256: turn } : {}),
     status_code: statusCode,
     outcome,
   };
@@ -187,7 +218,7 @@ test("a complete, correctly-ordered, single-call record bound to a successful AP
 
 test("duplicate argument_delta chunks for the same call are normal streaming, not contamination", () => {
   const events = fullCall();
-  events.splice(1, 0, { ...events[0], elapsed_ms: 1 });
+  events.splice(1, 0, { ...events[0], sequence: 2, elapsed_ms: 1 });
   const result = run(events, { apiObservations: [apiObservationFor()] });
   assert.equal(result.status, "pass");
 });
@@ -295,7 +326,7 @@ test("a result observed before its own dispatch fails the dispatch-order invaria
 
 test("a stray argument_delta for the same call arriving after the full lifecycle fails the dispatch-order invariant", () => {
   const events = fullCall();
-  events.push({ ...events[0], elapsed_ms: 1 });
+  events.push({ ...events[0], sequence: 4, elapsed_ms: 1 });
   const result = run(events, { apiObservations: [apiObservationFor()] });
   assert.equal(result.status, "fail");
   assert.equal(
@@ -379,8 +410,8 @@ test("a missing call_id_sha256 correlation on every provider-wire event stays un
 test("stripping connection and turn down to only the call digest stays unverified, not passed (bug reproduction)", () => {
   const events = fullCall().map((event) => {
     if (event.call_id_sha256 === undefined) return event;
-    const { case_id: c, event_type, call_id_sha256 } = event;
-    return { case_id: c, event_type, call_id_sha256 };
+    const { case_id: c, event_type, call_id_sha256, sequence } = event;
+    return { case_id: c, event_type, call_id_sha256, sequence };
   });
   const result = run(events, { apiObservations: [apiObservationFor()] });
   assert.equal(result.status, "not_run");
@@ -422,6 +453,131 @@ test("a bridge marker generation that does not match the bound apiObservations e
   });
   assert.equal(result.status, "not_run");
   assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("omitting providerConnectionGeneration on all three of P, R and the apiObservations entry stays unverified, not passed (finding 2)", () => {
+  // A dispatch that never recorded a genuine connection generation is not
+  // proof that the SAME generation was witnessed -- "both sides omitted it"
+  // must never be treated as a match. Built by hand (not via the
+  // dispatched()/apiResponseReceived() helpers' default params, which would
+  // substitute generation=1 for an explicit `undefined`) so `generation` is
+  // genuinely absent on P and R, exactly like a real request whose
+  // trustedContext never carried a providerConnectionGeneration.
+  const [d, c, , , s] = fullCall();
+  const pNoGen = {
+    case_id,
+    event_type: "tool_dispatched",
+    correlation_sha256: CALL_A,
+  };
+  const rNoGen = {
+    case_id,
+    event_type: "api_response_received",
+    correlation_sha256: CALL_A,
+  };
+  const obsNoGen = apiObservationFor();
+  delete obsNoGen.generation;
+  const result = run([d, c, pNoGen, rNoGen, s], {
+    apiObservations: [obsNoGen],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("an apiObservations entry with no genuine provider_turn_sha256 (the resp_${callId} default) stays unverified, not passed (finding 2)", () => {
+  // api-observer-proxy.mjs never hashes the per-call `resp_${callId}`
+  // default as a turn id; an apiObservations entry missing its own
+  // provider_turn_sha256 must never satisfy the dispatch binding. Deleted
+  // after construction (not passed as `turn: undefined`) since the
+  // helper's default parameter would otherwise substitute API_TURN_A for an
+  // explicit `undefined`.
+  const obsNoTurn = apiObservationFor();
+  delete obsNoTurn.provider_turn_sha256;
+  const result = run(fullCall(), {
+    apiObservations: [obsNoTurn],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("removing only D.connection_sha256 (one event, not the whole group) stays unverified, not passed (finding 2)", () => {
+  const events = fullCall();
+  const deltaIdx = events.findIndex((e) => e.event_type === "argument_delta");
+  events[deltaIdx] = omit(events[deltaIdx], "connection_sha256");
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("removing only S.provider_turn_sha256 (one event, not the whole group) stays unverified, not passed (finding 2)", () => {
+  const events = fullCall();
+  const resultIdx = events.findIndex(
+    (e) => e.event_type === "tool_result_sent",
+  );
+  events[resultIdx] = omit(events[resultIdx], "provider_turn_sha256");
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("removing only C.tool_name (one event, not the whole group) stays unverified, not passed (finding 2)", () => {
+  const events = fullCall();
+  const completeIdx = events.findIndex(
+    (e) => e.event_type === "arguments_complete",
+  );
+  events[completeIdx] = omit(events[completeIdx], "tool_name");
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("removing `sequence` from every provider-wire event stays unverified, not passed (finding 2)", () => {
+  const events = fullCall().map((event) =>
+    event.sequence === undefined ? event : omit(event, "sequence"),
+  );
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("tool_result_sent emitted with no bound tool_name/turn (MAX_BINDINGS eviction shape) stays unverified, not passed (finding 2)", () => {
+  // native-provider-observation.ts's `sent()` emits tool_result_sent with no
+  // tool_name/provider_turn_sha256 when the call id's binding was evicted
+  // (MAX_BINDINGS) or never recorded -- arguments_complete for the SAME call
+  // id can still carry both. A group-wide Set over non-undefined values
+  // would wrongly borrow arguments_complete's values for this result.
+  const events = fullCall();
+  const resultIdx = events.findIndex(
+    (e) => e.event_type === "tool_result_sent",
+  );
+  events[resultIdx] = omit(
+    events[resultIdx],
+    "tool_name",
+    "provider_turn_sha256",
+  );
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("swapping D and C's own `sequence` values fails even though array order is unchanged (finding 2)", () => {
+  // `sequence` is the authoritative per-connection ordering signal; array
+  // position alone must never be trusted when the events' own sequence
+  // numbers disagree with it.
+  const events = fullCall();
+  const deltaIdx = events.findIndex((e) => e.event_type === "argument_delta");
+  const completeIdx = events.findIndex(
+    (e) => e.event_type === "arguments_complete",
+  );
+  const deltaSeq = events[deltaIdx].sequence;
+  const completeSeq = events[completeIdx].sequence;
+  events[deltaIdx] = { ...events[deltaIdx], sequence: completeSeq };
+  events[completeIdx] = { ...events[completeIdx], sequence: deltaSeq };
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
 });
 
 test("a duplicated successful apiObservations entry for the same call is a witnessed violation, not a pass", () => {
@@ -475,7 +631,11 @@ test("a witnessed order violation on one call is not masked by a different call'
   const result = run(events, {
     apiObservations: [
       apiObservationFor({ callId: CALL_A }),
-      apiObservationFor({ callId: CALL_B, toolName: TOOL_B }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
     ],
   });
   assert.equal(result.status, "fail");
@@ -504,7 +664,11 @@ test("a witnessed duplicate dispatch marker on one call is not masked by a diffe
   const result = run(events, {
     apiObservations: [
       apiObservationFor({ callId: CALL_A }),
-      apiObservationFor({ callId: CALL_B, toolName: TOOL_B }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
     ],
   });
   assert.equal(result.status, "fail");
@@ -536,7 +700,11 @@ test("a witnessed failed API dispatch on an incomplete call (no tool_result_sent
         statusCode: 500,
         outcome: "unknown",
       }),
-      apiObservationFor({ callId: CALL_B, toolName: TOOL_B }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
     ],
   });
   assert.equal(result.status, "fail");
@@ -562,8 +730,167 @@ test("a witnessed duplicated successful dispatch on an incomplete call (no tool_
     apiObservations: [
       apiObservationFor({ callId: CALL_A }),
       apiObservationFor({ callId: CALL_A }),
-      apiObservationFor({ callId: CALL_B, toolName: TOOL_B }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
     ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+// --- Finding 1: no delta witnessed for the call still ended up "pass" ---
+
+test("[C,P,R,S] with no argument_delta at all for the call stays unverified, not passed (finding 1)", () => {
+  const [, c, p, r, s] = fullCall();
+  const result = run([c, p, r, s], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("a delta for a DIFFERENT call followed by [C,P,R,S] for this call stays unverified, not passed (finding 1)", () => {
+  const otherCallDelta = delta({ callId: CALL_B, connectionId: CONN_B });
+  const [, c, p, r, s] = fullCall();
+  const result = run([otherCallDelta, c, p, r, s], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "not_run");
+  assert.equal(result.reason, "no_hosted_evidence");
+});
+
+test("multiple argument_delta chunks before arguments_complete remain a valid positive case (finding 1 regression guard)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const extraDelta = { ...d, sequence: 2 };
+  const result = run([d, extraDelta, c, p, r, s], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Finding 3: premature dispatch hidden by a missing later stage ---
+
+test("[D,P,C,R] (no tool_result_sent) fails the dispatch-order invariant instead of staying not_run (finding 3)", () => {
+  const [d, c, p, r] = fullCall();
+  const result = run([d, p, c, r], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[D,P,C] (no api_response_received or tool_result_sent) fails the dispatch-order invariant instead of staying not_run (finding 3)", () => {
+  const [d, c, p] = fullCall();
+  const result = run([d, p, c], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[D,P,C] followed by a clean call B and its API observation still fails the whole case (finding 3)", () => {
+  const [d, c, p] = fullCall({ callId: CALL_A, connectionId: CONN_A });
+  const violatingCall = [d, p, c];
+  const cleanCall = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    toolName: TOOL_B,
+    turn: TURN_B,
+  });
+  const events = [...violatingCall, ...cleanCall];
+  const result = run(events, {
+    apiObservations: [
+      apiObservationFor({ callId: CALL_A }),
+      apiObservationFor({
+        callId: CALL_B,
+        toolName: TOOL_B,
+        turn: API_TURN_B,
+      }),
+    ],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[D,C,R,P] (api_response_received before tool_dispatched, no tool_result_sent) fails instead of staying not_run (finding 3)", () => {
+  const [d, c, p, r] = fullCall();
+  const result = run([d, c, r, p], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[D,C,S,P] (tool_result_sent before tool_dispatched, no api_response_received) fails instead of staying not_run (finding 3)", () => {
+  const [d, c, p, , s] = fullCall();
+  const result = run([d, c, s, p], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("[C,D,P,R,S] (delta after complete) with empty apiObservations fails and never reports an unverified subcheck as passed (finding 3)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const result = run([c, d, p, r, s]);
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+  const apiDispatchCheck = result.subchecks.find(
+    (row) => row.name === "bound_successful_api_dispatch_observation",
+  );
+  assert.equal(
+    apiDispatchCheck.passed,
+    false,
+    "must not claim a bound successful API dispatch was observed when apiObservations was empty",
+  );
+});
+
+// --- Finding 4: a second dispatch for the same call skipped by tool/generation filtering ---
+
+test("a second apiObservations entry for the same call under a DIFFERENT tool_name is a witnessed ambiguity, not a pass (finding 4)", () => {
+  const ambiguousObs = {
+    ...apiObservationFor(),
+    tool_name: TOOL_B,
+  };
+  const result = run(fullCall(), {
+    apiObservations: [apiObservationFor(), ambiguousObs],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a second tool_dispatched marker for the same call under a DIFFERENT generation is a witnessed duplicate, not a pass (finding 4)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const extraDispatch = { ...p, generation: 2 };
+  const result = run([d, extraDispatch, c, p, r, s], {
+    apiObservations: [apiObservationFor({ generation: 1 })],
   });
   assert.equal(result.status, "fail");
   assert.equal(
