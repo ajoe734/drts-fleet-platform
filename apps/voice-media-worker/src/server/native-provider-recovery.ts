@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { VoiceDialogueState } from "../dialogue/dialogue-state";
 import {
+  voiceAgentToolCallSchema,
   voiceDialogueSnapshotContentSchema,
   voiceToolExecutionResultSchema,
   type VoiceAgentToolCall,
@@ -722,7 +723,13 @@ export class NativeProviderRecovery {
       if (!readToken) {
         readToken = (
           await api.issueCapability(
-            { ...binding, scopes: [scopeForVoiceTool("get_operation_status")] },
+            {
+              ...binding,
+              scopes: [
+                "session_execute",
+                scopeForVoiceTool("get_operation_status"),
+              ],
+            },
             signal,
           )
         ).token;
@@ -756,8 +763,21 @@ export class NativeProviderRecovery {
         trustedContext.executionRef,
         result,
       );
+      // Parse a new public call with the strict tool registry. Raw tool
+      // result data and old confirmation identifiers never cross this boundary.
+      const revalidation =
+        draft && task.activeProposalRef && result.data.revalidation != null
+          ? voiceAgentToolCallSchema.parse(result.data.revalidation)
+          : undefined;
+      if (revalidation)
+        requireValid(
+          prepareKinds[revalidation.name] === kind &&
+            "task_ref" in revalidation.args &&
+            revalidation.args.task_ref === taskRef,
+        );
       projection.push({
         ...details,
+        ...(revalidation ? { revalidation } : {}),
         operation_ref: operationRef,
         status,
         resource_ref,
