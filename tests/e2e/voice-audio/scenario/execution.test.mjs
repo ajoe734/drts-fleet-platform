@@ -602,3 +602,31 @@ test("invalid wait budgets cannot start a subscription", async () => {
     assert.equal(d.observer, undefined);
   }
 });
+
+test("a delayed BYE behind the observed clock cannot leave the caller free to speak", async () => {
+  const d = driver();
+  d.ready();
+  d.event("proposal_presented", 6, first);
+  d.audio(10, "utt_c03_01", { ...first, phase: "playing" });
+  d.observer.event({ type: "sip_bye", atMs: 9, callIdHash });
+  d.audio(11, "utt_c03_01", first);
+  d.observer.end();
+  const result = await d.done;
+  assert.equal(d.sent.length, 0);
+  assert.equal(result.reason, "non_monotonic_clock");
+  assert.equal(result.rejections.at(-1).code, "non_monotonic_clock");
+  d.closed();
+});
+
+test("abort records the actual stop time, even in a silent media wait", async () => {
+  const d = driver();
+  d.ready();
+  d.event("proposal_presented", 6, first);
+  d.to(45);
+  d.controller.abort();
+  const result = await d.done;
+  assert.equal(result.reason, "cancelled");
+  assert.equal(result.mediaWaits[0].endedAtMs, 45);
+  assert.deepEqual(result.commands, []);
+  d.closed();
+});

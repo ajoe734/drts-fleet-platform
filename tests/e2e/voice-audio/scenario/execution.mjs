@@ -1,4 +1,5 @@
 import {
+  REJECTIONS,
   applyEvent,
   beginWait,
   compileCase,
@@ -154,9 +155,6 @@ export async function executeCase({
     if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
     done.resolve(result(reason, gaps));
   }
-  function cancel() {
-    finish("cancelled");
-  }
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
     const gaps = mediaWait
@@ -214,7 +212,8 @@ export async function executeCase({
   // the monotonic clock, including on silence and delayed callbacks.
   function tick(now) {
     if (now < state.atMs) throw new RangeError("Non-monotonic clock");
-    state = applyEvent(state, { type: "tick", atMs: now }).state;
+    if (now !== state.atMs)
+      state = applyEvent(state, { type: "tick", atMs: now }).state;
     if (now >= pending.deadlineMs) {
       const attempt = state.handoffs[pending.target?.attemptIdHash];
       if (attempt?.state === "expired" && attempt.answeredAtMs === null)
@@ -232,7 +231,15 @@ export async function executeCase({
     const reduced = applyEvent(state, event);
     if (!reduced.outcome.accepted) {
       rejections.push(reduced.outcome);
-      return tick(now);
+      tick(now);
+      // Never authorize further playback if a terminal observation arrived
+      // out of order. Preserve the rejection instead of rewriting its time.
+      if (
+        reduced.outcome.code === REJECTIONS.NON_MONOTONIC_CLOCK &&
+        (event.type === "sip_bye" || event.type === "handoff_withdrawn")
+      )
+        finish(reduced.outcome.code);
+      return;
     }
     state = reduced.state;
     tick(now);
@@ -250,8 +257,7 @@ export async function executeCase({
       advance(wait.lastObserved);
   }
 
-  function playback(_, now) {
-    tick(now);
+  function playback() {
     if (sending) return;
     // Read the live binding, not a playback snapshot retained by a callback.
     const audio = source.currentPlayback(callIdHash);
@@ -321,27 +327,33 @@ export async function executeCase({
       if (stopped) return;
       try {
         const now = clock.now();
-        if (now >= pending.deadlineMs) tick(now);
-        else action(input, now);
+        // Allow the reducer to see the source timestamp before clock time
+        // unless the absolute deadline has already elapsed.
+        if (now >= pending.deadlineMs) return tick(now);
+        action(input, now);
       } catch (error) {
         stopped = true;
         done.reject(error);
       }
     };
   }
-  const wake = guard((_, now) => tick(now));
+  function onClock(action) {
+    return guard((_, now) => {
+      tick(now);
+      action?.();
+    });
+  }
+  const wake = onClock();
+  const cancel = onClock(() => finish("cancelled"));
   try {
     signal?.addEventListener("abort", cancel, { once: true });
     state = applyEvent(state, { type: "tick", atMs: clock.now() }).state;
     advance();
     unsubscribe = source.subscribe({
       event: guard(observe),
-      playback: guard(playback),
-      end: guard((_, now) => {
-        tick(now);
-        stopWaiting("missing_event");
-      }),
-      error: guard(() => finish("source_error")),
+      playback: onClock(playback),
+      end: onClock(() => stopWaiting("missing_event")),
+      error: onClock(() => finish("source_error")),
     });
     return await done.promise;
   } finally {
