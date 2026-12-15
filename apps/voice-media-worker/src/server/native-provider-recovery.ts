@@ -121,6 +121,7 @@ class NativeTasks {
   private readonly effects = new Map<string, string>();
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Set<Task>();
+  private readonly newlyReadReceipts = new Set<Task>();
   private requireFreshConfirmation = false;
 
   beginRecovery(tasks: Task[]) {
@@ -134,6 +135,7 @@ class NativeTasks {
         ),
       );
     }
+    this.newlyReadReceipts.clear();
     this.invalidateConfirmations();
   }
 
@@ -283,13 +285,15 @@ class NativeTasks {
       requireValid(
         kind && validRef(task_ref) && operation_ref === call.args.operation_ref,
       );
-      const task = this.known.get(task_ref) ?? {
+      const known = this.known.get(task_ref);
+      const task = known ?? {
         taskRef: task_ref,
         operationRef: operation_ref,
         kind,
         status: "collecting",
       };
       this.reconcile(task, executionRef, result);
+      if (!known && !canPrepare(task)) this.newlyReadReceipts.add(task);
       return;
     }
     const kind = prepareKinds[call.name];
@@ -343,6 +347,13 @@ class NativeTasks {
         : stored;
     });
     if (!tasks.some((t) => t.taskRef === changed.taskRef)) tasks.push(changed);
+    // A status read does not write a turn. Include receipts first learned
+    // by that read in the next mutation, without filling later snapshot gaps.
+    for (const receipt of this.newlyReadReceipts) {
+      if (!tasks.some((t) => t.taskRef === receipt.taskRef))
+        tasks.push(receipt);
+    }
+    this.newlyReadReceipts.clear();
     return voiceDialogueSnapshotContentSchema.parse({
       ...content,
       tasks,
