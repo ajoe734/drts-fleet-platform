@@ -338,7 +338,9 @@ export function createControllerBudgetProbe() {
   };
 }
 
-/** One independent call per run. Leave the three production sequences unwrapped. */
+/** One independent call per run. The three production sequences rely on
+ * handleResolveLocation's own withGeoCallScope binding; the probe itself
+ * never wraps a call. */
 export async function runControllerBudgetProbe(mode: Sequence) {
   const probe = createControllerBudgetProbe();
   const results = await probe.sequence(mode);

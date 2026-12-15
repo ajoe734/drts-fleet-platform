@@ -50,14 +50,15 @@ import {
   unsubmittedReplacement,
   recordRebookFailure,
 } from "./voice-rebook-confirmation";
-import { ApiRequestError } from "../../common/api-envelope";
-import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import {
   hasBookingCapacity,
   lockRebookProducts,
   readCapacity,
   type CapacitySources,
 } from "./voice-rebook-capacity";
+import { ApiRequestError } from "../../common/api-envelope";
+import { computePayloadHash } from "../../common/idempotency/canonical-json";
+import { GeoCallScope, withGeoCallScope } from "../geo/geo.provider";
 import { GeoService } from "../geo/geo.service";
 import {
   VoiceLocationService,
@@ -106,6 +107,7 @@ import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceConfirmationService } from "./voice-confirmation.service";
 import { VoiceContactService } from "./voice-contact.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
+import { VoiceGeoCallBudget } from "./voice-geo-call-budget";
 import { VoiceHandoffToolPorts } from "./voice-handoff-tool-ports";
 import { VoiceHandoffService } from "./voice-handoff.service";
 import { VoicePolicyService } from "./voice-policy.service";
@@ -679,14 +681,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ? runtimeMapping.approvedPickupZones.map((z) => String(z))
       : undefined;
 
-    const outcome = await locService.executeConversationalResolve({
-      voiceSessionId: context.claims.voiceSessionId,
-      input,
-      store,
-      productKind,
-      ...(approvedAutonomousZoneIds ? { approvedAutonomousZoneIds } : {}),
-      pickupHints: hintAddresses,
-    });
+    // Bind the per-call Google Destinations budget to the gateway-verified
+    // call identity (never a tool argument) before any geo provider request.
+    const geoCallScope = new GeoCallScope(
+      new VoiceGeoCallBudget(this.booking?.sessionRepository, {
+        claims: context.claims,
+        ...(context.verifiedCallScope !== undefined
+          ? { verifiedCallScope: context.verifiedCallScope }
+          : {}),
+      }),
+    );
+    const outcome = await withGeoCallScope(geoCallScope, () =>
+      locService.executeConversationalResolve({
+        voiceSessionId: context.claims.voiceSessionId,
+        input,
+        store,
+        productKind,
+        ...(approvedAutonomousZoneIds ? { approvedAutonomousZoneIds } : {}),
+        pickupHints: hintAddresses,
+      }),
+    );
     return {
       tool: "resolve_location",
       outcome: outcome.outcome,

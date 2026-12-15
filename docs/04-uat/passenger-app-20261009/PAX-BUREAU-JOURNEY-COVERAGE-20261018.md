@@ -555,3 +555,38 @@ Claude2 複核 [#3946](https://github.com/ajoe734/drts-fleet-platform/pull/3946)
 
 - `098e49d92809ff63361b3e14d54192c05a4f42f1` 的同兩檔測試，以目錄內 `replay-old.sh` 直接載入 #3946 兩個產品檔，12 過 5 敗（exit 1）。`pnpm exec vitest run --maxWorkers=1 --reporter=verbose tests/unit/pax-bureau-journey-coverage-20261018/ride-controls-*.test.tsx` 修正版 17 過、0 略過（exit 0）。該版僅對齊測試內報價的單號與金額，產品同 `3c159cca9`。
 - `3c159cca9` 的真時鐘 `clock.sh` 掛載正式頁面與演練 Provider，2 過。延後成功組 3102 ms 事件轉可評分、3116 ms 重讀 captured、3139 ms 送出、3154 ms 確認。這些是本機測量值。五組 Vitest 共 560 過、0 敗，7 個 hosted PostgreSQL 案例略過。Python 共享檢查器 8 過，根目錄與乘客 Web 型別檢查、i18n、ESLint 及最終測試 TSX 型別檢查均 exit 0。
+
+## 2026-12-15 UC11 同單送出一星與確認的分段取證
+
+Codex 於 11:03:46 UTC 退回 [#3993](https://github.com/ajoe734/drts-fleet-platform/pull/3993) 的取證。候選 `48a5ffebdb2e11c6ddf2e4cb1f516d18f1e3fabb` 合併為 `8d760316a1f617393a4b4428d313cda7e548ebc7`。[隔離報告 16844545003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49443716580/artifacts/16844545003) 的 B 單同筆 8500 分付款第一次失敗、第二次扣款完成，一星 POST 回應 201。附件 49 是首敗圖，53 已顯示「評分已送出」。兩張圖都無法證明按下送出時的付款文字。保留上節 #3946 的舊失敗原圖，未證實 #3993 的付款邏輯有相同問題。
+
+[草稿 #4031](https://github.com/ajoe734/drts-fleet-platform/pull/4031) 的 `04974d64568a50b8af49154d384f0a66e89fa703` 已有取樣函式與回歸案例。此次授權在 `tests/e2e/pax-review-shared-order-demo.spec.ts` 原檔 `c77262316cfe5ac06e70b74964a864a48f5f233d` 第 1817–1835 行與必要匯入接入取樣。以下按實際取樣順序核對，JSON 附件在結束監聽時才寫入。
+
+1. **送出前**確認一星和聯絡開關 ON，保留 `B-before-rating-click-pax` 乘客全頁 PNG。此圖只代表緊鄰點擊前的畫面。
+2. **點擊當刻**只操作原按鈕一次。`tests/e2e/pax-bureau-acceptance/uc11-rating-evidence.ts` 的 `observeRatingClick` 在 click 捕獲階段核對可見的 `review-order-id`、相鄰行程的同單憑證連結，讀取外層 section 唯一可見的 `p[role=status]`。`B-rating-submission.click` 可為「付款完成」或「正在確認付款狀態」。若仍是「扣款失敗」，即使稍後恢復也須判失敗。
+3. **評分請求**由 `observeRatingPost` 從前圖之後監聽至原讀回結束。按同源、同 UUID 的 `POST /api/passenger-app/rides/{UUID}/ratings` 路徑計次，帶查詢參數也計入。`B-rating-submission.post` 須恰有一次，且由原客戶端未加查詢的請求本身回應 201。同源異單只記 `otherRidePost` 為真並拒絕。異源和 GET 不計。附件不含請求內容、查詢參數、身分、憑證或任意頁面文字。
+4. **首次確認**從點擊起觀察同一畫面。「評分已送出」或「感謝您的評價」首次可見時，立即保存同單外層文字。`B-rating-submission.confirmation` 須為「付款完成」。當刻缺件、失敗或尚待確認，後來恢復仍判失敗。獨立的一星讀回、POST 回應與畫面更新可先後抵達，共用原來一次輪詢的期限。讀到一星就停止查分，不輪詢付款結果、不加時、不重送。
+5. **確認圖**由 `recordOrderEvidence` 在取得上述觀察後讀正式 PG 或共享同單 `/record`，附上 `B-captured-low-rating-case-pax` 及其他角色圖。逐張核對乘客原圖的 UUID、階段和可見文字，不能用後圖回推點擊或首次確認的樣本。始終缺確認標記時逾時失敗，不把未確認的畫面當成確認圖。失敗時仍保存已取樣資料並解除監聽。
+
+| 觸發情境或驗收項                                                   | 舊版與修正版核對                                                                                                                                                                                             | 限制與待驗項                                                                                                              |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| 送出時付款文字不同，事後確認相同                                   | 正式 `RideDetailPage` 與 `RatingCard` 重現完成、待確認及舊失敗三種送出狀態，確認都能顯示「付款完成」。離線執行原送出段，`04974d645` 三者皆過且缺當刻證據。`e3886b715` 拒絕失敗殘留，前兩種在確認完成時通過。 | 受控的 HTTP、事件、持久化、支付、演練開關、時鐘與 jsdom 僅作離線回歸。實際瀏覽器可見性待驗。                              |
+| 缺件、跨單或付款矛盾                                               | `verifyRatingEvidence` 拒絕缺樣本、跨單、重複 POST、缺圖或同圖。比對原 `pax-payment:{UUID}` 第一次 failed、第二次 captured、相同正整數金額和一星。保留聯絡意願為真、CRM 案號及原單連結、退款終態與原期限。   | 舊報告 16844545003 缺點擊樣本，核對時拒絕。離線事件、資料列與圖檔使用替身。PNG 各一份且非空、位元不同，仍須核對原圖內容。 |
+| `pax-bureau-coverage_each-finding-real-evidence-and-applicability` | 保留原五組、UC01–16、七產品及 59 情境。UC12 重連可切回準備中，旅遊包價、零額佔位、空帳本分列，五角色仍未對單。                                                                                               | 待新 SHA 的必要 CI、同單實跑、獨審、合併與逐案重核。                                                                      |
+| `pax-bureau-coverage_same-release-hosted-journeys`                 | 未部署，未認列。依[共享驗收入口](#可執行的-shared-hosted-入口)核對同版 API、Ops、Passenger 的版本與流量、九個身分及本節原件。                                                                                | 仍需同單、追加、60 秒接單、拒派恢復、報價過期五份原旅程，另核 shared_bureau 及機關同單。                                  |
+
+`e3886b71556b1be7fa3e9820ef09711884213563` 的三檔取證及正式組件測試 45 過。五組 Vitest 回歸 60 檔共 595 項，首次 586 過、2 敗、7 略過（exit 1）。`forwarder-owned-injection.test.ts` 的 direct 和 app 子程序分別在 60320、60453 ms 失敗，原上限 60 秒。單獨重跑該檔三案皆過（exit 0），未改時限。依檔案及案例名稱含重複次數核對，合併計 588 過、7 個 hosted PostgreSQL 案例略過。Python 共享檢查器 8 過，根目錄、乘客 Web、取證與組件型別檢查、ESLint 及 i18n 皆過。Prettier 核對同單測試的兩個修改區段，原司機啟用連結的整檔換行差異保留。命令、退出碼、反例與限制見 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-bind-20261215T1151Z/acceptance-delta.md`，原函式測試見 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-submit-20261215T1104Z/acceptance-delta.md`。
+
+### 2026-12-15 UC11 重複請求及首次確認的退修
+
+Codex 於 12:20:34 UTC 退回 [#4031](https://github.com/ajoe734/drts-fleet-platform/pull/4031) 的 `2a9498ae0a6a69273d86869f5d4e4e114b8d710a`。前輪已補點擊取樣，本輪修正兩項取證判斷。下表以相同 B 段傳輸替身比較該版與 `011c50c79700956fcc8a8cea23109be3fb39d531`，未推定實際訂單有重送或付款錯誤。
+
+| 觸發情境或驗收項                                                   | 依據與實測結果                                                                                                                                                                                                                    | 限制與待驗項                                                                    |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 正式請求之前或之後另送帶查詢的 POST                                | 乘客 BFF 的 `buildTargetUrl` 保留查詢，兩次均進入 `PassengerBookingController.rateRide` 的同一路徑。舊版兩種順序都只計一次並通過。`observeRatingPost` 改按路徑計兩次並拒絕。單獨帶查詢、借用其他回應、同網址重送和混單也拒絕。    | 待核同單實際 POST 與自身回應。                                                  |
+| 一星早於 201，或 201 早於畫面                                      | `persistPassengerRating` 提交後，`rateRide` 仍須等待 `afterCommit`，`RatingCard` 收到回應後才更新。舊版兩例均只取到空確認而誤拒。B 段改用 `ratingReadback` 與 `firstConfirmation`，兩例皆通過。確認標記先於回應、分數較晚也通過。 | 始終缺標記時失敗。仍需瀏覽器核對可見性及兩張原圖。                              |
+| 首次確認失敗，後來恢復                                             | 舊版讀到恢復後的「付款完成」而放行。新版保存「扣款失敗」並拒絕。正式元件另驗到點擊時完成、確認時失敗、再讀時恢復。保留同付款 ID、金額、次數、一星、聯絡意願及 CRM 的原斷言。                                                      | jsdom、傳輸、圖片與資料替身僅用於離線回歸。                                     |
+| `pax-bureau-coverage_each-finding-real-evidence-and-applicability` | 原五組、UC01–16、七產品、59 情境、UC12、旅遊與五角色限制均保留。                                                                                                                                                                  | 待新候選完整 CI、hosted PG、瀏覽器、Codex 獨審、合併及逐案核實。                |
+| `pax-bureau-coverage_same-release-hosted-journeys`                 | 未部署，未認列。沿用[共享驗收入口](#可執行的-shared-hosted-入口)。                                                                                                                                                                | 同版三服務、九身分、五份原旅程、shared_bureau 及機關同單，須另核本節 B 單原件。 |
+
+原 B 段 23 個離線情境逐項比對，三檔 Vitest 原 45 項與新增 12 項全過，Python 共享檢查 8 過，取證及元件型別、ESLint 皆過。命令、版本、退出碼、舊版失敗及新版本核對見 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-4031-20261215T1239Z/acceptance-delta.md`。舊候選的 49538112301 和 49538112218 本輪查詢時均為 pending，未採計。
