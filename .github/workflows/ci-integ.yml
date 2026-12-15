@@ -2702,6 +2702,8 @@ jobs:
     if: ${{ !cancelled() }}
     steps:
       - name: Aggregate E2E gates
+        env:
+          E2E_REQUIRED: ${{ needs.changes.outputs.e2e }}
         run: |
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
             echo "E2E skipped for an owner checkpoint draft."
@@ -2711,13 +2713,21 @@ jobs:
           for result in '${{ needs.cross-surface-e2e.result }}' '${{ needs.ui-route-e2e.result }}' '${{ needs.ui-shared-order-e2e.result }}' '${{ needs.ui-airport-shared-order-e2e.result }}' '${{ needs.ui-bureau-acceptance-e2e.result }}'; do
             case "$result" in
               success) ;;
-              skipped) echo "E2E skipped: no changed path can exercise it." ;;
+              skipped)
+                # A skip is a pass only when the classifier said so. Any other
+                # skip means a required suite never ran.
+                [ "$E2E_REQUIRED" = "false" ] || { echo "Required E2E gate was skipped"; exit 1; }
+                echo "E2E skipped: no changed path can exercise it." ;;
               *) echo "Required E2E gate failed: $result"; exit 1 ;;
             esac
           done
 
   # Aggregate job for branch-protection "required check" simplicity.
   ci-integ:
+    # A draft run passes without running the suite, so it must not report under
+    # the required name. When the PR is marked ready on the same commit, that
+    # old pass would satisfy branch protection until the real run's job exists.
+    name: ${{ github.event.pull_request.draft && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -2736,7 +2746,7 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Stays `always()`. ci-integ is a required check on main, and GitHub
+    # Stays `always()`. ci-integ is a required check on dev, and GitHub
     # reports a skipped job as a passing check, so `!cancelled()` here would
     # let a cancelled run satisfy the requirement without any test running.
     # In a cancelled run this job fails, because `e2e` is not "success".

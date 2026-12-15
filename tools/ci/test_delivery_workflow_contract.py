@@ -137,6 +137,16 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 result = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, failed is None, result.stdout + result.stderr)
 
+    def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
+        # A draft's ci-integ exits 0 without running the suite.
+        name = scalar(job_block(INTEG, "ci-integ"), "name", 4)
+        for draft, expected in ((True, "ci-integ (draft checkpoint)"),
+                                (False, "ci-integ"),
+                                (None, "ci-integ")):  # push and dispatch have no PR
+            with self.subTest(draft=draft):
+                self.assertEqual(
+                    expression(name, {"github.event.pull_request.draft": draft}), expected)
+
     def test_required_names_and_environment_distinct_suites_remain(self) -> None:
         for job, name in (("commit-trailers", "Commit trailers"),
                           ("runtime-mirror-guard", "Runtime mirror guard"),
