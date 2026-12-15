@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
+import { expect, it } from "vitest";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import plan from "../../fixtures/voice-customer-service/stratified-corpus-plan.json";
-import { expect, it } from "vitest";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import {
   reconcileLangGeoEvidence,
@@ -886,4 +886,57 @@ it("keeps independent location and readback measurements when native output scor
     critical_readback: true,
   });
   expect(item.gaps).toContain("missing:output");
+});
+
+it("keeps case-specific obligations separate from measured scores and template sources", () => {
+  const { cases } = reconcileLangGeoEvidence();
+  const item = (id: string) => cases.find((r) => r.caseId === id)!;
+  expect(item(m6)).toMatchObject({
+    fixtureSource: "synthetic",
+    source: "missing",
+    reviewRole: null,
+    requiredEvaluator: "required_native_taiwanese_output_raters",
+    applicable: {
+      output: true,
+      critical_readback: true,
+      pickup_qualification: false,
+    },
+    measurements: {},
+  });
+  expect(item(m6).criticalEvidenceKeys).toContain("actual_output_audio_ref");
+  expect(item("VA-M04").applicable).toMatchObject({
+    critical_readback: true,
+    location: false,
+  });
+  expect(item("VA-G04").applicable).toMatchObject({
+    location: true,
+    pickup_qualification: true,
+  });
+  expect(item("VA-G09").applicable).toMatchObject({
+    critical_readback: true,
+    pickup_qualification: true,
+  });
+  for (const id of ["VA-G08", "VA-G11"])
+    expect(item(id).applicable).toEqual({
+      understanding: false,
+      output: false,
+      critical_readback: false,
+      location: true,
+      pickup_qualification: false,
+    });
+});
+
+it("does not score audio lacking a current consent receipt, including a human replay", () => {
+  const { frozen, report } = control();
+  frozen.isConsentCurrent = () => false;
+  const result = report();
+  expect(result.cases.filter((r) => r.passed).map((r) => r.caseId)).toEqual([
+    "VA-G11",
+  ]);
+  expect(result.cases.find((r) => r.caseId === "VA-G08")?.gaps).toContain(
+    "provenance",
+  );
+  expect(
+    result.metrics.find((m) => m.metric === "understanding")?.missing,
+  ).toBe(17);
 });

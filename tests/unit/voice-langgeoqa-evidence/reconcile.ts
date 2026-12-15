@@ -54,8 +54,11 @@ function obligations(spec: Spec) {
   return {
     caseId: spec.case_id,
     language: spec.stratification.language_stratum,
+    fixtureSource: spec.data_provenance.synthetic_or_human,
     requiredEvaluator: spec.required_environment.human_evaluator,
     requiredLevels: [...spec.required_evidence_levels],
+    criticalEvidenceKeys: [...spec.critical_evidence_keys],
+    applicable: applicability(spec),
   };
 }
 
@@ -124,7 +127,7 @@ const humanLevel = "D3_human_audio_stratified";
 const pstnLevel = "D3_live_telephony_pstn";
 const protocol = plan.human_annotation_and_adjudication_protocol;
 
-// Case-level diagnostics, not sample rates or a capability grant. Output
+// Case-level diagnostics for the 19 assignments. Output
 // includes appropriate fallback (M07). Only M06 tests native output quality.
 // A confirmation/correction or explicit critical-field check needs readback.
 // Include negative pickup decisions alongside successful booking scenarios.
@@ -132,7 +135,11 @@ function applicability(spec: Spec): Record<Metric, boolean> {
   const { expected_tools: tools, expected_proposal_effects: effects } =
     spec.reproducible_inputs;
   const tasks = spec.stratification.task_types;
-  const speech = spec.required_evidence_levels.includes(pstnLevel);
+  const speech = spec.reproducible_inputs.turns_or_steps.some(
+    (step) =>
+      step.modality === "audio_speech" ||
+      step.modality === "stratified_human_audio_batch",
+  );
   return {
     understanding: speech,
     output: speech,
@@ -151,8 +158,8 @@ function applicability(spec: Spec): Record<Metric, boolean> {
 
 // A projection supplied by the authorized evidence reader, never fields
 // added to ledger records. Return undefined for any unverifiable reference.
-// Measurements are explicit adjudicated findings, not inferred from text,
-// the existence of an artifact, a case verdict, or the synthetic seed plan.
+// Only explicit adjudicated findings can supply measurements. A case verdict
+// and the synthetic seed plan cannot supply a dimension score.
 export interface ArtifactReceipt {
   candidate_sha: string;
   case_id: string;
@@ -229,7 +236,7 @@ function matchesFreeze(
 }
 
 function receiptsFor(
-  spec: Spec,
+  caseId: string,
   record: EvidenceRecord,
   frozen: FrozenCandidate,
   gaps: string[],
@@ -243,12 +250,12 @@ function receiptsFor(
     pii_redacted,
     sha256,
   } of record.artifacts) {
-    const receipt = frozen.resolveArtifact(spec.case_id, kind, ref);
+    const receipt = frozen.resolveArtifact(caseId, kind, ref);
     if (
       !nonblank(ref) ||
       seen.has(ref) ||
       !receipt ||
-      receipt.case_id !== spec.case_id ||
+      receipt.case_id !== caseId ||
       receipt.kind !== kind ||
       receipt.candidate_sha !== frozen.sha ||
       receipt.sha256 !== sha256 ||
@@ -313,13 +320,13 @@ function checkCohort(sheet: ArtifactReceipt | undefined, gaps: string[]) {
 }
 
 function checkRatings(
-  spec: Spec,
+  expected: ReturnType<typeof obligations>,
   sheet: ArtifactReceipt | undefined,
   audio: Set<string>,
   inputHash: string | null | undefined,
   gaps: string[],
 ) {
-  const evaluator = spec.required_environment.human_evaluator;
+  const evaluator = expected.requiredEvaluator;
   const native = evaluator === "required_native_taiwanese_output_raters";
   if (
     !sheet?.audio_sha256 ||
@@ -345,8 +352,7 @@ function checkRatings(
     )
   )
     gaps.push("dual_raters");
-  if (spec.stratification.language_stratum === "multi_stratum_cohort")
-    checkCohort(sheet, gaps);
+  if (expected.language === "multi_stratum_cohort") checkCohort(sheet, gaps);
 }
 
 function hasOutputScores(sheet: ArtifactReceipt | undefined) {
@@ -366,13 +372,13 @@ function hasOutputScores(sheet: ArtifactReceipt | undefined) {
 }
 
 function checkExecution(
-  spec: Spec,
+  expected: ReturnType<typeof obligations>,
   row: EvidenceRecord,
   frozen: FrozenCandidate,
   gaps: string[],
 ) {
   const { scope, observed_effects: effects, reviewer } = row;
-  const { requiredLevels, language, requiredEvaluator } = obligations(spec);
+  const { requiredLevels, language, requiredEvaluator, applicable } = expected;
   const pstn = requiredLevels.includes(pstnLevel);
   const human = requiredLevels.includes(humanLevel);
   const db = requiredLevels.includes("D1_real_db");
@@ -414,7 +420,7 @@ function checkExecution(
   )
     gaps.push("observed_effects");
 
-  const receipts = receiptsFor(spec, row, frozen, gaps);
+  const receipts = receiptsFor(expected.caseId, row, frozen, gaps);
   const one = (kind: string) => {
     const matches = receipts.filter((receipt) => receipt.kind === kind);
     if (matches.length === 1) return matches[0];
@@ -447,7 +453,7 @@ function checkExecution(
       (!input.audio_sha256 ||
         !audio.has(input.audio_sha256) ||
         frozen.isConsentCurrent?.(
-          spec.case_id,
+          expected.caseId,
           input.audio_sha256,
           input.consent_and_license_status,
         ) !== true)) ||
@@ -456,7 +462,7 @@ function checkExecution(
         input.annotation_status !== "adjudicated_dual_rater"))
   )
     gaps.push("provenance");
-  if (human) checkRatings(spec, sheet, audio, input?.audio_sha256, gaps);
+  if (human) checkRatings(expected, sheet, audio, input?.audio_sha256, gaps);
 
   const keys = new Set(receipts.flatMap((r) => r.critical_evidence_keys ?? []));
   for (const level of requiredLevels)
@@ -465,34 +471,33 @@ function checkExecution(
       !proof[level]?.evidence_levels?.includes(level)
     )
       gaps.push(`level:${level}`);
-  for (const key of spec.critical_evidence_keys)
+  for (const key of expected.criticalEvidenceKeys)
     if (!keys.has(key)) gaps.push(`critical:${key}`);
 
   const measurements: Partial<Record<Metric, boolean>> = {};
-  if (!gaps.length) {
-    // Only the corresponding verified projection can establish each result.
-    // A missing dimension does not erase measurements of its siblings.
-    const applicable = applicability(spec);
-    const speech = human ? sheet : media;
-    const evidence = {
-      understanding: speech,
-      output: speech,
-      critical_readback: media,
-      location: trace,
-      pickup_qualification: trace,
-    };
-    for (const metric of metrics) {
-      const value = evidence[metric]?.measurements?.[metric];
-      if (applicable[metric] && typeof value === "boolean")
-        measurements[metric] = value;
-    }
-    if (requiredEvaluator === "required_native_taiwanese_output_raters") {
-      if (!hasOutputScores(sheet)) {
-        gaps.push("output_rubric");
-        delete measurements.output;
-      } else if (sheet?.raters?.some((r) => r.critical_distortion)) {
-        measurements.output = false;
-      }
+  if (gaps.length) return { source, measurements };
+
+  // Only the corresponding verified projection can establish each result.
+  // A missing dimension does not erase measurements of its siblings.
+  const speech = human ? sheet : media;
+  const evidence = {
+    understanding: speech,
+    output: speech,
+    critical_readback: media,
+    location: trace,
+    pickup_qualification: trace,
+  };
+  for (const metric of metrics) {
+    const value = evidence[metric]?.measurements?.[metric];
+    if (applicable[metric] && typeof value === "boolean")
+      measurements[metric] = value;
+  }
+  if (requiredEvaluator === "required_native_taiwanese_output_raters") {
+    if (!hasOutputScores(sheet)) {
+      gaps.push("output_rubric");
+      delete measurements.output;
+    } else if (sheet?.raters?.some((r) => r.critical_distortion)) {
+      measurements.output = false;
     }
   }
   return { source, measurements };
@@ -511,10 +516,13 @@ function checkCase(
   frozen: FrozenCandidate | null,
 ) {
   const row = rows.length === 1 ? rows[0] : undefined;
+  const expected = obligations(spec);
   const gaps: string[] = [];
   let source: Source = "missing";
   let measurements: Partial<Record<Metric, boolean>> = {};
   let blocker: string | null = null;
+  let reviewRole: string | null = null;
+  let evidenceClass: string | null = null;
   if (!row) {
     gaps.push(rows.length ? "duplicate_record" : "missing_record");
   } else if (!validate(row)) {
@@ -533,22 +541,23 @@ function checkCase(
       !gaps.length &&
       (row.status === "passed" || row.status === "failed")
     )
-      ({ source, measurements } = checkExecution(spec, row, frozen, gaps));
+      ({ source, measurements } = checkExecution(expected, row, frozen, gaps));
     if (row.status !== "passed") gaps.push(`status:${row.status}`);
     if (row.status === "passed" && row.full_service_still_unverified)
       gaps.push("still_unverified");
     if (row.observed_effects?.discrepancies.length) gaps.push("discrepancies");
     blocker = row.blocker?.reason ?? null;
+    reviewRole = row.reviewer?.review_role ?? null;
+    evidenceClass = row.evidence_class;
   }
-  const applicable = applicability(spec);
   for (const metric of metrics) {
-    if (!applicable[metric]) continue;
+    if (!expected.applicable[metric]) continue;
     if (measurements[metric] === undefined) gaps.push(`missing:${metric}`);
     else if (!measurements[metric]) gaps.push(`failed:${metric}`);
   }
   const levels = Array.isArray(row?.evidence_levels) ? row.evidence_levels : [];
   return {
-    ...obligations(spec),
+    ...expected,
     missingLevels: spec.required_evidence_levels.filter(
       (level) => !levels.includes(level) || gaps.includes(`level:${level}`),
     ),
@@ -556,7 +565,8 @@ function checkCase(
     status: nonblank(row?.status) ? row.status : null,
     blocker,
     source,
-    applicable,
+    reviewRole,
+    evidenceClass,
     measurements,
     gaps,
     passed: gaps.length === 0,
