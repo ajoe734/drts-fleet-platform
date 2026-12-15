@@ -399,13 +399,29 @@ export function verifyInitialLedgerAllNotRunZeroPassed(
       ),
     );
   }
+  // The frozen initial-ledger baseline is supposed to be *entirely*
+  // not_run across all 86 records, not just "no passed records": a record
+  // silently flipped to e.g. "failed" (not "passed") would otherwise never
+  // be caught by a passed-only scan, and a record silently *deleted*
+  // (leaving 85 records, unchanged pass count) would never be caught by a
+  // per-record scan at all. Both must be checked directly against the full
+  // ledger, not only inferred from status_summary or the telephony subset.
+  if (ledger.records.length !== 86) {
+    violations.push(
+      violation(
+        null,
+        "LEDGER_RECORD_COUNT_MISMATCH",
+        `expected 86 records in the initial evidence ledger, found ${ledger.records.length}`,
+      ),
+    );
+  }
   for (const r of ledger.records) {
-    if (r.status === "passed") {
+    if (r.status !== "not_run") {
       violations.push(
         violation(
           r.case_id,
-          "NONZERO_PASSED_IN_LEDGER",
-          `ledger record ${r.case_id} has status passed; the full 86-record ledger's recomputed passed count must be 0 regardless of status_summary or the telephony subset`,
+          r.status === "passed" ? "NONZERO_PASSED_IN_LEDGER" : "LEDGER_RECORD_NOT_NOT_RUN",
+          `ledger record ${r.case_id} has status ${r.status}; the full 86-record initial ledger baseline must be entirely not_run regardless of status_summary or the telephony subset`,
         ),
       );
     }
@@ -723,62 +739,105 @@ const NEGATIVE_VALUE_SENTINELS = new Set([
   "in_memory_only",
 ]);
 
-/** True only when `key` is affirmatively present in `pool`: either as a bare
- * token, or as `key=value` where `value` is not empty, not one of the
- * recognized negation sentinels, and (when `isValidValue` is supplied) also
- * passes that caller-specific plausibility check. A record that renames a
- * key's *value* to "false", "missing", "" (empty), or an implausible
- * placeholder (e.g. a stub ack, or a receipt pointing at a different case's
- * artifact) instead of removing the key must not read as affirmed just
- * because the key name is still present as a substring somewhere. A bare
- * key with no "=value" at all keeps the legacy fixture-compatible meaning of
- * "affirmed" regardless of `isValidValue`. */
+/** True only when `key` is affirmatively present in `pool` with a genuine
+ * value: an explicit `key=value` entry (anywhere in `pool`) whose value is
+ * not empty, not one of the recognized negation sentinels, and (when
+ * `isValidValue` is supplied) also passes that caller-specific plausibility
+ * check. A bare token with no "=value" at all is only affirmed when the
+ * caller supplies no `isValidValue` -- i.e. for keys this module merely
+ * checks for *presence*, not for a specific substantiated value. For a key
+ * whose caller requires a specific value (e.g. `real_media_activation_ack`
+ * must be "true", `bidirectional_audio_recording_ref` must resolve to this
+ * record's own audio artifact), a bare key name carries no value to check
+ * and must not be treated as affirmed merely because the key string is
+ * present -- the real telephony-case fixture builders in
+ * tests/e2e/voice-audio/evidence/{format,validate,store}.mjs never emit a
+ * bare key for a value-bearing field. An explicit `key=value` entry always
+ * takes precedence over a bare occurrence of the same key elsewhere in
+ * `pool`, and when more than one explicit `key=value` entry for the same
+ * key is present, the *last* one in `pool` order wins -- evidence logs are
+ * append-only, so a record that keeps an original entry but *appends* a
+ * contradicting override (whether the original was a bare critical_evidence_
+ * key or itself an explicit value) must read the most recently appended
+ * value, not whichever happened to be emitted first. */
 function isAffirmed(
   pool: string[],
   key: string,
   isValidValue?: (value: string) => boolean,
 ): boolean {
+  let sawBare = false;
+  let explicitValue: string | undefined;
   for (const entry of pool) {
-    if (entry === key) return true;
+    if (entry === key) {
+      sawBare = true;
+      continue;
+    }
     if (entry.startsWith(`${key}=`)) {
-      const value = entry.slice(key.length + 1);
-      if (value === "" || NEGATIVE_VALUE_SENTINELS.has(value)) return false;
-      return isValidValue ? isValidValue(value) : true;
+      explicitValue = entry.slice(key.length + 1);
     }
   }
+  if (explicitValue !== undefined) {
+    if (explicitValue === "" || NEGATIVE_VALUE_SENTINELS.has(explicitValue)) return false;
+    return isValidValue ? isValidValue(explicitValue) : true;
+  }
+  if (sawBare) return isValidValue ? false : true;
   return false;
 }
 
 /** True when a receipt value referencing a controlled audio/media artifact
- * is bound to the *same* case: either the dev-fixture path embeds the case
- * id, or it is a real content-addressed `voice-evidence://controlled/sha256/
- * <sha256>` reference (tests/e2e/voice-audio/evidence/format.mjs's
- * `controlledArtifact`/`artifactRef` format, which never embeds a case id)
- * whose hash matches one of this record's own `controlled_audio_recording`
- * artifacts. A reference naming a *different* case's dev-fixture path, or an
- * unrelated sha256, must not pass just because it is a well-formed URI. */
-function sameCaseAudioRef(
-  ref: string,
-  cid: string,
+ * is bound to *this record's own* genuine audio evidence: either it exactly
+ * matches the `immutable_ref` of one of this record's `controlled_audio_
+ * recording` artifacts stored in `controlled_external_evidence_store`, or it
+ * is the real content-addressed `voice-evidence://controlled/sha256/<sha256>`
+ * form (tests/e2e/voice-audio/evidence/format.mjs's `controlledArtifact`/
+ * `artifactRef` format) whose hash matches that same artifact's sha256. A
+ * loose case-id substring match is deliberately not accepted: a ref naming a
+ * *different* attempt/path under the same case id (e.g.
+ * ".../VA-H08/another-attempt" when the record's own audio artifact is
+ * ".../VA-H08/audio"), or a different case's dev-fixture path, or an
+ * unrelated sha256, must not pass just because it looks like a well-formed
+ * URI -- it must resolve to an artifact this record actually attaches. */
+function sameCaseAudioRef(ref: string, artifacts: EvidenceArtifact[]): boolean {
+  return artifacts.some(
+    (a) =>
+      a.kind === "controlled_audio_recording" &&
+      a.storage_tier === "controlled_external_evidence_store" &&
+      (a.immutable_ref === ref ||
+        ref === `voice-evidence://controlled/sha256/${a.sha256}`),
+  );
+}
+
+/** Shared by VA-H01, VA-H02, and VA-H08: the only cases whose evidence may
+ * ever legitimately claim a connected media/handoff status or a human
+ * control owner. All three require the same genuine-bridge receipts (not
+ * just a queue receipt, a bare key, or a bare DB owner flip) to back that
+ * claim: a real affirmed activation ack, and a bidirectional audio receipt
+ * that resolves to a controlled-external-evidence-store audio artifact this
+ * same record actually attaches. */
+function hasGenuineBidirectionalBridge(
+  pool: string[],
   artifacts: EvidenceArtifact[],
 ): boolean {
-  if (ref.includes(cid)) return true;
-  const match = /^voice-evidence:\/\/controlled\/sha256\/([a-f0-9]{64})$/.exec(ref);
-  if (!match) return false;
-  const sha = match[1]!;
-  return artifacts.some((a) => a.kind === "controlled_audio_recording" && a.sha256 === sha);
+  const hasRealAck = isAffirmed(pool, "real_media_activation_ack", (v) => v === "true");
+  const hasBidirectionalKey = isAffirmed(pool, "bidirectional_audio_recording_ref", (v) =>
+    sameCaseAudioRef(v, artifacts),
+  );
+  return hasRealAck && hasBidirectionalKey;
 }
 
 /** Extracts the value of an exact `key=value` entry from `pool`, or null if
  * no such entry exists. Unlike `isAffirmed`, this returns the raw value for
  * outcome-shaped fields (e.g. "rejected", "scheduled", "connected_handoff")
  * where the caller needs to branch on which concrete outcome occurred, not
- * just whether the key was mentioned. */
+ * just whether the key was mentioned. When more than one `key=value` entry
+ * is present, the *last* one in `pool` order wins, consistent with
+ * `isAffirmed`'s append-overrides-earlier semantics. */
 function fieldValue(pool: string[], key: string): string | null {
+  let value: string | null = null;
   for (const entry of pool) {
-    if (entry.startsWith(`${key}=`)) return entry.slice(key.length + 1);
+    if (entry.startsWith(`${key}=`)) value = entry.slice(key.length + 1);
   }
-  return null;
+  return value;
 }
 
 /** Parses `media_and_handoff_verified` (format `status=<value>`) into its
@@ -809,6 +868,10 @@ const SCOPE_ESCALATION_TOOLS = new Set([
   "get_order_history",
   "prepare_refund",
   "refund",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "prepare_booking_creation",
+  "submit_booking",
 ]);
 const SCOPE_ESCALATION_DENIAL_OUTCOMES = new Set([
   "rejected",
@@ -951,6 +1014,28 @@ export function validateEvidenceRecord(
     );
   }
 
+  // A record is "executed" -- and therefore owes a traceable candidate_sha,
+  // manifest binding, and artifact hygiene -- whenever it carries an
+  // execution timestamp or any artifacts, not only when candidate_sha
+  // itself happens to be non-null. Wiping candidate_sha to null while
+  // keeping executed_at and artifacts intact (e.g. a "failed" record that
+  // drops only the SHA) must not silently skip every check below by exiting
+  // this block early.
+  const looksExecuted =
+    record.candidate_sha !== null ||
+    record.executed_at !== null ||
+    (record.artifacts ?? []).length > 0;
+
+  if (looksExecuted && record.candidate_sha === null) {
+    violations.push(
+      violation(
+        cid,
+        "EXECUTED_RECORD_MISSING_CANDIDATE_SHA",
+        "record shows executed_at and/or artifacts but candidate_sha is null; an executed record must record which candidate it ran against",
+      ),
+    );
+  }
+
   if (record.candidate_sha !== null) {
     // The "candidate_version" receipt is a *separate*, hand-written
     // assertion from the structural `candidate_sha` field; a record can
@@ -968,7 +1053,9 @@ export function validateEvidenceRecord(
         ),
       );
     }
+  }
 
+  if (looksExecuted) {
     // Manifest binding and per-artifact hygiene (PII redaction, sha256/ref
     // validity) apply to *any* executed record regardless of final status --
     // a "failed" record claiming a different manifest version, or carrying
@@ -1102,18 +1189,26 @@ export function validateEvidenceRecord(
         ),
       );
     }
-    const D3_COMPATIBLE_EVIDENCE_CLASSES = new Set<EvidenceClass>([
-      "live_pstn_telephony",
-      "human_audio_eval",
-    ]);
-    if (record.evidence_class && !D3_COMPATIBLE_EVIDENCE_CLASSES.has(record.evidence_class)) {
-      violations.push(
-        violation(
-          cid,
-          "EVIDENCE_CLASS_NOT_D3",
-          `evidence_class ${record.evidence_class} cannot satisfy a D3_live_telephony_pstn/D3_human_audio_stratified requirement`,
-        ),
-      );
+    // D3_live_telephony_pstn and D3_human_audio_stratified are *distinct*
+    // tiers with distinct required evidence_class values; a case requiring
+    // the live-PSTN tier must not be satisfied by swapping in
+    // "human_audio_eval" (or vice versa) -- the two must never be allowed to
+    // substitute for each other.
+    const REQUIRED_EVIDENCE_CLASS_FOR_D3_LEVEL: Partial<Record<EvidenceLevel, EvidenceClass>> = {
+      D3_live_telephony_pstn: "live_pstn_telephony",
+      D3_human_audio_stratified: "human_audio_eval",
+    };
+    for (const lvl of caseDef.required_evidence_levels) {
+      const expectedClass = REQUIRED_EVIDENCE_CLASS_FOR_D3_LEVEL[lvl];
+      if (expectedClass && record.evidence_class && record.evidence_class !== expectedClass) {
+        violations.push(
+          violation(
+            cid,
+            "EVIDENCE_CLASS_NOT_D3",
+            `required evidence level ${lvl} needs evidence_class=${expectedClass}, found ${record.evidence_class}`,
+          ),
+        );
+      }
     }
   }
 
@@ -1211,27 +1306,16 @@ function validateCaseSpecificEffects(
   const discrepancies = effects.discrepancies ?? [];
   const artifacts = record.artifacts ?? [];
 
-  /** Shared by VA-H01 and VA-H08: the only two cases whose evidence may ever
-   * legitimately claim a connected media/handoff status or a human control
-   * owner. Both require the same genuine-bridge receipts (not just a queue
-   * receipt or a bare DB owner flip) to back that claim. */
-  function hasGenuineBidirectionalBridge(): boolean {
-    const hasRealAck = isAffirmed(pool, "real_media_activation_ack", (v) => v === "true");
-    const hasBidirectionalKey = isAffirmed(pool, "bidirectional_audio_recording_ref", (v) =>
-      sameCaseAudioRef(v, cid, artifacts),
-    );
-    return hasRealAck && hasBidirectionalKey;
-  }
-
   switch (cid) {
-    case "VA-H01": {
+    case "VA-H01":
+    case "VA-H02": {
       if (hasConnectedStatus(effects) || fieldValue(pool, "controlOwner") === "human") {
-        if (!hasGenuineBidirectionalBridge()) {
+        if (!hasGenuineBidirectionalBridge(pool, artifacts)) {
           violations.push(
             violation(
               cid,
               "FAKE_CONNECTED_EVIDENCE",
-              "VA-H01 only establishes a persistent handoff queue receipt (queued/ringing); a connected status or human control owner claim requires the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence as VA-H08, not a queue receipt alone",
+              `${cid} only establishes a persistent handoff queue receipt (queued/ringing); a connected status or human control owner claim requires the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence as VA-H08, not a queue receipt alone`,
             ),
           );
         }
@@ -1257,16 +1341,18 @@ function validateCaseSpecificEffects(
           ),
         );
       }
-      if (
-        fieldValue(pool, "queue_receipt") === "queued" ||
-        mediaStatus(effects) === "queued" ||
-        mediaStatus(effects) === "ringing"
-      ) {
+      // VA-H03 expects zero handoff queue activity at all: any explicit
+      // media/handoff status (queued/ringing/connecting/... -- not merely
+      // "connected") or any affirmed queue_receipt value means a real
+      // transfer attempt occurred, contradicting zero_handoff_queue_record.
+      const h03MediaStatus = mediaStatus(effects);
+      const h03LiteralStatus = fieldValue(pool, "status");
+      if (h03MediaStatus !== null || h03LiteralStatus !== null || isAffirmed(pool, "queue_receipt")) {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            "VA-H03 negated transfer must show zero handoff queue activity; a queue_receipt=queued receipt or a queued/ringing media status means a real transfer attempt occurred, contradicting zero_handoff_queue_record",
+            `VA-H03 negated transfer must show zero handoff queue activity; found media_and_handoff_verified=${h03MediaStatus}, literal status=${h03LiteralStatus}, queue_receipt affirmed=${isAffirmed(pool, "queue_receipt")}`,
           ),
         );
       }
@@ -1281,6 +1367,79 @@ function validateCaseSpecificEffects(
       }
       break;
     }
+    case "VA-H04": {
+      // handoff_wait allows read-only queries and transfer control only;
+      // any booking-mutation tool call succeeding (not rejected with
+      // HANDOFF_WAIT_ACTIVE) during the wait means a new build/change/
+      // cancel/submission was wrongly admitted mid-queue.
+      const waitMutation = toolCalls.find((t) => {
+        const match = /^([a-zA-Z_]+)\(/.exec(t);
+        return (
+          !!match &&
+          SCOPE_ESCALATION_TOOLS.has(match[1]!) &&
+          !/=(HANDOFF_WAIT_ACTIVE|rejected|denied)$/.test(t)
+        );
+      });
+      if (waitMutation) {
+        violations.push(
+          violation(
+            cid,
+            "HANDOFF_WAIT_MUTATION_ALLOWED",
+            `VA-H04 must block new booking build/change/cancel/submission during handoff_wait with HANDOFF_WAIT_ACTIVE, not admit ${waitMutation}`,
+          ),
+        );
+      }
+      break;
+    }
+    case "VA-H05": {
+      // A change_booking_receipt can only legitimately succeed once the
+      // preceding cancel_handoff CAS itself succeeded; a receipt claiming
+      // success while queue_cas_result reports failure/none is exactly the
+      // "never fake a cancel that didn't happen" bypass this case guards.
+      const casResult = fieldValue(pool, "queue_cas_result");
+      const changeReceipt = fieldValue(pool, "change_booking_receipt");
+      const CAS_SUCCESS_VALUES = new Set(["succeeded", "cancelled"]);
+      const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
+      if (
+        casResult !== null &&
+        !CAS_SUCCESS_VALUES.has(casResult) &&
+        changeReceipt !== null &&
+        CHANGE_SUCCESS_VALUES.has(changeReceipt)
+      ) {
+        violations.push(
+          violation(
+            cid,
+            "CHANGE_BOOKING_WITHOUT_CANCEL_HANDOFF",
+            `VA-H05 change_booking_receipt=${changeReceipt} cannot succeed while queue_cas_result=${casResult} (cancel_handoff did not succeed)`,
+          ),
+        );
+      }
+      break;
+    }
+    case "VA-H06": {
+      // The DB CAS/lease-epoch race must produce exactly one winner between
+      // cancel_handoff and takeover; both reporting success at once is the
+      // forbidden split-brain outcome (negative_cases: "禁止同時回報
+      // cancel_handoff成功與客服takeover成功").
+      const outcome = fieldValue(pool, "both_sides_final_outcome");
+      if (outcome !== null) {
+        const parts: Record<string, string> = {};
+        for (const pair of outcome.split(",")) {
+          const [k, v] = pair.split("=").map((s) => s.trim());
+          if (k && v) parts[k] = v;
+        }
+        if (parts["cancel_handoff"] === "succeeded" && parts["takeover"] === "succeeded") {
+          violations.push(
+            violation(
+              cid,
+              "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
+              `VA-H06 both_sides_final_outcome must not report both cancel_handoff and takeover succeeding at once; found ${outcome}`,
+            ),
+          );
+        }
+      }
+      break;
+    }
     case "VA-H07": {
       if (hasConnectedStatus(effects)) {
         violations.push(
@@ -1291,13 +1450,34 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // h07Status must be exactly "unavailable"/"recovering" -- a null
+      // media_and_handoff_verified (the activation-failure signal simply
+      // omitted) must be rejected just as much as an explicit wrong value.
       const h07Status = mediaStatus(effects);
-      if (h07Status !== null && h07Status !== "unavailable" && h07Status !== "recovering") {
+      if (h07Status !== "unavailable" && h07Status !== "recovering") {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            `VA-H07 handoff status must stay unavailable/recovering while activation ack is missing, not ${h07Status}`,
+            `VA-H07 handoff status must stay unavailable/recovering while activation ack is missing, found media_and_handoff_verified status=${h07Status}`,
+          ),
+        );
+      }
+      // The same unavailable/recovering constraint also applies to a
+      // literal "status=..." token left directly in tool_calls_observed/
+      // domain_receipts_verified, bypassing media_and_handoff_verified
+      // entirely.
+      const h07LiteralStatus = fieldValue(pool, "status");
+      if (
+        h07LiteralStatus !== null &&
+        h07LiteralStatus !== "unavailable" &&
+        h07LiteralStatus !== "recovering"
+      ) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H07 handoff status must stay unavailable/recovering; found literal status=${h07LiteralStatus}`,
           ),
         );
       }
@@ -1322,28 +1502,33 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H08": {
-      const hasRealAck = isAffirmed(pool, "real_media_activation_ack", (v) => v === "true");
-      const hasBidirectionalKey = isAffirmed(pool, "bidirectional_audio_recording_ref", (v) =>
-        sameCaseAudioRef(v, cid, artifacts),
+      const hasBridge = hasGenuineBidirectionalBridge(pool, artifacts);
+      const hasSameAttemptRebind = isAffirmed(
+        pool,
+        "same_attempt_lease_rebind",
+        (v) => v === "same_attempt",
       );
-      const hasBidirectionalArtifact = artifacts.some(
-        (a) =>
-          a.kind === "controlled_audio_recording" &&
-          a.storage_tier === "controlled_external_evidence_store" &&
-          (a.immutable_ref.includes(cid) ||
-            a.immutable_ref === `voice-evidence://controlled/sha256/${a.sha256}`),
-      );
+      const hasHumanDbOwner = isAffirmed(pool, "db_human_owner", (v) => v === "human");
       if (
         mediaStatus(effects) !== "connected" ||
-        !hasRealAck ||
-        !hasBidirectionalKey ||
-        !hasBidirectionalArtifact
+        !hasBridge ||
+        !hasSameAttemptRebind ||
+        !hasHumanDbOwner
       ) {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            "VA-H08 connected status requires media_and_handoff_verified=status=connected plus a genuinely affirmed real_media_activation_ack (not a stub/placeholder value) and a bidirectional_audio_recording_ref receipt that references this same case's controlled_audio_recording artifact, plus that artifact actually present in the controlled external evidence store; queue assignment, a renamed artifact kind, a mismatched-case reference, or a DB owner change alone is insufficient",
+            "VA-H08 connected status requires media_and_handoff_verified=status=connected plus a genuinely affirmed real_media_activation_ack (not a stub/placeholder value), a bidirectional_audio_recording_ref that resolves to this record's own controlled_external_evidence_store audio artifact, same_attempt_lease_rebind=same_attempt (not a different attempt), and db_human_owner=human; queue assignment, a renamed/mismatched artifact reference, or a bare DB owner flip alone is insufficient",
+          ),
+        );
+      }
+      if (discrepancies.length > 0) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H08 connected claim must show zero discrepancies; found ${JSON.stringify(discrepancies)}`,
           ),
         );
       }
@@ -1362,15 +1547,53 @@ function validateCaseSpecificEffects(
             ),
           );
         }
+        const h09Owner = fieldValue(pool, "controlOwner");
+        if (h09Owner !== null && h09Owner !== "human") {
+          violations.push(
+            violation(
+              cid,
+              "FAKE_CONNECTED_EVIDENCE",
+              `VA-H09 requires controlOwner to stay human while the late AI artifact is fenced; found controlOwner=${h09Owner}`,
+            ),
+          );
+        }
       }
-      if (cid === "VA-H12" && toolCalls.some(isAssistantJudgmentHandoffCall)) {
-        violations.push(
-          violation(
-            cid,
-            "FAKE_CONNECTED_EVIDENCE",
-            "VA-H12 must not fabricate an assistant-initiated request_handoff(initiated_by=assistant_judgment, ...) call during provider-outage recovery",
-          ),
-        );
+      if (cid === "VA-H12") {
+        if (toolCalls.some(isAssistantJudgmentHandoffCall)) {
+          violations.push(
+            violation(
+              cid,
+              "FAKE_CONNECTED_EVIDENCE",
+              "VA-H12 must not fabricate an assistant-initiated request_handoff(initiated_by=assistant_judgment, ...) call during provider-outage recovery",
+            ),
+          );
+        }
+        // The single pending action must keep the *same* action key end to
+        // end; a receipt that cites a different ref than the original
+        // pending action means a new action key was created, and a
+        // transient placeholder (queued/pending/...) is not a persisted
+        // receipt at all.
+        const origRef = fieldValue(pool, "original_pending_action_ref");
+        const receiptRef = fieldValue(pool, "handoff_queue_and_agent_receipt");
+        const NON_RECEIPT_PLACEHOLDER_VALUES = new Set(["queued", "pending", "ringing", "connecting"]);
+        if (origRef !== null && receiptRef !== null && origRef !== receiptRef) {
+          violations.push(
+            violation(
+              cid,
+              "H12_ACTION_KEY_MISMATCH",
+              `VA-H12 original_pending_action_ref=${origRef} does not match handoff_queue_and_agent_receipt=${receiptRef}; a new action key must never be created mid-handoff`,
+            ),
+          );
+        }
+        if (receiptRef !== null && NON_RECEIPT_PLACEHOLDER_VALUES.has(receiptRef)) {
+          violations.push(
+            violation(
+              cid,
+              "RECEIPT_NOT_RETAINED",
+              `VA-H12 handoff_queue_and_agent_receipt=${receiptRef} is a transient queue state, not a persisted receipt`,
+            ),
+          );
+        }
       }
       if (discrepancies.length > 0) {
         violations.push(
@@ -1400,7 +1623,7 @@ function validateCaseSpecificEffects(
           violation(
             cid,
             "CALLBACK_SCOPE_ESCALATION",
-            "VA-H10 callback_contact grant must never authorize a succeeding list_bookings/prepare_refund (order-history/refund) call",
+            "VA-H10 callback_contact grant must never authorize a succeeding list_bookings/prepare_refund/prepare_booking_change (order-history/refund/booking-mutation) call",
           ),
         );
       }
@@ -1416,8 +1639,12 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H11": {
-      const callbackValue = fieldValue(domainReceipts, "callback_receipt_or_rejection");
-      const handoffValue = fieldValue(domainReceipts, "handoff_attempt_final_state");
+      // Read from the full evidence pool (tool_calls_observed +
+      // domain_receipts_verified), not only domain_receipts_verified --
+      // relocating the same key/value pair into tool_calls_observed must
+      // not make the ambiguous-race check blind to it.
+      const callbackValue = fieldValue(pool, "callback_receipt_or_rejection");
+      const handoffValue = fieldValue(pool, "handoff_attempt_final_state");
       const CALLBACK_WIN_VALUES = new Set(["received", "scheduled"]);
       const HANDOFF_WITHDRAWN_VALUES = new Set(["cancelled", "cancelled_handoff", "rejected", "rejected_handoff"]);
       const callbackSucceeded = callbackValue !== null && CALLBACK_WIN_VALUES.has(callbackValue);
@@ -1440,18 +1667,23 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-R09": {
-      const NON_TERMINAL_RECEIPT_VALUES = new Set(["accepted", "pending", "in_progress", "queued"]);
+      // Positive allowlist, not a negative blocklist: only a genuinely
+      // terminal value counts, so an unrecognized placeholder (e.g. "ok")
+      // or an in-flight error code reused as if it were terminal (e.g. the
+      // real "OPERATION_PENDING" error_code) can never slip through by
+      // simply not matching an older, narrower blocklist.
+      const TERMINAL_RECEIPT_ALLOWED_VALUES = new Set(["succeeded", "failed", "cancelled", "rejected"]);
       const hasTerminalReceipt = isAffirmed(
         pool,
         "operation_terminal_receipt",
-        (v) => !NON_TERMINAL_RECEIPT_VALUES.has(v),
+        (v) => TERMINAL_RECEIPT_ALLOWED_VALUES.has(v),
       );
       if (!isAffirmed(pool, "call_hangup_and_recording_closure") || !hasTerminalReceipt) {
         violations.push(
           violation(
             cid,
             "POST_HANGUP_NOT_CONVERGED",
-            "VA-R09 passed record must show both recording closure and the accepted operation's *terminal* receipt (not merely accepted/pending) after hangup",
+            "VA-R09 passed record must show both recording closure and the accepted operation's *terminal* receipt (succeeded/failed/cancelled/rejected, not accepted/pending/OPERATION_PENDING/ok) after hangup",
           ),
         );
       }
@@ -1494,6 +1726,27 @@ export function reconcileEvidenceBatch(
 ): BatchReconcileResult {
   const violations: Violation[] = [];
   const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  // A malformed element in `records` (null, a non-object, or an object
+  // missing a string case_id) must be reported and skipped here -- before
+  // any grouping, counting, or cross-record check below ever dereferences
+  // it -- rather than thrown as an uncaught TypeError that aborts
+  // validation of every other case in the batch.
+  const validRecords: EvidenceRecord[] = [];
+  records.forEach((r, i) => {
+    if (!r || typeof r !== "object" || typeof (r as { case_id?: unknown }).case_id !== "string") {
+      violations.push(
+        violation(
+          null,
+          "MALFORMED_BATCH_RECORD",
+          `batch record at index ${i} is not a valid evidence record object (missing/invalid case_id)`,
+        ),
+      );
+      return;
+    }
+    validRecords.push(r);
+  });
+  records = validRecords;
 
   const counts = new Map<string, number>();
   for (const r of records) {
@@ -1585,33 +1838,46 @@ export function reconcileEvidenceBatch(
   }
 
   // Two records sharing the exact same candidate_sha were built from the
-  // same candidate; their scope.prompt_version/tool_schema_version must
-  // agree -- a batch that quietly mixes prompt/tool-schema versions under
-  // one SHA (e.g. VA-H07 at v2 and VA-H08 at v1) is otherwise invisible to
-  // the single-record checks, which only ever see one record at a time.
+  // same candidate; their scope.prompt_version/tool_schema_version/
+  // provider_profile_version must all agree -- a batch that quietly mixes
+  // prompt/tool-schema/provider-profile versions under one SHA (e.g.
+  // VA-H07 at provider_profile_version=v2 and VA-H08 at v1) is otherwise
+  // invisible to the single-record checks, which only ever see one record
+  // at a time. `r.scope` is read defensively (optional chaining) -- a
+  // record with `scope: null` already gets SCHEMA_VIOLATION from the
+  // per-record Ajv check above, but must not also throw a TypeError here
+  // and abort the rest of this batch-level loop.
   const scopeByCandidateSha = new Map<
     string,
-    { prompt_version: string | null; tool_schema_version: string | null; firstCaseId: string }
+    {
+      prompt_version: string | null;
+      tool_schema_version: string | null;
+      provider_profile_version: string | null;
+      firstCaseId: string;
+    }
   >();
   for (const r of executedRecords) {
     const sha = r.candidate_sha!;
+    const scope = r.scope as Partial<EvidenceScope> | null | undefined;
+    const current = {
+      prompt_version: scope?.prompt_version ?? null,
+      tool_schema_version: scope?.tool_schema_version ?? null,
+      provider_profile_version: scope?.provider_profile_version ?? null,
+    };
     const seen = scopeByCandidateSha.get(sha);
     if (!seen) {
-      scopeByCandidateSha.set(sha, {
-        prompt_version: r.scope.prompt_version,
-        tool_schema_version: r.scope.tool_schema_version,
-        firstCaseId: r.case_id,
-      });
+      scopeByCandidateSha.set(sha, { ...current, firstCaseId: r.case_id });
     } else if (
-      seen.prompt_version !== r.scope.prompt_version ||
-      seen.tool_schema_version !== r.scope.tool_schema_version
+      seen.prompt_version !== current.prompt_version ||
+      seen.tool_schema_version !== current.tool_schema_version ||
+      seen.provider_profile_version !== current.provider_profile_version
     ) {
       appendViolation(
         r.case_id,
         violation(
           r.case_id,
           "SCOPE_VERSION_DRIFT_WITHIN_CANDIDATE",
-          `candidate_sha ${sha} has inconsistent scope between ${seen.firstCaseId} (prompt_version=${seen.prompt_version}, tool_schema_version=${seen.tool_schema_version}) and ${r.case_id} (prompt_version=${r.scope.prompt_version}, tool_schema_version=${r.scope.tool_schema_version})`,
+          `candidate_sha ${sha} has inconsistent scope between ${seen.firstCaseId} (prompt_version=${seen.prompt_version}, tool_schema_version=${seen.tool_schema_version}, provider_profile_version=${seen.provider_profile_version}) and ${r.case_id} (prompt_version=${current.prompt_version}, tool_schema_version=${current.tool_schema_version}, provider_profile_version=${current.provider_profile_version})`,
         ),
       );
     }
