@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -79,6 +79,61 @@ process.stdout.write(JSON.stringify(events));
   return JSON.parse(stdout);
 }
 
+// A real fixture directory nested directly under the repo's own tracked
+// `tests/e2e/voice-audio/ci/__offline_fixture__` tree, rather than a tmpdir
+// standing in for one via `asRepoFile`/`remapRows`. The path handed to
+// `mapNodeTestResults`/`collectNodeTestIdentities` here is the genuine
+// repository-relative string `discoverOfflineFiles` itself would resolve,
+// exercising the real absolute-vs-relative boundary end to end instead of
+// a test-only string substitution standing in for it.
+function withRealRepoFixtureDir(files, body) {
+  const dir = join(
+    fixtureRoot,
+    `real-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  mkdirSync(dir, { recursive: true });
+  try {
+    for (const [name, content] of Object.entries(files))
+      writeFileSync(join(dir, name), content);
+    return body(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Runs the real collector against genuine repository-relative paths (under
+// `cwd: process.cwd()`, the repo root `node --test` itself runs from),
+// never an absolute one and never a tmpdir standing in for the repo tree.
+function runNodeFixtureAtRepoPaths(...repoRelativeFiles) {
+  const collectorDir = mkdtempSync(
+    join(tmpdir(), "voice-offline-results-node-real-repo-"),
+  );
+  try {
+    const collector = join(collectorDir, "__collect__.mjs");
+    writeFileSync(
+      collector,
+      `
+import { run } from "node:test";
+const events = [];
+for await (const event of run({ files: ${JSON.stringify(repoRelativeFiles)} })) events.push(event);
+process.stdout.write(JSON.stringify(events));
+`,
+    );
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const stdout = execFileSync(process.execPath, [collector], {
+      cwd: process.cwd(),
+      timeout: 10_000,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      env,
+    });
+    return JSON.parse(stdout);
+  } finally {
+    rmSync(collectorDir, { recursive: true, force: true });
+  }
+}
+
 // Both sources report their own real path (Node's absolute `data.file`,
 // resolved by the production code back to the cwd-relative string actually
 // passed to `run()`; Vitest's project-relative `relativeModuleId`); only
@@ -95,6 +150,16 @@ function asRepoFile(file, filename) {
 
 function remapRows(rows, filename) {
   return rows.map((row) => ({ ...row, file: asRepoFile(row.file, filename) }));
+}
+
+// `collectNodeTestIdentities` now rejects any execution event outright, so
+// every call site below feeds it this pre-execution slice of the same real
+// `run()` stream - never the full `events` array also handed to
+// `mapNodeTestResults` - keeping the two calls' inputs structurally
+// incapable of sharing execution evidence, rather than merely discarding
+// the status it reads.
+function registrationEventsOnly(events) {
+  return events.filter((event) => event.type === "test:enqueue");
 }
 
 test("node:test really fires test:pass for a skipped case, and the mapper still refuses it credit", async () => {
@@ -118,8 +183,20 @@ test("fails", () => assert.equal(1, 2));
       assert.ok(skipEvent, "Node must report the skip as a pass event");
       assert.equal(skipEvent.data.skip, "not ready");
 
+      // The same `events` array that is about to be fed to the credited
+      // execution (`mapNodeTestResults`) is execution-tainted evidence
+      // (`test:pass`/`test:fail`/`test:summary` are all present in it) and
+      // must be rejected outright by collection, never silently accepted
+      // with its status fields merely ignored.
+      assert.throws(
+        () => collectNodeTestIdentities(events, [filename], { cwd: dir }),
+        { name: "EvidenceError", code: "execution_event_in_collection" },
+      );
+
       const identities = remapRows(
-        collectNodeTestIdentities(events, [filename], { cwd: dir }),
+        collectNodeTestIdentities(registrationEventsOnly(events), [filename], {
+          cwd: dir,
+        }),
         filename,
       );
       assert.deepEqual(identities.map((row) => row.namePath).sort(), [
@@ -217,7 +294,9 @@ test("same title", () => assert.ok(true));
     async (dir) => {
       const events = await runNodeFixture(dir, filename);
       const identities = remapRows(
-        collectNodeTestIdentities(events, [filename], { cwd: dir }),
+        collectNodeTestIdentities(registrationEventsOnly(events), [filename], {
+          cwd: dir,
+        }),
         filename,
       );
       assert.equal(identities.length, 2);
@@ -435,6 +514,195 @@ test("passes", () => {});
   );
 });
 
+test('a hook thrown at a file\'s own top level (outside any describe) fails that file even though its own test:summary.success reads true, and details.type is undefined rather than "suite"', async () => {
+  const filename = "node-top-level-hook-fail.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-top-level-hook-",
+    {
+      [filename]: `
+import { test, after } from "node:test";
+test("ok", () => {});
+after(() => { throw new Error("boom"); });
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const hookFail = events.find(
+        (event) =>
+          event.type === "test:fail" &&
+          event.data?.details?.error?.failureType === "hookFailed",
+      );
+      assert.ok(hookFail, "Node must report the top-level hook's own failure");
+      assert.equal(
+        hookFail.data.details.type,
+        undefined,
+        "a top-level hook failure carries no details.type at all, unlike a describe's own suite failure",
+      );
+      const summary = events.find(
+        (event) => event.type === "test:summary" && event.data?.file,
+      );
+      assert.equal(
+        summary.data.success,
+        true,
+        "Node really does report this file's own summary as successful despite the top-level hook failure",
+      );
+
+      assert.throws(
+        () => mapNodeTestResults(events, [filename], { cwd: dir }),
+        {
+          name: "EvidenceError",
+          code: "contradictory_file_outcome",
+        },
+      );
+    },
+  );
+});
+
+test("processOutcomeFor can only downgrade a file this run's own evidence already shows completed; it can never upgrade one already shown failed back to completed", async () => {
+  const filename = "node-summary-false-override.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-summary-false-override-",
+    {
+      [filename]: `
+import { test } from "node:test";
+test("passes", () => {});
+throw new Error("boom after registration");
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const { files } = mapNodeTestResults(events, [filename], {
+        cwd: dir,
+        // A caller that always claims "completed" must never be able to
+        // resurrect a file this run's own test:summary already shows
+        // failed (success: false).
+        processOutcomeFor: () => "completed",
+      });
+      assert.equal(files[0].status, "failed");
+    },
+  );
+});
+
+test("a suite and a sibling test sharing the same name and nesting are tracked independently: the failing test never inherits the passing suite's own status", async () => {
+  const filename = "node-name-collision.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-name-collision-",
+    {
+      [filename]: `
+import { describe, it, test } from "node:test";
+import assert from "node:assert/strict";
+describe("foo", () => { it("inside", () => {}); });
+test("foo", () => { assert.equal(1, 2); });
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const { tests } = mapNodeTestResults(events, [filename], { cwd: dir });
+      const topLevelFoo = tests.find(
+        (row) => row.namePath.length === 1 && row.namePath[0] === "foo",
+      );
+      assert.ok(
+        topLevelFoo,
+        'the standalone test("foo", ...) must get its own row',
+      );
+      assert.equal(
+        topLevelFoo.status,
+        "failed",
+        'it must never inherit the sibling describe("foo", ...) suite\'s own passing status',
+      );
+      const inside = tests.find((row) => row.namePath.at(-1) === "inside");
+      assert.equal(inside.status, "passed");
+      // Exactly two leaf rows: the suite "foo" itself is never a row.
+      assert.equal(tests.length, 2);
+    },
+  );
+});
+
+test("a child cancelled by a throwing before() hook before it could even be enqueued still gets a row, mapped to cancelled rather than crashing the mapper", async () => {
+  const filename = "node-before-throws.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-before-throws-",
+    {
+      [filename]: `
+import { describe, it, before } from "node:test";
+describe("s", () => {
+  before(() => { throw new Error("boom"); });
+  it("leaf", () => {});
+});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      assert.ok(
+        !events.some(
+          (event) =>
+            event.type === "test:enqueue" && event.data?.name === "leaf",
+        ),
+        "the real runner must never enqueue a child cancelled before registration",
+      );
+      const { tests, files } = mapNodeTestResults(events, [filename], {
+        cwd: dir,
+      });
+      const leaf = tests.find((row) => row.namePath.at(-1) === "leaf");
+      assert.ok(leaf, "the cancelled child must still get a row");
+      assert.equal(leaf.status, "cancelled");
+      assert.equal(files[0].status, "failed");
+    },
+  );
+});
+
+test("two nested Node describes around one it produce exactly one leaf case end to end, verified against a genuine repository-relative path rather than remapRows' tmpdir substitution", async () => {
+  const filename = "node-nested-describe.test.mjs";
+  await withRealRepoFixtureDir(
+    {
+      [filename]: `
+import { describe, it } from "node:test";
+describe("outer", () => {
+  describe("inner", () => {
+    it("leaf", () => {});
+  });
+});
+`,
+    },
+    async (dir) => {
+      const file = join(dir, filename);
+      const events = runNodeFixtureAtRepoPaths(file);
+      const identities = collectNodeTestIdentities(
+        registrationEventsOnly(events),
+        [file],
+      );
+      assert.equal(identities.length, 1);
+      assert.deepEqual(identities[0], {
+        file,
+        namePath: ["outer", "inner", "leaf"],
+      });
+
+      const plan = buildOfflinePlan({
+        candidateSha,
+        files: discoverOfflineFiles([file]),
+        tests: identities,
+        missingModules: [],
+      });
+
+      const { tests, files } = mapNodeTestResults(events, [file]);
+      assert.equal(tests.length, 1);
+      assert.deepEqual(tests[0].namePath, ["outer", "inner", "leaf"]);
+      assert.equal(tests[0].status, "passed");
+      assert.equal(files[0].status, "passed");
+
+      const verdict = verifyOfflineReport(plan, {
+        candidateSha,
+        planSha256: plan.planSha256,
+        status: "passed",
+        files,
+        tests,
+      });
+      assert.equal(verdict.offlinePassed, true);
+      assert.deepEqual(verdict.issues, []);
+    },
+  );
+});
+
 test("groupFiles never de-duplicates repeated file rows: the same relativeModuleId appearing twice in testModules produces two files rows, not one", () => {
   function fakeVitestModule(relativeModuleId, status) {
     const module = {
@@ -480,6 +748,58 @@ test("an unrecognised Vitest module.state() is rejected rather than silently fol
   });
 });
 
+test("two TestModule instances sharing a relativeModuleId but reporting different state() are tracked by their own position, never collapsed by a name-keyed Map", () => {
+  function fakeVitestModule(relativeModuleId, moduleState) {
+    const module = {
+      type: "module",
+      relativeModuleId,
+      state: () => moduleState,
+    };
+    const testCase = {
+      type: "test",
+      name: "case",
+      parent: module,
+      options: { mode: "run" },
+      // Every case still reads "passed" individually, exactly like a real
+      // throwing afterAll: only the module's own state() disagrees.
+      result: () => ({ state: "passed" }),
+    };
+    module.children = { allTests: () => [testCase] };
+    return module;
+  }
+  const mapped = mapVitestTestResults([
+    fakeVitestModule("dup.test.ts", "failed"),
+    fakeVitestModule("dup.test.ts", "passed"),
+  ]);
+  assert.equal(mapped.tests.length, 2);
+  assert.ok(mapped.tests.every((row) => row.status === "passed"));
+  assert.equal(mapped.files.length, 2);
+  const statuses = mapped.files.map((row) => row.status).sort();
+  // A name-keyed Map would let the second ("passed") instance overwrite the
+  // first ("failed") one, reporting both rows as passed.
+  assert.deepEqual(statuses, ["failed", "passed"]);
+});
+
+test("Vitest's processOutcomeFor can only downgrade a module instance this run's own state() already shows passed; it can never upgrade one already shown failed back to completed", () => {
+  const module = {
+    type: "module",
+    relativeModuleId: "always-failed.test.ts",
+    state: () => "failed",
+  };
+  const testCase = {
+    type: "test",
+    name: "case",
+    parent: module,
+    options: { mode: "run" },
+    result: () => ({ state: "passed" }),
+  };
+  module.children = { allTests: () => [testCase] };
+  const mapped = mapVitestTestResults([module], {
+    processOutcomeFor: () => "completed",
+  });
+  assert.equal(mapped.files[0].status, "failed");
+});
+
 test("a Node run covering only one of two independently tracked files is rejected end to end by discoverOfflineFiles(trackedFiles), never silently accepted", async () => {
   const present = "node-present.test.mjs";
   const dropped = "node-dropped.test.mjs";
@@ -498,7 +818,9 @@ test("passes", () => {});
       // drops a whole tracked file.
       const events = await runNodeFixture(dir, present);
       const identities = remapRows(
-        collectNodeTestIdentities(events, [present], { cwd: dir }),
+        collectNodeTestIdentities(registrationEventsOnly(events), [present], {
+          cwd: dir,
+        }),
         present,
       );
       const trackedFiles = [
@@ -1006,6 +1328,30 @@ test("an _ErrorHolder id for a raised tearDownClass is never mistaken for a real
     "failed",
     "the raised tearDownClass must fail the file even though its real case passed",
   );
+});
+
+test("an unknown or missing processOutcome is rejected even when a raised fixture (tearDownClass etc.) is about to force the file to failed anyway", () => {
+  const probe = runPythonProbe();
+  const file = `${fixtureRoot}/test_sample.py`;
+  const testIds = ["__main__.TearDownClassFails.test_ok"];
+
+  // Passing the literal "failed" fallback through `fileStatus` whenever
+  // `fixtureFailed` is true must never substitute for validating the
+  // caller's own `processOutcome` argument: an unknown string or a missing
+  // value there has to be rejected regardless of what the fixture failure
+  // would otherwise force the file's status to.
+  for (const badOutcome of [undefined, "bogus"]) {
+    assert.throws(
+      () =>
+        mapPythonTestResults(
+          file,
+          testIds,
+          probe.tearDownClassFails,
+          badOutcome,
+        ),
+      { name: "EvidenceError", code: "unknown_process_outcome" },
+    );
+  }
 });
 
 test("Python's base TestResult never lists passes directly; status is derived from explicit recorded events, never by elimination", () => {
