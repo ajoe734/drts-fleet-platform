@@ -4093,3 +4093,170 @@ it.each(["eligible_auto", "review_required"] as const)(
     ).toBe("ok");
   },
 );
+
+it.each([
+  ["eligible_auto", "after booking"],
+  ["eligible_auto", "after recovery"],
+  ["review_required", "after booking"],
+  ["review_required", "after recovery"],
+] as const)(
+  "VA-R06 M reconciles a read-only %s receipt learned %s on every subsequent wire",
+  async (eligibility, when) => {
+    const { f, d, proposal, resultRef, wire } = await lookupRefund(
+      eligibility,
+      when,
+    );
+    const version = f.session.session_version;
+    expect(f.store.writes[0]!.content.tasks?.map((t) => t.kind)).toEqual([
+      "booking",
+    ]);
+    let current = wire;
+    do {
+      const generation = f.wires.length + 1;
+      const before = f.calls.length;
+      current.close();
+      await tick(generation === 2 ? 250 : 500);
+      current = f.wires[generation - 1]!;
+      current.ready();
+      await tick();
+      expect(
+        f.calls
+          .slice(before)
+          .map((c) => [
+            c.trustedContext.providerConnectionGeneration,
+            c.toolCall,
+          ]),
+      ).toEqual(
+        [d.intents[1]!.operationRef, proposal.operationRef].map(
+          (operation_ref) => [
+            generation,
+            { name: "get_operation_status", args: { operation_ref } },
+          ],
+        ),
+      );
+      expect(f.route.isConnected()).toBe(true);
+      expect(restoredProjection(current).tasks).toMatchObject([
+        {
+          operation_ref: d.intents[1]!.operationRef,
+          revalidation_required: true,
+        },
+        {
+          task_ref: proposal.taskRef,
+          operation_ref: proposal.operationRef,
+          status: "succeeded",
+          resource_ref: resultRef,
+          revalidation_required: false,
+        },
+      ]);
+      expect(f.session.session_version).toBe(version);
+      expect(f.store.writes).toHaveLength(1);
+    } while (f.wires.length < 3);
+    current.start("again");
+    current.propose("again", "blocked", "prepare_refund", {
+      ...refund,
+      task_ref: "unissued",
+    });
+    current.propose("again", "new", "prepare_refund", {
+      ...refund,
+      task_ref: undefined,
+      booking_ref: "other",
+    });
+    await tick();
+    expect(current.outputs()).toEqual([
+      ["blocked", "rejected"],
+      ["new", "ok"],
+    ]);
+    expect(f.store.writes).toHaveLength(2);
+    const saved = f.store.writes[1]!.content.tasks!;
+    expect(saved).toHaveLength(3);
+    expect(
+      saved.filter((t) => t.operationRef === proposal.operationRef),
+    ).toMatchObject([{ status: "succeeded", resourceRefs: [resultRef] }]);
+    expect(
+      d.executeRefund.mock.calls.length + d.submitReview.mock.calls.length,
+    ).toBe(1);
+  },
+);
+
+it.each([
+  "resource",
+  "effect",
+  "order",
+  "task",
+  "operation",
+  "draft",
+  "unavailable",
+  "missing operation",
+  "missing snapshot",
+  "missing persisted receipt",
+  "missing persisted booking",
+  "colliding task",
+  "colliding operation",
+])(
+  "VA-R06 M stops on contradictory or missing evidence (%s)",
+  async (reason) => {
+    const persisted = reason.startsWith("missing persisted");
+    const { f, d, proposal, wire } = await lookupRefund(
+      "eligible_auto",
+      persisted ? "before booking" : "after booking",
+    );
+    const saved = f.store.snapshot as {
+      content: PersistDialogueSnapshotCommand["content"];
+    };
+    const tasks = saved.content.tasks!;
+    if (persisted) {
+      saved.content.tasks = tasks.filter(
+        (t) =>
+          t.kind ===
+          (reason === "missing persisted receipt" ? "booking" : "refund"),
+      );
+      saved.content.activeTaskRef = saved.content.tasks[0]!.taskRef;
+    }
+    if (reason === "missing snapshot") f.store.snapshot = null;
+    if (reason === "missing operation") d.rows.delete(proposal.operationRef);
+    if (reason === "colliding task" || reason === "colliding operation")
+      tasks.push({
+        kind: "refund",
+        status: "collecting",
+        taskRef: reason === "colliding task" ? proposal.taskRef : "different",
+        operationRef:
+          reason === "colliding operation"
+            ? proposal.operationRef
+            : "different",
+      });
+    f.store.execute = async (request) => {
+      const result = await d.throughGateway(request);
+      if (
+        request.toolCall.name === "get_operation_status" &&
+        request.toolCall.args.operation_ref === proposal.operationRef
+      ) {
+        if (reason === "resource") result.data.resource_ref = "different";
+        if (reason === "effect") result.data.effect = "submit_refund_review";
+        if (reason === "order") result.data.target_booking_ref = "other";
+        if (reason === "task") result.data.task_ref = "different";
+        if (reason === "operation") result.data.operation_ref = "different";
+        if (reason === "draft") result.data.status = "collecting";
+        if (reason === "unavailable") result.outcome = "unavailable";
+      }
+      return result;
+    };
+    const before = f.calls.length;
+    wire.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.store.writes).toHaveLength(1);
+    if (
+      !persisted &&
+      !reason.startsWith("colliding") &&
+      reason !== "missing snapshot"
+    )
+      expect(f.calls.slice(before).at(-1)?.toolCall).toEqual({
+        name: "get_operation_status",
+        args: { operation_ref: proposal.operationRef },
+      });
+  },
+);
