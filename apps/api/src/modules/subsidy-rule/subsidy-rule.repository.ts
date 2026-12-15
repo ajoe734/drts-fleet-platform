@@ -10,6 +10,10 @@ import type {
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
+import {
+  computePayloadHash,
+  IdempotencyService,
+} from "../../common/idempotency";
 import { AuditLogRepository } from "../audit-notification/audit-log.repository";
 import { createAuditLogRecord } from "../audit-notification/audit-log.persistence";
 
@@ -24,6 +28,8 @@ interface RuleRow {
   publish_reason: string | null;
   audit_id: string | null;
 }
+
+const rulesPath = "/api/platform-admin/subsidy-rules";
 
 function readRule(row: RuleRow): SubsidyRuleRecord {
   const period = {
@@ -61,6 +67,7 @@ export class SubsidyRuleRepository {
   constructor(
     private readonly database: DatabaseService,
     private readonly audit: AuditLogRepository,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   private get db() {
@@ -84,13 +91,47 @@ export class SubsidyRuleRepository {
     return result.rows.map(readRule);
   }
 
-  async create(command: CreateSubsidyDraftCommand) {
-    const result = await this.db.query<RuleRow>(
-      `INSERT INTO billing.subsidy_rules (effective_from, effective_to)
-       VALUES ($1, $2) RETURNING *`,
-      [command.effectiveFrom, command.effectiveTo ?? null],
+  private executePost<T extends SubsidyRuleRecord>(
+    options: {
+      actorId: string;
+      requestPath: string;
+      idempotencyKey: string | undefined;
+      payload: CreateSubsidyDraftCommand | PublishSubsidyRuleCommand;
+    },
+    write: () => Promise<T>,
+  ) {
+    const db = this.db;
+    const { actorId, requestPath } = options;
+    // V0079 stores the replay result in the same transaction as the rule and
+    // its audit. A savepoint lets the service clean up after a rejected write.
+    return db.withTransaction(() =>
+      this.idempotency.execute<T>({
+        ...options,
+        scope: `subsidy-rule:${computePayloadHash({ actorId, requestPath })}`,
+        execute: async () => ({
+          data: await db.withTransaction(write),
+          statusCode: 201,
+        }),
+      }),
     );
-    return changedRule(result.rows[0]) as SubsidyDraft;
+  }
+
+  async create(
+    command: CreateSubsidyDraftCommand,
+    actorId: string,
+    idempotencyKey: string | undefined,
+  ) {
+    return this.executePost(
+      { actorId, requestPath: rulesPath, idempotencyKey, payload: command },
+      async () => {
+        const result = await this.db.query<RuleRow>(
+          `INSERT INTO billing.subsidy_rules (effective_from, effective_to)
+           VALUES ($1, $2) RETURNING *`,
+          [command.effectiveFrom, command.effectiveTo ?? null],
+        );
+        return changedRule(result.rows[0]) as SubsidyDraft;
+      },
+    );
   }
 
   async update(version: number, command: UpdateSubsidyDraftCommand) {
@@ -122,36 +163,45 @@ export class SubsidyRuleRepository {
     version: number,
     command: PublishSubsidyRuleCommand,
     actorId: string,
+    idempotencyKey: string | undefined,
     requestId: string,
   ) {
     try {
-      return await this.db.withTransaction(async (client) => {
-        const result = await client.query<RuleRow>(
-          `UPDATE billing.subsidy_rules
+      return await this.executePost(
+        {
+          actorId,
+          requestPath: `${rulesPath}/${version}/publish`,
+          idempotencyKey,
+          payload: command,
+        },
+        async () => {
+          const result = await this.db.query<RuleRow>(
+            `UPDATE billing.subsidy_rules
            SET published_at = clock_timestamp(), published_by = $3, publish_reason = $4, audit_id = $5
            WHERE version = $1 AND revision = $2 AND published_at IS NULL
            RETURNING *`,
-          [version, command.revision, actorId, command.reason, randomUUID()],
-        );
-        const rule = changedRule(result.rows[0]) as PublishedSubsidyRule;
-        // AuditLogRepository uses the same DatabaseService transaction.
-        // Await the durable append before committing either change.
-        await this.audit.append(
-          createAuditLogRecord({
-            auditId: rule.auditId,
-            actorId,
-            actorType: "platform_admin",
-            tenantId: null,
-            moduleName: "subsidy-rule",
-            actionName: "publish_subsidy_rule",
-            resourceType: "subsidy_rule",
-            resourceId: String(version),
-            requestId,
-            newValuesSummary: { ...rule },
-          }),
-        );
-        return rule;
-      });
+            [version, command.revision, actorId, command.reason, randomUUID()],
+          );
+          const rule = changedRule(result.rows[0]) as PublishedSubsidyRule;
+          // AuditLogRepository uses the same DatabaseService transaction.
+          // Await the durable append before committing either change.
+          await this.audit.append(
+            createAuditLogRecord({
+              auditId: rule.auditId,
+              actorId,
+              actorType: "platform_admin",
+              tenantId: null,
+              moduleName: "subsidy-rule",
+              actionName: "publish_subsidy_rule",
+              resourceType: "subsidy_rule",
+              resourceId: String(version),
+              requestId,
+              newValuesSummary: { ...rule },
+            }),
+          );
+          return rule;
+        },
+      );
     } catch (error) {
       if (
         typeof error === "object" &&

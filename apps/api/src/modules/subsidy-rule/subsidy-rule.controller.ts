@@ -9,6 +9,7 @@ import {
   Patch,
   Post,
   Query,
+  Res,
 } from "@nestjs/common";
 import {
   createSubsidyDraftSchema,
@@ -23,7 +24,27 @@ import {
   CurrentIdentity,
   type BootstrapRequestIdentity,
 } from "../../common/auth";
+import {
+  applyIdempotentResponseHeaders,
+  type PassthroughResponseLike,
+} from "../../common/idempotency-http";
 import { SubsidyRuleRepository } from "./subsidy-rule.repository";
+
+function requireAdmin(identity: BootstrapRequestIdentity | null) {
+  const actor = identity?.actorId?.trim();
+  if (
+    !actor ||
+    identity?.realm !== "platform" ||
+    identity.actorType !== "platform_admin"
+  ) {
+    throw new ApiRequestError(
+      403,
+      "SUBSIDY_ADMIN_REQUIRED",
+      "An authenticated platform administrator is required.",
+    );
+  }
+  return actor;
+}
 
 function positiveId(value: string) {
   if (
@@ -75,10 +96,16 @@ export class SubsidyRuleController {
   @Post()
   async create(
     @Body() body: unknown,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Res({ passthrough: true }) response: PassthroughResponseLike,
+    @Headers("idempotency-key") idempotencyKey?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    const actor = requireAdmin(identity);
     const command = validated(createSubsidyDraftSchema.safeParse(body));
-    return toApiSuccessEnvelope(await this.rules.create(command), requestId);
+    const result = await this.rules.create(command, actor, idempotencyKey);
+    applyIdempotentResponseHeaders(response, result);
+    return toApiSuccessEnvelope(result.data, requestId);
   }
 
   @Patch(":version")
@@ -111,25 +138,21 @@ export class SubsidyRuleController {
     @Param("version") version: string,
     @Body() body: unknown,
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Res({ passthrough: true }) response: PassthroughResponseLike,
+    @Headers("idempotency-key") idempotencyKey?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
-    const actor = identity?.actorId?.trim();
-    if (
-      !actor ||
-      identity?.realm !== "platform" ||
-      identity.actorType !== "platform_admin"
-    ) {
-      throw new ApiRequestError(
-        403,
-        "SUBSIDY_ADMIN_REQUIRED",
-        "Publication requires an authenticated platform administrator.",
-      );
-    }
+    const actor = requireAdmin(identity);
     const command = validated(publishSubsidyRuleSchema.safeParse(body));
-    const trace = requestId || identity.requestId || randomUUID();
-    return toApiSuccessEnvelope(
-      await this.rules.publish(positiveId(version), command, actor, trace),
+    const trace = requestId || identity?.requestId || randomUUID();
+    const result = await this.rules.publish(
+      positiveId(version),
+      command,
+      actor,
+      idempotencyKey,
       trace,
     );
+    applyIdempotentResponseHeaders(response, result);
+    return toApiSuccessEnvelope(result.data, trace);
   }
 }
