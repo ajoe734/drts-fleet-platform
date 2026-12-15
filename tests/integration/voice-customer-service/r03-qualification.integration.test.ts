@@ -181,6 +181,23 @@ describe.skipIf(!connectionString)(
           effectiveFrom: "2026-01-01T00:00:00.000Z",
         });
       }
+      const vehicleEligibility = new VehicleEligibilityService(
+        {} as never,
+        audit,
+        undefined,
+        products,
+      );
+      // The default capabilities cover realtime only. This fixture also
+      // sells reservations and exercises the R03 scheduled edit path.
+      const items = vehicleEligibility.listMatrix();
+      for (const row of items) {
+        if (row.supportedProducts.includes("taxi_realtime"))
+          row.supportedProducts.push("taxi_reservation");
+      }
+      vehicleEligibility.updateMatrix(
+        { items },
+        { actorId: "operator", actorType: "platform_admin", tenantId: null },
+      );
       const ports = new VoiceDomainToolPorts(
         new VoiceHandoffToolPorts(repository, {} as never),
         undefined,
@@ -204,12 +221,7 @@ describe.skipIf(!connectionString)(
         undefined,
         {
           ownedMobility: owned,
-          vehicleEligibility: new VehicleEligibilityService(
-            {} as never,
-            audit,
-            undefined,
-            products,
-          ),
+          vehicleEligibility,
         },
       );
       return { ports, products };

@@ -12,6 +12,7 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { ComplaintService } from "../../../apps/api/src/modules/complaint/complaint.service";
 import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -523,6 +524,7 @@ function makeHarness(options?: {
     undefined,
     {
       ownedMobility: ownedMobility as never,
+      vehicleEligibility: new VehicleEligibilityService({} as never),
       complaints: options?.complaintsOverride as never,
       paymentRefund: paymentRefund as never,
       handoffService: handoffService as never,

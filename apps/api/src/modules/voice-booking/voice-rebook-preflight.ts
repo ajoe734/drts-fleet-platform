@@ -9,6 +9,8 @@ import {
   bookingRequirementsSchema,
   voiceAbsoluteTimeSchema,
 } from "@drts/contracts";
+import { hasBookingCapacity } from "./voice-rebook-capacity";
+import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 import { normalizePhoneForOwnershipMatch } from "../owned-mobility/owned-mobility.repository";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
@@ -38,21 +40,54 @@ export function isReplacementTask(taskRef?: string) {
   return taskRef?.startsWith("task_rebook_") === true;
 }
 
-// Keep the vehicle limits aligned with validateBookingRequirements. Any
-// non-empty capability list needs evidence that ordinary taxis cannot supply.
-export function requiresReplacement(order: OwnedOrderRecord, changes: Changes) {
-  const base = order.bookingRequirements;
+export function changesVehicleNeeds(changes: Changes) {
   return (
-    (changes.passenger_count ?? base?.passengerCount ?? 0) > 4 ||
-    (changes.luggage_size ?? base?.luggageSize) === "oversized" ||
-    (changes.required_capabilities ?? base?.requiredCapabilities ?? []).length >
-      0 ||
-    (order.serviceBucket === "business_dispatch" &&
-      (changes.passenger_count !== undefined ||
-        changes.luggage_size !== undefined ||
-        changes.luggage_count !== undefined ||
-        changes.required_capabilities !== undefined))
+    changes.passenger_count !== undefined ||
+    changes.luggage_size !== undefined ||
+    changes.luggage_count !== undefined ||
+    changes.required_capabilities !== undefined
   );
+}
+
+export async function requiresReplacement(
+  order: OwnedOrderRecord,
+  changes: Changes,
+  vehicles: VehicleEligibilityService | undefined,
+) {
+  const base = order.bookingRequirements;
+  const changingNeeds = changesVehicleNeeds(changes);
+  if (!changingNeeds && !(changes.timing && order.bookingQualification))
+    return false;
+  if (!base || order.serviceBucket !== "standard_taxi" || !vehicles)
+    return true;
+  const luggageCount = changes.luggage_count ?? originalLuggageCount(order);
+  if (luggageCount === null) return true;
+  const code = changes.timing
+    ? changes.timing.mode === "scheduled"
+      ? "taxi_reservation"
+      : "taxi_realtime"
+    : (order.serviceProductCode ??
+      order.bookingQualification?.serviceProductCode);
+  if (code !== "taxi_realtime" && code !== "taxi_reservation") return true;
+  const requestedAt =
+    code === "taxi_reservation"
+      ? changes.timing?.mode === "scheduled"
+        ? changes.timing.pickup_at
+        : originalPickupTime(order).requested_at
+      : new Date().toISOString();
+  if (!requestedAt) return true;
+  await vehicles.prepareVehicleCapabilities("standard_taxi");
+  return !hasBookingCapacity(vehicles, {
+    bookingQualification: { serviceProductCode: code, requestedAt },
+    bookingRequirements: {
+      ...base,
+      passengerCount: changes.passenger_count ?? base.passengerCount,
+      luggageCount,
+      luggageSize: changes.luggage_size ?? base.luggageSize,
+      requiredCapabilities:
+        changes.required_capabilities ?? base.requiredCapabilities,
+    },
+  });
 }
 
 function normalizedTiming(timing: Booking["timing"]) {

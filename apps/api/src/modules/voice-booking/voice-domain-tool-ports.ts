@@ -17,6 +17,7 @@ import {
 import {
   beginPreflight,
   bookingCommand,
+  changesVehicleNeeds,
   isRebook,
   latestRequest,
   matchesRequest,
@@ -41,7 +42,7 @@ import {
 import { recordRebookFailure } from "./voice-rebook-confirmation";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
-import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
+import { hasBookingCapacity } from "./voice-rebook-capacity";
 import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 import { GeoService } from "../geo/geo.service";
 import {
@@ -1620,46 +1621,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
-  // A type-level feasibility check, not a reservation of a driver or car.
-  // listMatrix orders revisions newest first for each license type.
-  private hasReplacementCapacity(result: {
-    bookingRequirements: BookingRequirements;
-    bookingQualification: BookingQualification;
-  }) {
-    const vehicles = this.domain?.vehicleEligibility;
-    const q = result.bookingQualification;
-    const product = vehicles?.getRuntimeServiceProductDefinition(
-      q.serviceProductCode,
-    );
-    if (!vehicles || !product?.active) return false;
-    const now = Date.now();
-    const through = Math.max(now, Date.parse(q.requestedAt));
-    const seen = new Set<string>();
-    return vehicles.listMatrix().some((capability) => {
-      if (
-        !capability.active ||
-        seen.has(capability.licenseType) ||
-        !(Date.parse(capability.effectiveFrom) <= now) ||
-        !(
-          capability.effectiveUntil === null ||
-          Date.parse(capability.effectiveUntil) > now
-        )
-      )
-        return false;
-      seen.add(capability.licenseType);
-      return (
-        (capability.effectiveUntil === null ||
-          Date.parse(capability.effectiveUntil) > through) &&
-        product.allowedLicenseTypes.includes(capability.licenseType) &&
-        capability.supportedProducts.includes(q.serviceProductCode) &&
-        (!product.meterRequired || capability.taxiMeterRequired) &&
-        (!product.fixedFareAllowed || capability.fixedFareAllowed) &&
-        bookingRequirementFailures(result.bookingRequirements, capability)
-          .length === 0
-      );
-    });
-  }
-
   private async qualifyReplacement(
     original: OwnedOrderRecord,
     payload: Record<string, unknown>,
@@ -1716,7 +1677,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       await this.domain.vehicleEligibility?.prepareVehicleCapabilities(
         "standard_taxi",
       );
-      return this.hasReplacementCapacity(result)
+      return hasBookingCapacity(this.domain?.vehicleEligibility, result)
         ? { ...result, callerPhone: phone }
         : null;
     } catch (err) {
@@ -2160,7 +2121,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const sid = context.claims.voiceSessionId;
     if (
       isReplacementTask(args.task_ref) ||
-      requiresReplacement(order, args.changes) ||
+      (await requiresReplacement(
+        order,
+        args.changes,
+        this.domain.vehicleEligibility,
+      )) ||
       (typeof repo.listApplicationEvents === "function" &&
         (await latestRequest(repo, sid, { bookingRef: args.booking_ref })))
     ) {
@@ -3448,7 +3413,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (
         rebook &&
-        (!this.hasReplacementCapacity(qualifyResult) ||
+        (!hasBookingCapacity(this.domain?.vehicleEligibility, qualifyResult) ||
           qualificationHash({
             ...qualifyResult,
             callerPhone: assertedCallerPhone,
@@ -3914,6 +3879,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         if (mapped) return mapped;
         throw err;
       }
+      if (changesVehicleNeeds(changes) || changedTimingInput) {
+        const vehicles = this.domain.vehicleEligibility;
+        await vehicles?.prepareVehicleCapabilities("standard_taxi");
+        if (!hasBookingCapacity(vehicles, qualifyResult)) {
+          return {
+            ok: false,
+            errorCode: "CAPABILITY_UNAVAILABLE",
+            message: "沒有符合修改需求的車型，原單保留，請重新核對。",
+          };
+        }
+      }
       const nextQualification = qualifyResult.bookingQualification;
       const nextRequirements = qualifyResult.bookingRequirements;
       const nextPickupAddress: VoiceResolvedLocation["address"] =
@@ -4189,7 +4165,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         if (
           rebook &&
           (!replacementQualification ||
-            !this.hasReplacementCapacity(replacementQualification) ||
+            !hasBookingCapacity(
+              this.domain?.vehicleEligibility,
+              replacementQualification,
+            ) ||
             originalConditions(lockedOrder) !== rebook.originalHash ||
             !(Date.parse(rebook.expiresAt) > Date.now()))
         ) {
