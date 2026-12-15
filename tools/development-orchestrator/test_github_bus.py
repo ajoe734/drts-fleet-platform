@@ -4430,6 +4430,263 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.read_task("FOREIGN-HEAD-RUN-ONCE")["ci_status"], "success")
         self.assertEqual(self.merge_calls, [merge702, merge701])
 
+    def test_outbound_s_own_foreign_head_workflow_run_isolates_the_round_from_merging(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d regression (continued): the previous
+        test covers a foreign-head Actions run surfacing in a
+        *reconciliation* pass's own `candidate_ci_status` call, which
+        already set `workflowRunLookupFailed` before this round's fix.
+        `upsert_review_pr` (the real outbound sync) runs first in every
+        cycle and makes this exact same Actions run-list fetch through
+        `candidate_pr_observation` on its own -- but `candidate_pr_observation`
+        itself never validated the fetched runs against the checks that
+        requested them, only `candidate_ci_status` did, deep inside a
+        *different*, later call on a *different* observation. So outbound's
+        own corrupted fetch never set the flag, `note_workflow_run_lookup_failure`
+        at its own call site never fired, and the two later reconciliation
+        passes' clean reads (and the auto-merge gate's own clean re-read)
+        went on to request a merge as if outbound's read had never happened.
+        `candidate_pr_observation` must validate its own fetch immediately,
+        at the read boundary, so *this* read flags itself regardless of
+        what any later, independent read of the same PR this cycle finds."""
+        pr701 = f"https://github.com/{self.REPO}/pull/701"
+        pr702 = f"https://github.com/{self.REPO}/pull/702"
+
+        # Only this test's own candidate needs the real outbound sync; the
+        # unrelated control keeps the default no-op so it does not consume
+        # an extra, uninteresting round of `gh pr view` script entries.
+        def outbound_for_t1_only(config, bus_state, status, repo, task, **kwargs):
+            if task.get("id") != "OUTBOUND-FOREIGN-HEAD":
+                return False
+            return self._REAL_UPSERT_REVIEW_PR(config, bus_state, status, repo, task, **kwargs)
+
+        self.enterContext(
+            mock.patch.object(github_bus, "upsert_review_pr", side_effect=outbound_for_t1_only)
+        )
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("OUTBOUND-FOREIGN-HEAD"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/outbound-foreign-head",
+            "pr_url": pr701, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy",
+            "pr_url": pr702, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        def linked_observation() -> dict[str, Any]:
+            return {
+                "url": pr701, "state": "OPEN", "isDraft": False,
+                "headRefName": "codex/outbound-foreign-head", "headRefOid": self.SHA1,
+                "mergeStateStatus": "CLEAN", "mergeCommit": None,
+                "statusCheckRollup": [{
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                }],
+            }
+
+        def run1(head_sha: str) -> list[dict[str, Any]]:
+            return [{"workflow_runs": [{
+                "id": 1, "workflow_id": 7, "event": "pull_request",
+                "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+            }]}]
+        foreign_run = run1(self.DRIFT_SHA)
+        genuine_run = run1(self.SHA1)
+        healthy2 = self.observation(url=pr702, branch="codex/unrelated-healthy", head=self.SHA2, ci="success")
+        merge701 = ["pr", "merge", "701", "--repo", self.REPO, "--auto", "--squash"]
+        merge702 = ["pr", "merge", "702", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Rounds 1-3: only outbound's own Actions fetch (the first of the
+        # three reads this cycle makes for #701: outbound, then the two
+        # reconciliation passes) comes back foreign; both reconciliation
+        # passes make their own fetch and see the genuine run. #701 must
+        # never merge in any of these rounds; #702, wholly unrelated,
+        # merges in round 1.
+        for round_index in range(3):
+            self.queue_view(701, linked_observation(), linked_observation(), linked_observation())
+            self.queue_actions_runs(self.SHA1, foreign_run, genuine_run, genuine_run)
+            if round_index == 0:
+                self.queue_view(702, healthy2, healthy2, healthy2)
+            else:
+                self.queue_view(702, healthy2, healthy2)
+            self.assertEqual(self.sync(), round_index == 0)
+            self.assertEqual(self.read_task("OUTBOUND-FOREIGN-HEAD")["ci_status"], "success")
+            self.assertEqual(self.merge_calls, [merge702])
+            lookup_failed_logs = [
+                row for row in self.read_logs()
+                if row["type"] == "github_candidate_workflow_run_lookup_failed"
+                and row["task_id"] == "OUTBOUND-FOREIGN-HEAD"
+            ]
+            self.assertEqual(len(lookup_failed_logs), round_index + 1)
+
+        # Round 4: outbound and both reconciliation passes, plus the
+        # auto-merge gate's own re-read, all see the genuine run (4 calls).
+        # Only now does #701 merge.
+        self.queue_view(
+            701, linked_observation(), linked_observation(), linked_observation(), linked_observation(),
+        )
+        self.queue_actions_runs(self.SHA1, genuine_run, genuine_run, genuine_run, genuine_run)
+        self.queue_view(702, healthy2, healthy2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("OUTBOUND-FOREIGN-HEAD")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge702, merge701])
+
+    def test_single_malformed_reconciliation_read_blocks_merge_even_when_the_other_pass_is_clean(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 regression: only the *first* of this
+        round's two reconciliation passes sees a malformed `statusCheckRollup`
+        entry (`[None]`); the second pass's own, independent read is
+        perfectly healthy and genuinely reports success. A prior bug let
+        `candidate_ci_status` return a plain "running" for the malformed
+        entry with no flag set at all, so the first pass's isolation never
+        reached `unverified_candidates` -- the second pass's later clean
+        read then wrote a genuine success, and auto-merge requested a merge
+        the same round one of its own reads could not be trusted. This must
+        isolate exactly like any other single-candidate read failure --
+        blocking this round's merge even though the round's other read
+        genuinely succeeded -- while an unrelated candidate still merges in
+        the same round."""
+        pr801 = f"https://github.com/{self.REPO}/pull/801"
+        pr802 = f"https://github.com/{self.REPO}/pull/802"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("MALFORMED-ROLLUP-ONCE"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/malformed-rollup-once",
+            "pr_url": pr801, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY-2"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy-2",
+            "pr_url": pr802, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        healthy1 = self.observation(url=pr801, branch="codex/malformed-rollup-once", head=self.SHA1, ci="success")
+        malformed1 = dict(healthy1, statusCheckRollup=[None])
+        healthy2 = self.observation(url=pr802, branch="codex/unrelated-healthy-2", head=self.SHA2, ci="success")
+        merge801 = ["pr", "merge", "801", "--repo", self.REPO, "--auto", "--squash"]
+        merge802 = ["pr", "merge", "802", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: the first reconciliation pass for #801 reads the
+        # malformed rollup and is isolated with no write; the second pass
+        # reads a healthy rollup and writes a genuine success. #801 must
+        # not merge this round; #802, wholly unrelated, merges this round.
+        self.queue_view(801, malformed1, healthy1)
+        self.queue_view(802, healthy2, healthy2, healthy2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("MALFORMED-ROLLUP-ONCE")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge802])
+        lookup_failed_logs = [
+            row for row in self.read_logs()
+            if row["type"] == "github_candidate_workflow_run_lookup_failed"
+            and row["task_id"] == "MALFORMED-ROLLUP-ONCE"
+        ]
+        self.assertEqual(len(lookup_failed_logs), 1)
+
+        # Round 2: both reconciliation passes, plus the auto-merge gate's
+        # own re-read, see a healthy rollup (3 calls). Only now does #801 merge.
+        self.queue_view(801, healthy1, healthy1, healthy1)
+        self.queue_view(802, healthy2, healthy2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.merge_calls, [merge802, merge801])
+
+    def test_outbound_s_own_head_drift_on_a_bound_pr_isolates_the_round_from_merging(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d regression (bound-PR drift variant):
+        outbound's own read of a handoff-bound PR sees a `headRefOid` that
+        no longer matches `candidate_sha` (a stale or racing read of a real
+        drift ahead, with no Actions check to even query). `upsert_review_pr`
+        already returned False for this -- correctly refusing to sync the
+        PR-ready state -- but never told the rest of this same cycle not to
+        trust this PR, so the two later reconciliation passes' independent,
+        clean reads (which see the real, matching head) wrote a genuine
+        success and auto-merge requested a merge the same round one of its
+        own reads could not be trusted. This must isolate the same way --
+        blocking this round's merge even though the round's other reads
+        genuinely succeeded -- while an unrelated candidate still merges in
+        the same round."""
+        pr901 = f"https://github.com/{self.REPO}/pull/901"
+        pr902 = f"https://github.com/{self.REPO}/pull/902"
+
+        # Only this test's own candidate needs the real outbound sync; the
+        # unrelated control keeps the default no-op so it does not consume
+        # an extra, uninteresting round of `gh pr view` script entries.
+        def outbound_for_t1_only(config, bus_state, status, repo, task, **kwargs):
+            if task.get("id") != "OUTBOUND-HEAD-DRIFT":
+                return False
+            return self._REAL_UPSERT_REVIEW_PR(config, bus_state, status, repo, task, **kwargs)
+
+        self.enterContext(
+            mock.patch.object(github_bus, "upsert_review_pr", side_effect=outbound_for_t1_only)
+        )
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("OUTBOUND-HEAD-DRIFT"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/outbound-head-drift",
+            "pr_url": pr901, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY-3"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy-3",
+            "pr_url": pr902, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        healthy1 = self.observation(url=pr901, branch="codex/outbound-head-drift", head=self.SHA1, ci="success")
+        drifted1 = dict(healthy1, headRefOid=self.DRIFT_SHA, statusCheckRollup=[])
+        healthy2 = self.observation(url=pr902, branch="codex/unrelated-healthy-3", head=self.SHA2, ci="success")
+        merge901 = ["pr", "merge", "901", "--repo", self.REPO, "--auto", "--squash"]
+        merge902 = ["pr", "merge", "902", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: only outbound's own read (the first of #901's three
+        # reads this cycle: outbound, then the two reconciliation passes)
+        # sees the drifted head; both reconciliation passes make their own,
+        # independent read and see the real, matching head. #901 must not
+        # merge this round; #902, wholly unrelated, merges this round.
+        self.queue_view(901, drifted1, healthy1, healthy1)
+        self.queue_view(902, healthy2, healthy2, healthy2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("OUTBOUND-HEAD-DRIFT")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge902])
+
+        # Round 2: outbound and both reconciliation passes, plus the
+        # auto-merge gate's own re-read, all see the real head (4 calls).
+        # Only now does #901 merge.
+        self.queue_view(901, healthy1, healthy1, healthy1, healthy1)
+        self.queue_view(902, healthy2, healthy2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.merge_calls, [merge902, merge901])
+
     def test_review_fetch_failure_isolates_the_candidate_from_merge_and_recovers_next_round(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 regression: both reconciliation passes
         succeed for a candidate, but fetching its PR reviews this cycle fails
@@ -5565,7 +5822,17 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         One bad read must not trigger that: the task must stay `integrating`
         with its handoff intact, and recover normally next round. An
         unrelated, error-free control candidate in the same round must
-        still be read and merged normally throughout."""
+        still be read and merged normally throughout.
+
+        A later round of the same finding (F1) tightened this further: a
+        malformed `state` is isolated like any other unverifiable CI read --
+        it must not even write "running" as if that were a confirmed
+        observation, since that still manufactured a transaction and gave
+        the round nothing to show the merge gate should distrust it. Every
+        reconciliation pass this round sees the same malformed read, so
+        nothing about this candidate's CI is written at all; it must log a
+        de-identified diagnostic instead.
+        """
         self.config["github_bus"]["auto_merge"] = {"enabled": False}
         pr801 = f"https://github.com/{self.REPO}/pull/801"
         pr802 = f"https://github.com/{self.REPO}/pull/802"
@@ -5609,12 +5876,19 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         after_round1 = self.read_task("NULL-STATE-001")
         self.assertEqual(after_round1["status"], "integrating", "a null state must not be read as CLOSED")
-        self.assertEqual(after_round1["ci_status"], "running")
+        self.assertIsNone(
+            after_round1.get("ci_status"),
+            "a malformed state must not be recorded as a confirmed 'running' observation either",
+        )
         self.assertEqual(
             after_round1["candidate_review_handoff"], null_state_task["candidate_review_handoff"],
             "the handoff must survive a single malformed read, not be cleared like a real closed/failed candidate",
         )
         self.assertEqual(self.read_task("ERROR-FREE-CONTROL-002")["ci_status"], "success")
+        self.assertIn(
+            "github_candidate_workflow_run_lookup_failed",
+            {row["type"] for row in self.read_logs() if row.get("task_id") == "NULL-STATE-001"},
+        )
 
         # Round 2: #801 recovers with a genuinely OPEN, green PR; the
         # control is read fresh again too, unaffected by #801's bad round.
