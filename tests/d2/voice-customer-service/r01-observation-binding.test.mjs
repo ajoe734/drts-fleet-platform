@@ -2025,6 +2025,188 @@ test("a binding conflict is never raised when neither apiObservations entry carr
   assert.equal(result.status, "pass");
 });
 
+// --- Codex round-9 reopen, finding 1: a call's apiObservations entry
+// recording an explicit backend failure (a bad status_code, a non-success
+// outcome, or a genuine error_code) was only treated as a violation when
+// that SAME entry also carried a genuine generation AND a genuine
+// provider_turn_sha256 (`obsIsGenuine`). api-observer-proxy.mjs's turn
+// projection excludes the per-call `resp_${callId}` default turn, and a
+// request can genuinely carry no connection generation at all -- neither
+// omission has anything to do with whether the backend's own response body
+// recorded a failure for this exact call. With the turn (or generation)
+// missing, the failure fell through to the soft "incomplete evidence" gate
+// (not a violation), so call B's explicit failure was invisible, and call
+// A's unrelated clean pass in the same case silently masked it entirely. ---
+
+test("an explicit error_code dispatch failure with no provider_turn_sha256 is a case-level violation, not masked by a clean call A (finding 1, round 9)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  apiObservations[1] = {
+    ...omit(apiObservations[1], "provider_turn_sha256"),
+    outcome: "needs_input",
+    error_code: "LOCATION_AMBIGUOUS",
+  };
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("the same error_code failure (no provider_turn_sha256), with call A removed entirely, fails instead of staying not_run (finding 1, round 9 isolation)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  apiObservations[1] = {
+    ...omit(apiObservations[1], "provider_turn_sha256"),
+    outcome: "needs_input",
+    error_code: "LOCATION_AMBIGUOUS",
+  };
+  const bOnlyEvents = [events[2], ...events.slice(6)];
+  const result = run(bOnlyEvents, { apiObservations: [apiObservations[1]] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a 200/rejected PICKUP_NOT_SERVICEABLE failure with no provider_turn_sha256 still fails, not masked by call A (finding 1, round 9)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  apiObservations[1] = {
+    ...omit(apiObservations[1], "provider_turn_sha256"),
+    outcome: "rejected",
+    error_code: "PICKUP_NOT_SERVICEABLE",
+  };
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("an HTTP 500/unknown dispatch outcome with no provider_turn_sha256 still fails, not masked by call A (finding 1, round 9)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  apiObservations[1] = {
+    ...omit(apiObservations[1], "provider_turn_sha256"),
+    status_code: 500,
+    outcome: "unknown",
+  };
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("an error_code failure with generation=0 (invalid) but a genuine provider_turn_sha256 still fails, not masked by call A (finding 1, round 9)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  apiObservations[1] = {
+    ...apiObservations[1],
+    generation: 0,
+    outcome: "needs_input",
+    error_code: "LOCATION_AMBIGUOUS",
+  };
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "api_dispatch_observation_failed_duplicated_or_unbound_for_call",
+  );
+});
+
+test("a SUCCESSFUL apiObservations entry missing only provider_turn_sha256 stays not_run on its own and does not block call A's clean pass (finding 1, round 9 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  apiObservations[1] = omit(apiObservations[1], "provider_turn_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex round-9 reopen, finding 2: native-provider-observation.ts
+// retains a replayed response.function_call_arguments.done frame verbatim
+// on the wire (openai-realtime-duplex-session.ts only dedupes which replay
+// actually triggers dispatch, by ignoring a repeated event_id for execution
+// purposes -- it does not suppress the observation). The evaluator counted
+// any second arguments_complete row for a call as contamination, which
+// mistook this legitimate same-socket replay of the SAME completion for a
+// cross-connection/tool identity conflict. ---
+
+test("a verbatim arguments.done replay (same socket/call/turn/tool, identical event_id_sha256, strictly increasing sequence) passes instead of failing as a false identity conflict (finding 2, round 9)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [d, x, { ...x, sequence: 4 }, p, r, s];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "pass");
+  assert.equal(
+    result.reason,
+    "verified_single_call_argument_delta_gate_before_dispatch_and_result",
+  );
+});
+
+test("a replayed arguments.done on a DIFFERENT connection is still a genuine identity conflict, not a verified replay (finding 2, round 9 regression guard)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [
+    d,
+    x,
+    { ...x, sequence: 4, connection_sha256: CONN_B },
+    p,
+    r,
+    s,
+  ];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("a replayed arguments.done whose own sequence does not strictly increase is still a violation, not a verified replay (finding 2, round 9 regression guard)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete"), sequence: 4 };
+  const events = [d, x, { ...x, sequence: 3 }, p, r, s];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("a second arguments_complete under a DIFFERENT event_id_sha256 (a genuinely separate completion, not a replay) is still a violation (finding 2, round 9 regression guard)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [
+    d,
+    x,
+    { ...x, sequence: 4, event_id_sha256: digest("complete-2") },
+    p,
+    r,
+    s,
+  ];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("a duplicate tool_result_sent with no event_id_sha256 at all is still a witnessed violation, not a verified replay (finding 2, round 9 regression guard)", () => {
+  const events = fullCall();
+  const resultIdx = events.findIndex(
+    (e) => e.event_type === "tool_result_sent",
+  );
+  events.push({ ...events[resultIdx], sequence: 6 });
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
 test("Gemini Live stays not_run with the original protocol-boundary reason regardless of event shape", () => {
   const result = run(fullCall(), { provider: "gemini_live" });
   assert.equal(result.status, "not_run");

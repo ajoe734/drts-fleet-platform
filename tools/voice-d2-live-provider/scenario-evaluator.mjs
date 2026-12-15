@@ -217,6 +217,62 @@ function hasValidWireTurn(event) {
 function hasValidToolNameField(event) {
   return typeof event.tool_name === "string" && event.tool_name.length > 0;
 }
+function hasValidEventId(event) {
+  return isHexDigest(event.event_id_sha256);
+}
+
+// native-provider-observation.ts:83-102 retains a replayed
+// response.function_call_arguments.done frame verbatim on the wire
+// (openai-realtime-duplex-session.ts:922-930,982-990 only dedupes which
+// one actually triggers dispatch, by ignoring a repeated event_id for
+// EXECUTION purposes -- the observation layer itself emits both). A second
+// arguments_complete/tool_result_sent row for a call is therefore not
+// automatically a contamination/duplicate-dispatch violation: it may be the
+// provider replaying the SAME underlying completion. That is only provable
+// when every row in the group shares this call's own connection, turn and
+// tool (the ordinary per-field/per-group checks already enforce those
+// elsewhere) AND an identical, genuine event_id_sha256, AND each row's own
+// `sequence` strictly increases in the order the rows were witnessed
+// (array position) -- a replay the real transport sent later must carry a
+// later sequence number on the same socket, never an equal or earlier one.
+// Any row whose event_id differs (a genuinely separate completion, not a
+// replay) or whose sequence does not strictly increase falls through to the
+// ordinary duplicate-stage violation below. When verified, only the FIRST
+// occurrence (lowest index) is used for every subsequent lookup/order
+// check -- `rows.find(...)` elsewhere already returns that first row, so no
+// other change is needed to validate order against the first completion.
+function isVerifiedStageReplayGroup(rows) {
+  if (rows.length < 2) return false;
+  const sorted = [...rows].sort((a, b) => a.index - b.index);
+  const [{ event: firstEvent }] = sorted;
+  if (
+    !hasValidConnection(firstEvent) ||
+    !hasValidWireTurn(firstEvent) ||
+    !hasValidToolNameField(firstEvent) ||
+    !hasValidEventId(firstEvent)
+  ) {
+    return false;
+  }
+  for (let i = 0; i < sorted.length; i += 1) {
+    const { event } = sorted[i];
+    if (
+      event.connection_sha256 !== firstEvent.connection_sha256 ||
+      event.provider_turn_sha256 !== firstEvent.provider_turn_sha256 ||
+      event.tool_name !== firstEvent.tool_name ||
+      event.event_id_sha256 !== firstEvent.event_id_sha256
+    ) {
+      return false;
+    }
+    if (i > 0) {
+      const prevEvent = sorted[i - 1].event;
+      if (!hasValidSequence(prevEvent) || !hasValidSequence(event)) {
+        return false;
+      }
+      if (!(event.sequence > prevEvent.sequence)) return false;
+    }
+  }
+  return true;
+}
 
 // Composite "fully bound" checks -- used ONLY to gate a PASS (every field a
 // stage is contractually required to carry must be genuinely present), never
@@ -368,16 +424,11 @@ function evaluateArgumentDispatchBinding(
     const rows = providerRowsByCall.get(callId) ?? [];
     const callScopedApi = apiRowsByCall.get(callId) ?? [];
 
-    const stageCounts = new Map();
-    for (const { event } of rows) {
-      stageCounts.set(
-        event.event_type,
-        (stageCounts.get(event.event_type) ?? 0) + 1,
-      );
-    }
-    const hasDuplicateStage = DEDUPE_SENSITIVE_PROVIDER_STAGES.some(
-      (stage) => (stageCounts.get(stage) ?? 0) > 1,
-    );
+    const hasDuplicateStage = DEDUPE_SENSITIVE_PROVIDER_STAGES.some((stage) => {
+      const stageRows = rows.filter(({ event }) => event.event_type === stage);
+      if (stageRows.length <= 1) return false;
+      return !isVerifiedStageReplayGroup(stageRows);
+    });
     if (hasDuplicateStage) {
       sawContamination = true;
       continue;
@@ -539,14 +590,13 @@ function evaluateArgumentDispatchBinding(
       continue;
     }
 
-    // The apiObservations entry's OWN fields (case_id + call_id_sha256
-    // identity already proved by apiRowsByCall; a genuine generation and
-    // provider_turn_sha256) are sufficient on their own to confirm whether
-    // the backend's formal dispatch for this exact call failed -- this is
-    // independent of whether the provider wire separately names a matching
-    // tool_name. Matching `toolName` against the provider side is required
-    // only for a PASS (full bidirectional binding), never to recognize a
-    // failure the API already independently recorded for this call.
+    // `obsIsGenuine` requires BOTH a genuine generation AND a genuine
+    // provider_turn_sha256 -- used below ONLY for the turn<->turn cross-call
+    // binding check (which genuinely needs a real turn on both sides to
+    // compare) and for the toolName match that gates a PASS. It is
+    // deliberately NOT used to decide whether this call's apiObservations
+    // entry recorded a failure (see the status_code/outcome/error_code check
+    // further below, which only needs `obs` to exist).
     const obsIsGenuine =
       obs !== undefined && hasValidGeneration(obs) && hasValidProviderTurn(obs);
     // Decoupled per-field genuineness for the cross-call binding checks
@@ -654,11 +704,25 @@ function evaluateArgumentDispatchBinding(
       }
     }
 
-    if (obsIsGenuine && !isSuccessfulDispatchObservation(obs)) {
-      // A failed/rejected/error-coded dispatch for this exact call
-      // contradicts a timeline that claims tool_result_sent -- never masked
-      // as "not_run", and never gated behind the provider side also naming
-      // this call's tool.
+    // A failed/rejected/error-coded dispatch for this exact call is proven
+    // by the apiObservations entry's OWN status_code/outcome/error_code --
+    // none of which api-observer-proxy.mjs ever derives from
+    // providerConnectionGeneration or providerTurnId/providerResponseId.
+    // Gating this on `obsIsGenuine` (which additionally demands a genuine
+    // generation AND a genuine turn) let an explicit failure the API itself
+    // already recorded disappear the instant either of those two UNRELATED
+    // fields was merely absent (e.g. the per-call `resp_${callId}` turn
+    // default being excluded, or a generation of 0) -- and, because this
+    // call's own group then fell through to the soft "incomplete evidence"
+    // gate below (never flagged as a violation), a different call's clean
+    // pass in the same case could mask it. `obs` here is already uniquely
+    // identified for this call (case_id + call_id_sha256 matched by
+    // apiRowsByCall, deduped by the ambiguity check above), so its own
+    // outcome fields are independent, sufficient proof on their own -- never
+    // masked as "not_run", and never gated behind the provider side also
+    // naming this call's tool (matching `toolName` is a PASS-only
+    // requirement, resolved further below).
+    if (obs !== undefined && !isSuccessfulDispatchObservation(obs)) {
       sawApiDispatchViolation = true;
       continue;
     }
