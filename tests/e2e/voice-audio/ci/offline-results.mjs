@@ -100,10 +100,19 @@ export function assertRunnerVersion(name, expected, actual) {
 // below); earlier revisions of this comment wrongly claimed no terminal
 // event ever carries the distinction. The whole file itself is also
 // enqueued as its own synthetic `test:enqueue` node whose `data.type` is
-// `"test"` but whose `data.name` is exactly the resolved file string
-// itself (never a real case or suite name); it never gets its own
-// `test:start`, so it is excluded by name rather than relying on that
-// absence. A skipped case still fires `test:pass` with `data.skip` set,
+// `"test"` but whose `data.name` is exactly whatever file string the
+// caller itself passed to `run({ files })` (never a real case or suite
+// name); an earlier revision of this comment wrongly claimed it never
+// gets its own `test:start` at all - a process-level failure that
+// surfaces *after* registration (a top-level `throw`, or an uncaught
+// rejection from outside any hook) really does give this synthetic node
+// its own `test:start`/`test:fail` triple, with `details.type: "test"`.
+// It is excluded below by resolving `data.name` against `cwd` and
+// comparing to this same event's own `data.file` - never by comparing
+// `data.name` to the caller's `files` string directly, which breaks the
+// moment that string and what was actually passed to `run()` differ by
+// something as small as a leading `./`. A skipped case still fires
+// `test:pass` with `data.skip` set,
 // and a todo case fires `test:pass` or `test:fail` with `data.todo` set;
 // either key can hold an *empty string* reason, so presence of the key -
 // not its truthiness - is what means skip/todo. A subtest cancelled by a
@@ -172,6 +181,21 @@ function nodeEventKey(file, nesting, name) {
   return `${file}\u0000${nesting}\u0000${name}`;
 }
 
+// True for the whole file's own synthetic `test:enqueue`/`test:start` node
+// (`data.name` is whatever string the caller itself passed to
+// `run({ files })`, resolved against `cwd` to the exact same absolute path
+// this event's own `data.file` already carries) - resolved by path, never
+// by comparing `data.name` to a string from the caller's own separately
+// supplied `files` array, which can differ from what was actually passed
+// to `run()` by something as small as a leading `./`.
+function isSyntheticFileNode(data, cwd) {
+  return (
+    data.nesting === 0 &&
+    typeof data.name === "string" &&
+    resolve(cwd, data.name) === data.file
+  );
+}
+
 // Registration-only evidence: every suite and case gets exactly one
 // `test:enqueue` per occurrence, carrying the only field that tells leaf
 // cases apart from suites. Queued (not mapped) per key so duplicate titles
@@ -218,18 +242,32 @@ function nodeTerminalStatusQueues(events, files, cwd) {
   return queues;
 }
 
-// Row identity comes from `test:enqueue` (kept iff `type === "test"`) when
-// one exists, falling back to the terminal event's own `details.type` only
-// when no `test:enqueue` was ever recorded for this exact occurrence - never
-// from whether a `test:pass`/`test:fail` happened to arrive at all. Every
-// `test:start`, whatever it turns out to be, consumes exactly one entry
-// from *both* the type queue and the status queue for its key, so a suite
-// and a case sharing the same name and nesting never leave the other's
-// status sitting at the front of the queue for a later same-keyed
-// occurrence to inherit. A case whose process crashed before its own
-// terminal event still gets a row here, defaulted to "failed" rather than
-// silently dropped; a node resolved as `type: "suite"` is never a row
-// here, no matter how its own `test:pass`/`test:fail` reads.
+// Row identity comes from the terminal event's own `details.type` (kept iff
+// `=== "test"`) when a terminal event exists, falling back to the enqueue
+// queue's `type` only when no terminal (`test:pass`/`test:fail`) was ever
+// recorded for this exact occurrence - never the other way around. A child
+// cancelled by its parent's throwing `before()` *before it could even be
+// enqueued* still shares its `(file, nesting, name)` key with an unrelated
+// sibling occurrence that *does* get its own `test:enqueue` (e.g. a sibling
+// suite's same-named nested `describe`); since the enqueue queue only ever
+// holds that unrelated occurrence's entry while the terminal queue holds
+// this occurrence's own real evidence, preferring enqueue here would feed
+// this row the wrong type (and, worse, let it be silently skipped as a
+// "suite") purely because draining happens in `test:start` order rather
+// than by matching the right pair. Every `test:start`, whatever it turns
+// out to be, still consumes exactly one entry from *both* the type queue
+// and the status queue for its key, keeping both queues' own positions
+// advancing in lockstep even though only one of the two values decides the
+// type. A case whose process crashed before its own terminal event still
+// gets a row here, defaulted to "failed" rather than silently dropped (the
+// enqueue queue is the only source of its type in that case); a node
+// resolved as `type: "suite"` is never a row here, no matter how its own
+// `test:pass`/`test:fail` reads. The whole file's own synthetic node
+// (`isSyntheticFileNode`) is excluded before any of the above, even though
+// a process-level failure after registration can give it its own
+// `test:start`/`test:fail` with `details.type: "test"` - it is never a
+// case in its own right, just this file's process attributing its own
+// failure to a node named after itself.
 function nodeTestRows(events, files, cwd) {
   const typeQueues = nodeEnqueuedTypeQueues(events, files, cwd);
   const statusQueues = nodeTerminalStatusQueues(events, files, cwd);
@@ -242,6 +280,7 @@ function nodeTestRows(events, files, cwd) {
       continue;
     const file = resolveKnownFile(files, cwd, data.file);
     check(file !== undefined, "events", "unknown_file");
+    if (isSyntheticFileNode(data, cwd)) continue;
     const stack = ancestry.get(file) ?? [];
     stack.length = data.nesting;
     stack[data.nesting] = data.name;
@@ -250,7 +289,7 @@ function nodeTestRows(events, files, cwd) {
     const key = nodeEventKey(file, data.nesting, data.name);
     const enqueuedType = typeQueues.get(key)?.shift();
     const terminal = statusQueues.get(key)?.shift();
-    const type = enqueuedType ?? terminal?.type;
+    const type = terminal?.type ?? enqueuedType;
     check(type !== undefined, "events", "unregistered_test_start");
     if (type !== "test") continue;
 
@@ -268,25 +307,46 @@ function nodeTestRows(events, files, cwd) {
 // failure (`data.details.type: "suite"`), or a hook declared at the file's
 // own top level, outside any `describe` (`data.details.type: undefined` -
 // genuinely no `type` field at all, not `"suite"`). Both are recognised by
-// the same `!== "test"` check, rather than only matching `"suite"`. The
-// final aggregate summary (no `data.file`) is not a per-file outcome and is
-// skipped rather than mistaken for one. A file reporting more than one of
-// its own `test:summary` events is unexpected evidence, not something to
-// silently resolve by keeping the last one.
+// the same `!== "test"` check, rather than only matching `"suite"`. Such a
+// non-leaf failure always carries its own `data.file` in real Node; one
+// that does not is unexpected evidence, rejected outright rather than
+// silently skipped. The final aggregate summary (no `data.file`) is not a
+// per-file outcome on its own and is never mapped to one, but its own
+// `success` still has to agree with every per-file and non-leaf outcome
+// already gathered: real Node genuinely reports `success: false` on this
+// aggregate for a run where every per-file summary and non-leaf event this
+// function already tracked reads as passing (e.g. a process-level failure
+// outside any single file's own evidence), and that is a contradiction
+// rejected here rather than ignored by `continue`. Seeing this aggregate
+// more than once is also unexpected evidence, not something to resolve by
+// keeping the last one. A file reporting more than one of its own
+// `test:summary` events is likewise unexpected, not resolved by keeping
+// the last one.
 function nodeFileOutcomes(events, files, cwd) {
   const outcomes = new Map();
   const nonLeafFailed = new Set();
+  let sawAggregateSummary = false;
+  let aggregateFailed = false;
   for (const event of events) {
     const data = event?.data;
     if (event.type === "test:fail" && data?.details?.type !== "test") {
-      if (typeof data?.file !== "string") continue;
+      check(
+        typeof data?.file === "string",
+        "events",
+        "non_leaf_fail_missing_file",
+      );
       const file = resolveKnownFile(files, cwd, data.file);
       check(file !== undefined, "events", "unknown_file");
       nonLeafFailed.add(file);
       continue;
     }
     if (event.type !== "test:summary") continue;
-    if (typeof data?.file !== "string") continue;
+    if (typeof data?.file !== "string") {
+      check(!sawAggregateSummary, "events", "duplicate_aggregate_summary");
+      sawAggregateSummary = true;
+      if (data?.success !== true) aggregateFailed = true;
+      continue;
+    }
     const file = resolveKnownFile(files, cwd, data.file);
     check(file !== undefined, "events", "unknown_file");
     check(!outcomes.has(file), "events", "duplicate_file_summary");
@@ -298,61 +358,119 @@ function nodeFileOutcomes(events, files, cwd) {
       "events",
       "contradictory_file_outcome",
     );
+  if (aggregateFailed)
+    check(
+      nonLeafFailed.size > 0 ||
+        [...outcomes.values()].some((outcome) => outcome !== "completed"),
+      "events",
+      "contradictory_file_outcome",
+    );
   return outcomes;
 }
 
 const NODE_EXECUTION_EVENT_TYPES = new Set([
+  "test:enqueue",
   "test:start",
   "test:pass",
   "test:fail",
   "test:summary",
 ]);
 
-// Identity only, built purely from pre-execution `test:enqueue` events
-// (the "flat `node:test` registration" interception README.md:46 describes
-// COMPOSE's own collection phase as making) - never from `test:start` or
-// any later execution evidence, and never routed through `nodeTestRows`,
-// which is `mapNodeTestResults`'s own execution-reading engine. An `events`
-// array containing any execution event at all (`test:start`/`test:pass`/
-// `test:fail`/`test:summary`) is rejected outright rather than silently
-// having those events ignored, so a caller can never hand this the same
-// array it fed to `mapNodeTestResults` and have it quietly work anyway.
-// The one synthetic `test:enqueue` Node fires for the file itself is
-// excluded by its `data.name` being exactly the resolved file string -
-// never any real suite or case name - rather than by the absence of a
-// `test:start` that this function never looks at. `files` must be the
-// exact array passed to that collection's `run({ files })`.
+const NODE_REGISTRATION_NODE_TYPES = new Set(["suite", "test"]);
+
+// A real `test:enqueue` stream orders siblings breadth-first within each
+// file and carries no parent reference at all (verified against Node
+// 22.23.2: two sibling `describe`s both enqueue at `nesting: 0` *before*
+// either one's own children enqueue at `nesting: 1`, interleaved with
+// execution rather than emitted eagerly up front). A single `(file,
+// nesting)`-keyed "last seen name" stack - the only state a flat event
+// stream exposes - cannot tell two same-depth siblings' children apart
+// from each other in that ordering: the second sibling's enqueue
+// overwrites the first's slot before either sibling's own children ever
+// enqueue, so a child is matched against whichever sibling happened to
+// enqueue last rather than its real parent. Reconstructing correct
+// ancestry from that stream is therefore not a queue-draining bug to patch
+// - it needs the real parent relationship, which flat `test:enqueue`
+// events never carry. This function instead takes `registrations`: one
+// entry per file, each `{ file, children }` where `children` is the real
+// *synchronous call-nesting* structure README.md:46 describes COMPOSE's
+// own "flat `node:test` registration" interception as producing - a
+// `describe` callback body runs for real (so its own nested `describe`s and
+// `it`s are recorded with their true parent already attached), but no `it`/
+// `test` callback body is ever invoked, so no case's own assertions ever
+// run during collection. Each node is `{ type: "suite", name, children }`
+// or `{ type: "test", name }`; a node carrying a `status` field, or any
+// top-level entry whose own `type` matches a real execution event name
+// (`test:enqueue`/`test:start`/`test:pass`/`test:fail`/`test:summary`), is
+// execution evidence leaking into collection and rejected outright, not
+// silently accepted with that field ignored - so a caller can never hand
+// this the same stream it fed to `mapNodeTestResults` and have it quietly
+// work anyway. `files` must be the exact array the real collection and
+// execution runs share, the same way `mapNodeTestResults` uses it.
+function flattenNodeRegistrationNodes(file, nodes, prefix, rows) {
+  check(Array.isArray(nodes), "registrations", "invalid_registration_node");
+  for (const node of nodes) {
+    check(
+      node !== null && typeof node === "object",
+      "registrations",
+      "invalid_registration_node",
+    );
+    check(
+      !NODE_EXECUTION_EVENT_TYPES.has(node.type) && !("status" in node),
+      "registrations",
+      "execution_event_in_collection",
+    );
+    check(
+      NODE_REGISTRATION_NODE_TYPES.has(node.type) &&
+        typeof node.name === "string" &&
+        node.name !== "",
+      "registrations",
+      "invalid_registration_node",
+    );
+    const namePath = [...prefix, node.name];
+    if (node.type === "test") {
+      check(
+        !("children" in node),
+        "registrations",
+        "invalid_registration_node",
+      );
+      rows.push({ file, namePath });
+    } else {
+      flattenNodeRegistrationNodes(file, node.children, namePath, rows);
+    }
+  }
+}
+
 export function collectNodeTestIdentities(
-  events,
+  registrations,
   files,
   { cwd = process.cwd() } = {},
 ) {
-  for (const event of events)
+  check(Array.isArray(registrations), "registrations", "invalid_registrations");
+  const rows = [];
+  for (const registration of registrations) {
     check(
-      !NODE_EXECUTION_EVENT_TYPES.has(event?.type),
-      "events",
+      registration !== null && typeof registration === "object",
+      "registrations",
+      "invalid_registration",
+    );
+    check(
+      !NODE_EXECUTION_EVENT_TYPES.has(registration.type) &&
+        !("status" in registration),
+      "registrations",
       "execution_event_in_collection",
     );
-  const ancestry = new Map();
-  const rows = [];
-  for (const event of events) {
-    if (event.type !== "test:enqueue") continue;
-    const data = event?.data;
-    if (typeof data?.file !== "string" || !Number.isInteger(data?.nesting))
-      continue;
-    const file = resolveKnownFile(files, cwd, data.file);
+    check(
+      typeof registration.file === "string" &&
+        Array.isArray(registration.children),
+      "registrations",
+      "invalid_registration",
+    );
+    const file = resolveKnownFile(files, cwd, registration.file);
     check(file !== undefined, "events", "unknown_file");
-    const stack = ancestry.get(file) ?? [];
-    stack.length = data.nesting;
-    stack[data.nesting] = data.name;
-    ancestry.set(file, stack);
-    if (data.nesting === 0 && data.name === file) continue;
-    if (data.type !== "test") continue;
-    rows.push({
-      file,
-      namePath: [...stack.slice(0, data.nesting), data.name],
-    });
+    flattenNodeRegistrationNodes(file, registration.children, [], rows);
   }
+  check(rows.length > 0, "registrations", "no_node_cases");
   return rows;
 }
 
@@ -372,12 +490,25 @@ export function mapNodeTestResults(
   // but it can only ever *downgrade* a file this run's own evidence already
   // shows as "completed" - it can never upgrade one this evidence already
   // shows as failed (a missing/`success:false` summary, or a suite/hook
-  // failure contradicting a "success" summary) back up to "completed".
+  // failure contradicting a "success" summary) back up to "completed". When
+  // supplied, it is always called and its return value always validated
+  // against `PROCESS_OUTCOMES` - even when this run's own evidence already
+  // shows "failed" - rather than short-circuiting straight to "failed"
+  // without ever looking at what the caller returned; only the *result* of
+  // that downgrade-only rule, never the validation itself, is skipped once
+  // intrinsic evidence already shows failure.
   const summaries = nodeFileOutcomes(events, files, cwd);
   const outcomeFor = (file, index) => {
     const intrinsic = summaries.get(file) ?? "failed";
-    if (intrinsic === "failed") return "failed";
-    return processOutcomeFor ? processOutcomeFor(file, index) : intrinsic;
+    const provided = processOutcomeFor
+      ? processOutcomeFor(file, index)
+      : intrinsic;
+    check(
+      PROCESS_OUTCOMES.has(provided),
+      "processOutcome",
+      "unknown_process_outcome",
+    );
+    return intrinsic === "failed" ? "failed" : provided;
   };
   return { tests, files: groupFiles(files, tests, outcomeFor) };
 }
@@ -505,11 +636,21 @@ export function mapVitestTestResults(testModules, { processOutcomeFor } = {}) {
   // while every case it ran is individually "passed". `processOutcomeFor`
   // can only ever *downgrade* an instance this module's own `state()`
   // already shows as "passed" - it can never upgrade one already shown
-  // failed back up to "completed".
+  // failed back up to "completed". When supplied, it is always called and
+  // its return value always validated against `PROCESS_OUTCOMES` - even
+  // when `state()` already shows failed - rather than short-circuiting
+  // straight to "failed" without ever looking at what the caller returned.
   const outcomeFor = (file, index) => {
     const intrinsic = moduleStates[index] === "passed" ? "completed" : "failed";
-    if (intrinsic === "failed") return "failed";
-    return processOutcomeFor ? processOutcomeFor(file, index) : intrinsic;
+    const provided = processOutcomeFor
+      ? processOutcomeFor(file, index)
+      : intrinsic;
+    check(
+      PROCESS_OUTCOMES.has(provided),
+      "processOutcome",
+      "unknown_process_outcome",
+    );
+    return intrinsic === "failed" ? "failed" : provided;
   };
   return { tests, files: groupFiles(files, tests, outcomeFor) };
 }

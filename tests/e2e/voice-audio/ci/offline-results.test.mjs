@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { after, mock, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   assertRunnerVersion,
   collectNodeTestIdentities,
@@ -86,7 +87,7 @@ process.stdout.write(JSON.stringify(events));
 // repository-relative string `discoverOfflineFiles` itself would resolve,
 // exercising the real absolute-vs-relative boundary end to end instead of
 // a test-only string substitution standing in for it.
-function withRealRepoFixtureDir(files, body) {
+async function withRealRepoFixtureDir(files, body) {
   const dir = join(
     fixtureRoot,
     `real-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -95,7 +96,11 @@ function withRealRepoFixtureDir(files, body) {
   try {
     for (const [name, content] of Object.entries(files))
       writeFileSync(join(dir, name), content);
-    return body(dir);
+    // Awaited here, not merely returned: an async `body` that itself
+    // `await`s (e.g. the dynamic `import()` inside
+    // `collectNodeRegistrationTree`) would otherwise still be in flight
+    // when `finally` removes `dir` out from under it.
+    return await body(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -152,14 +157,60 @@ function remapRows(rows, filename) {
   return rows.map((row) => ({ ...row, file: asRepoFile(row.file, filename) }));
 }
 
-// `collectNodeTestIdentities` now rejects any execution event outright, so
-// every call site below feeds it this pre-execution slice of the same real
-// `run()` stream - never the full `events` array also handed to
-// `mapNodeTestResults` - keeping the two calls' inputs structurally
-// incapable of sharing execution evidence, rather than merely discarding
-// the status it reads.
-function registrationEventsOnly(events) {
-  return events.filter((event) => event.type === "test:enqueue");
+// `collectNodeTestIdentities` takes `{ file, children }` registration trees
+// (README.md:46's "flat `node:test` registration" interception), never the
+// real `run()` event stream `mapNodeTestResults` reads - the two calls
+// below are fed structurally incompatible inputs, not just the same stream
+// with its status fields discarded. This builds that tree for real, from a
+// *separate* recording API - never `node:test` itself, never a loader hook
+// replacing it, and never anything that skips a real `node:test` run
+// anywhere else in this file - whose own `describe` runs its callback body
+// synchronously for real (so real nesting produces real ancestry, with no
+// breadth-first reconstruction involved at all) while its `it`/`test` never
+// invokes the case callback, so no case body - and none of its own
+// assertions - ever executes during this collection. `source` must import
+// `describe`/`it`/`test` from the literal specifier
+// `./__registration_recorder__.mjs`; this writes that recorder next to it
+// in `dir` and returns the tree via a plain dynamic `import()` in this same
+// process, no subprocess and no module customization hook involved.
+async function collectNodeRegistrationTree(dir, filename, source) {
+  const recorderPath = join(dir, "__registration_recorder__.mjs");
+  writeFileSync(
+    recorderPath,
+    `
+let root = { children: [] };
+let stack = [root];
+export function describe(name, a, b) {
+  const fn = typeof a === "function" ? a : b;
+  const node = { type: "suite", name, children: [] };
+  stack.at(-1).children.push(node);
+  stack.push(node);
+  try {
+    if (fn) fn();
+  } finally {
+    stack.pop();
+  }
+}
+function recordTest(name) {
+  stack.at(-1).children.push({ type: "test", name });
+}
+export function test(name) {
+  recordTest(name);
+}
+export const it = test;
+export function __getTree() {
+  return root.children;
+}
+`,
+  );
+  const registrationPath = join(
+    dir,
+    `__registration_${Math.random().toString(36).slice(2)}__.mjs`,
+  );
+  writeFileSync(registrationPath, source);
+  const recorder = await import(pathToFileURL(recorderPath).href);
+  await import(pathToFileURL(registrationPath).href);
+  return { file: resolvePath(dir, filename), children: recorder.__getTree() };
 }
 
 test("node:test really fires test:pass for a skipped case, and the mapper still refuses it credit", async () => {
@@ -193,10 +244,18 @@ test("fails", () => assert.equal(1, 2));
         { name: "EvidenceError", code: "execution_event_in_collection" },
       );
 
+      const registration = await collectNodeRegistrationTree(
+        dir,
+        filename,
+        `
+import { test } from "./__registration_recorder__.mjs";
+test("passes");
+test("skips");
+test("fails");
+`,
+      );
       const identities = remapRows(
-        collectNodeTestIdentities(registrationEventsOnly(events), [filename], {
-          cwd: dir,
-        }),
+        collectNodeTestIdentities([registration], [filename], { cwd: dir }),
         filename,
       );
       assert.deepEqual(identities.map((row) => row.namePath).sort(), [
@@ -292,11 +351,17 @@ test("same title", () => assert.ok(true));
 `,
     },
     async (dir) => {
-      const events = await runNodeFixture(dir, filename);
+      const registration = await collectNodeRegistrationTree(
+        dir,
+        filename,
+        `
+import { test } from "./__registration_recorder__.mjs";
+test("same title");
+test("same title");
+`,
+      );
       const identities = remapRows(
-        collectNodeTestIdentities(registrationEventsOnly(events), [filename], {
-          cwd: dir,
-        }),
+        collectNodeTestIdentities([registration], [filename], { cwd: dir }),
         filename,
       );
       assert.equal(identities.length, 2);
@@ -391,6 +456,18 @@ throw new Error("boom after registration");
         "the case itself must still report passed",
       );
 
+      // The top-level `throw` really does give the file's own synthetic
+      // node a `test:start`/`test:fail` of its own (`data.name` equal to
+      // the file string, `details.type: "test"`) - it must never surface
+      // as a spurious extra case row named after the file itself.
+      assert.ok(
+        events.some(
+          (event) =>
+            event.type === "test:start" && event.data?.name === filename,
+        ),
+        "Node really does give the file's own synthetic node a test:start here",
+      );
+
       // No `processOutcomeFor` override: the default must read the real
       // `test:summary` evidence, not assume completion.
       const { tests, files } = mapNodeTestResults(events, [filename], {
@@ -399,6 +476,11 @@ throw new Error("boom after registration");
       assert.equal(
         tests.find((row) => row.namePath[0] === "passes").status,
         "passed",
+      );
+      assert.equal(
+        tests.length,
+        1,
+        "the file's own synthetic node must never leak in as a second, bogus case row",
       );
       assert.equal(files[0].status, "failed");
     },
@@ -514,6 +596,113 @@ test("passes", () => {});
   );
 });
 
+test("the final aggregate test:summary (no data.file) reporting success:false while every per-file and non-leaf outcome already read passing is a contradiction, not a silently skipped event", async () => {
+  const filename = "node-aggregate-false.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-aggregate-false-",
+    {
+      [filename]: `
+import { test } from "node:test";
+test("passes", () => {});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const aggregateIndex = events.findIndex(
+        (event) =>
+          event.type === "test:summary" && typeof event.data?.file !== "string",
+      );
+      assert.ok(
+        aggregateIndex !== -1,
+        "real Node really does emit a final aggregate test:summary with no data.file",
+      );
+      assert.equal(
+        events[aggregateIndex].data.success,
+        true,
+        "this run's own aggregate genuinely reads success:true before the mutation below",
+      );
+      const mutated = [...events];
+      mutated[aggregateIndex] = {
+        ...mutated[aggregateIndex],
+        data: { ...mutated[aggregateIndex].data, success: false },
+      };
+      // Every per-file summary and non-leaf event this run produced still
+      // reads passing; only the aggregate was mutated. Silently skipping
+      // this aggregate (as a non-per-file event) would still return
+      // files: [{ status: "passed" }] here.
+      assert.throws(
+        () => mapNodeTestResults(mutated, [filename], { cwd: dir }),
+        { name: "EvidenceError", code: "contradictory_file_outcome" },
+      );
+    },
+  );
+});
+
+test("the final aggregate test:summary appearing more than once is rejected rather than resolved by keeping the last one", async () => {
+  const filename = "node-aggregate-duplicate.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-aggregate-duplicate-",
+    {
+      [filename]: `
+import { test } from "node:test";
+test("passes", () => {});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const aggregate = events.find(
+        (event) =>
+          event.type === "test:summary" && typeof event.data?.file !== "string",
+      );
+      assert.ok(aggregate, "real Node really does emit this aggregate");
+      const duplicated = [...events, aggregate];
+      assert.throws(
+        () => mapNodeTestResults(duplicated, [filename], { cwd: dir }),
+        { name: "EvidenceError", code: "duplicate_aggregate_summary" },
+      );
+    },
+  );
+});
+
+test("a non-leaf test:fail event missing its own data.file is rejected rather than silently skipped", async () => {
+  const filename = "node-suite-hook-fail-no-file.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-suite-hook-fail-no-file-",
+    {
+      [filename]: `
+import { describe, it, after } from "node:test";
+describe("outer", () => {
+  it("leaf", () => {});
+  after(() => { throw new Error("boom"); });
+});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      const suiteFailIndex = events.findIndex(
+        (event) =>
+          event.type === "test:fail" && event.data?.details?.type === "suite",
+      );
+      assert.ok(
+        suiteFailIndex !== -1,
+        "real Node really does report the suite's own hook failure as a non-leaf test:fail with data.file present",
+      );
+      assert.equal(typeof events[suiteFailIndex].data.file, "string");
+      const mutated = [...events];
+      const dataWithoutFile = { ...mutated[suiteFailIndex].data };
+      delete dataWithoutFile.file;
+      mutated[suiteFailIndex] = {
+        ...mutated[suiteFailIndex],
+        data: dataWithoutFile,
+      };
+      assert.throws(
+        () => mapNodeTestResults(mutated, [filename], { cwd: dir }),
+        { name: "EvidenceError", code: "non_leaf_fail_missing_file" },
+      );
+    },
+  );
+});
+
 test('a hook thrown at a file\'s own top level (outside any describe) fails that file even though its own test:summary.success reads true, and details.type is undefined rather than "suite"', async () => {
   const filename = "node-top-level-hook-fail.test.mjs";
   await withFixtureDir(
@@ -579,6 +768,39 @@ throw new Error("boom after registration");
         processOutcomeFor: () => "completed",
       });
       assert.equal(files[0].status, "failed");
+    },
+  );
+});
+
+test("an unknown or missing processOutcomeFor return value is rejected even when this run's own evidence already shows the file failed, never silently short-circuited to 'failed' unvalidated", async () => {
+  const filename = "node-summary-false-bogus-override.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-summary-false-bogus-override-",
+    {
+      [filename]: `
+import { test } from "node:test";
+test("passes", () => {});
+throw new Error("boom after registration");
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      assert.throws(
+        () =>
+          mapNodeTestResults(events, [filename], {
+            cwd: dir,
+            processOutcomeFor: () => "bogus",
+          }),
+        { name: "EvidenceError", code: "unknown_process_outcome" },
+      );
+      assert.throws(
+        () =>
+          mapNodeTestResults(events, [filename], {
+            cwd: dir,
+            processOutcomeFor: () => undefined,
+          }),
+        { name: "EvidenceError", code: "unknown_process_outcome" },
+      );
     },
   );
 });
@@ -651,6 +873,73 @@ describe("s", () => {
   );
 });
 
+test("a before()-cancelled child sharing its (file, nesting, name) key with an unrelated sibling's nested describe keeps its own row rather than vanishing into that sibling's suite type", async () => {
+  const filename = "node-before-throws-key-collision.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-before-throws-collision-",
+    {
+      [filename]: `
+import { describe, it, before } from "node:test";
+describe("s1", () => {
+  before(() => { throw new Error("boom"); });
+  it("leaf", () => {});
+});
+describe("s2", () => {
+  describe("leaf", () => {
+    it("x", () => {});
+  });
+});
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      // Real Node never enqueues `s1`'s cancelled child at all, but does
+      // enqueue `s2`'s nested `describe("leaf", ...)` as a `"suite"` - both
+      // share the exact same `(file, nesting: 1, name: "leaf")` key.
+      assert.ok(
+        !events.some(
+          (event) =>
+            event.type === "test:enqueue" &&
+            event.data?.nesting === 1 &&
+            event.data?.name === "leaf" &&
+            event.data?.type === "test",
+        ),
+        "s1's cancelled leaf must never itself enqueue as a test",
+      );
+      assert.ok(
+        events.some(
+          (event) =>
+            event.type === "test:enqueue" &&
+            event.data?.nesting === 1 &&
+            event.data?.name === "leaf" &&
+            event.data?.type === "suite",
+        ),
+        "s2's nested describe('leaf', ...) must enqueue as a suite under the same key",
+      );
+
+      const { tests, files } = mapNodeTestResults(events, [filename], {
+        cwd: dir,
+      });
+      const s1Leaf = tests.find(
+        (row) => row.namePath.length === 2 && row.namePath[0] === "s1",
+      );
+      assert.ok(
+        s1Leaf,
+        "the cancelled s1>leaf row must not disappear because s2's same-keyed describe('leaf', ...) looks like a suite",
+      );
+      assert.equal(s1Leaf.status, "cancelled");
+      const s2X = tests.find((row) => row.namePath.at(-1) === "x");
+      assert.ok(s2X, "s2's real leaf case x must still get its own row");
+      assert.equal(s2X.status, "passed");
+      // Exactly two leaf rows: s2's own describe("leaf", ...) suite is
+      // never a row, and s1's own describe("s1", ...) suite is never one
+      // either.
+      assert.equal(tests.length, 2);
+      assert.equal(files[0].status, "failed");
+    },
+  );
+});
+
 test("two nested Node describes around one it produce exactly one leaf case end to end, verified against a genuine repository-relative path rather than remapRows' tmpdir substitution", async () => {
   const filename = "node-nested-describe.test.mjs";
   await withRealRepoFixtureDir(
@@ -667,10 +956,19 @@ describe("outer", () => {
     async (dir) => {
       const file = join(dir, filename);
       const events = runNodeFixtureAtRepoPaths(file);
-      const identities = collectNodeTestIdentities(
-        registrationEventsOnly(events),
-        [file],
+      const registration = await collectNodeRegistrationTree(
+        dir,
+        filename,
+        `
+import { describe, it } from "./__registration_recorder__.mjs";
+describe("outer", () => {
+  describe("inner", () => {
+    it("leaf");
+  });
+});
+`,
       );
+      const identities = collectNodeTestIdentities([registration], [file]);
       assert.equal(identities.length, 1);
       assert.deepEqual(identities[0], {
         file,
@@ -696,6 +994,100 @@ describe("outer", () => {
         status: "passed",
         files,
         tests,
+      });
+      assert.equal(verdict.offlinePassed, true);
+      assert.deepEqual(verdict.issues, []);
+    },
+  );
+});
+
+test("two independently registered sibling describes keep each child under its own real parent end to end, against real Node's breadth-first, parent-less test:enqueue ordering for the exact same structure", async () => {
+  const filename = "node-parallel-describe.test.mjs";
+  await withFixtureDir(
+    "voice-offline-results-node-parallel-describe-",
+    {
+      [filename]: `
+import { describe, it } from "node:test";
+describe("suiteA", () => { it("a1", () => {}); });
+describe("suiteB", () => { it("b1", () => {}); });
+`,
+    },
+    async (dir) => {
+      const events = await runNodeFixture(dir, filename);
+      // Real Node enqueues both nesting-0 siblings before either one's own
+      // child enqueues at nesting 1 - breadth-first, with no parent
+      // reference at all - which is exactly the ordering a flat "last seen
+      // name at this nesting" reconstruction cannot tell apart.
+      const enqueueOrder = events
+        .filter((event) => event.type === "test:enqueue")
+        .slice(1)
+        .map((event) => ({
+          nesting: event.data.nesting,
+          name: event.data.name,
+        }));
+      assert.deepEqual(enqueueOrder, [
+        { nesting: 0, name: "suiteA" },
+        { nesting: 0, name: "suiteB" },
+        { nesting: 1, name: "a1" },
+        { nesting: 1, name: "b1" },
+      ]);
+
+      // Independent pre-collection: a *separate* recording API, never
+      // node:test and never a loader hook replacing it. Its own `describe`
+      // runs for real, giving each child its real parent through real
+      // call nesting rather than a reconstructed flat key; its own `it`
+      // never invokes the case callback below - if it ever did, the throw
+      // would reject this very call and fail this test outright, proving
+      // zero case-body execution during collection.
+      const registration = await collectNodeRegistrationTree(
+        dir,
+        filename,
+        `
+import { describe, it } from "./__registration_recorder__.mjs";
+describe("suiteA", () => {
+  it("a1", () => { throw new Error("must never run during collection"); });
+});
+describe("suiteB", () => {
+  it("b1", () => { throw new Error("must never run during collection"); });
+});
+`,
+      );
+      const identities = remapRows(
+        collectNodeTestIdentities([registration], [filename], { cwd: dir }),
+        filename,
+      );
+      assert.deepEqual(
+        identities.map((row) => row.namePath).sort(),
+        [
+          ["suiteA", "a1"],
+          ["suiteB", "b1"],
+        ].sort(),
+      );
+
+      const { tests, files } = mapNodeTestResults(events, [filename], {
+        cwd: dir,
+      });
+      assert.deepEqual(
+        tests.map((row) => row.namePath).sort(),
+        [
+          ["suiteA", "a1"],
+          ["suiteB", "b1"],
+        ].sort(),
+        "real execution must agree with independent pre-collection: neither sibling's child is misattributed to the other",
+      );
+
+      const plan = buildOfflinePlan({
+        candidateSha,
+        files: [asRepoFile(filename, filename)],
+        tests: identities,
+        missingModules: [],
+      });
+      const verdict = verifyOfflineReport(plan, {
+        candidateSha,
+        planSha256: plan.planSha256,
+        status: "passed",
+        files: remapRows(files, filename),
+        tests: remapRows(tests, filename),
       });
       assert.equal(verdict.offlinePassed, true);
       assert.deepEqual(verdict.issues, []);
@@ -800,6 +1192,39 @@ test("Vitest's processOutcomeFor can only downgrade a module instance this run's
   assert.equal(mapped.files[0].status, "failed");
 });
 
+test("an unknown or missing Vitest processOutcomeFor return value is rejected even when state() already shows the module failed, never silently short-circuited to 'failed' unvalidated", () => {
+  function fakeFailedModule() {
+    const module = {
+      type: "module",
+      relativeModuleId: "always-failed.test.ts",
+      state: () => "failed",
+    };
+    const testCase = {
+      type: "test",
+      name: "case",
+      parent: module,
+      options: { mode: "run" },
+      result: () => ({ state: "passed" }),
+    };
+    module.children = { allTests: () => [testCase] };
+    return module;
+  }
+  assert.throws(
+    () =>
+      mapVitestTestResults([fakeFailedModule()], {
+        processOutcomeFor: () => "bogus",
+      }),
+    { name: "EvidenceError", code: "unknown_process_outcome" },
+  );
+  assert.throws(
+    () =>
+      mapVitestTestResults([fakeFailedModule()], {
+        processOutcomeFor: () => undefined,
+      }),
+    { name: "EvidenceError", code: "unknown_process_outcome" },
+  );
+});
+
 test("a Node run covering only one of two independently tracked files is rejected end to end by discoverOfflineFiles(trackedFiles), never silently accepted", async () => {
   const present = "node-present.test.mjs";
   const dropped = "node-dropped.test.mjs";
@@ -812,15 +1237,20 @@ test("passes", () => {});
 `,
     },
     async (dir) => {
-      // Only `present` is ever actually registered with `run()`; `dropped`
-      // is part of the independently known (COMPOSE-supplied) file tree but
-      // produced no events at all, exactly like a runner that silently
-      // drops a whole tracked file.
-      const events = await runNodeFixture(dir, present);
+      // Only `present` is ever independently registered; `dropped` is part
+      // of the independently known (COMPOSE-supplied) file tree but
+      // produced no registration at all, exactly like a runner that
+      // silently drops a whole tracked file.
+      const registration = await collectNodeRegistrationTree(
+        dir,
+        present,
+        `
+import { test } from "./__registration_recorder__.mjs";
+test("passes");
+`,
+      );
       const identities = remapRows(
-        collectNodeTestIdentities(registrationEventsOnly(events), [present], {
-          cwd: dir,
-        }),
+        collectNodeTestIdentities([registration], [present], { cwd: dir }),
         present,
       );
       const trackedFiles = [
