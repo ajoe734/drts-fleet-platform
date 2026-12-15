@@ -1709,10 +1709,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         tool === "prepare_callback" &&
         (details.payload.replaceHandoffRef ||
           details.payload.waitingHandoffRef);
+      // A historical order lookup can also carry create_owned_order.
+      // Only a durable booking operation can own a trip receipt.
       const priorTrip =
         tool === "prepare_booking" &&
         (existing ||
-          bookings?.some((i) => i.action === action || i.effect === effect));
+          bookings?.some(
+            (i) =>
+              i.operationRef &&
+              i.status === "committed" &&
+              (i.action === action || i.effect === effect),
+          ));
       if (!priorTrip && !(existing && waitingCallback))
         return save(newOperation, undefined, existing ?? undefined);
     }
@@ -1833,6 +1840,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           for (const intent of intents) {
             if (
               isDraftIntent(intent) ||
+              (!intent.operationRef && !intent.effect) ||
               (intent.effect !== effect && intent.action !== action)
             )
               continue;
