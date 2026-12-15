@@ -4470,10 +4470,23 @@ test("a second provider_disconnected on the same connection fails instead of pas
 });
 
 test("a provider_disconnected witnessed at or before its own connection's provider_connected fails instead of passing (finding 3, round 17 regression guard, close before open)", () => {
-  const K = providerConnected({ sequence: 5 });
+  // Strictly increasing sequence numbers (X(1) < K(2) < D(3) < C(4) < S(5))
+  // are required here so the generic cross-call sequence-reversal scan
+  // (`sawCrossCallSequenceViolation`, gated on array-index order vs.
+  // `sequence` order alone) stays silent and never masks whether the
+  // dedicated closeSeq-vs-openSeq check actually fires. The original
+  // K(5)/X(1) ordering put a HIGHER sequence before a LOWER one in array
+  // position on the same connection, which the generic reversal scan alone
+  // already flags -- so that version of this test could pass even if the
+  // targeted close-before-open check were deleted entirely.
   const X = providerDisconnected({ sequence: 1 });
-  const [d, c, p, r, s] = fullCall();
-  const result = run([K, X, d, c, p, r, s], {
+  const K = providerConnected({ sequence: 2 });
+  const D = { ...delta({ sequence: 3 }), event_id_sha256: digest("d") };
+  const C = { ...complete({ sequence: 4 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 5 });
+  const result = run([X, K, D, C, P, R, S], {
     apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
   });
   assert.equal(result.status, "fail");
@@ -4481,4 +4494,127 @@ test("a provider_disconnected witnessed at or before its own connection's provid
     result.reason,
     "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
   );
+});
+
+// --- Gemini same-version independent-review reopen (round 18): the round-17
+// finding 2b fix required a provider-wire `connection` to exist for the call
+// contributing the apiTurn binding before it was even collected, and
+// resolved that binding's session/generation ONLY from the connection-wide
+// aggregates (never from the apiObservations row's own, directly-witnessed
+// session/generation). A call whose apiObservations entry directly carries
+// its OWN genuine session AND generation but has no provider-wire row at
+// all (a pure API-side observation), or whose wire row's own
+// connection_sha256 is absent/invalid, was silently excluded from this
+// check entirely -- letting it reuse another call's apiTurn under a
+// different generation of the same session without ever being caught. ---
+
+test("a session+apiTurn conflict is caught when the conflicting call has NO provider-wire row at all (finding 2b, round 18 regression fix: API-only call reusing another call's apiTurn)", () => {
+  const A = fullCall({ generation: 1 });
+  const apiObservations = [
+    apiObservationFor({ generation: 1, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      generation: 2,
+      turn: API_TURN_A,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(A, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a session+apiTurn conflict is caught when the conflicting call's wire rows lack a genuine connection_sha256 (finding 2b, round 18 regression fix: wire row with no connection)", () => {
+  const A = fullCall({ generation: 1 });
+  const [db, cb, pb, rb, sb] = fullCall({
+    callId: CALL_B,
+    turn: TURN_B,
+    generation: 2,
+  });
+  const events = [
+    ...A,
+    omit(db, "connection_sha256"),
+    omit(cb, "connection_sha256"),
+    pb,
+    rb,
+    omit(sb, "connection_sha256"),
+  ];
+  const apiObservations = [
+    apiObservationFor({ generation: 1, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      generation: 2,
+      turn: API_TURN_A,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a session+apiTurn+generation conflict is caught when Call A's session is proven only via a same-connection helper call AND the conflicting call is API-only (finding 2b, round 18 regression fix: split-evidence session + API-only reused turn)", () => {
+  const CALL_C = "3".repeat(64);
+  const A = fullCall({ generation: 1 });
+  const [dc, cc, pc, rc, sc] = fullCall({
+    callId: CALL_C,
+    turn: TURN_B,
+    generation: 1,
+  });
+  const events = [
+    ...A,
+    { ...dc, sequence: 6 },
+    { ...cc, sequence: 7 },
+    pc,
+    rc,
+    { ...sc, sequence: 8 },
+  ];
+  const apiObservations = [
+    // Call A: generation proven directly, but no direct session -- its
+    // session is only resolvable via the connection-wide aggregate, which
+    // Call C (below) is the one that actually proves.
+    apiObservationFor({ generation: 1 }),
+    // Call C: shares Call A's connection and proves SESSION_A for it.
+    apiObservationFor({
+      callId: CALL_C,
+      generation: 1,
+      turn: API_TURN_B,
+      sessionHash: SESSION_A,
+    }),
+    // Call B: API-only (no provider-wire row at all), directly witnesses
+    // SESSION_A + generation 2 while reusing Call A's apiTurn.
+    apiObservationFor({
+      callId: CALL_B,
+      generation: 2,
+      turn: API_TURN_A,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("an API-only call sharing the SAME session+generation+apiTurn as a fully-bound call is not a false conflict (finding 2b, round 18 regression guard: consistent API-only duplicate)", () => {
+  const A = fullCall({ generation: 1 });
+  const apiObservations = [
+    apiObservationFor({ generation: 1, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      generation: 1,
+      turn: API_TURN_A,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(A, { apiObservations });
+  assert.equal(result.status, "pass");
 });

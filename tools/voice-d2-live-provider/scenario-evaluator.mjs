@@ -1182,19 +1182,30 @@ function evaluateArgumentDispatchBinding(
     // this check used to miss transplants backed by an incomplete or absent
     // apiObservations entry, or by a call-less response-level row.
 
-    // Gemini round-17 finding 2b support: collect this call's own
-    // connection and its apiObservations entry's own API-side turn --
-    // gated ONLY on `obsHasValidProviderTurn`, deliberately never also
-    // requiring the SAME row to carry a genuine session or generation. The
-    // actual generation<->session<->apiTurn conflict check runs once after
-    // this loop, resolving each binding's session and generation from the
-    // connection-wide `sessionByConnection`/`connectionGenerationByConnection`
-    // aggregates instead of this single row's own fields -- see the
-    // aggregate pass below for why (split-field evidence across two
-    // DIFFERENT calls sharing one connection).
-    if (connection !== undefined && obsHasValidProviderTurn) {
+    // Gemini round-17 finding 2b support (round-18 regression fix): collect
+    // this call's own connection, its apiObservations entry's own API-side
+    // turn, AND -- when this exact row genuinely carries them -- this row's
+    // OWN session/generation directly, gated ONLY on `obsHasValidProviderTurn`
+    // for the group as a whole. Requiring `connection !== undefined` here (a
+    // provider-wire row to exist for this call at all) let a purely
+    // API-observed call -- one with no provider-wire row, or whose wire row
+    // lacks a genuine connection_sha256 -- disappear entirely from this
+    // check, even though its apiObservations entry's own session_sha256 and
+    // generation are already genuine, directly-witnessed facts on their own,
+    // needing no connection to resolve them. The actual
+    // generation<->session<->apiTurn conflict check runs once after this
+    // loop, preferring this row's own directly-witnessed session/generation
+    // and falling back to the connection-wide
+    // `sessionByConnection`/`connectionGenerationByConnection` aggregates
+    // only when this row itself did not carry the field AND a connection is
+    // available -- see the aggregate pass below for why (split-field
+    // evidence across two DIFFERENT calls sharing one connection still needs
+    // the fallback).
+    if (obsHasValidProviderTurn) {
       sessionApiTurnConnectionBindings.push({
         connection,
+        session: obsHasValidSession ? obs.session_sha256 : undefined,
+        generation: obsHasValidGenerationBinding ? obs.generation : undefined,
         apiTurn: obs.provider_turn_sha256,
       });
     }
@@ -1287,27 +1298,46 @@ function evaluateArgumentDispatchBinding(
   }
 
   // Gemini round-17 finding 2b (replaces the Codex round-16 finding 3b
-  // per-call check): api-observer-proxy.mjs's API-side turn is
-  // hash(response_id) ALONE, and openai-realtime-duplex-session.ts's
-  // knownResponseIds persist across reconnect() -- a genuine OpenAI response
-  // id can never legitimately be witnessed under two DIFFERENT connection
-  // generations of the SAME proven live session. The old check only fired
-  // when a SINGLE apiObservations row carried its own session, generation
-  // AND turn together, so a call whose entry split that evidence with a
-  // DIFFERENT call on the SAME connection (one call's entry proving the
-  // session, another's proving the generation) escaped detection. Each
-  // binding's session and generation are resolved here from the
-  // connection-wide aggregates proven above (`sessionByConnection`,
-  // `connectionGenerationByConnection`), never from the single row that
-  // supplied the apiTurn -- a connection with no proven session or no
-  // proven generation at all is simply excluded, never inferred.
+  // per-call check; round-18 regression fix): api-observer-proxy.mjs's
+  // API-side turn is hash(response_id) ALONE, and
+  // openai-realtime-duplex-session.ts's knownResponseIds persist across
+  // reconnect() -- a genuine OpenAI response id can never legitimately be
+  // witnessed under two DIFFERENT connection generations of the SAME proven
+  // live session. The old (round-16) check only fired when a SINGLE
+  // apiObservations row carried its own session, generation AND turn
+  // together, so a call whose entry split that evidence with a DIFFERENT
+  // call on the SAME connection escaped detection -- round-17 fixed that by
+  // resolving each binding's session/generation ONLY from the connection-wide
+  // aggregates proven above, but that unconditional fallback-only read
+  // required `boundConnection` to be defined at all, so a call whose
+  // apiObservations entry directly carries its OWN genuine session AND
+  // generation (no provider-wire row for that call, or that row's own
+  // connection_sha256 is absent/invalid) was skipped entirely even though
+  // its own row already proves the fact needed. This prefers each binding's
+  // own directly-witnessed `session`/`generation` (pushed above only when
+  // that exact apiObservations row itself carries it) and falls back to the
+  // connection-wide aggregates (`sessionByConnection`,
+  // `connectionGenerationByConnection`) only when the row itself did not
+  // carry the field -- a connection with no proven session or no proven
+  // generation at all, and no direct evidence either, is simply excluded,
+  // never inferred.
   const generationBySessionApiTurn = new Map();
   for (const {
     connection: boundConnection,
+    session: directSession,
+    generation: directGeneration,
     apiTurn,
   } of sessionApiTurnConnectionBindings) {
-    const session = sessionByConnection.get(boundConnection);
-    const generation = connectionGenerationByConnection.get(boundConnection);
+    const session =
+      directSession ??
+      (boundConnection !== undefined
+        ? sessionByConnection.get(boundConnection)
+        : undefined);
+    const generation =
+      directGeneration ??
+      (boundConnection !== undefined
+        ? connectionGenerationByConnection.get(boundConnection)
+        : undefined);
     if (session === undefined || generation === undefined) continue;
     const sessionApiTurnKey = `${session}:${apiTurn}`;
     const priorGenerationForSessionApiTurn =
