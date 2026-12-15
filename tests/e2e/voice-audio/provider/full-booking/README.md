@@ -106,6 +106,35 @@ Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platfor
 
 機器證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/5c47e8f18/20261215T111407Z/`。見 `history.log`、`baseline.log`、`new-voice.log`、`decision.log`、`preflight.log`、`render.log`、`branch-before.log`、`branch-after.log`、`handoff.log`、`guard-preload-after.log`、`verification.log` 及 `result.txt`。完整語音比較、工具探針、收據測試和既有離線回歸的命令與退出碼分列。未在 VM 執行產品服務、資料庫或撥號。
 
+### 第五次執行有八筆地點工具回應，沒有工具 API 紀錄
+
+[run 49530499165，job 152493234453](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530499165/job/152493234453) 對應 `cd53fc9c2362e7fab07ba340b0c69034ad4d7107`。第 11、12 步失敗，第 13 步已上傳收據。以原收據離線重播 `collect.py`，run ID、SHA、MeloTTS 與十個布林檢查通過。收據先寫入，接著因通話驗證失敗退出 1。另核對權重摘要與上述釘選值相符。27 個收集案例涵蓋缺件、重複、身分錯誤（均未寫檔）、逐項 caller 檢查與兩通結果錯誤（均留檔），以及驗證旗標齊備的合成對照。
+
+兩通 admission 皆為 201，Call-ID 不同，API 同版，雙向有聲 RTP 與 WAV 雜湊齊全。各用一條連線。資料庫皆無 proposal、覆誦、決定或 receipt，七項副作用計數為零。拒絕對照未達覆誦後否定的條件。
+
+| 案例       | 工具與停滯                                                                                | 用量與費用         |
+| ---------- | ----------------------------------------------------------------------------------------- | ------------------ |
+| B01        | 七組 `resolve_location` 及回應，無 `tool_execution`。接連三次 repeat，最後 `branch_limit` | 14 筆，US$0.097500 |
+| B01-reject | 一組 `resolve_location` 及回應，無 `tool_execution`。最後 `no_branch`                     | 6 筆，US$0.024573  |
+
+`priorSpend` 依前五個 run 和四份收據重算，含 US$0.038229 歷史支出，本輪增加 US$0.122073，累計 US$0.160302，Geo 為零。第 5 次的回應間隔為 0–8 ms，舊收據無參數和回應碼，不能判定八筆都是缺欄位。`nextTurn` 可重現重問地點的重複上限與無對應問句，但舊證據不足以判定模型實際問了什麼。保留原腳本、工具與驗收條件。
+
+#### 依 Supervisor 2026-12-15 13:00 UTC 指示補齊觀測
+
+在 Node 22.23.2 以本節末的 `offline.mjs` 命令重現。行程內使用正式 `FramedNetworkTransport`、`GeminiLiveDuplexSession`、`NativeVoiceCallRoute`、`createNativeToolCallExecutor`、`VoiceApiClient` 和 D2 觀測核心。測試替換網路、會話及能力憑證來源，HTTP 對端收到序列化請求後只回 503，未提供地點結果。離線「到達」僅指這個 HTTP 邊界，後續模型事件來自測例。線上只觀察雙向資料，不送測例。
+
+| 觸發條件                                      | 舊行為與本輪證據                                                                                                                                                                                                                                                      | 驗證邊界                                                                                                                   |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| search 缺 description、完整參數、未知鍵、空值 | `5a2a057f6` 與 `5a6565573` 的同版契約和正式 session 對照。缺 description 退回 `INVALID_TOOL_ARGUMENTS`，相同 ID 更正後通過解析仍無請求，換新 ID 才到 HTTP。未知鍵只記 `unknown_key`，空欄位只記布林                                                                   | 本版 Gemini 將缺省與 null 都預設成空物件。兩者在 list_bookings 都到 HTTP，在 resolve_location 都退回。上游合併後須重新驗證 |
+| ID 與傳送條件                                 | 空白、已消耗 ID、隔離確認的無效參數及送出拋錯都未送出提示。舊版過長 ID 搭配無效參數確有退回，搭配有效參數則在 route 被擋。雙 socket 同 ID 不串接                                                                                                                      | `id_shape` 按含代次前綴的 155 字上限分類。實際送出僅以原始 `send` 成功返回為準                                             |
+| Blob 與批次錯序                               | 舊入口 Blob 先到卻後記，`blob-before.mjs` 退出 1。新入口先編接收序號，每條連線只在觀測副本排隊。一般及延後解碼的傳輸順序與內容未變。混合批次在 `e9e02e599` 誤把結果歸給未消耗 ID 的前一筆，`729974810` 起依同一連線與接收序號核對同步退回，非同步結果對應已通過的請求 | 兩個反例修正後退出 0。正式 transport 設定 arraybuffer，Blob 僅驗觀測器。診斷失敗標示不完整並持續計費，用量無法核對仍停損   |
+
+`provider-observation.mjs` 從 worker 的套件位置載入同版契約。`provider-trace.mjs` 按正式入口呼叫 `voiceAgentToolCallSchema`。`runtime.mjs` 將結果寫入 `diagnostics.tool_calls`，保留已知工具與模式、欄位是否空白、最多八個去識別錯誤、接收順序及判定。只在記憶體用雜湊關聯，診斷不寫識別碼或雜湊。一般連線以代次前綴與正式 API 觀測對應，隔離確認另有 worker 產生的識別碼，無法對應時標 `unknown`。`next` 區分同工具重試、其他工具、模型繼續輸出、連線關閉和未知。`model_turn` 只證明有後續輸出，不能據此推斷問句內容。
+
+`VOICE-TOOL-SCHEMA-PARITY-20261215` 的 [#4039](https://github.com/ajoe734/drts-fleet-platform/pull/4039) 尚未進入本次基準 `421322ca8`，`7735061c5` 僅供差異核對。正式修正合入 dev 後再正常同步，改用該候選的 `parseVoiceProviderToolCall`，只對 undefined 採正式預設，移除舊解析及 null 與過長 ID 的舊預期。需再驗回應、兩通業務結果及同版完整 CI。
+
+主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/cd53fc9c2/20261215T1314Z/`。原收據、`budget.mjs`、`collector.py`、`baseline-fixed.log`、`blob-before.log`、`mixed-before.log`、`mixed-after.log`、`projection.log`、`check.sh` 及 `verification.log` 記錄版本與逐項結果。編譯後預載入口由 `d746e41d4` 的映像建置檢查，需另核對 hosted 結果。
+
 ### 逐項驗收
 
 | 驗收項               | 正式依據與改動                                                                                                                                                                                                      | 基準與本版差異                                                                 | 檢查與證據                                        | 待驗                                                      |
