@@ -428,7 +428,7 @@ function applyConfirmationDecided(state, event) {
   if (event.proposalVersion !== proposal.lastVersion) {
     return reject(state, REJECTIONS.STALE_GENERATION, event);
   }
-  if (proposal.expired || event.atMs > proposal.expiresMs) {
+  if (proposal.expired || event.atMs >= proposal.expiresMs) {
     return reject(state, REJECTIONS.EXPIRED_PROPOSAL, event);
   }
   const next = structuredClone(state);

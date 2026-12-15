@@ -404,6 +404,43 @@ test("presenting an older or equal generation after a newer one is itself reject
   assert.equal(result.outcome.code, REJECTIONS.STALE_GENERATION);
 });
 
+test("confirmation at expiresMs is rejected with or without a same-time tick", () => {
+  const clock = createMonotonicClock(50);
+  const proposal = {
+    callIdHash: "call-a",
+    proposalIdHash: "proposal-1",
+    proposalVersion: 1,
+  };
+  const state = ok(
+    applyEvent(readyCallState(), {
+      ...proposal,
+      type: "proposal_presented",
+      atMs: clock.now(),
+      playbackIdHash: "playback-1",
+      expiresMs: 100,
+    }),
+  );
+  const decide = (input) =>
+    applyEvent(input, {
+      ...proposal,
+      type: "confirmation_decided",
+      atMs: clock.now(),
+      decision: "confirm",
+    });
+
+  clock.advance(49);
+  ok(decide(state));
+  clock.advance(1);
+  const ticked = ok(applyEvent(state, { type: "tick", atMs: clock.now() }));
+  for (const input of [ticked, state]) {
+    const result = decide(input);
+    assert.equal(result.outcome.code, REJECTIONS.EXPIRED_PROPOSAL);
+    assert.equal(result.outcome.accepted, false);
+    assert.equal(result.state, input);
+    assert.equal(input.calls["call-a"].proposals["proposal-1"].decided, false);
+  }
+});
+
 test("a confirmation decided after its bounded expiry is rejected even without a tick", () => {
   const callIdHash = "call-a";
   let state = readyCallState(callIdHash);
