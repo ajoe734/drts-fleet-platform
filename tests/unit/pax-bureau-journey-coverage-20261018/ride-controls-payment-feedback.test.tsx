@@ -12,7 +12,10 @@ import {
   cleanup,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PassengerPaymentStatus } from "@drts/contracts";
+import type {
+  PassengerPaymentStatus,
+  PassengerTripRatingRecord,
+} from "@drts/contracts";
 import { MultiTaxiService } from "../../../apps/api/src/modules/multi-taxi/multi-taxi.service";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import RideDetailPage from "../../../apps/passenger-app-web/app/rides/[id]/page";
@@ -124,9 +127,12 @@ async function mountCompletedRide(immediate = false) {
     status: "failed" as PassengerPaymentStatus,
     amount: { amountMinor: 8500, currency: "TWD" },
   };
+  const findPassengerRating = vi.fn(
+    async (): Promise<PassengerTripRatingRecord | null> => null,
+  );
   const service = new MultiTaxiService(owned, {
     isEnabled: () => true,
-    findPassengerRating: async () => null,
+    findPassengerRating,
     findBookedPassengerQuote: async () => null,
     findPassengerPayment: async () => ({ ...payment }),
     findElectronicReceipt: async () => null,
@@ -198,7 +204,7 @@ async function mountCompletedRide(immediate = false) {
   expect(retryMessageText()).toBe(immediate ? "付款完成" : "扣款失敗");
   expect(record).toHaveBeenCalledTimes(1);
   payment.status = "captured";
-  return { payment, record, ratings, streams, view };
+  return { payment, record, ratings, streams, view, findPassengerRating };
 }
 
 async function advance(ms: number) {
@@ -214,6 +220,14 @@ async function submitOneStar() {
   });
   expect(screen.getByText("評分已送出")).toBeTruthy();
   return retryMessageText();
+}
+
+function heldRecord() {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  return { pending, release };
 }
 
 describe("UC11 payment feedback before the first scheduled read", () => {
@@ -278,12 +292,49 @@ describe("UC11 payment feedback before the first scheduled read", () => {
     expect(record).toHaveBeenCalledTimes(3);
   });
 
+  it("uses the confirmation read before an older response arrives and rejects that late failure", async () => {
+    const { record, ratings } = await mountCompletedRide();
+    const { pending, release } = heldRecord();
+    record.mockReturnValueOnce(pending);
+    await advance(3000);
+    expect(await submitOneStar()).toBe("付款完成");
+    expect(ratings).toMatchObject([{ outer: "正在確認付款狀態" }]);
+    expect(record).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      release(
+        jsonResponse({
+          ride: { order: { orderId }, payment: { status: "failed" } },
+        }),
+      );
+    });
+    expect(retryMessageText()).toBe("付款完成");
+  });
+
+  it("rechecks if the stream goes directly to an already rated ride", async () => {
+    const { record, findPassengerRating } = await mountCompletedRide();
+    const now = new Date().toISOString();
+    findPassengerRating.mockResolvedValue({
+      ratingId: "rating",
+      orderId,
+      tripId: "trip",
+      driverId: "ETA-DRIVER",
+      passengerSubjectRef: "passenger",
+      score: 1,
+      tags: [],
+      comment: null,
+      status: "active",
+      submittedAt: now,
+      updatedAt: now,
+    });
+    await advance(3000);
+    expect(screen.getByText("感謝您的評價")).toBeTruthy();
+    expect(retryMessageText()).toBe("付款完成");
+    expect(record).toHaveBeenCalledTimes(2);
+  });
+
   it("does not claim success while the same-order read is pending or let it overwrite another order", async () => {
     const { record, view } = await mountCompletedRide();
-    let release!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      release = resolve;
-    });
+    const { pending, release } = heldRecord();
     record.mockReturnValue(pending);
     await advance(3000);
     expect(retryMessageText()).toBe("正在確認付款狀態");

@@ -22,20 +22,14 @@ type PaymentRead = { status?: string } | null;
 // screen links to this order's receipt, even when the receipt isn't ready.
 // The rating UI is only a reason to re-read, never a source of payment facts.
 function ratingPhase(ride: Element, orderId: string) {
-  if (
-    !ride.querySelector(
-      `a[href="/rides/${encodeURIComponent(orderId)}/receipt"]`,
-    )
-  )
-    return;
+  const receipt = `/rides/${encodeURIComponent(orderId)}/receipt`;
+  if (!ride.querySelector(`a[href="${receipt}"]`)) return;
   for (const button of ride.querySelectorAll("button")) {
     // Before a star is selected the submit button is disabled even for canRate.
-    if (
-      button.textContent === rideText.SubmitRating ||
-      button.textContent === rideText.Submitting
-    )
-      return "available";
+    if (button.textContent === rideText.SubmitRating) return "available";
+    if (button.textContent === rideText.RatingUnavailable) return "unavailable";
   }
+  // RatingCard confirms a local POST. P5-09 can also arrive directly by SSE.
   if (
     ride.querySelector('[aria-live="polite"]')?.firstElementChild
       ?.textContent === rideText.RatingSubmitted ||
@@ -72,33 +66,29 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
     [],
   );
 
-  const readAuthority = useCallback(
-    async (fromRating = false) => {
-      const forOrder = orderRef.current;
-      const seq = ++requestSeq.current;
-      if (fromRating) setChecking(true);
-      try {
-        const response = await fetch(
-          `/api/passenger-app/review-demo/rides/${encodeURIComponent(forOrder)}/record`,
-          { cache: "no-store" },
-        );
-        if (!response.ok) return;
-        const body = await response.json().catch(() => null);
-        // Same getPassengerRideById authority view the ride page renders.
-        applyPayment(
-          seq,
-          forOrder,
-          (body?.data?.ride?.payment ?? null) as PaymentRead,
-        );
-      } catch {
-        // A failed background read keeps the last authoritative message.
-      } finally {
-        if (forOrder === orderRef.current && seq === requestSeq.current)
-          setChecking(false);
-      }
-    },
-    [applyPayment],
-  );
+  const readAuthority = useCallback(async () => {
+    const forOrder = orderRef.current;
+    const seq = ++requestSeq.current;
+    try {
+      const response = await fetch(
+        `/api/passenger-app/review-demo/rides/${encodeURIComponent(forOrder)}/record`,
+        { cache: "no-store" },
+      );
+      if (!response.ok) return;
+      const body = await response.json().catch(() => null);
+      // Same getPassengerRideById authority view the ride page renders.
+      applyPayment(
+        seq,
+        forOrder,
+        (body?.data?.ride?.payment ?? null) as PaymentRead,
+      );
+    } catch {
+      // A failed background read keeps the last authoritative message.
+    } finally {
+      if (forOrder === orderRef.current && seq === requestSeq.current)
+        setChecking(false);
+    }
+  }, [applyPayment]);
 
   useEffect(() => {
     // Never carry order A's payment message onto order B.
@@ -128,9 +118,11 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
     const observer = new MutationObserver(() => {
       if (orderRef.current !== orderId) return;
       const phase = ratingPhase(ride, orderId);
-      if (phase === previous) return;
+      if (!phase || phase === previous) return;
       previous = phase;
-      if (phase) void readAuthority(true);
+      if (phase === "unavailable") return;
+      setChecking(true);
+      void readAuthority();
     });
     observer.observe(ride, {
       childList: true,
@@ -161,7 +153,6 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
         onClick={async () => {
           if (busy) return;
           setBusy(true);
-          setChecking(false);
           const forOrder = orderId;
           const seq = ++requestSeq.current;
           try {
@@ -189,6 +180,8 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
               setMessage(t.retryFailed);
             }
           } finally {
+            if (forOrder === orderRef.current && seq === requestSeq.current)
+              setChecking(false);
             setBusy(false);
           }
         }}
