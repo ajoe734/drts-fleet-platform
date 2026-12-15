@@ -519,18 +519,30 @@ function evaluateArgumentDispatchBinding(
   // other, and the same event id coincidentally reused on a DIFFERENT
   // connection, are all unaffected.
   const CALL_LESS_EVENT_IDENTITY = Symbol("call_less_event_identity");
+  // Shared with the session-scoped reconnect check further below: a row's
+  // identity for event_id-collision purposes is always its own
+  // (call_id_sha256, event_type) pair (when the stage genuinely carries a
+  // call id) or the shared call-less marker (response_created/
+  // response_done) -- independent of which scope (connection, or a proven
+  // session spanning several connections) the two colliding rows are
+  // compared within.
+  function wireEventIdentity(event) {
+    if (!hasValidConnection(event) || !hasValidEventId(event)) {
+      return undefined;
+    }
+    if (EVENT_ID_BEARING_STAGES.has(event.event_type)) {
+      if (!isHexDigest(event.call_id_sha256)) return undefined;
+      return `${event.call_id_sha256}:${event.event_type}`;
+    }
+    if (RESPONSE_LEVEL_EVENT_ID_TYPES.has(event.event_type)) {
+      return CALL_LESS_EVENT_IDENTITY;
+    }
+    return undefined;
+  }
   const callIdsByConnectionEventId = new Map();
   indexedEvents.forEach(({ event }) => {
-    if (!hasValidConnection(event) || !hasValidEventId(event)) return;
-    let identity;
-    if (EVENT_ID_BEARING_STAGES.has(event.event_type)) {
-      if (!isHexDigest(event.call_id_sha256)) return;
-      identity = `${event.call_id_sha256}:${event.event_type}`;
-    } else if (RESPONSE_LEVEL_EVENT_ID_TYPES.has(event.event_type)) {
-      identity = CALL_LESS_EVENT_IDENTITY;
-    } else {
-      return;
-    }
+    const identity = wireEventIdentity(event);
+    if (identity === undefined) return;
     const key = `${event.connection_sha256}:${event.event_id_sha256}`;
     const bucket = callIdsByConnectionEventId.get(key) ?? new Set();
     bucket.add(identity);
@@ -567,26 +579,35 @@ function evaluateArgumentDispatchBinding(
   // can only ever have come from one response_id, so it cannot genuinely
   // correspond to two different API turns, and two DIFFERENT wire turns
   // under that same connection cannot genuinely correspond to the same API
-  // turn. Each map's key includes every dimension the invariant depends on
-  // (session for the connection<->generation bindings; connection for the
-  // turn bindings) so an unrelated normal reconnect (new connection AND new
+  // turn. Each map's key includes every dimension the invariant genuinely
+  // needs to stay unambiguous: `connectionGenerationByConnection` (forward:
+  // connection -> generation) is keyed on connection ALONE -- a
+  // connection_sha256 is already a genuine, globally-unique real-socket
+  // identity on its own, so it never needs a session to disambiguate it, and
+  // gating it on session besides would let an omitted session_sha256 on
+  // either side erase an already-proven two-generations-on-one-socket
+  // contradiction. `connectionBySessionGeneration` (reverse:
+  // session+generation -> connection) genuinely needs the session component,
+  // because a bare generation NUMBER is only unique WITHIN one session (a
+  // different session's own counter can legitimately restart from 1). This
+  // asymmetry means an unrelated normal reconnect (new connection AND new
   // generation), a normal turn change (new wire turn AND new API turn), or
   // the same generation number reused by a different session never collides
   // with a prior entry -- only a genuine, already-proven contradiction on
   // the SAME key does.
   //
-  // `sessionByConnection` is keyed on connection ALONE (no session or
+  // `sessionByConnection` is keyed on connection ALONE too (no session or
   // generation component): native-voice-route.ts opens exactly one duplex
   // socket per sessionId (:2065-2118), so a single real wire connection can
   // never genuinely belong to two different API sessions regardless of what
   // generation number either side happens to report. This is a SEPARATE
-  // invariant from connectionGenerationBySessionConnection/
-  // connectionBySessionGeneration below (which key on session+connection or
-  // session+generation and so can never notice two call groups that each
-  // supply a DIFFERENT session for the SAME connection -- changing the
-  // session changes every key that includes it, hiding the contradiction).
+  // invariant from connectionBySessionGeneration below (which keys on
+  // session+generation and so can never, on its own, notice two call groups
+  // that each supply a DIFFERENT session for the SAME connection -- changing
+  // the session changes every key that includes it, hiding the
+  // contradiction).
   const sessionByConnection = new Map();
-  const connectionGenerationBySessionConnection = new Map();
+  const connectionGenerationByConnection = new Map();
   const connectionBySessionGeneration = new Map();
   const apiTurnByConnectionWireTurn = new Map();
   const wireTurnByConnectionApiTurn = new Map();
@@ -847,6 +868,38 @@ function evaluateArgumentDispatchBinding(
       }
     }
 
+    // Forward direction (connection -> generation): keyed on connection
+    // ALONE, gated only on `obsHasValidGenerationBinding`, deliberately NOT
+    // on `obsHasValidSession`. connection_sha256 is already a genuine,
+    // globally-unique real-socket identity on its own (native-provider-
+    // observation.ts's digest()) -- it does not need a session to disambiguate
+    // it the way a bare `generation` NUMBER does (two different sessions can
+    // each legitimately count their own generations starting from 1). A real
+    // socket can still only ever have handed out ONE connection generation
+    // for its whole lifetime regardless of whether either call's
+    // apiObservations entry ALSO happened to carry a genuine session_sha256
+    // -- gating this on session let two generations proven to share one real
+    // connection disappear the instant session_sha256 was merely omitted
+    // from one or both sides.
+    if (connection !== undefined && obsHasValidGenerationBinding) {
+      const generation = obs.generation;
+      const priorGenerationForConnection =
+        connectionGenerationByConnection.get(connection);
+      if (
+        priorGenerationForConnection !== undefined &&
+        priorGenerationForConnection !== generation
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        connectionGenerationByConnection.set(connection, generation);
+      }
+    }
+
+    // Reverse direction (session+generation -> connection): a bare
+    // `generation` number is only unique WITHIN one session (a different
+    // session's own counter can legitimately reuse the same number), so this
+    // direction genuinely needs both a proven session AND a proven
+    // generation to mean anything -- unlike the forward direction above.
     if (
       connection !== undefined &&
       obsHasValidGenerationBinding &&
@@ -854,18 +907,6 @@ function evaluateArgumentDispatchBinding(
     ) {
       const session = obs.session_sha256;
       const generation = obs.generation;
-      const connectionKey = `${session}:${connection}`;
-      const priorGenerationForConnection =
-        connectionGenerationBySessionConnection.get(connectionKey);
-      if (
-        priorGenerationForConnection !== undefined &&
-        priorGenerationForConnection !== generation
-      ) {
-        sawBindingIdentityConflict = true;
-      } else {
-        connectionGenerationBySessionConnection.set(connectionKey, generation);
-      }
-
       const generationKey = `${session}:${generation}`;
       const priorConnectionForGeneration =
         connectionBySessionGeneration.get(generationKey);
@@ -960,6 +1001,46 @@ function evaluateArgumentDispatchBinding(
 
     anyBoundSuccessfulDispatchWitnessed = true;
     validPassGroup = true;
+  }
+
+  // Cross-RECONNECT event-id collisions: the scan above (:521-545,
+  // `callIdsByConnectionEventId`) only ever grouped by (connection,
+  // event_id), so it can never see a LATER socket -- opened on a genuine
+  // RECONNECT of a session already proven above, via sessionByConnection,
+  // to be the SAME live session -- reusing an EARLIER socket's event_id for
+  // a DIFFERENT call. openai-realtime-duplex-session.ts's markSeen dedupes
+  // incoming wire frames by raw event_id across the WHOLE lifetime of one
+  // OpenAiRealtimeDuplexSession, and that single dedupe set survives
+  // reconnect() (:126-130,184-185,404-432,922-930,982-990) -- a reconnect
+  // opens a NEW connection_sha256 but reuses the SAME adapter instance and
+  // its event_id history, so a frame on the new socket reusing an id the
+  // adapter already consumed on the old socket is still the real
+  // `duplicate_event_ignored` no-op, not genuine evidence, even though the
+  // two rows sit on different connection_sha256 values. This is scoped
+  // STRICTLY to connections whose session was ALREADY PROVEN above (via a
+  // genuine apiObservations session_sha256 bound to that exact connection,
+  // `sessionByConnection`) -- never to two connections merely assumed to
+  // share a session -- so two genuinely independent, unrelated sockets (no
+  // apiObservations entry ever tied either of them to a session) stay
+  // excluded exactly like the connection-scoped check above, and a
+  // DIFFERENT session's connection reusing the same event_id never
+  // collides with this one's.
+  const callIdsBySessionEventId = new Map();
+  indexedEvents.forEach(({ event }) => {
+    const identity = wireEventIdentity(event);
+    if (identity === undefined) return;
+    const session = sessionByConnection.get(event.connection_sha256);
+    if (session === undefined) return;
+    const key = `${session}:${event.event_id_sha256}`;
+    const bucket = callIdsBySessionEventId.get(key) ?? new Set();
+    bucket.add(identity);
+    callIdsBySessionEventId.set(key, bucket);
+  });
+  for (const bucket of callIdsBySessionEventId.values()) {
+    if (bucket.size > 1) {
+      sawContamination = true;
+      break;
+    }
   }
 
   if (

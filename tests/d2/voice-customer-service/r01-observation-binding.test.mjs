@@ -2039,14 +2039,15 @@ test("a missing API turn on B does not manufacture a conflict for an otherwise g
   assert.equal(result.status, "pass");
 });
 
-test("a binding conflict is never raised when neither apiObservations entry carries a session_sha256 at all (missing association stays unverified, not a violation)", () => {
-  // With neither side proving a genuine session identity, the
-  // connection<->generation cross-check has nothing to compare and must
-  // stay silent -- even though B's generation (2) differs from A's (1),
-  // which WOULD be flagged as a conflict if both carried the same
-  // session_sha256 (see the round-7 finding-1 test above). B's own missing
-  // delta still keeps B itself from passing, but nothing here must
-  // manufacture a case-level fail.
+test("the same connection bound to two different generations still fails even when neither apiObservations entry carries a session_sha256 at all (round 14 fix)", () => {
+  // connection_sha256 is already a genuine, globally-unique real-socket
+  // identity on its own (native-provider-observation.ts's digest()) -- A
+  // and B here share the SAME connection (CONN_A) yet report two different
+  // generations (1 and 2). That is already a proven contradiction
+  // regardless of whether either side's apiObservations entry ALSO happens
+  // to carry a genuine session_sha256: gating the connection<->generation
+  // check on session let this exact contradiction disappear the instant
+  // session_sha256 was merely omitted from both sides.
   const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
     bGeneration: 2,
     bSessionHash: null,
@@ -2057,6 +2058,53 @@ test("a binding conflict is never raised when neither apiObservations entry carr
     toolName: TOOL,
     turn: API_TURN_A,
   });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a missing session_sha256 on only ONE side still fails the same single-connection two-generations conflict (round 14 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bGeneration: 2,
+  });
+  apiObservations[1] = omit(apiObservations[1], "session_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a missing session_sha256 on the OTHER side still fails the same single-connection two-generations conflict (round 14 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bGeneration: 2,
+  });
+  apiObservations[0] = omit(apiObservations[0], "session_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a genuinely different connection with its own different generation, and no session proof on either side, is not a manufactured conflict (round 14 regression guard)", () => {
+  // Unlike the tests above, A and B here do NOT share a connection -- the
+  // forward connection<->generation check is keyed on connection alone, so
+  // two unrelated connections each reporting their own generation (with or
+  // without a proven session) must never collide.
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+    bGeneration: 2,
+    bSessionHash: null,
+  });
+  apiObservations[0] = omit(apiObservations[0], "session_sha256");
   const result = run(events, { apiObservations });
   assert.equal(result.status, "pass");
 });
@@ -2791,7 +2839,12 @@ test("two argument_delta chunks for the SAME call replaying the SAME event_id (s
   assert.equal(result.status, "pass");
 });
 
-test("a delta/complete event_id collision on call A does not fail a cleanly bound call B on a different socket in the same case (finding 1, round 13 regression guard)", () => {
+test("a delta/complete event_id collision on call A still fails the whole case even though call B's own binding on a different socket is clean (finding 1, round 13 regression guard)", () => {
+  // Call B's own group is never contaminated by A's collision -- but
+  // evaluateArgumentDispatchBinding fails the WHOLE case the moment ANY
+  // call group has a witnessed violation (see the header comment's "scans
+  // ALL call groups before deciding"), so a clean, bound B can never turn
+  // this case's overall verdict back into a pass.
   const [deltaA, completeA, dispatchedA, responseA, resultA] = fullCall({
     callId: CALL_A,
     connectionId: CONN_A,
@@ -2830,7 +2883,11 @@ test("a delta/complete event_id collision on call A does not fail a cleanly boun
   );
 });
 
-test("an apiObservations entry tagged for a different case_id is excluded from this case's delta/complete event_id conflict and stays not_run (finding 1, round 13 regression guard)", () => {
+test("an apiObservations entry tagged for a different case_id does not rescue this case's own delta/complete event_id collision (finding 1, round 13 regression guard)", () => {
+  // The delta/complete event_id collision is detected purely from the
+  // provider-wire rows themselves (Dmod/Cmod), independent of
+  // apiObservations entirely -- an apiObservations entry that doesn't even
+  // match this case_id can neither cause nor excuse it.
   const h = digest("begin");
   const Dmod = { ...delta(), sequence: 1, event_id_sha256: h };
   const Cmod = { ...complete(), sequence: 2, event_id_sha256: h };
@@ -2842,6 +2899,184 @@ test("an apiObservations entry tagged for a different case_id is excluded from t
     result.reason,
     "cross_connection_or_tool_call_identity_conflict",
   );
+});
+
+// --- Codex same-version independent-review reopen (round 14), finding 1:
+// the round-11/12/13 event_id-collision scan (`callIdsByConnectionEventId`)
+// is keyed on (connection, event_id), so it only ever caught a collision
+// between two rows on the SAME socket. openai-realtime-duplex-session.ts's
+// markSeen dedupe set belongs to the adapter instance, not to any one
+// socket, and SURVIVES reconnect() (:126-130,184-185,404-432,922-930,
+// 982-990) -- a reconnect hands out a brand-new connection_sha256, but it
+// is still the SAME live session the adapter is tracking, so a later
+// socket reusing an id the adapter already consumed on an EARLIER socket of
+// that same session is still the real `duplicate_event_ignored` no-op. A
+// memory-level repro: one OpenAiRealtimeDuplexSession's first socket
+// receives response.created(turn-1) and call-A's arguments.done (no
+// delta), dispatches successfully, then reconnects; call-B's ONLY delta on
+// the new socket reuses call-A's completion's event_id, followed by a
+// genuinely new done id. Both calls hit the same API session across
+// generations 1 and 2 and both dispatch 200/ok -- yet the old per-
+// connection scan never saw the collision because the two colliding rows
+// sit on two different connection_sha256 values. ---
+
+test("a delta/complete event_id collision that spans a RECONNECT of the same proven session is rejected, not used as proof of a bound dispatch (finding 1, round 14)", () => {
+  const callAEvents = fullCall().slice(1);
+  const [completeA, dispatchedA, responseA, resultA] = callAEvents;
+  const callBEvents = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: 2,
+  });
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = callBEvents;
+  const sharedEventId = digest("complete-A");
+  const completeAmod = { ...completeA, event_id_sha256: sharedEventId };
+  const deltaBmod = { ...deltaB, event_id_sha256: sharedEventId };
+  const completeBmod = { ...completeB, event_id_sha256: digest("complete-B") };
+  const events = [
+    completeAmod,
+    dispatchedA,
+    responseA,
+    resultA,
+    deltaBmod,
+    completeBmod,
+    dispatchedB,
+    responseB,
+    resultB,
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      turn: API_TURN_B,
+      generation: 2,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.notEqual(result.status, "pass");
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("the same reconnect scenario with call B given its own genuinely distinct delta event_id resolves the conflict and passes normally (finding 1, round 14 regression guard)", () => {
+  const callAEvents = fullCall().slice(1);
+  const [completeA, dispatchedA, responseA, resultA] = callAEvents;
+  const callBEvents = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: 2,
+  });
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = callBEvents;
+  const completeAmod = {
+    ...completeA,
+    event_id_sha256: digest("complete-A"),
+  };
+  const deltaBmod = { ...deltaB, event_id_sha256: digest("genuinely-new") };
+  const completeBmod = { ...completeB, event_id_sha256: digest("complete-B") };
+  const events = [
+    completeAmod,
+    dispatchedA,
+    responseA,
+    resultA,
+    deltaBmod,
+    completeBmod,
+    dispatchedB,
+    responseB,
+    resultB,
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      turn: API_TURN_B,
+      generation: 2,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("the same reconnect scenario with call B's delta omitted entirely stays not_run on B's own missing evidence, not a false pass (finding 1, round 14 regression guard)", () => {
+  const callAEvents = fullCall().slice(1);
+  const [completeA, dispatchedA, responseA, resultA] = callAEvents;
+  const callBEvents = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: 2,
+  }).slice(1);
+  const [completeB, dispatchedB, responseB, resultB] = callBEvents;
+  const completeAmod = {
+    ...completeA,
+    event_id_sha256: digest("complete-A"),
+  };
+  const completeBmod = { ...completeB, event_id_sha256: digest("complete-B") };
+  const events = [
+    completeAmod,
+    dispatchedA,
+    responseA,
+    resultA,
+    completeBmod,
+    dispatchedB,
+    responseB,
+    resultB,
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      turn: API_TURN_B,
+      generation: 2,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "not_run");
+});
+
+test("a delta/complete event_id collision spanning two connections with no proven shared session is not treated as a reconnect conflict (finding 1, round 14 regression guard)", () => {
+  // Same shape as the round-14 repro above, but neither apiObservations
+  // entry carries a session_sha256 -- so the two connections are never
+  // proven to be the SAME live session, and the reconnect-scoped check must
+  // stay silent (the ordinary per-connection scan already stays silent
+  // here too, since the colliding rows sit on two different connections).
+  const callAEvents = fullCall().slice(1);
+  const [completeA, dispatchedA, responseA, resultA] = callAEvents;
+  const callBEvents = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: 2,
+  });
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = callBEvents;
+  const sharedEventId = digest("complete-A");
+  const completeAmod = { ...completeA, event_id_sha256: sharedEventId };
+  const deltaBmod = { ...deltaB, event_id_sha256: sharedEventId };
+  const completeBmod = { ...completeB, event_id_sha256: digest("complete-B") };
+  const events = [
+    completeAmod,
+    dispatchedA,
+    responseA,
+    resultA,
+    deltaBmod,
+    completeBmod,
+    dispatchedB,
+    responseB,
+    resultB,
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A }),
+    apiObservationFor({ callId: CALL_B, turn: API_TURN_B, generation: 2 }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
 });
 
 // --- Codex same-version independent-review reopen, finding 2: the
