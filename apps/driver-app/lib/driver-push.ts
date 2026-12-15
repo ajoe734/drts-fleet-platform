@@ -141,7 +141,6 @@ export function createDriverPushRegistration(
         ? "granted"
         : "denied";
     }
-    if (platform === "android") return getStatus();
     const status = await sdk.requestPermission(messaging);
     return permissionStatus(status, sdk);
   }

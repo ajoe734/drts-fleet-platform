@@ -31,21 +31,33 @@ async function flush() {
   for (let n = 0; n < 10; ++n) await Promise.resolve();
 }
 
-function createFakeSdk(): DriverPushRegistrationSDK & {
-  onTokenRefresh: ReturnType<typeof vi.fn>;
-} {
+function createFakeSdk() {
   return {
     AuthorizationStatus,
-    getMessaging: vi.fn(() => ({ fake: "messaging" }) as never),
-    getToken: vi.fn(async () => "fake-fcm-token"),
-    deleteToken: vi.fn(async () => undefined),
-    onTokenRefresh: vi.fn(() => vi.fn()),
-    hasPermission: vi.fn(async () => AuthorizationStatus.AUTHORIZED),
-    requestPermission: vi.fn(async () => AuthorizationStatus.AUTHORIZED),
-    isDeviceRegisteredForRemoteMessages: vi.fn(() => true),
-    registerDeviceForRemoteMessages: vi.fn(async () => undefined),
-  } as unknown as DriverPushRegistrationSDK & {
-    onTokenRefresh: ReturnType<typeof vi.fn>;
+    getMessaging: vi.fn<DriverPushRegistrationSDK["getMessaging"]>(
+      () => ({ fake: "messaging" }) as never,
+    ),
+    getToken: vi.fn<DriverPushRegistrationSDK["getToken"]>(
+      async () => "fake-fcm-token",
+    ),
+    deleteToken: vi.fn<DriverPushRegistrationSDK["deleteToken"]>(
+      async () => undefined,
+    ),
+    onTokenRefresh: vi.fn<DriverPushRegistrationSDK["onTokenRefresh"]>(
+      () => vi.fn(),
+    ),
+    hasPermission: vi.fn<DriverPushRegistrationSDK["hasPermission"]>(
+      async () => AuthorizationStatus.AUTHORIZED,
+    ),
+    requestPermission: vi.fn<DriverPushRegistrationSDK["requestPermission"]>(
+      async () => AuthorizationStatus.AUTHORIZED,
+    ),
+    isDeviceRegisteredForRemoteMessages: vi.fn<
+      DriverPushRegistrationSDK["isDeviceRegisteredForRemoteMessages"]
+    >(() => true),
+    registerDeviceForRemoteMessages: vi.fn<
+      DriverPushRegistrationSDK["registerDeviceForRemoteMessages"]
+    >(async () => undefined),
   };
 }
 
