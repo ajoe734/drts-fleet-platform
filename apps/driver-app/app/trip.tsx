@@ -3080,6 +3080,7 @@ export default function TripScreen() {
         setScopedActionReceipt({
           driverId: replayDriverId,
           taskId: replayedTask.taskId,
+          offerEpoch: null,
           receipt: replayedTask.actionReceipt,
         });
       }
@@ -3452,6 +3453,7 @@ export default function TripScreen() {
         setScopedActionReceipt({
           driverId: actionDriverId,
           taskId: actionTaskId,
+          offerEpoch: null,
           receipt: updatedTaskReceipt,
         });
       }
@@ -3549,6 +3551,7 @@ export default function TripScreen() {
         setScopedActionReceipt({
           driverId: actionDriverId,
           taskId: actionTaskId,
+          offerEpoch: null,
           receipt: rejected.actionReceipt,
         });
       }
