@@ -41,6 +41,7 @@ import {
   redirectUriBounce,
   tripExportsRouteStateReceipt,
   tripRecordDetailRouteStateReceipt,
+  verifyRouteStateReceiptSet,
 } from "./shared-dev-locale-matrix.mjs";
 
 export const COPY = {
@@ -876,6 +877,14 @@ export async function main() {
         roleBindings,
         operations,
       }),
+    );
+    // §3.2 full-set completeness gate, last so it sees every route-state
+    // receipt this run recorded above. Verifies the denominator itself
+    // (every expected route × role × locale receipt present exactly once,
+    // correctly tagged), not just how many route-state receipts happened to
+    // be produced.
+    await record("matrix:route-state-receipt-completeness", async () =>
+      verifyRouteStateReceiptSet(record),
     );
   });
 }
