@@ -1702,6 +1702,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
       status: "active",
     }),
+    invalidateProposalsForTask: vi.fn(),
     findLocationTaskByRef: async (ref: string) => locations.get(ref) ?? null,
     upsertLocationTask: async (input: LocationWrite) => {
       const prior = [...locations.values()].find(
@@ -6729,6 +6730,9 @@ it.each([
   "changed",
   "ineligible",
   "mismatched location",
+  "rejected selection",
+  "different candidate",
+  "expired proof",
   "missing",
   "not saved",
 ])(
@@ -6778,6 +6782,12 @@ it.each([
     if (scenario === "changed") row.resolutionVersion++;
     if (scenario === "ineligible") row.operationalStatus = "ineligible";
     if (scenario === "mismatched location") row.locationRef = "other";
+    if (scenario === "rejected selection")
+      row.rejectedCandidateRefs.push(row.selectedCandidateRef!);
+    if (scenario === "different candidate")
+      row.resolvedLocation!.selectedCandidateId = "someone else";
+    if (scenario === "expired proof")
+      row.resolvedLocation!.validUntil = new Date(0).toISOString();
     if (scenario === "missing") d.locations.clear();
     if (scenario === "not saved") {
       f.store.snapshot = {
@@ -7105,5 +7115,102 @@ it.each(
     expect(d.proposals.size).toBe(count + Number(allowed));
     expect(d.submitReview).toHaveBeenCalledTimes(appending ? 0 : 1);
     expect(d.rows.get(prior.operationRef)?.status).toBe("committed");
+  },
+);
+
+it("VA-R06 AA carries current clue refs through refine, reconnect and explicit removal", async () => {
+  const { f, d, search, locate, reconnect } = await locationCall();
+  const start = await search("pickup", "Start");
+  const refine = {
+    mode: "refine",
+    field: "pickup",
+    location_task_ref: start.location_task_ref,
+    description: "Start",
+    expected_resolution_version: start.resolution_version,
+  };
+  const refined = await locate({
+    ...refine,
+    clue_updates: [{ op: "set", field: "locality", value: "Private locality" }],
+  });
+  const row = d.locations.get(start.location_task_ref)!;
+  const w = await reconnect();
+  const task = restoredProjection(w).tasks[0]!;
+  const clue_ref = row.currentClues[0]!.clue_ref;
+  expect(task).toMatchObject({
+    locations: [
+      {
+        location_task_ref: start.location_task_ref,
+        resolution_version: refined.resolution_version,
+        current_clues: [{ clue_ref, field: "locality" }],
+      },
+    ],
+  });
+  expect(JSON.stringify(task)).not.toContain('"value":"Private locality"');
+  const removed = await locate({
+    ...refine,
+    expected_resolution_version: refined.resolution_version,
+    clue_updates: [{ op: "remove", clue_ref }],
+  });
+  w.close();
+  await tick(500);
+  const final = f.wires[2]!;
+  final.ready();
+  await tick();
+  expect(restoredProjection(final).tasks[0]).toMatchObject({
+    locations: [{ resolution_version: removed.resolution_version }],
+  });
+  expect(final.sent.join("")).not.toContain(clue_ref);
+  expect(d.rows.size).toBe(0);
+});
+
+it.each([
+  "ordinary",
+  "address scope",
+  "order scope",
+  "session scope",
+  "generation",
+  "unknown task",
+])(
+  "VA-R06 AA denies location reconciliation without a verified binding (%s)",
+  async (reason) => {
+    const { f, d, search } = await locationCall();
+    const start = await search(
+      "pickup",
+      "Start",
+      reason === "unknown task" ? "not-issued" : undefined,
+    );
+    if (reason === "unknown task") {
+      expect(f.store.writes).toHaveLength(0);
+      return;
+    }
+    f.scopes.push(
+      ["session_execute", "order_read_bound", "address_resolve"].filter(
+        (s) => !s.startsWith(reason.split(" ")[0]!),
+      ),
+    );
+    const result = await f.store.execute!({
+      toolCall: {
+        name: "get_operation_status",
+        args: { operation_ref: start.location_task_ref },
+      },
+      trustedContext: buildTrustedExecutionContext({
+        voiceSessionId: "voice",
+        resourceScopeId: "scope",
+        routeProfileVersion: 2,
+        leaseEpoch: f.session.lease_epoch,
+        sessionVersion: f.session.session_version,
+        inputEpoch: f.session.input_epoch,
+        providerConnectionGeneration: reason === "generation" ? 1 : 2,
+        providerCallId: "another",
+        ...(reason === "ordinary"
+          ? {}
+          : { executionRef: "reconcile_location_" + randomUUID() }),
+      }),
+    });
+    expect(result.outcome).toBe("rejected");
+    expect(JSON.stringify(result)).not.toContain(
+      start.candidates[0]!.candidate_ref,
+    );
+    expect(d.rows.size).toBe(0);
   },
 );
