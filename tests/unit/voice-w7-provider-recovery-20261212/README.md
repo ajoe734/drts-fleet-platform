@@ -2,7 +2,7 @@
 
 `VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212` 的 VA-R06 離線驗收紀錄。基準為 `f072287ee20d275152616557a7ea83e37227d325`。首輪實作與測試的版本為 `b03227d6eae131c8a185bd0169f04bf42346e92b`。最終候選 SHA、PR 與驗證結果由同一任務的 handoff 記錄。
 
-最新退修結果見文末「PR #3968 整合分片 4/4 的回讀回歸」。下列命令以驗證當時的 dev 為基準，各輪所用 SHA 見對應紀錄。
+最新退修結果見文末「PR #3968 重驗資料、撤回排隊與同類新工作」。下列命令以驗證當時的 dev 為基準，各輪所用 SHA 見對應紀錄。
 
 ## 重跑方式
 
@@ -223,3 +223,48 @@ timeout 150s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 tests/unit/
 | 掛斷與正常接通、VA-R06 B、GEO                                    | `recovery.test.ts`、DEV-3 告知、DTMF 及 #3972          | 兩種掛斷順序均零連線、零重連，正常一條。PBX 13 項與 B 37 項全過，篩選時 92 項未選。DEV-3 7/7、DTMF 23/23、GEO 16/16，均退出 0。                                  | `fix-boundaries.log`、`tests-notice.log`、`tests-dtmf.log`、`fix-geo.log`。選取的 50 項包含於專項                                                 |
 | `voice_w7_provider_session_recovery_20261212_offline_regression` | 上述修正版、A–E 及既有合併套件                         | 專項 142/142、含專項 20 檔 747/747、另 11 檔 ports 129/129，零略過。API、worker、專項及回讀測試型別、ESLint、Prettier、diff、31 筆非合併提交 trailers 均退出 0。 | `tests-*.log`、`types.results`、`fix-typing.results`、`static.results`。既有 ports 測試的 handoff 替身缺少快照讀取方法，仍有相同警告              |
 | `same_sha_review_ci_dev_merge`                                   | PR #3968，Codex2                                       | 以最終推送的分支與 SHA 對照新 CI。須查整合分片 4/4 第九步、四片報告內原十案與專項實跑數、全部必要 CI、同 SHA 獨審及受保護 dev 合併。                             | 候選 SHA、最終重跑結果與 run ID 隨原任務記錄。合併後交錄音 DEV-3 同步重驗。未開服務、連真 provider、撥號、部署或計費，F4 留給 VCS-INTEGRATION-001 |
+
+## PR #3968 重驗資料、撤回排隊與同類新工作
+
+Codex2 對候選 `2c2b06e42d66ea8cdd9d33de4259c72ea054d10b` 的獨審退修，generation `2e1e1b15343b423aa7883663a3fe30b0`。前一候選 `ec9058436ff4e06ff60fb36d3fce3fcbdccdbc8f` 的 A–E 原案例仍列入回歸。舊候選兩個 CI run 49520074667、49520074565 已成功，未取得同版獨審通過。新候選 SHA 與 PR head 隨原任務 handoff 記錄。
+
+依[對話契約 §2、§4、§8.1、§9.2](../../../docs/02-architecture/target-voice-dialogue-and-tool-contracts.md) 及 [VA-R06、VA-H05](../../fixtures/voice-customer-service/cases-86.json)，先在 `57703f4aef478788f072ef12b269b2fb2a903df5` 只加測試，產品與舊候選相同。下方第一個命令選取 25 項，19 敗、6 過、134 未選，退出 1（`repro.log`）。三組案例首次全過的工作錨點為 `959ba9711c6050b9392ae16a15ff975255cb3bc6`。
+
+| 觸發條件                                  | 正式依據與修正邊界                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | 重現與窄範圍結果                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F，第二代不知道待重驗行程                 | `VoiceDomainToolPorts.handleGetOperationStatus` 經 `readSessionTasks` 取得同通話快照，按 activeProposalRef 讀 `VoiceBookingRepository.findProposalByRef`。只有第二代起、同時具 session_execute 與 order_read_bound、仍為 AI 控制且無收據的草稿，才經 `readDraftPreparation` 核對 intent、task、operation、effect、資源授權。`publicPreparation` 從 proposal 的 locationEvidenceRefs、timing、passengerCount 等挑選公開輸入。API 與 `NativeTasks.reconcile` 各用一次嚴格的工具 schema。 | 兩個不同上下車點與人數的案例及改為只讀實收事件的 B 八例，舊版都缺 revalidation。修正後第二代只從 `dialogue_restored` 取 name 和 args，沿用 task、intent 與 operation，換 proposal，不繼承確認。六種 prepare、跨通話、錯誤動作、收據、唯讀、惡意欄位等，`68921050b` 選取 56 過，退出 0（`draft-boundary.log`）。 |
+| VA-H05，正式撤回成功後仍為 connecting     | `VoiceHandoffToolPorts.executeHandoffTool`、`VoiceHandoffService.enqueueWaitingHandoff/cancelHandoff` 及 `VoiceSessionRepository.casUpdateSessionControl` 保留原媒體。`NativeProviderRecovery` 分開記錄初始 admitted、lease 0 與後續 session 版本，要求原 PBX 雙訊號綁定仍有效。`recordToolResult` 核對取消回應、排隊參照與版本，撤銷舊確認。只接受同綁定、更新版本的 collecting/active。                                                                                              | 舊版未斷線與已恢復兩種情況各有一次查詢未達 API、一次立即斷線少一條連線。修正後可查詢、改單、寫快照及恢復。等候、未取消、未掛接、接手、撤權、換租約、過舊版本及已見 active 後回退仍拒絕。`a09c976b1` 選取 37 過，退出 0（`cancel-boundary.log`）。                                                               |
+| 省略 task_ref，另一張訂單同類操作被擋     | `NativeTasks.rejection` 以 `preparationTarget` 比對，下單用行程與時間，改單、取消及退款用原訂單，案件用目標案件或關聯訂單，回撥用聯絡參照。收據資源可能是退款編號，另由原 intent 取得仍獲授權的 target_booking_ref。無法判別不同目標時保留重送防護。                                                                                                                                                                                                                                   | 舊版首代取消、退款、改單與恢復後已有收據的取消、退款共五敗。修正後兩個目標由 API 配置不同 task 和 operation，重送原工作未達 API，未授權新目標仍由 API 拒絕。                                                                                                                                                    |
+| 換代後重新使用呼叫 ID，或先從查詢認識收據 | `NativeVoiceCallRoute.enqueueToolProposal` 只對已確認快照寫入、較新世代、同種類且目標不同的無參照新工作放行重用的 ID。同代重複、懸而未決的呼叫、舊回覆與原目標均保留防護。一般 prepare 在沒有 task_ref 時以 `newTaskSeed` 區隔新一代的工具事件。                                                                                                                                                                                                                                       | `c9c7edfd3` 目標測試 9 敗（`target-before.log`）。`75af6082e` 仍有 2 敗、28 過。只改編號的 `ab74f4c8b` 仍有 2 敗、68 過，兩案均在 route 收到空輸出（`target-match.log`、`target-after.log`，以上退出 1）。`959ba9711` 含原 provider turn 回歸選取 78 過，退出 0（`target-route.log`）。                         |
+
+### 本輪重跑與限制
+
+從本分支根目錄依上述指令建置兩個依賴。各窄測命令依次對應重現、F、VA-H05、目標比對及重用 ID。測試沿用正式 route 與 provider adapter，在行程內關閉原傳輸，由產品啟動恢復。`domain` 走正式工具處理，以記憶體替代 repository、HTTP、外部訂單、付款與驗證服務。`queueOnAdmittedLeg` 使用正式工具、服務與 `VoiceHandoffQueueService` 的記憶體模式，替代 session CAS 與儲存 IO。未測真實 PG、加密儲存、電信或 provider，沒有新增故障入口。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+timeout 140s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 "$dir" -t 'VA-R06 F|VA-H05|distinct targets|VA-R06 B (resumes|revalidates)' --reporter=verbose
+timeout 140s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 "$dir" -t 'VA-R06 F|VA-R06 B|restores a ready' --reporter=verbose
+timeout 140s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 "$dir" -t 'VA-H05|VA-R06 A|handoff|admission|lease|control_owner|connecting' --reporter=verbose
+timeout 140s pnpm exec vitest run --maxWorkers=1 --testTimeout=20000 "$dir" -t 'distinct targets' --reporter=verbose
+timeout 160s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 "$dir" tests/unit/voice-w7-provider-turn-20261212 -t 'distinct targets|VA-R06 D|VA-R06 F|VA-R06 B|reconnect|detaches a hung' --reporter=verbose
+timeout 180s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 tests/unit/voice-customer-service/{handoff,query}.test.ts tests/unit/audit-voice-application-wiring-20261003/handoff-service-cancellation.test.ts
+```
+
+本機使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3、ESLint 9.39.4 與 Prettier 3.8.2。證據在主工作區 `.local/voice-w7-provider-recovery-20261212/rework-2c2b06e42d/`，命令與退出碼見 `commands.log`、`results.log`。34 檔沿用上述 20 檔、11 檔 ports、回讀、DTMF 和 GEO 的測試路徑合併執行，使用 `timeout 480s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000`。相關型別、格式與提交檢查見上方重跑方式。
+
+### 回讀能力缺失時的轉接回歸
+
+`959ba9711` 的專項 185/185、另三檔轉接與查詢 20/20，退出 0（`fix-focused.log`、`fix-related.log`）。擴大回歸 34 檔 967 過、1 敗、0 略，退出 1（`fix-combined.log`）。`main-confirmation-readback-wiring.test.ts:1540` 的非交易轉接應收到 ok，實得 undefined。該案例的 API 替身只回簡短成功訊息及 providerCallId。`recordToolResult` 將恢復用的關聯核對套在 request_handoff，提前關閉了原通話。
+
+`f6331fff763659a95c6afbdb804acb9e12c9cf83` 允許轉送簡短的排隊回覆。只有可核對的請求才記錄排隊參照，請求本身不能恢復業務。撤回時仍須核對對應工具、executionRef、handoff_ref、取消狀態與原租約。加測三種不一致的取消回應，即使 session 已變成 collecting 也必須停止。沒有更動原回讀套件或降低斷言。下列測試共 197 過、0 敗、0 略，退出 0（`ack.log`）。
+
+```bash
+timeout 180s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 tests/unit/voice-w7-provider-recovery-20261212 tests/unit/voice-confirmation-readback-wiring-20261209/main-confirmation-readback-wiring.test.ts --reporter=verbose
+```
+
+| 驗收項                                                           | 本輪結果及證據                                                                                                                                                                                                                                                                                                                             | 邊界                                                                                                                |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `voice_w7_provider_session_recovery_20261212_offline_regression` | `f6331fff7` 34 檔 971 過、0 敗、0 略，退出 0。依路徑、完整案名與次數比對原 925 例，全部保留。新增 F 17 例、VA-H05 17 例及 distinct targets 12 例。含恢復 188 例（其中 B 37 例）與回讀 10 例。見 `ack-combined.log`、`ack-combined.json`、`ack-verified.log` 與同目錄 `verify.py`。                                                         | 既有 handoff 替身缺少快照讀取方法的警告仍在。報告的合成對話與儲存測試不代表實際通話或交易。                         |
+| 掛斷、回讀與靜態檢查                                             | 上方 DEV-3 原 blob 7/7、含原十例的並行重試 probe 11/11，無略過。worker、API、專項及回讀型別、ESLint、Prettier、diff、42 筆 trailers 皆退出 0。見 `ack-notice.log`、`ack-audit-probe.log`、`ack-worker.log`、`ack-test.log`、`fix-api.log`、`fix-audit-types.log`、`fix-lint.log`、`ack-prettier.log`、`ack-diff.log`、`ack-trailers.log`。 | API 型別檢查跨最後一次 worker 與測試修正，API 檔案未變。最終提交僅更新本紀錄，候選重跑結果與 SHA 見 handoff。       |
+| `same_sha_review_ci_dev_merge`                                   | PR #3968 等待 Codex2 同 SHA 獨審、新版受保護 CI 及 dev 合併。                                                                                                                                                                                                                                                                              | 未啟動產品或測試服務、DB、Docker 或瀏覽器，未撥號、連真 provider、部署或計費。F4 真實驗收留給 VCS-INTEGRATION-001。 |
