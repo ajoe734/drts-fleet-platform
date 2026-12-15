@@ -128,8 +128,45 @@ function isUnboundBooking(intent: VoiceIntentRecord) {
   );
 }
 
-// A different passenger count or spelling of the same instant is a
-// correction, not evidence of a second trip. Compare server location refs.
+// Each select mints a location_ref, even for the same candidate. Use the
+// verified stop captured in each proposal. Resolution timestamps, candidate
+// tokens and passenger instructions are not evidence of a new trip.
+function distinctStop(previous: unknown, current: unknown) {
+  const field = (value: unknown, key: string) =>
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)[key]
+      : undefined;
+  const differs = (a: unknown, b: unknown) =>
+    typeof a === "string" &&
+    typeof b === "string" &&
+    !!a.trim() &&
+    !!b.trim() &&
+    a.trim() !== b.trim();
+  const a = field(previous, "address");
+  const b = field(current, "address");
+  const placeA = field(previous, "placeId") ?? field(a, "placeId");
+  const placeB = field(current, "placeId") ?? field(b, "placeId");
+  if (typeof placeA === "string" && placeA.trim() && placeA === placeB) {
+    return (
+      differs(field(previous, "entranceId"), field(current, "entranceId")) ||
+      differs(
+        field(field(previous, "pickupPlan"), "pickupPointRef"),
+        field(field(current, "pickupPlan"), "pickupPointRef"),
+      )
+    );
+  }
+  if (!differs(field(a, "normalizedAddress"), field(b, "normalizedAddress")))
+    return false;
+  if (placeA || placeB) return differs(placeA, placeB);
+  // A verified address may have coordinates but no provider place ID.
+  return ["lat", "lng"].some(
+    (key) =>
+      Number.isFinite(field(a, key)) &&
+      Number.isFinite(field(b, key)) &&
+      field(a, key) !== field(b, key),
+  );
+}
+
 function distinctTrip(prior: VoiceProposalRecord, next: PrepareInput) {
   const before = bookingTimingSchema.safeParse(prior.payload.timing);
   const after = bookingTimingSchema.safeParse(next.payload.timing);
@@ -140,8 +177,11 @@ function distinctTrip(prior: VoiceProposalRecord, next: PrepareInput) {
   )
     return false;
   if (
-    prior.locationEvidenceRefs.some(
-      (ref, index) => ref !== next.locationEvidenceRefs[index],
+    (["pickupLocation", "dropoffLocation"] as const).some(
+      (key, index) =>
+        prior.locationEvidenceRefs[index] !==
+          next.locationEvidenceRefs[index] &&
+        distinctStop(prior.payload[key], next.payload[key]),
     )
   )
     return true;
@@ -1722,7 +1762,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         intents?.some(
           (i) =>
             i.operationRef &&
-            i.status === "committed" &&
+            (i.status === "committed" || isDraftIntent(i)) &&
             (i.action === action || i.effect === effect),
         );
       if (!existing && !priorTrip) return save(newOperation);
