@@ -60,6 +60,13 @@ import {
 // No PG, browser, services, payment transactions, external acceptance, hosted
 // CI or review executed here. Historical DEV-2 checks in the original test
 // belong to #3936, not this candidate.
+// F1 follow-up to Codex2 #4007 review of a63fd0cc: old positional oracle
+// passed even when the tie sorted zero before priced (reviewer's 1 pass /
+// 1 unselected probe). Repaired oracle selects by completed orderId, verifies
+// original amount and isolates missing zero, duplicate priced, altered zero
+// minor units and currency-only USD across original and reversed line order.
+// This fixes the test evidence, not the production overlap policy. Follow-up
+// commands, versions, results and hashes in .local/sr-accept-001-dev-5-20261215/checks.txt.
 
 type Invoice = Awaited<
   ReturnType<ReturnType<typeof harness>["billing"]["generateTenantInvoice"]>
@@ -364,50 +371,91 @@ describe("SR-ACCEPT-001-DEV-5 overlapping closed-period invoice audit", () => {
     expect(reconcileInvoice(invoice, records)).toEqual([]);
     expect(invoice.status).toBe("issued"); // not a payment/capture assertion
     expect(records.map((record) => record.amountMinor)).toEqual([110_000, 0]);
-    const [priced, zero] = invoice.lines;
-    expect(priced).toBeDefined();
-    expect(zero).toBeDefined();
-    expect(
-      reconcileInvoice({ ...invoice, lines: [priced!] }, records),
-    ).toContain("missing_order");
-    expect(
-      reconcileInvoice(
-        {
-          ...invoice,
-          lines: [...invoice.lines, { ...priced!, lineId: "another-line" }],
-        },
-        records,
-      ),
-    ).toContain("duplicate_order_line");
-    expect(
-      reconcileInvoice(
-        { ...invoice, lines: [priced!, { ...zero!, lineId: priced!.lineId }] },
-        records,
-      ),
-    ).toContain("duplicate_line_id");
-    expect(
-      reconcileInvoice(
-        {
-          ...invoice,
-          lines: [
-            priced!,
-            { ...zero!, amount: { currency: "TWD", amountMinor: 1 } },
-          ],
-        },
-        records,
-      ),
-    ).toContain("wrong_amount");
-    expect(
-      reconcileInvoice(
-        {
-          ...invoice,
-          lines: [
-            priced!,
-            { ...zero!, amount: { currency: "USD", amountMinor: 0 } },
-          ],
-        },
-        records,
-      ),
-    ).toContain("wrong_amount");
+    // F1 (Codex2 review of #4007 a63fd0cc): completedAt ties sort by
+    // random orderId, not booking order. The old positional [priced, zero]
+    // sometimes dropped the priced row, duplicated the zero row and changed
+    // both amount and currency. Select by the actual completed orderIds and
+    // run each isolated mutation in both invoice-line orders.
+    const pricedRecord = records.find(
+      (record) => record.amountMinor === 110_000,
+    )!;
+    const zeroRecord = records.find((record) => record.amountMinor === 0)!;
+    expect(invoice.lines).toHaveLength(2);
+    const priced = invoice.lines.find(
+      (line) => line.orderId === pricedRecord.orderId,
+    )!;
+    const zero = invoice.lines.find(
+      (line) => line.orderId === zeroRecord.orderId,
+    )!;
+    expect(priced.amount).toEqual({
+      currency: "TWD",
+      amountMinor: pricedRecord.amountMinor,
+    });
+    expect(zero.amount).toEqual({
+      currency: "TWD",
+      amountMinor: zeroRecord.amountMinor,
+    });
+    expect(priced.orderId).not.toBe(zero.orderId);
+    for (const lines of [invoice.lines, [...invoice.lines].reverse()]) {
+      const original = { ...invoice, lines };
+      expect(reconcileInvoice(original, records)).toEqual([]);
+      // Dropping the zero row preserves the invoice total, so only the
+      // missing-order audit may flag it.
+      expect(
+        reconcileInvoice({ ...original, lines: [priced] }, records),
+      ).toEqual(["missing_order"]);
+      // Keep the total consistent so the duplicate is detected by orderId,
+      // not accidentally by the invoice-total check.
+      expect(
+        reconcileInvoice(
+          {
+            ...original,
+            amount: { currency: "TWD", amountMinor: 220_000 },
+            lines: [...lines, { ...priced, lineId: "another-line" }],
+          },
+          records,
+        ),
+      ).toEqual(["duplicate_order_line"]);
+      expect(
+        reconcileInvoice(
+          {
+            ...original,
+            lines: lines.map((line) =>
+              line.orderId === zero.orderId
+                ? { ...line, lineId: priced.lineId }
+                : line,
+            ),
+          },
+          records,
+        ),
+      ).toEqual(["duplicate_line_id"]);
+      expect(
+        reconcileInvoice(
+          {
+            ...original,
+            amount: { currency: "TWD", amountMinor: 110_001 },
+            lines: lines.map((line) =>
+              line.orderId === zero.orderId
+                ? { ...line, amount: { currency: "TWD", amountMinor: 1 } }
+                : line,
+            ),
+          },
+          records,
+        ),
+      ).toEqual(["wrong_amount"]);
+      expect(
+        reconcileInvoice(
+          {
+            ...original,
+            lines: lines.map((line) =>
+              line.orderId === zero.orderId
+                ? { ...line, amount: { ...line.amount, currency: "USD" } }
+                : line,
+            ),
+          },
+          records,
+        ),
+      ).toEqual(["wrong_amount"]);
+    }
   });
 });
