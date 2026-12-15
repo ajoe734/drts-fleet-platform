@@ -155,7 +155,12 @@ class NativeTasks {
       );
       tasks.push(known);
     }
-    validateTaskRefs(tasks);
+    if (tasks.length !== stored.length) {
+      requireValid(
+        voiceDialogueSnapshotContentSchema.shape.tasks.safeParse(tasks).success,
+      );
+      validateTaskRefs(tasks);
+    }
     this.invalidateConfirmations();
     return tasks;
   }
@@ -517,6 +522,8 @@ export class NativeProviderRecovery {
   readonly tasks = new NativeTasks();
   private persisting = false;
   private snapshotVersion = 0;
+  private savedOperations: Pick<Task, "taskRef" | "kind" | "operationRef">[] =
+    [];
   private attempts = 0;
   private current: Attempt | undefined;
   private readonly admittedLeg: boolean;
@@ -829,6 +836,20 @@ export class NativeProviderRecovery {
     this.resume(generation);
   }
 
+  private rememberSnapshot(version: number, tasks: Task[]) {
+    // A first native write can carry forward operations that this worker
+    // hasn't looked up yet. They are already durable, even if a subsequent
+    // read is the first time NativeTasks sees their receipts.
+    this.savedOperations = tasks
+      .filter((task) => task.operationRef != null)
+      .map(({ taskRef, kind, operationRef }) => ({
+        taskRef,
+        kind,
+        operationRef,
+      }));
+    this.snapshotVersion = version;
+  }
+
   private async readSnapshot(signal: AbortSignal, check: () => void) {
     const { api } = this.options;
     const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
@@ -883,8 +904,19 @@ export class NativeProviderRecovery {
         (!content.activeTaskRef ||
           content.tasks?.some((t) => t.taskRef === content.activeTaskRef)),
     );
-    validateTaskRefs(content.tasks ?? []);
-    this.snapshotVersion = snapshot.sessionVersion;
+    const tasks = content.tasks ?? [];
+    validateTaskRefs(tasks);
+    for (const saved of this.savedOperations) {
+      requireValid(
+        tasks.some(
+          (task) =>
+            task.taskRef === saved.taskRef &&
+            task.kind === saved.kind &&
+            task.operationRef === saved.operationRef,
+        ),
+      );
+    }
+    this.rememberSnapshot(snapshot.sessionVersion, tasks);
     return { session, binding, capability, snapshot, content };
   }
 
@@ -959,7 +991,7 @@ export class NativeProviderRecovery {
           Date.parse(saved.retentionExpiresAt) > Date.now() &&
           isDeepStrictEqual(saved.content, next),
       );
-      this.snapshotVersion = saved.sessionVersion;
+      this.rememberSnapshot(saved.sessionVersion, next.tasks ?? []);
     } finally {
       this.persisting = false;
     }
