@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events";
 import type { Page } from "@playwright/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   observeRatingPost,
+  ratingReadback,
   verifyRatingEvidence,
 } from "../../e2e/pax-bureau-acceptance/uc11-rating-evidence";
 
@@ -67,6 +68,38 @@ describe("UC11 rating transport", () => {
       status: 409,
       otherRidePost: false,
     });
+  });
+});
+
+describe("UC11 rating readback under one deadline", () => {
+  it.each(["score first", "201 first", "marker first", "no marker"])(
+    "keeps the first score while waiting for the response and marker (%s)",
+    async (order) => {
+      const { send, stop, awaitingResponse } = observe();
+      const reply = send();
+      const score = vi.fn(async () => 1);
+      let marker = order === "marker first";
+      if (order === "201 first" || order === "no marker") reply(201);
+      const ready = ratingReadback(score, awaitingResponse, async () => marker);
+      expect(await ready()).toBe(false);
+      if (order === "score first" || order === "marker first") reply(201);
+      if (order === "score first") expect(await ready()).toBe(false);
+      if (order !== "no marker") marker = true;
+      expect(await ready()).toBe(order !== "no marker");
+      expect(score).toHaveBeenCalledTimes(1);
+      expect(stop()).toMatchObject({ count: 1, status: 201 });
+    },
+  );
+
+  it("requires an authoritative one even when both other events arrived", async () => {
+    const { send, stop, awaitingResponse } = observe();
+    send()(201);
+    const score = vi.fn(async () => 1).mockResolvedValueOnce(2);
+    const ready = ratingReadback(score, awaitingResponse, async () => true);
+    expect(await ready()).toBe(false);
+    expect(await ready()).toBe(true);
+    expect(score).toHaveBeenCalledTimes(2);
+    stop();
   });
 });
 

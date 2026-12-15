@@ -145,6 +145,20 @@ export function observeRatingPost(page: Page, orderId: string) {
   return { stop, awaitingResponse: () => !!post && status === null };
 }
 
+// One expect.poll deadline. A committed score need not wait for the response
+// or React render. Once read, never issue another GET to wait for either.
+export function ratingReadback(
+  readScore: () => Promise<number | undefined>,
+  awaitingResponse: () => boolean,
+  confirmationSeen: () => Promise<boolean>,
+) {
+  let scored = false;
+  return async () => {
+    if (!scored) scored = (await readScore()) === 1;
+    return scored && !awaitingResponse() && (await confirmationSeen());
+  };
+}
+
 // PG bigint amounts are decimal strings. The shared owned API returns numbers.
 type PaymentRow = {
   order_id: string;

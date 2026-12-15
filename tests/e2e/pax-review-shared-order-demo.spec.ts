@@ -27,6 +27,7 @@ import { roleBrowser } from "./pax-bureau-acceptance/role-browser";
 import {
   observeRatingClick,
   observeRatingPost,
+  ratingReadback,
   verifyRatingEvidence,
 } from "./pax-bureau-acceptance/uc11-rating-evidence";
 import { finish as finishExactAssignedTask } from "./pax-review-shared-order/additional-journey";
@@ -1838,21 +1839,18 @@ test(threeRoleJourney, async ({ browser }, info) => {
           try {
             await submit.click();
             click = await samples.evaluate((s) => s.atClick());
-            // One deadline for independent GET, POST and render orderings.
             // A visible marker ends sampling even if payment failed.
-            let scored = false;
             await expect
-              .poll(async () => {
-                if (!scored)
-                  scored = (await authority(pax, retry)).rating?.score === 1;
-                return (
-                  scored &&
-                  !transport.awaitingResponse() &&
-                  (await samples.evaluate(
-                    (s) => s.firstConfirmation() !== undefined,
-                  ))
-                );
-              })
+              .poll(
+                ratingReadback(
+                  async () => (await authority(pax, retry)).rating?.score,
+                  transport.awaitingResponse,
+                  () =>
+                    samples.evaluate(
+                      (s) => s.firstConfirmation() !== undefined,
+                    ),
+                ),
+              )
               .toBe(true);
             confirmation = await samples.evaluate(
               (s) => s.firstConfirmation() ?? null,
