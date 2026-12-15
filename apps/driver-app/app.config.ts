@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 import staticApp from "./app.json";
@@ -18,6 +20,17 @@ function resolveConfiguredApiBaseUrl(
   return DEFAULT_PRODUCTION_API_URL;
 }
 
+/** Only an actually present native Firebase config file turns device push registration on. */
+function configuredDriverGoogleServicesFile(value: string | undefined) {
+  const file = value?.trim();
+  if (!file) return undefined;
+  try {
+    return statSync(resolve(__dirname, file)).isFile() ? file : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export default (context?: Partial<ConfigContext>): ExpoConfig => {
   const androidKey = process.env.GOOGLE_MAPS_ANDROID_KEY?.trim();
   const iosKey = process.env.GOOGLE_MAPS_IOS_KEY?.trim();
@@ -27,6 +40,12 @@ export default (context?: Partial<ConfigContext>): ExpoConfig => {
     process.env.EXPO_PUBLIC_REVIEW_BASE_PATH === "/review-driver"
       ? "/review-driver"
       : "";
+  const androidGoogleServicesFile = configuredDriverGoogleServicesFile(
+    process.env.DRIVER_GOOGLE_SERVICES_ANDROID_FILE,
+  );
+  const iosGoogleServicesFile = configuredDriverGoogleServicesFile(
+    process.env.DRIVER_GOOGLE_SERVICES_IOS_FILE,
+  );
 
   if (requireLiveMap && (!androidKey || !iosKey)) {
     throw new Error(
@@ -63,6 +82,10 @@ export default (context?: Partial<ConfigContext>): ExpoConfig => {
     extra: {
       ...configuredExtra,
       apiBaseUrl,
+      driverNativeNotifications: {
+        iosConfigured: Boolean(iosGoogleServicesFile),
+        androidConfigured: Boolean(androidGoogleServicesFile),
+      },
     },
     android: {
       ...baseConfig.android,
