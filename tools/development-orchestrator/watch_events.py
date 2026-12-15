@@ -473,6 +473,9 @@ def build_branch_protocol_block(
         f"- 只有確認從未發布、沒有 PR/candidate 的本地 branch 才可 `git rebase origin/{base_branch}`。"
         "若本地已與 published head 分歧，保留兩側 refs，回報 SHA 與差異並走 history recovery；"
         "不要再次 rebase、reset 或 force push。不要 `git stash pop` 在 moved trunk 上。\n"
+        f"- 開 PR 一律先開草稿：`gh pr create --draft --base {base_branch} ...`，不要自己執行 `gh pr ready`。"
+        "handoff 後 GitHub bus 會把 PR 轉為正式並啟動完整 CI。"
+        "草稿的 `ci-integ (draft checkpoint)` 沒有跑完整測試，不是候選證據；完整 CI 只在 handoff 後執行，不要在 handoff 前等它。\n"
         "- 完整協議與 trigger checklist：`tools/development-orchestrator/skills/worker-anchor-commit.md`。\n"
     )
 

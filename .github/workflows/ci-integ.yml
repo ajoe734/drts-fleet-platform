@@ -2704,6 +2704,10 @@ jobs:
 
   # Aggregate job for branch-protection "required check" simplicity.
   ci-integ:
+    # A draft run passes without running the suite, so it must not report under
+    # the required name. When the PR is marked ready on the same commit, that
+    # old pass would satisfy branch protection until the real run's job exists.
+    name: ${{ github.event.pull_request.draft && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
