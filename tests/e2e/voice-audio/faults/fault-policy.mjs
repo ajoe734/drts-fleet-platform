@@ -51,6 +51,7 @@ const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
 const inScope = (event, plan, generation = plan.generation) =>
+  nat(generation) &&
   event?.callIdHash === plan.callIdHash &&
   event.sessionIdHash === plan.sessionIdHash &&
   event.generation === generation &&
@@ -265,10 +266,11 @@ function sameReceipt(trigger, before, recovery) {
 }
 
 function verifiedReplay(trigger, observed, readback) {
-  const { before, fault, closed, recovery } = observed;
+  const { before, fault, closed, replay, recovery } = observed;
   if (trigger.kind !== "hangup")
     return (
       closed == null &&
+      replay == null &&
       recovery.booking.hangup === null &&
       id(recovery.booking.callState) &&
       recovery.booking.callState !== "closed"
@@ -277,7 +279,11 @@ function verifiedReplay(trigger, observed, readback) {
   if (
     !inScope(closed, trigger) ||
     closed.atMs < fault.atMs ||
-    closed.atMs > recovery.atMs ||
+    !inScope(replay, trigger) ||
+    replay.atMs < closed.atMs ||
+    replay.atMs > recovery.atMs ||
+    replay.operationRef !== trigger.operationRef ||
+    replay.outcome !== "voice_session_not_owner" ||
     !id(closed.booking?.hangup?.eventId) ||
     !id(closed.booking.hangup.workId) ||
     !id(closed.booking.hangup.workPayloadSha256) ||
@@ -300,7 +306,7 @@ function verifiedReplay(trigger, observed, readback) {
   }
 }
 
-function acknowledged(expected, actual) {
+function acknowledged(expected, actual, byMs) {
   if (expected === null) return actual === null;
   return (
     actual?.handoffId === expected.handoffId &&
@@ -313,6 +319,10 @@ function acknowledged(expected, actual) {
     actual.mediaAckVersion === expected.mediaAckVersion &&
     id(actual.mediaAckAt) &&
     Number.isFinite(Date.parse(actual.mediaAckAt)) &&
+    nat(actual.answeredMs) &&
+    positive(actual.mediaAcknowledgedMs) &&
+    actual.answeredMs < actual.mediaAcknowledgedMs &&
+    actual.mediaAcknowledgedMs <= byMs &&
     positive(actual.sessionVersion) &&
     positive(actual.callerToAgentPackets) &&
     positive(actual.agentToCallerPackets)
@@ -395,6 +405,16 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
 
   if (
     trigger.status !== "triggered" ||
+    trigger.on !== rules[trigger.kind][0] ||
+    !id(trigger.callIdHash) ||
+    !id(trigger.sessionIdHash) ||
+    !id(trigger.operationRef) ||
+    !nat(trigger.startedAtMs) ||
+    !nat(trigger.triggerDeadlineMs) ||
+    !nat(trigger.recoveryDeadlineMs) ||
+    !nat(trigger.cleanupDeadlineMs) ||
+    trigger.recoveryDeadlineMs <= trigger.triggeredAtMs ||
+    trigger.cleanupDeadlineMs <= trigger.recoveryDeadlineMs ||
     !id(trigger.triggerId) ||
     !nat(trigger.triggeredAtMs) ||
     trigger.triggeredAtMs > nowMs ||
@@ -423,7 +443,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     confirmation.confirmationId !== before.booking.confirmationId ||
     !positive(confirmation.proposalVersion) ||
     confirmation.proposalVersion !== before.booking.proposalVersion ||
-    !nat(confirmation.playbackGeneration) ||
+    !positive(confirmation.playbackGeneration) ||
     confirmation.playbackGeneration !== before.playbackGeneration ||
     confirmation.atMs > before.atMs ||
     !nat(confirmation.expiresMs) ||
@@ -470,7 +490,13 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   if (!verifiedReplay(trigger, observed, readback))
     return fail("receipt", "replay_mismatch", "TRANSACTION_RECEIPT");
   lastSuccessfulStage = "receipt";
-  if (!acknowledged(trigger.handoff, recovery.handoff))
+  if (
+    !acknowledged(
+      trigger.handoff,
+      recovery.handoff,
+      trigger.kind === "hangup" ? fault.atMs : recovery.atMs,
+    )
+  )
     return fail("handoff", "unverified_connection", "HANDOFF");
   if (trigger.handoff) lastSuccessfulStage = "handoff";
   if (cleanup !== "clean")

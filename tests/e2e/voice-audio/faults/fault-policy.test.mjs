@@ -336,3 +336,262 @@ test("zero is not a valid API playback generation even if both observations agre
   data.before.playbackGeneration = data.confirmation.playbackGeneration = 0;
   assert.equal(hangup(data).ok, false);
 });
+
+test("returns the first failure with cleanup independently of later errors", () => {
+  const data = observations();
+  data.recovery.booking.orderId = "wrong-order";
+  data.recovery.handoff = { publicStatus: "connected" };
+  data.cleanup.openChannels = 1;
+  assert.deepEqual(hangup(data), {
+    ok: false,
+    lastSuccessfulStage: "recovery",
+    firstFailedStage: "receipt",
+    failureCategory: "TRANSACTION_RECEIPT",
+    reason: "receipt_mismatch",
+    recoveryMs: 49,
+    cleanup: "leaked",
+  });
+  data.confirmation.expiresMs = data.confirmation.atMs;
+  const failure = hangup(data);
+  assert.equal(failure.lastSuccessfulStage, "baseline");
+  assert.equal(failure.firstFailedStage, "confirmation");
+  assert.equal(failure.recoveryMs, null);
+  assert.equal(failure.cleanup, "leaked");
+});
+
+test("wrong or missing observations at any checkpoint cannot pass", () => {
+  for (const key of [
+    "confirmation",
+    "before",
+    "fault",
+    "closed",
+    "replay",
+    "recovery",
+    "cleanup",
+  ]) {
+    const data = observations();
+    for (const change of [
+      { callIdHash: "other" },
+      { atMs: NaN },
+      { atMs: 100 },
+      ...(key === "cleanup"
+        ? []
+        : [{ sessionIdHash: "other" }, { generation: 2 }]),
+    ]) {
+      const invalid = { ...data, [key]: { ...data[key], ...change } };
+      assert.equal(hangup(invalid).ok, false, key + " " + Object.keys(change));
+    }
+    delete data[key];
+    assert.equal(hangup(data).ok, false, key);
+  }
+  assert.equal(hangup(undefined).ok, false);
+  const [waiting] = scheduleFaults(plan, [], 20);
+  assert.equal(
+    assessRecovery(waiting, {}, 20, readback).reason,
+    "missing_trigger",
+  );
+  assert.equal(
+    assessRecovery(waiting, {}, 30, readback).reason,
+    "trigger_timeout",
+  );
+});
+
+test("fault must be observed after the right trigger and before recovery", () => {
+  for (const change of [
+    { type: "operation_accepted" },
+    { triggerId: "another" },
+    { atMs: 19 },
+    { atMs: 69 },
+    { atMs: 70 },
+  ]) {
+    const data = observations();
+    Object.assign(data.fault, change);
+    assert.equal(hangup(data).ok, false);
+  }
+  const data = observations();
+  delete data.recovery;
+  assert.equal(hangup(data, 69).reason, "missing_recovery");
+  assert.equal(hangup(data, 70).reason, "recovery_timeout");
+  delete data.fault;
+  assert.equal(hangup(data, 70).reason, "fault_timeout");
+});
+
+test("confirmation belongs to the presented version and expires at its exact deadline", () => {
+  const data = observations();
+  for (const change of [
+    { decision: "reject" },
+    { proposalVersion: 1 },
+    { confirmationId: "old" },
+    { playbackGeneration: 6 },
+    { expiresMs: 13 },
+    { atMs: 21, expiresMs: 24 },
+  ]) {
+    const invalid = {
+      ...data,
+      confirmation: { ...data.confirmation, ...change },
+    };
+    assert.equal(hangup(invalid).firstFailedStage, "confirmation");
+  }
+  data.confirmation.expiresMs = 14;
+  assert.equal(hangup(data).ok, true);
+});
+
+test("accepted without the one successful command and its actual order fails", () => {
+  const data = observations();
+  for (const change of [
+    { commands: [] },
+    { commands: null },
+    { booking: null },
+    { durableCommitCount: 0 },
+    { durableCommitCount: 2 },
+    { unexpectedWrites: 1 },
+    { durableCommitCount: undefined },
+    { unexpectedWrites: undefined },
+  ]) {
+    const invalid = { ...data, recovery: { ...data.recovery, ...change } };
+    assert.equal(hangup(invalid).reason, "receipt_mismatch");
+  }
+  for (const change of [
+    { status: "pending" },
+    { status: "rejected" },
+    { status: "accepted" },
+    { commandId: "" },
+    { commandId: "another" },
+    { orderId: "another" },
+    { callIdHash: "foreign" },
+    { resultVersion: 2 },
+    { action: "other" },
+    { intentId: "other" },
+  ]) {
+    const invalid = observations();
+    Object.assign(invalid.recovery.commands[0], change);
+    assert.equal(hangup(invalid).reason, "receipt_mismatch");
+  }
+});
+
+test("replay binds the same receipt, operation, order, dispatch and persisted closure", () => {
+  for (const change of [
+    { receiptId: "another" },
+    { operationRef: "other" },
+    { intentId: "other" },
+    { orderVersion: 0 },
+    { orderId: "other" },
+    { confirmationId: "other" },
+    { dispatchWorkId: "other" },
+    { receiptVersion: 2 },
+    { dispatchJobs: [{ id: "extra" }] },
+    { callState: "awaiting_dispatch" },
+    { hangup: null },
+  ]) {
+    const data = observations();
+    Object.assign(data.recovery.booking, change);
+    assert.equal(hangup(data).firstFailedStage, "receipt");
+  }
+  for (const change of [
+    { eventId: "another" },
+    { workId: "another" },
+    { workPayloadSha256: "" },
+  ]) {
+    const data = observations();
+    Object.assign(data.closed.booking.hangup, change);
+    assert.equal(hangup(data).reason, "replay_mismatch");
+  }
+  for (const change of [
+    { atMs: 22 },
+    { atMs: 70 },
+    { outcome: "accepted" },
+    { operationRef: "new" },
+  ]) {
+    const data = observations();
+    Object.assign(data.replay, change);
+    assert.equal(hangup(data).reason, "replay_mismatch");
+  }
+  const [trigger] = scheduleFaults(plan, [accepted], 72);
+  assert.equal(assessRecovery(trigger, observations(), 72).ok, false);
+});
+
+test("the formal replay assertion allows recording completion, never a second job", () => {
+  const data = observations();
+  const after = data.recovery.booking;
+  Object.assign(after.hangup, {
+    sessionVersion: 9,
+    recordingState: "finalized",
+    closureSha256: "6".repeat(64),
+    completion: {
+      attemptId: "attempt",
+      recordingSha256: after.orderRecordingSha256,
+    },
+  });
+  assert.equal(hangup(data).ok, true);
+  after.hangup.workId = "new-job";
+  assert.equal(hangup(data).reason, "replay_mismatch");
+});
+
+test("only committed human takeover with media ACK and both directions is connected", () => {
+  const handoff = { handoffId: "attempt", lease: 5, mediaAckVersion: 2 };
+  const [trigger] = scheduleFaults({ ...plan, handoff }, [accepted], 72);
+  const data = observations();
+  const check = () => assessRecovery(trigger, data, 72, readback);
+  assert.equal(check().firstFailedStage, "handoff");
+  const acknowledged = {
+    ...handoff,
+    publicStatus: "connected",
+    queueStatus: "connected",
+    owner: "human",
+    reboundLease: 4,
+    sessionVersion: 7,
+    mediaAckAt: "2026-12-12T00:00:00.010Z",
+    answeredMs: 8,
+    mediaAcknowledgedMs: 10,
+    callerToAgentPackets: 8,
+    agentToCallerPackets: 6,
+  };
+  data.recovery.handoff = acknowledged;
+  assert.equal(check().ok, true);
+  assert.equal(hangup(data).reason, "unverified_connection");
+  for (const change of [
+    { handoffId: "other" },
+    { publicStatus: "connecting" },
+    { queueStatus: "bridging" },
+    { owner: "coordinator" },
+    { lease: 4 },
+    { reboundLease: 3 },
+    { mediaAckAt: null },
+    { mediaAckVersion: 1 },
+    { callerToAgentPackets: 0 },
+    { agentToCallerPackets: undefined },
+    { answeredMs: 10 },
+    { mediaAcknowledgedMs: 22 },
+  ]) {
+    data.recovery.handoff = { ...acknowledged, ...change };
+    assert.equal(check().reason, "unverified_connection");
+  }
+});
+
+test("all seven resource counts must be observed zero after recovery and before cleanup expiry", () => {
+  const data = observations();
+  for (const key of [
+    "openChannels",
+    "openBridges",
+    "openExternalMedia",
+    "openProviderSessions",
+    "orphanedFixtures",
+    "orphanedOffers",
+    "orphanedRecordings",
+  ]) {
+    const dirty = observations();
+    dirty.cleanup[key] = 1;
+    assert.equal(hangup(dirty).cleanup, "leaked");
+    assert.equal(hangup(dirty).firstFailedStage, "cleanup");
+    delete dirty.cleanup[key];
+    assert.equal(hangup(dirty).reason, "cleanup_incomplete");
+  }
+  data.cleanup.atMs = 68;
+  assert.equal(hangup(data).cleanup, "invalid");
+  data.cleanup.atMs = 79;
+  assert.equal(hangup(data, 80).ok, true);
+  data.cleanup.atMs = 80;
+  assert.equal(hangup(data, 80).reason, "cleanup_timeout");
+  delete data.cleanup;
+  assert.equal(hangup(data, 80).cleanup, "timeout");
+});
