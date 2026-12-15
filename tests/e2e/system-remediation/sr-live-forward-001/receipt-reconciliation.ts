@@ -724,7 +724,8 @@ export function reconcile(input: unknown): ReconciliationResult {
       )
     )
       add(id, "rejected", "observed_event_order_invalid");
-    // Only compare provider-side inbound events. Egress receipt clocks and
+    // Only compare provider-side inbound events against each other, and
+    // outbound events against each other: egress receipt clocks and
     // numbering need not share the provider webhook's sequence domain.
     const inbound = events.filter((r) => r.direction === "ingress");
     const sequenced = inbound.filter((r) => r.providerSequence !== undefined);
@@ -746,6 +747,39 @@ export function reconcile(input: unknown): ReconciliationResult {
     )
       add(id, "rejected", "provider_event_order_invalid");
     if (sequenced.length !== inbound.length && timed.length !== inbound.length)
+      add(id, "pending", "provider_order_contract_gap");
+    // The approved contract may leave outbound (egress) order undefined
+    // entirely (no finding below in that case), but once it IS populated
+    // for some egress receipts in this case, every egress receipt must
+    // carry comparable order and that order must be non-decreasing;
+    // partial coverage can hide a real conflict behind the missing values.
+    const outbound = events.filter((r) => r.direction === "egress");
+    const outSequenced = outbound.filter(
+      (r) => r.providerSequence !== undefined,
+    );
+    const outTimed = outbound.filter((r) => r.providerOccurredAt !== undefined);
+    if (
+      outSequenced.some(
+        (r, i) =>
+          i > 0 &&
+          r.providerSequence! <= outSequenced[i - 1]!.providerSequence!,
+      )
+    )
+      add(id, "rejected", "provider_event_order_invalid");
+    if (
+      outTimed.some(
+        (r, i) =>
+          i > 0 &&
+          timeKey(r.providerOccurredAt!) <=
+            timeKey(outTimed[i - 1]!.providerOccurredAt!),
+      )
+    )
+      add(id, "rejected", "provider_event_order_invalid");
+    if (
+      (outSequenced.length > 0 || outTimed.length > 0) &&
+      outSequenced.length !== outbound.length &&
+      outTimed.length !== outbound.length
+    )
       add(id, "pending", "provider_order_contract_gap");
     if (events.some((r) => r.direction === "ingress" && !r.providerEventRef))
       add(id, "pending", "provider_event_reference_missing");

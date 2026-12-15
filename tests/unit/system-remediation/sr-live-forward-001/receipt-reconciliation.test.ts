@@ -840,4 +840,84 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
       expect(codes(e)).toContain("external_winner_unattributed");
     },
   );
+  it.each([
+    ["providerSequence goes backward", 20, 10],
+    ["providerSequence is a duplicate", 20, 20],
+  ] as const)(
+    "rejects same-case egress receipts out of provider order: %s",
+    (_label, acceptSeq, completeSeq) => {
+      const e = fixture();
+      const accept = e.receipts.find(
+        (r) => r.caseId === "case-0" && r.action === "accept",
+      )!;
+      const complete = e.receipts.find(
+        (r) => r.caseId === "case-0" && r.action === "complete",
+      )!;
+      accept.providerSequence = acceptSeq;
+      complete.providerSequence = completeSeq;
+      expect(reconcile(e)).toMatchObject({
+        verdict: "rejected",
+        liveAcceptance: false,
+      });
+      expect(codes(e)).toContain("provider_event_order_invalid");
+    },
+  );
+  it("rejects same-case egress receipts with provider event time reversed instead of accepting it as sequence-equivalent", () => {
+    const e = fixture();
+    const accept = e.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "accept",
+    )!;
+    const complete = e.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "complete",
+    )!;
+    delete accept.providerSequence;
+    delete complete.providerSequence;
+    accept.providerOccurredAt = "2026-01-01T00:00:01.900Z";
+    complete.providerOccurredAt = "2026-01-01T00:00:01.500Z";
+    expect(reconcile(e)).toMatchObject({
+      verdict: "rejected",
+      liveAcceptance: false,
+    });
+    expect(codes(e)).toContain("provider_event_order_invalid");
+  });
+  it("leaves a case pending, not ready, when only some same-direction egress receipts carry comparable provider order", () => {
+    const e = fixture();
+    delete e.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "complete",
+    )!.providerSequence;
+    expect(reconcile(e).verdict).toBe("pending");
+    expect(codes(e)).toContain("provider_order_contract_gap");
+  });
+  it("accepts egress receipts with a forward-only order, no egress order at all, or an egress numbering independent of ingress", () => {
+    const forward = fixture();
+    const acceptF = forward.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "accept",
+    )!;
+    const completeF = forward.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "complete",
+    )!;
+    acceptF.providerSequence = 10;
+    completeF.providerSequence = 20;
+    expect(reconcile(forward).verdict).toBe("ready_for_external_review");
+
+    const absent = fixture();
+    delete absent.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "accept",
+    )!.providerSequence;
+    delete absent.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "complete",
+    )!.providerSequence;
+    expect(reconcile(absent).verdict).toBe("ready_for_external_review");
+
+    const independent = fixture();
+    const acceptI = independent.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "accept",
+    )!;
+    const completeI = independent.receipts.find(
+      (r) => r.caseId === "case-0" && r.action === "complete",
+    )!;
+    acceptI.providerSequence = 100;
+    completeI.providerSequence = 200;
+    expect(reconcile(independent).verdict).toBe("ready_for_external_review");
+  });
 });
