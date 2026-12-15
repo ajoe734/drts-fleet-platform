@@ -554,3 +554,51 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
   assert.equal(blocked, 60);
   assert.equal(missing, 107);
 });
+
+test("C10 follow-up speech after a clarification still respects the original proposal expiry", async () => {
+  for (const atMs of [99, 100]) {
+    const d = driver("VA-C10");
+    d.ready();
+    const readback = { ...first, eventRef: "evt_c10_rb" };
+    d.event("proposal_presented", 6, readback);
+    d.audio(7, "utt_c10_01", readback);
+    d.audio(atMs, "utt_c10_02", {
+      ...readback,
+      playbackIdHash: "clarification",
+    });
+    d.observer.end();
+    const result = await d.done;
+    assert.equal(d.sent.length, atMs < 100 ? 2 : 1);
+    assert.equal(
+      result.reason,
+      atMs < 100 ? "missing_event" : "expired_proposal",
+    );
+    d.closed();
+  }
+});
+
+test("a playback already cancelled or presented as complete cannot be used for C04", async () => {
+  for (const cause of ["cancelled", "presented"]) {
+    const d = driver("VA-C04");
+    d.ready();
+    if (cause === "cancelled")
+      d.audio(1150, "utt_c04_01", {
+        ...playing,
+        phase: "cancelled",
+        playbackIdHash: "pb1",
+      });
+    else d.event("proposal_presented", 1150, { ...first, expiresMs: 2000 });
+    d.audio(1160, "utt_c04_01", { ...playing, playbackIdHash: "pb1" });
+    d.observer.end();
+    assert.equal((await d.done).reason, "missing_event");
+    assert.deepEqual(d.sent, []);
+  }
+});
+
+test("invalid wait budgets cannot start a subscription", async () => {
+  for (const timeoutMs of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const d = driver("VA-C03", { timeoutMs });
+    await assert.rejects(d.done, TypeError);
+    assert.equal(d.observer, undefined);
+  }
+});

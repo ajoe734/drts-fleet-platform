@@ -25,8 +25,10 @@ function* instructions(steps) {
     const step = steps[i];
     const { modality, event_ref: eventRef } = step;
     if (step.media) {
-      yield { step, readback };
-      readback = undefined;
+      // A clarification can change the assistant clip, but it cannot renew
+      // the proposal or release an unbound confirmation (VA-C10).
+      const directReply = steps[i - 1]?.modality === "authoritative_readback";
+      yield { step, readback, directReply };
       continue;
     }
 
@@ -95,7 +97,7 @@ function matchesAudio(audio, pending, call) {
   if (audio.phase !== "completed") return false;
   if (!readback) return true;
   return (
-    playbackIdHash === readback.playbackIdHash &&
+    (!pending.directReply || playbackIdHash === readback.playbackIdHash) &&
     playbackGeneration === readback.playbackGeneration &&
     audio.proposalIdHash === readback.proposalIdHash &&
     audio.proposalVersion === readback.proposalVersion
@@ -165,6 +167,7 @@ export async function executeCase({
 
   function advance(event) {
     disarm?.();
+    disarm = undefined;
     const { value, done: complete } = cursor.next(event);
     if (complete) {
       if (value)
@@ -216,7 +219,7 @@ export async function executeCase({
       const attempt = state.handoffs[pending.target?.attemptIdHash];
       if (attempt?.state === "expired" && attempt.answeredAtMs === null)
         stopWaiting("no_answer");
-      else if (pending.readback && now >= pending.readback.expiresMs)
+      else if (pending.deadlineMs === pending.readback?.expiresMs)
         stopWaiting("expired_proposal");
       else stopWaiting("event_timeout");
     }
@@ -249,7 +252,7 @@ export async function executeCase({
 
   function playback(_, now) {
     tick(now);
-    if (!pending.mediaWait || sending) return;
+    if (sending) return;
     // Read the live binding, not a playback snapshot retained by a callback.
     const audio = source.currentPlayback(callIdHash);
     if (stopped || !audio || audio.callIdHash !== callIdHash) return;
@@ -258,17 +261,19 @@ export async function executeCase({
     const { atMs, playbackGeneration, playbackIdHash, turnId } = audio;
     if (
       !Number.isSafeInteger(atMs) ||
-      atMs < (mediaWait.lastObserved?.atMs ?? pending.startedAtMs) ||
+      atMs < (mediaWait?.lastObserved?.atMs ?? pending.startedAtMs) ||
       atMs > state.atMs ||
       typeof playbackIdHash !== "string" ||
       !playbackIdHash ||
       retired.has(playbackIdHash) ||
       !Number.isSafeInteger(playbackGeneration) ||
       playbackGeneration < latestGeneration ||
-      playbackGeneration < (call.playbackGeneration ?? 1)
+      playbackGeneration < (call?.playbackGeneration ?? 1)
     )
       return;
     latestGeneration = playbackGeneration;
+    if (audio.phase === "cancelled") retired.add(playbackIdHash);
+    if (!mediaWait) return;
     mediaWait.lastObserved = {
       atMs,
       playbackGeneration,
@@ -277,8 +282,8 @@ export async function executeCase({
       phase: audio.phase,
     };
     if (
-      audio.phase === "cancelled" ||
-      (step.modality === "audio_speech_barge_in" && audio.phase === "completed")
+      step.modality === "audio_speech_barge_in" &&
+      audio.phase === "completed"
     ) {
       retired.add(playbackIdHash);
       return;
