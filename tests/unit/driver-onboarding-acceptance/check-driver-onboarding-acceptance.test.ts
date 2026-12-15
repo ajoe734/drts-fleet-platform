@@ -535,6 +535,43 @@ describe("DRV-ONB-012-DEV: dual-channel receipt applies to both sides, not just 
   });
 });
 
+// Recurring defect (reviewed twice unresolved across candidates
+// c35d35691e... and 9f87a87fc4...): validateChannelShape allowed
+// provider_status to be null, and evaluateChannelReceipt's non-delivery
+// exclusion set never checked for null, so an attempted channel with a
+// null read-back status and actual_receipt left true/unchecked passed
+// straight through as fully verified.
+describe("DRV-ONB-012-DEV: an attempted channel's provider read-back status cannot be silently null", () => {
+  it("flags a missing read-back status on a single attempted channel even though actual_receipt is still true", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[1] as any).channels.sms.provider_status = null;
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "ios-cold-inv-002",
+    );
+    expect(caseReport?.missing).toContain("PROVIDER_STATUS_MISSING:sms");
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags a missing read-back status on every channel when all provider_status fields are nulled out", () => {
+    const bundle = buildValidBundle();
+    for (const c of bundle.cases) {
+      for (const name of ["sms", "email"]) {
+        (c as any).channels[name].provider_status = null;
+      }
+    }
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    for (const c of result.report?.cases ?? []) {
+      expect(
+        (c as any).missing.some((m: string) =>
+          m.startsWith("PROVIDER_STATUS_MISSING:"),
+        ),
+      ).toBe(true);
+    }
+  });
+});
+
 describe("DRV-ONB-012-DEV: cases that must not be counted as complete", () => {
   it("excludes a drill (rehearsal) number and leaves its scenario uncovered", () => {
     const bundle = buildValidBundle();
@@ -744,6 +781,69 @@ describe("DRV-ONB-012-DEV: internal contradictions", () => {
   });
 });
 
+// Recurring defect (reviewed twice unresolved across candidates
+// c35d35691e... and 9f87a87fc4...): an extra case that explicitly
+// demonstrates a replay succeeding in binding, or an existing session
+// actually being replaced, was only ever counted as "missing" evidence on
+// that one extra case - never a contradiction - so it could never fail the
+// bundle as a whole: the five required scenarios' own cases stayed
+// "verified" and silently offset it.
+describe("DRV-ONB-012-DEV: a successful sibling case cannot offset an explicit replay-bind or session-replacement violation", () => {
+  it("flags an added case that is itself a replay which actually bound, even though the original replay_rejection case still verifies", () => {
+    const bundle = buildValidBundle();
+    const extra = replayRejection("inv-001");
+    (extra as any).case_id = "replay-inv-001-extra";
+    (extra as any).binding_outcome.bound = true;
+    (extra as any).binding_outcome.replay_rejected = false;
+    // Correctly-shaped binding_ref for the new case - the bug was not a
+    // shape-validation gap, so giving it a well-formed ref must not help.
+    (extra as any).binding_outcome.binding_ref = bindingRef("inv-001") + "-new";
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle);
+    const extraReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-001-extra",
+    );
+    expect(extraReport?.contradictions).toContain(
+      "REPLAY_REJECTED_BUT_ALSO_BOUND",
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("flags an added case that is itself an existing-session attempt which actually bound, even though the original existing_session_not_replaced case still verifies", () => {
+    const bundle = buildValidBundle();
+    const extra = existingSessionNotReplaced("inv-004");
+    (extra as any).case_id = "existing-inv-004-extra";
+    (extra as any).binding_outcome.bound = true;
+    (extra as any).binding_outcome.existing_session_preserved = false;
+    (extra as any).binding_outcome.binding_ref = bindingRef("inv-004") + "-new";
+    bundle.cases.push(extra as any);
+    const result = evaluateBundle(bundle);
+    const extraReport = result.report?.cases.find(
+      (c: any) => c.case_id === "existing-inv-004-extra",
+    );
+    expect(extraReport?.contradictions).toContain("EXISTING_SESSION_REPLACED");
+    expect(result.ok).toBe(false);
+  });
+
+  it("marks a replay case incomplete when it replays via the same channel as the original bind, per UAT's cross-channel replay row", () => {
+    // androidSmsColdStart (the original bind for inv-001) uses sms;
+    // replayRejection's own fixture correctly uses email instead. Forcing
+    // the replay to also use sms must not satisfy that cross-channel proof.
+    const bundle = buildValidBundle();
+    const replayCase = bundle.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    ) as any;
+    replayCase.channel_used = "sms";
+    const result = evaluateBundle(bundle);
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.scenario === "replay_rejection",
+    );
+    expect(caseReport?.missing).toContain("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
+    expect(result.report?.missing_scenarios).toContain("replay_rejection");
+    expect(result.ok).toBe(false);
+  });
+});
+
 describe("DRV-ONB-012-DEV: one-time enforcement must actually be confirmed", () => {
   it("flags a bound case that does not confirm one-time enforcement", () => {
     const bundle = buildValidBundle();
@@ -868,6 +968,38 @@ describe("DRV-ONB-012-DEV: replay rejection must reference a real prior bind", (
     );
     expect(caseReport?.missing).toContain("REPLAY_NOT_ATTEMPTED");
     expect(result.ok).toBe(false);
+  });
+});
+
+// Reviewer-identified gap: evaluateChannelReceipt's matchesCaseRef only
+// checks that a receipt_ref's *prefix* names the right invitation/channel;
+// nothing previously cross-checked that every case attempting the same
+// invitation+channel referenced the *same* receipt. Two different receipts
+// for the same (invitation, channel) - e.g. a fabricated second receipt
+// introduced on an otherwise-correctly-prefixed ref - went undetected.
+describe("DRV-ONB-012-DEV: two different receipts for the same invitation and channel is a contradiction", () => {
+  it("flags both cases when the replay case's email receipt_ref diverges from the original case's, for the same invitation", () => {
+    const bundle = buildValidBundle();
+    // cases[0] (android cold start) and cases[3] (replay) both legitimately
+    // share inv-001's email receipt by default; corrupt only the replay's.
+    (bundle.cases[3] as any).channels.email.receipt_ref =
+      "inv-001__email__second";
+    const result = evaluateBundle(bundle);
+    expect(result.ok).toBe(false);
+    const flagged = result.report?.cases.filter((c: any) =>
+      c.contradictions.includes("DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL"),
+    );
+    expect(flagged?.length).toBe(2);
+  });
+
+  it("does not flag a legitimate replay that reuses the exact same receipt_ref as the original", () => {
+    const result = evaluateBundle(buildValidBundle());
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.includes("DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL"),
+      ),
+    ).toBe(false);
+    expect(result.ok).toBe(true);
   });
 });
 
@@ -1137,9 +1269,17 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
       expectedSha: CANDIDATE_SHA,
     });
     expect(result.ok).toBe(false);
-    expect(result.failures).toEqual([
-      "SENSITIVE_CONTENT_REJECTED:PHONE_NUMBER",
-    ]);
+    // The all-digit phone number also trivially contains a run of six
+    // consecutive digits, so SIX_DIGIT_CODE legitimately fires alongside
+    // PHONE_NUMBER now that the boundary-anchored six-digit check (easily
+    // defeated by gluing a code onto an alnum prefix) was replaced with a
+    // plain substring test.
+    expect(result.failures).toEqual(
+      expect.arrayContaining([
+        "SENSITIVE_CONTENT_REJECTED:PHONE_NUMBER",
+        "SENSITIVE_CONTENT_REJECTED:SIX_DIGIT_CODE",
+      ]),
+    );
     expect(result.report).toBeNull();
     for (const failure of result.failures) {
       expect(failure).not.toContain("0912345678");
@@ -1323,6 +1463,111 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
     expect(result.ok).toBe(false);
     expect(result.failures).toContain("EVIDENCE_EMPTY");
   });
+
+  // Reviewer-identified gap: scanParsedTree used to exempt
+  // PHONE_NUMBER/SIX_DIGIT_CODE purely because a value *looked like* a full
+  // SHA or GitHub Actions run URL (isStrictFormatValue), regardless of
+  // which field actually held it - so a free-text identifier field crafted
+  // to resemble a SHA inherited that exemption for free.
+  it("rejects a case_id that borrows a full-SHA shape to smuggle an embedded phone number past the value-based exemption", () => {
+    const bundle = buildValidBundle();
+    // Exactly 40 lowercase hex characters - matches isFullSha's own shape -
+    // but lives in case_id, not any of the bundle's actual SHA fields, and
+    // embeds "09" + eight zeros, itself a phone-number-shaped run.
+    const disguised = "a".repeat(30) + "09" + "0".repeat(8);
+    expect(disguised).toHaveLength(40);
+    expect(isFullSha(disguised)).toBe(true);
+    (bundle.cases[0] as any).case_id = disguised;
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(
+      expect.arrayContaining(["SENSITIVE_CONTENT_REJECTED:PHONE_NUMBER"]),
+    );
+    expect(result.report).toBeNull();
+    for (const failure of result.failures) {
+      expect(failure).not.toContain(disguised);
+    }
+  });
+
+  it("rejects a six-digit code glued directly onto an alnum prefix with no separator at all", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).case_id = "code000000";
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      "SENSITIVE_CONTENT_REJECTED:SIX_DIGIT_CODE",
+    ]);
+    expect(result.report).toBeNull();
+    for (const failure of result.failures) {
+      expect(failure).not.toContain("code000000");
+      expect(failure).not.toContain("000000");
+    }
+  });
+
+  it("does not false-positive-reject a legitimate composite receipt_ref that happens to be exactly 43 characters long", () => {
+    // "inv-002__email__" (16 chars) + 27 "x"s = 43 chars total - the exact
+    // length of a real activation token, purely because the ref's own
+    // invitation/channel prefix shares the same character alphabet as the
+    // token. This must not be misread as a smuggled token.
+    const bundle = buildValidBundle();
+    const suffix = "x".repeat(27);
+    expect(`inv-002__email__${suffix}`).toHaveLength(43);
+    (bundle.cases[1] as any).channels.email.receipt_ref =
+      `inv-002__email__${suffix}`;
+    const evidencePath = writeEvidence(bundle);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.failures).not.toContain(
+      "SENSITIVE_CONTENT_REJECTED:ACTIVATION_TOKEN",
+    );
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("DRV-ONB-012-DEV: build artifact references cannot embed a disguised token/session shape either", () => {
+  it("rejects a signing artifact build_ref built from an innocuous prefix plus a full 43-character activation-token-shaped run", () => {
+    const bundle = buildValidBundle();
+    (bundle.signing_artifacts as any).ios.build_ref =
+      "release-" + "A".repeat(43);
+    expect(validateProvenance(bundle)).toContain(
+      "SIGNING_ARTIFACT_BUILD_REF_INVALID:ios",
+    );
+  });
+
+  it("rejects a signing artifact build_ref built from an innocuous prefix plus a drvrefresh_<32-hex> session-token-shaped run", () => {
+    const bundle = buildValidBundle();
+    (bundle.signing_artifacts as any).ios.build_ref =
+      "release-drvrefresh_" + "a".repeat(32);
+    expect(validateProvenance(bundle)).toContain(
+      "SIGNING_ARTIFACT_BUILD_REF_INVALID:ios",
+    );
+  });
+
+  it("rejects a case's expected_build_ref built the same disguised way", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[1] as any).expected_build_ref = "release-" + "A".repeat(43);
+    const { failures } = evaluateCases(
+      bundle.cases as any,
+      CANDIDATE_SHA,
+      bundle.signing_artifacts as any,
+    );
+    expect(failures).toContain("CASE_SHAPE_INVALID:1");
+  });
+
+  it("still accepts a realistic, short build_ref", () => {
+    const bundle = buildValidBundle();
+    expect(validateProvenance(bundle)).toEqual([]);
+  });
 });
 
 describe("DRV-ONB-012-DEV: identifier fields cannot embed a disguised token/session shape behind a prefix", () => {
@@ -1393,9 +1638,12 @@ describe("DRV-ONB-012-DEV: identifier fields cannot embed a disguised token/sess
   it("rejects a case_id built from a 'case-' prefix plus a drvrefresh_<32-hex> session-token-shaped run", () => {
     // Mirrors the literal shape produced by
     // driver-device-session.service.ts's createOpaqueToken("drvrefresh"):
-    // `drvrefresh_` + a 32-hex-character (UUID-without-dashes) suffix.
+    // `drvrefresh_` + a 32-hex-character (UUID-without-dashes) suffix. The
+    // specific hex digits are chosen to avoid any coincidental run of six
+    // consecutive decimal digits, so this test exercises the length-cap
+    // rejection path specifically, not the separate SIX_DIGIT_CODE scan.
     assertRejectedAndNotEchoed(
-      "case-drvrefresh_" + "3fa85f6457174562b3fc2c963f66afa",
+      "case-drvrefresh_" + "3fa85fa64b7c1d562a3fc2c963fa6a1a",
     );
   });
 

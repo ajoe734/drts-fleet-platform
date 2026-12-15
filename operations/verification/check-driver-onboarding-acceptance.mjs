@@ -159,27 +159,85 @@ const SENSITIVE_SUBSTRING_PATTERNS = [
 
 // A value that is itself a full candidate SHA or a real GitHub Actions run
 // URL is already fully constrained by its own strict pattern elsewhere
-// (isFullSha / isGithubActionsRunUrl); it cannot carry free-form PII beyond
-// what that strict shape already permits. PHONE_NUMBER and SIX_DIGIT_CODE
-// are loose substring/boundary heuristics meant for free-form fields
-// (case_id, invitation_ref) - applying them to a 40-hex-char SHA or a run
-// URL whose numeric run id happens to contain a matching digit run is a
-// false positive, not a real detection, so those two fields are exempted
-// from exactly those two loose checks (but still scanned for
-// EMAIL_ADDRESS/ACTIVATION_LINK/ACTIVATION_TOKEN above/below, which cannot
-// collide with their shape).
+// (isFullSha / isGithubActionsRunUrl). Exposed for tests and callers that
+// want to recognize these two shapes in isolation; the scanner below no
+// longer uses this to decide what to exempt (see isStrictShaFieldPath /
+// isStrictUrlFieldPath), since exempting by *value shape alone* lets an
+// adversarial free-text field (case_id, invitation_ref) that merely
+// resembles a SHA dodge the PHONE_NUMBER/SIX_DIGIT_CODE scan just by
+// borrowing that shape.
 export function isStrictFormatValue(value) {
   return isFullSha(value) || isGithubActionsRunUrl(value);
 }
-// Whole-value / boundary patterns: a field containing a six-digit
-// registration code or a 43-character base64url activation token (the
-// exact shapes issued by DriverDeviceSessionService) is rejected even
-// though neither looks like an email/phone/link. The six-digit pattern uses
-// alnum boundaries rather than a whole-string anchor, so a disguised code
-// such as "code-000000" is still caught; it cannot match inside a longer
-// unbroken alphanumeric run such as a 40-character SHA or an opaque id,
-// since those have no non-alnum boundary for the lookaround to land on.
-const SIX_DIGIT_CODE_PATTERN = /(?<![A-Za-z0-9])\d{6}(?![A-Za-z0-9])/;
+
+// Only the bundle's own fixed set of SHA/run-URL fields may exempt their
+// value from the loose PHONE_NUMBER/SIX_DIGIT_CODE heuristics below - by
+// field identity, never by the value's own appearance. Any other field
+// (case_id, invitation_ref, build_ref, expected_build_ref, a composite
+// correlation ref) is scanned regardless of what it happens to look like.
+function pathMatches(pathSegments, pattern) {
+  return (
+    pathSegments.length === pattern.length &&
+    pattern.every(
+      (segment, i) => segment === "*" || segment === pathSegments[i],
+    )
+  );
+}
+const STRICT_SHA_FIELD_PATHS = [
+  ["candidate_sha"],
+  ["shared_dev_deploy", "sha"],
+  ["operational_acceptance", "sha"],
+  ["signing_artifacts", "android", "source_sha"],
+  ["signing_artifacts", "ios", "source_sha"],
+  ["cases", "*", "app_version_sha"],
+];
+const STRICT_URL_FIELD_PATHS = [
+  ["shared_dev_deploy", "run_url"],
+  ["operational_acceptance", "run_url"],
+];
+// A composite correlation ref (channel receipt_ref, binding_ref,
+// replay_of_binding_ref) is `${invitationRef}__${middle}__${suffix}`, so it
+// is legitimately longer than a bare 43-character activation token once its
+// own prefix is counted - purely because that prefix shares the same
+// character alphabet, not because it carries a smuggled token. Its suffix
+// is independently bounded to isCaseIdentifier's own length (<43) by
+// matchesCaseRef during evaluation, so no real token can hide inside a
+// correctly-shaped one either way; only the whole-value ACTIVATION_TOKEN
+// check is exempted here, never PHONE_NUMBER/SIX_DIGIT_CODE.
+const COMPOSITE_REF_FIELD_PATHS = [
+  ["cases", "*", "channels", "sms", "receipt_ref"],
+  ["cases", "*", "channels", "email", "receipt_ref"],
+  ["cases", "*", "binding_outcome", "binding_ref"],
+  ["cases", "*", "binding_outcome", "replay_of_binding_ref"],
+];
+function isStrictShaFieldPath(pathSegments, value) {
+  return (
+    isFullSha(value) &&
+    STRICT_SHA_FIELD_PATHS.some((pattern) => pathMatches(pathSegments, pattern))
+  );
+}
+function isStrictUrlFieldPath(pathSegments, value) {
+  return (
+    isGithubActionsRunUrl(value) &&
+    STRICT_URL_FIELD_PATHS.some((pattern) => pathMatches(pathSegments, pattern))
+  );
+}
+function isCompositeRefFieldPath(pathSegments) {
+  return COMPOSITE_REF_FIELD_PATHS.some((pattern) =>
+    pathMatches(pathSegments, pattern),
+  );
+}
+
+// Whole-value / substring patterns: a field containing a six-digit
+// registration code or a 43-character base64url activation token (the exact
+// shapes issued by DriverDeviceSessionService) is rejected even though
+// neither looks like an email/phone/link. This is a plain substring test,
+// not boundary-anchored: an alnum-boundary requirement can be defeated by
+// gluing the code directly onto an alnum prefix with no separator at all
+// (e.g. "code000000"), and the false-positive risk that boundary existed to
+// avoid - a coincidental digit run inside a long SHA/run-URL value - is now
+// handled by the field-path exemption above instead.
+const SIX_DIGIT_CODE_PATTERN = /\d{6}/;
 const ACTIVATION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 function scanRawText(text) {
@@ -190,40 +248,52 @@ function scanRawText(text) {
   return [...found];
 }
 
-function walkStrings(value, visit) {
+function walkStrings(value, visit, path) {
   if (typeof value === "string") {
-    visit(value);
+    visit(value, path);
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) walkStrings(item, visit);
+    value.forEach((item, index) =>
+      walkStrings(item, visit, [...path, String(index)]),
+    );
     return;
   }
   if (value && typeof value === "object") {
     for (const [key, val] of Object.entries(value)) {
-      visit(key);
-      walkStrings(val, visit);
+      // Key names themselves are scanned too (unconditionally, no field
+      // exemption applies to a key), purely defensively.
+      visit(key, null);
+      walkStrings(val, visit, [...path, key]);
     }
   }
 }
 
 function scanParsedTree(root) {
   const found = new Set();
-  walkStrings(root, (str) => {
-    for (const { code, re } of SENSITIVE_SUBSTRING_PATTERNS) {
-      if (re.test(str)) found.add(code);
-    }
-    if (ACTIVATION_TOKEN_PATTERN.test(str)) found.add("ACTIVATION_TOKEN");
-    // Loose, boundary/substring heuristics only - skipped for a value that
-    // is itself already a strictly-validated full SHA or GitHub Actions run
-    // URL, since a run id's or hex SHA's incidental digit run can otherwise
-    // false-positive-match a phone number or six-digit code.
-    if (!isStrictFormatValue(str)) {
-      if (PHONE_NUMBER_PATTERN.test(stripPhoneSeparators(str)))
-        found.add("PHONE_NUMBER");
-      if (SIX_DIGIT_CODE_PATTERN.test(str)) found.add("SIX_DIGIT_CODE");
-    }
-  });
+  walkStrings(
+    root,
+    (str, pathSegments) => {
+      for (const { code, re } of SENSITIVE_SUBSTRING_PATTERNS) {
+        if (re.test(str)) found.add(code);
+      }
+      const isComposite =
+        pathSegments !== null && isCompositeRefFieldPath(pathSegments);
+      if (!isComposite && ACTIVATION_TOKEN_PATTERN.test(str)) {
+        found.add("ACTIVATION_TOKEN");
+      }
+      const exempt =
+        pathSegments !== null &&
+        (isStrictShaFieldPath(pathSegments, str) ||
+          isStrictUrlFieldPath(pathSegments, str));
+      if (!exempt) {
+        if (PHONE_NUMBER_PATTERN.test(stripPhoneSeparators(str)))
+          found.add("PHONE_NUMBER");
+        if (SIX_DIGIT_CODE_PATTERN.test(str)) found.add("SIX_DIGIT_CODE");
+      }
+    },
+    [],
+  );
   return [...found];
 }
 
@@ -384,7 +454,12 @@ export function validateProvenance(bundle) {
       failures.push(`SIGNING_ARTIFACT_SHAPE_INVALID:${platform}`);
       continue;
     }
-    if (!isOpaqueId(artifact.build_ref)) {
+    // Bounded the same way as case_id/invitation_ref (strictly below a real
+    // 43-character activation token's length), not merely isOpaqueId's
+    // generous 80-character cap - otherwise a disguised token/session shape
+    // glued onto an innocuous-looking build_ref prefix (e.g. "release-" +
+    // 43 chars) would pass structurally unrejected.
+    if (!isCaseIdentifier(artifact.build_ref)) {
       failures.push(`SIGNING_ARTIFACT_BUILD_REF_INVALID:${platform}`);
     }
     if (!isFullSha(artifact.source_sha)) {
@@ -462,7 +537,10 @@ function validateCaseShape(entry) {
   // cross-reference against signing_artifacts.
   if (entry.platform === null) {
     if (entry.expected_build_ref !== null) return false;
-  } else if (!isOpaqueId(entry.expected_build_ref)) {
+    // Same bounded-identifier reasoning as the signing_artifacts build_ref
+    // check above: isOpaqueId's 80-character cap alone would let a
+    // disguised token/session shape through behind an innocuous prefix.
+  } else if (!isCaseIdentifier(entry.expected_build_ref)) {
     return false;
   }
   if (
@@ -529,6 +607,17 @@ function evaluateChannelReceipt(
   const expectedMaskedStatus = channel.attempted ? "masked" : "not_applicable";
   if (channel.masked_status !== expectedMaskedStatus) {
     contradictions.push(`MASKED_STATUS_INVALID:${name}`);
+  }
+
+  // An attempted channel's provider read-back status is never optional: the
+  // outbox row's own status column is NOT NULL end to end (SupplyReviewService
+  // -> DriverOnboardingDeliveryService -> outbox.getSummary ->
+  // packages/contracts/src/phase1-delta-supply-eligibility.ts), so a null
+  // provider_status on an attempted channel is always missing read-back
+  // evidence, regardless of what actual_receipt or receipt_ref separately
+  // claim - neither can substitute for the read-back itself.
+  if (channel.attempted && channel.provider_status === null) {
+    missing.push(`PROVIDER_STATUS_MISSING:${name}`);
   }
 
   if (channel.actual_receipt === null) {
@@ -649,20 +738,26 @@ function evaluateCaseOwnFields(entry, candidateSha, signingArtifacts) {
   if (entry.binding_outcome.bound && !entry.signing_relation_verified) {
     contradictions.push("BOUND_WITHOUT_SIGNING_RELATION");
   }
-  if (
-    entry.binding_outcome.replay_rejected === true &&
-    entry.binding_outcome.bound === true
-  ) {
-    // A single activation attempt cannot be both the rejected replay and a
-    // successful bind; the original successful bind is a separate sibling
-    // case, cross-checked below via invitation_ref.
+  // A replay_rejection-scenario case describes the rejected replay attempt
+  // itself; it can never show bound === true, no matter what it separately
+  // claims replay_rejected to be. A replay that actually succeeded in
+  // binding is itself the one-time-use violation - an explicit failure of
+  // the guarantee, not merely missing evidence that a sibling's own
+  // successful first-use bind could ever offset. The original successful
+  // bind is a separate sibling case, cross-checked below via invitation_ref.
+  if (entry.scenario === "replay_rejection" && entry.binding_outcome.bound) {
     contradictions.push("REPLAY_REJECTED_BUT_ALSO_BOUND");
   }
   if (entry.wrong_invitation_attempted && entry.binding_outcome.bound) {
     contradictions.push("WRONG_INVITATION_BOUND");
   }
+  // Likewise, an existing_session_not_replaced-scenario case can never show
+  // bound === true, no matter what it separately claims
+  // existing_session_preserved to be - an attempt that replaced the
+  // existing session is itself the violation, not just an unconfirmed
+  // claim that could be offset by another case.
   if (
-    entry.binding_outcome.existing_session_preserved === true &&
+    entry.scenario === "existing_session_not_replaced" &&
     entry.binding_outcome.bound
   ) {
     contradictions.push("EXISTING_SESSION_REPLACED");
@@ -786,6 +881,7 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
         case_id: null,
         scenario: null,
         status: "invalid",
+        channelReceipts: { sms: null, email: null },
         exclusions: [],
         contradictions: [],
         missing: [],
@@ -806,6 +902,17 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       bound: entry.binding_outcome.bound,
       bindingRef: entry.binding_outcome.binding_ref,
       replayOfBindingRef: entry.binding_outcome.replay_of_binding_ref,
+      // Only an attempted channel's receipt_ref is a real delivery claim;
+      // an unattempted channel's null receipt_ref must never be compared
+      // against a sibling's actual receipt for the same invitation+channel.
+      channelReceipts: {
+        sms: entry.channels.sms.attempted
+          ? entry.channels.sms.receipt_ref
+          : null,
+        email: entry.channels.email.attempted
+          ? entry.channels.email.receipt_ref
+          : null,
+      },
       exclusions: own.exclusions,
       contradictions: own.contradictions,
       missing: own.missing,
@@ -852,6 +959,43 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       // bind it is replaying, not merely any verified sibling that happens
       // to share the same invitation_ref.
       item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
+    } else if (
+      original.channel_used &&
+      item.channel_used === original.channel_used
+    ) {
+      // docs/04-uat/driver-onboarding-dual-channel-acceptance.md's replay
+      // row specifically requires a *cross-channel* replay (e.g. Android
+      // SMS first-bind, then replay via Email) - a same-channel retry
+      // against the same original bind does not demonstrate that, even
+      // though it correctly references the right original binding_ref.
+      item.missing.push("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
+    }
+  }
+
+  // Cross-case pass 3: the same invitation+channel's receipt_ref must be
+  // identical across every case that attempted it -
+  // driver-onboarding-delivery.service.ts enqueues exactly one outbox row
+  // (one real receipt) per (invitation, channel); two *different* non-null
+  // receipt_ref values for the same (invitation_ref, channel) can only mean
+  // one of them is fabricated or cross-invitation-copied, never a second
+  // legitimate delivery. A legitimate replay reuses the exact same
+  // receipt_ref as the original attempt, which is why only differing
+  // values are flagged here.
+  const receiptKeys = new Map();
+  for (const item of evaluated) {
+    for (const name of CHANNEL_NAMES) {
+      const ref = item.channelReceipts[name];
+      if (ref === null) continue;
+      const key = `${item.invitation_ref}::${name}`;
+      if (!receiptKeys.has(key)) receiptKeys.set(key, []);
+      receiptKeys.get(key).push({ item, ref });
+    }
+  }
+  for (const group of receiptKeys.values()) {
+    const distinctRefs = new Set(group.map((entry) => entry.ref));
+    if (distinctRefs.size <= 1) continue;
+    for (const { item } of group) {
+      item.contradictions.push("DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL");
     }
   }
 
