@@ -472,14 +472,15 @@ log_ok "No owned order or dispatch job found for forwarded task"
 log_surface "Ops Console — by-platform earnings breakdown"
 
 log_step "4.1 — GET /platform-earnings/summary"
-# No explicit driverId: ops_user's own resolved identity (not DRIVER_ACTOR_ID)
-# is deliberately used here. ops.phase1_platform_earnings_ledger.driver_id is
-# a strict uuid column, and the demo driver id "drv-demo-001" used to seed
-# LEG 0-2 above is a non-uuid in-memory-fallback key (see
-# platform-earnings.service.ts PLATFORM_EARNINGS_SEED / DEMO_DRIVER_ALIASES);
-# passing it explicitly here makes the real DB-backed aggregate query throw
-# instead of returning rows, surfacing as a 503.
-http_call GET "/platform-earnings/summary"
+# Explicitly request the seeded demo driver (DRIVER_ACTOR_ID) rather than
+# ops_user's own resolved identity. ops.phase1_platform_earnings_ledger.driver_id
+# is a strict uuid column, and "drv-demo-001" is a non-uuid in-memory-fallback
+# key (see platform-earnings.service.ts PLATFORM_EARNINGS_SEED /
+# DEMO_DRIVER_ALIASES); platform-earnings.repository.ts recognizes this known
+# demo identity and binds SQL NULL for it so the authoritative query still
+# executes (zero rows) instead of throwing an invalid-UUID-syntax error, and
+# the service's seeded fallback supplies the breakdown.
+http_call GET "/platform-earnings/summary?driverId=${DRIVER_ACTOR_ID}"
 assert_status "200"
 
 EARNINGS_DRIVER_ID=$(json_get ".data.driverId")
@@ -489,7 +490,7 @@ save_evidence "$SCENARIO" "earnings" "totalNetAmountMinor" "${EARNINGS_TOTAL_NET
 log_ok "Platform earnings summary driverId=${EARNINGS_DRIVER_ID:-unknown} totalNet=${EARNINGS_TOTAL_NET:-0}"
 
 log_step "4.2 — GET /platform-earnings/by-platform"
-http_call GET "/platform-earnings/by-platform"
+http_call GET "/platform-earnings/by-platform?driverId=${DRIVER_ACTOR_ID}"
 assert_status "200"
 
 PLATFORM_ITEM_COUNT=$(json_get ".data.items | length")
