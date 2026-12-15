@@ -39,6 +39,12 @@ function createDeferred<T>() {
   return { promise, resolve };
 }
 
+function createDeferredPermission() {
+  return createDeferred<
+    Awaited<ReturnType<DriverPushRegistrationSDK["hasPermission"]>>
+  >();
+}
+
 function createFakeSdk() {
   const messaging = {} as ReturnType<DriverPushRegistrationSDK["getMessaging"]>;
   return {
@@ -185,6 +191,288 @@ describe("createDriverPushRegistration: logout/resubscribe race safety", () => {
     gen1Load.resolve(sdkGen1);
     await flush();
     expect(sdkGen1.onTokenRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not deliver a token fetch to a subscriber who joined after the original recipient unsubscribed mid-flight", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listenerA = vi.fn();
+    const unsubscribeA = registration.onTokenChanged(listenerA);
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+
+    const deferredToken = createDeferred<string>();
+    sdk.getToken.mockReturnValueOnce(deferredToken.promise);
+    refreshCallback("refresh-event-before-unsubscribe");
+    await flush();
+
+    unsubscribeA();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+
+    deferredToken.resolve("from-A");
+    await flush();
+
+    expect(listenerA).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("only notifies a recipient who was subscribed when the refresh started, not a subscriber who joined afterward", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listenerA = vi.fn();
+    const listenerC = vi.fn();
+    const unsubscribeA = registration.onTokenChanged(listenerA);
+    registration.onTokenChanged(listenerC);
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+
+    const deferredToken = createDeferred<string>();
+    sdk.getToken.mockReturnValueOnce(deferredToken.promise);
+    refreshCallback("refresh-event-before-unsubscribe");
+    await flush();
+
+    unsubscribeA();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+
+    deferredToken.resolve("from-refresh");
+    await flush();
+
+    expect(listenerC).toHaveBeenCalledTimes(1);
+    expect(listenerC).toHaveBeenCalledWith("from-refresh");
+    expect(listenerA).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("ignores an invocation of an already torn-down native refresh listener after resubscription installs a new one", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listenerA = vi.fn();
+    const unsubscribeA = registration.onTokenChanged(listenerA);
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+    const staleRefreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+
+    unsubscribeA();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(2);
+
+    sdk.getToken.mockClear();
+    staleRefreshCallback("rotated-token-from-stale-listener");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("does not let a stale pre-logout unsubscribe remove a post-logout resubscription that reuses the same listener function", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "android",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listener = vi.fn();
+    const unsubscribeBeforeLogout = registration.onTokenChanged(listener);
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+
+    await registration.unregister();
+
+    registration.onTokenChanged(listener);
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+
+    unsubscribeBeforeLogout();
+
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+    sdk.getToken.mockResolvedValueOnce("post-logout-refresh-token");
+    refreshCallback("post-logout-refresh-token");
+    await flush();
+
+    expect(listener).toHaveBeenCalledWith("post-logout-refresh-token");
+  });
+});
+
+describe("createDriverPushRegistration: stale permission reads cannot override a newer generation's authorization", () => {
+  it("does not let a delayed getStatus() read from before logout re-authorize a denied resubscription and trigger its refresh", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const deferredHasPermission = createDeferredPermission();
+    sdk.hasPermission.mockReturnValueOnce(deferredHasPermission.promise);
+    const staleStatus = registration.permission.getStatus();
+    await flush();
+
+    await registration.unregister();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+
+    deferredHasPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    await flush();
+    await expect(staleStatus).resolves.toBe("granted");
+
+    sdk.getToken.mockClear();
+    refreshCallback("rotated-token-after-stale-authorize");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("does not let a register() call stuck on requestPermission from before logout resolve as registered or re-authorize a denied resubscription", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const deferredRequestPermission = createDeferredPermission();
+    sdk.requestPermission.mockReturnValueOnce(deferredRequestPermission.promise);
+    const staleRegister = registration.register();
+    await flush();
+
+    await registration.unregister();
+
+    const listenerB = vi.fn();
+    registration.onTokenChanged(listenerB);
+    await flush();
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+    const refreshCallback =
+      sdk.onTokenRefresh.mock.calls[sdk.onTokenRefresh.mock.calls.length - 1][1];
+
+    deferredRequestPermission.resolve(AuthorizationStatus.AUTHORIZED);
+    await flush();
+    await expect(staleRegister).resolves.toEqual({
+      status: "registration_failed",
+    });
+
+    sdk.getToken.mockClear();
+    refreshCallback("rotated-token-after-stale-authorize");
+    await flush();
+
+    expect(sdk.getToken).not.toHaveBeenCalled();
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it("does not deliver a refresh's token once permission.getStatus() reports a denial while the fetch is still in flight", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listener = vi.fn();
+    registration.onTokenChanged(listener);
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+
+    const deferredToken = createDeferred<string>();
+    sdk.getToken.mockReturnValueOnce(deferredToken.promise);
+    refreshCallback("refresh-in-flight");
+    await flush();
+
+    sdk.hasPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.permission.getStatus()).resolves.toBe("denied");
+
+    deferredToken.resolve("after-denial-token");
+    await flush();
+
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("delivers a refresh normally after permission is re-authorized following an earlier denial", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    const listener = vi.fn();
+    registration.onTokenChanged(listener);
+    await flush();
+
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "permission_denied",
+    });
+
+    sdk.requestPermission.mockResolvedValueOnce(AuthorizationStatus.AUTHORIZED);
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
+    sdk.getToken.mockResolvedValueOnce("reauthorized-refresh-token");
+    refreshCallback("reauthorized-refresh-token");
+    await flush();
+
+    expect(listener).toHaveBeenCalledWith("reauthorized-refresh-token");
   });
 });
 
