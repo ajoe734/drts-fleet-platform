@@ -77,6 +77,7 @@ export const t = {
   rideNotice:
     "調度與司機視窗必須核對同一 UUID。付款結果由模擬 PSP 寫入真實演練付款紀錄。",
   retryFailed: "補繳未完成，請確認登入與付款配置後重試。",
+  checkingPayment: "正在確認付款狀態",
   retryPayment: "依既有政策重試演練付款",
   downloadRecord: "下載同單演練紀錄（非正式憑證）",
   pspScenario: "模擬 PSP 結果（新綁的付款方式）",
