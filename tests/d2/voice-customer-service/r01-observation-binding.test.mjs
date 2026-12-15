@@ -2373,6 +2373,225 @@ test("the reverse contradiction (two wire turns collapsing into one API turn) is
   );
 });
 
+// --- Codex round-11 reopen, finding 1: the per-connection `sequence`
+// strict-increase check only ever compared a call's OWN rows against each
+// other (sequencedWireRows was built from `rows`, i.e. one call's provider-
+// wire rows). Two DIFFERENT calls sharing one socket could splice their own,
+// individually-consistent rows out of their real relative order -- or a
+// verified same-call replay could be engineered to collide on `sequence`
+// with an unrelated call's later row -- and neither was ever visible from
+// inside either call's own group. ---
+
+test("swapping two different calls' complete rows on the shared socket out of their real sequence order fails instead of passing (finding 1, round 11)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const swapped = [...events];
+  [swapped[1], swapped[2]] = [swapped[2], swapped[1]];
+  const result = run(swapped, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("two different calls colliding on the same socket sequence number fails instead of passing (finding 1, round 11 reverse)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const collided = [...events];
+  collided[2] = { ...collided[2], sequence: 3 };
+  const result = run(collided, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a verified same-call replay engineered to collide on sequence with a DIFFERENT call's later result still fails (finding 1, round 11 replay)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const withReplayId = [...events];
+  withReplayId[1] = { ...withReplayId[1], event_id_sha256: digest("complete") };
+  const replay = { ...withReplayId[1], sequence: 6 };
+  const result = run([...withReplayId, replay], { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a different socket is free to reuse the exact same sequence numbers without being treated as a reversal (finding 1, round 11 regression guard)", () => {
+  const [deltaA, completeA, dispatchedA, responseA, resultA] = fullCall({
+    callId: CALL_A,
+    connectionId: CONN_A,
+    sequence: 2,
+  });
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    sequence: 2,
+  });
+  const events = [
+    deltaA,
+    { ...completeA, sequence: 3 },
+    deltaB,
+    { ...completeB, sequence: 3 },
+    dispatchedA,
+    responseA,
+    { ...resultA, sequence: 5 },
+    dispatchedB,
+    responseB,
+    { ...resultB, sequence: 5 },
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A }),
+    apiObservationFor({ callId: CALL_B, toolName: TOOL, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("ordinary gaps between sequence numbers on the same socket across two calls still pass (finding 1, round 11 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const wireStageTypes = new Set([
+    "argument_delta",
+    "arguments_complete",
+    "tool_result_sent",
+  ]);
+  const gapped = events.map((event) =>
+    wireStageTypes.has(event.event_type)
+      ? { ...event, sequence: event.sequence * 10 }
+      : event,
+  );
+  const result = run(gapped, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex round-11 reopen, finding 2: a call group was only ever checked
+// for contamination/duplication against its OWN provider-wire siblings.
+// openai-realtime-duplex-session.ts dedupes incoming wire frames strictly by
+// `event_id`, on the connection as a whole -- a later frame that reuses an
+// event_id already seen (even one claiming to belong to a DIFFERENT call) is
+// ignored by the real adapter and never independently dispatched. A delta
+// whose event_id_sha256 is shared with a different call's delta on the same
+// connection is therefore never provably genuine evidence for the call it
+// claims to belong to, and neither call's own group could ever see this by
+// only comparing rows against its own siblings. ---
+
+test("a delta sharing its event_id with a DIFFERENT call's delta on the same connection is rejected, not used as proof of success (finding 2, round 11)", () => {
+  const [, completeA, dispatchA, responseA, resultA] = fullCall();
+  const commonEventId = digest("common");
+  const deltaB = {
+    ...delta({ callId: CALL_B, sequence: 1 }),
+    event_id_sha256: commonEventId,
+  };
+  const deltaA = {
+    ...delta({ sequence: 2 }),
+    event_id_sha256: commonEventId,
+  };
+  const completeAWithId = {
+    ...completeA,
+    event_id_sha256: digest("done-A"),
+  };
+  const events = [
+    deltaB,
+    deltaA,
+    completeAWithId,
+    dispatchA,
+    responseA,
+    resultA,
+  ];
+  const result = run(events, {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("removing the conflicting delta leaves call A's group without any delta and stays not_run (finding 2, round 11 regression guard)", () => {
+  const [, completeA, dispatchA, responseA, resultA] = fullCall();
+  const commonEventId = digest("common");
+  const deltaB = {
+    ...delta({ callId: CALL_B, sequence: 1 }),
+    event_id_sha256: commonEventId,
+  };
+  const completeAWithId = {
+    ...completeA,
+    event_id_sha256: digest("done-A"),
+  };
+  const events = [deltaB, completeAWithId, dispatchA, responseA, resultA];
+  const result = run(events, {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "not_run");
+});
+
+test("giving the delta its own genuinely distinct event_id resolves the conflict and passes normally (finding 2, round 11 regression guard)", () => {
+  const [, completeA, dispatchA, responseA, resultA] = fullCall();
+  const commonEventId = digest("common");
+  const deltaB = {
+    ...delta({ callId: CALL_B, sequence: 1 }),
+    event_id_sha256: commonEventId,
+  };
+  const deltaA = {
+    ...delta({ sequence: 2 }),
+    event_id_sha256: digest("genuinely-new"),
+  };
+  const completeAWithId = {
+    ...completeA,
+    event_id_sha256: digest("done-A"),
+  };
+  const events = [
+    deltaB,
+    deltaA,
+    completeAWithId,
+    dispatchA,
+    responseA,
+    resultA,
+  ];
+  const result = run(events, {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("the same event_id reused on a DIFFERENT connection is not a conflict (finding 2, round 11 regression guard)", () => {
+  const [, completeA, dispatchA, responseA, resultA] = fullCall();
+  const commonEventId = digest("common");
+  const deltaB = {
+    ...delta({
+      callId: CALL_B,
+      connectionId: CONN_B,
+      turn: TURN_B,
+      sequence: 1,
+    }),
+    event_id_sha256: commonEventId,
+  };
+  const deltaA = {
+    ...delta({ sequence: 2 }),
+    event_id_sha256: commonEventId,
+  };
+  const completeAWithId = {
+    ...completeA,
+    event_id_sha256: digest("done-A"),
+  };
+  const events = [
+    deltaB,
+    deltaA,
+    completeAWithId,
+    dispatchA,
+    responseA,
+    resultA,
+  ];
+  const result = run(events, {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
 test("Gemini Live stays not_run with the original protocol-boundary reason regardless of event shape", () => {
   const result = run(fullCall(), { provider: "gemini_live" });
   assert.equal(result.status, "not_run");

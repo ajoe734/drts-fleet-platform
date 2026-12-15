@@ -122,6 +122,13 @@ const DEDUPE_SENSITIVE_PROVIDER_STAGES = [
   "arguments_complete",
   "tool_result_sent",
 ];
+// Only argument_delta and arguments_complete ever carry a genuine event_id
+// from the provider's own wire frames -- tool_result_sent never projects
+// one (see isVerifiedStageReplayGroup below).
+const EVENT_ID_BEARING_STAGES = new Set([
+  "argument_delta",
+  "arguments_complete",
+]);
 
 const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
   "ok",
@@ -382,8 +389,87 @@ function evaluateArgumentDispatchBinding(
   ]);
 
   const anyCorrelatedEvidence = callIds.size > 0;
-  let sawOrderViolation = false;
-  let sawContamination = false;
+
+  // The real transport's per-connection `sequence` counter is a single,
+  // ever-increasing count across EVERY wire frame on that socket -- not
+  // scoped to any one call. A call-grouped check can only ever compare a
+  // call's own rows against each other, so two different calls splicing
+  // their own, individually-consistent rows into a single socket's
+  // timeline out of their real relative order (e.g. swapping which call's
+  // row the caller listed first, or two calls' rows merely colliding on
+  // the same sequence number) would never be visible from inside either
+  // call's own group -- and a byte-identical replay (still a legitimate
+  // same-call, same-stage replay on its own terms) engineered to collide
+  // with a DIFFERENT call's later row is likewise invisible to a per-call
+  // check. This groups every D/C/S row that genuinely carries BOTH a
+  // valid connection_sha256 and a valid sequence by connection ALONE
+  // (never by call, and BEFORE any per-call grouping, replay exemption, or
+  // duplicate-stage dedup runs), sorted by the order the caller listed
+  // them in, and requires sequence to strictly increase. A missing/invalid
+  // connection or sequence on either side is simply excluded, never
+  // inferred as a reversal; a different socket reusing the same sequence
+  // number, and ordinary gaps between sequence numbers, are both
+  // unaffected.
+  const sequencedRowsByConnection = new Map();
+  indexedEvents.forEach(({ event, index }) => {
+    if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
+    if (!hasValidConnection(event) || !hasValidSequence(event)) return;
+    const bucket = sequencedRowsByConnection.get(event.connection_sha256) ?? [];
+    bucket.push({ event, index });
+    sequencedRowsByConnection.set(event.connection_sha256, bucket);
+  });
+  let sawCrossCallSequenceViolation = false;
+  for (const bucket of sequencedRowsByConnection.values()) {
+    const sorted = [...bucket].sort((a, b) => a.index - b.index);
+    for (let i = 1; i < sorted.length; i += 1) {
+      if (!(sorted[i].event.sequence > sorted[i - 1].event.sequence)) {
+        sawCrossCallSequenceViolation = true;
+        break;
+      }
+    }
+    if (sawCrossCallSequenceViolation) break;
+  }
+
+  // openai-realtime-duplex-session.ts:922-930,982-990 dedupes incoming wire
+  // frames STRICTLY by `event_id`, on the connection as a whole, regardless
+  // of which call or stage a later frame reusing that id claims to belong
+  // to -- the real adapter emits `duplicate_event_ignored` and never acts on
+  // it a second time. A delta/complete row whose event_id_sha256 is ALSO
+  // carried by a DIFFERENT call's delta/complete row on the SAME connection
+  // is therefore never provably the genuine frame it claims to be: one of
+  // the two is the duplicate the real adapter would have discarded, and
+  // this evaluator cannot tell which, so neither can be trusted as proof of
+  // its claimed call's own delta/complete. This is checked by
+  // (connection, event_id) identity ALONE, across every call in the case --
+  // never scoped to one call's own group, which only ever compares a row
+  // against its OWN call's siblings and so can never see a DIFFERENT call
+  // quietly reusing the same event id. tool_result_sent never projects a
+  // genuine event_id at all (see isVerifiedStageReplayGroup above) and is
+  // excluded here for the same reason. A missing/invalid connection,
+  // event_id, or call id on either side is excluded, never inferred as a
+  // conflict; the SAME call replaying its OWN event_id, and the same event
+  // id coincidentally reused on a DIFFERENT connection, are both
+  // unaffected.
+  const callIdsByConnectionEventId = new Map();
+  indexedEvents.forEach(({ event }) => {
+    if (!EVENT_ID_BEARING_STAGES.has(event.event_type)) return;
+    if (!hasValidConnection(event) || !hasValidEventId(event)) return;
+    if (!isHexDigest(event.call_id_sha256)) return;
+    const key = `${event.connection_sha256}:${event.event_id_sha256}`;
+    const bucket = callIdsByConnectionEventId.get(key) ?? new Set();
+    bucket.add(event.call_id_sha256);
+    callIdsByConnectionEventId.set(key, bucket);
+  });
+  let sawConflictedEventIdentity = false;
+  for (const bucket of callIdsByConnectionEventId.values()) {
+    if (bucket.size > 1) {
+      sawConflictedEventIdentity = true;
+      break;
+    }
+  }
+
+  let sawOrderViolation = sawCrossCallSequenceViolation;
+  let sawContamination = sawConflictedEventIdentity;
   let sawApiDispatchViolation = false;
   let sawBindingIdentityConflict = false;
   let validPassGroup = false;
@@ -473,37 +559,6 @@ function evaluateArgumentDispatchBinding(
       connectionIds.size > 1 || turnIds.size > 1 || toolNames.size > 1;
     if (inconsistentContext) {
       sawContamination = true;
-      continue;
-    }
-
-    // The real transport's per-connection `sequence` counter is a single,
-    // ever-increasing count across EVERY wire frame on that socket for this
-    // call -- delta, complete, AND result alike -- not just within one
-    // stage. The stage-level replay exemption above only compares a
-    // duplicate-stage row against its OWN earlier sibling of the SAME
-    // stage, so a verified arguments.done replay (or a late argument_delta
-    // replay, deduped for order purposes below) that is internally
-    // consistent with its sibling can still disagree with a DIFFERENT
-    // stage's row that sits between them in real time -- e.g. a replayed
-    // completion carrying a sequence number lower than (or colliding with)
-    // the result that was already sent before it was witnessed. This checks
-    // every genuinely-sequenced row for this call against its immediate
-    // predecessor by array position, BEFORE the first-occurrence dispatch-
-    // order check below (which only ever looks at one representative row
-    // per stage and would never see this), so an out-of-order or
-    // sequence-colliding replay can never be laundered into a false pass.
-    const sequencedWireRows = rows
-      .filter(
-        ({ event }) => hasValidConnection(event) && hasValidSequence(event),
-      )
-      .sort((a, b) => a.index - b.index);
-    const hasWireSequenceViolation = sequencedWireRows.some(
-      (row, i) =>
-        i > 0 &&
-        !(row.event.sequence > sequencedWireRows[i - 1].event.sequence),
-    );
-    if (hasWireSequenceViolation) {
-      sawOrderViolation = true;
       continue;
     }
 
