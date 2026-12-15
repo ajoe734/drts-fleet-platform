@@ -9,6 +9,21 @@ export interface OpsRevenueCurrencyIntegrity {
   singleCurrency: string | null;
 }
 
+// A blank/whitespace-only currency or a non-safe-integer/negative
+// amountMinor (NaN, fractional, negative) is a malformed fare, not a 0
+// actual-revenue fare, which is legitimate and must stay valid.
+function hasValidFare(
+  fare: OpsRevenueRow["fare"],
+): fare is OpsRevenueRow["fare"] & { currency: string; amountMinor: number } {
+  return (
+    fare != null &&
+    typeof fare.currency === "string" &&
+    fare.currency.trim().length > 0 &&
+    Number.isSafeInteger(fare.amountMinor) &&
+    fare.amountMinor >= 0
+  );
+}
+
 /**
  * Reads only rows already produced by `selectOpsRevenueRows` /
  * `selectScopedOpsRevenueRows` — it does not re-run tenant scoping,
@@ -27,10 +42,10 @@ export function checkOpsRevenueCurrencyIntegrity(
   let missingFareCount = 0;
 
   for (const row of rows) {
-    const currency = row?.fare?.currency;
-    if (currency) {
+    const fare = row?.fare;
+    if (hasValidFare(fare)) {
       validFareCount++;
-      currencySet.add(currency);
+      currencySet.add(fare.currency);
     } else {
       missingFareCount++;
     }
@@ -39,7 +54,9 @@ export function checkOpsRevenueCurrencyIntegrity(
   const currencies = Array.from(currencySet).sort();
   const isMixedCurrency = currencies.length > 1;
   const singleCurrency =
-    currencies.length === 1 && missingFareCount === 0 ? currencies[0] : null;
+    currencies.length === 1 && missingFareCount === 0
+      ? (currencies[0] ?? null)
+      : null;
 
   return {
     rowCount: rows.length,
