@@ -601,6 +601,14 @@ export class VoiceHandoffService {
     }
   }
 
+  private withEnqueueTransaction<T>(
+    persist: (executor?: VoiceQueryExecutor) => Promise<T>,
+  ): Promise<T> {
+    return this.handoffQueueService.durable
+      ? this.sessionRepository.withTransaction(persist)
+      : persist();
+  }
+
   /**
    * SD §5.4 / §12.5: Atomically transition control from AI to Handoff Coordinator.
    */
@@ -666,6 +674,48 @@ export class VoiceHandoffService {
       );
     }
 
+    const collected = await this.collectedFields(session.voiceSessionId);
+    const result = await this.withEnqueueTransaction((executor) =>
+      this.transferToCoordinator(
+        command,
+        session,
+        collected,
+        admission,
+        executor,
+      ),
+    );
+    if (this.assistService) {
+      await this.assistService
+        .seedFromVoiceHandoff({
+          callId: session.callId,
+          handoffId: result.handoffId,
+          voiceSessionId: session.voiceSessionId,
+          fields: collected,
+        })
+        .catch((error) => {
+          this.logger.warn(
+            `Handoff ${result.handoffId}: agent draft could not be prefilled: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+    }
+
+    return result;
+  }
+
+  private async transferToCoordinator(
+    command: InitiateHandoffCommand,
+    session: VoiceSessionRecord,
+    collected: AssistFieldMap,
+    admission?: HandoffTurnAdmission,
+    executor?: VoiceQueryExecutor,
+  ): Promise<InitiateHandoffResult> {
+    // A keypress may refresh an existing item. Lock it before the session
+    // CAS, in the same order as cancel and takeover.
+    const existingHandoff = await this.handoffQueueService.findActiveForSession(
+      session.voiceSessionId,
+      executor,
+      executor !== undefined,
+    );
     const nextLeaseEpoch = session.leaseEpoch + 1;
 
     // Last cancellable boundary: no await between this check and starting CAS.
@@ -683,6 +733,7 @@ export class VoiceHandoffService {
         dialogState: "handoff_pending",
         pendingInput: false,
       },
+      executor,
     );
 
     if (!updatedSession) {
@@ -700,6 +751,7 @@ export class VoiceHandoffService {
         command.voiceSessionId,
         command.draft?.draftVersion ?? 1,
         "create_owned_order",
+        executor,
       );
       if (activeConf) {
         proof = {
@@ -714,6 +766,7 @@ export class VoiceHandoffService {
     const pendingReceipts =
       await this.sessionRepository.findPendingReceiptsForSession(
         session.voiceSessionId,
+        executor,
       );
 
     let unknownReceipt: HandoffUnknownReceiptSummary | null = null;
@@ -737,14 +790,8 @@ export class VoiceHandoffService {
       }
     }
 
-    // One open handoff per session (voice.handoff index): a repeated request
-    // refreshes the waiting item instead of queueing the caller twice.
-    const existingHandoff = await this.handoffQueueService.findActiveForSession(
-      session.voiceSessionId,
-    );
     const handoffId = existingHandoff?.handoffId ?? randomUUID();
     const nextResponsibleParty = command.nextResponsibleParty ?? "human_agent";
-    const collected = await this.collectedFields(session.voiceSessionId);
     const collectedEntries = Object.entries(collected);
 
     // Assemble comprehensive handoff summary (SD §12.5)
@@ -785,30 +832,18 @@ export class VoiceHandoffService {
     };
 
     // Enqueue into human handoff queue
-    const queueItem = await this.handoffQueueService.enqueue({
-      handoffId,
-      voiceSessionId: session.voiceSessionId,
-      callId: session.callId,
-      resourceScopeId: session.resourceScopeId,
-      priority: command.priority,
-      reason: command.reason,
-      summary,
-    });
-
-    if (this.assistService) {
-      await this.assistService
-        .seedFromVoiceHandoff({
-          callId: session.callId,
-          handoffId,
-          voiceSessionId: session.voiceSessionId,
-          fields: collected,
-        })
-        .catch((error) => {
-          this.logger.warn(
-            `Handoff ${handoffId}: agent draft could not be prefilled: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        });
-    }
+    const queueItem = await this.handoffQueueService.enqueue(
+      {
+        handoffId,
+        voiceSessionId: session.voiceSessionId,
+        callId: session.callId,
+        resourceScopeId: session.resourceScopeId,
+        priority: command.priority,
+        reason: command.reason,
+        summary,
+      },
+      executor,
+    );
 
     // Minimal coordinator capability scopes (SD §5.4/§12.5)
     // Coordinator can query receipts, request handoff, execute session interactions,
@@ -961,9 +996,8 @@ export class VoiceHandoffService {
       return { session: updatedSession, queueItem, created: true };
     };
 
-    const { session, queueItem, created } = this.handoffQueueService.durable
-      ? await this.sessionRepository.withTransaction(persist)
-      : await persist();
+    const { session, queueItem, created } =
+      await this.withEnqueueTransaction(persist);
     if (created && this.assistService) {
       await this.assistService
         .seedFromVoiceHandoff({

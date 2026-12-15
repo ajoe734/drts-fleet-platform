@@ -122,6 +122,10 @@ export class VoiceHandoffQueueService {
 
   async getHandoffItem(handoffId: string): Promise<HandoffQueueItem | null> {
     if (this.durable) {
+      // Public handoff refs are opaque strings. Only issued UUIDs can
+      // identify a stored handoff. Reject others before PostgreSQL casts.
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(handoffId))
+        return null;
       return this.repository!.find(handoffId);
     }
     const item = this.items.get(handoffId);
@@ -132,9 +136,14 @@ export class VoiceHandoffQueueService {
   async findActiveForSession(
     voiceSessionId: string,
     executor?: QueueExecutor,
+    forUpdate = false,
   ): Promise<HandoffQueueItem | null> {
     if (this.durable) {
-      return this.repository!.findActiveForSession(voiceSessionId, executor);
+      return this.repository!.findActiveForSession(
+        voiceSessionId,
+        executor,
+        forUpdate,
+      );
     }
     const item = [...this.items.values()].find(
       (candidate) =>

@@ -293,11 +293,12 @@ export class VoiceHandoffQueueRepository {
   async findActiveForSession(
     voiceSessionId: string,
     executor: QueueExecutor = this.databaseService!,
+    forUpdate = false,
   ): Promise<HandoffQueueItem | null> {
     const result = await executor.query<HandoffRow>(
       `SELECT * FROM voice.handoff
        WHERE voice_session_id = $1 AND state IN ('queued', 'claimed', 'active')
-       LIMIT 1`,
+       LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [voiceSessionId],
     );
     return result.rows[0] ? mapRow(result.rows[0]) : null;

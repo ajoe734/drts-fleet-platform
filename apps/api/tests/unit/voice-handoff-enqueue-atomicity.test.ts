@@ -81,9 +81,18 @@ function setup() {
     }
     if (sql.includes("UPDATE voice.confirmation"))
       events.push(via + ":invalidate");
+    if (
+      sql.includes("WHERE handoff_id = $1") &&
+      values?.[0] === "x".repeat(160)
+    ) {
+      throw Object.assign(new Error("invalid input syntax for type uuid"), {
+        code: "22P02",
+      });
+    }
     if (sql.includes("INSERT INTO voice.handoff")) {
       const reason = String(values?.[4]);
       events.push(via + ":insert " + reason.length);
+      if (reason === "customer_requested") throw new Error("queue unavailable");
       if (reason.length > 60) {
         throw Object.assign(
           new Error("value too long for type character varying(60)"),
@@ -121,7 +130,40 @@ function setup() {
   };
 }
 
-describe("request_handoff failed enqueue", () => {
+describe("voice handoff queue failures", () => {
+  it("rolls back the coordinator transfer if pressing zero cannot enqueue", async () => {
+    const { service, events } = setup();
+    await expect(
+      service.initiateHandoff({
+        voiceSessionId: trusted.voiceSessionId,
+        expectedLeaseEpoch: 1,
+        expectedSessionVersion: 7,
+        reason: "customer_requested",
+      }),
+    ).rejects.toThrow("queue unavailable");
+    expect(events).toEqual([
+      "BEGIN",
+      "tx:CAS",
+      "tx:insert 18",
+      "ROLLBACK",
+      "release",
+    ]);
+  });
+
+  it.each(["get_handoff_status", "cancel_handoff"] as const)(
+    "rejects a non-UUID opaque reference for %s without a PostgreSQL cast error",
+    async (name) => {
+      const { tools } = setup();
+      const result = await tools.executeHandoffTool(
+        { name, args: { handoff_ref: "x".repeat(160) } },
+        context,
+      );
+      expect(voiceToolExecutionResultSchema.parse(result)).toMatchObject({
+        outcome: "rejected",
+        error_code: "RESOURCE_NOT_ACCESSIBLE",
+      });
+    },
+  );
   it("rolls back the session and ticket when an old database rejects character 61", async () => {
     const { service, events } = setup();
     await expect(
