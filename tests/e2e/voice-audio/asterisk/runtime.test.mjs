@@ -3494,6 +3494,432 @@ test("a confirmed-but-past-deadline stop still finishes its own cleanup, releasi
   );
 });
 
+// --- Round-9 retained-rejection fixes (Codex review on
+// 61ed0f302166fac56f5d4bb010df927476d78fa6, round-9 return of PR #4032) ---
+
+// F1 (round-9): the round-8 `foreignAtSpawn` check used `Object.hasOwn`,
+// which only ever matches a literal own *data* property — a self-report
+// expressed as a `get environment()`/`get runNamespaceHash()` accessor on a
+// handle's own class/prototype (the most natural shape for a driver double
+// built as a class, e.g. `class External extends FakeProcess { get
+// environment() { return "production"; } }`) is an *inherited* accessor
+// property `Object.hasOwn` never sees, silently falling through to "makes
+// no claim" and letting a handle already explicitly self-reporting foreign
+// reach `probePreStart`, and eventually a signal, regardless of how the
+// rest of this round's own timing played out. Fixed by checking with `in`
+// (walks the whole prototype chain) instead of `Object.hasOwn`.
+class ForeignByPrototype extends FakeProcess {
+  get environment() {
+    return "production";
+  }
+  get runNamespaceHash() {
+    return sha("foreign-prototype-namespace");
+  }
+}
+
+test("startRuntime rejects a handle self-reporting a foreign identity via an inherited prototype getter, even when its probe would otherwise pass", async () => {
+  const ns = freshNamespace();
+  const process_ = new ForeignByPrototype();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.deepEqual(process_.calls, []);
+});
+
+test("startRuntime rejects a handle self-reporting a foreign identity via an inherited prototype getter, even cancelled while its probe is still pending", async () => {
+  const ns = freshNamespace();
+  const process_ = new ForeignByPrototype();
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => new Promise(() => {}),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 5000,
+    stopTimeoutMs: 150,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const cancelResult = await cancelRuntime(ns);
+  const result = await startPromise;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.equal(cancelResult.status, "failed");
+  assert.deepEqual(process_.calls, []);
+});
+
+test("startRuntime rejects a handle self-reporting a foreign identity via an inherited prototype getter, before readyTimeoutMs ever has a chance to elapse", async () => {
+  const ns = freshNamespace();
+  const process_ = new ForeignByPrototype();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => new Promise(() => {}),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 30,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.deepEqual(process_.calls, []);
+});
+
+test("startRuntime does not reject a handle that self-reports this round's own authorized identity via an inherited prototype getter", async () => {
+  const ns = freshNamespace();
+  class Matching extends FakeProcess {
+    get environment() {
+      return "isolated_hosted";
+    }
+    get runNamespaceHash() {
+      return ns;
+    }
+  }
+  const process_ = new Matching();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "ready");
+  const stopResult = await stopRuntime(ns);
+  assert.equal(stopResult.status, "stopped");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F1 (round-9): `foreignAtSpawn` previously compared a spawned handle's
+// self-report against the *live* `request.isolation` object, re-read after
+// `driver.spawn()` had already returned — but `driver.spawn()` is the
+// caller's own closure and may hold that exact same `isolation` object by
+// reference. A driver that mutates its own captured `isolation.environment`/
+// `runNamespaceHash` to match whatever foreign values it is about to hand
+// back defeated the check, since both sides of the comparison had already
+// been rewritten to agree by the time it ran. Fixed by comparing against a
+// snapshot captured before `driver.spawn()` is ever called.
+test("startRuntime rejects a handle self-reporting a foreign identity even when driver.spawn() mutates the shared isolation object to match it first", async () => {
+  const ns = freshNamespace();
+  const foreignHash = sha("mutated-foreign-namespace");
+  const isolationClaim = isolation(ns);
+  const process_ = Object.assign(new FakeProcess(), {
+    environment: "production",
+    runNamespaceHash: foreignHash,
+  });
+  const result = await startRuntime({
+    isolation: isolationClaim,
+    build: build(ns),
+    driver: {
+      spawn: () => {
+        isolationClaim.environment = "production";
+        isolationClaim.runNamespaceHash = foreignHash;
+        return process_;
+      },
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.deepEqual(process_.calls, []);
+});
+
+// F1 (round-9): `foreignAtSpawn` never checked `candidateSha`, despite the
+// isolation contract documenting all three fields (`environment`,
+// `runNamespaceHash`, `candidateSha`) as self-reportable — a handle
+// self-reporting this round's own `environment`/`runNamespaceHash` but a
+// *different* `candidateSha` slipped through unrejected.
+test("startRuntime rejects a handle self-reporting this round's own environment and runNamespaceHash but a different candidateSha", async () => {
+  const ns = freshNamespace();
+  const isolationClaim = isolation(ns);
+  const process_ = Object.assign(new FakeProcess(), {
+    environment: isolationClaim.environment,
+    runNamespaceHash: isolationClaim.runNamespaceHash,
+    candidateSha: sha("a-different-candidate"),
+  });
+  const result = await startRuntime({
+    isolation: isolationClaim,
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_authorization_mismatch");
+  assert.deepEqual(process_.calls, []);
+});
+
+// F1 (round-9) "existing instance" case, and F2 (round-9) listener
+// regression: a handle whose own fields genuinely match a *different*,
+// still-unclaimed namespace's identity is correctly rejected for a second
+// namespace it does not belong to — and, separately, once the first
+// namespace's own legitimate `startRuntime` call later adopts that exact
+// same handle, its real "error" listener must be the only one left on it:
+// not stacked on top of the best-effort guard the earlier rejection
+// attached while the handle was still unowned (the guard is revoked in
+// favor of the real listener — see `revokeUnlistenedErrorGuard`), and not
+// left behind once that owner's own stop cleanly detaches it.
+test("a handle rejected once for a different namespace, then legitimately adopted by its own namespace, ends up with exactly one error listener, never stacked, never leaked", async () => {
+  const nsOwner = freshNamespace();
+  const nsOther = freshNamespace();
+  const ownerIsolation = isolation(nsOwner);
+  const process_ = Object.assign(new FakeProcess(), ownerIsolation);
+
+  const otherResult = await startRuntime({
+    isolation: isolation(nsOther),
+    build: build(nsOther),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(nsOther),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(otherResult.status, "failed");
+  assert.equal(otherResult.reason, "process_authorization_mismatch");
+  assert.equal(
+    process_.listenerCount("error"),
+    1,
+    "the rejected attempt's best-effort guard is the only listener so far",
+  );
+
+  const ownerResult = await startRuntime({
+    isolation: ownerIsolation,
+    build: build(nsOwner),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(nsOwner),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(ownerResult.status, "ready");
+  assert.equal(
+    process_.listenerCount("error"),
+    1,
+    "the owner's real listener must replace the earlier guard, never stack alongside it",
+  );
+
+  const stopResult = await stopRuntime(nsOwner);
+  assert.equal(stopResult.status, "stopped");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+  assert.equal(
+    process_.listenerCount("error"),
+    0,
+    "the owner's clean stop must detach its own listener down to zero, with nothing leaked behind",
+  );
+});
+
+// F2 (round-9): the round-8 `foreignAtSpawn` rejection branch called
+// `guardAgainstUnlistenedError` unconditionally — unlike the pre-existing
+// `process_handle_reused` rejection branch a few lines below it, which
+// already knew to skip guarding a handle *actively owned elsewhere* (its
+// true owner's own real listener already protects it). A driver handing
+// back one namespace's already-`ready` handle to a second, unrelated
+// namespace whose own `isolation` claim the handle's self-report also
+// happens to disagree with hit this exact gap: rejected via
+// `process_authorization_mismatch` instead of `process_handle_reused`, but
+// still stacking a second, permanent listener onto the true owner's
+// process that nothing would ever remove, even past that owner's own clean
+// stop.
+test("rejecting a handle via process_authorization_mismatch does not stack an extra error listener when that handle is actively owned, ready, elsewhere", async () => {
+  const nsOwner = freshNamespace();
+  const nsOther = freshNamespace();
+  const ownerIsolation = isolation(nsOwner);
+  const process_ = Object.assign(new FakeProcess(), {
+    runNamespaceHash: ownerIsolation.runNamespaceHash,
+  });
+
+  const ownerResult = await startRuntime({
+    isolation: ownerIsolation,
+    build: build(nsOwner),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(nsOwner),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(ownerResult.status, "ready");
+  assert.equal(process_.listenerCount("error"), 1);
+
+  const otherResult = await startRuntime({
+    isolation: isolation(nsOther),
+    build: build(nsOther),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(nsOther),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(otherResult.status, "failed");
+  assert.equal(otherResult.reason, "process_authorization_mismatch");
+  assert.equal(
+    process_.listenerCount("error"),
+    1,
+    "the true owner's own listener must not be joined by a second, guard listener",
+  );
+
+  const stopResult = await stopRuntime(nsOwner);
+  assert.equal(stopResult.status, "stopped");
+  assert.equal(process_.listenerCount("error"), 0);
+});
+
+// F2 resource (round-9): `entry.cancelSignal` is a permanent field on this
+// permanently-registered entry — created once per attempt and, for any
+// attempt that is never actually cancelled, otherwise left pending forever.
+// Every `pollForObserved` call's own `cancelled` promise (derived from it
+// via `.then()`) is raced inside every `Promise.race` that function runs;
+// V8's `Promise.race` implementation keeps each raced input's own eventual
+// settled result reachable through the reaction it registers on that
+// input, so a `cancelSignal` that never settles keeps every one of those
+// races' settled results — including the probe's resolved evidence, or its
+// rejected error, whatever either one closes over or carries as `cause` —
+// reachable forever through it, regardless of whether `entry.now`/
+// `entry.sleep` themselves ever captured anything. Fixed by settling
+// `cancelSignal` inside `settleStarting`, the instant an attempt leaves
+// `starting`.
+test("a probe rejection's own error, and anything it carries as cause, becomes collectible once the attempt settles, not retained via entry.cancelSignal", async (t) => {
+  if (typeof global.gc !== "function") {
+    t.skip(
+      "requires node --expose-gc (see runtime.md's offline verification commands)",
+    );
+    return;
+  }
+  async function attempt() {
+    const ns = freshNamespace();
+    const process_ = new FakeProcess();
+    const probeError = new Error("probe failed", { cause: process_ });
+    const result = await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver: {
+        spawn: () => process_,
+        probePreStart: () => {
+          throw probeError;
+        },
+        pollIntervalMs: 1,
+        stopGraceMs: 40,
+      },
+      readyTimeoutMs: 500,
+      stopTimeoutMs: 150,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "pre_start_probe_error");
+    return {
+      processRef: new WeakRef(process_),
+      errorRef: new WeakRef(probeError),
+    };
+  }
+  const { processRef, errorRef } = await attempt();
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    global.gc();
+  }
+  assert.equal(
+    processRef.deref(),
+    undefined,
+    "the spawned handle must become collectible",
+  );
+  assert.equal(
+    errorRef.deref(),
+    undefined,
+    "the probe's own rejection error (and its cause) must become collectible, not retained via a never-settled entry.cancelSignal",
+  );
+});
+
+test("a ready-then-stopped attempt's own pre-start evidence becomes collectible once settled, not retained via entry.cancelSignal", async (t) => {
+  if (typeof global.gc !== "function") {
+    t.skip(
+      "requires node --expose-gc (see runtime.md's offline verification commands)",
+    );
+    return;
+  }
+  async function attempt() {
+    const ns = freshNamespace();
+    const process_ = new FakeProcess();
+    const evidence = preStart(ns);
+    Object.defineProperty(evidence, "coreVersion", {
+      enumerable: true,
+      get() {
+        return process_.version ?? PINS.asteriskVersion;
+      },
+    });
+    const result = await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver: {
+        spawn: () => process_,
+        probePreStart: () => evidence,
+        pollIntervalMs: 1,
+        stopGraceMs: 40,
+      },
+      readyTimeoutMs: 500,
+      stopTimeoutMs: 150,
+    });
+    assert.equal(result.status, "ready");
+    const stopResult = await stopRuntime(ns);
+    assert.equal(stopResult.status, "stopped");
+    return {
+      processRef: new WeakRef(process_),
+      evidenceRef: new WeakRef(evidence),
+    };
+  }
+  const { processRef, evidenceRef } = await attempt();
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    global.gc();
+  }
+  assert.equal(
+    processRef.deref(),
+    undefined,
+    "the spawned handle must become collectible",
+  );
+  assert.equal(
+    evidenceRef.deref(),
+    undefined,
+    "the pre-start evidence object (and anything its own getters close over) must become collectible",
+  );
+});
+
 // --- inspectRuntime -----------------------------------------------------
 
 test("inspectRuntime reports undefined for a namespace this module has never seen", () => {

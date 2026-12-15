@@ -150,29 +150,65 @@ function claimedProcessIdentity(child) {
 // cause a signal to reach a handle this check has already rejected.
 //
 // A handle makes no claim either way by simply not exposing `environment`/
-// `runNamespaceHash` own-properties at all (every ordinary test double in
-// this file, and any real driver that does not choose to self-report these
-// — see runtime.md); in that case this function returns `false` and
-// ownership is judged solely by the existing pid/object-identity checks
-// below, exactly as before. A handle that *does* expose either field is
-// held to the same authorized target this round's own `isolation` claim
-// already declared (`isolationShape`, above): a mismatch — or a throw while
-// reading either field, which is exactly as unverifiable as a mismatch — is
-// "unclear or foreign ownership", rejected the same zero-signal way as a
-// proven-foreign handle. See `isolation`'s own `environment`/
-// `runNamespaceHash` fields this mirrors.
-function foreignAtSpawn(child, isolation) {
+// `runNamespaceHash`/`candidateSha` anywhere — own-property or inherited —
+// at all (every ordinary test double in this file, and any real driver that
+// does not choose to self-report these — see runtime.md); in that case this
+// function returns `false` and ownership is judged solely by the existing
+// pid/object-identity checks below, exactly as before. A handle that *does*
+// expose any of the three is held to the same authorized target this
+// round's own `isolation` claim already declared: a mismatch — or a throw
+// while reading any of the three, which is exactly as unverifiable as a
+// mismatch — is "unclear or foreign ownership", rejected the same
+// zero-signal way as a proven-foreign handle. See `isolation`'s own
+// `environment`/`runNamespaceHash`/`candidateSha` fields this mirrors.
+//
+// Checked via the `in` operator (round-9 F1 fix), not `Object.hasOwn` — the
+// round-8 fix's own `Object.hasOwn` check only ever matched a literal own
+// *data* property; a self-report expressed as a `get environment()`
+// accessor on a handle's own class/prototype (e.g.
+// `class External extends FakeProcess { get environment() { return
+// "production"; } }`, exactly the shape a driver double built as a class is
+// most likely to use) is an *inherited* accessor property, which
+// `Object.hasOwn` never sees — silently falling through to "makes no claim"
+// and adopting a handle that, by its own `get environment()`, was already
+// explicitly self-reporting foreign. `in` walks the whole prototype chain,
+// so an accessor defined on a subclass's prototype is caught exactly like
+// an own data property; nothing on `Object.prototype`/`EventEmitter
+// .prototype` ever defines any of these three names, so a handle that
+// truly makes no claim anywhere still correctly reports "no claim" either
+// way.
+//
+// `authorized` is this round's own snapshot of `environment`/
+// `runNamespaceHash`/`candidateSha` — three bare values captured *before*
+// `driver.spawn()` is ever called (round-9 F1 fix), never the live
+// `request.isolation` object itself. `driver.spawn()` is the caller's own
+// closure and may hold (or be handed) that exact same `isolation` object by
+// reference; comparing against it *after* `spawn()` has already run would
+// let a driver that mutates its own captured `isolation.environment`/
+// `runNamespaceHash`/`candidateSha` to match whatever foreign values it is
+// about to hand back make this check compare a handle's self-report against
+// values the very same call just rewrote to agree with it. Comparing
+// against an immutable, already-captured snapshot instead closes that gap
+// regardless of anything `spawn()` itself does to the object it closed
+// over.
+function foreignAtSpawn(child, authorized) {
   if (child === null || typeof child !== "object") return false;
   try {
     if (
-      Object.hasOwn(child, "environment") &&
-      child.environment !== isolation.environment
+      "environment" in child &&
+      child.environment !== authorized.environment
     ) {
       return true;
     }
     if (
-      Object.hasOwn(child, "runNamespaceHash") &&
-      child.runNamespaceHash !== isolation.runNamespaceHash
+      "runNamespaceHash" in child &&
+      child.runNamespaceHash !== authorized.runNamespaceHash
+    ) {
+      return true;
+    }
+    if (
+      "candidateSha" in child &&
+      child.candidateSha !== authorized.candidateSha
     ) {
       return true;
     }
@@ -329,8 +365,13 @@ function safeDetach(child, event, handler, attached) {
 // under several different new namespaces — see `everAdoptedProcesses`).
 // Without this, each repeated rejection of the exact same object would
 // stack another no-op listener onto it, growing without bound. See the
-// round-6 F2 resource fix.
-const guardedProcesses = new WeakSet();
+// round-6 F2 resource fix. A `WeakMap` to the guard's own `reattach`
+// closure, not merely a `WeakSet` — see `revokeUnlistenedErrorGuard`,
+// round-9 F2 fix: a handle rejected once (while genuinely unowned) and
+// later legitimately adopted by a different, later attempt needs this
+// best-effort listener *removed*, not left to stack a second, permanent
+// listener alongside the real one `attachExitTracking` is about to attach.
+const guardedProcesses = new WeakMap();
 
 // A handle this module refuses to adopt (a reused/aliased identity, or no
 // verifiable pid at all) never gets exit tracking or a signal — but if it
@@ -353,7 +394,6 @@ function guardAgainstUnlistenedError(child) {
   // null/undefined-child case above, which this call site must tolerate.
   if (child === null || typeof child !== "object") return;
   if (guardedProcesses.has(child)) return;
-  guardedProcesses.add(child);
   // Must survive more than one unsolicited "error" over this handle's
   // lifetime — a single `.once` listener is consumed by the first and
   // leaves the second with none, which Node's EventEmitter throws as an
@@ -369,7 +409,26 @@ function guardAgainstUnlistenedError(child) {
   const reattach = () => {
     safeAttach(child, "error", reattach, true);
   };
+  guardedProcesses.set(child, reattach);
   reattach();
+}
+
+// Removes a previously-attached best-effort guard listener from a handle
+// this module is *now* about to take real ownership of — see the round-9
+// F2 fix. A handle rejected once (while genuinely unowned by anything —
+// e.g. a different round's own identity, offered to a round that never
+// adopts it) gets this guard so an unsolicited "error" cannot crash the
+// process; if a *later* attempt's `driver.spawn()` then hands back that
+// exact same object and this module legitimately adopts it,
+// `attachExitTracking`'s own real "error" listener must replace the guard,
+// not stack alongside it — a guard listener nothing ever removes again
+// would otherwise remain permanently attached even after this new, true
+// owner's own clean release.
+function revokeUnlistenedErrorGuard(child) {
+  const reattach = guardedProcesses.get(child);
+  if (reattach === undefined) return;
+  guardedProcesses.delete(child);
+  safeDetach(child, "error", reattach, true);
 }
 
 function attachExitTracking(entry, child) {
@@ -418,6 +477,15 @@ function attachExitTracking(entry, child) {
       flushWaiters(entry.terminalWaiters, info);
     }
   };
+  // This exact object may already carry a best-effort guard listener from
+  // an earlier, different namespace's rejected attempt (e.g. the round-9 F1
+  // "existing instance" case: a different round's own `spawn()` handed back
+  // this same object first, correctly rejected while genuinely unowned,
+  // before *this* attempt's own `spawn()` legitimately adopted it) — see
+  // the round-9 F2 fix. Revoke it before attaching the real listener below,
+  // so this attempt's own permanent "error" listener replaces it instead of
+  // stacking alongside it.
+  revokeUnlistenedErrorGuard(child);
   const exitAttached = safeAttach(child, "exit", onExit, true);
   const errorAttached = safeAttach(child, "error", onError, false);
   entry.detachExitTracking = () => {
@@ -908,6 +976,28 @@ function settleStarting(entry, result) {
     // this entry, once this attempt's readiness wait has concluded.
     entry.now = null;
     entry.sleep = null;
+    // Round-9 F2 resource fix: `entry.cancelSignal` is a permanent field on
+    // this permanently-registered entry, created once per attempt and, for
+    // any attempt that never actually gets cancelled, otherwise left pending
+    // forever. Every `pollForObserved` call's own `cancelled` promise (and,
+    // transitively, every `Promise.race` it ever raced against — including
+    // the one that settled this very attempt's probe value or error) keeps
+    // a reaction registered on it as long as it stays pending; since V8's
+    // `Promise.race` implementation retains each input promise's own
+    // settled result reachable through that still-pending reaction chain,
+    // a `cancelSignal` that is never settled keeps every probe's resolved
+    // evidence (or rejected error, including anything it closes over or
+    // carries as `cause`) permanently reachable through it — regardless of
+    // whether `entry.now`/`entry.sleep` themselves ever captured anything.
+    // Settling it here, the instant this attempt leaves `starting`, lets
+    // every one of those otherwise-eternal reactions finally resolve and
+    // release whatever they were holding. `cancelRuntime` already guards
+    // its own call with `entry.status !== "starting"` before ever reaching
+    // this point again, so calling the resolver an extra time here is
+    // always safe (resolving an already-resolved promise is a no-op); a
+    // `cancelRuntime` call racing this exact commit resolves the exact same
+    // promise either way.
+    entry.resolveCancelSignal();
   }
   return entry.result;
 }
@@ -938,7 +1028,16 @@ export async function startRuntime(request) {
   requestShape(request, "request");
   const { isolation, build, driver, readyTimeoutMs } = request;
   const stopTimeoutMs = request.stopTimeoutMs ?? readyTimeoutMs;
-  const { runNamespaceHash, candidateSha } = isolation;
+  const { environment, runNamespaceHash, candidateSha } = isolation;
+  // A plain snapshot, captured once, right after shape validation and
+  // before `driver.spawn()` is ever called — never the live `isolation`
+  // object itself. See the round-9 F1 fix on `foreignAtSpawn`: `spawn()` is
+  // the caller's own closure and may hold this exact `isolation` object by
+  // reference; comparing a spawned handle's self-report against this frozen
+  // -by-construction copy, rather than against `isolation` read again after
+  // `spawn()` has already run, is immune to anything that call does to the
+  // object it closed over.
+  const authorizedIdentity = { environment, runNamespaceHash, candidateSha };
 
   if (registry.has(runNamespaceHash)) {
     return outcome("failed", {
@@ -1106,8 +1205,22 @@ export async function startRuntime(request) {
   // timeout, or probe-evidence race that happens *after* this point can
   // ever still cause a signal to reach a handle this check has already
   // rejected, because none of that code ever runs for this attempt at all.
-  if (foreignAtSpawn(child, isolation)) {
-    guardAgainstUnlistenedError(child);
+  if (foreignAtSpawn(child, authorizedIdentity)) {
+    // Round-9 F2 fix: do not unconditionally guard here — `child` may be
+    // the *exact same* object another, still-live namespace already owns
+    // (a driver handing back one round's already-claimed handle to a
+    // second round, which this self-report check also happens to catch).
+    // That true owner already has its own permanent, real "error" listener
+    // on this object (see `attachExitTracking`); attaching this module's
+    // best-effort guard listener on top of it — exactly the mistake the
+    // round-5/6 fix already corrected for the `process_handle_reused`
+    // rejection path below, left unfixed here — stacks a second, permanent
+    // listener on an object its true owner's own `stopRuntime`/`cancelRuntime`
+    // cleanup will never know to remove, leaking it forever even after the
+    // true owner's own listener is cleanly detached on release.
+    if (!claimedProcesses.has(child)) {
+      guardAgainstUnlistenedError(child);
+    }
     resolveSpawnOutcome({ child: null });
     return settleStarting(
       entry,
