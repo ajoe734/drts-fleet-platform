@@ -3690,3 +3690,180 @@ it.each([false, true])(
     expect(restoredProjection(next).tasks).toHaveLength(1);
   },
 );
+
+it.each([false, true])(
+  "VA-R06 K keeps a non-replacing receipt queued until direct cancellation (cancel=%s)",
+  async (cancel) => {
+    const { f, h, wire, confirm, handoffRef, operationRef } =
+      await queuedCallback("connecting", false);
+    const callbackRef = await confirm();
+    expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
+    expect(f.session.conversation_mode).toBe("handoff_wait");
+    expect(f.store.writes).toHaveLength(1);
+    if (cancel) {
+      wire.start("after");
+      wire.propose("after", "cancel", "cancel_handoff", {
+        handoff_ref: handoffRef,
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["cancel", "ok"]);
+      expect(f.session.conversation_mode).toBe("active");
+    }
+    wire.close();
+    await tick(250);
+    if (!cancel) {
+      expect(f.wires).toHaveLength(1);
+      expect(f.adapter.isTerminated()).toBe(true);
+      return;
+    }
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+    expect(restoredProjection(next).tasks[1]).toMatchObject({
+      operation_ref: operationRef,
+      status: "succeeded",
+      resource_ref: callbackRef,
+    });
+    expect(h.tasks).toHaveLength(1);
+  },
+);
+
+it("VA-R06 K can restore a replacement as the first durable task", async () => {
+  const { f, wire, confirm, operationRef } = await queuedCallback(
+    "connecting",
+    true,
+    false,
+  );
+  await confirm();
+  expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
+  expect(f.store.writes).toHaveLength(1);
+  wire.close();
+  await tick(250);
+  f.wires[1]!.ready();
+  await tick();
+  expect(restoredProjection(f.wires[1]!).tasks).toMatchObject([
+    { operation_ref: operationRef, status: "succeeded" },
+  ]);
+});
+
+it.each([
+  "missing",
+  "other queue",
+  "failed receipt",
+  "wrong operation",
+  "wrong effect",
+  "wrong correlation",
+  "no callback",
+])(
+  "VA-R06 J withholds a contradictory replacement response (%s)",
+  async (reason) => {
+    const { f, wire, confirm } = await queuedCallback("connecting");
+    const execute = f.store.execute!;
+    f.store.execute = async (request) => {
+      const result = await execute(request);
+      if (request.toolCall.name !== "respond_to_confirmation") return result;
+      const response = structuredClone(result);
+      if (reason === "missing") delete response.data.replaced_handoff_ref;
+      if (reason === "other queue")
+        response.data.replaced_handoff_ref = "other";
+      if (reason === "failed receipt") response.data.receipt_status = "failed";
+      if (reason === "wrong operation") response.data.operation_ref = "other";
+      if (reason === "wrong effect") response.data.effect = "create_booking";
+      if (reason === "wrong correlation") response.correlation_ref = "other";
+      if (reason === "no callback") delete response.data.callback_ref;
+      return response;
+    };
+    await confirm();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(wire.outputs().at(-1)).toEqual(["present", "ok"]);
+    expect(f.store.writes).toHaveLength(1);
+    expect(f.wires).toHaveLength(1);
+  },
+);
+
+it.each([
+  "waiting",
+  "stale",
+  "owner",
+  "takeover",
+  "lease",
+  "scope",
+  "call",
+  "regression",
+  "revoked",
+  "snapshot failure",
+])(
+  "VA-R06 J requires fresh active authority before saving the replacement (%s)",
+  async (reason) => {
+    const { f, wire, confirm } = await queuedCallback(
+      reason === "regression" ? "active" : "connecting",
+    );
+    const execute = f.store.execute!;
+    f.store.execute = async (request) => {
+      const result = await execute(request);
+      if (request.toolCall.name === "respond_to_confirmation") {
+        if (reason === "waiting") f.session.conversation_mode = "handoff_wait";
+        if (reason === "stale")
+          f.session.session_version = request.trustedContext.sessionVersion;
+        if (reason === "owner") f.session.control_owner = "human";
+        if (reason === "takeover") f.session.conversation_mode = "connecting";
+        if (reason === "lease") f.session.lease_epoch++;
+        if (reason === "scope") f.session.resource_scope_id = "other";
+        if (reason === "call") f.session.call_id = "other";
+        if (reason === "regression") f.session.media_state = "connecting";
+        if (reason === "revoked") f.access.abort();
+        if (reason === "snapshot failure")
+          vi.spyOn(f.api, "persistDialogueSnapshot").mockRejectedValue(
+            new Error("unavailable"),
+          );
+      }
+      return result;
+    };
+    await confirm();
+    expect(wire.outputs().at(-1)).toEqual(["present", "ok"]);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(f.store.writes).toHaveLength(1);
+    await tick(1000);
+    expect(f.wires).toHaveLength(1);
+  },
+);
+
+it.each(["booking", "callback", "resource"])(
+  "VA-R06 K rejects missing or inconsistent durable %s after replacement",
+  async (reason) => {
+    const { f, wire, confirm, operationRef } =
+      await queuedCallback("connecting");
+    await confirm();
+    expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
+    if (reason === "resource") {
+      const execute = f.store.execute!;
+      f.store.execute = async (request) => {
+        const result = await execute(request);
+        if (
+          request.toolCall.name === "get_operation_status" &&
+          request.toolCall.args.operation_ref === operationRef
+        )
+          result.data.resource_ref = "different";
+        return result;
+      };
+    } else {
+      const saved = f.store.snapshot as {
+        content: PersistDialogueSnapshotCommand["content"];
+      };
+      const tasks = saved.content.tasks!.filter((t) => t.kind !== reason);
+      expect(tasks).toHaveLength(1);
+      saved.content = {
+        ...saved.content,
+        tasks,
+        activeTaskRef: tasks[0]!.taskRef,
+      };
+    }
+    wire.close();
+    await tick(250);
+    f.wires[1]!.ready();
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(f.wires[1]!.sent.join("")).not.toContain("dialogue_restored");
+  },
+);
