@@ -231,8 +231,10 @@ _GLOBAL_GITHUB_FAILURE_MARKERS = (
     "dial tcp",
     "no such host",
     "bad credentials",
+    "requires authentication",
     "rate limit exceeded",
     "too many requests",
+    "exceeded a secondary rate limit",
 )
 
 
@@ -1516,6 +1518,26 @@ def request_candidate_auto_merge(
                 },
             )
             continue
+        # The board's cached `ci_status` can be stale: it may have been set by
+        # an earlier reconciliation pass this same cycle, before CI finished
+        # re-running on this same head and came back failing. The head match
+        # above only proves the PR has not moved; it says nothing about
+        # whether that head is still green right now (DEV-FIX-1992273A4B060926).
+        live_ci_status, _ = candidate_ci_status(observation)
+        if live_ci_status != "success":
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} head {candidate_sha[:12]} no longer reports success "
+                        f"CI ({live_ci_status}); not trusting this cycle's cached CI status."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
@@ -1884,7 +1906,18 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
     return changed
 
 
-def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+def poll_pr_reviews(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+    *,
+    unverified_candidates: set[str] | None = None,
+) -> bool:
+    """`unverified_candidates`: see `reconcile_candidate_lifecycle`. A PR whose
+    reviews could not be fetched this cycle is not confirmed clean either, so
+    the later auto-merge pass must not trust this round's board fields for it
+    (DEV-FIX-1992273A4B060926)."""
     changed = False
     seen = set(bus_state.get("processed_review_ids", []))
     for task in status.get("tasks", []):
@@ -1900,6 +1933,8 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         except GitHubBusOffline:
             raise
         except GitHubBusError as exc:
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             write_activity_log(
                 config,
                 {
@@ -1979,13 +2014,19 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
     for task in candidate_tasks:
         try:
             changed = upsert_review_pr(config, bus_state, status, repo, task) or changed
+        except GitHubBusOffline:
+            # A global outage surfaced while reading/writing this candidate's
+            # PR is not this candidate's problem to isolate; let the caller
+            # apply the usual backoff instead of treating every other
+            # candidate as reachable this round (DEV-FIX-1992273A4B060926).
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
                 {
                     "type": "github_review_pr_failed",
                     "task_id": task.get("id"),
-                    "message": trim_text(str(exc), 600),
+                    "message": f"Cannot sync candidate PR: {classify_candidate_read_error(exc)}",
                     "github_repo": repo,
                 },
             )
@@ -2210,7 +2251,9 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
             unverified_candidates=unverified_candidates,
         ) or changed
         status = load_status(config)
-        changed = poll_pr_reviews(config, bus_state, status, repo) or changed
+        changed = poll_pr_reviews(
+            config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,

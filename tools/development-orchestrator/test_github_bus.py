@@ -16,6 +16,21 @@ import github_bus
 from github_command_parser import GitHubCommand
 
 
+def _merge_ready_observation(head_sha: str) -> dict[str, Any]:
+    """An OPEN PR observation whose CI is green, for fixtures that only need
+    the auto-merge head/CI live re-check (DEV-FIX-1992273A4B060926 F1) to pass
+    so an unrelated behaviour under test can be exercised."""
+    return {
+        "headRefOid": head_sha,
+        "state": "OPEN",
+        "mergeStateStatus": "CLEAN",
+        "mergeCommit": None,
+        "statusCheckRollup": [
+            {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example.invalid/1"}
+        ],
+    }
+
+
 class BoundCandidatePRReadinessTests(unittest.TestCase):
     """Exercise real upsert/observation code; double only GitHub and log I/O."""
 
@@ -1104,7 +1119,7 @@ class GitHubBusCommandTests(unittest.TestCase):
 
         with (
             mock.patch.object(github_bus, "candidate_pr_for_task", side_effect=candidate_pr_side_effect),
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "b" * 40}),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("b" * 40)),
             mock.patch.object(github_bus, "run_gh") as run_gh,
             mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
         ):
@@ -1194,6 +1209,41 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(len(deferred_logs), 1)
         self.assertEqual(deferred_logs[0].args[1]["task_id"], "FAIL-001")
 
+    def test_poll_pr_reviews_marks_fetch_failure_unverified_for_this_cycle(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1: a PR whose reviews could not be
+        fetched this cycle is not confirmed clean either -- the later
+        auto-merge pass must not trust this round's cached board fields for
+        it, even though reconciliation itself never failed."""
+        status = {
+            "tasks": [
+                {"id": "FAIL-001", "status": "review", "candidate_sha": "a" * 40},
+                {
+                    "id": "OK-002", "status": "review", "owner": "Codex", "reviewer": "Claude",
+                    "candidate_sha": "b" * 40, "candidate_branch": "codex/ok-002", "next": "ready for review",
+                },
+            ]
+        }
+        bus_state = {
+            "processed_review_ids": [],
+            "tasks": {"FAIL-001": {"review_pr": {"number": 501}}, "OK-002": {"review_pr": {"number": 502}}},
+        }
+
+        def gh_json_side_effect(args):
+            if "501" in args[1]:
+                raise github_bus.GitHubBusError("gh: Not Found (HTTP 404)")
+            return []
+
+        unverified: set[str] = set()
+        with (
+            mock.patch.object(github_bus, "gh_json", side_effect=gh_json_side_effect),
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            github_bus.poll_pr_reviews(
+                self.config, bus_state, status, "ajoe734/pantheon", unverified_candidates=unverified,
+            )
+
+        self.assertEqual(unverified, {"FAIL-001"})
+
     def test_poll_pr_reviews_still_raises_global_offline_instead_of_isolating_it(self) -> None:
         status = {"tasks": [{"id": "OFFLINE-001", "status": "review", "candidate_sha": "a" * 40}]}
         bus_state = {"tasks": {"OFFLINE-001": {"review_pr": {"number": 501}}}}
@@ -1257,7 +1307,7 @@ class GitHubBusCommandTests(unittest.TestCase):
         config = {"github_bus": {"auto_merge": {"enabled": True}}}
         bus_state = {"tasks": {"OK-002": {"review_pr": {"number": 12, "branch": "codex/ok-002", "head_sha": "b" * 40}}}}
         with (
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "b" * 40}),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("b" * 40)),
             mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(True, "ok")),
             mock.patch.object(github_bus, "run_gh") as run_gh,
             mock.patch.object(github_bus, "write_activity_log"),
@@ -1268,6 +1318,46 @@ class GitHubBusCommandTests(unittest.TestCase):
             )
         self.assertTrue(changed)
         run_gh.assert_called_once_with(["pr", "merge", "12", "--repo", "ajoe734/pantheon", "--auto", "--squash"])
+
+    def test_auto_merge_refuses_a_live_ci_regression_despite_cached_success(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1: the board's cached `ci_status` can be
+        stale -- it may have been written by an earlier reconciliation pass
+        this same cycle, before CI finished re-running on the same head and
+        came back failing. The pre-merge head re-check must also re-verify
+        CI, not only that the PR has not moved, and the failed card must
+        neither be merged nor have `auto_merge_candidate_sha` recorded."""
+        task = {
+            "id": "OK-002", "status": "integrating",
+            "candidate_sha": "b" * 40, "candidate_branch": "codex/ok-002",
+            "reviewed_sha": "b" * 40, "ci_sha": "b" * 40, "ci_status": "success",
+        }
+        config = {"github_bus": {"auto_merge": {"enabled": True}}}
+        bus_state = {"tasks": {"OK-002": {"review_pr": {"number": 12, "branch": "codex/ok-002", "head_sha": "b" * 40}}}}
+        regressed = {
+            **_merge_ready_observation("b" * 40),
+            "statusCheckRollup": [
+                {"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci.example.invalid/1"}
+            ],
+        }
+        with (
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=regressed),
+            mock.patch.object(github_bus, "integrates_cleanly_with_dev") as integrates,
+            mock.patch.object(github_bus, "run_gh") as run_gh,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            changed = github_bus.request_candidate_auto_merge(
+                config, bus_state, {"tasks": [task]}, "ajoe734/pantheon",
+            )
+        self.assertFalse(changed)
+        integrates.assert_not_called()
+        run_gh.assert_not_called()
+        self.assertNotIn("auto_merge_candidate_sha", bus_state["tasks"]["OK-002"])
+        deferred_logs = [
+            call for call in write_activity_log.call_args_list
+            if call.args[1]["type"] == "candidate_auto_merge_deferred"
+        ]
+        self.assertEqual(len(deferred_logs), 1)
+        self.assertEqual(deferred_logs[0].args[1]["task_id"], "OK-002")
 
     def test_sync_github_bus_carries_isolated_failures_from_reconcile_into_auto_merge(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 end-to-end: the real `sync_github_bus`
@@ -1319,6 +1409,12 @@ class GitHubBusCommandTests(unittest.TestCase):
             "gh: Bad credentials (HTTP 401)",
             "gh: API rate limit exceeded for user ID 12345. (HTTP 403)",
             "gh: Too Many Requests (HTTP 429)",
+            # Round 2: these are the real `gh` CLI wordings reported for
+            # auth and secondary-rate-limit failures, which did not match
+            # the original three phrasings above.
+            "gh: Requires authentication (HTTP 401)",
+            "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+            "gh: You have exceeded a secondary rate limit. (HTTP 429)",
         )
         for stderr in cases:
             with self.subTest(stderr=stderr):
@@ -1403,7 +1499,7 @@ class GitHubBusCommandTests(unittest.TestCase):
         config = {"github_bus": {"auto_merge": {"enabled": True}}}
         bus_state = {"tasks": {"OK-002": {"review_pr": {"number": 12, "branch": "codex/ok-002", "head_sha": "b" * 40}}}}
         with (
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "b" * 40}),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("b" * 40)),
             mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(True, "ok")),
             mock.patch.object(github_bus, "run_gh", side_effect=github_bus.GitHubBusOffline("GitHub CLI timed out")),
         ):
@@ -1411,6 +1507,50 @@ class GitHubBusCommandTests(unittest.TestCase):
                 github_bus.request_candidate_auto_merge(
                     config, bus_state, {"tasks": [task]}, "ajoe734/pantheon"
                 )
+
+    def test_sync_outbound_offline_is_not_swallowed_as_a_single_candidate_failure(self) -> None:
+        """DEV-FIX-1992273A4B060926 F2: `sync_outbound`'s per-candidate catch
+        was a parent-class catch (`GitHubBusError`), which also matches
+        `GitHubBusOffline`. A global outage surfaced while syncing one
+        candidate's PR must reach the caller's backoff, not be swallowed as
+        that candidate's own bad read while every other candidate this round
+        is still treated as reachable."""
+        offline_task = {"id": "OFFLINE-001", "status": "review", "candidate_sha": "a" * 40}
+        unreached_task = {"id": "UNREACHED-002", "status": "review", "candidate_sha": "b" * 40}
+        status = {"tasks": [offline_task, unreached_task], "blockers": []}
+        with mock.patch.object(
+            github_bus, "upsert_review_pr",
+            side_effect=github_bus.GitHubBusOffline("GitHub CLI timed out"),
+        ) as upsert_review_pr:
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.sync_outbound(self.config, {"tasks": {}}, status, {}, "ajoe734/pantheon")
+        upsert_review_pr.assert_called_once()
+
+    def test_sync_outbound_review_pr_failure_is_deidentified(self) -> None:
+        """DEV-FIX-1992273A4B060926 F3: `github_review_pr_failed` must never
+        carry the raw `gh` text, which can embed account/email detail picked
+        up from a real 404 response body."""
+        task = {"id": "FAIL-001", "status": "review", "candidate_sha": "a" * 40}
+        status = {"tasks": [task], "blockers": []}
+        with (
+            mock.patch.object(
+                github_bus, "upsert_review_pr",
+                side_effect=github_bus.GitHubBusError(
+                    "gh: Not Found (HTTP 404) -- contact owner+leak@example.com for access"
+                ),
+            ),
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+        ):
+            github_bus.sync_outbound(self.config, {"tasks": {}}, status, {}, "ajoe734/pantheon")
+        failed_logs = [
+            call for call in write_activity_log.call_args_list
+            if call.args[1]["type"] == "github_review_pr_failed"
+        ]
+        self.assertEqual(len(failed_logs), 1)
+        self.assertEqual(failed_logs[0].args[1]["task_id"], "FAIL-001")
+        self.assertNotIn("@", failed_logs[0].args[1]["message"])
+        self.assertNotIn("example.com", failed_logs[0].args[1]["message"])
+        self.assertIn("github_http_404", failed_logs[0].args[1]["message"])
 
     def test_candidate_read_error_diagnostics_are_deidentified(self) -> None:
         """DEV-FIX-1992273A4B060926 F3: the classification never carries the
@@ -1634,7 +1774,7 @@ class GitHubBusCommandTests(unittest.TestCase):
         }
         with (
             mock.patch.object(github_bus, "run_gh") as run_gh,
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "abc123"}),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("abc123")),
             mock.patch.object(github_bus, "write_activity_log"),
         ):
             first = github_bus.request_candidate_auto_merge(
@@ -1707,6 +1847,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.merge_calls: list[list[str]] = []
         self.view_scripts: dict[int, list[Any]] = {}
         self.list_scripts: dict[str, list[Any]] = {}
+        self.review_scripts: dict[int, list[Any]] = {}
         self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
         self.enterContext(mock.patch.object(github_bus, "upsert_review_pr", return_value=False))
         self.enterContext(
@@ -1735,6 +1876,8 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             checks = [{"status": "IN_PROGRESS", "conclusion": None, "detailsUrl": "https://ci.example.invalid/1"}]
         elif ci == "success":
             checks = [{"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example.invalid/1"}]
+        elif ci == "failure":
+            checks = [{"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci.example.invalid/1"}]
         else:
             raise ValueError(ci)
         return {
@@ -1750,9 +1893,16 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
     def queue_list(self, branch: str, *payloads: Any) -> None:
         self.list_scripts[branch] = list(payloads)
 
+    def queue_reviews(self, number: int, *payloads: Any) -> None:
+        self.review_scripts[number] = list(payloads)
+
     def _respond(self, args: list[str], payload: Any) -> subprocess.CompletedProcess[str]:
         if isinstance(payload, BaseException):
             raise payload
+        if isinstance(payload, subprocess.CompletedProcess):
+            # A scripted raw non-zero exit (e.g. a real `gh` auth/rate-limit
+            # or 404 stderr), rather than a successful JSON payload.
+            return payload
         return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(payload), "")
 
     def _gh_process(self, args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
@@ -1774,6 +1924,10 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             self.merge_calls.append(list(args))
             return self._respond(args, None)
         if args[0] == "api" and "/reviews" in args[1]:
+            number = int(args[1].split("pulls/", 1)[1].split("/", 1)[0])
+            script = self.review_scripts.get(number)
+            if script:
+                return self._respond(args, script.pop(0))
             return self._respond(args, [])
         raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
 
@@ -1902,6 +2056,160 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual({row["task_id"] for row in mismatch_logs}, {"SHA-DRIFT-NOT-TRUSTED"})
         # The mismatch is logged once, not re-logged every round it persists.
         self.assertEqual(len(mismatch_logs), 1)
+
+    def test_review_fetch_failure_isolates_the_candidate_from_merge_and_recovers_next_round(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 regression: both reconciliation passes
+        succeed for a candidate, but fetching its PR reviews this cycle fails
+        (a single-candidate 404). It must not be merged on a prior round's
+        now-unconfirmed green light this round, while an unrelated healthy
+        candidate still merges in the same round; once reviews can be read
+        again, the first candidate merges the next round."""
+        pr601 = f"https://github.com/{self.REPO}/pull/601"
+        pr602 = f"https://github.com/{self.REPO}/pull/602"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("REVIEW-FETCH-FAILS"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/review-fail",
+            "pr_url": pr601, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-SUCCESS"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated",
+            "pr_url": pr602, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        obs1 = self.observation(url=pr601, branch="codex/review-fail", head=self.SHA1, ci="success")
+        obs2 = self.observation(url=pr602, branch="codex/unrelated", head=self.SHA2, ci="success")
+        merge601 = ["pr", "merge", "601", "--repo", self.REPO, "--auto", "--squash"]
+        merge602 = ["pr", "merge", "602", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: both reconciliation passes for #601 succeed (2 `pr view`
+        # calls, no 3rd -- auto-merge never reaches it because the review
+        # fetch below marks it unverified this cycle before auto-merge
+        # runs). #602 is unrelated and fully healthy: 2 reconciliation calls
+        # plus the auto-merge head/CI re-check, and it merges this round.
+        self.queue_view(601, obs1, obs1)
+        self.queue_reviews(601, subprocess.CompletedProcess(
+            ["gh"], 1, "", "gh: Not Found (HTTP 404) -- contact fake+leak@example.com for help",
+        ))
+        self.queue_view(602, obs2, obs2, obs2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("REVIEW-FETCH-FAILS")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge602])
+        review_deferred = [row for row in self.read_logs() if row["type"] == "github_pr_reviews_sync_deferred"]
+        self.assertEqual(len(review_deferred), 1)
+        self.assertEqual(review_deferred[0]["task_id"], "REVIEW-FETCH-FAILS")
+        self.assertIn("github_http_404", review_deferred[0]["message"])
+        self.assertNotIn("@", review_deferred[0]["message"])
+        self.assertNotIn("example.com", review_deferred[0]["message"])
+        auto_merge_logs = [row for row in self.read_logs() if row["task_id"] == "REVIEW-FETCH-FAILS"
+                            and str(row["type"]).startswith("candidate_auto_merge")]
+        self.assertEqual(auto_merge_logs, [], "an unverified candidate must not reach the auto-merge stage at all")
+
+        # Round 2: reviews can be read again (unscripted -> no reviews, no
+        # error) and reconciliation reconfirms the same, already-recorded
+        # state, so #601 is no longer unverified and now merges. #602 is
+        # already merged, so its auto-merge pass short-circuits before any
+        # further `gh` call (only the 2 reconciliation `pr view` calls).
+        self.queue_view(601, obs1, obs1, obs1)
+        self.queue_view(602, obs2, obs2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.merge_calls, [merge602, merge601])
+
+    def test_one_candidate_fails_three_consecutive_rounds_then_recovers_alongside_an_error_free_control(self) -> None:
+        """DEV-FIX-1992273A4B060926 F4: a candidate whose GitHub read fails
+        on every attempt for three consecutive sync rounds must never be
+        merged or recorded as green during that time, while an unrelated,
+        error-free candidate is still genuinely re-checked every single
+        round (not merely cached) and generates exactly one native
+        auto-merge transaction for its generation across all four rounds.
+        The failing candidate recovers on round four."""
+        pr701 = f"https://github.com/{self.REPO}/pull/701"
+        pr702 = f"https://github.com/{self.REPO}/pull/702"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        failing = {
+            **base_task("THREE-ROUND-FAILURE"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/three-round-failure",
+            "pr_url": pr701, "reviewed_sha": self.SHA1,
+        }
+        control = {
+            **base_task("ERROR-FREE-CONTROL"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/error-free-control",
+            "pr_url": pr702, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([failing, control])
+
+        healthy = self.observation(url=pr702, branch="codex/error-free-control", head=self.SHA2, ci="success")
+        recovered = self.observation(url=pr701, branch="codex/three-round-failure", head=self.SHA1, ci="success")
+        merge701 = ["pr", "merge", "701", "--repo", self.REPO, "--auto", "--squash"]
+        merge702 = ["pr", "merge", "702", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Rounds 1-3: every read for #701 (both reconciliation passes) comes
+        # back malformed; the control candidate #702 is read fresh and
+        # genuinely re-confirmed every round with no error at all. #702
+        # merges once, in round 1; rounds 2-3 short-circuit before any
+        # further `gh` call for it because it is already merged.
+        self.queue_view(701, None, None)
+        self.queue_view(702, healthy, healthy, healthy)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.merge_calls, [merge702])
+
+        # Rounds 2 and 3 record no new board state anywhere (the failing
+        # read defers again; the control is already fully synced and
+        # unchanged), so `sync_github_bus` itself reports no change -- the
+        # scripted calls below are what prove every round still genuinely
+        # re-read both candidates rather than skipping them.
+        self.queue_view(701, None, None)
+        self.queue_view(702, healthy, healthy)
+        self.assertFalse(self.sync())
+        self.assertEqual(self.merge_calls, [merge702], "the control must not be re-transacted")
+
+        self.queue_view(701, None, None)
+        self.queue_view(702, healthy, healthy)
+        self.assertFalse(self.sync())
+        self.assertEqual(self.merge_calls, [merge702], "the control must not be re-transacted")
+
+        failure_rounds = self.read_task("THREE-ROUND-FAILURE")
+        self.assertNotIn("ci_sha", failure_rounds)
+        self.assertNotIn("ci_status", failure_rounds)
+        deferred = [row for row in self.read_logs() if row["type"] == "github_candidate_sync_deferred"]
+        self.assertEqual(len(deferred), 6, "both reconciliation passes defer, every round, for 3 rounds")
+        self.assertTrue(all(row["task_id"] == "THREE-ROUND-FAILURE" for row in deferred))
+        control_errors = [
+            row for row in self.read_logs()
+            if row["task_id"] == "ERROR-FREE-CONTROL"
+            and ("deferred" in str(row["type"]) or "failed" in str(row["type"]))
+        ]
+        self.assertEqual(control_errors, [], "the error-free control must never log a defer/failure event")
+
+        # Round 4: the read recovers; both reconciliation passes agree on
+        # the same new state (one native transaction) and auto-merge now
+        # requests #701's merge, the one native transaction this recovery
+        # ever needed.
+        self.queue_view(701, recovered, recovered, recovered)
+        self.queue_view(702, healthy, healthy)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.merge_calls, [merge702, merge701])
+        self.assertEqual(self.read_task("THREE-ROUND-FAILURE")["ci_status"], "success")
 
 
 class GitHubBusProcessTests(unittest.TestCase):
@@ -2438,7 +2746,7 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
         bus_state = {"tasks": {}}
         with mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=integrates), \
              mock.patch.object(github_bus, "candidate_pr_for_task", return_value=7), \
-             mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "abc123"}), \
+             mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("abc123")), \
              mock.patch.object(github_bus, "write_activity_log") as log, \
              mock.patch.object(github_bus, "run_gh") as run_gh:
             github_bus.request_candidate_auto_merge(config, bus_state, status, "o/r")
@@ -2462,7 +2770,7 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
         bus_state = {"tasks": {}}
         with mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(False, "nope")), \
              mock.patch.object(github_bus, "candidate_pr_for_task", return_value=7), \
-             mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "abc123"}), \
+             mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("abc123")), \
              mock.patch.object(github_bus, "write_activity_log") as log, \
              mock.patch.object(github_bus, "run_gh"):
             for _ in range(4):
