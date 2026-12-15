@@ -1685,45 +1685,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return proposal;
     };
 
+    const waitingCallback =
+      tool === "prepare_callback" &&
+      (details.payload.replaceHandoffRef || details.payload.waitingHandoffRef);
+    let firstGenerationReplay = false;
     if (generation <= 1) {
-      // A second prepare can also arrive before the first disconnect.
-      // An unissued reference changes newOperation. Look for earlier
-      // bookings by session, then re-read them under the session lock.
-      const bookings =
-        tool === "prepare_booking"
-          ? await repo.listSessionIntents?.(sid)
-          : undefined;
-      const existing = bookings
-        ? bookings.find((i) => i.operationRef === newOperation)
+      // The first wire can edit an existing task too. Only a new operation
+      // without an event collision can use the initial allocation path.
+      const intents = await repo.listSessionIntents?.(sid);
+      const existing = intents
+        ? intents.find(
+            (i) => i.taskRef === taskRef || i.operationRef === newOperation,
+          )
         : await repo.findIntentByOperationRef?.(sid, newOperation);
-      if (
-        existing &&
-        (!matchesIntent(existing, newOperation) ||
-          !isDraftIntent(existing) ||
-          (await repo.findOperationReceiptByExecutionRef(sid, newOperation)))
-      )
+      const event = await repo.findProposalByRef?.(proposalRef);
+      if (event && (!existing || event.intentId !== existing.intentId))
         return conflict();
-      if (!existing && (await repo.findProposalByRef?.(proposalRef)))
-        return conflict();
-      const waitingCallback =
-        tool === "prepare_callback" &&
-        (details.payload.replaceHandoffRef ||
-          details.payload.waitingHandoffRef);
-      // A historical order lookup can also carry create_owned_order.
-      // Only a durable booking operation can own a trip receipt.
+      firstGenerationReplay = !!event;
+      // A historical lookup can also carry create_owned_order. Only a
+      // durable booking operation can own a trip receipt.
       const priorTrip =
         tool === "prepare_booking" &&
-        (existing ||
-          bookings?.some(
-            (i) =>
-              i.operationRef &&
-              i.status === "committed" &&
-              (i.action === action || i.effect === effect),
-          ));
-      if (!priorTrip && !(existing && waitingCallback))
-        return save(newOperation, undefined, existing ?? undefined);
+        intents?.some(
+          (i) =>
+            i.operationRef &&
+            i.status === "committed" &&
+            (i.action === action || i.effect === effect),
+        );
+      if (!existing && !priorTrip) return save(newOperation);
     }
-    const needsSnapshot = generation > 1 || tool === "prepare_booking";
+    const needsSnapshot =
+      generation > 1 || (!waitingCallback && !firstGenerationReplay);
     const restored = needsSnapshot
       ? await this.readSessionTasks(context)
       : undefined;
@@ -1792,8 +1784,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         matches.length > 0 &&
         mode === "handoff_wait" &&
         tool === "prepare_callback";
-      if (!restored && !waitingEdit) return conflict();
-      if (!task?.operationRef && !waitingEdit) {
+      if (!restored && !waitingEdit && !firstGenerationReplay)
+        return conflict();
+      if (!task?.operationRef && !waitingEdit && !firstGenerationReplay) {
         // A provider event that already belongs to another task must not
         // leave an orphan intent on a proposal_ref conflict.
         if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
@@ -1937,7 +1930,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           { operation_ref: operationRef },
         );
 
-      const previousRef = waitingEdit
+      let previousRef = waitingEdit
         ? await this.waitingCallbackProposal(
             tx,
             live,
@@ -1946,6 +1939,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               details.payload.waitingHandoffRef,
           )
         : task?.activeProposalRef;
+      if (!waitingEdit) {
+        const [latest, ...older] = await this.proposalVersions(tx, intent);
+        if (latest) {
+          // A retried event can precede its snapshot write. Only the
+          // exact latest event may use that exception.
+          if (
+            older.some(
+              (p) =>
+                p.proposal_version >= latest.proposal_version ||
+                !["invalidated", "expired"].includes(p.status),
+            )
+          )
+            return conflict();
+          if (latest.proposal_ref === proposalRef) previousRef = proposalRef;
+          if (previousRef !== latest.proposal_ref) return conflict();
+        } else if (previousRef || firstGenerationReplay) return conflict();
+      }
       if (!previousRef)
         return !waitingEdit &&
           task?.status === "collecting" &&
@@ -1964,6 +1974,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (active?.intentId === intent.intentId &&
           active.proposalId !== prior.proposalId) ||
         prior.payload.rebook ||
+        prior.confirmationPurpose !== details.confirmationPurpose ||
+        (prior.identityGrantRef ?? null) !==
+          (details.identityGrantRef ?? null) ||
         ![
           "prepared",
           "presenting",
@@ -1976,6 +1989,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           (ref, index) => ref !== details.resourceRefs[index],
         ) ||
         prior.payload.contactRef !== details.payload.contactRef
+      )
+        return conflict();
+      if (
+        !(await this.authorizedPreparation(
+          context,
+          intent,
+          prior,
+          undefined,
+          tx,
+        ))
       )
         return conflict();
       if (waitingEdit) {
@@ -2002,8 +2025,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 prior.status,
               )) ||
           !(Date.parse(prior.expiresAt) > Date.now()) ||
-          prior.confirmationPurpose !== details.confirmationPurpose ||
-          prior.identityGrantRef !== details.identityGrantRef ||
           computePayloadHash(prior.payload) !== prior.payloadHash ||
           computePayloadHash({
             ...prior.payload,
@@ -2015,18 +2036,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               : {}),
             callbackWindow: details.payload.callbackWindow,
           }) !== details.payloadHash
-        )
-          return conflict();
-        const current = await this.verifiedCallbackDestination(
-          repo,
-          sid,
-          contact,
-          tx,
-        );
-        if (
-          !current ||
-          current.grantRef !== prior.identityGrantRef ||
-          current.eventRef !== prior.payload.verificationEventRef
         )
           return conflict();
       }
@@ -4786,8 +4795,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     )
       return;
 
+    const call = await this.authorizedPreparation(
+      context,
+      intent,
+      proposal,
+      receipt,
+    );
+    if (call && (!task || prepareTaskKinds[call.name] === task.kind))
+      return call;
+  }
+
+  // Recheck the original target and grant under the same session lock as
+  // proposal replacement. Recovery reads use the same authorization rules.
+  private async authorizedPreparation(
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    intent: VoiceIntentRecord,
+    proposal: VoiceProposalRecord,
+    receipt?: VoiceOperationReceiptView | null,
+    executor?: VoiceQueryExecutor,
+  ) {
+    const { claims } = context;
+    const repo = this.booking!.repository;
     const call = publicPreparation(proposal);
-    if (!call || (task && prepareTaskKinds[call.name] !== task.kind)) return;
+    if (!call) return;
     const args = call.args;
     if (
       "booking_ref" in args &&
@@ -4810,6 +4840,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           resourceScopeId: claims.resourceScopeId,
           orderId: call.args.booking_ref,
           expectedGrantRef: proposal.identityGrantRef,
+          executor,
         });
         if (!auth.authorized) return;
         break;
@@ -4818,6 +4849,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const grants = await repo.listActiveIdentityGrants(
           intent.voiceSessionId,
           "refund_access",
+          executor,
         );
         if (
           call.args.booking_ref !==
@@ -4842,6 +4874,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               intent.voiceSessionId,
               call.args.case_ref,
               context.authorizedOrderIds,
+              executor,
             )))
         )
           return;
@@ -4851,6 +4884,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           repo,
           intent.voiceSessionId,
           call.args.contact_ref,
+          executor,
         );
         if (
           !contact ||
@@ -5094,10 +5128,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     voiceSessionId: string,
     caseRef: string,
     authorizedOrderIds: readonly string[],
+    executor?: VoiceQueryExecutor,
   ): Promise<boolean> {
     const [links, grants] = await Promise.all([
-      repo.listCallResourceLinks(voiceSessionId, "customer_case"),
-      repo.listActiveIdentityGrants(voiceSessionId, "case_access"),
+      repo.listCallResourceLinks(voiceSessionId, "customer_case", executor),
+      repo.listActiveIdentityGrants(voiceSessionId, "case_access", executor),
     ]);
     if (
       links.some((l) => l.resourceRef === caseRef) ||
