@@ -727,21 +727,52 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       // few packets into one many times longer, all while every individual
       // step still looks like ordinary jitter. The tolerance is for a
       // single bounded amount of total drift across the whole span, not a
-      // per-hop allowance, so every candidate is instead measured against
-      // the one frame earliest known to have been observed at or before
-      // the onset (a fixed reference for this computation, never replaced
-      // once chosen): the frame only extends the trustworthy anchor when
-      // its *cumulative* arrival gap from that fixed reference still
-      // tracks its *cumulative* media-time advance within one ordinary
-      // jitter step; otherwise the anchor stays where it was and later
-      // frames are still checked against the same fixed reference. Media
-      // time advance is computed from the unwrapped sequence-number
-      // offset multiplied by the exact (integer) `packetizationMs`, not by
+      // per-hop allowance.
+      //
+      // Comparing every candidate against a *single fixed* reference frame
+      // (the earliest one observed at or before the onset, never replaced)
+      // does bound that cumulative drift correctly when every frame arrives
+      // at or after its own expected real-time slot relative to that fixed
+      // reference. But an early run of frames that each happen to arrive a
+      // little *ahead* of where the fixed reference would predict (an
+      // ordinary negative-offset run -- ubiquitous under reordering, since
+      // the fixed reference is whichever frame happened to arrive earliest,
+      // not necessarily the lowest-sequence one) silently banks that slack
+      // against the fixed reference forever: a later frame can then spend
+      // the *earlier* frames' negative offset to cover its own, unrelated,
+      // positive one, even though nothing ever actually bridged the gap
+      // immediately before that later frame. A lower-sequence straggler
+      // reordered in after the anchor has already advanced is a different
+      // failure of the same kind: it is behind the anchor in media time, not
+      // ahead of it, so it cannot be evidence the anchor's own span was
+      // continuously observed either.
+      //
+      // What must actually stay bounded is each trusted frame's own
+      // `arrivalMs - (sequence - refSeq) * packetizationMs` offset (`refSeq`
+      // fixed at the earliest frame's own sequence, so this is well-defined
+      // for every candidate) against the *minimum* such offset among every
+      // frame already trusted -- not against that fixed frame's own single
+      // offset (always 0 relative to itself), and not against only the
+      // immediately-preceding accepted frame. Tracking the running minimum
+      // reproduces the single-fixed-reference comparison's own tolerance
+      // for a single accepted frame, but still catches a gap that only
+      // shows up several hops later (the single-fixed-reference comparison
+      // does not, because each of those hops' *own* positive offset, viewed
+      // in isolation against the unmoving fixed reference, still looks like
+      // ordinary jitter -- it is the earlier frames' negative offsets,
+      // banked against that same fixed reference, that silently cancel it
+      // out). A candidate whose sequence does not actually advance past the
+      // current anchor is rejected outright, before even computing its
+      // offset -- it is a reordered straggler *behind* the anchor, not new
+      // forward evidence, and extending the anchor to it would let it
+      // "refill" an arrival gap the anchor has already moved past. Media
+      // time advance is computed from the unwrapped sequence-number offset
+      // multiplied by the exact (integer) `packetizationMs`, not by
       // subtracting two already-rounded `mediaTimeMs` floating-point
       // values -- `mediaTimeMs` is derived from dividing a tick count by
-      // `sampleRateHz`, which (unlike the sequence-number offset itself)
-      // is not guaranteed to round-trip exactly for every possible base
-      // RTP timestamp, so a difference of two such values can land a
+      // `sampleRateHz`, which (unlike the sequence-number offset itself) is
+      // not guaranteed to round-trip exactly for every possible base RTP
+      // timestamp, so a difference of two such values can land a
       // hair's-width on the wrong side of this boundary for a span that is
       // actually exactly on it, flipping the result based solely on an
       // arbitrary base timestamp the capture happened to start from.
@@ -751,18 +782,25 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       const [earliestOldFrameAtOrBeforeBargeIn = null] =
         oldFramesAtOrBeforeBargeIn;
       let lastOldFrameAtOrBeforeBargeIn = earliestOldFrameAtOrBeforeBargeIn;
+      let trustedMinOffsetMs =
+        earliestOldFrameAtOrBeforeBargeIn === null
+          ? null
+          : earliestOldFrameAtOrBeforeBargeIn.arrivalMs;
       for (const frame of oldFramesAtOrBeforeBargeIn) {
         if (frame === earliestOldFrameAtOrBeforeBargeIn) continue;
-        const arrivalDeltaMs =
-          frame.arrivalMs - earliestOldFrameAtOrBeforeBargeIn.arrivalMs;
-        const mediaDeltaMs =
+        // Behind the current anchor in media time -- a reordered straggler,
+        // not forward evidence; never extends the anchor or the running
+        // minimum (see the comment above).
+        if (frame.sequence <= lastOldFrameAtOrBeforeBargeIn.sequence) {
+          continue;
+        }
+        const offsetMs =
+          frame.arrivalMs -
           (frame.sequence - earliestOldFrameAtOrBeforeBargeIn.sequence) *
-          profile.packetizationMs;
-        if (
-          mediaDeltaMs >= 0 &&
-          arrivalDeltaMs - mediaDeltaMs <= profile.packetizationMs * 2
-        ) {
+            profile.packetizationMs;
+        if (offsetMs - trustedMinOffsetMs <= profile.packetizationMs * 2) {
           lastOldFrameAtOrBeforeBargeIn = frame;
+          trustedMinOffsetMs = Math.min(trustedMinOffsetMs, offsetMs);
         }
       }
       // A gap of up to one full packetization interval beyond the ordinary

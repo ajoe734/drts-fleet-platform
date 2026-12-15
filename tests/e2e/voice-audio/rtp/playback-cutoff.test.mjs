@@ -1540,6 +1540,136 @@ test("X4: the continuity check's boundary judgement must not depend on the captu
   }
 });
 
+// Every Y case below shares the same caller track: silent for the first ten
+// 20ms slots, a single non-echo speech frame at the eleventh (200ms) -- the
+// same `bargeInStartMs = 200` onset `U2`/`V1`/`V2`/`W1`-`W3`/`X1`-`X3` already
+// use. `callerSilentUntilOnset()` is only this fixture, factored out because
+// every Y case needs it unchanged.
+function callerSilentUntilOnset() {
+  return buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+}
+
+test("Y1: a lower-sequence old frame reordered in after the anchor has already advanced past it cannot refill the arrival gap the anchor left behind", () => {
+  // p0 (seq0) arrives at 120ms and is the fixed reference; p2 (seq2)
+  // arrives at 125ms, only 5ms of arrival delta for 40ms of media advance --
+  // comfortably inside tolerance, so it genuinely extends the anchor to
+  // 125ms. p1 (seq1) then arrives at 175ms: a single-fixed-reference
+  // comparison against p0 alone sees only a 55ms arrival delta for 20ms of
+  // media advance (35ms of drift, still under the 40ms bound) and wrongly
+  // extends the anchor to 175ms, leaving only a 25ms gap to the 200ms onset.
+  // But p1's sequence (1) is *behind* the anchor p2 already established
+  // (sequence 2) -- it is a reordered straggler, not forward evidence, and
+  // the real gap is from p2's own 125ms arrival to the 200ms onset (75ms),
+  // wide enough that the old generation's continuity up to the onset cannot
+  // be certified.
+  const caller = callerSilentUntilOnset();
+  const callee = buildCalleeTrack({
+    positions: [0, 2, 1, 3],
+    arrivals: [120, 125, 175, 220],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+    payloadByte: (pos) => (pos === 1 ? 0x7f : 0x3c),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, -5);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("Y2: a single hop's extra delay cannot be cancelled by the slack the earlier, on-time hops banked against a single fixed reference", () => {
+  // Five frames (seq0-seq4) each arrive exactly on time, 20ms apart
+  // (80/85/90/95/100ms -- each hop's own arrival delta already tracks its
+  // media advance, so nothing beyond ordinary jitter is in play through
+  // 100ms). The sixth (seq5) then arrives at 180ms: an isolated 80ms
+  // arrival delta for only 20ms of media advance from the fifth frame --
+  // 60ms of fresh drift, over the 40ms bound. Comparing only against the
+  // single fixed reference (seq0 at 80ms) instead measures seq5's 100ms
+  // cumulative arrival delta against 100ms of cumulative media advance
+  // (seq5 - seq0 = 5 hops), a net drift of 0ms, wrongly certifying it.
+  // Nothing actually bridged the 60ms gap between seq4 and seq5.
+  const caller = callerSilentUntilOnset();
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3, 4, 5, 6],
+    arrivals: [80, 85, 90, 95, 100, 180, 220],
+    attributionFor: (pos) => attribution(pos < 6 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, 0);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("Y3: a cumulative drift spent in two unequal steps still cannot be masked by earlier on-time hops' banked slack, even with a residual frame to misreport as confirmed", () => {
+  // Same first five on-time hops as Y2 (80-100ms), then two further hops
+  // that each individually look like ordinary jitter against the
+  // *immediately preceding* frame (100->150ms: 50ms arrival delta for 20ms
+  // media advance, 30ms drift; 150->200ms: another 30ms drift) but whose
+  // *cumulative* drift from the last genuinely-trusted frame (seq4 at
+  // 100ms) already exceeds the 40ms bound by the second hop. A
+  // single-fixed-reference comparison against seq0 (80ms) instead measures
+  // seq6's 120ms cumulative arrival delta against 120ms of cumulative media
+  // advance (6 hops) -- a net drift of 0ms -- wrongly certifying continuity
+  // all the way to the 200ms onset, with seq6 itself landing exactly at it.
+  const caller = callerSilentUntilOnset();
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3, 4, 5, 6, 7],
+    arrivals: [80, 85, 90, 95, 100, 150, 200, 220],
+    attributionFor: (pos) => attribution(pos < 7 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 20);
+  assert.equal(result.bargeInCutoffMs, 20);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("Y (control): ten frames each arriving exactly on time, 20ms apart, are certified continuous right up to a 20ms gap before the onset -- the Y1-Y3 fix does not reject ordinary, undelayed delivery", () => {
+  // Same shape as Y1-Y3 (a run of old-generation frames followed by a
+  // caller onset at 200ms and a new-generation frame at 220ms), but with no
+  // reordering and no extra per-hop delay anywhere in the run: every one of
+  // the ten hops (seq0 at 0ms through seq9 at 180ms) has a zero arrival-vs-
+  // media offset relative to the very first frame, so the running minimum
+  // never has anything to reject against. The last old frame still leaves
+  // a 20ms gap before the onset, well inside the 40ms bound.
+  const caller = callerSilentUntilOnset();
+  const callee = buildCalleeTrack({
+    positions: Array.from({ length: 10 }, (_, i) => i),
+    attributionFor: () => attribution(1),
+  });
+  const newFrame = buildCalleeTrack({
+    baseArrivalMs: 220,
+    positions: [10],
+    attributionFor: () => attribution(2),
+  });
+  const result = measurePlaybackCutoff(
+    mergeCall(caller, callee, newFrame),
+    selector,
+  );
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.lastOldFrame.arrivalMs, 180);
+  assert.equal(result.residualFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, 0);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, []);
+});
+
 test("source identity: callIdHash and both playbackIdHash selector fields must be real 64-character hex digests, the same format every other *Hash field in this evidence contract already requires", () => {
   // `h`/`o`/`n` are each a valid 64-char lowercase-hex digest (made of
   // repeated hex digits, but still structurally valid) -- a legitimate
