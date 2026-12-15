@@ -2637,3 +2637,53 @@ it.each([
     expect(wire.sent.join("")).not.toContain("APPLICATION_EVENT");
   },
 );
+
+it("VA-H05 retains cancellation evidence across a real change preparation, snapshot write and drop", async () => {
+  const { f, wire, cancel } = await queueOnAdmittedLeg(false);
+  await cancel();
+  const d = domain(f);
+  wire.propose("handoff", "change", "prepare_booking_change", changes);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["change", "ok"]);
+  expect(f.store.writes).toHaveLength(1);
+  wire.close();
+  await tick(250);
+  const next = f.wires[1]!;
+  next.ready();
+  await tick();
+  expect(restoredPreparation(next)).toMatchObject({
+    name: "prepare_booking_change",
+    args: changes,
+  });
+  expect(d.intents).toHaveLength(1);
+});
+
+it.each(["no cancellation", "stale version", "active regression"])(
+  "VA-H05 rejects collecting with %s",
+  async (reason) => {
+    const { f, wire, cancel } = await queueOnAdmittedLeg(false);
+    if (reason === "no cancellation") {
+      f.session.dialog_state = "collecting";
+      f.session.conversation_mode = "active";
+      f.session.session_version++;
+    } else {
+      if (reason === "active regression") {
+        f.session.media_state = "active";
+        const execute = f.store.execute;
+        f.store.execute = undefined;
+        wire.propose("handoff", "query");
+        await tick();
+        expect(wire.outputs().at(-1)).toEqual(["query", "ok"]);
+        f.store.execute = execute;
+        f.session.media_state = "connecting";
+      } else {
+        await cancel();
+        f.session.session_version--;
+      }
+    }
+    wire.propose("handoff", "unsafe");
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(wire.outputs().some(([id]) => id === "unsafe")).toBe(false);
+  },
+);

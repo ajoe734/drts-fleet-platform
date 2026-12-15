@@ -342,8 +342,8 @@ export class NativeProviderRecovery {
   private attempts = 0;
   private current: Attempt | undefined;
   private readonly admittedLeg: boolean;
-  private cancelledWaitVersion?: number;
-  private waitingRef?: string;
+  private cancelledWaitVersion: number | undefined;
+  private waitingRef: string | undefined;
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
