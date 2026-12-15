@@ -574,10 +574,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         id.length > 0 &&
         id.trim() === id &&
         `${connection.generation}:${id}`.length <= 155;
-      const result = parseVoiceProviderToolCall(
-        call?.name,
-        call?.args === undefined ? {} : call.args,
-      );
+      const result = parseVoiceProviderToolCall(call?.name, call?.args ?? {});
       if (!validId || !result.success) {
         this.emit({
           kind: "error",
