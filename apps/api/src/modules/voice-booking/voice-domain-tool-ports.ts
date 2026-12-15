@@ -1672,11 +1672,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         return conflict();
       if (!existing && (await repo.findProposalByRef?.(proposalRef)))
         return conflict();
-      return save(newOperation, undefined, existing ?? undefined);
+      if (
+        !existing ||
+        tool !== "prepare_callback" ||
+        !details.payload.replaceHandoffRef
+      )
+        return save(newOperation, undefined, existing ?? undefined);
+      // Even on the original wire, editing a queued replacement must
+      // invalidate the prior proposal and confirmation under the lock.
     }
-    const restored = await this.readSessionTasks(context);
-    if (!restored) return conflict();
-    const { session, snapshot, tasks } = restored;
+    const restored =
+      generation > 1 ? await this.readSessionTasks(context) : undefined;
+    if (generation > 1 && !restored) return conflict();
+    const session = restored?.session ?? (await repo.findSessionById(sid));
+    if (!session || session.sessionVersion !== trusted.sessionVersion)
+      return conflict();
+    const tasks = restored?.tasks ?? [];
     const task = tasks.find((t) => t.taskRef === taskRef);
     const operationRef = task?.operationRef ?? newOperation;
     if (
@@ -1715,7 +1726,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         live.leaseEpoch !== trusted.leaseEpoch ||
         live.resourceScopeId !== trusted.resourceScopeId ||
         live.routeProfileVersion !== trusted.routeProfileVersion ||
-        !(Date.parse(snapshot.retentionExpiresAt) > Date.now())
+        (restored &&
+          !(Date.parse(restored.snapshot.retentionExpiresAt) > Date.now()))
       )
         return conflict();
       const mode = resolveSessionConversationMode(live);
@@ -1730,7 +1742,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const matches = intents.filter(
         (i) => i.taskRef === taskRef || i.operationRef === operationRef,
       );
-      if (!task?.operationRef) {
+      const waitingEdit =
+        !task &&
+        matches.length > 0 &&
+        mode === "handoff_wait" &&
+        tool === "prepare_callback" &&
+        typeof details.payload.replaceHandoffRef === "string";
+      if (!restored && !waitingEdit) return conflict();
+      if (!task?.operationRef && !waitingEdit) {
         // A provider event that already belongs to another task must not
         // leave an orphan intent on a proposal_ref conflict.
         if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
@@ -1795,13 +1814,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           { operation_ref: operationRef },
         );
 
-      if (active?.intentId === intent.intentId && !task.activeProposalRef)
-        return conflict();
-      if (!task.activeProposalRef)
-        return task.status === "collecting"
+      const previousRef = waitingEdit
+        ? await this.waitingCallbackProposal(
+            tx,
+            live,
+            intent,
+            details.payload.replaceHandoffRef,
+          )
+        : task?.activeProposalRef;
+      if (!previousRef)
+        return task?.status === "collecting" &&
+          active?.intentId !== intent.intentId
           ? save(operationRef, tx, intent)
           : conflict();
-      const prior = await repo.findProposalByRef(task.activeProposalRef, tx);
+      const prior = await repo.findProposalByRef(previousRef, tx);
       if (
         !prior ||
         prior.voiceSessionId !== sid ||
@@ -1809,7 +1835,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         prior.taskRef !== taskRef ||
         prior.operationRef !== operationRef ||
         prior.effect !== effect ||
-        prior.proposalRef !== task.activeProposalRef ||
+        prior.proposalRef !== previousRef ||
         (active?.intentId === intent.intentId &&
           active.proposalId !== prior.proposalId) ||
         prior.payload.rebook ||
@@ -1827,8 +1853,89 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         prior.payload.contactRef !== details.payload.contactRef
       )
         return conflict();
+      if (waitingEdit) {
+        // Only the time window may change. Pin the recipient, verification
+        // event, contact revision, queue and purpose from the original preview.
+        const contact = details.payload.contactRef;
+        if (
+          typeof contact !== "string" ||
+          !["prepared", "presenting", "awaiting_confirmation"].includes(
+            prior.status,
+          ) ||
+          !(Date.parse(prior.expiresAt) > Date.now()) ||
+          prior.confirmationPurpose !== details.confirmationPurpose ||
+          prior.identityGrantRef !== details.identityGrantRef ||
+          computePayloadHash(prior.payload) !== prior.payloadHash ||
+          computePayloadHash({
+            ...prior.payload,
+            callbackWindow: details.payload.callbackWindow,
+          }) !== details.payloadHash
+        )
+          return conflict();
+        const current = await this.verifiedCallbackDestination(
+          repo,
+          sid,
+          contact,
+          tx,
+        );
+        if (
+          !current ||
+          current.grantRef !== prior.identityGrantRef ||
+          current.eventRef !== prior.payload.verificationEventRef
+        )
+          return conflict();
+      }
       return save(operationRef, tx, intent, prior);
     });
+  }
+
+  // Waiting previews are intentionally absent from the active snapshot.
+  // Match the sole outstanding proposal against the live queue in this
+  // transaction. A concurrent takeover can lock the queue before the session,
+  // so refuse a locked row instead of waiting in the opposite order.
+  private async waitingCallbackProposal(
+    tx: VoiceQueryExecutor,
+    session: VoiceSessionRecord,
+    intent: VoiceIntentRecord,
+    handoffRef: unknown,
+  ) {
+    const { rows } = await tx.query<{
+      proposal_ref: string;
+      handoff_id: string;
+      call_id: string;
+      resource_scope_id: string;
+      queue_status: string;
+      handoff_status: string;
+      cancelled_at: Date | null;
+      media_ack_at: Date | null;
+      replaced_by_callback_id: string | null;
+    }>(
+      `SELECT p.proposal_ref, h.handoff_id, h.call_id, h.resource_scope_id,
+              h.queue_status, h.handoff_status, h.cancelled_at, h.media_ack_at,
+              h.replaced_by_callback_id
+         FROM voice.proposal p
+         JOIN voice.handoff h ON h.voice_session_id = p.voice_session_id
+           AND h.state IN ('queued', 'claimed', 'active')
+        WHERE p.voice_session_id = $1 AND p.intent_id = $2 AND p.operation_ref = $3
+          AND p.status <> 'invalidated'
+        LIMIT 2 FOR SHARE OF h SKIP LOCKED`,
+      [session.voiceSessionId, intent.intentId, intent.operationRef],
+    );
+    const [row] = rows;
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.handoff_id !== handoffRef ||
+      row.call_id !== session.callId ||
+      row.resource_scope_id !== session.resourceScopeId ||
+      !["queued", "assigned", "ringing"].includes(row.queue_status) ||
+      !["requested", "queued", "ringing"].includes(row.handoff_status) ||
+      row.cancelled_at ||
+      row.media_ack_at ||
+      row.replaced_by_callback_id
+    )
+      return;
+    return row.proposal_ref;
   }
 
   private async handlePrepareBooking(
