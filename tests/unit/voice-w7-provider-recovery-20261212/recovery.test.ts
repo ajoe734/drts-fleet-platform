@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import {
   callbackOtpProvider,
   verifyCallbackContact,
@@ -1508,6 +1509,8 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       p.status = status;
     },
     listSessionIntents: async () => [...rows.values()],
+    findIntentById: async (id: string) =>
+      [...rows.values()].find((row) => row.intentId === id) ?? null,
     findIntentByOperationRef: async (_session: string, ref: string) =>
       rows.get(ref) ?? null,
     findReceiptByActionKey: async () => state.command,
@@ -1525,6 +1528,11 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     {
       repository,
       sessions,
+      confirmation: new VoiceConfirmationService(
+        repository as never,
+        {} as never,
+        {} as never,
+      ),
       contacts: { getCallbackContactVersion: async () => 1 },
     } as never,
     undefined,
@@ -1759,6 +1767,93 @@ const prepare = (task = "next") =>
     name: "prepare_booking",
     args: booking(task),
   });
+
+async function replaceWire(f: Fixture) {
+  f.wires[0]!.close();
+  await tick(250);
+  const wire = f.wires[1]!;
+  wire.ready();
+  await tick();
+  wire.start("resumed");
+  return wire;
+}
+
+it.each(["order", null])(
+  "VA-R06 G renews an unbound %s booking awaiting confirmation and presents only the new proposal",
+  async (type) => {
+    const { f, row, proposal, proposals, rows, state } = await preparedDomain();
+    row.targetResourceType = type;
+    proposal.status = "awaiting_confirmation";
+    proposal.expiresAt = new Date(Date.now() - 60_000).toISOString();
+    const stored = f.store.snapshot as {
+      content: { tasks: { status: string }[] };
+    };
+    stored.content.tasks[0]!.status = proposal.status;
+    state.confirmation = {
+      intentId: row.intentId,
+      proposalId: proposal.proposalId,
+      state: "awaiting_answer",
+    };
+    const wire = await replaceWire(f);
+    const call = restoredPreparation(wire);
+    wire.propose("resumed", "old", "present_confirmation", {
+      proposal_ref: proposal.proposalRef,
+    });
+    wire.propose("resumed", "two", call.name, call.args);
+    await tick();
+    expect(wire.outputs()).toEqual([
+      ["old", "rejected"],
+      ["two", "ok"],
+    ]);
+    expect(rows.size).toBe(1);
+    expect(proposals.size).toBe(2);
+    expect(proposal.status).toBe("invalidated");
+    const renewed = [...proposals.values()][1]!;
+    expect(renewed).toMatchObject({
+      taskRef: row.taskRef,
+      operationRef: row.operationRef,
+      intentId: row.intentId,
+      proposalVersion: 2,
+      status: "prepared",
+    });
+    expect(f.playReadback).not.toHaveBeenCalled();
+    wire.propose("resumed", "read", "present_confirmation", {
+      proposal_ref: renewed.proposalRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["read", "ok"]);
+    expect(f.playReadback).toHaveBeenCalledOnce();
+    expect(f.playReadback.mock.calls[0]![1]).toMatchObject({
+      data: {
+        proposal_ref: renewed.proposalRef,
+        proposal_version: 2,
+        authoritative_readback: renewed.authoritativeReadback,
+      },
+    });
+  },
+);
+
+it.each([
+  { targetResourceType: "refund" },
+  { targetResourceType: "order", targetResourceRef: "order" },
+  { targetResourceType: "order", boundOrderId: "order" },
+  { targetResourceType: "order", status: "committed" },
+  { targetResourceType: "order", voiceSessionId: "elsewhere" },
+])(
+  "VA-R06 G withholds and rejects a conflicting booking %j",
+  async (fields) => {
+    const { f, row, invoke, proposals } = await preparedDomain();
+    Object.assign(row, fields);
+    f.scopes.push(["session_execute", "order_read_bound"]);
+    const status = await invoke({
+      name: "get_operation_status",
+      args: { operation_ref: row.operationRef },
+    });
+    expect.soft(status.data.revalidation).toBeUndefined();
+    expect((await invoke(prepare())).outcome).toBe("rejected");
+    expect(proposals.size).toBe(1);
+  },
+);
 
 it.each([
   "foreign session",
