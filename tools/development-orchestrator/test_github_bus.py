@@ -2636,6 +2636,79 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.merge_calls, [merge702, merge701])
         self.assertEqual(self.read_task("THREE-ROUND-FAILURE")["ci_status"], "success")
 
+    def test_null_pr_state_does_not_revert_the_candidate_or_drop_its_review_handoff(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 5), through the real
+        `reconcile-candidate` board command: `gh pr view` exiting 0 with
+        `state` missing/null previously made `candidate_ci_status` return
+        "closed". That value flows through `run_ai_status`'s real
+        `reconcile-candidate` command (`bin/ai_status.py`), which reverts an
+        `integrating` task straight to `in_progress` and clears
+        `candidate_review_handoff` for a "closed"/"merge_conflict"/"failure"
+        CI status -- the exact same handling a genuinely CLOSED PR needs.
+        One bad read must not trigger that: the task must stay `integrating`
+        with its handoff intact, and recover normally next round. An
+        unrelated, error-free control candidate in the same round must
+        still be read and merged normally throughout."""
+        self.config["github_bus"]["auto_merge"] = {"enabled": False}
+        pr801 = f"https://github.com/{self.REPO}/pull/801"
+        pr802 = f"https://github.com/{self.REPO}/pull/802"
+
+        def base_task(task_id: str, *, sha: str, branch: str, pr_url: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+                "candidate_sha": sha, "candidate_branch": branch, "pr_url": pr_url, "reviewed_sha": sha,
+                "candidate_review_handoff": {
+                    "owner": "Claude2", "reviewer": "Codex", "candidate_sha": sha,
+                    "candidate_branch": branch, "candidate_generation": "gen-1",
+                },
+            }
+
+        null_state_task = base_task(
+            "NULL-STATE-001", sha=self.SHA1, branch="codex/null-state-001", pr_url=pr801,
+        )
+        control = base_task(
+            "ERROR-FREE-CONTROL-002", sha=self.SHA2, branch="codex/error-free-control-002", pr_url=pr802,
+        )
+        self.write_tasks([null_state_task, control])
+
+        def observation_with_null_state() -> dict[str, Any]:
+            return {
+                "url": pr801, "state": None, "isDraft": False,
+                "headRefName": "codex/null-state-001", "headRefOid": self.SHA1,
+                "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
+            }
+
+        healthy = self.observation(url=pr802, branch="codex/error-free-control-002", head=self.SHA2, ci="success")
+        recovered = self.observation(url=pr801, branch="codex/null-state-001", head=self.SHA1, ci="success")
+
+        # Round 1: both reconciliation passes for #801 observe `state: null`.
+        self.queue_view(801, observation_with_null_state(), observation_with_null_state())
+        self.queue_view(802, healthy, healthy)
+        self.assertTrue(self.sync())
+
+        after_round1 = self.read_task("NULL-STATE-001")
+        self.assertEqual(after_round1["status"], "integrating", "a null state must not be read as CLOSED")
+        self.assertEqual(after_round1["ci_status"], "running")
+        self.assertEqual(
+            after_round1["candidate_review_handoff"], null_state_task["candidate_review_handoff"],
+            "the handoff must survive a single malformed read, not be cleared like a real closed/failed candidate",
+        )
+        self.assertEqual(self.read_task("ERROR-FREE-CONTROL-002")["ci_status"], "success")
+
+        # Round 2: #801 recovers with a genuinely OPEN, green PR; the
+        # control is read fresh again too, unaffected by #801's bad round.
+        self.queue_view(801, recovered, recovered)
+        self.queue_view(802, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round2 = self.read_task("NULL-STATE-001")
+        self.assertEqual(after_round2["status"], "integrating")
+        self.assertEqual(after_round2["ci_status"], "success")
+        self.assertEqual(self.read_task("ERROR-FREE-CONTROL-002")["ci_status"], "success")
+
 
 class GitHubBusProcessTests(unittest.TestCase):
     def test_run_gh_process_kills_process_group_on_timeout(self) -> None:
