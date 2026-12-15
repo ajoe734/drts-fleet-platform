@@ -3731,6 +3731,12 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
     SHA2 = "2" * 40
     SHA3 = "3" * 40
     DRIFT_SHA = "9" * 40
+    # Captured at class-body evaluation time, before any test's `setUp`
+    # replaces the module attribute with a mock (DEV-FIX-1992273A4B060926
+    # F4): a handful of tests restore the real outbound sync on top of
+    # that mock to prove this fix's isolation survives sync_outbound's own
+    # involvement, not just a harness that routes around it.
+    _REAL_UPSERT_REVIEW_PR = staticmethod(github_bus.upsert_review_pr)
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="github-bus-sync-board-")
@@ -4374,6 +4380,365 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         after_round2 = self.read_task("UNBOUND-REJECTS-NON-OPEN-LIST-ROW")
         self.assertEqual((after_round2["ci_sha"], after_round2["ci_status"]), (self.SHA1, "success"))
         self.assertEqual(self.merge_calls, [], "no reviewed_sha was ever recorded; this task was never merge-eligible")
+
+    def test_unbound_candidate_whose_resolved_view_cannot_confirm_open_state_is_not_bound_or_acted_on(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 15): `pr list --state open
+        --head <branch>` can resolve an unbound candidate's PR row cleanly
+        (matching branch, head SHA, url, and `state: OPEN` on the list row
+        itself), and `candidate_pr_for_task` caches that number before this
+        round's own `pr view` of it can confirm anything. If that `pr view`
+        then comes back with a `state` that is not OPEN (missing/null here;
+        a stale MERGED/CLOSED view is covered by the next test) -- even
+        though its own headRefOid/headRefName still match -- this is not
+        the same "this round reconfirmed the OPEN PR the search just
+        claimed" guarantee that every other confirmed observation gives.
+        Previously this still wrote the task's permanent `pr_url` through
+        the native transaction and cached the number, so `poll_pr_reviews`
+        went on to query and act on *that* PR's reviews in the very same
+        round -- reopening the task on a CHANGES_REQUESTED review attached
+        to a PR identity this round never actually verified. It must
+        instead leave `pr_url` unwritten, evict the cache, and leave the
+        queued review unconsumed, while an unrelated bound+healthy
+        candidate still merges in the same round. The very next round can
+        then re-search and, once GitHub's view genuinely confirms OPEN,
+        bind and act on the PR for real -- including consuming the
+        still-outstanding review and merging."""
+        pr77 = f"https://github.com/{self.REPO}/pull/77"
+        pr602 = f"https://github.com/{self.REPO}/pull/602"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("UNBOUND-VIEW-CANNOT-CONFIRM-OPEN"),
+            "candidate_sha": self.SHA1, "candidate_branch": "claude/t1", "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY-CONTROL-3"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy-3",
+            "pr_url": pr602, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        open_list_row = {
+            "number": 77, "title": "t", "url": pr77, "headRefName": "claude/t1",
+            "headRefOid": self.SHA1, "state": "OPEN",
+        }
+        null_state_view = {
+            "url": pr77, "state": None, "isDraft": False,
+            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
+        }
+        healthy = self.observation(url=pr602, branch="codex/unrelated-healthy-3", head=self.SHA2, ci="success")
+        merge602 = ["pr", "merge", "602", "--repo", self.REPO, "--auto", "--squash"]
+        merge77 = ["pr", "merge", "77", "--repo", self.REPO, "--auto", "--squash"]
+
+        # A CHANGES_REQUESTED review genuinely attached to the right
+        # candidate commit, staged for whenever #77 is actually trusted
+        # enough to have its reviews queried.
+        self.queue_reviews(77, [{
+            "id": 1, "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "commit_id": self.SHA1,
+        }])
+
+        # Round 1: both reconciliation passes independently re-search (the
+        # cache is evicted after the first pass's unconfirmed read) and see
+        # the same OPEN list row, but the view of #77 cannot confirm OPEN
+        # either time -- #77 must never be bound, and its queued review
+        # must never be fetched or acted on this round.
+        self.queue_list("claude/t1", [open_list_row], [open_list_row])
+        self.queue_view(77, null_state_view, null_state_view)
+        self.queue_view(602, healthy, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round1 = self.read_task("UNBOUND-VIEW-CANNOT-CONFIRM-OPEN")
+        self.assertEqual(after_round1["status"], "integrating")
+        self.assertNotIn("pr_url", after_round1, "an unconfirmed-OPEN view must never bind a permanent pr_url")
+        self.assertNotIn("ci_status", after_round1)
+        self.assertEqual(self.merge_calls, [merge602])
+        unconfirmed = [
+            row for row in self.read_logs()
+            if row["type"] == "github_candidate_pr_identity_unconfirmed"
+            and row["task_id"] == "UNBOUND-VIEW-CANNOT-CONFIRM-OPEN"
+        ]
+        self.assertEqual(len(unconfirmed), 2, "both reconciliation passes this round must isolate the unconfirmed view")
+        review_logs = [row for row in self.read_logs() if row.get("github_pr") == 77
+                       and "review" in str(row["type"])]
+        self.assertEqual(review_logs, [], "an unconfirmed PR's reviews must never be fetched or acted on")
+
+        # Round 2: GitHub's view now genuinely confirms OPEN for the same
+        # #77 -- the FIRST reconciliation pass finally binds it (pr_url
+        # written) and `poll_pr_reviews` (running right after) reads its
+        # still-queued CHANGES_REQUESTED review for the first time ever and
+        # reopens the task -- which takes it out of {review, integrating}
+        # before the SECOND reconciliation pass runs, so #77 is read only
+        # once more this round, not twice.
+        self.queue_list("claude/t1", [open_list_row])
+        confirmed_open = self.observation(url=pr77, branch="claude/t1", head=self.SHA1, ci="success")
+        self.queue_view(77, confirmed_open)
+        self.queue_view(602, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round2 = self.read_task("UNBOUND-VIEW-CANNOT-CONFIRM-OPEN")
+        self.assertEqual(after_round2["status"], "in_progress", "the long-queued CHANGES_REQUESTED must finally reopen it")
+        self.assertNotIn("pr_url", after_round2, "reopening discards the invalidated candidate's evidence")
+        self.assertNotIn("candidate_sha", after_round2)
+        self.assertEqual(self.merge_calls, [merge602], "a task reopened by review must never merge")
+        self.assertNotIn(merge77, self.merge_calls)
+
+    def test_unbound_candidate_whose_view_shows_a_historical_merged_pr_is_not_treated_as_completion_evidence(
+        self,
+    ) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 15): an unbound candidate's
+        `pr list --state open` row can look entirely legitimate (OPEN,
+        matching branch/head/url), while the immediately following `pr
+        view` of that exact same, just-cached number reports a *different*,
+        contradictory reality: a historical PR that happens to share this
+        branch/sha, already MERGED, with a well-formed (but entirely
+        speculative, from this candidate's perspective) `mergeCommit.oid`.
+        Because that oid is well-formed hex, it previously passed the
+        existing oid-format guard and was recorded straight through as
+        this candidate's own completion evidence (`done` + `merge_sha`) --
+        even though this PR's identity was never actually confirmed as
+        belonging to this candidate (the list and view contradict each
+        other about its very state). It must instead be isolated like any
+        other unverifiable read, with the cache evicted so a later round's
+        fresh search can resolve the real PR."""
+        pr77 = f"https://github.com/{self.REPO}/pull/77"
+        pr602 = f"https://github.com/{self.REPO}/pull/602"
+        FAKE_MERGE_OID = "8" * 40
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("UNBOUND-STALE-MERGED-VIEW-NOT-TRUSTED"),
+            "candidate_sha": self.SHA1, "candidate_branch": "claude/t1", "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY-CONTROL-4"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy-4",
+            "pr_url": pr602, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        open_list_row = {
+            "number": 77, "title": "t", "url": pr77, "headRefName": "claude/t1",
+            "headRefOid": self.SHA1, "state": "OPEN",
+        }
+        stale_merged_view = {
+            "url": pr77, "state": "MERGED", "isDraft": False,
+            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": {"oid": FAKE_MERGE_OID}, "statusCheckRollup": [],
+        }
+        healthy = self.observation(url=pr602, branch="codex/unrelated-healthy-4", head=self.SHA2, ci="success")
+        merge602 = ["pr", "merge", "602", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: both reconciliation passes re-search (cache evicted after
+        # the first unverifiable read) and see the same OPEN list row, but
+        # the view of #77 reports it as already (speculatively) MERGED.
+        self.queue_list("claude/t1", [open_list_row], [open_list_row])
+        self.queue_view(77, stale_merged_view, stale_merged_view)
+        self.queue_view(602, healthy, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round1 = self.read_task("UNBOUND-STALE-MERGED-VIEW-NOT-TRUSTED")
+        self.assertEqual(after_round1["status"], "integrating", "must not be fabricated into `done`")
+        self.assertNotIn("merge_sha", after_round1)
+        self.assertNotIn("pr_url", after_round1)
+        self.assertNotIn("ci_status", after_round1)
+        self.assertEqual(self.merge_calls, [merge602])
+
+        # Round 2: the real PR is genuinely OPEN on this branch/sha under a
+        # different number -- nothing from round 1's untrusted MERGED read
+        # (not even its number) carries forward.
+        pr1 = f"https://github.com/{self.REPO}/pull/1"
+        resolved_row = {
+            "number": 1, "title": "t", "url": pr1, "headRefName": "claude/t1",
+            "headRefOid": self.SHA1, "state": "OPEN",
+        }
+        resolved = self.observation(url=pr1, branch="claude/t1", head=self.SHA1, ci="success")
+        merge1 = ["pr", "merge", "1", "--repo", self.REPO, "--auto", "--squash"]
+        self.queue_list("claude/t1", [resolved_row])
+        self.queue_view(1, resolved, resolved, resolved)
+        self.queue_view(602, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round2 = self.read_task("UNBOUND-STALE-MERGED-VIEW-NOT-TRUSTED")
+        self.assertEqual((after_round2["ci_sha"], after_round2["ci_status"]), (self.SHA1, "success"))
+        self.assertEqual(after_round2["pr_url"], pr1)
+        self.assertEqual(self.merge_calls, [merge602, merge1], "the real PR, once verified, merges normally")
+
+    def test_bound_candidate_draft_checkpoint_only_ci_is_not_recorded_as_success_or_merged(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 15), through the real board
+        transaction: a bound PR is no longer draft (`isDraft: False`), but
+        the only check that has reported so far is the draft-checkpoint
+        shortcut (skills/candidate-lifecycle.md step 1; `.github/workflows/
+        ci-integ.yml`'s aggregate job short-circuits for a draft PR) --
+        full CI has not actually run on this head yet. Recording this as
+        `ci_status: success` and requesting an auto-merge on it would claim
+        CI evidence the candidate was never actually tested against. An
+        unrelated, genuinely green control candidate still merges in the
+        same round. Once the real aggregate `ci-integ` check actually
+        appears, success is recorded and a merge is requested exactly
+        once."""
+        pr1 = f"https://github.com/{self.REPO}/pull/1"
+        pr602 = f"https://github.com/{self.REPO}/pull/602"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("DRAFT-CHECKPOINT-ONLY-CI"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/draft-checkpoint-only",
+            "pr_url": pr1, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-HEALTHY-CONTROL-5"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-healthy-5",
+            "pr_url": pr602, "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        checkpoint_only = {
+            "url": pr1, "state": "OPEN", "isDraft": False,
+            "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
+                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
+            }],
+        }
+        healthy = self.observation(url=pr602, branch="codex/unrelated-healthy-5", head=self.SHA2, ci="success")
+        merge602 = ["pr", "merge", "602", "--repo", self.REPO, "--auto", "--squash"]
+        merge1 = ["pr", "merge", "1", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Round 1: the draft-checkpoint check is the only evidence so far.
+        self.queue_view(1, checkpoint_only, checkpoint_only)
+        self.queue_view(602, healthy, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round1 = self.read_task("DRAFT-CHECKPOINT-ONLY-CI")
+        self.assertEqual(after_round1["ci_status"], "running", "a draft-checkpoint-only rollup must not resolve to success")
+        self.assertEqual(self.merge_calls, [merge602])
+        self.assertNotIn(merge1, self.merge_calls)
+
+        # Round 2: the real `ci-integ` aggregate check has now reported --
+        # only then is success recorded and a merge requested, exactly once.
+        full_ci = {
+            "url": pr1, "state": "OPEN", "isDraft": False,
+            "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "name": "ci-integ", "workflowName": "CI (integration trunk)",
+                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
+            }],
+        }
+        self.queue_view(1, full_ci, full_ci, full_ci)
+        self.queue_view(602, healthy, healthy)
+        self.assertTrue(self.sync())
+        after_round2 = self.read_task("DRAFT-CHECKPOINT-ONLY-CI")
+        self.assertEqual(after_round2["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge602, merge1])
+
+    def test_real_outbound_sync_does_not_bypass_the_unbound_pr_identity_gate(self) -> None:
+        """DEV-FIX-1992273A4B060926 F4: every other test in this class
+        mocks `upsert_review_pr` out entirely (`setUp`'s `return_value=False`
+        patch) -- it is a separate concern (outbound PR creation/ready,
+        already covered by `BoundCandidatePRReadinessTests`), and leaving
+        it mocked keeps those tests' call-count math tractable. This test
+        restores the REAL `upsert_review_pr` on top of that mock for one
+        full `sync_github_bus` round, to prove F1's new unbound-identity
+        gate holds up when the genuine outbound sync step runs first in
+        the same round, not only when a test harness routes around it.
+        `branch_has_diff` is mocked (not git) so the real outbound sync's
+        own no-commits-yet path is deterministic. An unbound, genuinely
+        healthy candidate (resolved the same way `NO-PR-URL-BRANCH-LOOKUP`
+        is in the very first test of this class) still merges in the same
+        round, proving the restored outbound step does not interfere with
+        a clean candidate either."""
+        self.enterContext(
+            mock.patch.object(github_bus, "upsert_review_pr", side_effect=self._REAL_UPSERT_REVIEW_PR)
+        )
+        self.enterContext(mock.patch.object(github_bus, "branch_has_diff", return_value=False))
+
+        pr77 = f"https://github.com/{self.REPO}/pull/77"
+        pr2 = f"https://github.com/{self.REPO}/pull/2"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("REAL-OUTBOUND-UNBOUND-VIEW-UNCONFIRMED"),
+            "candidate_sha": self.SHA1, "candidate_branch": "claude/t1", "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("REAL-OUTBOUND-HEALTHY-CONTROL"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/healthy", "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        open_list_row = {
+            "number": 77, "title": "t", "url": pr77, "headRefName": "claude/t1",
+            "headRefOid": self.SHA1, "state": "OPEN",
+        }
+        null_state_view = {
+            "url": pr77, "state": None, "isDraft": False,
+            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
+        }
+        resolved_row = {
+            "number": 2, "title": "t", "url": pr2, "headRefName": "codex/healthy",
+            "headRefOid": self.SHA2, "state": "OPEN",
+        }
+        healthy = self.observation(url=pr2, branch="codex/healthy", head=self.SHA2, ci="success")
+        merge2 = ["pr", "merge", "2", "--repo", self.REPO, "--auto", "--squash"]
+
+        # The real `upsert_review_pr` runs first for both tasks; with
+        # `branch_has_diff` mocked False it takes the no-commits-yet path
+        # for each (no `gh` call of its own), then resets the board cache
+        # to an unbound placeholder -- exactly the state reconciliation's
+        # own branch search must already cope with on a cold cache.
+        self.queue_list("claude/t1", [open_list_row], [open_list_row])
+        self.queue_view(77, null_state_view, null_state_view)
+        self.queue_list("codex/healthy", [resolved_row])
+        self.queue_view(2, healthy, healthy, healthy)
+        self.assertTrue(self.sync())
+
+        after_round1 = self.read_task("REAL-OUTBOUND-UNBOUND-VIEW-UNCONFIRMED")
+        self.assertEqual(after_round1["status"], "integrating")
+        self.assertNotIn("pr_url", after_round1, "an unconfirmed-OPEN view must never bind a permanent pr_url")
+        self.assertNotIn("ci_status", after_round1)
+        self.assertEqual(self.merge_calls, [merge2])
+        unconfirmed = [
+            row for row in self.read_logs()
+            if row["type"] == "github_candidate_pr_identity_unconfirmed"
+            and row["task_id"] == "REAL-OUTBOUND-UNBOUND-VIEW-UNCONFIRMED"
+        ]
+        self.assertEqual(len(unconfirmed), 2)
+        self.assertEqual(
+            (self.read_task("REAL-OUTBOUND-HEALTHY-CONTROL")["ci_sha"],
+             self.read_task("REAL-OUTBOUND-HEALTHY-CONTROL")["ci_status"]),
+            (self.SHA2, "success"),
+        )
 
     def test_a_pr_resolved_only_in_the_second_reconciliation_pass_is_not_merged_before_its_reviews_are_checked(
         self,
@@ -5320,6 +5685,40 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
             "startedAt": "2026-12-04T15:42:41Z",
         })
         self.assertEqual(github_bus.candidate_ci_status(mixed), ("failure", failing_url))
+
+    def test_draft_checkpoint_only_check_is_not_candidate_ci_evidence(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 15): while a PR is still
+        draft, `ci-integ`'s aggregate check short-circuits to a cheap
+        owner-checkpoint pass and reports under the literal name
+        `ci-integ (draft checkpoint)` (skills/candidate-lifecycle.md step
+        1, .github/workflows/ci-integ.yml's aggregate job) -- not candidate
+        CI, even though the workflow run it belongs to genuinely completes
+        COMPLETED/SUCCESS. The run's own status/conclusion cannot tell this
+        shortcut apart from a real full `ci-integ` run; only this check's
+        name can."""
+        observation = {
+            "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(1, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+            ],
+            "workflowRuns": [self.run_record(1)],
+        }
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_full_ci_integ_check_once_present_supersedes_the_draft_checkpoint(self):
+        """Once the draft PR is readied and full CI actually runs, the real
+        aggregate check reports plainly as `ci-integ`; its presence (not
+        merely a completed workflow run) is what the fix above requires
+        before trusting success."""
+        observation = {
+            "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(1, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+                self.check(2, "ci-integ", workflowName="CI (integration trunk)"),
+            ],
+            "workflowRuns": [self.run_record(1), self.run_record(2)],
+        }
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
 
 if __name__ == "__main__":
     unittest.main()

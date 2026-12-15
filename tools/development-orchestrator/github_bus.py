@@ -1265,6 +1265,16 @@ FAILED_WORKFLOW_CONCLUSIONS = frozenset({"FAILURE", "CANCELLED", "TIMED_OUT", "A
 # treated as proof of success; it isolates to "running"/pending until GitHub
 # reports one of these or an explicit failure (DEV-FIX-1992273A4B060926).
 SUCCESSFUL_WORKFLOW_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+# skills/candidate-lifecycle.md step 1: a draft PR's `ci-integ` aggregate
+# check short-circuits to a cheap owner-checkpoint pass and is reported
+# under this literal name -- it is not candidate CI, even though the
+# workflow run it belongs to genuinely completes with conclusion SUCCESS
+# (the run's own status/conclusion cannot distinguish a real full run from
+# this shortcut; only this check's name can). The real aggregate check,
+# once full CI actually runs, reports plainly as `ci-integ`
+# (DEV-FIX-1992273A4B060926 F1).
+DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
+FULL_CI_CHECK_NAME = "ci-integ"
 
 
 def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
@@ -1297,6 +1307,15 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     checks = observation.get("statusCheckRollup") or []
     if not isinstance(checks, list) or not checks:
         return "queued", ""
+    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
+    if DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names:
+        # Only the draft-checkpoint shortcut has reported so far -- full CI
+        # has not actually run on this head yet. Falling through to the
+        # ordinary per-check/per-run evaluation below would otherwise see
+        # this one check (and the workflow run it belongs to) as a
+        # genuinely COMPLETED/SUCCESS result and resolve "success" from a
+        # candidate that was never actually tested (DEV-FIX-1992273A4B060926 F1).
+        return "running", ""
     if any(
         not isinstance(check, dict)
         or not isinstance(check.get("status") or "", str)
@@ -1741,6 +1760,41 @@ def reconcile_candidate_lifecycle(
             continue
         # The head matches the handoff again: the drift marker, if any, is stale.
         task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
+        if (not str(task.get("pr_url") or "").strip()
+                and str(observation.get("state") or "").upper() != "OPEN"):
+            # This candidate has no formal `pr_url` binding yet -- `number`
+            # just came from `candidate_pr_for_task`'s branch search or an
+            # as-yet-unconfirmed cache entry, written speculatively before
+            # this observation could confirm it. The branch and head above
+            # already match, but `pr list --state open` (and a warm cache)
+            # only ever claims the PR *should* be OPEN -- trusting the rest
+            # of this `pr view` without first confirming that claim (a
+            # null/missing state, or a historical MERGED/CLOSED PR that
+            # happens to share this branch/sha) previously let a single bad
+            # or stale read permanently bind this candidate to the wrong
+            # PR: writing its `pr_url` through the native transaction
+            # below, then polling and acting on *that* PR's reviews (even
+            # reopening the task on a review attached to an unconfirmed
+            # PR), or recording a speculative/stale MERGED oid as this
+            # candidate's own completion evidence. Isolate it like any
+            # other unverifiable read instead of adopting it
+            # (DEV-FIX-1992273A4B060926 F1).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_pr_identity_unconfirmed",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} is not confirmed open for this unbound "
+                        "candidate; not trusting this read."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
         ci_status, ci_run_url = candidate_ci_status(observation)
         merge = observation.get("mergeCommit") or {}
         merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
