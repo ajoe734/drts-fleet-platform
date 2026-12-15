@@ -882,8 +882,8 @@ export class VoicePbxAdmissionService {
    * `fk_phase1_call_sessions_voice_session`). The first committed caller
    * assertion wins, including "unknown". Neither a retry nor a competing
    * insert may replace it or backfill a previously hidden number.
-   */
-  /** Returns `true` only when THIS call actually inserted the row (via
+   *
+   * Returns `true` only when THIS call actually inserted the row (via
    * `RETURNING call_id`) -- `false` when `ON CONFLICT DO NOTHING` found one
    * already there. Callers that might later need to undo this exact
    * insert (a losing `voice.session` race, see `createSessionAndAttachLedger`)

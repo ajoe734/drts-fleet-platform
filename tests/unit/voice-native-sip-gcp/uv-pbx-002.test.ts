@@ -655,33 +655,49 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         createProposal: vi.fn().mockResolvedValue({ proposalRef: "proposal" }),
       },
     });
-    const result = await port.prepareBooking(
-      {
-        pickup_location_ref: "pickup",
-        dropoff_location_ref: "dropoff",
-        timing: { mode: "on_demand" },
-        passenger_count: 1,
-      },
-      {
-        trusted: buildTrustedExecutionContext({
-          voiceSessionId: session.voice_session_id,
-          resourceScopeId: session.resource_scope_id,
-          leaseEpoch: session.lease_epoch,
-          routeProfileVersion: session.route_profile_version,
-          providerCallId: session.provider_call_id,
-          sessionVersion: 1,
-        }),
-        conversationMode: "active",
-        grant: null,
-        activeTaskRef: null,
-      },
-    );
+    const prepare = (session: FakeSessionRow) =>
+      port.prepareBooking(
+        {
+          pickup_location_ref: "pickup",
+          dropoff_location_ref: "dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        {
+          trusted: buildTrustedExecutionContext({
+            voiceSessionId: session.voice_session_id,
+            resourceScopeId: session.resource_scope_id,
+            leaseEpoch: session.lease_epoch,
+            routeProfileVersion: session.route_profile_version,
+            providerCallId: session.provider_call_id,
+            sessionVersion: 1,
+          }),
+          conversationMode: "active",
+          grant: null,
+          activeTaskRef: null,
+        },
+      );
+    const result = await prepare(session);
     expect(result.error_code).toBeUndefined();
     expect(result.outcome).toBe("ok");
     expect(
       qualify.mock.calls[0]![1].requirements.passengerContact.phone === caller,
     ).toBe(true);
     expect(JSON.stringify(result).includes(caller)).toBe(false);
+
+    const hidden = inboundStasisStart(
+      "chan-hidden",
+      LINE_BINDING.dnis,
+      "anonymous",
+    );
+    hidden.channel.caller = { number: caller };
+    await controller.handleEvent(hidden);
+    expect(ari.calls).toContain("answer:chan-hidden");
+    const withoutPhone = await prepare(
+      repository.db.sessions.get("carrier-trunk:chan-hidden")!,
+    );
+    expect(withoutPhone.error_code).toBe("IDENTITY_REQUIRED");
+    expect(qualify).toHaveBeenCalledOnce();
   });
 
   it("keeps the first caller assertion, including unknown, across replicas and changed retries", async () => {
@@ -894,6 +910,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         providerAccountId: "carrier-trunk",
         dnis: "0000000000",
         providerCallId: "chan-1",
+        assertedCallerPhone: "+12025550123",
       }),
     ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
   });
@@ -916,6 +933,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         providerAccountId: "carrier-trunk",
         dnis: "0288001000",
         providerCallId: "chan-1",
+        assertedCallerPhone: "+12025550123",
       }),
     ).rejects.toMatchObject({ code: "VOICE_SCOPE_DENIED" });
   });
@@ -938,6 +956,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         providerAccountId: "carrier-trunk",
         dnis: "0288001000",
         providerCallId: "chan-1",
+        assertedCallerPhone: "+12025550123",
       }),
     ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
   });

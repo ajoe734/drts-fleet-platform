@@ -665,7 +665,11 @@ export class StasisCallController extends EventEmitter {
       });
     } catch {
       // An upstream error may echo the request body into a public event.
-      await this.rejectAdmissionAttempt(channelId, call, "PBX admission failed");
+      await this.rejectAdmissionAttempt(
+        channelId,
+        call,
+        "PBX admission failed",
+      );
       return;
     }
 
