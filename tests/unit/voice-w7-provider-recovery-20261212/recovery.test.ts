@@ -4559,3 +4559,214 @@ it("VA-R06 M never treats a receipt carried forward from an existing snapshot as
   expect(next.sent).toHaveLength(1);
   expect(f.store.writes).toHaveLength(1);
 });
+
+const interruptedTools = [
+  "prepare_booking",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "prepare_refund",
+  "prepare_customer_case",
+  "prepare_callback",
+] as const;
+
+async function interruptedPreparation(
+  name: (typeof interruptedTools)[number],
+  pause: "response" | "request" | "none" = "response",
+  generation = 1,
+) {
+  const f = await setup();
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  let wire = f.wires[0]!;
+  wire.ready();
+  wire.start("initial");
+  wire.propose("initial", "first", "prepare_booking", {
+    ...booking(""),
+    task_ref: undefined,
+  });
+  await tick();
+  expect(wire.outputs()).toEqual([["first", "ok"]]);
+  if (generation === 2) wire = await replaceWire(f);
+  let args: object = { booking_ref: "order", reason: "duplicate" };
+  if (name === "prepare_booking")
+    args = {
+      ...booking(""),
+      task_ref: undefined,
+      dropoff_location_ref: "dropoff2",
+    };
+  if (name === "prepare_booking_change")
+    args = { ...changes, task_ref: undefined };
+  if (name === "prepare_customer_case")
+    args = { ...customerCase, task_ref: undefined, mode: "create" };
+  if (name === "prepare_callback") {
+    vi.stubEnv(
+      "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+      randomBytes(32).toString("base64"),
+    );
+    vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const contact_ref = await verifyCallbackContact((call) =>
+      d.invoke(call, generation, "verify"),
+    );
+    args = {
+      contact_ref,
+      callback_window: "tomorrow",
+      pending_goal: "support",
+    };
+  }
+  const gate = deferred();
+  f.store.execute = async (req) => {
+    const second = req.trustedContext.providerCallId === "second";
+    if (second && pause === "request") await gate.ready;
+    const result = await d.throughGateway(req);
+    if (second && pause === "response") await gate.ready;
+    return result;
+  };
+  wire.propose(generation === 1 ? "initial" : "resumed", "second", name, args);
+  await tick();
+  expect(d.rows.size).toBe(pause === "request" ? 1 : 2);
+  expect(f.store.writes).toHaveLength(pause === "none" ? 2 : 1);
+  const original = [...d.proposals.values()][1]!;
+  const resume = async () => {
+    wire.close();
+    await tick(generation === 1 ? 250 : 500);
+    const next = f.wires[generation]!;
+    next.ready();
+    await tick();
+    return next;
+  };
+  return { f, d, wire, original, gate, resume, args };
+}
+
+it.each(
+  interruptedTools.flatMap((name) =>
+    ["response", "none"].map((pause) => [name, pause] as const),
+  ),
+)(
+  "VA-R06 O restores the same %s with a pause at %s before allowing another prepare",
+  async (name, pause) => {
+    const { f, d, wire, original, gate, resume } = await interruptedPreparation(
+      name,
+      pause as "response" | "none",
+    );
+    const next = await resume();
+    expect(f.route.isConnected()).toBe(true);
+    expect(restoredProjection(next).tasks.map((t) => t.operation_ref)).toEqual([
+      ...d.rows.keys(),
+    ]);
+    expect(f.store.writes[1]?.content.tasks?.[1]).toMatchObject({
+      operationRef: original.operationRef,
+      taskRef: original.taskRef,
+      activeProposalRef: original.proposalRef,
+    });
+    expect(next.sent.join("")).not.toContain(original.proposalRef);
+    const call = restoredPreparation(next, 1);
+    expect(call.name).toBe(name);
+    expect(call.args).toMatchObject({ task_ref: original.taskRef });
+    expect(
+      f.calls.filter((c) => c.toolCall.name.startsWith("prepare_")),
+    ).toHaveLength(2);
+    next.start("retry");
+    next.propose("retry", "old", "present_confirmation", {
+      proposal_ref: original.proposalRef,
+    });
+    next.propose("retry", "renew", call.name, call.args);
+    await tick();
+    gate.release();
+    await tick();
+    expect(wire.outputs().length).toBe(pause === "none" ? 2 : 1);
+    expect(next.outputs()).toEqual([
+      ["old", "rejected"],
+      ["renew", "ok"],
+    ]);
+    expect(d.rows.size).toBe(2);
+    expect(d.proposals.size).toBe(3);
+    expect(original.status).toBe("invalidated");
+    expect([...d.proposals.values()][2]).toMatchObject({
+      taskRef: original.taskRef,
+      operationRef: original.operationRef,
+      intentId: original.intentId,
+      proposalVersion: 2,
+    });
+    expect(f.store.writes).toHaveLength(3);
+    expect(d.executeRefund).not.toHaveBeenCalled();
+    expect(d.submitReview).not.toHaveBeenCalled();
+  },
+);
+
+it("VA-R06 O reconciles an interrupted second-generation event on the third wire", async () => {
+  const { f, original, gate, resume } = await interruptedPreparation(
+    "prepare_booking_change",
+    "response",
+    2,
+  );
+  const next = await resume();
+  expect(restoredPreparation(next, 1).args).toMatchObject({
+    task_ref: original.taskRef,
+  });
+  expect(f.store.writes).toHaveLength(2);
+  gate.release();
+  await tick();
+  expect(next.outputs()).toEqual([]);
+});
+
+it.each([
+  "not written",
+  "missing proposal",
+  "missing intent",
+  "wrong session",
+  "wrong intent",
+  "wrong task",
+  "wrong effect",
+  "wrong target",
+  "revoked",
+  "lease",
+  "snapshot write",
+  "lost authority",
+  "wrong correlation",
+])(
+  "VA-R06 O withholds resumption for an unacknowledged preparation with %s",
+  async (reason) => {
+    const { f, d, original, gate, resume } = await interruptedPreparation(
+      "prepare_booking_change",
+      reason === "not written" ? "request" : "response",
+    );
+    if (reason === "missing proposal") d.proposals.delete(original.proposalRef);
+    if (reason === "missing intent") d.rows.delete(original.operationRef);
+    if (reason === "wrong session") original.voiceSessionId = "foreign";
+    if (reason === "wrong intent") original.intentId = "foreign";
+    if (reason === "wrong task") original.taskRef = "other";
+    if (reason === "wrong effect") original.effect = "cancel_booking";
+    if (reason === "wrong target") original.payload.bookingRef = "other";
+    if (reason === "revoked") d.state.authorizedOrders = [];
+    if (reason === "lease") d.state.session.leaseEpoch++;
+    if (reason === "snapshot write")
+      vi.spyOn(f.api, "persistDialogueSnapshot").mockRejectedValue(
+        new Error("no storage"),
+      );
+    if (reason === "lost authority" || reason === "wrong correlation") {
+      f.store.execute = async (req) => {
+        const result = await d.throughGateway(req);
+        if (
+          req.toolCall.name === "get_operation_status" &&
+          req.toolCall.args.operation_ref === original.operationRef
+        ) {
+          if (reason === "lost authority") f.access.abort();
+          else result.correlation_ref = "wrong";
+        }
+        return result;
+      };
+    }
+    const next = await resume();
+    gate.release();
+    await tick(20000);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent.join("")).not.toContain("dialogue_restored");
+    expect(next.outputs()).toEqual([]);
+    expect(f.store.writes).toHaveLength(1);
+    expect(d.intents.length).toBeLessThanOrEqual(2);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
