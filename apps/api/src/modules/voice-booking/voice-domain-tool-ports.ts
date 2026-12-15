@@ -1697,19 +1697,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         return conflict();
       if (!existing && (await repo.findProposalByRef?.(proposalRef)))
         return conflict();
-      if (
-        !existing ||
-        tool !== "prepare_callback" ||
-        (!details.payload.replaceHandoffRef &&
-          !details.payload.waitingHandoffRef)
-      )
+      const waitingCallback =
+        tool === "prepare_callback" &&
+        (details.payload.replaceHandoffRef ||
+          details.payload.waitingHandoffRef);
+      // A saved booking can be edited before the first disconnect too.
+      // Version it under the same lock so only one proposal can be presented.
+      if (!existing || (tool !== "prepare_booking" && !waitingCallback))
         return save(newOperation, undefined, existing ?? undefined);
-      // Even on the original wire, editing a waiting callback must
-      // invalidate the prior proposal and confirmation under the lock.
     }
-    const restored =
-      generation > 1 ? await this.readSessionTasks(context) : undefined;
-    if (generation > 1 && !restored) return conflict();
+    const needsSnapshot = generation > 1 || tool === "prepare_booking";
+    const restored = needsSnapshot
+      ? await this.readSessionTasks(context)
+      : undefined;
+    if (needsSnapshot && !restored) return conflict();
     const session = restored?.session ?? (await repo.findSessionById(sid));
     if (!session || session.sessionVersion !== trusted.sessionVersion)
       return conflict();
@@ -4611,6 +4612,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return;
     const repo = this.booking!.repository;
     if (interruptedRef) {
+      if (
+        !receipt &&
+        (await repo.findActiveSessionConfirmation(intent.voiceSessionId))
+          ?.state === "accepted"
+      )
+        return;
       const bindings = (
         await repo.listSessionIntents(intent.voiceSessionId)
       ).filter(

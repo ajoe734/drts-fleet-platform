@@ -272,8 +272,18 @@ class NativeTasks {
     task: Task,
     executionRef: string,
     result: VoiceToolExecutionResult,
+    interrupted?: ReturnType<typeof preparationLookup>,
   ) {
     const receipt = checkOperation(task, executionRef, result);
+    if (interrupted) {
+      requireValid(
+        interrupted.taskRef === task.taskRef &&
+          interrupted.kind === task.kind &&
+          task.activeProposalRef === interrupted.proposalRef &&
+          result.data.reconciled_proposal_ref === interrupted.proposalRef &&
+          (!receipt.draft || result.data.revalidation != null),
+      );
+    }
     const previous = this.known.get(task.taskRef);
     if (previous && previous !== task)
       checkOperation(previous, executionRef, result);
@@ -318,13 +328,17 @@ class NativeTasks {
     this.restoredDrafts.delete(task);
     if (revalidation) {
       const goal = preparationTarget(revalidation);
+      // Only an exact, reconciled booking edit may supersede the
+      // previous route. A normal status read never grants this exception.
       const known = this.targets.get(task.taskRef);
+      const editingTrip = interrupted && task.kind === "booking";
       requireValid(
         preparations[revalidation.name]?.kind === task.kind &&
           "task_ref" in revalidation.args &&
           revalidation.args.task_ref === task.taskRef &&
           goal &&
-          (!known || goal === known),
+          (!interrupted || goal === interrupted.target) &&
+          (editingTrip || !known || goal === known),
       );
       this.targets.set(task.taskRef, goal);
       // A later prepare replaces this task object. Its new proposal
@@ -1219,15 +1233,12 @@ export class NativeProviderRecovery {
       );
       check();
       const { status, resource_ref, draft, revalidation } =
-        this.tasks.reconcile(task, trustedContext.executionRef, result);
-      if (task === repair && pending) {
-        requireValid(
-          result.data.reconciled_proposal_ref === pending.proposalRef &&
-            (!draft ||
-              (revalidation &&
-                preparationTarget(revalidation) === pending.target)),
+        this.tasks.reconcile(
+          task,
+          trustedContext.executionRef,
+          result,
+          task === repair ? pending : undefined,
         );
-      }
       projection.push({
         ...details,
         ...(revalidation ? { revalidation } : {}),
