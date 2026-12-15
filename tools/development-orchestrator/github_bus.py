@@ -1345,16 +1345,6 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         # one candidate's malformed field as a global outage and backed off
         # every other candidate this cycle (DEV-FIX-1992273A4B060926 F1).
         return "running", ""
-    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
-    # Only the draft-checkpoint shortcut may have reported for the ci-integ
-    # workflow so far -- full CI may not have actually run on this head yet.
-    # Do not act on this signal until the failure/pending evaluation below
-    # has run: short-circuiting here on the raw, pre-supersession name set
-    # would also swallow a genuine failure reported by a *different*,
-    # unrelated workflow (e.g. CI/lint) alongside an unrelated draft
-    # checkpoint, masking it as "running" forever instead of surfacing it
-    # (DEV-FIX-1992273A4B060926 F1).
-    draft_only = DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names
     details_url = ""
     failures: dict[int | None, str] = {}
     pending = False
@@ -1362,18 +1352,56 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
         return "running", ""
+    # Recompute the draft-vs-full-CI name set from what actually survived
+    # supersession, not the raw pre-supersession rollup: a genuine failing
+    # run can itself be evicted by a newer, unrelated run sharing its exact
+    # (workflow_id, event, head_branch, pr_numbers) context -- e.g. a
+    # still-queued rerun with no check rows yet -- leaving only an
+    # unrelated draft-checkpoint check behind. Checking the raw rollup's
+    # names here still saw the now-evicted genuine check and concluded
+    # draft_only=False, letting the surviving draft-only evidence resolve
+    # to "success" even though no genuine ci-integ check actually passed
+    # (DEV-FIX-1992273A4B060926 F1).
+    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
+    # Only the draft-checkpoint shortcut may have reported for the ci-integ
+    # workflow so far -- full CI may not have actually run on this head yet.
+    # Do not act on this signal until the failure/pending evaluation below
+    # has run: short-circuiting here before that evaluation would also
+    # swallow a genuine failure reported by a *different*, unrelated
+    # workflow (e.g. CI/lint) alongside an unrelated draft checkpoint,
+    # masking it as "running" forever instead of surfacing it
+    # (DEV-FIX-1992273A4B060926 F1).
+    draft_only = DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names
+    # A draft-checkpoint run's own check/run-level outcome is never
+    # candidate evidence -- not a pass, not a failure, and not an evidence
+    # URL. It is kept in its own supersession context above precisely so a
+    # later draft run cannot discard an earlier genuine run's checks; but
+    # once a stale draft context and a genuine context are both retained
+    # side by side, folding the draft's own terminal conclusion (e.g. an
+    # old CANCELLED) into `failures` let that stale draft veto a newer,
+    # genuine SUCCESS on the same candidate, and letting its URL win
+    # `details_url or check_url` on pure rollup-ordering made the reported
+    # ci_run_url flip between the draft and the genuine job across
+    # otherwise-identical observations of the same head
+    # (DEV-FIX-1992273A4B060926 F1).
+    draft_run_ids = {
+        action_run_id(check) for check in checks
+        if isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+    } - {None}
     runs_by_id = {
         run["id"]: run
         for run in workflow_runs
         if isinstance(run, dict) and isinstance(run.get("id"), int)
     }
     for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
+        run_id = action_run_id(check)
+        if run_id in draft_run_ids:
+            continue
         conclusion = str(check.get("conclusion") or "").upper()
         status = str(check.get("status") or "").upper()
         check_url = str(check.get("detailsUrl") or "")
         details_url = details_url or check_url
         if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
-            run_id = action_run_id(check)
             # Before GitHub publishes a replacement run or final workflow
             # conclusion, a completed CANCELLED job within an exact matched
             # workflow still queued/in progress is incomplete CI.
@@ -1384,6 +1412,8 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
             pending = True
     for run in workflow_runs:
+        if run.get("id") in draft_run_ids:
+            continue
         conclusion = str(run.get("conclusion") or "").upper()
         if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
             url = str(run.get("html_url") or "")
@@ -1426,6 +1456,18 @@ def candidate_ci_recovery_observation_succeeded(
         checks, workflow_runs = latest_workflow_checks(observation, required_run_id=failed_run_id)
     except (ValueError, TypeError):
         return False, ""
+    if not workflow_runs:
+        return False, ""
+    # A draft-checkpoint run is never candidate evidence, for recovery any
+    # more than for `candidate_ci_status` -- it must not stand in for the
+    # genuine full-CI job this recovery is verifying, nor block recovery
+    # by itself being incomplete/non-success (DEV-FIX-1992273A4B060926 F1).
+    draft_run_ids = {
+        action_run_id(check) for check in checks
+        if isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+    } - {None}
+    checks = [check for check in checks if action_run_id(check) not in draft_run_ids]
+    workflow_runs = [run for run in workflow_runs if run.get("id") not in draft_run_ids]
     if not workflow_runs:
         return False, ""
     failed_context = None

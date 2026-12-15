@@ -5812,6 +5812,113 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         }
         self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", failing_url))
 
+    def test_draft_only_evidence_after_a_genuine_failure_is_evicted_by_a_newer_unchecked_run_stays_running(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 17): a genuine `ci-integ`
+        FAILURE (run 1) and an unrelated `ci-integ (draft checkpoint)`
+        SUCCESS (run 2) are both present. A third, newer run (run 3) shares
+        run 1's own non-draft (workflow_id, event, head_branch, pr_numbers)
+        context but has not reported any check row yet -- it legitimately
+        supersedes run 1's now-stale FAILURE check in that context.
+        `candidate_ci_status` computed `draft_only` from the raw,
+        pre-supersession rollup (which still saw run 1's genuine FAILURE
+        check there) and concluded non-draft evidence existed, so the sole
+        evidence that actually *survived* supersession -- run 2's draft
+        checkpoint -- was allowed to resolve the candidate to a false
+        "success" even though no genuine ci-integ check ever actually
+        passed."""
+        for run3_conclusion in ("skipped", "neutral", "success"):
+            with self.subTest(run3_conclusion=run3_conclusion):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": [
+                        self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)"),
+                        self.check(2, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)"),
+                    ],
+                    "workflowRuns": [
+                        self.run_record(1, conclusion="failure"),
+                        self.run_record(2),
+                        self.run_record(3, status="completed", conclusion=run3_conclusion),
+                    ],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_stale_draft_checkpoint_does_not_veto_a_newer_genuine_success(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 17): the opposite failure
+        mode of the same bug. An old `ci-integ (draft checkpoint)` run was
+        CANCELLED (e.g. superseded by `ready_for_review` triggering full
+        CI, .github/workflows/ci-integ.yml); a newer, genuine `ci-integ`
+        run on the same head then actually SUCCEEDED. The draft run lives
+        in its own supersession context precisely so a *later* draft
+        cannot discard an *earlier* genuine result -- but that same
+        separation let the draft's own stale CANCELLED conclusion count as
+        a permanent candidate failure, with the newer genuine SUCCESS
+        powerless to overturn it. Neither rollup order should matter: the
+        draft must never veto a genuine result it didn't even supersede."""
+        genuine = self.check(2, "ci-integ", workflowName="CI (integration trunk)")
+        draft = self.check(1, "ci-integ (draft checkpoint)", conclusion="CANCELLED",
+                            workflowName="CI (integration trunk)")
+        for order in ((draft, genuine), (genuine, draft)):
+            with self.subTest(order=[c["name"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [
+                        self.run_record(1, conclusion="cancelled"),
+                        self.run_record(2),
+                    ],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("success", genuine["detailsUrl"]))
+
+    def test_candidate_ci_status_prefers_genuine_evidence_url_over_a_retained_draft_regardless_of_rollup_order(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 17): once a candidate carries
+        both a retained genuine `ci-integ` SUCCESS and a retained,
+        unrelated `ci-integ (draft checkpoint)` SUCCESS side by side (their
+        own separate supersession contexts, per the fixes above),
+        `details_url = details_url or check_url` picked whichever of the
+        two happened to appear first in `statusCheckRollup` -- an accident
+        of GitHub's own rollup ordering, not evidence. Two
+        otherwise-identical observations that only differ in rollup order
+        previously reported two different `ci_run_url` values for the same
+        candidate state, which made the board's reconciliation treat the
+        second, merely-reordered read as new evidence and write again."""
+        genuine = self.check(3, "ci-integ", workflowName="CI (integration trunk)")
+        draft = self.check(2, "ci-integ (draft checkpoint)", workflowName="CI (integration trunk)")
+        for order in ((genuine, draft), (draft, genuine)):
+            with self.subTest(order=[c["name"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(2), self.run_record(3)],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation), ("success", genuine["detailsUrl"]))
+
+    def test_candidate_ci_recovery_observation_succeeded_ignores_draft_checkpoint_evidence(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 17): recovery evidence must
+        stay consistent with `candidate_ci_status` -- a draft checkpoint
+        must not supply the recovery URL, and its own non-success
+        conclusion must not block recovery once the genuine rerun (sharing
+        the originally-failed run's own workflow context) has actually
+        succeeded."""
+        genuine_url = self.check(3, "ci-integ")["detailsUrl"]
+        observation = {
+            "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)"),
+                self.check(2, "ci-integ (draft checkpoint)", conclusion="CANCELLED",
+                           workflowName="CI (integration trunk)"),
+                self.check(3, "ci-integ", workflowName="CI (integration trunk)"),
+            ],
+            "workflowRuns": [
+                self.run_record(1, conclusion="failure"),
+                self.run_record(2, conclusion="cancelled"),
+                self.run_record(3),
+            ],
+        }
+        recovered, recovery_url = github_bus.candidate_ci_recovery_observation_succeeded(
+            observation, failed_run_id=1)
+        self.assertTrue(recovered)
+        self.assertEqual(recovery_url, genuine_url)
+
 if __name__ == "__main__":
     unittest.main()
 
