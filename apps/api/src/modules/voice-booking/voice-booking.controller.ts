@@ -91,6 +91,7 @@ import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-p
 import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
@@ -508,6 +509,8 @@ export class VoiceBookingController {
     private readonly voiceCallbackService?: VoiceCallbackService,
     @Optional()
     private readonly vehicleEligibilityService?: VehicleEligibilityService,
+    @Optional()
+    private readonly vehicleMatrix?: VehicleEligibilityRepository,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -2900,6 +2903,9 @@ export class VoiceBookingController {
               : {}),
             ...(this.vehicleEligibilityService
               ? { vehicleEligibility: this.vehicleEligibilityService }
+              : {}),
+            ...(this.vehicleMatrix
+              ? { vehicleMatrix: this.vehicleMatrix }
               : {}),
             handoffService: voiceHandoffService,
           },

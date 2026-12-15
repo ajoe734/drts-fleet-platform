@@ -22,6 +22,7 @@ import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-bo
 import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { VehicleEligibilityRepository } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
@@ -59,6 +60,8 @@ const migration = (name: string) =>
 // columns V0147 creates the table with).
 const MIGRATIONS = [
   "V0014__feature_flags.sql",
+  "V0025__vehicle_eligibility_matrix.sql",
+  "V0027__service_product_and_vehicle_eligibility_extensions.sql",
   "V0031__feature_flags_tenant_override_constraint_fix.sql",
   "V0086__voice_persistence_domain_schema.sql",
   "V0087__dispatch_resource_reservations.sql",
@@ -116,6 +119,7 @@ describe.skipIf(!connectionString)(
     } as unknown as DatabaseService;
 
     const repository = new VoiceBookingRepository(database);
+    const vehicleMatrix = new VehicleEligibilityRepository(database);
     const authorization = new VoiceBookingAuthorizationService(repository);
     const confirmation = new VoiceConfirmationService(
       repository,
@@ -154,6 +158,13 @@ describe.skipIf(!connectionString)(
       url.pathname = `/${databaseName}`;
       pool = new Pool({ connectionString: url.toString() });
       await applyBaseSchemasAndMigrations(pool);
+      // R03 sells reservations in addition to the realtime seed product.
+      const items = new VehicleEligibilityService({} as never).listMatrix();
+      for (const row of items) {
+        if (row.supportedProducts.includes("taxi_realtime"))
+          row.supportedProducts.push("taxi_reservation");
+      }
+      await vehicleMatrix.replaceAll(items);
     });
 
     afterAll(async () => {
@@ -187,17 +198,6 @@ describe.skipIf(!connectionString)(
         undefined,
         products,
       );
-      // The default capabilities cover realtime only. This fixture also
-      // sells reservations and exercises the R03 scheduled edit path.
-      const items = vehicleEligibility.listMatrix();
-      for (const row of items) {
-        if (row.supportedProducts.includes("taxi_realtime"))
-          row.supportedProducts.push("taxi_reservation");
-      }
-      vehicleEligibility.updateMatrix(
-        { items },
-        { actorId: "operator", actorType: "platform_admin", tenantId: null },
-      );
       const ports = new VoiceDomainToolPorts(
         new VoiceHandoffToolPorts(repository, {} as never),
         undefined,
@@ -222,6 +222,7 @@ describe.skipIf(!connectionString)(
         {
           ownedMobility: owned,
           vehicleEligibility,
+          vehicleMatrix,
         },
       );
       return { ports, products };

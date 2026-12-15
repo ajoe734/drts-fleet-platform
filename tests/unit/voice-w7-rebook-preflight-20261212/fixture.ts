@@ -410,6 +410,17 @@ export function fixture({ withMatrix = true } = {}) {
     cancelOwnedOrder: cancel,
     createVoiceOrder: create,
   };
+  const domain = {
+    ownedMobility,
+    ...(withMatrix
+      ? {
+          vehicleEligibility,
+          vehicleMatrix: {
+            loadAll: async () => vehicleEligibility.listMatrix(),
+          },
+        }
+      : {}),
+  };
   const ports = new VoiceDomainToolPorts(
     {} as never,
     undefined,
@@ -425,10 +436,7 @@ export function fixture({ withMatrix = true } = {}) {
     } as never,
     undefined,
     undefined,
-    {
-      ownedMobility,
-      ...(withMatrix ? { vehicleEligibility } : {}),
-    } as never,
+    domain as never,
   );
   let sequence = 0;
   const authorized = ["original", "other"];
@@ -550,6 +558,7 @@ export function fixture({ withMatrix = true } = {}) {
     speech,
     access,
     ports,
+    domain,
     ownedMobility,
     change,
     preview,

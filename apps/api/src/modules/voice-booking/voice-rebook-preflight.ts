@@ -9,8 +9,11 @@ import {
   bookingRequirementsSchema,
   voiceAbsoluteTimeSchema,
 } from "@drts/contracts";
-import { hasBookingCapacity } from "./voice-rebook-capacity";
-import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
+import {
+  hasBookingCapacity,
+  readCapacity,
+  type CapacitySources,
+} from "./voice-rebook-capacity";
 import { normalizePhoneForOwnershipMatch } from "../owned-mobility/owned-mobility.repository";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
@@ -52,14 +55,13 @@ export function changesVehicleNeeds(changes: Changes) {
 export async function requiresReplacement(
   order: OwnedOrderRecord,
   changes: Changes,
-  vehicles: VehicleEligibilityService | undefined,
+  sources: CapacitySources,
 ) {
   const base = order.bookingRequirements;
   const changingNeeds = changesVehicleNeeds(changes);
   if (!changingNeeds && !(changes.timing && order.bookingQualification))
     return false;
-  if (!base || order.serviceBucket !== "standard_taxi" || !vehicles)
-    return true;
+  if (!base || order.serviceBucket !== "standard_taxi") return true;
   const luggageCount = changes.luggage_count ?? originalLuggageCount(order);
   if (luggageCount === null) return true;
   const code = changes.timing
@@ -76,8 +78,7 @@ export async function requiresReplacement(
         : originalPickupTime(order).requested_at
       : new Date().toISOString();
   if (!requestedAt) return true;
-  await vehicles.prepareVehicleCapabilities("standard_taxi");
-  return !hasBookingCapacity(vehicles, {
+  return !hasBookingCapacity(await readCapacity(sources), {
     bookingQualification: { serviceProductCode: code, requestedAt },
     bookingRequirements: {
       ...base,

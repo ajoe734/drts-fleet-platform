@@ -49,6 +49,7 @@ import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.reposi
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
 import { VoicePassengerKnowledgeModule } from "../voice-passenger-knowledge/voice-passenger-knowledge.module";
+import { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityModule } from "../vehicle-eligibility/vehicle-eligibility.module";
 
 import { VoiceHandoffService } from "./voice-handoff.service";
@@ -104,6 +105,9 @@ import {
     VoiceCapabilityService,
     VoiceCapabilityGuard,
     OwnedMobilityRepository,
+    // Read the entire persisted matrix independently of dispatch's
+    // vehicle-specific cache. This repository uses the same DatabaseModule.
+    VehicleEligibilityRepository,
     VoiceBookingCommandService,
     VoiceCommandRunnerService,
     {

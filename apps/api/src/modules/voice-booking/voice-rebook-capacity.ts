@@ -4,7 +4,23 @@ import type {
   VehicleEligibilityMatrixRecord,
 } from "@drts/contracts";
 import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
+import type { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
+
+export interface CapacitySources {
+  vehicleEligibility?: VehicleEligibilityService;
+  vehicleMatrix?: Pick<VehicleEligibilityRepository, "loadAll">;
+}
+
+// A dispatch refresh contains only registered vehicles. Take a new,
+// request-local copy of all persisted revisions instead. A missing reader,
+// an empty matrix or an unavailable store provides no proof of capacity.
+export async function readCapacity(sources: CapacitySources | undefined) {
+  const vehicles = sources?.vehicleEligibility;
+  if (!vehicles || !sources?.vehicleMatrix) return null;
+  const matrix = await sources.vehicleMatrix.loadAll().catch(() => null);
+  return matrix?.length ? { vehicles, matrix } : null;
+}
 
 type Trip = Pick<BookingQualification, "serviceProductCode" | "requestedAt">;
 type CapacityRequest = {
@@ -33,15 +49,16 @@ function revisionAt(rows: VehicleEligibilityMatrixRecord[], at: number) {
 // The same class must be available now and at pickup. Future capacity
 // cannot be used early, nor can today's limits override a scheduled change.
 export function hasBookingCapacity(
-  vehicles: VehicleEligibilityService | undefined,
+  snapshot: Awaited<ReturnType<typeof readCapacity>>,
   { bookingQualification: trip, bookingRequirements }: CapacityRequest,
 ) {
   const code = trip.serviceProductCode;
-  const product = vehicles?.getRuntimeServiceProductDefinition(code);
-  if (!vehicles || !product?.active) return false;
+  if (!snapshot) return false;
+  const { vehicles, matrix } = snapshot;
+  const product = vehicles.getRuntimeServiceProductDefinition(code);
+  if (!product?.active) return false;
   const now = Date.now();
   const pickup = Math.max(now, Date.parse(trip.requestedAt));
-  const matrix = vehicles.listMatrix();
   return product.allowedLicenseTypes.some((license) => {
     const rows = matrix.filter((row) => row.licenseType === license);
     return [now, pickup].every((at) => {

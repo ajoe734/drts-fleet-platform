@@ -453,6 +453,7 @@ function makeHarness(options?: {
     })),
   };
 
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
   const ports = new VoiceDomainToolPorts(
     new VoiceHandoffToolPorts(repository as never, handoffService as never),
     undefined,
@@ -524,7 +525,8 @@ function makeHarness(options?: {
     undefined,
     {
       ownedMobility: ownedMobility as never,
-      vehicleEligibility: new VehicleEligibilityService({} as never),
+      vehicleEligibility,
+      vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
       complaints: options?.complaintsOverride as never,
       paymentRefund: paymentRefund as never,
       handoffService: handoffService as never,

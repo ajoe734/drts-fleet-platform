@@ -45,8 +45,11 @@ import {
 } from "./voice-rebook-confirmation";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
-import { hasBookingCapacity } from "./voice-rebook-capacity";
-import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
+import {
+  hasBookingCapacity,
+  readCapacity,
+  type CapacitySources,
+} from "./voice-rebook-capacity";
 import { GeoService } from "../geo/geo.service";
 import {
   VoiceLocationService,
@@ -398,7 +401,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       policy: VoicePolicyService;
       audit?: PassengerKnowledgeAuditSink;
     },
-    private readonly domain?: {
+    private readonly domain?: CapacitySources & {
       locationService?: VoiceLocationService;
       ownedMobility?: OwnedMobilityService;
       ownedMobilityRepository?: OwnedMobilityRepository;
@@ -407,7 +410,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       otp?: PassengerOtpService;
       callbacks?: VoiceCallbackService;
       handoffService?: VoiceHandoffService;
-      vehicleEligibility?: VehicleEligibilityService;
     },
   ) {}
 
@@ -1677,11 +1679,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         command,
         tx,
       );
-      await this.domain.vehicleEligibility?.prepareVehicleCapabilities(
-        "standard_taxi",
-      );
-      return hasBookingCapacity(this.domain?.vehicleEligibility, result)
-        ? { ...result, callerPhone: phone }
+      const capacity = await readCapacity(this.domain);
+      return hasBookingCapacity(capacity, result)
+        ? { ...result, callerPhone: phone, capacity }
         : null;
     } catch (err) {
       if (err instanceof ApiRequestError) return null;
@@ -2124,11 +2124,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const sid = context.claims.voiceSessionId;
     if (
       isReplacementTask(args.task_ref) ||
-      (await requiresReplacement(
-        order,
-        args.changes,
-        this.domain.vehicleEligibility,
-      )) ||
+      (await requiresReplacement(order, args.changes, this.domain)) ||
       (typeof repo.listApplicationEvents === "function" &&
         (await latestRequest(repo, sid, { bookingRef: args.booking_ref })))
     ) {
@@ -3401,10 +3397,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         bookingQualification: BookingQualification;
       };
       try {
-        if (rebook)
-          await this.domain.vehicleEligibility?.prepareVehicleCapabilities(
-            "standard_taxi",
-          );
         qualifyResult = await this.booking!.drafts.qualifyResolved(
           sid,
           bookingCommand(
@@ -3430,7 +3422,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (
         rebook &&
-        (!hasBookingCapacity(this.domain?.vehicleEligibility, qualifyResult) ||
+        (!hasBookingCapacity(await readCapacity(this.domain), qualifyResult) ||
           qualificationHash({
             ...qualifyResult,
             callerPhone: assertedCallerPhone,
@@ -3897,9 +3889,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         throw err;
       }
       if (changesVehicleNeeds(changes) || changedTimingInput) {
-        const vehicles = this.domain.vehicleEligibility;
-        await vehicles?.prepareVehicleCapabilities("standard_taxi");
-        if (!hasBookingCapacity(vehicles, qualifyResult)) {
+        if (
+          !hasBookingCapacity(await readCapacity(this.domain), qualifyResult)
+        ) {
           return {
             ok: false,
             errorCode: "CAPABILITY_UNAVAILABLE",
@@ -4183,7 +4175,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           rebook &&
           (!replacementQualification ||
             !hasBookingCapacity(
-              this.domain?.vehicleEligibility,
+              replacementQualification.capacity,
               replacementQualification,
             ) ||
             originalConditions(lockedOrder) !== rebook.originalHash ||

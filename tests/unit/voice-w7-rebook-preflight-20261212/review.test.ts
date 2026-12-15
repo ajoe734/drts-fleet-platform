@@ -1280,6 +1280,7 @@ async function persistedMatrix(h: Harness, bothRegistered: boolean) {
       getVehicleLicenseType: (id: string) => id,
     },
   });
+  h.domain.vehicleMatrix = repository;
   await h.vehicleEligibility.onModuleInit();
   return async () => {
     records.find(
