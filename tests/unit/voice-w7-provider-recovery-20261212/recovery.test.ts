@@ -3370,7 +3370,10 @@ it.each(["correlation", "handoff", "status"])(
 
 // The callback SQL transport and worker HTTP transport share a single call.
 // Synchronize both ways, including resolveInput's version bump after a write.
-async function queuedCallback(media: string, replace = true, book = true) {
+async function queuedCallback(
+  media: string,
+  { replace = true, book = true, wrongQueue = false } = {},
+) {
   const leg = admitted();
   const h = await createCallbackFixture({
     callId: "call",
@@ -3409,8 +3412,9 @@ async function queuedCallback(media: string, replace = true, book = true) {
   f.store.execute = async (request) => {
     const { toolCall, trustedContext } = request;
     if (
-      toolCall.name === "get_operation_status" &&
-      toolCall.args.operation_ref === d.intents[0]?.operationRef
+      toolCall.name === "prepare_booking" ||
+      (toolCall.name === "get_operation_status" &&
+        toolCall.args.operation_ref === d.intents[0]?.operationRef)
     )
       return bookingExecute(request);
     Object.assign(h.session, f.session);
@@ -3420,6 +3424,11 @@ async function queuedCallback(media: string, replace = true, book = true) {
     );
     Object.assign(f.session, h.session);
     results.push(result);
+    if (wrongQueue && toolCall.name === "request_handoff")
+      return {
+        ...result,
+        data: { ...result.data, handoff_ref: "different-queue" },
+      };
     return result;
   };
   f.playReadback.mockImplementation(
@@ -3623,6 +3632,28 @@ it.each(["connecting", "active"])(
       ["repeat", "rejected"],
       ["stale", "rejected"],
     ]);
+    const restored = restoredPreparation(next);
+    next.propose("resumed", "renew", restored.name, restored.args);
+    await tick();
+    expect(next.outputs().at(-1)).toEqual(["renew", "ok"]);
+    expect(d.rows.size).toBe(1);
+    expect(d.proposals.size).toBe(2);
+    next.close();
+    await tick(500);
+    const third = f.wires[2]!;
+    third.ready();
+    await tick();
+    expect(restoredProjection(third).tasks).toMatchObject([
+      {
+        operation_ref: d.intents[0]!.operationRef,
+        revalidation_required: true,
+      },
+      {
+        operation_ref: operationRef,
+        status: "succeeded",
+        resource_ref: callbackRef,
+      },
+    ]);
     expect(
       f.calls.filter((c) => c.toolCall.name === "prepare_callback"),
     ).toHaveLength(1);
@@ -3719,7 +3750,7 @@ it.each([false, true])(
   "VA-R06 K keeps a non-replacing receipt queued until direct cancellation (cancel=%s)",
   async (cancel) => {
     const { f, h, wire, confirm, handoffRef, operationRef } =
-      await queuedCallback("connecting", false);
+      await queuedCallback("connecting", { replace: false });
     const callbackRef = await confirm();
     expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
     expect(f.session.conversation_mode).toBe("handoff_wait");
@@ -3756,8 +3787,7 @@ it.each([false, true])(
 it("VA-R06 K can restore a replacement as the first durable task", async () => {
   const { f, wire, confirm, operationRef } = await queuedCallback(
     "connecting",
-    true,
-    false,
+    { book: false },
   );
   await confirm();
   expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
@@ -3774,6 +3804,7 @@ it("VA-R06 K can restore a replacement as the first durable task", async () => {
 it.each([
   "missing",
   "other queue",
+  "wrong request",
   "failed receipt",
   "wrong operation",
   "wrong effect",
@@ -3782,7 +3813,9 @@ it.each([
 ])(
   "VA-R06 J withholds a contradictory replacement response (%s)",
   async (reason) => {
-    const { f, wire, confirm } = await queuedCallback("connecting");
+    const { f, wire, confirm } = await queuedCallback("connecting", {
+      wrongQueue: reason === "wrong request",
+    });
     const execute = f.store.execute!;
     f.store.execute = async (request) => {
       const result = await execute(request);
