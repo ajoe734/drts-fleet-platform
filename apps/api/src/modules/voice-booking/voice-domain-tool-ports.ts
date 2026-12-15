@@ -1540,7 +1540,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return proposal;
     };
 
-    if (generation <= 1) return save(newOperation);
+    if (generation <= 1) {
+      // A second prepare can also arrive before the first disconnect.
+      const existing = await repo.findIntentByOperationRef?.(sid, newOperation);
+      if (
+        existing &&
+        (!matchesIntent(existing, newOperation) ||
+          !isDraftIntent(existing) ||
+          (await repo.findOperationReceiptByExecutionRef(sid, newOperation)))
+      )
+        return conflict();
+      if (!existing && (await repo.findProposalByRef?.(proposalRef)))
+        return conflict();
+      return save(newOperation, undefined, existing ?? undefined);
+    }
     const { session, snapshot } =
       await sessions.getDialogueSnapshotRestoration(sid);
     const tasks = snapshot?.content.tasks;
@@ -1613,8 +1626,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const matches = (await repo.listSessionIntents(sid, tx)).filter(
         (i) => i.taskRef === taskRef || i.operationRef === operationRef,
       );
-      if (!task?.operationRef)
-        return matches.length ? conflict() : save(operationRef, tx);
+      if (!task?.operationRef) {
+        // A provider event that already belongs to another task must not
+        // leave an orphan intent on a proposal_ref conflict.
+        if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
+          return conflict();
+        return save(operationRef, tx);
+      }
       const [intent] = matches;
       if (
         matches.length !== 1 ||
