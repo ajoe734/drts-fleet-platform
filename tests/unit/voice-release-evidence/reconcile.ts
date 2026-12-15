@@ -217,8 +217,8 @@ export function reconcileReleaseEvidence(
     const definitions = catalog.cases.filter((c) => c.case_id === case_id);
     const spec = definitions[0];
     const refs =
-      spec?.reproducible_inputs.turns_or_steps.map(
-        (step) => step.event_ref ?? "",
+      spec?.reproducible_inputs.turns_or_steps.map((step) =>
+        "event_ref" in step ? (step.event_ref ?? "") : "",
       ) ?? [];
     if (
       definitions.length !== 1 ||
