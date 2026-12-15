@@ -1532,7 +1532,7 @@ jobs:
           report = json.loads(Path(".artifacts/voice-handoff/results.json").read_text())
           expected = {
               "apps/api/tests/unit/voice-handoff-enqueue-atomicity.test.ts": 6,
-              "apps/api/tests/integration/voice-handoff-enqueue-atomicity.integration.test.ts": 10,
+              "apps/api/tests/integration/voice-handoff-enqueue-atomicity.integration.test.ts": 11,
           }
           for path, minimum in expected.items():
               files = [f for f in report["testResults"] if Path(f["name"]).resolve() == Path(path).resolve()]

@@ -169,7 +169,7 @@ describe.skipIf(!connectionString)(
     }
 
     it.each([1, 60, 61, 600])(
-      "round trips both Chinese fields at %i characters",
+      "round trips both Chinese fields at length %i",
       async (length) => {
         const h = await fixture();
         const reason = "轉".repeat(length);
@@ -340,6 +340,28 @@ describe.skipIf(!connectionString)(
         (await h.queue.findActiveForSession(h.voiceSessionId))?.handoffId,
       ).toBe(ref);
     }, 20_000);
+
+    it("reports an unavailable queue when the session lock outlasts the lock timeout", async () => {
+      const h = await fixture();
+      const before = await h.state();
+      const blocker = await pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query(
+          "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+          [h.voiceSessionId],
+        );
+        expect(await h.request()).toMatchObject({
+          outcome: "unavailable",
+          error_code: "CAPABILITY_UNAVAILABLE",
+          data: { status: "unavailable" },
+        });
+      } finally {
+        await blocker.query("ROLLBACK");
+        blocker.release();
+      }
+      expect(await h.state()).toEqual(before);
+    }, 15_000);
 
     it.each([
       ["lease", "OWNER_CHANGED"],

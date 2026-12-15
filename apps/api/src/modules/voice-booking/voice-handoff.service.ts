@@ -604,9 +604,13 @@ export class VoiceHandoffService {
   private withEnqueueTransaction<T>(
     persist: (executor?: VoiceQueryExecutor) => Promise<T>,
   ): Promise<T> {
-    return this.handoffQueueService.durable
-      ? this.sessionRepository.withTransaction(persist)
-      : persist();
+    if (!this.handoffQueueService.durable) return persist();
+    return this.sessionRepository.withTransaction(async (executor) => {
+      // Match queue mutations. Let a blocked enqueue fail inside the tool
+      // deadline so the caller receives a result and the transaction ends.
+      await executor.query("SET LOCAL lock_timeout = '3s'");
+      return persist(executor);
+    });
   }
 
   /**
@@ -933,7 +937,7 @@ export class VoiceHandoffService {
         );
       }
 
-      // A different session edit must still lose the original version CAS.
+      // Keep the original version so a competing edit still wins the CAS.
       command.signal?.throwIfAborted();
       const updatedSession =
         await this.sessionRepository.casUpdateSessionControl(
