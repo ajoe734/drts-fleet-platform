@@ -22,6 +22,14 @@ const host = "127.0.0.1";
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 const wav = (bytes) => encodeWavPcm16(ulawToPcm16Le(bytes));
 
+// A real caller's SIP From carries a dialable number; the ARI bridge reads it
+// straight through as CALLERID(num)/ani (pbx-sip-ari-bridge.mjs). NANP reserves
+// 555-0100..555-0199 for fictional use, so this can never collide with a real
+// subscriber, while still matching the admission service's
+// `/^\+?\d{8,15}$/` caller-phone shape (VOICE-CALLER-NUMBER-ADMISSION-20261215).
+export const SYNTHETIC_CALLER_NUMBER = "+15555550199";
+
+
 // The worker's authoritative readback retains its dedicated local renderer.
 // It has no access to caller clips and is never a caller synthesis fallback.
 function render(program, args, input) {
@@ -167,7 +175,7 @@ export async function dial({ bridge, dnis, report, dialogue }) {
       localHost: host,
       localSipPort: sip.address().port,
       localRtpPort: audio.address().port,
-      fromUser: "synthetic-b01",
+      fromUser: SYNTHETIC_CALLER_NUMBER,
       toUser: dnis,
       callId: report.call_id,
       fromTag: randomUUID(),

@@ -131,7 +131,7 @@ Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platfor
 
 `provider-observation.mjs` 從 worker 的套件位置載入同版契約。`provider-trace.mjs` 按正式入口呼叫 `voiceAgentToolCallSchema`。`runtime.mjs` 將結果寫入 `diagnostics.tool_calls`，保留已知工具與模式、欄位是否空白、最多八個去識別錯誤、接收順序及判定。只在記憶體用雜湊關聯，診斷不寫識別碼或雜湊。一般連線以代次前綴與正式 API 觀測對應，隔離確認另有 worker 產生的識別碼，無法對應時標 `unknown`。`next` 區分同工具重試、其他工具、模型繼續輸出、連線關閉和未知。`model_turn` 只證明有後續輸出，不能據此推斷問句內容。
 
-`VOICE-TOOL-SCHEMA-PARITY-20261215` 的 [#4039](https://github.com/ajoe734/drts-fleet-platform/pull/4039) 尚未進入本次基準 `421322ca8`，`7735061c5` 僅供差異核對。正式修正合入 dev 後再正常同步，改用該候選的 `parseVoiceProviderToolCall`，只對 undefined 採正式預設，移除舊解析及 null 與過長 ID 的舊預期。需再驗回應、兩通業務結果及同版完整 CI。
+`VOICE-TOOL-SCHEMA-PARITY-20261215` 的 [#4039](https://github.com/ajoe734/drts-fleet-platform/pull/4039) 已於 `bba839ca0` 併入 `origin/dev`，見下一節的合入後重驗。
 
 主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/cd53fc9c2/20261215T1314Z/`。原收據、`budget.mjs`、`collector.py`、`baseline-fixed.log`、`blob-before.log`、`mixed-before.log`、`mixed-after.log`、`projection.log`、`check.sh` 及 `verification.log` 記錄版本與逐項結果。編譯後預載入口由 `d746e41d4` 的映像建置檢查，需另核對 hosted 結果。
 
@@ -148,6 +148,14 @@ Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platfor
 | 產品行為風險         | `VoicePbxAdmissionService.ensureCrmCallRow` 建立 CRM 的 `unknown`，`VoiceSessionRepository.findAssertedCallerPhone` 回傳 null，`VoiceDomainToolPorts.executeConfirmedProposalEffect` 缺號碼時回 `IDENTITY_REQUIRED` | 兩階段認證已通過離線探針。未補寫來電號碼或修改產品                             | `guard-probe.mjs` 及 `offline.mjs`                | 核對 hosted 收據的 `caller_present`、工具結果和資料庫計數 |
 
 早期檢查版 `07e71edd7ad0b37b0d71c683e89b861001a26ff9` 尚未加入探針，三組分別 13、19、381 項通過。第四輪後的離線檢查另加獨立的轉人工定位探針。最終候選、PR、CI 及後續審查以同卡狀態紀錄為準。
+
+#### 依 Supervisor 2026-12-15 14:20Z / 15:10Z 指示合入 #4039/#4043 後續做
+
+- `git merge origin/dev`（併入 `#4039` `bba839ca0` 與 `#4043` `d93d8fa5c`，均已先確認 `done`）及 `git merge origin/codex/voice-e2e-live-provider-001-dev-4`（併入前一位 owner 在 `67b48b43c` 的 full-booking 實作）皆無衝突，分支改為 `claude2/voice-e2e-live-provider-001-dev-4`。
+- `#4039` 把 `GeminiLiveDuplexSession.receiveTools` 的 `validId` 與代次前綴 155 字上限檢查合併為同一條件（`gemini-live-duplex-session.ts` 570–577），過長 ID 現在直接無任何修正回覆（之前是先各自判斷，過長 ID 搭配無效參數仍會收到 `INVALID_TOOL_ARGUMENTS`）。`offline.mjs` 的 `wireCases`「long ID」案例因此從期待 1 筆 `INVALID_TOOL_ARGUMENTS` 回覆改為期待 0 筆回覆（與下一筆「long valid args」同形狀），其餘 37 項離線斷言（含 `description` 必填、`args` 缺省／`null` 以空物件驗證）均符合合入後的正式契約，未再更動。
+- `#4039` 候選 `922b4a6af` 曾改動 Gemini 對 `args` 缺省與 `null` 的預設方式，已在合入 dev 前還原為原行為（`call?.args ?? {}` 對兩者一致預設），`provider-trace.mjs`／`offline.mjs` 的「args omitted」「args null」案例維持原斷言不變，已重跑確認。
+- Supervisor 15:10Z 指出 `media.mjs` 的 `dial()` 原以 `fromUser: "synthetic-b01"` 撥入，`pbx-sip-ari-bridge.mjs` 原樣轉成 `ani`，經 `tools/voice-d2-live-provider/ari-loopback-leg.mjs:113` 的 `args: [dnis, ani]` 成為 StasisStart 第二參數，`stasis-call-controller.ts:622` 讀作 `event.args[1]`；非數字格式在 `#4043` 合入後會被 `voice-pbx-admission.service.ts` 的 `callerPhoneOrUnknown` 判定非法格式而視為未知來電，即便是建單正例也會回 `IDENTITY_REQUIRED`。改為 `media.mjs` 新增的 `SYNTHETIC_CALLER_NUMBER = "+15555550199"`（NANP 保留供虛構使用的 555-0100~0199 區段，符合 `^\+?\d{8,15}$` 且非全零／非 `+0` 開頭），比照真實來電由 SIP From 帶入，不直接寫 CRM、資料庫或報到欄位。`offline.mjs` 新增一項測試驗證此常數的格式、NANP 虛構區段，以及它不會出現在 `run.mjs`／`database.ts`／`policy.mjs` 原始碼中（防止意外寫入收據或結構化記錄）。
+- 本輪離線 39 過（`offline.mjs` + `guard-probe.mjs`），另三組命令（`handoff-probe.mjs` 2 項、`preflight`/`budget-and-privacy` 19 項、vitest 4 檔 381 項）全過，未啟任何服務或容器。證據：`.local/voice-e2e-live-provider-001-dev-4/<CANDIDATE_SHA>/`（下方腳本輸出）。
 
 ```sh
 F=tests/e2e/voice-audio/provider/full-booking

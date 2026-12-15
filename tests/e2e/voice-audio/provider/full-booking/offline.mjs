@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { PassThrough } from "node:stream";
+import { readFileSync } from "node:fs";
 import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
 import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
 import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
@@ -24,7 +25,7 @@ import {
 } from "./policy.mjs";
 import { priorSpend } from "./prior-spend.mjs";
 import { geocode } from "./maps.mjs";
-import { capture } from "./media.mjs";
+import { capture, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
 import { checkClips, intelligible } from "./caller.mjs";
 import { verdict, until, stallCode } from "./conversation.mjs";
 import db from "./database.ts";
@@ -997,10 +998,14 @@ const wireCases = [
   ],
   ["blank ID", locationCall(" ", missing), false, null, 0],
   [
+    // VOICE-TOOL-SCHEMA-PARITY-20261215 (#4039) folded the generation-prefixed
+    // length cap into the same validId check as invalid-argument feedback, so
+    // an oversized id now gets no correction reply at all (like "long valid
+    // args" below), not an INVALID_TOOL_ARGUMENTS reply.
     "long ID",
     locationCall("x".repeat(154), missing),
     false,
-    "INVALID_TOOL_ARGUMENTS",
+    null,
     0,
   ],
   ["long valid args", locationCall("y".repeat(154), complete), true, null, 0],
@@ -1297,4 +1302,21 @@ test("Vertex projection failure preserves delivery and metering, unreadable usag
   normal.frame({ usageMetadata: {} });
   await drain();
   assert.equal(trace.messages.at(-1).stop, true);
+});
+
+test("the synthetic SIP From is a dialable, obviously-fake caller, never written to the receipt", () => {
+  // Mirrors VoicePbxAdmissionService#callerPhoneOrUnknown's acceptance shape
+  // (apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts):
+  // only this shape makes it through as assertedCallerPhone instead of
+  // "unknown", which is what this harness needs for a caller_present=true
+  // positive-case receipt (VOICE-CALLER-NUMBER-ADMISSION-20261215).
+  assert.match(SYNTHETIC_CALLER_NUMBER, /^\+?\d{8,15}$/);
+  assert.doesNotMatch(SYNTHETIC_CALLER_NUMBER, /^(?:\+0|0+$)/);
+  // NANP reserves central office code 555, subscriber 0100-0199, for
+  // fiction -- never assigned to any real subscriber.
+  assert.match(SYNTHETIC_CALLER_NUMBER, /^\+155555501\d{2}$/);
+  for (const path of ["./run.mjs", "./database.ts", "./policy.mjs"]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.ok(!source.includes(SYNTHETIC_CALLER_NUMBER), path);
+  }
 });
