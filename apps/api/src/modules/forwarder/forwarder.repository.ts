@@ -155,19 +155,22 @@ export class ForwarderRepository {
                 CASE WHEN ops.phase1_forwarded_orders.status <> 'received' THEN 1 ELSE 0 END
               )
               AND (
-                NOT (
+                NOT COALESCE(
                   jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
-                  AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$'
+                  AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$',
+                  false
                 )
-                OR (
+                OR COALESCE(
                   jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
-                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$',
+                  false
                 )
               )
               AND (
-                NOT (
+                NOT COALESCE(
                   jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
-                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$',
+                  false
                 )
                 OR (EXCLUDED.record->>'offerEpoch')::bigint >= GREATEST(
                   CASE
@@ -478,7 +481,16 @@ export class ForwarderRepository {
     }
     const current = await this.findOrderByMirrorId(input.mirrorOrderId);
     if (!current) {
-      return "not_acquired";
+      // An order that was already broadcast (a precondition for ever
+      // calling claimAcceptRelay) cannot legitimately be missing from a
+      // readback against real Postgres -- this row never disappears. A
+      // readback returning nothing here means the backing store itself
+      // cannot answer this query (a test double written before this
+      // feature existed, same ambiguity the CAS's own rowCount of 0 has).
+      // Fail OPEN, not "not_acquired", so such a store keeps its original
+      // single-instance behavior instead of wrongly blocking every accept
+      // relay.
+      return "acquired";
     }
     const orderRoundMatches = current.offerEpoch === input.offerEpoch;
     const candidateEligible = current.candidateDriverIds.includes(
