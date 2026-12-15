@@ -243,9 +243,107 @@ it("describes the search requirement that rejects a mode + field only call", () 
 });
 
 it("exercises every declared tool through both native sessions", () => {
+  const catalog = buildProviderToolCatalog();
+  expect(catalog).toHaveLength(19);
   expect(new Set(flows.map(([name]) => name))).toEqual(
-    new Set(buildProviderToolCatalog().map((tool) => tool.name)),
+    new Set(catalog.map((tool) => tool.name)),
   );
+});
+
+function geminiSession(wire: Wire) {
+  return new GeminiLiveDuplexSession(() => wire, {
+    url: "wss://fixture.invalid",
+    headers: {},
+    model: "models/test",
+    voice: "Aoede",
+  });
+}
+
+type GeminiCall = { id: string; name: string; args?: unknown };
+
+async function geminiCalls(functionCalls: GeminiCall[]) {
+  const wire = new Wire();
+  const session = geminiSession(wire);
+  const events: NativeVoiceDuplexEvent[] = [];
+  session.onEvent((event) => events.push(event));
+  const ready = session.connect();
+  wire.open();
+  wire.message({ setupComplete: {} });
+  await ready;
+  try {
+    const before = wire.sent.length;
+    wire.message({ toolCall: { functionCalls } });
+    return {
+      proposals: events
+        .filter((event) => event.kind === "tool_proposal")
+        .map(({ callId, proposal }) => ({ callId, proposal })),
+      errors: events.filter((event) => event.kind === "error"),
+      replies: wire.sent.slice(before),
+    };
+  } finally {
+    session.terminate();
+  }
+}
+
+function geminiRejection({ id, name }: GeminiCall) {
+  const response = {
+    outcome: "invalid_input",
+    error_code: "INVALID_TOOL_ARGUMENTS",
+    error_message:
+      name === "get_booking"
+        ? expect.stringContaining("booking_ref")
+        : expect.any(String),
+  };
+  return { toolResponse: { functionResponses: [{ id, name, response }] } };
+}
+
+it.each(buildProviderToolCatalog())(
+  "checks Gemini omitted, null and empty args against the requirements of $name",
+  async ({ name }) => {
+    const calls = [
+      { id: "omitted", name },
+      { id: "null", name, args: null },
+      { id: "empty", name, args: {} },
+    ];
+    const { proposals, errors, replies } = await geminiCalls(calls);
+    // Only the Gemini envelope has a null default. The shared contract does not.
+    expect(
+      voiceAgentToolCallSchema.safeParse({ name, args: null }).success,
+    ).toBe(false);
+    if (name === "list_bookings") {
+      expect(proposals).toEqual(
+        calls.map(({ id }) => ({
+          callId: `1:${id}`,
+          proposal: { name, args: {} },
+        })),
+      );
+      expect(errors).toEqual([]);
+      expect(replies).toEqual([]);
+      return;
+    }
+    expect(proposals).toEqual([]);
+    expect(replies).toMatchObject(calls.map(geminiRejection));
+  },
+);
+
+it("rejects malformed Gemini args, invalid filters and unknown fields on list_bookings", async () => {
+  const name = "list_bookings";
+  const malformed = [[], "{}", "", 0, false];
+  const invalid = [{ status: null }, { status: 42 }, { "private-key": null }];
+  const calls = [...malformed, ...invalid].map((args, i) => ({
+    id: String(i),
+    name,
+    args,
+  }));
+  const { proposals, errors, replies } = await geminiCalls(calls);
+  expect(proposals).toEqual([]);
+  expect(errors).toMatchObject(
+    calls.map(() => ({ code: "voice_tool_proposal_invalid" })),
+  );
+  expect(replies).toMatchObject(
+    calls.slice(malformed.length).map(geminiRejection),
+  );
+  expect(JSON.stringify(replies)).not.toContain("private-key");
 });
 
 describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
@@ -255,12 +353,7 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
       const wire = new Wire();
       const gemini = provider === "Gemini";
       const session = gemini
-        ? new GeminiLiveDuplexSession(() => wire, {
-            url: "wss://fixture.invalid",
-            headers: {},
-            model: "models/test",
-            voice: "Aoede",
-          })
+        ? geminiSession(wire)
         : new OpenAiRealtimeDuplexSession(
             () => wire,
             "wss://fixture.invalid",
