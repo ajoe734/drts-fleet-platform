@@ -291,6 +291,7 @@ export class BootstrapAuthGuard implements CanActivate {
           [context.getHandler()],
         )
       ) {
+        delete request.identity;
         return true;
       }
       const resolution = this.populateOpenRouteIdentity(

@@ -1,7 +1,11 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 
 import { RequestMethod } from "@nestjs/common";
-import { METHOD_METADATA, PATH_METADATA } from "@nestjs/common/constants";
+import {
+  METHOD_METADATA,
+  PATH_METADATA,
+  ROUTE_ARGS_METADATA,
+} from "@nestjs/common/constants";
 import { Reflector } from "@nestjs/core";
 import { ExecutionContextHost } from "@nestjs/core/helpers/execution-context-host";
 import jwt from "jsonwebtoken";
@@ -45,6 +49,8 @@ const { privateKey, publicKey } = generateKeyPairSync("rsa", {
 });
 const kid = randomUUID();
 const sessionId = randomUUID();
+const otherSessionId = randomUUID();
+const handoffId = randomUUID();
 const confirmationId = randomUUID();
 const binding = {
   voiceSessionId: sessionId,
@@ -172,7 +178,7 @@ const routes = Object.getOwnPropertyNames(controller.prototype).flatMap(
         path
           .replace(":sessionId", sessionId)
           .replace(":confirmationId", confirmationId)
-          .replace(":handoffId", randomUUID())
+          .replace(":handoffId", handoffId)
           .replace(":workId", randomUUID()),
     }));
   },
@@ -182,6 +188,16 @@ const workloads = routes.filter(
   ({ realms }) => realms.length === 1 && realms[0] === "system",
 );
 const dedicated = routes.filter(({ open }) => open);
+const dual = workloads.filter(({ name }) => {
+  const args: Record<string, { data?: string }> = Reflect.getMetadata(
+    ROUTE_ARGS_METADATA,
+    controller,
+    name,
+  );
+  return Object.values(args).some(
+    ({ data }) => data === "x-drts-voice-capability",
+  );
+});
 const capabilities = new VoiceCapabilityService();
 
 function capabilityToken() {
@@ -244,16 +260,27 @@ describe("voice worker route authentication", () => {
     ).rejects.toMatchObject({ code: "WORKLOAD_ASSERTION_REPLAYED" });
   });
 
-  it("leaves the bearer to the voice verifier without granting IAM identity", async () => {
-    const { guard } = fixture();
-    const token = capabilityToken();
+  it("never carries IAM authority into the dedicated verifier, even for a real IAM bearer", async () => {
+    const auth = new JwtAuthService();
+    const { guard } = fixture(auth);
+    const token = await userToken(auth, "ops", ["callcenter:read"]);
     expect(dedicated).toHaveLength(11);
     for (const route of dedicated) {
       const { request, context } = requestFor(route, token);
+      request.identity = worker;
       expect(await guard.canActivate(context), route.path).toBe(true);
       expect(request.identity).toBeUndefined();
       expect(request.headers.authorization).toBe("Bearer " + token);
     }
+  });
+
+  it("still rejects bootstrap headers before delegating a voice bearer", () => {
+    const { guard } = fixture();
+    const { request, context } = requestFor(dedicated[0]!, capabilityToken());
+    request.headers["x-actor-type"] = "system";
+    expect(() => guard.canActivate(context)).toThrowError(
+      expect.objectContaining({ code: "AUTH_BOOTSTRAP_HEADERS_FORBIDDEN" }),
+    );
   });
 });
 
@@ -264,7 +291,12 @@ function capabilityFixture() {
   const session = { ...binding, callId: "current-call", controlOwner: "ai" };
   const readEvidence = vi.fn(async () => null);
   const repository = {
-    findSessionById: async (id: string) => (id === sessionId ? session : null),
+    findSessionById: async (id: string) =>
+      id === sessionId
+        ? session
+        : id === otherSessionId
+          ? { ...session, voiceSessionId: otherSessionId, callId: "other-call" }
+          : null,
     findResourceScopeById: async () => ({ status: "active" }),
     findConfirmationById: async () => null,
     listSessionIntents: async () => [],
@@ -370,7 +402,7 @@ function capabilityFixture() {
         throw new Error("Missing verifier case for " + route.name);
     }
   }
-  return { invoke, readEvidence };
+  return { api, guard, invoke, readEvidence };
 }
 
 function invalidCapabilities(route: Route) {
@@ -389,7 +421,7 @@ function invalidCapabilities(route: Route) {
     ],
     [sign({ exp: 1 }), "VOICE_PROOF_EXPIRED"],
     [sign({ aud: "other-api" }), "VOICE_CAPABILITY_REJECTED"],
-    [sign({ voiceSessionId: randomUUID() }), "VOICE_SESSION_NOT_OWNER"],
+    [sign({ voiceSessionId: otherSessionId }), "VOICE_SESSION_NOT_OWNER"],
     [
       sign({ leaseEpoch: binding.leaseEpoch - 1 }),
       route.name === "readPbxBookingReceipt"
@@ -431,6 +463,53 @@ describe.each(dedicated)("$method $path dedicated verifier", (route) => {
       }
     }
   });
+});
+
+it("checks a second, principal-bound capability on every dual-auth PBX handler", async () => {
+  expect(dual).toHaveLength(20);
+  const { api, guard } = capabilityFixture();
+  const workload = googleToken();
+  const otherWorker = capabilities.issue(
+    { ...worker, principalId: "other-worker" },
+    {
+      ...binding,
+      scopes: ["session_execute"],
+    },
+  ).token;
+  const readOnly = capabilities.issue(worker, {
+    ...binding,
+    scopes: ["order_read_bound"],
+  }).token;
+  for (const route of dual) {
+    const params = route.path.includes(":handoffId")
+      ? [sessionId, handoffId]
+      : [sessionId];
+    const invoke = async (token: string) => {
+      const { request, context } = requestFor(route, workload);
+      request.headers["x-drts-voice-capability"] = "Bearer " + token;
+      expect(await guard.canActivate(context)).toBe(true);
+      expect(request.identity).toMatchObject(worker);
+      return Reflect.apply(route.handler, api, [
+        ...params,
+        request.identity,
+        request.headers["x-drts-voice-capability"],
+        {},
+      ]);
+    };
+    // Empty body: a valid pair reaches PBX input validation, with no mutations.
+    await expect(invoke(capabilityToken()), route.path).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(invoke(otherWorker), route.path).rejects.toMatchObject({
+      code: "VOICE_SESSION_NOT_OWNER",
+    });
+    await expect(invoke(readOnly), route.path).rejects.toMatchObject({
+      code: "VOICE_UNAUTHORIZED_SCOPE",
+    });
+    for (const [token, code] of invalidCapabilities(route)) {
+      await expect(invoke(token), route.path).rejects.toMatchObject({ code });
+    }
+  }
 });
 
 const management = routes.filter(({ realms }) => realms.includes("ops"));
@@ -599,11 +678,11 @@ describe("voice authorization boundaries", () => {
         const [allowed, denied] =
           route.method === "GET" ? [reader, writer] : [writer, reader];
         expect(
-          await guard.canActivate(requestFor(route, allowed!).context),
+          await guard.canActivate(requestFor(route, allowed).context),
           route.path,
         ).toBe(true);
         await expect(
-          guard.canActivate(requestFor(route, denied!).context),
+          guard.canActivate(requestFor(route, denied).context),
           route.path,
         ).rejects.toMatchObject({ code: "AUTH_SCOPE_DENIED" });
       }
