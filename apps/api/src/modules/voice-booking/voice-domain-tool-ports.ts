@@ -822,12 +822,54 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         repo.findLocationTaskByRef(
           ref,
         ) as Promise<ConversationalLocationTaskState | null>,
-      upsertLocationTask: (row) =>
-        repo.upsertLocationTask(
-          row,
-        ) as Promise<ConversationalLocationTaskState | null>,
-      invalidateProposalsForTask: (sid, taskRef) =>
-        repo.invalidateProposalsForTask(sid, taskRef),
+      upsertLocationTask: async (row) => {
+        // Geo IO has finished. Serialize the CAS and retirement of the old
+        // proposal/slot with prepare, present and respond under the call lock.
+        const save = async (tx?: VoiceQueryExecutor) => {
+          const sid = row.voiceSessionId;
+          if (tx) {
+            const live = await repo.findSessionById(sid, tx, true);
+            if (
+              !live ||
+              live.controlOwner !== "ai" ||
+              live.dialogState === "closed" ||
+              live.voiceSessionId !== context.claims.voiceSessionId ||
+              live.sessionVersion !== context.trustedContext.sessionVersion ||
+              live.leaseEpoch !== context.claims.leaseEpoch ||
+              live.resourceScopeId !== context.claims.resourceScopeId ||
+              live.routeProfileVersion !== context.claims.routeProfileVersion ||
+              !["active", "handoff_wait"].includes(
+                resolveSessionConversationMode(live),
+              )
+            )
+              throw new Error("Location session changed");
+          }
+          context.signal.throwIfAborted();
+          const saved = await repo.upsertLocationTask(row, tx);
+          if (saved && tx) {
+            const intent = (await repo.listSessionIntents(sid, tx)).find(
+              (i) => i.taskRef === saved.taskRef,
+            );
+            if (
+              intent &&
+              isDraftIntent(intent) &&
+              (intent.effect === "create_booking" ||
+                intent.effect === "change_booking")
+            ) {
+              await repo.invalidateProposalsForTask(sid, saved.taskRef, tx);
+              await tx.query(
+                `UPDATE voice.confirmation SET state = 'invalidated'
+                 WHERE voice_session_id = $1 AND intent_id = $2
+                   AND state IN ('readback_playing', 'awaiting_answer')`,
+                [sid, intent.intentId],
+              );
+            }
+          }
+          context.signal.throwIfAborted();
+          return saved as ConversationalLocationTaskState | null;
+        };
+        return repo.isEnabled?.() ? repo.withTransaction(save) : save();
+      },
     };
     const hints = this.pickupHints
       ? await this.pickupHints(context.claims.voiceSessionId).catch(() => [])
@@ -5464,9 +5506,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return order;
   }
 
-  // An unfinished location has a durable location_task_ref but no intent
-  // or operation yet. Only the worker's reconciliation read may look up
-  // that reference. Never replay search/select or manufacture a receipt.
+  // A location can outlive a draft proposal. Read only the current
+  // selection or candidates for an unfinished task during recovery.
   private async readCollectingLocation(
     ref: string,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -5504,10 +5545,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       !restored.tasks.some(
         (t) =>
           t.taskRef === row.taskRef &&
-          t.kind === "booking" &&
-          t.status === "collecting" &&
-          !t.operationRef &&
-          !t.activeProposalRef,
+          ((t.kind === "booking" &&
+            t.status === "collecting" &&
+            !t.operationRef &&
+            !t.activeProposalRef) ||
+            ((t.kind === "booking" || t.kind === "booking_change") &&
+              t.operationRef &&
+              t.activeProposalRef &&
+              (t.status === "prepared" ||
+                t.status === "awaiting_confirmation"))),
       ) ||
       !["eligible", "needs_input", "not_checked"].includes(
         row.operationalStatus,

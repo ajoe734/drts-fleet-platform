@@ -1523,7 +1523,11 @@ export class NativeVoiceCallRoute {
           if (changed) {
             await this.recovery.persistTask(changed, signal);
             if (!isConnectionCurrent()) return;
-            if (changed.status === "prepared")
+            if (
+              changed.status === "prepared" &&
+              event.proposal.name !== "resolve_location" &&
+              event.proposal.name !== "cancel_handoff"
+            )
               this.submittedToolCallIds.set(callId, {
                 generation: providerConnectionGeneration,
                 preparedTask: changed.taskRef,
