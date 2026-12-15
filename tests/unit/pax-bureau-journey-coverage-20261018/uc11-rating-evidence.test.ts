@@ -33,7 +33,7 @@ describe("UC11 rating transport", () => {
     const rating = send();
     send("https://another.example" + path)(201);
     send(origin + path, "GET")(201);
-    send(origin + path + "?unrelated")(201);
+    send(origin + path + "?unrelated", "GET")(201);
     rating(409);
     earlier(201);
     expect(stop()).toEqual({
@@ -52,6 +52,21 @@ describe("UC11 rating transport", () => {
     send();
     send(origin + path.replace(orderId, other))(201);
     expect(stop()).toMatchObject({ count: 1, status: null });
+  });
+
+  it("does not borrow a 201 or replace a failed response on a repeat", () => {
+    const { send, stop } = observe();
+    const rating = send();
+    send(origin + path + "?retry=1")(201);
+    send()(201);
+    rating(409);
+    expect(stop()).toEqual({
+      method: "POST",
+      path,
+      count: 3,
+      status: 409,
+      otherRidePost: false,
+    });
   });
 });
 
@@ -146,6 +161,47 @@ describe("UC11 same-order evidence", () => {
         frames,
       ),
     ).toThrow("POST");
+  });
+
+  it.each(["before", "after", "alone"])(
+    "counts a query-bearing POST %s without using its response as evidence",
+    (position) => {
+      const { send, stop } = observe();
+      if (position === "after") send()(201);
+      send(origin + path + "?retry=1")(201);
+      if (position === "before") send()(201);
+      const post = stop();
+      expect(post).toEqual({
+        method: "POST",
+        path,
+        count: position === "alone" ? 1 : 2,
+        status: position === "alone" ? null : 201,
+        otherRidePost: false,
+      });
+      expect(() =>
+        verifyRatingEvidence(
+          orderId,
+          { click: paid, confirmation: paid, post },
+          payments,
+          frames,
+        ),
+      ).toThrow("POST");
+    },
+  );
+
+  it("ignores other origins and GETs beside one successful rating", () => {
+    const { send, stop } = observe();
+    const rating = send();
+    send("https://another.example" + path)(409);
+    send("https://another.example" + path.replace(orderId, other))(409);
+    send(origin + path + "?retry=1", "GET")(409);
+    rating(201);
+    verifyRatingEvidence(
+      orderId,
+      { click: paid, confirmation: paid, post: stop() },
+      payments,
+      frames,
+    );
   });
 
   it.each([

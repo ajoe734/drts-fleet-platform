@@ -93,17 +93,19 @@ export function observeRatingPost(page: Page, orderId: string) {
     if (req.method() !== "POST") return;
     const url = new URL(req.url());
     if (url.origin !== target.origin) return;
-    if (
-      url.pathname !== path &&
-      /^\/api\/passenger-app\/rides\/[^/]+\/ratings$/.test(url.pathname)
-    )
-      otherRidePost = true;
-    if (url.href !== target.href) return;
+    if (url.pathname !== path) {
+      if (/^\/api\/passenger-app\/rides\/[^/]+\/ratings$/.test(url.pathname))
+        otherRidePost = true;
+      return;
+    }
+    // The BFF routes by pathname. Count every attempt, but only the original
+    // unmodified client request can supply the rating response.
     count++;
-    post = req;
+    if (!post && url.href === target.href) post = req;
   };
   const response = (res: Response) => {
-    if (post && res.request() === post) status = res.status();
+    if (post && res.request() === post && status === null)
+      status = res.status();
   };
   page.on("request", request);
   page.on("response", response);
