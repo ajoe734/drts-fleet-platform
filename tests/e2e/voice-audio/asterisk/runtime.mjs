@@ -33,12 +33,16 @@ export const RUNTIME_STATUSES = Object.freeze([
 
 const DEFAULT_POLL_INTERVAL_MS = 50;
 const DEFAULT_STOP_GRACE_MS = 3000;
-// Headroom added on top of a caller-supplied deadline for the one real,
-// driver-independent backstop timer this module ever starts (see
-// `boundedWait` and `terminate`). It exists only to let the driver's own
-// (possibly virtual/fake) clock win the ordinary race first; the backstop is
-// the last-resort bound for a driver that cannot be trusted to resolve at
-// all, so it always fires slightly after the nominal deadline, never before.
+// Headroom added on top of a caller-supplied deadline for `terminate()`'s
+// own stop/cancel backstop timer only. `boundedWait`'s ready-wait backstop
+// deliberately does *not* use this (see the round-6 F3 fix below): any
+// positive headroom there is itself a window in which a probe that
+// resolves after the caller's own `timeoutMs` — however legitimate its
+// value — could still be read back as a success, exactly the "treat the
+// buffer as part of the success window" bug the round-6 review found. The
+// stop/cancel path has no equivalent success-after-the-fact outcome to
+// protect against (`terminate()` only ever reports confirmed-or-not), so
+// its own small real-timer margin stays.
 const BACKSTOP_HEADROOM_MS = 50;
 
 function fn(value, path) {
@@ -88,19 +92,30 @@ const requestShape = shape(
 // `child_process.ChildProcess` (and this module's own `once`/`removeListener`
 // /`kill` contract) is necessarily a class instance with methods on its
 // prototype, not an own-properties-only record.
+// Reading `child.pid` is a property access on a caller-supplied handle, not
+// a call into this module's own code — a driver handle whose `pid` is
+// itself a throwing getter is exactly as untrusted as one with no `pid` at
+// all, and must settle the same `process_identity_missing` way: resolved,
+// terminal, unsignalled. Never let that throw escape uncaught into
+// `startRuntime` (which would leave `entry.spawnOutcome` forever pending,
+// hanging any later `release()`), see the round-6 F2/F4 fix.
 function claimedProcessIdentity(child) {
-  if (
-    child === null ||
-    typeof child !== "object" ||
-    typeof child.once !== "function" ||
-    typeof child.removeListener !== "function" ||
-    typeof child.kill !== "function" ||
-    !Number.isSafeInteger(child.pid) ||
-    child.pid <= 0
-  ) {
+  try {
+    if (
+      child === null ||
+      typeof child !== "object" ||
+      typeof child.once !== "function" ||
+      typeof child.removeListener !== "function" ||
+      typeof child.kill !== "function" ||
+      !Number.isSafeInteger(child.pid) ||
+      child.pid <= 0
+    ) {
+      return undefined;
+    }
+    return child.pid;
+  } catch {
     return undefined;
   }
-  return child.pid;
 }
 
 // One namespace hash is a single-use identity for exactly one controlled
@@ -234,14 +249,27 @@ function safeDetach(child, event, handler, attached) {
   }
 }
 
+// Every handle this module has ever attached the best-effort "error" guard
+// (below) to, independent of how many times that same handle is later
+// rejected again (e.g. a replayed, already-released handle offered back
+// under several different new namespaces — see `everAdoptedProcesses`).
+// Without this, each repeated rejection of the exact same object would
+// stack another no-op listener onto it, growing without bound. See the
+// round-6 F2 resource fix.
+const guardedProcesses = new WeakSet();
+
 // A handle this module refuses to adopt (a reused/aliased identity, or no
 // verifiable pid at all) never gets exit tracking or a signal — but if it
 // later emits an unsolicited, asynchronous "error" event on its own with no
 // listener at all, Node's EventEmitter throws that as an uncaught exception
 // process-wide. A single best-effort no-op listener prevents that crash
 // without this module taking on any other responsibility for a handle it
-// never claimed ownership of. See the round-4 F2/F4 fix.
+// never claimed ownership of. Idempotent: attaches at most once per handle,
+// no matter how many times that same handle is later offered and rejected
+// again. See the round-4 F2/F4 fix and the round-6 F2 resource fix.
 function guardAgainstUnlistenedError(child) {
+  if (guardedProcesses.has(child)) return;
+  guardedProcesses.add(child);
   safeAttach(child, "error", () => {}, true);
 }
 
@@ -255,6 +283,21 @@ function attachExitTracking(entry, child) {
       // fix. Natural exit while still `ready` (before any stop/cancel call)
       // must release the claim here; `release()` below is a no-op repeat.
       releaseClaimedIdentity(entry);
+      // A `release()` that already gave up waiting (`stop_timeout`/
+      // `cancel_timeout`) never detaches tracking or drops `entry.process`
+      // itself — see `release()`'s own comment: doing so on a merely
+      // *attempted* stop would permanently lose the ability to react to a
+      // real, later exit. This exit *is* that later arrival: perform the
+      // exact same detach-and-drop `release()`'s own confirmed branch would
+      // have done, exactly once, without touching the stop/cancel result
+      // that already settled (and was already reported) as timed out. See
+      // the round-6 F2 resource fix.
+      if (entry.lateCleanupPending) {
+        entry.lateCleanupPending = false;
+        entry.detachExitTracking?.();
+        entry.detachExitTracking = null;
+        entry.process = null;
+      }
     }
     if (!entry.terminalInfo) {
       entry.terminalInfo = info;
@@ -457,6 +500,18 @@ async function pollForObserved(
 // has already fired would let `pollForObserved`'s own loop keep running
 // (and keep re-invoking the driver) indefinitely on a broken/stuck
 // `now()`, long after this round has already concluded.
+//
+// Neither this backstop nor `realDeadlineAtMs` ever adds `BACKSTOP_HEADROOM_MS`
+// — see the round-6 F3 fix: a probe that never settles at all previously
+// waited `timeoutMs + BACKSTOP_HEADROOM_MS` (not the caller's own
+// `timeoutMs`) before this module ever signalled it, and — worse — a probe
+// that settles late with an otherwise-legitimate value anywhere inside that
+// padded window could still be read back as "observed"/"ready", exactly
+// the "treat the buffer as a success window" bug the round-6 review found.
+// This backstop is bounded by the caller's own `timeoutMs`, full stop; a
+// well-behaved injected clock's own in-loop checks (which run *before* this
+// ever needs to fire) are what let it legitimately resolve any amount of
+// virtual time earlier without ever racing this real timer at all.
 async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   const { now } = entry;
   const startedAtMs = now();
@@ -466,7 +521,7 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   // iterations purely in microtask-land (see the round-5 F3 deadline fix)
   // is still bounded even while the macrotask-phase `backstop` timer below
   // is starved of any chance to actually fire its callback.
-  const realDeadlineAtMs = Date.now() + timeoutMs + BACKSTOP_HEADROOM_MS;
+  const realDeadlineAtMs = Date.now() + timeoutMs;
   const abort = { fired: false, signal: null };
   let resolveAbortSignal;
   abort.signal = new Promise((resolve) => {
@@ -478,7 +533,7 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
       abort.fired = true;
       resolveAbortSignal();
       resolve({ outcome: "timedOut" });
-    }, timeoutMs + BACKSTOP_HEADROOM_MS);
+    }, timeoutMs);
   });
   try {
     const result = await Promise.race([
@@ -641,6 +696,15 @@ function release(entry) {
         entry.detachExitTracking?.();
         entry.detachExitTracking = null;
         entry.process = null;
+      } else {
+        // This attempt never confirmed the process gone — it may still be
+        // alive, and this module must keep refusing to adopt/signal its
+        // identity (see `releaseClaimedIdentity`'s own comment). But if it
+        // *does* eventually exit later, on its own, nothing else will ever
+        // run to detach this entry's listeners or drop its process
+        // reference — flag that a later `onExit` must finish that cleanup
+        // itself. See the round-6 F2 resource fix.
+        entry.lateCleanupPending = true;
       }
       resolveRelease(result);
     } catch (error) {
@@ -707,28 +771,6 @@ export async function startRuntime(request) {
     });
   }
 
-  const buildResult = checkBuild(build, "request.build", runNamespaceHash);
-  if (buildResult.status !== "pass") {
-    // Claim the namespace even on a build rejection so a second attempt under
-    // the same hash cannot race a first attempt that merely failed early.
-    const result = outcome("failed", {
-      reason: "build_rejected",
-      build: buildResult,
-      runNamespaceHash,
-      candidateSha,
-    });
-    registry.set(runNamespaceHash, {
-      status: "failed",
-      process: null,
-      exitInfo: undefined,
-      exitWaiters: [],
-      releasePromise: Promise.resolve({ confirmed: true }),
-      candidateSha,
-      result,
-    });
-    return result;
-  }
-
   const now = driver.now ?? defaultNow;
   const sleep = driver.sleep ?? defaultSleep;
   const pollIntervalMs = driver.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -770,7 +812,33 @@ export async function startRuntime(request) {
     result: null,
   };
   entry.resolveCancelSignal = resolveCancelSignal;
+  // Claim the namespace before ever calling `checkBuild` — see the
+  // round-6 F5 fix. `checkBuild` reads the caller's `build` object, and a
+  // property getter on it could reentrantly call `startRuntime` for this
+  // exact namespace. The previous ordering (check namespace, call
+  // `checkBuild`, *then* claim it) left exactly that synchronous gap
+  // between the dedup check and the actual claim open for an external
+  // callback triggered from inside `checkBuild` to run inside — letting a
+  // reentrant call spawn and register its own, independent entry for the
+  // same namespace, which this (outer) call's own later `registry.set`
+  // would then silently overwrite, orphaning the reentrant attempt's
+  // process forever. Claiming here first means a reentrant call now sees
+  // this namespace already registered and is rejected by the
+  // `namespace_already_used` check above before it ever spawns anything.
   registry.set(runNamespaceHash, entry);
+
+  const buildResult = checkBuild(build, "request.build", runNamespaceHash);
+  if (buildResult.status !== "pass") {
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "build_rejected",
+        build: buildResult,
+        runNamespaceHash,
+        candidateSha,
+      }),
+    );
+  }
 
   let child;
   try {
@@ -804,8 +872,19 @@ export async function startRuntime(request) {
     );
   }
 
+  // These are deliberately two separate checks, never collapsed into one
+  // "activelyOwnedElsewhere" boolean — see the round-6 F2 resource fix.
+  // `claimedProcesses.has(child)` means *this exact JS object* already has
+  // a real listener from its true owner permanently attached to it.
+  // `claimedProcessIds.has(processId)` only means *some* handle reporting
+  // this `pid` is actively owned — a driver that hands back a *different*
+  // wrapper object aliasing that same `pid` is still a distinct
+  // EventEmitter with zero listeners of its own; Node's listeners are
+  // per-object; attaching one to the true owner's object does nothing for
+  // this one.
+  const sameObjectActivelyOwned = claimedProcesses.has(child);
   const activelyOwnedElsewhere =
-    claimedProcesses.has(child) || claimedProcessIds.has(processId);
+    sameObjectActivelyOwned || claimedProcessIds.has(processId);
   if (activelyOwnedElsewhere || everAdoptedProcesses.has(child)) {
     // An existing, foreign-round, replayed, or otherwise reused identity —
     // whether via the exact same handle object (currently owned elsewhere,
@@ -813,16 +892,17 @@ export async function startRuntime(request) {
     // different wrapper reporting the same `pid`. This round never had its
     // own process — nothing to release, and no signal is ever sent to a
     // handle whose ownership was never confirmed as this round's.
-    if (!activelyOwnedElsewhere) {
-      // Not currently owned by any live entry (a replayed, already-
-      // released handle) — its true owner already detached its own
-      // listeners on confirmed release, so nothing else will ever attach a
-      // real one. Guard against an unsolicited later "error" crashing the
-      // process. A handle that *is* actively owned elsewhere already has
-      // its true owner's permanent listener; stacking another one here on
-      // every rejected replay attempt would leak a listener onto that
-      // other (unrelated) round's process for no benefit — see the
-      // round-5 F2 fix.
+    if (!sameObjectActivelyOwned) {
+      // This exact object has never had a listener of its own attached —
+      // either it is a different, pid-aliasing wrapper around an actively
+      // -owned identity (the true owner's listener lives on a *different*
+      // object and protects nothing here), or it is a replayed,
+      // already-released handle whose true owner already detached its own
+      // listeners on confirmed release. Either way, guard against an
+      // unsolicited later "error" crashing the process; `guardAgainstUnlistenedError`
+      // is itself idempotent per-object, so this never stacks a second
+      // listener on a handle already guarded. See the round-5 and
+      // round-6 F2 fixes.
       guardAgainstUnlistenedError(child);
     }
     resolveSpawnOutcome({ child: null });
@@ -966,6 +1046,47 @@ export async function startRuntime(request) {
   // what makes this genuinely the last point that can matter: every driver
   // call this function will ever make before the commit has already
   // happened by the time these checks run.
+  //
+  // `checkPreStart` is called *before* that synchronous re-check block, not
+  // after — see the round-6 F3/F4 fix. `checkPreStart` reads fields off
+  // `wait.observed`, a caller-supplied evidence object; a property getter
+  // on one of those fields could, as a side effect of merely being *read*,
+  // synchronously emit this round's own "exit", or reentrantly call
+  // `cancelRuntime` for this exact namespace (which itself synchronously
+  // sets `entry.cancelRequested` before its own first `await`), or simply
+  // throw. The round-4/round-5 fix's own re-check already runs *before*
+  // this call, so none of that would ever be seen: `entry.terminalInfo`/
+  // `entry.cancelRequested` would still read back their stale, pre-read
+  // values, and the "ready" commit below would go ahead regardless —
+  // despite a termination signal having already been sent as a side effect
+  // of a reentrant cancel in the meantime. Calling `checkPreStart` first,
+  // and running the re-check (and the final commit) only after every
+  // external read this attempt will ever perform has already happened, is
+  // what makes the re-check genuinely final. A throw from `checkPreStart`
+  // itself (e.g. a throwing getter) is handled the same bounded way as any
+  // other driver-adjacent failure here: released, settled, never left
+  // `starting` forever.
+  let preStartResult;
+  try {
+    preStartResult = checkPreStart(
+      wait.observed,
+      "request.preStart",
+      runNamespaceHash,
+    );
+  } catch (error) {
+    const released = await release(entry);
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "driver_error",
+        detail: error instanceof Error ? error.message : String(error),
+        runNamespaceHash,
+        candidateSha,
+        cleanupConfirmed: released.confirmed,
+      }),
+    );
+  }
+
   let deadlinePassed;
   try {
     deadlinePassed = now() > wait.deadlineAtMs;
@@ -1023,12 +1144,45 @@ export async function startRuntime(request) {
     );
   }
 
-  const preStartResult = checkPreStart(
-    wait.observed,
-    "request.preStart",
-    runNamespaceHash,
-  );
   if (preStartResult.status !== "pass") {
+    // The only evidence this attempt ever observed may itself be the proof
+    // that this handle was never this round's own process to begin with —
+    // see the round-6 F1 fix. `checkPreStart`'s own `runNamespaceHash`
+    // mismatch reason (readiness.mjs's sole cross-execution check) is
+    // derived directly from `wait.observed.runNamespaceHash`; read that
+    // same field here, directly, rather than string-matching
+    // `readiness.mjs`'s reason text. When it disagrees with this round's
+    // own `runNamespaceHash`, this module has affirmative evidence the
+    // observed process belongs to a different execution — not merely that
+    // its own spawn attempt failed pre-start checks — and must never send
+    // it a signal on that basis. The identity claim on this handle is
+    // never released either (`release()` is never called at all): a
+    // handle this module cannot prove is its own stays permanently
+    // quarantined against being adopted again, exactly like a confirmed
+    // reused handle, rather than risking a signal to a process that may
+    // still be very much alive and someone else's.
+    const evidenceNamespace =
+      wait.observed !== null &&
+      typeof wait.observed === "object" &&
+      "runNamespaceHash" in wait.observed
+        ? wait.observed.runNamespaceHash
+        : undefined;
+    if (
+      evidenceNamespace !== undefined &&
+      evidenceNamespace !== runNamespaceHash
+    ) {
+      return settleStarting(
+        entry,
+        outcome("failed", {
+          reason: "pre_start_rejected",
+          preStart: preStartResult,
+          runNamespaceHash,
+          candidateSha,
+          cleanupConfirmed: false,
+          cleanupSkipped: "observed_evidence_claims_different_execution",
+        }),
+      );
+    }
     const released = await release(entry);
     return settleStarting(
       entry,

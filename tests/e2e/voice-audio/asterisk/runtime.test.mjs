@@ -1987,6 +1987,522 @@ test("a poll loop spinning on an unadvancing driver clock and an immediately-res
   assert.equal(process_.calls[0], "SIGTERM");
 });
 
+// --- round-6 regressions (Codex2 review on 92e2e24862ac293a16cd0265b9db2a9e51cc3dbb) ---
+
+// F1 (new trigger): the only evidence this attempt ever actually observed
+// can itself be affirmative proof the handle was never this round's own
+// process — a driver that hands back a handle this module has never seen
+// before (so none of the reuse/replay/pid guards above ever fire) whose
+// pre-start evidence reports a *different* execution's runNamespaceHash.
+// Before the round-6 fix, this still sent SIGTERM to that handle on the
+// resulting pre_start_rejected outcome.
+test("startRuntime never signals a never-before-seen handle whose only observed evidence claims a different execution", async () => {
+  const ns = freshNamespace();
+  const foreign = freshNamespace();
+  const process_ = new FakeProcess();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(foreign),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "pre_start_rejected");
+  assert.equal(result.cleanupConfirmed, false);
+  assert.deepEqual(process_.calls, []);
+});
+
+// F1 companion (control, must not regress): when the observed evidence
+// genuinely matches this round's own namespace, readiness and stop/cancel
+// signalling proceed exactly as before — this module's inability to prove
+// a *first-seen* handle's OS-level provenance (see runtime.md) is not
+// grounds to withhold a signal once this round's own readiness evidence
+// has actually confirmed the handle.
+test("startRuntime still reaches ready and signals normally once observed evidence matches this round's own namespace", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "ready");
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped.status, "stopped");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F1 companion (control, must not regress): cancelling before the
+// pre-start probe has ever resolved at all carries no evidence either way
+// about the handle's provenance — this module still sends SIGTERM to the
+// process it itself spawned for this attempt, exactly as every cancel
+// -while-pending test elsewhere in this file already requires. The
+// round-6 review's own "immediate cancel also sends TERM" complaint about
+// a handle whose pre-start evidence had *already* reported a foreign
+// execution is addressed by the mismatched-evidence case above, not by
+// withholding a signal here too — doing so would break every ordinary
+// cancel-before-ready attempt this module makes, which never has any
+// pre-start evidence (foreign or otherwise) to go on at the point it is
+// cancelled.
+test("cancelRuntime still signals a process whose pre-start probe never resolved, even though no evidence yet confirms either way", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => new Promise(() => {}),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const cancelled = await cancelRuntime(ns);
+  const started = await startPromise;
+  assert.equal(started.status, "cancelled");
+  assert.equal(cancelled.status, "cancelled");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F2/F4 (new trigger): a handle whose `pid` is a throwing getter (not
+// merely a bad value) must settle `claimedProcessIdentity`'s own read
+// safely — before the round-6 fix this throw escaped `startRuntime`
+// entirely, leaving `entry.spawnOutcome` forever unresolved (so any later
+// `release()` — via `stopRuntime`/`cancelRuntime` — hung forever too).
+test("startRuntime settles as a bounded process_identity_missing failure, never a hung spawnOutcome, when reading pid itself throws", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  Object.defineProperty(process_, "pid", {
+    get() {
+      throw new Error("pid unavailable");
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_identity_missing");
+  assert.equal(inspectRuntime(ns).status, "failed");
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped.reason, "process_identity_missing");
+  const cancelled = await Promise.race([
+    cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
+    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 80)),
+  ]);
+  assert.equal(
+    cancelled.settled,
+    true,
+    "cancelRuntime must not hang waiting on a spawnOutcome that can now never resolve",
+  );
+  assert.deepEqual(process_.calls, []);
+});
+
+// F2 resource (new trigger): once `release()` has already given up without
+// confirming the process gone (`stop_timeout`), nothing previously ever
+// ran to detach this entry's exit/error tracking or drop its process
+// reference if the process *does* eventually, genuinely exit later —
+// `onExit` itself only ever released the pid claim, never the listeners or
+// `entry.process`. Before the round-6 fix this leaked both the listener
+// and the process handle itself for the rest of this module instance's
+// lifetime.
+test("a late exit after an unconfirmed stop_timeout detaches tracking and releases the process reference exactly once", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess({ exitOn: [] });
+  const driver = driverFor(process_, { probePreStart: () => preStart(ns) });
+  const started = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+    stopTimeoutMs: 12,
+  });
+  assert.equal(started.status, "ready");
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped.status, "failed");
+  assert.equal(stopped.reason, "stop_timeout");
+  assert.equal(process_.listenerCount("error"), 1);
+  assert.equal(process_.listenerCount("exit"), 1);
+
+  process_.emit("exit", null, "SIGKILL");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(
+    process_.listenerCount("error"),
+    0,
+    "the late exit must detach the error listener this module itself attached",
+  );
+  assert.equal(
+    process_.listenerCount("exit"),
+    0,
+    "the late exit must detach its own exit listener too",
+  );
+});
+
+test("a late exit after an unconfirmed stop_timeout lets the process handle itself become collectible", async (t) => {
+  if (typeof global.gc !== "function") {
+    t.skip(
+      "requires node --expose-gc (see runtime.md's offline verification commands)",
+    );
+    return;
+  }
+  async function cycle() {
+    const ns = freshNamespace();
+    const process_ = new FakeProcess({ exitOn: [] });
+    const ref = new WeakRef(process_);
+    const driver = driverFor(process_, { probePreStart: () => preStart(ns) });
+    const started = await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver,
+      readyTimeoutMs: 1000,
+      stopTimeoutMs: 12,
+    });
+    assert.equal(started.status, "ready");
+    const stopped = await stopRuntime(ns);
+    assert.equal(stopped.reason, "stop_timeout");
+    process_.emit("exit", null, "SIGKILL");
+    await new Promise((resolve) => setImmediate(resolve));
+    return ref;
+  }
+  const refs = [];
+  for (let i = 0; i < 6; i += 1) refs.push(await cycle());
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    global.gc();
+  }
+  const aliveCount = refs.filter((ref) => ref.deref() !== undefined).length;
+  assert.equal(
+    aliveCount,
+    0,
+    "every late-exited process handle must become collectible once its exit is finally confirmed",
+  );
+});
+
+// F2 resource (new trigger): rejecting the exact same already-released
+// handle again, under several different new namespaces in a row, must
+// never stack another best-effort "error" guard listener onto it each
+// time — the guard is per-handle, not per-rejection.
+test("repeatedly rejecting the same replayed handle across several new namespaces never stacks more than one guard listener", async () => {
+  const ns1 = freshNamespace();
+  const process_ = new FakeProcess();
+  await startRuntime({
+    isolation: isolation(ns1),
+    build: build(ns1),
+    driver: driverFor(process_, { probePreStart: () => preStart(ns1) }),
+    readyTimeoutMs: 1000,
+  });
+  await stopRuntime(ns1);
+  assert.equal(process_.listenerCount("error"), 0);
+
+  for (let i = 0; i < 3; i += 1) {
+    const ns = freshNamespace();
+    const result = await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver: driverFor(process_, { probePreStart: () => preStart(ns) }),
+      readyTimeoutMs: 1000,
+    });
+    assert.equal(result.reason, "process_handle_reused");
+    assert.equal(
+      process_.listenerCount("error"),
+      1,
+      `error listener count must stay at exactly 1 after rejection #${i + 1}`,
+    );
+  }
+});
+
+// F2 resource (new trigger): a *different* wrapper object reporting the
+// same `pid` as a currently, actively owned process is rejected via that
+// shared `pid` (not via object identity) — but it is a distinct
+// EventEmitter with zero listeners of its own; the true owner's listener
+// lives on the other object and protects nothing here. Before the
+// round-6 fix this handle was left with no guard at all, so an
+// unsolicited "error" on it would crash the process.
+test("rejecting a different handle that merely aliases an actively-owned pid still guards that distinct object against an unsolicited error", async () => {
+  const nsActive = freshNamespace();
+  const active = new FakeProcess();
+  await startRuntime({
+    isolation: isolation(nsActive),
+    build: build(nsActive),
+    driver: driverFor(active, { probePreStart: () => preStart(nsActive) }),
+    readyTimeoutMs: 1000,
+  });
+
+  const ns = freshNamespace();
+  const aliasing = new FakeProcess({ pid: active.pid });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: driverFor(aliasing, { probePreStart: () => preStart(ns) }),
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.reason, "process_handle_reused");
+  assert.equal(aliasing.listenerCount("error"), 1);
+  // Must not throw synchronously as an uncaught exception.
+  aliasing.emit("error", new Error("unsolicited error on the alias"));
+
+  await stopRuntime(nsActive);
+});
+
+// F3 (new trigger): with the default (real, non-injected) clock, a probe
+// that never resolves at all must only ever be bounded by the caller's own
+// `readyTimeoutMs`, never `readyTimeoutMs` plus this module's internal
+// backstop headroom. Before the round-6 fix this took roughly 65ms real
+// time (15ms + a 50ms backstop pad) instead of ~15ms, and still reported a
+// stale `waitedMs` equal to the nominal timeout rather than the real time
+// actually spent.
+test("the default real clock bounds an unresolving probe by the caller's own readyTimeoutMs, not a padded backstop window", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const startedAtMs = Date.now();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => new Promise(() => {}),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 15,
+    stopTimeoutMs: 150,
+  });
+  const elapsedMs = Date.now() - startedAtMs;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.equal(result.waitedMs, 15);
+  assert.ok(
+    elapsedMs < 50,
+    `expected this to resolve near the nominal 15ms deadline, not a padded ~65ms backstop; took ${elapsedMs}ms`,
+  );
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F3 (new trigger): a stuck injected clock (`now` always returns the same
+// value) combined with a probe that resolves via a genuine real timer must
+// still be bounded by the real-time equivalent of the caller's own nominal
+// deadline, not that deadline plus backstop headroom. Before the round-6
+// fix, a probe resolving with an otherwise-legitimate value anywhere inside
+// the padded window (here: 20ms real time, against a 5ms nominal deadline)
+// was read back as a stale "ready" instead of a timeout.
+test("a stuck driver clock paired with a probe resolving just inside the old backstop headroom still times out at the real nominal deadline", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () =>
+        new Promise((resolve) => setTimeout(() => resolve(preStart(ns)), 20)),
+      now: () => 0,
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 5,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.equal(result.waitedMs, 5);
+});
+
+// F3/F4 (new trigger): `checkPreStart` reads fields directly off the
+// caller-supplied evidence object (`wait.observed`); a property getter on
+// one of those fields can, as a side effect of merely being *read*,
+// synchronously confirm this round's own exit. Before the round-6 fix, the
+// synchronous cancel/exit/deadline re-check ran *before* this read, so a
+// side effect produced *during* the read was never seen again, and this
+// round could still commit "ready" over a process it had in fact already
+// observed exit.
+test("an exit emitted as a side effect of reading pre-start evidence still fails readiness, not a stale ready", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const evidence = preStart(ns);
+  let read = false;
+  Object.defineProperty(evidence, "coreVersion", {
+    get() {
+      if (!read) {
+        read = true;
+        process_.emit("exit", null, "SIGTERM");
+      }
+      return PINS.asteriskVersion;
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => evidence,
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "process_exited_before_ready");
+  // The exit was simulated directly (not via kill()); no signal is sent for
+  // a process already confirmed gone.
+  assert.deepEqual(process_.calls, []);
+});
+
+// F3/F4 (new trigger): the same reentrancy window, but the evidence getter
+// instead reentrantly cancels this exact in-flight attempt. Both the start
+// and the cancel must agree it was cancelled, with the signal actually
+// sent by that cancellation — never both silently reporting "ready" despite
+// a termination signal already having gone out underneath them.
+test("a cancellation triggered as a side effect of reading pre-start evidence wins over readiness, not a stale ready", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const evidence = preStart(ns);
+  let read = false;
+  let cancelPromise;
+  Object.defineProperty(evidence, "coreVersion", {
+    get() {
+      if (!read) {
+        read = true;
+        cancelPromise = cancelRuntime(ns);
+      }
+      return PINS.asteriskVersion;
+    },
+  });
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => evidence,
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  const result = await startPromise;
+  const cancelResult = await cancelPromise;
+  assert.equal(result.status, "cancelled");
+  assert.equal(cancelResult.status, "cancelled");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F3/F4 (new trigger): a throwing evidence getter must settle this attempt
+// the same bounded way as any other driver-adjacent failure encountered
+// while reading pre-start evidence — released, settled, never left
+// `starting` forever with zero cleanup.
+test("a throwing pre-start evidence getter settles as a bounded driver_error with cleanup attempted, not a stuck starting state", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const evidence = preStart(ns);
+  Object.defineProperty(evidence, "coreVersion", {
+    get() {
+      throw new Error("evidence read boom");
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => evidence,
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "driver_error");
+  assert.equal(inspectRuntime(ns).status, "failed");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F5 (new trigger): `checkBuild` reads fields directly off the caller
+// -supplied `build` object; a property getter on one of those fields can,
+// as a side effect of merely being *read* during the outer call's own
+// build check, synchronously call `startRuntime` again for the exact same
+// namespace. Before the round-6 fix, the namespace claim (`registry.set`)
+// happened only *after* `checkBuild` returned, so this reentrant inner
+// call still saw the namespace as unclaimed, spawned its own process, and
+// registered its own entry — which the outer call's own, later
+// `registry.set` for the same namespace then silently overwrote, orphaning
+// the inner attempt's process with no signal ever sent to it again.
+test("a reentrant startRuntime call for the same namespace from inside checkBuild's own evidence read is rejected before it can spawn anything", async () => {
+  const ns = freshNamespace();
+  const outerProcess = new FakeProcess();
+  const innerProcess = new FakeProcess();
+  const buildEvidence = build(ns);
+  let read = false;
+  let innerResultPromise;
+  Object.defineProperty(buildEvidence, "asteriskVersion", {
+    get() {
+      if (!read) {
+        read = true;
+        innerResultPromise = startRuntime({
+          isolation: isolation(ns),
+          build: build(ns),
+          driver: {
+            spawn: () => innerProcess,
+            probePreStart: () => preStart(ns),
+            pollIntervalMs: 1,
+            stopGraceMs: 40,
+          },
+          readyTimeoutMs: 500,
+          stopTimeoutMs: 150,
+        });
+      }
+      return PINS.asteriskVersion;
+    },
+  });
+  const outerResult = await startRuntime({
+    isolation: isolation(ns),
+    build: buildEvidence,
+    driver: {
+      spawn: () => outerProcess,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  const innerResult = await innerResultPromise;
+  assert.equal(outerResult.status, "ready");
+  assert.equal(innerResult.status, "failed");
+  assert.equal(innerResult.reason, "namespace_already_used");
+  assert.deepEqual(innerProcess.calls, []);
+
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped.status, "stopped");
+  assert.deepEqual(outerProcess.calls, ["SIGTERM"]);
+});
+
 // --- inspectRuntime -----------------------------------------------------
 
 test("inspectRuntime reports undefined for a namespace this module has never seen", () => {
