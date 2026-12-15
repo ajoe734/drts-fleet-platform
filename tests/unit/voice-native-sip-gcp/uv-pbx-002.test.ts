@@ -684,6 +684,85 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(JSON.stringify(result).includes(caller)).toBe(false);
   });
 
+  it("keeps the first caller assertion, including unknown, across replicas and changed retries", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const repo = repository as unknown as VoiceBookingRepository;
+    const scope = new VoiceLineScopeService(repo);
+    const resolve = vi.spyOn(scope, "resolveLineScope");
+    const replica = () =>
+      new VoicePbxAdmissionService(scope, repo, capabilityIssuer);
+    const sessions = new VoiceSessionRepository({
+      isEnabled: () => true,
+      query: repository.db.query,
+    } as never);
+    const line = {
+      providerAccountId: LINE_BINDING.providerAccountId,
+      dnis: LINE_BINDING.dnis,
+    };
+    const first = "0900000001";
+    const second = "+12025550123";
+    const invalid = [
+      undefined,
+      null,
+      12345678,
+      [first],
+      { number: first },
+      "",
+      "   ",
+      "anonymous",
+      "withheld",
+      "private",
+      "unknown",
+      "0000000000",
+      "+0123456789",
+      "1".repeat(7),
+      "1".repeat(16),
+      "12-345678",
+      "12345678\n",
+      "tel:" + first,
+    ];
+    for (const phone of [...invalid, first, second]) {
+      const call = { ...line, providerCallId: randomUUID() };
+      // A missing property is the original worker wire shape. Other JSON
+      // types exercise the API independently of the worker's validation.
+      const input =
+        phone === undefined ? call : { ...call, assertedCallerPhone: phone };
+      const admitted = await replica().admitCall(
+        systemIdentity("ari-controller-1"),
+        input as Parameters<VoicePbxAdmissionService["admitCall"]>[1],
+      );
+      const expected = phone === first || phone === second ? phone : null;
+      const retry = await replica().admitCall(
+        systemIdentity("ari-controller-2"),
+        {
+          ...call,
+          assertedCallerPhone: phone === second ? first : second,
+        },
+      );
+      expect(retry.sessionId).toBe(admitted.sessionId);
+      expect(retry.brandId).toBe(LINE_BINDING.brandId);
+      expect(retry.lineBindingId).toBe(LINE_BINDING.lineBindingId);
+      expect(
+        (await sessions.findAssertedCallerPhone(retry.sessionId)) === expected,
+      ).toBe(true);
+    }
+    expect(resolve).toHaveBeenCalledTimes((invalid.length + 2) * 2);
+    expect(
+      resolve.mock.calls.every(
+        ([arg]) =>
+          Object.keys(arg).length === 2 &&
+          arg.dnis === line.dnis &&
+          arg.providerAccountId === line.providerAccountId,
+      ),
+    ).toBe(true);
+    expect(repository.db.sessions.size).toBe(invalid.length + 2);
+    expect(repository.db.crmCalls.size).toBe(repository.db.sessions.size);
+    expect(repository.db.ledger.size).toBe(repository.db.sessions.size);
+  });
+
   it("admits a normal inbound call entry point: resolves line scope and mints an 'admit' token that verifies back to the same session", async () => {
     const repository = fakeRepository({
       bindings: [LINE_BINDING],
@@ -1681,7 +1760,8 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       inboundStasisStart("chan-1", "0288001000", "0912345678"),
     );
 
-    const { assertedCallerPhone, ...route } = admission.admitCall.mock.calls[0]![0];
+    const { assertedCallerPhone, ...route } =
+      admission.admitCall.mock.calls[0]![0];
     expect(assertedCallerPhone === "0912345678").toBe(true);
     expect(route).toEqual({
       providerAccountId: "carrier-trunk",
@@ -1698,6 +1778,61 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       channelId: "chan-1",
       sessionId: "session-1",
     });
+  });
+
+  it("answers hidden or malformed calls without inferring ANI from another channel field", async () => {
+    for (const ani of [
+      undefined,
+      "anonymous",
+      "",
+      "  ",
+      "hidden",
+      "1".repeat(100_000),
+      "1234#5678",
+    ]) {
+      const ari = new FakeAriClient();
+      const admission = fakeAdmissionPort(() => ({
+        sessionId: "session-1",
+        callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }));
+      const controller = new StasisCallController(
+        ari,
+        admission,
+        CONTROLLER_OPTIONS,
+      );
+      const event = inboundStasisStart("chan-1", LINE_BINDING.dnis, ani ?? "");
+      if (ani === undefined) event.args.pop();
+      event.channel.caller = { number: "+12025550123" };
+      event.channel.channelvars = { CALLERID: "+12025550124" };
+      await controller.handleEvent(event);
+      expect(ari.calls).toContain("answer:chan-1");
+      expect(
+        Object.hasOwn(
+          admission.admitCall.mock.calls[0]![0],
+          "assertedCallerPhone",
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("does not publish echoed caller information in admission errors", async () => {
+    const ari = new FakeAriClient();
+    const caller = "+12025550123";
+    const controller = new StasisCallController(
+      ari,
+      fakeAdmissionPort(() => {
+        throw new Error("upstream echoed " + caller);
+      }),
+      CONTROLLER_OPTIONS,
+    );
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", LINE_BINDING.dnis, caller),
+    );
+    expect(rejected).toHaveBeenCalledOnce();
+    expect(JSON.stringify(rejected.mock.calls).includes(caller)).toBe(false);
   });
 
   it("completes paired-channel correlation: the ExternalMedia leg's own StasisStart is bridged only after matching the sessionId correlator and channel id this controller itself created", async () => {

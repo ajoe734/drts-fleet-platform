@@ -764,13 +764,24 @@ export class VoiceApiClient {
     const idempotencyKey = createHash("sha256")
       .update(`${admission.providerAccountId}\u0000${admission.providerCallId}`)
       .digest("hex");
-    return this.requestWithWorkloadIdentity(
-      "POST",
-      "/callcenter/voice/pbx/admissions",
-      admission,
-      signal,
-      idempotencyKey,
-    );
+    try {
+      return await this.requestWithWorkloadIdentity(
+        "POST",
+        "/callcenter/voice/pbx/admissions",
+        admission,
+        signal,
+        idempotencyKey,
+      );
+    } catch (error) {
+      if (!admission.assertedCallerPhone) throw error;
+      // A proxy or transport error can echo the POST body. Keep only a
+      // machine code and never forward free text from a numbered admission.
+      const code =
+        error instanceof VoiceApiError && /^VOICE_[A-Z_]+$/.test(error.code)
+          ? error.code
+          : "VOICE_PBX_ADMISSION_FAILED";
+      throw new VoiceApiError(code, "PBX admission failed");
+    }
   }
 
   /**
