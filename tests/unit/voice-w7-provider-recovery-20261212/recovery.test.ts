@@ -1,9 +1,16 @@
+import { randomBytes } from "node:crypto";
+import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import {
+  callbackOtpProvider,
+  verifyCallbackContact,
+} from "../voice-r03-callback-recipient-20261210/verified-callback";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { EventEmitter } from "node:events";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   voiceToolExecutionRequestSchema,
   voiceDialogueSnapshotContentSchema,
+  type VoiceAgentToolCall,
   type VoiceToolExecutionResult,
   type VoiceToolExecutionRequest,
 } from "@drts/contracts";
@@ -24,6 +31,7 @@ import {
   createNativeToolCallExecutor,
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import {
+  buildTrustedExecutionContext,
   VoiceApiClient,
   type PersistDialogueSnapshotCommand,
 } from "../../../apps/voice-media-worker/src/server/voice-api-client";
@@ -1130,56 +1138,172 @@ it.each(["active", "connecting"])(
   },
 );
 
-it("VA-R06 B revalidates on the same domain intent with a different proposal and reconciles it again", async () => {
-  const f = await setup();
+// The API and worker see the same stored snapshot. Only storage, external
+// verifiers, pricing and order reads are supplied by the fixture.
+function domain(f: Awaited<ReturnType<typeof setup>>) {
   f.store.snapshot = null;
-  type Intent = {
-    taskRef: string;
-    operationRef: string;
-    effect: string;
-    voiceSessionId: string;
-    action: string;
+  const claims = {
+    voiceSessionId: "voice",
+    resourceScopeId: "scope",
+    routeProfileVersion: 2,
+    leaseEpoch: 3,
   };
+  type Intent = Parameters<VoiceBookingRepository["createOrGetTaskIntent"]>[0];
+  type Proposal = Parameters<VoiceBookingRepository["createProposal"]>[0];
   const intents: Intent[] = [];
-  const proposals: string[] = [];
+  const rows = new Map<string, Intent & { intentId: string; status: string }>();
+  const proposals = new Map<
+    string,
+    Proposal & { proposalId: string; status: string }
+  >();
+  const events: object[] = [];
+  const grants: object[] = [];
+  const state = {
+    session: {} as Record<string, unknown>,
+    receipt: null as object | null,
+    command: null as object | null,
+    eligibility: "eligible_auto",
+  };
   const repository = {
-    findSessionById: async () => ({ callId: "call" }),
-    findResourceScopeById: async () => ({ scopeId: "scope", version: 1 }),
+    isEnabled: () => true,
+    withTransaction: async (run: (tx: object) => Promise<unknown>) =>
+      run({ query: vi.fn() }),
+    findSessionById: async () => ({
+      ...claims,
+      callId: "call",
+      controlOwner: "ai",
+      conversationMode: "active",
+      sessionVersion: f.session.session_version,
+      inputEpoch: f.session.input_epoch,
+      ...state.session,
+    }),
+    findResourceScopeById: async () => ({
+      scopeId: "scope",
+      version: 1,
+      brandId: "brand",
+      status: "active",
+    }),
     findResolvedLocationByRef: async (
       _session: string,
       locationRef: string,
     ) => ({ locationRef }),
+    listCallResourceLinks: async (_sid: string, type: string) => [
+      { resourceRef: type === "order" ? "order" : "case" },
+    ],
+    listActiveIdentityGrants: async (_sid: string, purpose: string) =>
+      purpose === "callback_contact"
+        ? grants
+        : [
+            {
+              purpose,
+              grantRef: "grant",
+              allowedResourceRefs: ["order", "other"],
+            },
+          ],
+    createIdentityGrant: async (grant: object) => {
+      grants.push(grant);
+      return grant;
+    },
+    listApplicationEvents: async () => events,
+    appendApplicationEvent: async (event: object) => {
+      events.push(event);
+      return event;
+    },
     createOrGetTaskIntent: async (intent: Intent) => {
       intents.push(intent);
-      return { ...intent, intentId: intent.operationRef, status: "drafting" };
+      if (!rows.has(intent.operationRef))
+        rows.set(intent.operationRef, {
+          ...intent,
+          intentId: "id-" + intent.operationRef,
+          status:
+            intent.effect === "create_booking" ? "drafting" : "collecting",
+        });
+      return rows.get(intent.operationRef);
     },
-    createProposal: async (p: { proposalRef: string }) => {
-      proposals.push(p.proposalRef);
-      return p;
+    createProposal: async (p: Proposal) => {
+      if (!proposals.has(p.proposalRef))
+        proposals.set(p.proposalRef, {
+          ...p,
+          proposalId: "id-" + p.proposalRef,
+          status: "prepared",
+        });
+      return proposals.get(p.proposalRef);
     },
-    listSessionIntents: async () =>
-      intents.map((i) => ({
-        ...i,
-        intentId: i.operationRef,
-        status: "drafting",
-      })),
-    findIntentByOperationRef: async (_session: string, ref: string) => {
-      const intent = intents.find((i) => i.operationRef === ref);
-      return intent ? { ...intent, intentId: ref, status: "drafting" } : null;
+    findProposalByRef: async (ref: string) => proposals.get(ref) ?? null,
+    updateProposalStatus: async (id: string, status: string) => {
+      const p = [...proposals.values()].find((p) => p.proposalId === id)!;
+      p.status = status;
     },
-    findReceiptByActionKey: async () => null,
-    findOperationReceiptByExecutionRef: async () => null,
+    listSessionIntents: async () => [...rows.values()],
+    findIntentByOperationRef: async (_session: string, ref: string) =>
+      rows.get(ref) ?? null,
+    findReceiptByActionKey: async () => state.command,
+    findOperationReceiptByExecutionRef: async () => state.receipt,
+    findActiveSessionConfirmation: async () => null,
   };
-  const ports = new VoiceDomainToolPorts({} as never, undefined, undefined, {
-    repository,
-  } as never);
-  f.store.execute = ({ toolCall, trustedContext }) =>
+  const sessions = {
+    getDialogueSnapshotRestoration: (sid: string) =>
+      f.api.getDialogueSnapshotRestoration(sid, "fixture"),
+  };
+  const ports = new VoiceDomainToolPorts(
+    {} as never,
+    undefined,
+    undefined,
+    {
+      repository,
+      sessions,
+      contacts: { getCallbackContactVersion: async () => 1 },
+    } as never,
+    undefined,
+    undefined,
+    {
+      otp: callbackOtpProvider(),
+      ownedMobility: {
+        getOrderForRead: async (orderId: string) => ({
+          orderId,
+          status: "pending",
+          aggregateVersion: 1,
+        }),
+      },
+      paymentRefund: {
+        evaluateVoiceRefundEligibility: async () => ({
+          eligibility: state.eligibility,
+          refundableAmountMinor: 100,
+          currency: "TWD",
+          reason: "policy",
+        }),
+      },
+    } as never,
+  );
+  const execute = ({ toolCall, trustedContext }: VoiceToolExecutionRequest) =>
     ports.executeToolCall(toolCall, {
       trustedContext,
-      claims: { voiceSessionId: "voice", resourceScopeId: "scope" } as never,
-      authorizedOrderIds: [],
+      claims: claims as never,
+      authorizedOrderIds: ["order", "other"],
       signal: f.access.signal,
+      verifiedCallScope: {
+        lineBindingId: "line",
+        resourceScope: { brandId: "brand", runtimeMapping: {} },
+      },
     });
+  f.store.execute = execute;
+  const invoke = (toolCall: VoiceAgentToolCall, generation = 2, id = "two") =>
+    execute({
+      toolCall,
+      trustedContext: buildTrustedExecutionContext({
+        ...claims,
+        sessionVersion: f.session.session_version,
+        inputEpoch: f.session.input_epoch,
+        providerConnectionGeneration: generation,
+        providerCallId: id,
+      }),
+    });
+  return { intents, rows, proposals, state, invoke };
+}
+
+it("VA-R06 B revalidates on the same domain intent with a different proposal and reconciles it again", async () => {
+  const f = await setup();
+  const { intents, proposals, rows } = domain(f);
   const first = f.wires[0]!;
   first.ready();
   first.start("initial");
@@ -1202,7 +1326,8 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
     intents[0]!.operationRef,
     intents[0]!.operationRef,
   ]);
-  expect(new Set(proposals).size).toBe(2);
+  expect(proposals.size).toBe(2);
+  expect(rows.size).toBe(1);
   expect(second.outputs()).toEqual([["two", "ok"]]);
   second.close();
   await tick(500);
@@ -1217,6 +1342,220 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
     { operation_ref: intents[0]!.operationRef },
     { operation_ref: intents[0]!.operationRef },
   ]);
+});
+
+const changes = {
+  booking_ref: "order",
+  changes: { passenger_count: 2 },
+  task_ref: "next",
+};
+const refund = { booking_ref: "order", reason: "duplicate", task_ref: "next" };
+const customerCase = {
+  task_ref: "next",
+  category: "complaint",
+  description: "late pickup",
+  booking_ref: "order",
+};
+it.each([
+  ["prepare_booking_change", "change_booking", changes],
+  [
+    "prepare_booking_cancellation",
+    "cancel_booking",
+    { task_ref: "next", booking_ref: "order" },
+  ],
+  ["prepare_refund", "execute_policy_refund", refund],
+  ["prepare_refund", "submit_refund_review", refund],
+  [
+    "prepare_customer_case",
+    "create_customer_case",
+    { ...customerCase, mode: "create" },
+  ],
+  [
+    "prepare_customer_case",
+    "append_customer_case",
+    { ...customerCase, mode: "append", case_ref: "case" },
+  ],
+  [
+    "prepare_callback",
+    "schedule_callback",
+    { task_ref: "next", callback_window: "tomorrow", pending_goal: "support" },
+  ],
+] as const)(
+  "VA-R06 B resumes %s (%s) and replaces the expired proposal",
+  async (name, effect, params) => {
+    const f = await setup();
+    const d = domain(f);
+    const args = { ...params };
+    if (effect === "submit_refund_review")
+      d.state.eligibility = "review_required";
+    if (name === "prepare_callback") {
+      vi.stubEnv(
+        "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+        randomBytes(32).toString("base64"),
+      );
+      vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+      onTestFinished(() => vi.unstubAllEnvs());
+      Object.assign(args, {
+        contact_ref: await verifyCallbackContact((call) =>
+          d.invoke(call, 1, "verify"),
+        ),
+      });
+    }
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, args);
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    const original = [...d.proposals.values()][0]!;
+    expect(original.effect).toBe(effect);
+    original.expiresAt = new Date(Date.now() - 1).toISOString();
+    first.close();
+    await tick(250);
+    const second = f.wires[1]!;
+    second.ready();
+    await tick();
+    second.start("resumed");
+    second.propose("resumed", "two", name, args);
+    await tick();
+    expect(d.rows.size).toBe(1);
+    expect(second.outputs()).toEqual([["two", "ok"]]);
+    expect(d.proposals.size).toBe(2);
+    const renewed = [...d.proposals.values()][1]!;
+    expect(renewed).toMatchObject({
+      operationRef: original.operationRef,
+      intentId: original.intentId,
+      effect,
+      proposalVersion: 2,
+      status: "prepared",
+    });
+    expect(Date.parse(renewed.expiresAt)).toBeGreaterThan(Date.now());
+    expect(f.store.writes[1]?.content.tasks?.[0]?.activeProposalRef).toBe(
+      renewed.proposalRef,
+    );
+  },
+);
+
+async function preparedDomain() {
+  const f = await setup();
+  const d = domain(f);
+  const first = f.wires[0]!;
+  first.ready();
+  first.start("initial");
+  first.propose("initial", "one", "prepare_booking", booking("next"));
+  await tick();
+  expect(first.outputs()).toEqual([["one", "ok"]]);
+  return {
+    ...d,
+    f,
+    row: [...d.rows.values()][0]!,
+    proposal: [...d.proposals.values()][0]!,
+  };
+}
+const prepare = (task = "next") =>
+  voiceToolExecutionRequestSchema.shape.toolCall.parse({
+    name: "prepare_booking",
+    args: booking(task),
+  });
+
+it.each([
+  "foreign session",
+  "foreign intent",
+  "foreign proposal",
+  "missing intent",
+  "wrong task",
+  "wrong action",
+  "wrong effect",
+  "wrong target",
+  "accepted",
+  "pending receipt",
+  "late command",
+  "missing snapshot",
+  "expired proposal replay",
+  "lease changed",
+  "conflicting operation",
+])(
+  "VA-R06 B refuses %s before writing a second intent or proposal",
+  async (reason) => {
+    const { f, state, row, proposal, rows, invoke, intents, proposals } =
+      await preparedDomain();
+    switch (reason) {
+      case "foreign session":
+        Object.assign(f.store.snapshot!, { voice_session_id: "other" });
+        break;
+      case "foreign intent":
+        row.voiceSessionId = "other";
+        break;
+      case "foreign proposal":
+        proposal.voiceSessionId = "other";
+        break;
+      case "missing intent":
+        rows.clear();
+        break;
+      case "wrong task":
+        row.taskRef = "other";
+        break;
+      case "wrong action":
+        row.action = "cancel_booking";
+        break;
+      case "wrong effect":
+        row.effect = "cancel_booking";
+        break;
+      case "wrong target":
+        row.targetResourceRef = "order";
+        break;
+      case "accepted":
+        row.status = "committed";
+        break;
+      case "pending receipt":
+        state.receipt = { state: "pending" };
+        break;
+      case "late command":
+        state.command = { status: "succeeded" };
+        break;
+      case "missing snapshot":
+        f.store.snapshot = null;
+        break;
+      case "lease changed":
+        state.session.leaseEpoch = 8;
+        break;
+      case "conflicting operation":
+        rows.set("other", { ...row, operationRef: "other", intentId: "other" });
+        break;
+      case "expired proposal replay": {
+        const result = await invoke(prepare());
+        expect(result.outcome).toBe("ok");
+        const current = proposals.get(String(result.data.proposal_ref))!;
+        current.expiresAt = new Date(Date.now() - 1).toISOString();
+        expect((await invoke(prepare())).outcome).toBe("rejected");
+        expect(proposals.size).toBe(2);
+        return;
+      }
+    }
+    expect((await invoke(prepare())).outcome).toBe("rejected");
+    expect(intents).toHaveLength(1);
+    expect(proposals.size).toBe(1);
+  },
+);
+
+it("VA-R06 B keeps same-event replay idempotent but scopes reused call IDs by generation", async () => {
+  const { invoke, proposal, proposals, rows } = await preparedDomain();
+  const next = await invoke(prepare(), 2, "one");
+  expect(next.outcome).toBe("ok");
+  expect(next.data.operation_ref).toBe(proposal.operationRef);
+  expect(next.data.proposal_ref).not.toBe(proposal.proposalRef);
+  expect(await invoke(prepare(), 2, "one")).toEqual(next);
+  expect(rows.size).toBe(1);
+  expect(proposals.size).toBe(2);
+});
+
+it("VA-R06 B permits a distinct task after acceptance without reusing its operation", async () => {
+  const { invoke, row, rows } = await preparedDomain();
+  row.status = "committed";
+  const result = await invoke(prepare("different"));
+  expect(result.outcome).toBe("ok");
+  expect(result.data.operation_ref).not.toBe(row.operationRef);
+  expect(rows.size).toBe(2);
 });
 
 it.each(["media.ready", "call.media_attached"])(
