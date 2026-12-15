@@ -650,13 +650,15 @@ export class NativeProviderRecovery {
       this.tasks.invalidateConfirmations();
     }
     const changed = this.tasks.record(call, callId, result, waiting);
-    if (!waiting) return changed;
+    // An active confirmation already has a durable prepare to reconcile.
+    // During a wait even that prepare was deferred, so cancellation above
+    // must save the operation even if its outcome is still pending.
+    if (!waiting) return changed?.status === "pending" ? undefined : changed;
     if (call.name !== "respond_to_confirmation") return;
-    if (result.data.replaced_handoff_ref != null)
-      requireValid(
-        changed?.kind === "callback" && changed.status === "succeeded",
-      );
-    if (changed?.kind !== "callback" || result.outcome !== "ok") return;
+    if (changed?.kind !== "callback" || result.outcome !== "ok") {
+      requireValid(result.data.replaced_handoff_ref == null);
+      return;
+    }
     // NativeTasks.record has already matched this exact fresh proposal,
     // execution, effect and operation. A non-replacing callback leaves the
     // queue intact, even with a successful receipt.

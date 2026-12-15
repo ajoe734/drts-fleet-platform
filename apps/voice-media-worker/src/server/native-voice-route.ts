@@ -1505,7 +1505,7 @@ export class NativeVoiceCallRoute {
             result,
             waitingForHandoff,
           );
-          if (changed && changed.status !== "pending") {
+          if (changed) {
             await this.recovery.persistTask(changed, signal);
             if (!isConnectionCurrent()) return;
             if (changed.status === "prepared")
