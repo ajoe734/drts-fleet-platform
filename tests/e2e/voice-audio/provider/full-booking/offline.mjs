@@ -789,3 +789,240 @@ test("stalls distinguish missing responses, ASR, unmapped questions, and handoff
       code,
     );
 });
+
+// Real Vertex framing, Gemini session, scheduling, tool executor and HTTP
+// serialization. Only the socket, admission inputs and HTTP peer are local.
+// Stop at the observed request with a transport failure, never resolve Geo.
+import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
+import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
+import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
+import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
+import apiClient from "../../../../../apps/voice-media-worker/src/server/voice-api-client.ts";
+import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
+import { setImmediate as drain } from "node:timers/promises";
+
+const vertex = {
+  provider: "gemini_vertex",
+  project: profile.project,
+  location: profile.region,
+  apiVersion: profile.protocol,
+  modelId: profile.model,
+};
+const endpoint = hosting.hostedNativeVoiceEndpoint(vertex);
+const privateMarker = "PRIVATE_WIRE_MARKER";
+const missing = { mode: "search", field: "pickup" };
+const complete = { ...missing, description: privateMarker };
+const locationCall = (id, args) => ({ id, name: "resolve_location", args });
+
+function localVertex(t, wrap = (Socket) => Socket) {
+  const sockets = [];
+  class MemorySocket extends EventTarget {
+    readyState = 1;
+    bufferedAmount = 0;
+    sent = [];
+    constructor() {
+      super();
+      sockets.push(this);
+    }
+    send(data) {
+      if (this.failSend) throw Error("offline send failure");
+      this.sent.push(data);
+    }
+    frame(value) {
+      const data = JSON.stringify(value);
+      this.dispatchEvent(new MessageEvent("message", { data }));
+    }
+    calls(...functionCalls) {
+      this.frame({ toolCall: { functionCalls } });
+    }
+    open() {
+      this.dispatchEvent(new Event("open"));
+      this.frame({ setupComplete: {} });
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(new Event("close"));
+    }
+    replies() {
+      return this.sent.flatMap(
+        (data) => JSON.parse(data).toolResponse?.functionResponses ?? [],
+      );
+    }
+  }
+  const factory = hosting.createHostedNativeVoiceTransportFactory(
+    vertex,
+    {
+      expiresAt: Date.now() + 30000,
+      signal: t.signal,
+      allowsTarget: (target) => target.modelId === profile.model,
+    },
+    wrap(MemorySocket),
+  );
+  const session = new gemini.GeminiLiveDuplexSession(factory, {
+    url: endpoint,
+    model: `projects/${profile.project}/locations/${profile.region}/publishers/google/models/${profile.model}`,
+    headers: { Authorization: "Bearer synthetic" },
+    voice: "Aoede",
+  });
+  const report = {
+    ...apiArgs.report,
+    api: [],
+    failures: [],
+    diagnostics: { codes: [] },
+  };
+  const core = createApiObserverCore(
+    ingressOptions(
+      {},
+      report,
+      async () =>
+        new Response("{}", {
+          status: 503,
+          headers: { "x-drts-candidate-sha": report.candidate_sha },
+        }),
+    ),
+  );
+  const client = new apiClient.VoiceApiClient({
+    baseUrl: "http://127.0.0.1",
+    async fetchImpl(url, { method, body }) {
+      const result = await core.handleRequest({
+        url: url.pathname,
+        method,
+        body,
+      });
+      return new Response(result.body, { status: result.statusCode });
+    },
+  });
+  const execute = wiring.createNativeToolCallExecutor({
+    getSession: async () => ({
+      session: {
+        voiceSessionId: "unit",
+        resourceScopeId: "scope",
+        sessionVersion: 1,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+      },
+    }),
+    issueCapability: async () => ({ token: "unit" }),
+    executeToolCall: client.executeToolCall.bind(client),
+  });
+  const route = new routes.NativeVoiceCallRoute({
+    sessionId: "unit",
+    scopeId: "scope",
+    principalId: "worker",
+    outputSampleRateHz: 8000,
+    pbx: { sendAudio() {}, flush() {} },
+    createDuplexSession: () => session,
+    executeToolCall: (...args) => execute("unit", ...args),
+  });
+  t.after(() => route.close());
+  const normal = sockets[0];
+  normal.open();
+  assert.ok(route.isConnected());
+  return {
+    normal,
+    report,
+    async confirmation() {
+      session.requestConfirmationDecision(
+        {
+          requestId: "unit",
+          instructions: privateMarker,
+          audio: Uint8Array.of(255),
+        },
+        t.signal,
+      );
+      const child = sockets[1];
+      child.open();
+      await drain();
+      return child;
+    },
+  };
+}
+
+const wireCases = [
+  // Incoming call, schema result, sent response class, observed HTTP requests.
+  [
+    "missing description",
+    locationCall("first", missing),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["same ID corrected", locationCall("first", complete), true, null, 0],
+  [
+    "new ID corrected",
+    locationCall("fresh", complete),
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  ["duplicate invalid", locationCall("fresh", missing), false, null, 0],
+  [
+    "args omitted",
+    { id: "omitted", name: "list_bookings" },
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  [
+    "args null",
+    { id: "explicit", name: "list_bookings", args: null },
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  [
+    "unknown key",
+    locationCall(privateMarker, {
+      ...complete,
+      [privateMarker]: privateMarker,
+    }),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["blank ID", locationCall(" ", missing), false, null, 0],
+  [
+    "long ID",
+    locationCall("x".repeat(154), missing),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["long valid args", locationCall("y".repeat(154), complete), true, null, 0],
+  [
+    "null field",
+    locationCall("null-field", { ...missing, description: null }),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+];
+
+test("Gemini schema, actual sends and API ingress are separate observations", async (t) => {
+  const { normal, report, confirmation } = localVertex(t);
+  for (const [label, call, accepted, code, requests] of wireCases) {
+    const before = report.api.length;
+    const sent = normal.replies().length;
+    const parsed = contracts.voiceAgentToolCallSchema.safeParse({
+      name: call.name,
+      args: call.args ?? {},
+    });
+    normal.calls(call);
+    await drain();
+    const replies = normal.replies().slice(sent);
+    assert.equal(parsed.success, accepted, label);
+    assert.equal(replies.length, Number(code !== null), label);
+    assert.equal(replies[0]?.response.error_code ?? null, code, label);
+    assert.equal(report.api.length - before, requests, label);
+    if (requests) assert.equal(report.api.at(-1).kind, "tool_execution");
+    t.diagnostic(
+      `${label} accepted=${parsed.success} reply=${code ?? "none"} api=${requests}`,
+    );
+  }
+  const child = await confirmation();
+  const count = normal.replies().length;
+  child.calls({ id: "first", name: "respond_to_confirmation", args: {} });
+  await drain();
+  assert.equal(child.replies().length, 0);
+  assert.equal(normal.replies().length, count);
+});
