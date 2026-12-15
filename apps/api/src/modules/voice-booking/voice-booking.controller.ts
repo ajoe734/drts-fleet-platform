@@ -2603,21 +2603,25 @@ export class VoiceBookingController {
     );
     if (confirmationId === undefined) {
       assertVoiceCapabilityScope(claims, "order_read_bound");
-      const session = await repository.findSessionById(sessionId);
-      if (
-        !session ||
-        session.resourceScopeId !== claims.resourceScopeId ||
-        session.routeProfileVersion !== claims.routeProfileVersion ||
-        session.leaseEpoch !== claims.leaseEpoch ||
-        session.controlOwner !== "ai" ||
-        session.dialogState === "closed"
-      ) {
-        throw new ApiRequestError(
-          403,
-          "VOICE_SCOPE_FORBIDDEN",
-          "The current booking receipt is unavailable.",
-        );
-      }
+    }
+    // Both aliases must fence a superseded reader before any receipt lookup,
+    // including a retry for a specific confirmation after a lost response.
+    const session = await repository.findSessionById(sessionId);
+    if (
+      !session ||
+      session.resourceScopeId !== claims.resourceScopeId ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      session.leaseEpoch !== claims.leaseEpoch ||
+      (confirmationId === undefined &&
+        (session.controlOwner !== "ai" || session.dialogState === "closed"))
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_FORBIDDEN",
+        "The current booking receipt is unavailable.",
+      );
+    }
+    if (confirmationId === undefined) {
       const commands = this.requireVoiceApplicationDependency(
         this.voiceBookingCommandService,
         "voiceBookingCommandService",
