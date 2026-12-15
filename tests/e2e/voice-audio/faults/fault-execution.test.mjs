@@ -1450,6 +1450,220 @@ test("executed assessment pins the original trigger across mutation, replay and 
   );
 });
 
+test("native Promise first reaction records on-time settlement before a competing deadline", async () => {
+  for (const result of [
+    "ok",
+    new Error("refused"),
+    new FaultExecutionCancelled("stop"),
+    "late",
+  ]) {
+    const clock = mutableClock(40);
+    const ledger = createFaultExecutionLedger();
+    const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 40)[0];
+    const gate = deferred();
+    const deadline = deferred();
+    let calls = 0;
+    const boundary = () => {
+      calls++;
+      return gate.promise;
+    };
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      { hangup: boundary },
+      clock,
+    );
+    const bounded = awaitFaultSettlement(record, deadline.promise);
+    await new Promise(setImmediate);
+    clock.advanceTo(result === "late" ? 80 : 79);
+    if (result instanceof Error) gate.reject(result);
+    else gate.resolve(result);
+    try {
+      await gate.promise;
+    } catch {
+      /* observe the boundary rejection */
+    }
+    if (result !== "late") {
+      assert.equal(
+        record.settledAtMs,
+        79,
+        "first native Promise reaction must classify at 79",
+      );
+      assert.equal(
+        record.status,
+        result === "ok"
+          ? "succeeded"
+          : result.message === "stop"
+            ? "cancelled"
+            : "failed",
+      );
+      assert.equal(record.cleanup, "clean");
+      assert.equal(
+        record.firstFailedStage,
+        result === "ok" ? null : "boundary",
+      );
+      assert.equal(record.reason, result === "ok" ? null : result.message);
+      assert.equal(
+        record.lastSuccessfulStage,
+        result === "ok" ? "settled" : "dispatched",
+      );
+      assert.equal(record.lateResult, null);
+    }
+    deadline.resolve(80);
+    await bounded;
+    await record.promise;
+    if (result === "late") {
+      assert.equal(record.status, "unknown");
+      assert.equal(record.cleanup, "timeout");
+      assert.equal(record.lateResult.status, "succeeded");
+    }
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        { hangup: boundary },
+        clock,
+      ),
+      record,
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+test("README settlement credits an on-time native Promise at later reassessment", async () => {
+  const ledger = createFaultExecutionLedger();
+  const gate = deferred();
+  const deadline = deferred();
+  const clock = mutableClock(20);
+  let calls = 0;
+  const boundaries = {
+    hangup: () => {
+      calls++;
+      return gate.promise;
+    },
+  };
+  const run = async (scheduleMs) => {
+    const schedule = scheduleFaults(hangupPlan, [hangupAccepted], scheduleMs);
+    const results = await Promise.all(
+      schedule.map(async (trigger) => {
+        const execution = executeFaultWithClock(
+          ledger,
+          runIdHash,
+          trigger,
+          boundaries,
+          clock,
+        );
+        if (execution.status === "ineligible") return execution;
+        await awaitFaultSettlement(execution, deadline.promise);
+        if (execution.status !== "succeeded" || execution.firstFailedStage)
+          return execution;
+        return assessExecutedRecovery(
+          execution,
+          trigger,
+          hangupObservations(),
+          clock(),
+          readback,
+        );
+      }),
+    );
+    return results[0];
+  };
+  const initial = run(20);
+  await new Promise(setImmediate);
+  clock.advanceTo(79);
+  gate.resolve("ok");
+  await gate.promise;
+  assert.equal((await initial).ok, true);
+  clock.advanceTo(80);
+  deadline.resolve(80);
+  clock.advanceTo(85);
+  assert.equal((await run(85)).ok, true);
+  assert.equal(calls, 1);
+});
+
+test("mismatched execution trigger keeps its official fault category ahead of missing proofs", async () => {
+  for (const overrides of [
+    { handoff: { handoffId: "h1", lease: 2, mediaAckVersion: 3 } },
+    { recoveryTimeoutMs: 49 },
+    { cleanupTimeoutMs: 1 },
+  ]) {
+    const ledger = createFaultExecutionLedger();
+    const trigger = scheduleFaults(
+      { ...hangupPlan, ...overrides },
+      [hangupAccepted],
+      20,
+    )[0];
+    const clock = mutableClock(20);
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      { hangup: () => "ok" },
+      clock,
+    );
+    await record.promise;
+    const replay = scheduleFaults(hangupPlan, [hangupAccepted], 85)[0];
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        replay,
+        {
+          hangup: () => {
+            throw Error("resent");
+          },
+        },
+        clock,
+      ),
+      record,
+    );
+    for (const missing of [null, "before", "confirmation"]) {
+      const observations = hangupObservations();
+      if (missing) delete observations[missing];
+      const verdict = assessExecutedRecovery(
+        record,
+        replay,
+        observations,
+        85,
+        readback,
+      );
+      assert.equal(verdict.firstFailedStage, "trigger");
+      assert.equal(verdict.reason, "execution_trigger_mismatch");
+      assert.equal(verdict.failureCategory, "SIP_SIGNALING");
+      assert.equal(
+        verdict.cleanup,
+        assessRecovery(trigger, observations, 85, readback).cleanup,
+      );
+    }
+  }
+  const record = executeFault(
+    createFaultExecutionLedger(),
+    runIdHash,
+    scheduleFaults(hangupPlan, [hangupAccepted], 20)[0],
+    { hangup: () => "ok" },
+    20,
+  );
+  await record.promise;
+  for (const [missing, stage, category] of [
+    ["before", "baseline", "TRANSACTION_RECEIPT"],
+    ["confirmation", "confirmation", "CONFIRMATION"],
+  ]) {
+    const observations = hangupObservations();
+    delete observations[missing];
+    const verdict = assessExecutedRecovery(
+      record,
+      structuredClone(record.triggerSnapshot),
+      observations,
+      85,
+      readback,
+    );
+    assert.equal(verdict.firstFailedStage, stage);
+    assert.equal(verdict.failureCategory, category);
+  }
+});
+
 test("earliest fault timing failure survives downstream receipt, handoff, recovery and cleanup failures", async () => {
   const ledger = createFaultExecutionLedger();
   const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];

@@ -309,19 +309,27 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
       // Read `then` only once. Promise.resolve(result) would read it again
       // for a foreign thenable; an accessor can return different functions
       // on successive reads (including undefined) and silently lose a reject.
-      // Assimilate the captured method asynchronously with its original
-      // receiver, retaining native Promise resolution/rejection semantics.
+      // Native promises already assimilated their result. Attach the first
+      // reaction directly: wrapping one in another Promise would add a
+      // microtask before reading the clock, allowing a deadline to overtake
+      // an already-observable boundary result. Foreign thenables still need
+      // Promise assimilation (including nested thenables), with their `then`
+      // getter read only once and their original receiver preserved.
       if (result !== null && result !== undefined) {
         const then = result.then;
-        if (fn(then))
+        if (fn(then)) {
+          const onFulfilled = (outcome) =>
+            settleBoundary(record, now, outcome, false, null);
+          const onRejected = (error) =>
+            settleBoundary(record, now, null, true, error);
+          if (result instanceof Promise && then === Promise.prototype.then)
+            return then.call(result, onFulfilled, onRejected);
           return Promise.resolve({
             then(resolve, reject) {
               then.call(result, resolve, reject);
             },
-          }).then(
-            (outcome) => settleBoundary(record, now, outcome, false, null),
-            (error) => settleBoundary(record, now, null, true, error),
-          );
+          }).then(onFulfilled, onRejected);
+        }
       }
     } catch (error) {
       return settleBoundary(record, now, null, true, error);
@@ -352,9 +360,13 @@ export function assessExecutedRecovery(
     // A different scheduling context must not claim this occurrence's result,
     // even when its dedupe key happens to match. Never widen the original
     // handoff or deadlines on a replay. Keep cleanup from the original proof.
+    // Force only the official trigger gate to fail so the category comes
+    // from this occurrence's pinned kind, independently of missing baseline
+    // or confirmation proofs in the caller's observations. Keep the real
+    // assessment above for its independent cleanup verdict.
     const faultCategory = assessRecovery(
-      snapshot,
-      { ...observed, fault: null },
+      { ...snapshot, status: "ineligible" },
+      {},
       nowMs,
       readback,
     ).failureCategory;
