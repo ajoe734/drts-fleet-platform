@@ -19,6 +19,10 @@ import {
   type AuthenticatedRequestLike,
   type BootstrapRequestIdentity,
 } from "../../src/common/auth";
+import { PassengerJwtService } from "../../src/common/auth/passenger-jwt.service";
+import { AuthController } from "../../src/modules/auth/auth.controller";
+import { CallcenterController } from "../../src/modules/callcenter/callcenter.controller";
+import { IdentityController } from "../../src/modules/identity/identity.controller";
 import {
   GOOGLE_WORKLOAD_IDENTITY_HEADER,
   GoogleWorkloadIdentityAdapter,
@@ -34,6 +38,8 @@ import {
 const issueScope = "voice:capability:issue";
 const account = "worker@unit.invalid";
 const audience = "https://voice-api.unit.invalid";
+const expiryRoute = "identity/privileged-role-grants/process-expiries";
+const workerRoutes = ["GET callcenter/voice/*", "POST callcenter/voice/*"];
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
 });
@@ -85,7 +91,25 @@ beforeAll(() => {
         serviceAccountEmail: account,
         allowedTokenAudiences: [audience],
         scopes: [issueScope],
-        routeScopes: ["GET callcenter/voice/*", "POST callcenter/voice/*"],
+        routeScopes: workerRoutes,
+      },
+      {
+        principalId: "wrong-route@unit.invalid",
+        allowedTokenAudiences: [audience],
+        scopes: [issueScope],
+        routeScopes: ["POST callcenter/voice/capabilities"],
+      },
+      {
+        principalId: "no-voice-scope@unit.invalid",
+        allowedTokenAudiences: [audience],
+        scopes: ["callcenter:read", "callcenter:write"],
+        routeScopes: workerRoutes,
+      },
+      {
+        principalId: "expiry@unit.invalid",
+        allowedTokenAudiences: [audience],
+        scopes: ["identity:write"],
+        routeScopes: ["POST " + expiryRoute],
       },
     ]),
   );
@@ -104,12 +128,12 @@ afterAll(() => {
   vi.unstubAllEnvs();
 });
 
-function fixture() {
+function fixture(sessions?: JwtAuthService) {
   const repo = new IdentityRepository();
   const adapter = new GoogleWorkloadIdentityAdapter(repo);
   const guard = new BootstrapAuthGuard(
     new Reflector(),
-    new JwtAuthService(repo),
+    sessions ?? new JwtAuthService(repo),
     undefined,
     undefined,
     undefined,
@@ -404,6 +428,225 @@ describe.each(dedicated)("$method $path dedicated verifier", (route) => {
         expect(readEvidence).not.toHaveBeenCalled();
       } else {
         await expect(result).rejects.toMatchObject({ code });
+      }
+    }
+  });
+});
+
+const management = routes.filter(({ realms }) => realms.includes("ops"));
+const admission = workloads.find(({ name }) => name === "admitPbxCall")!;
+
+function handoffs(token: string) {
+  return new ExecutionContextHost(
+    [
+      {
+        headers: { authorization: "Bearer " + token },
+        method: "GET",
+        originalUrl: "/api/callcenter/handoffs",
+      },
+    ],
+    CallcenterController,
+    CallcenterController.prototype.listHandoffs,
+  );
+}
+
+const userActors = {
+  ops: "ops_user",
+  platform: "platform_admin",
+  tenant: "tenant_admin",
+  partner: "partner_user",
+  driver: "driver_user",
+} as const;
+
+async function userToken(
+  auth: JwtAuthService,
+  realm: keyof typeof userActors,
+  scopes: string[],
+) {
+  const actorType = userActors[realm];
+  const { token } = await auth.issueSessionToken({
+    authMode: "jwt_bearer",
+    realm,
+    actorType,
+    actorId: randomUUID(),
+    tenantId: realm === "tenant" ? randomUUID() : null,
+    roleFamilies: [realm],
+    roles: [actorType],
+    scopes,
+  });
+  expect(await auth.verifyAccessToken(token)).toMatchObject({ realm, scopes });
+  return token;
+}
+
+describe("voice authorization boundaries", () => {
+  it.each([
+    [{ email: "unknown@unit.invalid" }, "WORKLOAD_PRINCIPAL_NOT_REGISTERED"],
+    [{ aud: "wrong-audience" }, "WORKLOAD_AUDIENCE_MISMATCH"],
+    [{ iss: "https://issuer.invalid" }, "WORKLOAD_ISSUER_MISMATCH"],
+    [{ email_verified: false }, "WORKLOAD_ASSERTION_INVALID"],
+    [{ email: "wrong-route@unit.invalid" }, "WORKLOAD_ROUTE_SCOPE_DENIED"],
+  ] as const)("denies workload claims %j", async (claims, code) => {
+    const { guard, adapter } = fixture();
+    const token = googleToken(claims);
+    const { request, context } = requestFor(admission, token);
+    await expect(
+      adapter.verifyServicePrincipal(
+        { [GOOGLE_WORKLOAD_IDENTITY_HEADER]: token },
+        { requestMethod: admission.method, requestPath: admission.originalUrl },
+      ),
+    ).rejects.toMatchObject({ code });
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      status: 401,
+      code: "JWT_INVALID",
+    });
+    expect(request.identity).toBeUndefined();
+  });
+
+  it("checks the signature on every use, including retries", async () => {
+    const { guard } = fixture();
+    const token = googleToken();
+    expect(await guard.canActivate(requestFor(admission, token).context)).toBe(
+      true,
+    );
+    const forged = token.slice(0, -8) + "invalid0";
+    await expect(
+      guard.canActivate(requestFor(admission, forged).context),
+    ).rejects.toMatchObject({ code: "JWT_INVALID" });
+  });
+
+  it("never substitutes callcenter scopes for voice issuance", async () => {
+    const { guard } = fixture();
+    const token = googleToken({ email: "no-voice-scope@unit.invalid" });
+    for (const route of workloads) {
+      await expect(
+        guard.canActivate(requestFor(route, token).context),
+        route.path,
+      ).rejects.toMatchObject({ code: "AUTH_SCOPE_DENIED" });
+    }
+  });
+
+  it("preserves one-time consumption on an unrelated system-only route", async () => {
+    const { guard } = fixture();
+    const token = googleToken({ email: "expiry@unit.invalid" });
+    const activate = () =>
+      guard.canActivate(
+        new ExecutionContextHost(
+          [
+            {
+              headers: { authorization: "Bearer " + token },
+              method: "POST",
+              originalUrl: "/api/" + expiryRoute,
+            },
+          ],
+          IdentityController,
+          IdentityController.prototype.processExpiredPrivilegedRoleGrants,
+        ),
+      );
+    expect(await activate()).toBe(true);
+    await expect(activate()).rejects.toMatchObject({ code: "JWT_INVALID" });
+  });
+
+  it.each(Object.keys(userActors) as (keyof typeof userActors)[])(
+    "excludes %s even with matching scopes",
+    async (realm) => {
+      const auth = new JwtAuthService();
+      const { guard } = fixture(auth);
+      const token = await userToken(auth, realm, [
+        issueScope,
+        "callcenter:read",
+        "callcenter:write",
+      ]);
+      for (const route of workloads) {
+        await expect(
+          guard.canActivate(requestFor(route, token).context),
+          route.path,
+        ).rejects.toMatchObject({ code: "AUTH_REALM_DENIED" });
+      }
+    },
+  );
+
+  it("excludes first-party passenger sessions and voice capabilities from worker authentication", async () => {
+    const { guard } = fixture();
+    const passengers = new PassengerJwtService();
+    const passenger = passengers.sign(
+      "drts_passenger_" + randomUUID(),
+      randomUUID(),
+    );
+    expect(passengers.verify(passenger)?.realm).toBe("passenger");
+    for (const token of [passenger, capabilityToken()]) {
+      for (const route of workloads) {
+        await expect(
+          guard.canActivate(requestFor(route, token).context),
+          route.path,
+        ).rejects.toMatchObject({ code: "JWT_INVALID" });
+      }
+    }
+  });
+
+  it.each(["platform", "ops"] as const)(
+    "keeps %s management reads and writes scoped",
+    async (realm) => {
+      const auth = new JwtAuthService();
+      const { guard } = fixture(auth);
+      const reader = await userToken(auth, realm, ["callcenter:read"]);
+      const writer = await userToken(auth, realm, ["callcenter:write"]);
+      expect(await guard.canActivate(handoffs(reader))).toBe(true);
+      await expect(guard.canActivate(handoffs(writer))).rejects.toMatchObject({
+        code: "AUTH_SCOPE_DENIED",
+      });
+      expect(management).toHaveLength(7);
+      for (const route of management) {
+        const [allowed, denied] =
+          route.method === "GET" ? [reader, writer] : [writer, reader];
+        expect(
+          await guard.canActivate(requestFor(route, allowed!).context),
+          route.path,
+        ).toBe(true);
+        await expect(
+          guard.canActivate(requestFor(route, denied!).context),
+          route.path,
+        ).rejects.toMatchObject({ code: "AUTH_SCOPE_DENIED" });
+      }
+    },
+  );
+
+  it("never promotes a capability or Google assertion on ordinary callcenter or voice management routes", async () => {
+    const { guard } = fixture();
+    for (const token of [capabilityToken(), googleToken()]) {
+      await expect(guard.canActivate(handoffs(token))).rejects.toMatchObject({
+        code: "JWT_INVALID",
+      });
+      for (const route of management) {
+        await expect(
+          guard.canActivate(requestFor(route, token).context),
+          route.path,
+        ).rejects.toMatchObject({ code: "JWT_INVALID" });
+      }
+    }
+  });
+
+  it("still checks bearers on unmarked OpenRoutes, even at the same URL", async () => {
+    const { guard } = fixture();
+    for (const originalUrl of [
+      "/api/auth/ops/login",
+      dedicated[0]!.originalUrl,
+    ]) {
+      for (const token of ["invalid", capabilityToken()]) {
+        const context = new ExecutionContextHost(
+          [
+            {
+              headers: { authorization: "Bearer " + token },
+              method: "GET",
+              originalUrl,
+            },
+          ],
+          AuthController,
+          AuthController.prototype.getOidcLoginUrl,
+        );
+        await expect(guard.canActivate(context)).rejects.toMatchObject({
+          status: 401,
+          code: "JWT_INVALID",
+        });
       }
     }
   });
