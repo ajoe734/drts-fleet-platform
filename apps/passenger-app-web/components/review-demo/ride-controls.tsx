@@ -4,6 +4,7 @@ import { t } from "./translations";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useReviewDemo, useTrialMode } from "./review-context";
+import { t as rideText } from "../ride/translations";
 import { passengerPaymentDisplay } from "../../../../packages/passenger-client/src/payment/state";
 
 // Re-read cadence for the same-order payment authority while it can still
@@ -17,11 +18,34 @@ const TERMINAL_PAYMENT_STATUSES = new Set(["refunded"]);
 
 type PaymentRead = { status?: string } | null;
 
+// RideDetailPage mounts the controls beside PassengerRidePage. Its completed
+// screen links to this order's receipt, even when the receipt isn't ready.
+// The rating UI is only a reason to re-read, never a source of payment facts.
+function ratingPhase(ride: Element, orderId: string) {
+  const receipt = `/rides/${encodeURIComponent(orderId)}/receipt`;
+  if (!ride.querySelector(`a[href="${receipt}"]`)) return;
+  for (const button of ride.querySelectorAll("button")) {
+    // Before a star is selected the submit button is disabled even for canRate.
+    if (button.textContent === rideText.SubmitRating) return "available";
+    if (button.textContent === rideText.RatingUnavailable) return "unavailable";
+  }
+  // RatingCard confirms a local POST. P5-09 can also arrive directly by SSE.
+  if (
+    ride.querySelector('[aria-live="polite"]')?.firstElementChild
+      ?.textContent === rideText.RatingSubmitted ||
+    (ride.querySelector('a[href="/"]') &&
+      ride.textContent?.includes(rideText.ThanksForRating))
+  )
+    return "submitted";
+}
+
 export function ReviewRideControls({ orderId }: { orderId: string }) {
   // The trial shows its own test-driver controls without the rehearsal UUID.
   const trial = useTrialMode();
   const review = useReviewDemo() && !trial;
+  const controls = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState("");
   const [paymentStatus, setPaymentStatus] = useState<string | undefined>();
   // Every authority read gets a sequence number; only the newest one may
@@ -60,12 +84,16 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
       );
     } catch {
       // A failed background read keeps the last authoritative message.
+    } finally {
+      if (forOrder === orderRef.current && seq === requestSeq.current)
+        setChecking(false);
     }
   }, [applyPayment]);
 
   useEffect(() => {
     // Never carry order A's payment message onto order B.
     setMessage("");
+    setChecking(false);
     setPaymentStatus(undefined);
     appliedSeq.current = requestSeq.current;
     if (!review) return;
@@ -79,6 +107,31 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
 
   const terminal =
     paymentStatus !== undefined && TERMINAL_PAYMENT_STATUSES.has(paymentStatus);
+  const watchRating = review && !terminal && paymentStatus !== "captured";
+  useEffect(() => {
+    if (!watchRating) return;
+    const ride = controls.current?.nextElementSibling;
+    if (!ride?.matches("main")) return;
+    // The mount read covers the initial screen. Only react to a transition
+    // committed by this sibling, not star selection or other screen updates.
+    let previous = ratingPhase(ride, orderId);
+    const observer = new MutationObserver(() => {
+      if (orderRef.current !== orderId) return;
+      const phase = ratingPhase(ride, orderId);
+      if (!phase || phase === previous) return;
+      previous = phase;
+      if (phase === "unavailable") return;
+      setChecking(true);
+      void readAuthority();
+    });
+    observer.observe(ride, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    return () => observer.disconnect();
+  }, [orderId, watchRating, readAuthority]);
+
   useEffect(() => {
     if (!review || terminal) return;
     const timer = setInterval(() => {
@@ -89,7 +142,7 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
 
   if (!review) return null;
   return (
-    <section aria-label={t.rideLabel} style={{ padding: 12 }}>
+    <section ref={controls} aria-label={t.rideLabel} style={{ padding: 12 }}>
       <p>
         {t.realOrderId}
         <output data-testid="review-order-id">{orderId}</output>
@@ -127,13 +180,15 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
               setMessage(t.retryFailed);
             }
           } finally {
+            if (forOrder === orderRef.current && seq === requestSeq.current)
+              setChecking(false);
             setBusy(false);
           }
         }}
       >
         {t.retryPayment}
       </button>
-      <p role="status">{message}</p>
+      <p role="status">{checking ? t.checkingPayment : message}</p>
       <Link href={`/review/records/${encodeURIComponent(orderId)}`}>
         {t.downloadRecord}
       </Link>

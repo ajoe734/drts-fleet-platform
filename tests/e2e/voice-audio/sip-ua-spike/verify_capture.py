@@ -29,6 +29,7 @@ MANIFEST_MEMBER = f"{PBX_PREFIX}/share/drts-build.json"
 REQUIRED_TIMING_MODULE = "res_timing_timerfd.so"
 TIMING_MODULE_MEMBER = f"{PBX_PREFIX}/lib/asterisk/modules/{REQUIRED_TIMING_MODULE}"
 ELF_MAGIC = b"\x7fELF"
+RECONSTRUCTED_TRACK_NAMES = ("caller-rtp.wav", "return-rtp.wav")
 
 
 @dataclass(frozen=True)
@@ -318,14 +319,58 @@ def rtp_stream(packets):
     return bytes(pcm), {"packets": len(packets), "arrival_jitter_ms": round(jitter * 1000 / RATE, 3)}
 
 
-def marker_times(packets, hz):
+def _tone_mask(packets, hz):
     return [
-        float(row["frame.time_relative"]) for row in packets
-        if count_tone(ulaw_to_pcm(bytes.fromhex(row["rtp.payload"].replace(":", ""))), hz)
+        bool(count_tone(ulaw_to_pcm(bytes.fromhex(row["rtp.payload"].replace(":", ""))), hz))
+        for row in packets
     ]
 
 
-def validate_trace(rows, call_id):
+def marker_times(packets, hz):
+    return [
+        float(row["frame.time_relative"])
+        for row, is_tone in zip(packets, _tone_mask(packets, hz)) if is_tone
+    ]
+
+
+FRAME_SECONDS = SAMPLES / RATE
+
+
+def _tone_segments(packets, hz):
+    """Group one direction's packets into maximal runs of consecutive frames carrying ``hz``.
+
+    Adjacency is taken from each packet's position in ``packets`` (already proven gapless and
+    in order by ``rtp_stream``'s sequence/timestamp-step check), not from arrival-time gaps:
+    capture jitter on a frame's arrival must not merge a run across an intervening silent RTP
+    packet, nor split a genuinely back-to-back run. A segment's end covers its last frame's
+    full 20 ms window, so a return packet arriving anywhere during that frame still counts.
+    """
+    segments = []
+    start = end = None
+    for row, is_tone in zip(packets, _tone_mask(packets, hz)):
+        if is_tone:
+            arrival = float(row["frame.time_relative"])
+            start = arrival if start is None else start
+            end = arrival
+        elif start is not None:
+            segments.append((start, end + FRAME_SECONDS))
+            start = end = None
+    if start is not None:
+        segments.append((start, end + FRAME_SECONDS))
+    return segments
+
+
+def validate_trace(rows, call_id, *, require_return_triggered=True):
+    """Validate one UA's SIP dialog and duplex RTP.
+
+    ``require_return_triggered`` gates the PJSUA2-only check that the return leg must start
+    before the caller's interruption segment (i.e. the interruption was triggered by the
+    return audio). SIPp's ``<pause>`` scheduling and baresip's fixed-delay ``/ausrc`` switch
+    their caller segment on a timer, independent of when the return leg happens to start, so
+    callers comparing scheduled playback must pass ``require_return_triggered=False``; the
+    two-segment caller ordering, the return leg starting no earlier than the caller's first
+    segment, and the sustained duplex-overlap requirement always apply regardless of this flag.
+    """
     require(all(row["ip.src"] == row["ip.dst"] == "127.0.0.1" for row in rows),
             "trace escaped the loopback profile")
     direction, ack, bye = dialog(rows, call_id)
@@ -344,9 +389,25 @@ def validate_trace(rows, call_id):
     interrupt = marker_times(outgoing, INTERRUPT_HZ)
     returned = marker_times(incoming, RETURN_HZ)
     require(min(len(first), len(interrupt), len(returned)) >= MIN_MARKERS, "missing synthetic WAV marker on wire")
-    require(first[0] < returned[0] < interrupt[0] and first[-1] < interrupt[0],
-            "caller segments or return-driven interruption out of order")
-    overlap = sum(interrupt[0] < timestamp < interrupt[-1] for timestamp in returned)
+    require(first[-1] < interrupt[0], "caller segments out of order")
+    # The return leg cannot physically precede any caller audio (the shared pbx_peer.py
+    # collect_media only replies after receiving the caller's first segment), regardless of
+    # whether this UA's interruption is return-triggered or scheduled on a timer.
+    require(first[0] < returned[0], "return audio observed before any caller audio was sent")
+    if require_return_triggered:
+        require(returned[0] < interrupt[0], "return-driven interruption out of order")
+    # Count overlap against the interruption tone's actual audible segments (maximal runs of
+    # consecutive 20 ms frames), not just the span between its first and last marker: a
+    # caller interruption segment that falls silent partway through and resumes later must
+    # not let return packets arriving during that silent gap count as real duplex overlap.
+    interrupt_segments = _tone_segments(outgoing, INTERRUPT_HZ)
+    # Each segment's end is the instant the next (non-tone) frame starts, so the upper bound
+    # is exclusive: a return packet landing exactly there belongs to that next frame, not to
+    # the tone frame that just ended.
+    overlap = sum(
+        any(segment_start <= timestamp < segment_end for segment_start, segment_end in interrupt_segments)
+        for timestamp in returned
+    )
     require(overlap >= MIN_MARKERS, "no sustained duplex RTP during caller interruption")
     return sent, received, {
         "call_id_sha256": call_id,
@@ -355,6 +416,14 @@ def validate_trace(rows, call_id):
         "pbx_to_caller": received_summary,
         "overlapping_return_packets": overlap,
     }
+
+
+def write_reconstructed_tracks(directory, sent, received):
+    """Write the shared sent/received RTP-to-WAV reconstruction every UA driver's evidence path uses."""
+    caller_name, return_name = RECONSTRUCTED_TRACK_NAMES
+    write_wav(directory / caller_name, sent)
+    write_wav(directory / return_name, received)
+    return {name: file_sha256(directory / name) for name in RECONSTRUCTED_TRACK_NAMES}
 
 
 def summarize_run(directory, pcap, rows, candidate, package):
@@ -383,9 +452,8 @@ def summarize_run(directory, pcap, rows, candidate, package):
         verify_ingress(read_wav(directory / "pbx-ingress.wav"))
     except ValueError as error:
         raise EvidenceError(str(error)) from error
-    write_wav(directory / "caller-rtp.wav", sent)
-    write_wav(directory / "return-rtp.wav", returned)
-    wav_names = (*sources, "pbx-ingress.wav", "caller-rtp.wav", "return-rtp.wav")
+    reconstructed_wav_sha256 = write_reconstructed_tracks(directory, sent, returned)
+    wav_names = (*sources, "pbx-ingress.wav")
     return {
         "evidence_class": "sip_pbx_media_spike",
         "candidate_sha": candidate,
@@ -397,7 +465,9 @@ def summarize_run(directory, pcap, rows, candidate, package):
         "trace": trace,
         "ua": {key: ua[key] for key in ("ua_version", "interrupt_after_rx_frames", *times)},
         "pbx": {key: peer[key] for key in ("cleanup", *peer_keys)},
-        "wav_sha256": {name: file_sha256(directory / name) for name in wav_names},
+        "wav_sha256": {
+            name: file_sha256(directory / name) for name in wav_names
+        } | reconstructed_wav_sha256,
     }
 
 
