@@ -3168,6 +3168,92 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
             self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
             self.assertEqual(wake.call_count, 2)
 
+    def _acceptance_observation(self, state, task, run_id, now, **overrides):
+        worker = {"run_id": run_id, "task_id": task["id"], "agent_id": "codex"}
+        outcome = {"role": "owner", "outcome": "progress", "command": "progress", **overrides}
+        task_map = {task["id"]: task}
+        outcome["progress_fingerprint"] = supervisor.material_task_fingerprint(task, task_map)
+        outcome.update(agent=task["owner"], at=now.isoformat(), candidate_sha=task.get("candidate_sha"),
+                       candidate_generation=task.get("candidate_generation"))
+        task.setdefault("worker_outcomes", {})[run_id] = outcome
+        self.assertTrue(supervisor.consume_progress_outcome(
+            {}, worker, outcome, now=now, state=state, task=task, task_map=task_map,
+        ))
+        return worker
+
+    def test_repeated_acceptance_wait_wakes_on_receipt_or_bounded_probe(self):
+        state = {}
+        task = self._task(required_acceptance=["one", "two"], acceptance_evidence={"one": "first"},
+                          acceptance_review_request={"state": "declined"})
+        first = self._acceptance_observation(state, task, "one", self.START)
+        self.assertEqual(self._wait_seconds(first, self.START), 120)
+        now = self.START + timedelta(seconds=120)
+        task.update(last_update=now.isoformat(), next="still waiting")
+        worker = self._acceptance_observation(state, task, "two", now)
+        self.assertEqual(self._wait_seconds(worker, now), 6 * 3600)
+
+        def waiting(row, after=3601):
+            return supervisor.redispatch_is_deferred(
+                {"two": worker}, row["id"], "Codex", now=now + timedelta(seconds=after),
+                task=row, tasks_by_id={row["id"]: row},
+            )
+
+        self.assertTrue(waiting(dict(task, next="new note", last_update="new timestamp")))
+        self.assertFalse(waiting(task, 6 * 3600))
+        for field in ({"acceptance_evidence": {"one": "updated"}},
+                      {"acceptance_evidence": {"one": "first", "two": "ready"}},
+                      {"candidate_generation": "next"}, {"candidate_sha": "b"*40},
+                      {"acceptance_review_request": {"state": "pending", "request_id": "new"}}):
+            with self.subTest(field=field):
+                self.assertFalse(waiting(dict(task, **field)))
+        task["acceptance_evidence"]["one"] = "updated"
+        next_worker = self._acceptance_observation(state, task, "three", now)
+        self.assertEqual(self._wait_seconds(next_worker, now), 120)
+
+    def test_durable_acceptance_wait_after_restart_and_pruning(self):
+        task = self._task(required_acceptance=["one"])
+        for run in ("one", "two"):
+            self._acceptance_observation({}, task, run, self.START)
+        def paused(hours):
+            return supervisor.redispatch_is_deferred(
+                {}, task["id"], task["owner"], now=self.START + timedelta(hours=hours),
+                task=task, tasks_by_id={task["id"]: task},
+            )
+        self.assertTrue(paused(5))
+        self.assertFalse(paused(6))
+        task["worker_outcomes"]["one"]["candidate_generation"] = "stale"
+        self.assertFalse(paused(1))
+
+    def test_reviewed_release_waits_for_selector_change_even_when_workers_are_gone(self):
+        from test_idle_recovery import Idle
+        task = Idle.release()
+        old = "orchestrator-" + "1"*12
+        for run in ("one", "two"):
+            self._acceptance_observation({}, task, run, self.START, observed_tooling_release=old)
+        def paused(release):
+            with mock.patch.object(supervisor, "REPO_ROOT", Path(release)):
+                return supervisor.redispatch_is_deferred(
+                    {}, task["id"], task["owner"], now=self.START + timedelta(days=2),
+                    task=task, tasks_by_id={task["id"]: task},
+                )
+        self.assertTrue(paused(old))
+        self.assertFalse(paused("orchestrator-" + "b"*12))
+        self.assertFalse(paused("unknown"))
+        task["worker_outcomes"].pop("rev")
+        self.assertFalse(paused(old))
+
+    def test_acceptance_poll_does_not_delay_other_work_or_a_receipt(self):
+        for changes, receipt in (({"status": "in_progress"}, {}), ({"status": "review"}, {}),
+                                 ({"acceptance_evidence": {"one": "ready"}}, {}),
+                                 ({"acceptance_review_request": {"state": "pending"}}, {}),
+                                 ({}, {"role": "reviewer"}), ({}, {"command": "record-acceptance"})):
+            with self.subTest(changes=changes, receipt=receipt):
+                state = {}
+                task = self._task(required_acceptance=["one"], **changes)
+                self._acceptance_observation(state, task, "one", self.START, **receipt)
+                worker = self._acceptance_observation(state, task, "two", self.START, **receipt)
+                self.assertEqual(self._wait_seconds(worker, self.START), 240)
+
     def test_unchanged_progress_doubles_the_wait(self) -> None:
         state: dict[str, Any] = {}
         now = self.START
