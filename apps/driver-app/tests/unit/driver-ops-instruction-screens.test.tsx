@@ -5480,6 +5480,72 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
         act(() => renderer.unmount());
       }
     }
+
+    // Stalled GET (> 15000ms staleAfterMs) still triggers expiry lock even without overlapping poll
+    {
+      let stalledGet = false;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/admin/flags/")) {
+          return new Response(
+            JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/task-views")) {
+          if (stalledGet) {
+            await new Promise<void>(() => {});
+          }
+          const nowIso = new Date().toISOString();
+          const item = makeForwardedBroadcastView("FWD-jobs-r15f-stall", {
+            refresh: {
+              generatedAt: nowIso,
+              staleAfterMs: 15_000,
+              dataFreshness: "fresh",
+              source: "live",
+            },
+          });
+          return new Response(
+            JSON.stringify({
+              data: {
+                items: [item],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 15_000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+                opsInstructions: [],
+                matchingSuppressions: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      await initializeDriverIdentity();
+      let renderer!: ScreenTestRenderer;
+      await act(async () => {
+        renderer = createScreen(<Jobs />);
+      });
+      try {
+        await flushFake();
+        expect(findButtonByText(renderer, "接受平台訂單")).toBeDefined();
+        stalledGet = true;
+        await act(async () => {
+          vi.advanceTimersByTime(16_000);
+        });
+        await flushFake();
+        expect(findButtonByText(renderer, "接受平台訂單")).toBeUndefined();
+      } finally {
+        act(() => renderer.unmount());
+      }
+    }
   });
 
   it("locks Jobs accept, reject, swipe, and confirm modal after 409 FORWARDED_OFFER_SUPERSEDED until fresh valid live reload (R7-C)", async () => {
