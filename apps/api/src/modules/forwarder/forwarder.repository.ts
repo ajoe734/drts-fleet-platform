@@ -404,19 +404,27 @@ export class ForwarderRepository {
    * `ACCEPT_RELAY_CLAIM_STALE_AFTER_MS` is treated as abandoned (its owning
    * instance crashed mid-flight) and may be reclaimed.
    *
-   * The conditional UPDATE below is the real atomic compare-and-swap
-   * (serialized at the row level by Postgres). A `rowCount` of 0 is
-   * ambiguous on its own, though: against real Postgres it means another
-   * instance's live claim blocked us, but a test double written before this
-   * method existed will *also* report 0 (or just ignore the statement)
-   * without ever persisting `acceptRelayClaim` at all. Disambiguate with one
-   * readback instead of guessing: only report "not claimed" when that
-   * readback positively shows a DIFFERENT instance's live claim for this
-   * exact round+driver; anything else (no claim visible at all, our own
-   * instance's claim, a different round/driver, or a stale claim) is
-   * treated as available so a backing store that predates this feature
-   * fails open to its original single-instance behavior instead of
-   * wrongly blocking every accept relay.
+   * The conditional UPDATE's WHERE clause requires the ORDER's own live
+   * round/status/candidate eligibility (not just the stored claim's own
+   * fields) to still hold, atomically, in the SAME statement as the claim
+   * write: a caller whose round has since been superseded by a real
+   * round-advance, candidate removal, or terminal-status transition can
+   * never win this CAS no matter what the previously-stored claim looked
+   * like (a stale claim for an old round is simply overwritable garbage
+   * once the order's own round has moved past it).
+   *
+   * A `rowCount` of 0 is ambiguous on its own: against real Postgres it
+   * means either the order itself is no longer eligible, or another live
+   * claim blocked us; a test double written before this method existed
+   * will *also* report 0 (or just ignore the statement) without ever
+   * persisting `acceptRelayClaim` at all. Disambiguate with one readback:
+   * the order-eligibility part of the readback is load-bearing (a
+   * round-changed/candidate-removed/terminal-state order is reported as
+   * such and MUST NOT be treated as available); only once the order
+   * itself is confirmed still eligible does a missing/own-instance/stale
+   * claim fail OPEN (so a backing store that predates this field keeps its
+   * original single-instance behavior) — never purely from the claim
+   * fields alone.
    */
   async claimAcceptRelay(input: {
     mirrorOrderId: string;
@@ -424,9 +432,11 @@ export class ForwarderRepository {
     driverId: string;
     requestId: string;
     instanceId: string;
-  }): Promise<boolean> {
+  }): Promise<
+    "acquired" | "held_by_other" | "not_acquired" | "already_completed"
+  > {
     if (!this.isEnabled()) {
-      return true;
+      return "acquired";
     }
     const claim: ForwardedOrderAcceptRelayClaim = {
       offerEpoch: input.offerEpoch,
@@ -443,10 +453,14 @@ export class ForwarderRepository {
         UPDATE ops.phase1_forwarded_orders
         SET record = jsonb_set(record, '{acceptRelayClaim}', $2::jsonb, true)
         WHERE mirror_order_id = $1
+          AND status = 'broadcasted'
+          AND (record->>'offerEpoch')::bigint = $3::bigint
+          AND (record->'candidateDriverIds') ? $4
           AND (
             record->'acceptRelayClaim' IS NULL
             OR (record->'acceptRelayClaim'->>'offerEpoch')::bigint IS DISTINCT FROM $3::bigint
             OR (record->'acceptRelayClaim'->>'driverId') IS DISTINCT FROM $4
+            OR (record->'acceptRelayClaim'->>'instanceId') = $6
             OR (record->'acceptRelayClaim'->>'claimedAt')::timestamptz < $5::timestamptz
           )
       `,
@@ -456,23 +470,71 @@ export class ForwarderRepository {
         input.offerEpoch,
         input.driverId,
         staleBefore,
+        input.instanceId,
       ],
     );
     if ((result.rowCount ?? 0) > 0) {
-      return true;
+      return "acquired";
     }
     const current = await this.findOrderByMirrorId(input.mirrorOrderId);
-    const currentClaim = current?.acceptRelayClaim;
-    if (!currentClaim || currentClaim.instanceId === input.instanceId) {
-      return true;
+    if (!current) {
+      return "not_acquired";
     }
-    const sameRound =
-      currentClaim.offerEpoch === input.offerEpoch &&
-      currentClaim.driverId === input.driverId;
-    if (!sameRound) {
-      return true;
+    const orderRoundMatches = current.offerEpoch === input.offerEpoch;
+    const candidateEligible = current.candidateDriverIds.includes(
+      input.driverId,
+    );
+    if (!orderRoundMatches || !candidateEligible) {
+      return "not_acquired";
     }
-    return currentClaim.claimedAt < staleBefore;
+    if (current.status !== "broadcasted") {
+      return current.acceptedDriverId === input.driverId
+        ? "already_completed"
+        : "not_acquired";
+    }
+    const currentClaim = current.acceptRelayClaim;
+    if (
+      !currentClaim ||
+      currentClaim.instanceId === input.instanceId ||
+      currentClaim.claimedAt < staleBefore
+    ) {
+      return "acquired";
+    }
+    return "held_by_other";
+  }
+
+  /**
+   * Best-effort release of OUR OWN accept-relay claim, used when a
+   * post-claim re-check invalidates an in-flight accept (round changed,
+   * candidate removed, terminal state reached, or a suppression activated
+   * before the adapter was ever called). The WHERE clause requires every
+   * field of the claim to still match exactly what we set (instanceId +
+   * offerEpoch + driverId) so this can never clear a DIFFERENT instance's
+   * claim — including one that already reclaimed this exact row after
+   * treating our claim as stale. A no-op (0 rows) here is safe: the claim
+   * either was never ours to begin with (nothing to clean up) or has
+   * already been superseded by a new, legitimate holder.
+   */
+  async releaseAcceptRelayClaim(input: {
+    mirrorOrderId: string;
+    offerEpoch: number;
+    driverId: string;
+    instanceId: string;
+  }): Promise<void> {
+    if (!this.isEnabled()) {
+      return;
+    }
+    await this.databaseService!.query(
+      `
+        UPDATE ops.phase1_forwarded_orders
+        SET record = jsonb_set(record, '{acceptRelayClaim}', 'null'::jsonb, true)
+        WHERE mirror_order_id = $1
+          AND (record->'acceptRelayClaim'->>'instanceId') = $2
+          AND (record->'acceptRelayClaim'->>'offerEpoch')::bigint = $3::bigint
+          AND (record->'acceptRelayClaim'->>'driverId') = $4
+      `,
+      [input.mirrorOrderId, input.instanceId, input.offerEpoch, input.driverId],
+    );
   }
 
   reportPersistenceFailure(error: unknown, context: string) {

@@ -219,8 +219,8 @@ export class ForwarderService implements OnModuleInit {
   hasPlatformPresenceAuthority(): boolean {
     return Boolean(
       this.platformPresenceProvider ||
-        typeof this.platformPresenceService
-          ?.getDriverPlatformPresenceForForwarder === "function",
+      typeof this.platformPresenceService
+        ?.getDriverPlatformPresenceForForwarder === "function",
     );
   }
 
@@ -862,7 +862,7 @@ export class ForwarderService implements OnModuleInit {
       ? await this.refreshOrderFromRepository(taskId)
       : this.requireOrder(taskId);
     const initialOfferEpoch =
-      expectedOfferEpoch ?? (this.orderOfferEpochs.get(taskId) ?? 0);
+      expectedOfferEpoch ?? this.orderOfferEpochs.get(taskId) ?? 0;
     if (expectedOfferEpoch !== undefined) {
       this.assertOfferEpochMatchesOrThrow(
         forwardedOrder,
@@ -1099,8 +1099,8 @@ export class ForwarderService implements OnModuleInit {
       draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
       const effectiveOfferEpoch =
         expectedOfferEpoch ??
-        (this.orderOfferEpochs.get(taskId) ??
-          this.resolveRestoredOfferEpoch(canonical));
+        this.orderOfferEpochs.get(taskId) ??
+        this.resolveRestoredOfferEpoch(canonical);
       const effectiveRequestId = requestId?.trim() || randomUUID();
       const auditId = this.buildForwardedDriverAuditId({
         actionName: "reject_forwarded_order",
@@ -1351,8 +1351,7 @@ export class ForwarderService implements OnModuleInit {
           this.regulatoryRegistryService.prepareMatchingSuppressions?.();
         if (
           finalSuppressions &&
-          typeof (finalSuppressions as PromiseLike<unknown>).then ===
-            "function"
+          typeof (finalSuppressions as PromiseLike<unknown>).then === "function"
         ) {
           await finalSuppressions;
         }
@@ -1492,7 +1491,9 @@ export class ForwarderService implements OnModuleInit {
       }
     };
     try {
-      if (typeof registry.assertCurrentMatchingSuppressionClear === "function") {
+      if (
+        typeof registry.assertCurrentMatchingSuppressionClear === "function"
+      ) {
         const result = registry.assertCurrentMatchingSuppressionClear(
           driverId,
           undefined,
@@ -1526,7 +1527,8 @@ export class ForwarderService implements OnModuleInit {
     driverId: string,
     expectedOfferEpoch: number,
   ): void {
-    const latestOfferEpoch = this.orderOfferEpochs.get(order.mirrorOrderId) ?? 0;
+    const latestOfferEpoch =
+      this.orderOfferEpochs.get(order.mirrorOrderId) ?? 0;
     if (latestOfferEpoch === expectedOfferEpoch) {
       return;
     }
@@ -1652,7 +1654,9 @@ export class ForwarderService implements OnModuleInit {
     );
   }
 
-  private nextMonotonicUpdatedAt(canonical?: ForwardedOrderRecord | null): string {
+  private nextMonotonicUpdatedAt(
+    canonical?: ForwardedOrderRecord | null,
+  ): string {
     const nowMs = Date.now();
     const prevMs = canonical?.updatedAt
       ? Date.parse(canonical.updatedAt)
@@ -1671,16 +1675,14 @@ export class ForwarderService implements OnModuleInit {
   ): ForwardedOrderDriverActionAuditBinding[] | undefined {
     const merged = new Map<string, ForwardedOrderDriverActionAuditBinding>();
     for (const entry of localAudits ?? []) {
-      merged.set(
-        `${entry.offerEpoch}::${entry.driverId}::${entry.action}`,
-        { ...entry },
-      );
+      merged.set(`${entry.offerEpoch}::${entry.driverId}::${entry.action}`, {
+        ...entry,
+      });
     }
     for (const entry of persistedAudits ?? []) {
-      merged.set(
-        `${entry.offerEpoch}::${entry.driverId}::${entry.action}`,
-        { ...entry },
-      );
+      merged.set(`${entry.offerEpoch}::${entry.driverId}::${entry.action}`, {
+        ...entry,
+      });
     }
     if (merged.size === 0) {
       return undefined;
@@ -1693,8 +1695,8 @@ export class ForwarderService implements OnModuleInit {
   private isRepositoryReadbackEnabled(): boolean {
     return Boolean(
       typeof this.forwarderRepository?.isEnabled === "function" &&
-        this.forwarderRepository.isEnabled() &&
-        typeof this.forwarderRepository.findOrderByIdentity === "function",
+      this.forwarderRepository.isEnabled() &&
+      typeof this.forwarderRepository.findOrderByIdentity === "function",
     );
   }
 
@@ -1852,7 +1854,9 @@ export class ForwarderService implements OnModuleInit {
   // discovered" from "known order, epoch 0 (or anything else) is its real
   // last-observed round" -- see `assertDriverCanPerformForwardedAction`'s use.
   hasLocallyKnownForwardedOrder(orderId: string): boolean {
-    return this.forwardedOrders.some((order) => order.mirrorOrderId === orderId);
+    return this.forwardedOrders.some(
+      (order) => order.mirrorOrderId === orderId,
+    );
   }
 
   private recordAcceptRequestId(
@@ -1879,7 +1883,7 @@ export class ForwarderService implements OnModuleInit {
     expectedOfferEpoch?: number,
   ) {
     const offerEpoch =
-      expectedOfferEpoch ?? (this.orderOfferEpochs.get(orderId) ?? 0);
+      expectedOfferEpoch ?? this.orderOfferEpochs.get(orderId) ?? 0;
     const cached = this.driverActionAudits.get(
       `${orderId}::${offerEpoch}::${driverId}::${action}`,
     );
@@ -2040,7 +2044,7 @@ export class ForwarderService implements OnModuleInit {
       ? await this.refreshOrderFromRepository(orderId)
       : this.requireOrder(orderId);
     const currentOfferEpoch =
-      expectedOfferEpoch ?? (this.orderOfferEpochs.get(orderId) ?? 0);
+      expectedOfferEpoch ?? this.orderOfferEpochs.get(orderId) ?? 0;
     if (expectedOfferEpoch !== undefined) {
       this.assertOfferEpochMatchesOrThrow(
         forwardedOrder,
@@ -2094,7 +2098,9 @@ export class ForwarderService implements OnModuleInit {
                 operatingAuthorizationId:
                   operatorContext.operatingAuthorizationId,
                 auditRefusal: true,
-                ...(effectiveRequestId ? { requestId: effectiveRequestId } : {}),
+                ...(effectiveRequestId
+                  ? { requestId: effectiveRequestId }
+                  : {}),
               },
             );
           if (!decision.allowed) {
@@ -2229,7 +2235,7 @@ export class ForwarderService implements OnModuleInit {
       // another instance's suppression write landing during THAT round-trip
       // would go undetected by the cache this already reloaded. Reading the
       // local in-memory copy instead costs no additional async gap.
-      const finalOrderState = this.requireOrder(orderId);
+      let finalOrderState = this.requireOrder(orderId);
       this.assertOfferEpochMatchesOrThrow(
         finalOrderState,
         command.driverId,
@@ -2304,21 +2310,38 @@ export class ForwarderService implements OnModuleInit {
         // right to call the adapter on the shared canonical row first: the
         // loser must wait for/adopt the winner's commit instead of
         // double-dispatching the accept to the platform.
-        const claimed = await this.forwarderRepository.claimAcceptRelay({
+        const claimOutcome = await this.forwarderRepository.claimAcceptRelay({
           mirrorOrderId: orderId,
           offerEpoch: currentOfferEpoch,
           driverId: command.driverId,
           requestId: effectiveRequestId,
           instanceId: this.instanceId,
         });
-        if (!claimed) {
-          const resolved = await this.awaitAcceptRelayResolution(
+        if (claimOutcome !== "acquired") {
+          // `not_acquired`/`already_completed` mean the order itself has
+          // moved on (round advanced, candidate removed, or already
+          // terminal) rather than merely losing a live race to another
+          // instance — re-read and let the SAME early-return/throw path the
+          // rest of this method already uses report the authoritative
+          // outcome. Only `held_by_other` is worth polling for.
+          await this.refreshOrderFromRepository(orderId);
+          const { earlyReturn } = this.resolveStaleRelayState(
             orderId,
-            currentOfferEpoch,
             command.driverId,
+            currentOfferEpoch,
           );
-          if (resolved) {
-            return resolved;
+          if (earlyReturn) {
+            return earlyReturn;
+          }
+          if (claimOutcome === "held_by_other") {
+            const resolved = await this.awaitAcceptRelayResolution(
+              orderId,
+              currentOfferEpoch,
+              command.driverId,
+            );
+            if (resolved) {
+              return resolved;
+            }
           }
           throw new ApiRequestError(
             HttpStatus.BAD_GATEWAY,
@@ -2327,6 +2350,54 @@ export class ForwarderService implements OnModuleInit {
             { orderId, driverId: command.driverId },
             true,
           );
+        }
+        // Claim acquired: close the window between "claim granted" and
+        // "adapter actually dispatched" by re-reading the order one more
+        // time before ever calling out. A round-advance, candidate
+        // removal, terminal-state transition, or newly activated matching
+        // suppression committed by another instance during the claim's own
+        // await must still block the dispatch — the claim row being ours
+        // does not make the underlying order state ours to act on. If this
+        // re-check invalidates the attempt, release OUR claim (by full
+        // possession identity, never clearing a different holder) and
+        // never call the adapter at all.
+        try {
+          await this.refreshOrderFromRepository(orderId);
+          const postClaimCheck = this.resolveStaleRelayState(
+            orderId,
+            command.driverId,
+            currentOfferEpoch,
+          );
+          if (postClaimCheck.earlyReturn) {
+            await this.forwarderRepository.releaseAcceptRelayClaim({
+              mirrorOrderId: orderId,
+              offerEpoch: currentOfferEpoch,
+              driverId: command.driverId,
+              instanceId: this.instanceId,
+            });
+            return postClaimCheck.earlyReturn;
+          }
+          const suppressionCheck =
+            this.assertDriverAcceptMatchingSuppressionClear(
+              postClaimCheck.fresh,
+              command.driverId,
+            );
+          if (
+            suppressionCheck &&
+            typeof (suppressionCheck as PromiseLike<unknown>).then ===
+              "function"
+          ) {
+            await suppressionCheck;
+          }
+          finalOrderState = postClaimCheck.fresh;
+        } catch (error) {
+          await this.forwarderRepository.releaseAcceptRelayClaim({
+            mirrorOrderId: orderId,
+            offerEpoch: currentOfferEpoch,
+            driverId: command.driverId,
+            instanceId: this.instanceId,
+          });
+          throw error;
         }
       }
 
@@ -2400,7 +2471,9 @@ export class ForwarderService implements OnModuleInit {
         });
 
         if (!adapterResult.acknowledged) {
-          throw new Error(adapterResult.detail ?? "adapter did not acknowledge");
+          throw new Error(
+            adapterResult.detail ?? "adapter did not acknowledge",
+          );
         }
       } catch (error) {
         adapterAcknowledged = false;
@@ -3835,16 +3908,20 @@ export class ForwarderService implements OnModuleInit {
     const blockingReason = this.resolveOwnedBlockingReason(task);
     const serviceSelection = order?.serviceSelection ?? task.serviceSelection;
     const mirrorPlatform = task.sourcePlatform?.trim() || null;
-    const isForwardedMirror = Boolean(mirrorPlatform && mirrorPlatform !== "drts");
+    const isForwardedMirror = Boolean(
+      mirrorPlatform && mirrorPlatform !== "drts",
+    );
 
     if (isForwardedMirror && mirrorPlatform) {
       const linkedOrder =
-        this.forwardedOrders.find((item) => item.mirrorOrderId === task.orderId) ??
-        null;
+        this.forwardedOrders.find(
+          (item) => item.mirrorOrderId === task.orderId,
+        ) ?? null;
       const mirrorDriverActionState: UnifiedDriverTaskView["driverActionState"] =
         task.status === "completed"
           ? "completed"
-          : task.status === "proof_pending" || linkedOrder?.manualFallback.required
+          : task.status === "proof_pending" ||
+              linkedOrder?.manualFallback.required
             ? "blocked"
             : "read_only";
       return {
