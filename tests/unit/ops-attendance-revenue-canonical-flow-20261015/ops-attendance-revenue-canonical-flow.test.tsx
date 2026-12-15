@@ -42,6 +42,7 @@ const mockServerClient = vi.hoisted(() => ({
   listAttendance: vi.fn(),
   listDrivers: vi.fn(),
   listOrders: vi.fn(),
+  getOpsRevenueExportDescriptor: vi.fn(),
   listDriverTasks: vi.fn(),
   listDriverStatements: vi.fn(),
   listVehicles: vi.fn(),
@@ -620,6 +621,13 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
     });
 
     it("renders mounted /revenue with consistent KPI, Insight, and Channel mix numbers plus selected-period Billed label instead of hardcoded (MTD)", async () => {
+      // The API has evaluated an ops_user with no export role.
+      mockServerClient.getOpsRevenueExportDescriptor.mockResolvedValue({
+        action: "export",
+        enabled: false,
+        riskLevel: "medium",
+        disabledReasonCode: "ops_revenue_role_required",
+      });
       mockServerClient.listOrders.mockResolvedValue(controlledOrders);
       mockServerClient.listDriverTasks.mockResolvedValue(controlledTasks);
       mockServerClient.listDriverStatements.mockResolvedValue(
@@ -674,12 +682,20 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(screen.getByText("0 / 1")).toBeTruthy();
       // Actual fare of TASK-B is NT$850 (85000 minor), appearing in both Billed KPI and Channel mix row
       expect(screen.getAllByText("$850").length).toBeGreaterThanOrEqual(2);
-      // Phase 1 export button remains disabled per approved packet
       const exportBtn = screen.getByRole("button", { name: /Export/i });
       expect((exportBtn as HTMLButtonElement).disabled).toBe(true);
+      expect(
+        screen.getByTitle(/finance reviewer or operations manager/i),
+      ).toBeTruthy();
       unmountChannel();
 
       // 2. Render Insight tab with the exact same filter scope and verify identical totals
+      // Same data, now with an ops_manager descriptor.
+      mockServerClient.getOpsRevenueExportDescriptor.mockResolvedValue({
+        action: "export",
+        enabled: true,
+        riskLevel: "medium",
+      });
       const insightElement = await RevenuePage({
         searchParams: Promise.resolve({
           tab: "insight",
@@ -692,6 +708,10 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(screen.getByText("Billed (Today)")).toBeTruthy();
       expect(screen.getByText("0 / 1")).toBeTruthy();
       expect(screen.getAllByText("$850").length).toBeGreaterThanOrEqual(3);
+      expect(
+        (screen.getByRole("button", { name: /Export/i }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
       unmountInsight();
 
       // 3. Render with foreign vehicleId=VEH-FOREIGN-999 -> filtered_empty in both Insight and Channel mix, and chip reflected
