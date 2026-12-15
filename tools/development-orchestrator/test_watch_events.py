@@ -299,6 +299,9 @@ class RenderWakeupMessageTests(unittest.TestCase):
         self.assertIn("包括 anchor commit）不得 rebase/amend 或 force push", rendered)
         self.assertIn("git merge origin/dev", rendered)
         self.assertIn("只有確認從未發布、沒有 PR/candidate", rendered)
+        self.assertIn("gh pr create --draft --base dev", rendered)
+        self.assertIn("不要在 handoff 前等它", rendered)
+        self.assertNotIn("gh pr create --draft", review)
         self.assertNotIn("git fetch origin && git rebase", rendered)
 
     def test_branch_setup_recovers_remote_anchor_when_local_branch_is_missing(self) -> None:
