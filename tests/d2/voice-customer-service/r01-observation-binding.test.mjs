@@ -2207,6 +2207,172 @@ test("a duplicate tool_result_sent with no event_id_sha256 at all is still a wit
   );
 });
 
+// --- Codex round-10 reopen, finding 1: a verified arguments.done replay
+// was only ever cross-checked against its OWN earlier sibling of the same
+// stage (isVerifiedStageReplayGroup), never against the call's OTHER wire
+// rows. A replay whose own sequence disagreed with (or collided with) a
+// DIFFERENT stage's row that sits between it and its sibling in real time
+// -- something native-provider-observation.ts's single ever-increasing
+// per-socket counter can never produce -- was invisible, because the
+// cross-stage order check below only ever looks at one first-occurrence
+// representative row per stage. The same stage-level exemption also let a
+// synthetic event_id_sha256 attached to a SECOND tool_result_sent pass as a
+// "verified replay", even though the real `sent` side of
+// native-provider-observation.ts:105-129 never projects an event_id at
+// all, so no genuine tool_result_sent duplicate can ever be proven a
+// replay. ---
+
+test("a replayed arguments.done whose sequence collides with the result that was already sent fails, not masked by the stage-level replay exemption (finding 1, round 10)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [d, x, p, r, s, { ...x, sequence: 4 }];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a replayed arguments.done whose sequence exactly ties the result that was already sent fails (finding 1, round 10)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [d, x, p, r, s, { ...x, sequence: 5 }];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a replayed arguments.done arriving before tool_dispatched with a sequence number higher than the eventual result fails (finding 1, round 10)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [d, x, { ...x, sequence: 6 }, p, r, s];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a replayed arguments.done arriving after tool_result_sent with a correctly-later sequence number still passes (finding 1, round 10 regression guard)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const x = { ...c, event_id_sha256: digest("complete") };
+  const events = [d, x, p, r, s, { ...x, sequence: 6 }];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "pass");
+  assert.equal(
+    result.reason,
+    "verified_single_call_argument_delta_gate_before_dispatch_and_result",
+  );
+});
+
+test("a duplicate tool_result_sent carrying a synthetic event_id_sha256 that matches its own earlier sibling still fails -- `sent` never genuinely projects one (finding 1, round 10)", () => {
+  const [d, c, p, r, s] = fullCall();
+  const y = { ...s, event_id_sha256: digest("result") };
+  const events = [d, c, p, r, y, { ...y, sequence: 6 }];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+// --- Codex round-10 reopen, finding 2: a verified argument_delta replay
+// (same connection/call/turn, an identical genuine event_id_sha256, and a
+// strictly later sequence -- openai-realtime-duplex-session.ts only
+// dedupes which replay triggers downstream work, by ignoring a repeated
+// event_id for EXECUTION purposes; native-provider-observation.ts's
+// observation layer still emits every delta frame, including a chunk that
+// is re-observed after dispatch or even after the result was sent) was
+// treated as a brand-new fragment that must itself precede
+// arguments_complete, because `deltaRows` (unlike `completeRow`'s
+// first-occurrence lookup) included every delta row, replay or not, in
+// the cross-stage order check. ---
+
+test("a verbatim argument_delta replay arriving after tool_result_sent passes instead of a false early-dispatch violation (finding 2, round 10)", () => {
+  const [, c, p, r, s] = fullCall();
+  const q = { ...delta(), event_id_sha256: digest("chunk-1") };
+  const events = [q, c, p, r, s, { ...q, sequence: 6 }];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "pass");
+  assert.equal(
+    result.reason,
+    "verified_single_call_argument_delta_gate_before_dispatch_and_result",
+  );
+});
+
+test("a verbatim argument_delta replay arriving between arguments_complete and tool_dispatched passes instead of a false early-dispatch violation (finding 2, round 10)", () => {
+  const [, c, p, r, s] = fullCall();
+  const q = { ...delta(), event_id_sha256: digest("chunk-1") };
+  const events = [q, c, { ...q, sequence: 4 }, p, r, s];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "pass");
+  assert.equal(
+    result.reason,
+    "verified_single_call_argument_delta_gate_before_dispatch_and_result",
+  );
+});
+
+test("a SECOND delta under a genuinely DIFFERENT event_id_sha256 arriving after arguments_complete is not provably a replay and still fails (finding 2, round 10 regression guard)", () => {
+  const [, c, p, r, s] = fullCall();
+  const q = { ...delta(), event_id_sha256: digest("chunk-1") };
+  const freshChunk = {
+    ...delta(),
+    event_id_sha256: digest("chunk-2"),
+    sequence: 4,
+  };
+  const events = [q, c, freshChunk, p, r, s];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+// --- Codex round-10 reopen, finding 3: the wire-turn<->API-turn cross-call
+// binding check was gated on `obsIsGenuine`, which additionally demands a
+// genuine `generation` -- a field this check never actually needs. A call
+// group whose bridge markers and apiObservations entry all genuinely omit
+// `generation` (a request can genuinely carry no connection generation at
+// all) still erased an already-proven contradiction between a wire turn and
+// an API turn that has nothing to do with generation. ---
+
+test("a wire-turn-to-two-API-turns contradiction is not erased when B's dispatch/response markers and its apiObservations entry all lack generation (finding 3, round 10)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bApiTurn: API_TURN_B,
+  });
+  events[6] = omit(events[6], "generation");
+  events[7] = omit(events[7], "generation");
+  apiObservations[1] = omit(apiObservations[1], "generation");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the reverse contradiction (two wire turns collapsing into one API turn) is not erased when B's dispatch/response markers and its apiObservations entry all lack generation (finding 3, round 10 reverse)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bWireTurn: TURN_B,
+  });
+  events[6] = omit(events[6], "generation");
+  events[7] = omit(events[7], "generation");
+  apiObservations[1] = omit(apiObservations[1], "generation");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
 test("Gemini Live stays not_run with the original protocol-boundary reason regardless of event shape", () => {
   const result = run(fullCall(), { provider: "gemini_live" });
   assert.equal(result.status, "not_run");

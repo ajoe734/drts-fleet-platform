@@ -241,11 +241,20 @@ function hasValidEventId(event) {
 // occurrence (lowest index) is used for every subsequent lookup/order
 // check -- `rows.find(...)` elsewhere already returns that first row, so no
 // other change is needed to validate order against the first completion.
+//
+// This replay exemption applies ONLY to arguments_complete. The `sent`
+// side of native-provider-observation.ts:105-129 (tool_result_sent) never
+// projects an event_id at all, so a second tool_result_sent row is never
+// provably the provider replaying the same send -- it is always a witnessed
+// duplicate dispatch, even when a caller attaches a value to
+// `event_id_sha256` that happens to look genuine (that field was simply
+// never real-world possible on this stage).
 function isVerifiedStageReplayGroup(rows) {
   if (rows.length < 2) return false;
   const sorted = [...rows].sort((a, b) => a.index - b.index);
   const [{ event: firstEvent }] = sorted;
   if (
+    firstEvent.event_type !== "arguments_complete" ||
     !hasValidConnection(firstEvent) ||
     !hasValidWireTurn(firstEvent) ||
     !hasValidToolNameField(firstEvent) ||
@@ -467,6 +476,37 @@ function evaluateArgumentDispatchBinding(
       continue;
     }
 
+    // The real transport's per-connection `sequence` counter is a single,
+    // ever-increasing count across EVERY wire frame on that socket for this
+    // call -- delta, complete, AND result alike -- not just within one
+    // stage. The stage-level replay exemption above only compares a
+    // duplicate-stage row against its OWN earlier sibling of the SAME
+    // stage, so a verified arguments.done replay (or a late argument_delta
+    // replay, deduped for order purposes below) that is internally
+    // consistent with its sibling can still disagree with a DIFFERENT
+    // stage's row that sits between them in real time -- e.g. a replayed
+    // completion carrying a sequence number lower than (or colliding with)
+    // the result that was already sent before it was witnessed. This checks
+    // every genuinely-sequenced row for this call against its immediate
+    // predecessor by array position, BEFORE the first-occurrence dispatch-
+    // order check below (which only ever looks at one representative row
+    // per stage and would never see this), so an out-of-order or
+    // sequence-colliding replay can never be laundered into a false pass.
+    const sequencedWireRows = rows
+      .filter(
+        ({ event }) => hasValidConnection(event) && hasValidSequence(event),
+      )
+      .sort((a, b) => a.index - b.index);
+    const hasWireSequenceViolation = sequencedWireRows.some(
+      (row, i) =>
+        i > 0 &&
+        !(row.event.sequence > sequencedWireRows[i - 1].event.sequence),
+    );
+    if (hasWireSequenceViolation) {
+      sawOrderViolation = true;
+      continue;
+    }
+
     const deltaRows = rows.filter(
       ({ event }) => event.event_type === "argument_delta",
     );
@@ -477,6 +517,29 @@ function evaluateArgumentDispatchBinding(
       ({ event }) => event.event_type === "tool_result_sent",
     );
     const [toolName] = toolNames;
+
+    // A verified argument_delta replay (an identical, genuine event_id_sha256
+    // shared with an EARLIER delta row in this group -- the wire-sequence
+    // check above already proved its sequence is not out of order) is the
+    // provider re-emitting the SAME chunk, not a new fragment: it must not
+    // itself be required to precede `arguments_complete` a second time, or
+    // a chunk that is legitimately re-observed after dispatch (or even after
+    // the result) would be misread as a late/new delta arriving too late.
+    // Only the FIRST occurrence of each distinct event_id participates in
+    // the cross-stage order check below -- exactly like `completeRow`'s
+    // first-occurrence lookup. A delta with no event_id, or a genuinely new
+    // event_id never seen before in this group, is NOT provably a replay of
+    // anything and still participates normally, so a genuinely new chunk
+    // arriving out of order still fails, and genuine multi-segment deltas
+    // are unaffected.
+    const seenDeltaEventIds = new Set();
+    const orderRelevantDeltaRows = deltaRows.filter(({ event }) => {
+      const eventId = event.event_id_sha256;
+      if (!isHexDigest(eventId)) return true;
+      if (seenDeltaEventIds.has(eventId)) return false;
+      seenDeltaEventIds.add(eventId);
+      return true;
+    });
 
     // ---- Hard violation checks: these must run on whatever stages ARE
     // present regardless of a missing delta or a sibling row's missing
@@ -561,7 +624,7 @@ function evaluateArgumentDispatchBinding(
     // order they were witnessed in, even though neither one is "required"
     // to precede the other by stage.
     const slots = [
-      ...deltaRows.map((row) => ({ rank: -1, row })),
+      ...orderRelevantDeltaRows.map((row) => ({ rank: -1, row })),
       completeRow && { rank: 0, row: completeRow },
       dispatchRow && { rank: 1, row: dispatchRow },
       responseRow && { rank: 2, row: responseRow },
@@ -591,40 +654,47 @@ function evaluateArgumentDispatchBinding(
     }
 
     // `obsIsGenuine` requires BOTH a genuine generation AND a genuine
-    // provider_turn_sha256 -- used below ONLY for the turn<->turn cross-call
-    // binding check (which genuinely needs a real turn on both sides to
-    // compare) and for the toolName match that gates a PASS. It is
-    // deliberately NOT used to decide whether this call's apiObservations
-    // entry recorded a failure (see the status_code/outcome/error_code check
-    // further below, which only needs `obs` to exist).
+    // provider_turn_sha256 -- used below ONLY for the toolName match that
+    // gates a PASS. It is deliberately NOT used to decide whether this
+    // call's apiObservations entry recorded a failure (see the
+    // status_code/outcome/error_code check further below, which only needs
+    // `obs` to exist), nor for any of the cross-call binding checks (see
+    // next).
     const obsIsGenuine =
       obs !== undefined && hasValidGeneration(obs) && hasValidProviderTurn(obs);
     // Decoupled per-field genuineness for the cross-call binding checks
-    // below: connection<->session and connection<->generation are facts the
-    // backend proves independently of whether THIS call's apiObservations
-    // entry happens to also carry a genuine provider_turn_sha256.
-    // api-observer-proxy.mjs's turn projection (:158-174) excludes the
-    // per-call `resp_${callId}` default -- a call whose real request simply
-    // never carried a distinguishable turn id still has a real session and a
-    // real connection generation, so gating those checks on `obsIsGenuine`
-    // (which also demands a genuine turn) let an already-proven session or
-    // generation contradiction disappear the moment the turn field alone
-    // was missing from one side.
+    // below: connection<->session, connection<->generation, and
+    // connection+wireTurn<->apiTurn are each facts the backend proves
+    // independently of whether THIS call's apiObservations entry ALSO
+    // carries the other two fields. api-observer-proxy.mjs's turn
+    // projection (:158-174) excludes the per-call `resp_${callId}` default
+    // -- a call whose real request simply never carried a distinguishable
+    // turn id still has a real session and a real connection generation --
+    // and a request can genuinely carry no connection generation at all
+    // while still recording a genuine turn id. Gating any of these three
+    // checks on `obsIsGenuine` (which demands ALL of generation, turn, AND
+    // -- via the match above -- the provider's own toolName) let an
+    // already-proven session, generation, OR turn contradiction disappear
+    // the moment an UNRELATED one of those fields was merely missing from
+    // one side.
     const obsHasValidSession = obs !== undefined && hasValidSessionHash(obs);
     const obsHasValidGenerationBinding =
       obs !== undefined && hasValidGeneration(obs);
+    const obsHasValidProviderTurn =
+      obs !== undefined && hasValidProviderTurn(obs);
 
     // Cross-call binding checks: this call's own group already proved (via
     // the contamination check above) it has at most one genuine wire
-    // connection and at most one genuine wire turn, and `obsIsGenuine`
-    // already proved this call's own apiObservations entry carries a
-    // genuine generation and API turn. Comparing THOSE already-proven values
-    // against a DIFFERENT call's already-proven values in the SAME case is
-    // the only way to see a contradiction that is invisible from inside
-    // either call's own group alone. This never requires a second call, a
-    // shared turn, or a shared generation across the whole case -- it only
-    // ever fires when two calls' own proven identities genuinely disagree on
-    // the same key.
+    // connection and at most one genuine wire turn, and each of
+    // `obsHasValidSession` / `obsHasValidGenerationBinding` /
+    // `obsHasValidProviderTurn` independently proved this call's own
+    // apiObservations entry carries ITS OWN corresponding genuine field.
+    // Comparing THOSE already-proven values against a DIFFERENT call's
+    // already-proven values in the SAME case is the only way to see a
+    // contradiction that is invisible from inside either call's own group
+    // alone. This never requires a second call, a shared turn, or a shared
+    // generation across the whole case -- it only ever fires when two
+    // calls' own proven identities genuinely disagree on the same key.
     const [connection] = connectionIds;
     const [wireTurn] = turnIds;
 
@@ -677,7 +747,11 @@ function evaluateArgumentDispatchBinding(
         connectionBySessionGeneration.set(generationKey, connection);
       }
     }
-    if (connection !== undefined && wireTurn !== undefined && obsIsGenuine) {
+    if (
+      connection !== undefined &&
+      wireTurn !== undefined &&
+      obsHasValidProviderTurn
+    ) {
       const apiTurn = obs.provider_turn_sha256;
       const wireTurnKey = `${connection}:${wireTurn}`;
       const priorApiTurnForWireTurn =
