@@ -1391,6 +1391,158 @@ class OutwardActionsAlwaysGoToReviewTests(unittest.TestCase):
                 self.assertIsNone(permission_broker.command_hard_boundary_reason(command))
 
 
+class SharedNodeModulesInstallTests(unittest.TestCase):
+    """An install must not write through a worktree's links into another checkout.
+
+    The supervisor links a task worktree's node_modules to the canonical
+    checkout's. On 2026-12-14 a worker's `pnpm install` repointed 244 canonical
+    packages into its worktree, and all of them died when it was reaped.
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.canonical = base / "canonical"
+        worktrees = self.canonical / ".artifacts" / "worktrees" / "auto"
+        self.linked = worktrees / "linked"
+        self.package_linked = worktrees / "package-linked"
+        self.own = worktrees / "own"
+        self.bare = worktrees / "bare"
+        self.outside = base / "outside"
+        for root in (self.canonical, self.linked, self.package_linked, self.own, self.bare):
+            (root / "apps" / "api").mkdir(parents=True)
+            (root / "packages" / "contracts").mkdir(parents=True)
+            (root / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n  - packages/*\n")
+        self.outside.mkdir()
+        relative = ("node_modules", "apps/api/node_modules", "packages/contracts/node_modules")
+        for name in relative:
+            (self.canonical / name).mkdir()
+            (self.own / name).mkdir()
+            (self.linked / name).symlink_to(self.canonical / name)
+        # The worktree that replaced only its root link still shares the rest.
+        (self.package_linked / "node_modules").mkdir()
+        (self.package_linked / "apps/api/node_modules").symlink_to(self.canonical / "apps/api/node_modules")
+        # pnpm links packages inside node_modules; those are its own to replace.
+        (self.own / "node_modules" / "vitest").symlink_to(self.canonical / "node_modules")
+        for patch in (
+            mock.patch.object(permission_broker, "_WORKSPACE_ROOTS_CACHE", [self.canonical, self.linked]),
+            mock.patch.object(permission_broker, "_HOOK_CWD", self.linked),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _classify(self, command: str, cwd: Path) -> str:
+        permission_broker.set_hook_cwd(str(cwd))
+        return permission_broker.classify_command(command)
+
+    def test_the_commands_that_broke_the_shared_links_are_reviewed(self) -> None:
+        for command in (
+            "timeout 180 pnpm install --offline --prefer-offline 2>&1 | tail -60",
+            "CI=true timeout 300 pnpm install --prefer-offline 2>&1 | tail -80",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._classify(command, self.linked), "defer")
+
+    def test_every_form_of_install_is_reviewed_in_a_linked_worktree(self) -> None:
+        for command in (
+            "pnpm install",
+            "pnpm i --frozen-lockfile",
+            "pnpm --reporter silent install",
+            "pnpm --filter @drts/api install",
+            "pnpm add -D vitest",
+            "pnpm remove tsx",
+            "pnpm update",
+            "pnpm dedupe",
+            "npm install vitest",
+            "yarn add vitest",
+            "npx -y pnpm@10 install",
+            "corepack pnpm install",
+            "pnpm exec pnpm install",
+            "bash -c 'pnpm install'",
+            "git status && pnpm install",
+            "git status; pnpm i",
+            "pnpm exec vitest run x || pnpm install --offline",
+            "if true; then pnpm install; fi",
+            "(cd apps/api && pnpm install)",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._classify(command, self.linked), "defer")
+
+    def test_the_install_is_judged_where_it_runs(self) -> None:
+        for cwd, command in (
+            (self.own, f"cd {self.linked} && pnpm install"),
+            (self.own, f"pnpm -C {self.linked} install"),
+            (self.own, f"pnpm install --dir={self.linked}"),
+            (self.own, f"bash -c 'cd {self.linked} && pnpm install'"),
+            (self.linked / "apps" / "api", "pnpm install"),
+            (self.package_linked, "pnpm install"),
+            (self.own, 'cd "$WT"; pnpm install'),
+            (self.own, "cd \"$WT\"; bash -c 'pnpm install'"),
+            (self.canonical, "pnpm install"),
+            (self.canonical, "timeout 60 pnpm install"),
+            (self.canonical / "apps" / "api", "pnpm install"),
+            (self.canonical, "pnpm install --lockfile-only"),
+        ):
+            with self.subTest(cwd=cwd.name, command=command):
+                self.assertEqual(self._classify(command, cwd), "defer")
+
+    def test_installs_that_reach_no_other_checkout_stay_allowed(self) -> None:
+        for cwd, command in (
+            (self.own, "pnpm install --frozen-lockfile"),
+            (self.own / "apps" / "api", "pnpm install"),
+            (self.own, "pnpm add -D vitest"),
+            (self.bare, "CI=true timeout 300 pnpm install --prefer-offline 2>&1 | tail -80"),
+            (self.linked, f"cd {self.own} && pnpm install"),
+            (self.outside, "pnpm install --offline"),
+        ):
+            with self.subTest(cwd=cwd.name, command=command):
+                self.assertEqual(self._classify(command, cwd), "allow")
+
+    def test_work_that_leaves_node_modules_alone_stays_allowed(self) -> None:
+        for command in (
+            "pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile 2>&1 | tail -20",
+            "pnpm test",
+            "pnpm exec vitest run tests/unit/x.test.ts",
+            "pnpm --filter @drts/api typecheck",
+            "pnpm run build",
+            "pnpm list --depth 0",
+            "echo pnpm install",
+            "grep -rn 'pnpm install' docs",
+            "git commit -m 'stop pnpm install in worktrees'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._classify(command, self.linked), "allow")
+
+    def test_review_does_not_soften_a_refusal(self) -> None:
+        self.assertEqual(self._classify("pnpm install && git reset --hard", self.linked), "deny")
+
+    def test_a_status_update_does_not_carry_an_install(self) -> None:
+        script = self.canonical / "tools" / "development-orchestrator" / "bin" / "ai-status.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n")
+        show = f"bash {script} show T-1"
+        self.assertEqual(self._classify(f"pnpm test && {show}", self.linked), "allow")
+        self.assertEqual(self._classify(f"pnpm install && {show}", self.linked), "defer")
+
+    def test_a_settings_allow_rule_does_not_carry_an_install(self) -> None:
+        permission_broker.set_hook_cwd(str(self.linked))
+        with mock.patch.object(permission_broker, "_check_claude_allow_rules", return_value=True):
+            blocked = permission_broker.evaluate_tool_request(
+                "Bash", {"command": "pnpm exec vitest run x || pnpm install"}, {}
+            )
+            plain = permission_broker.evaluate_tool_request(
+                "Bash", {"command": "pnpm exec vitest run x"}, {}
+            )
+        self.assertEqual(blocked["decision"], "defer")
+        self.assertIn("--lockfile-only", blocked["reason"])
+        self.assertEqual(plain["decision"], "allow")
+
+    def test_a_reviewer_may_still_approve_the_install(self) -> None:
+        permission_broker.set_hook_cwd(str(self.linked))
+        self.assertIsNone(permission_broker.command_hard_boundary_reason("pnpm install"))
+
+
 class ReadOnlyTextToolTests(unittest.TestCase):
     def test_text_filters_and_dry_runs_are_allowed(self) -> None:
         for command in (
