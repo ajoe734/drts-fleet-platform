@@ -94,10 +94,16 @@ export class ForwarderRepository {
   async withTransaction<T>(
     fn: (executor: Pick<DatabaseService, "query">) => Promise<T>,
   ): Promise<{ executed: true; value: T } | { executed: false }> {
-    if (
-      !this.isEnabled() ||
-      typeof this.databaseService?.connect !== "function"
-    ) {
+    if (!this.isEnabled()) {
+      return { executed: false };
+    }
+    if (typeof this.databaseService?.withTransaction === "function") {
+      const value = await this.databaseService.withTransaction((client) =>
+        fn(client),
+      );
+      return { executed: true, value };
+    }
+    if (typeof this.databaseService?.connect !== "function") {
       return { executed: false };
     }
     const client = await this.databaseService.connect();

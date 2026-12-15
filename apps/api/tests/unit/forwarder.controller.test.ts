@@ -1,4 +1,6 @@
 import "reflect-metadata";
+import { EventEmitter } from "node:events";
+import { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { Module } from "@nestjs/common";
 import {
@@ -14,6 +16,7 @@ import type {
 } from "@drts/contracts";
 
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
+import { DatabaseService } from "../../src/common/db";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
@@ -11283,5 +11286,453 @@ describe("ForwarderController", () => {
         txLog.indexOf("tx:COMMIT"),
       );
     }
+  });
+
+  it("reuses ambient transaction client across ForwarderRepository, PlatformPresenceRepository, and DriverLeaveRepository without exhausting max=1 pg Pool (R16-A)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const runR16AScenario = async (options: {
+      max: number;
+      activeLeave?: boolean;
+      externalOrderId: string;
+    }) => {
+      const storedOrders = new Map<string, Record<string, unknown>>();
+      const storedPresence = new Map<string, Record<string, unknown>>();
+      const storedLeaves: Array<Record<string, unknown>> = [];
+      const txLog: string[] = [];
+      let inTxDepth = 0;
+      let inTxWaitingObserved = 0;
+      let poolRef: Pool | null = null;
+
+      const executeSql = (sql: string, params?: unknown[]) => {
+        if (poolRef && inTxDepth > 0) {
+          inTxWaitingObserved = Math.max(
+            inTxWaitingObserved,
+            poolRef.waitingCount,
+          );
+        }
+        const trimmed = sql.trim();
+        if (
+          /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT)/i.test(
+            trimmed,
+          )
+        ) {
+          const verb = trimmed.split(/\s+/)[0]!.toUpperCase();
+          if (verb === "BEGIN") {
+            inTxDepth += 1;
+          } else if (verb === "COMMIT" || verb === "ROLLBACK") {
+            inTxDepth = Math.max(0, inTxDepth - 1);
+          }
+          txLog.push(`tx:${verb}`);
+          return { rows: [], rowCount: 0, command: verb };
+        }
+        if (
+          sql.includes("reg.phase1_registry_drivers") &&
+          sql.includes("FOR UPDATE")
+        ) {
+          txLog.push("lock:driver");
+          return { rows: [{ driver_id: driverA }], rowCount: 1 };
+        }
+        if (sql.includes("ops.phase1_driver_matching_suppressions")) {
+          if (sql.includes("EXISTS (")) {
+            return { rows: [{ held: false }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("ops.phase1_driver_leave_requests")) {
+          txLog.push("read:leave");
+          return {
+            rows: storedLeaves.map((leave) => ({ record: leave })),
+            rowCount: storedLeaves.length,
+          };
+        }
+        if (sql.includes("ops.phase1_platform_presence")) {
+          if (sql.includes("INSERT INTO ops.phase1_platform_presence")) {
+            const pDriverId = String(params?.[0]);
+            const pPlatformCode = String(params?.[1]);
+            const existing = storedPresence.get(
+              `${pDriverId}:${pPlatformCode}`,
+            );
+            if (
+              sql.includes("WHERE ops.phase1_platform_presence.account_id IS NULL") &&
+              existing &&
+              typeof existing.account_id === "string" &&
+              existing.account_id.trim() !== ""
+            ) {
+              return { rows: [], rowCount: 0 };
+            }
+            const rawJson = params?.[10];
+            const parsedRecord =
+              typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+            const row = {
+              driver_id: pDriverId,
+              platform_code: pPlatformCode,
+              account_id: params?.[2] ?? null,
+              online_status: String(params?.[3] ?? "offline"),
+              eligibility: String(params?.[4] ?? "pending"),
+              token_expires_at: params?.[5] ?? null,
+              reauth_required: Boolean(params?.[6]),
+              last_online_at: params?.[7] ?? null,
+              last_offline_at: params?.[8] ?? null,
+              last_heartbeat_at: params?.[9] ?? null,
+              updated_at: new Date().toISOString(),
+              record: parsedRecord,
+            };
+            storedPresence.set(`${pDriverId}:${pPlatformCode}`, row);
+            return { rows: [row], rowCount: 1 };
+          }
+          if (sql.includes("UPDATE ops.phase1_platform_presence")) {
+            const pDriverId = String(params?.[0]);
+            const pPlatformCode = String(params?.[1]);
+            const existing = storedPresence.get(
+              `${pDriverId}:${pPlatformCode}`,
+            );
+            if (!existing) {
+              return { rows: [], rowCount: 0 };
+            }
+            const nextStatus = sql.includes("online_status = 'online'")
+              ? "online"
+              : sql.includes("online_status = 'offline'")
+                ? "offline"
+                : sql.includes("online_status = 'busy'")
+                  ? "busy"
+                  : String(existing.online_status);
+            const hasExplicitExpiry = params && params.length >= 9;
+            const nextTokenExpiry = hasExplicitExpiry
+              ? params[3]
+              : existing.token_expires_at;
+            const nextReauthRequired = hasExplicitExpiry
+              ? Boolean(params[4])
+              : Boolean(existing.reauth_required);
+            const nextOnlineAt = hasExplicitExpiry
+              ? params[5]
+              : existing.last_online_at;
+            const existingRec =
+              typeof existing.record === "string"
+                ? (JSON.parse(existing.record) as Record<string, unknown>)
+                : { ...(existing.record as Record<string, unknown>) };
+            const updatedRow = {
+              ...existing,
+              online_status: nextStatus,
+              token_expires_at: nextTokenExpiry,
+              reauth_required: nextReauthRequired,
+              last_online_at: nextOnlineAt ?? existing.last_online_at,
+              last_heartbeat_at: nextOnlineAt ?? existing.last_heartbeat_at,
+              updated_at: new Date().toISOString(),
+              record: {
+                ...existingRec,
+                status: nextStatus,
+                reauthRequired: nextReauthRequired,
+                tokenExpiresAt: nextTokenExpiry
+                  ? nextTokenExpiry instanceof Date
+                    ? nextTokenExpiry.toISOString()
+                    : String(nextTokenExpiry)
+                  : null,
+              },
+            };
+            storedPresence.set(`${pDriverId}:${pPlatformCode}`, updatedRow);
+            return { rows: [updatedRow], rowCount: 1 };
+          }
+          if (sql.includes("SELECT driver_id, platform_code")) {
+            if (sql.includes("FOR UPDATE")) {
+              txLog.push("lock:presence");
+            }
+            const pDriverId = String(params?.[0]);
+            const rows = [...storedPresence.values()].filter(
+              (row) => row.driver_id === pDriverId,
+            );
+            return { rows, rowCount: rows.length };
+          }
+        }
+        if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+          const mirrorOrderId = String(params?.[0]);
+          const incoming = JSON.parse(String(params?.[6])) as Record<
+            string,
+            unknown
+          >;
+          storedOrders.set(mirrorOrderId, incoming);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+          return { rows: [], rowCount: 1 };
+        }
+        if (
+          sql.includes("ops.phase1_forwarded_orders") &&
+          sql.includes("FOR UPDATE")
+        ) {
+          txLog.push("lock:order");
+        } else if (sql.includes("'state', 'dispatched'")) {
+          txLog.push("cas:dispatched");
+        }
+        const handled = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => storedOrders.get(id),
+            set: (id, rec) => storedOrders.set(id, rec),
+            values: () => storedOrders.values(),
+          },
+        );
+        return handled ?? { rows: [], rowCount: 0 };
+      };
+
+      class MockPgClient extends EventEmitter {
+        connect(cb?: (err?: Error | null) => void) {
+          queueMicrotask(() => cb?.(null));
+        }
+        query(
+          textOrConfig: string | { text: string; values?: unknown[] },
+          valuesOrCb?: unknown[] | ((err: Error | null, res?: unknown) => void),
+          maybeCb?: (err: Error | null, res?: unknown) => void,
+        ) {
+          const sql =
+            typeof textOrConfig === "string" ? textOrConfig : textOrConfig.text;
+          const values = Array.isArray(valuesOrCb)
+            ? valuesOrCb
+            : typeof textOrConfig === "object"
+              ? textOrConfig.values
+              : undefined;
+          const cb =
+            typeof valuesOrCb === "function" ? valuesOrCb : maybeCb;
+          const promise = new Promise((resolve) => {
+            setImmediate(() => {
+              resolve(executeSql(sql, values));
+            });
+          });
+          if (cb) {
+            promise.then(
+              (res) => cb(null, res),
+              (err) => cb(err as Error),
+            );
+            return undefined;
+          }
+          return promise;
+        }
+        end(cb?: (err?: Error | null) => void) {
+          queueMicrotask(() => cb?.(null));
+        }
+      }
+
+      const pool = new Pool({
+        max: options.max,
+        connectionTimeoutMillis: 250,
+        Client: MockPgClient as never,
+      });
+      poolRef = pool;
+      const waitSampler = setInterval(() => {
+        if (inTxDepth > 0) {
+          inTxWaitingObserved = Math.max(
+            inTxWaitingObserved,
+            pool.waitingCount,
+          );
+        }
+      }, 5);
+      const databaseService = new DatabaseService(pool);
+      const forwarderRepository = new ForwarderRepository(databaseService);
+      const presenceRepository = new PlatformPresenceRepository(databaseService);
+      const driverLeaveRepository = new DriverLeaveRepository(databaseService);
+      const driverLeaveService = new DriverLeaveService(driverLeaveRepository);
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async (
+            _driverId?: string,
+            executor?: {
+              query: (sql: string, params?: unknown[]) => Promise<unknown>;
+            },
+          ) => {
+            if (executor) {
+              await executor.query(
+                "SELECT source_incident_id FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+                [driverA],
+              );
+            }
+            return [];
+          },
+          lockDriverMatchingAuthority: async (
+            driverId: string,
+            executor: {
+              query: (sql: string, params?: unknown[]) => Promise<unknown>;
+            },
+          ) => {
+            await executor.query(
+              "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
+              [driverId],
+            );
+            await executor.query(
+              "SELECT source_incident_id FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+              [driverId],
+            );
+            return [];
+          },
+        } as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const acceptSpy = vi
+        .spyOn(sandboxAdapter, "accept")
+        .mockImplementation(async (input) => {
+          txLog.push("adapter:accept");
+          return SandboxAdapter.prototype.accept.call(sandboxAdapter, input);
+        });
+      const seededMirrorOrderId = `FWD-r16a-${options.externalOrderId}`;
+      const nowIso = new Date().toISOString();
+      storedOrders.set(seededMirrorOrderId, {
+        mirrorOrderId: seededMirrorOrderId,
+        platformCode: "forwarder_sandbox",
+        externalOrderId: options.externalOrderId,
+        dispatchSemantics: "competitive_broadcast",
+        status: "broadcasted",
+        offerEpoch: 1,
+        candidateDriverIds: [driverA],
+        acceptedDriverId: null,
+        lastNativeStatus: null,
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "standard_taxi",
+        },
+        authoritativeSnapshot: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "standard_taxi",
+        },
+        financeContext: {
+          fareAuthority: "external_platform",
+          settlementAuthority: "external_platform",
+          driverPayoutAuthority: "external_platform",
+          localLedgerMode: "shadow_only",
+        },
+        manualFallback: {
+          required: false,
+          reason: null,
+          requestedAt: null,
+          requestedBy: null,
+          notes: null,
+        },
+        lastSyncError: null,
+        reconciliationJob: null,
+        acceptRelayClaim: null,
+        acceptRelayClaims: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        presenceRepository,
+        forwarderService,
+        driverLeaveService,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+
+      try {
+        const bound = await presenceController.bindAccount(
+          idA,
+          { platformCode: "forwarder_sandbox" },
+          undefined,
+          `req-r16a-bind-${options.externalOrderId}`,
+        );
+        await presenceController.setOnline(
+          idA,
+          {
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: validExpiry,
+            expectedAccountId: bound.data.accountId,
+            expectedBindingEpoch: bound.data.bindingEpoch,
+          },
+          undefined,
+          `req-r16a-on-${options.externalOrderId}`,
+        );
+
+        if (options.activeLeave) {
+          storedLeaves.push({
+            leaveId: "leave-r16a-active",
+            driverId: driverA,
+            status: "approved",
+            startTime: new Date(Date.now() - 60_000).toISOString(),
+            endTime: new Date(Date.now() + 60 * 60_000).toISOString(),
+            createdAt: new Date().toISOString(),
+          });
+        }
+
+        txLog.length = 0;
+        inTxDepth = 0;
+        inTxWaitingObserved = 0;
+        const result = await controller.acceptForwardedOrder(
+          seededMirrorOrderId,
+          idA,
+          {},
+          `req-r16a-acc-${options.externalOrderId}`,
+        );
+        return {
+          result,
+          acceptCalls: acceptSpy.mock.calls.length,
+          txLog,
+          inTxWaitingObserved,
+        };
+      } finally {
+        clearInterval(waitSampler);
+        await databaseService.onModuleDestroy();
+      }
+    };
+
+    // Case 1: max=1 pool, online, no leave, no incident -> succeeds without pool exhaustion, COMMIT before adapter.accept
+    const max1Res = await runR16AScenario({
+      max: 1,
+      activeLeave: false,
+      externalOrderId: "r16a-max1-ok",
+    });
+    expect(max1Res.result.data.outcome).toBe("accept_pending");
+    expect(max1Res.acceptCalls).toBe(1);
+    expect(max1Res.inTxWaitingObserved).toBe(0);
+    expect(max1Res.txLog.indexOf("tx:COMMIT")).toBeGreaterThan(-1);
+    expect(max1Res.txLog.indexOf("tx:COMMIT")).toBeLessThan(
+      max1Res.txLog.indexOf("adapter:accept"),
+    );
+
+    // Case 2: max=1 pool with active approved leave -> blocked with 403 ACTION_NOT_AUTHORIZED and 0 adapter dispatches
+    await expect(
+      runR16AScenario({
+        max: 1,
+        activeLeave: true,
+        externalOrderId: "r16a-max1-leave",
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "ACTION_NOT_AUTHORIZED",
+    });
+
+    // Case 3: max=2 pool positive control -> succeeds with 1 accept_pending dispatch
+    const max2Res = await runR16AScenario({
+      max: 2,
+      activeLeave: false,
+      externalOrderId: "r16a-max2-ok",
+    });
+    expect(max2Res.result.data.outcome).toBe("accept_pending");
+    expect(max2Res.acceptCalls).toBe(1);
   });
 });

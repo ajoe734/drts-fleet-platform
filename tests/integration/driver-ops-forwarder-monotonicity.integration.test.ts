@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { Pool } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -11,12 +12,18 @@ import type { BootstrapRequestIdentity } from "../../apps/api/src/common/auth";
 import { DatabaseService } from "../../apps/api/src/common/db";
 import { OpsDispatchEventsService } from "../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { DriverLeaveRepository } from "../../apps/api/src/modules/driver-leave/driver-leave.repository";
+import { DriverLeaveService } from "../../apps/api/src/modules/driver-leave/driver-leave.service";
 import { DriverProfileService } from "../../apps/api/src/modules/driver-profile/driver-profile.service";
 import { ForwarderController } from "../../apps/api/src/modules/forwarder/forwarder.controller";
 import { ForwarderRepository } from "../../apps/api/src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../apps/api/src/modules/forwarder/forwarder.service";
 import { SandboxAdapter } from "../../apps/api/src/modules/forwarder/sandbox.adapter";
 import { FORWARDER_SANDBOX_FIXTURES } from "../../apps/api/src/modules/forwarder/sandbox.fixtures";
+import { PlatformPresenceController } from "../../apps/api/src/modules/platform-presence/platform-presence.controller";
+import { PlatformPresenceRepository } from "../../apps/api/src/modules/platform-presence/platform-presence.repository";
+import { PlatformPresenceService } from "../../apps/api/src/modules/platform-presence/platform-presence.service";
+import { RegulatoryRegistryRepository } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
 import { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 
 function driverIdentity(driverId: string): BootstrapRequestIdentity {
@@ -1141,6 +1148,220 @@ describe.skipIf(!process.env.DATABASE_URL)(
         ).toBe("held_by_other");
       } finally {
         nowSpy.mockRestore();
+      }
+    });
+
+    it("completes broadcastOrder and acceptForwardedOrder under max=1 pg Pool without exhausting ambient TX client and serializes concurrent accept vs setOffline on real PG (R16-A / R16-D)", async () => {
+      const connectionString = process.env.DATABASE_URL!;
+      const poolMax1 = new Pool({
+        connectionString,
+        max: 1,
+        connectionTimeoutMillis: 2000,
+      });
+      const dbMax1 = new DatabaseService(poolMax1);
+      const dbPeer = new DatabaseService();
+      databases.push(dbMax1, dbPeer);
+
+      const testDriverId = `drv-pg-r16a-${randomUUID()}`;
+      const testDriverIdObj: BootstrapRequestIdentity = {
+        ...driverIdentity(testDriverId),
+      };
+      const validExpiry = new Date(
+        Date.now() + 96 * 60 * 60 * 1000,
+      ).toISOString();
+
+      await dbPeer.query(
+        `
+          INSERT INTO reg.phase1_registry_drivers (
+            driver_id,
+            full_name,
+            work_state,
+            licenses_valid,
+            updated_at,
+            record
+          ) VALUES (
+            $1,
+            'PG R16A Driver',
+            'active',
+            true,
+            NOW(),
+            $2::jsonb
+          )
+          ON CONFLICT (driver_id) DO NOTHING
+        `,
+        [
+          testDriverId,
+          JSON.stringify({
+            driverId: testDriverId,
+            fullName: "PG R16A Driver",
+            workState: "active",
+            licensesValid: true,
+            supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
+            eligibility: "eligible",
+          }),
+        ],
+      );
+
+      try {
+        const buildPgRuntime = async (db: DatabaseService) => {
+          const auditNotificationService = new AuditNotificationService();
+          const registryRepo = new RegulatoryRegistryRepository(db);
+          const regulatoryRegistryService = new RegulatoryRegistryService(
+            undefined,
+            auditNotificationService,
+            new DriverProfileService(auditNotificationService),
+            registryRepo,
+          );
+          const forwarderRepository = new ForwarderRepository(db);
+          const presenceRepository = new PlatformPresenceRepository(db);
+          const driverLeaveRepository = new DriverLeaveRepository(db);
+          const driverLeaveService = new DriverLeaveService(
+            driverLeaveRepository,
+          );
+          const sandboxAdapter = new SandboxAdapter();
+          const forwarderService = new ForwarderService(
+            regulatoryRegistryService,
+            auditNotificationService,
+            [sandboxAdapter],
+            forwarderRepository,
+          );
+          await forwarderService.onModuleInit();
+          const presenceService = new PlatformPresenceService(
+            presenceRepository,
+            forwarderService,
+            driverLeaveService,
+            sandboxAdapter,
+          );
+          const presenceController = new PlatformPresenceController(
+            presenceService,
+            auditNotificationService,
+          );
+          const controller = new ForwarderController(
+            forwarderService,
+            auditNotificationService,
+            regulatoryRegistryService,
+            presenceService,
+          );
+          return {
+            forwarderService,
+            presenceController,
+            controller,
+            sandboxAdapter,
+          };
+        };
+
+        const writer = await buildPgRuntime(dbMax1);
+        const peer = await buildPgRuntime(dbPeer);
+
+        const bound = await writer.presenceController.bindAccount(
+          testDriverIdObj,
+          { platformCode: "forwarder_sandbox" },
+          undefined,
+          `req-pg-r16a-bind-${testDriverId}`,
+        );
+        await writer.presenceController.setOnline(
+          testDriverIdObj,
+          {
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: validExpiry,
+            expectedAccountId: bound.data.accountId,
+            expectedBindingEpoch: bound.data.bindingEpoch,
+          },
+          undefined,
+          `req-pg-r16a-on-${testDriverId}`,
+        );
+
+        const order1 = await writer.forwarderService.ingestExternalOrder(
+          {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+            externalOrderId: `ext-pg-r16a-1-${randomUUID()}`,
+            payload: {
+              ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+              serviceBucket: "standard_taxi",
+            },
+          },
+          `req-pg-r16a-ing-1`,
+        );
+        createdMirrorOrderIds.push(order1.mirrorOrderId);
+
+        const bcast1 = await writer.forwarderService.broadcastOrder(
+          order1.mirrorOrderId,
+          { candidateDriverIds: [testDriverId] },
+          "req-pg-r16a-bcast-1",
+        );
+        expect(bcast1.candidateDriverIds).toEqual([testDriverId]);
+
+        const accept1 = await writer.controller.acceptForwardedOrder(
+          order1.mirrorOrderId,
+          testDriverIdObj,
+          { expectedOfferEpoch: 1 } as never,
+          "req-pg-r16a-acc-1",
+        );
+        expect(accept1.data.outcome).toBe("accept_pending");
+
+        // Concurrent accept vs setOffline across max=1 writer and peer pool
+        const order2 = await writer.forwarderService.ingestExternalOrder(
+          {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+            externalOrderId: `ext-pg-r16a-2-${randomUUID()}`,
+            payload: {
+              ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+              serviceBucket: "standard_taxi",
+            },
+          },
+          "req-pg-r16a-ing-2",
+        );
+        createdMirrorOrderIds.push(order2.mirrorOrderId);
+        await writer.forwarderService.broadcastOrder(
+          order2.mirrorOrderId,
+          { candidateDriverIds: [testDriverId] },
+          "req-pg-r16a-bcast-2",
+        );
+
+        const [acceptOutcome, offlineOutcome] = await Promise.allSettled([
+          writer.controller.acceptForwardedOrder(
+            order2.mirrorOrderId,
+            testDriverIdObj,
+            { expectedOfferEpoch: 1 } as never,
+            "req-pg-r16a-race-acc",
+          ),
+          peer.presenceController.setOffline(
+            testDriverIdObj,
+            {
+              platformCode: "forwarder_sandbox",
+              expectedAccountId: bound.data.accountId,
+              expectedBindingEpoch: bound.data.bindingEpoch,
+            },
+            undefined,
+            "req-pg-r16a-race-off",
+          ),
+        ]);
+        expect(offlineOutcome.status).toBe("fulfilled");
+        if (acceptOutcome.status === "fulfilled") {
+          expect(acceptOutcome.value.data.outcome).toBe("accept_pending");
+        } else {
+          expect(acceptOutcome.reason).toMatchObject({
+            status: 403,
+            code: "ACTION_NOT_AUTHORIZED",
+          });
+        }
+      } finally {
+        await dbPeer.query(
+          "DELETE FROM ops.phase1_platform_presence WHERE driver_id = $1",
+          [testDriverId],
+        );
+        await dbPeer.query(
+          "DELETE FROM ops.phase1_driver_leave_requests WHERE driver_id = $1",
+          [testDriverId],
+        );
+        await dbPeer.query(
+          "DELETE FROM ops.phase1_driver_matching_suppressions WHERE driver_id = $1",
+          [testDriverId],
+        );
+        await dbPeer.query(
+          "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+          [testDriverId],
+        );
       }
     });
   },
