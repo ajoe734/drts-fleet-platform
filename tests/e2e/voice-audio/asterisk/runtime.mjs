@@ -115,6 +115,18 @@ const registry = new Map();
 // module instance has ever registered.
 const claimedProcesses = new Set();
 
+// Every process handle this module has *ever* adopted, for the lifetime of
+// this module instance — unlike `claimedProcesses`/`claimedProcessIds`
+// (both cleared once an entry's exit is confirmed, so a later round may
+// legitimately reuse a freed OS `pid` under a *different*, genuinely new
+// handle, see the round-4 F1 fix), this record is never cleared. A driver
+// that hands back the exact same, already-adopted-and-released object again
+// — even long after this module released it — is a replay, not a new
+// process (a genuinely new OS process cannot reuse a JS object, only a
+// `pid`); it is rejected exactly like a currently-claimed handle, without
+// ever attaching a listener or sending it a signal. See the round-5 F1 fix.
+const everAdoptedProcesses = new WeakSet();
+
 // Every process *identity* (`pid`) this module has ever taken ownership of,
 // independent of which JS wrapper object reported it. This is what actually
 // closes the F1 gap `claimedProcesses` alone cannot: two distinct `spawn()`
@@ -270,6 +282,21 @@ function attachExitTracking(entry, child) {
     safeDetach(child, "exit", onExit, exitAttached);
     safeDetach(child, "error", onError, errorAttached);
   };
+  if (!errorAttached) {
+    // The real "error" listener above failed to attach; this round is
+    // about to fail for lack of monitoring (see the caller's
+    // process_monitoring_unavailable check) regardless, but this module
+    // never leaves a handle it has touched with zero listeners at all —
+    // guard against an unsolicited later "error" crashing the process. See
+    // the round-5 F2/F4 fix.
+    guardAgainstUnlistenedError(child);
+  }
+  // Both "exit" and "error" tracking must have attached successfully for
+  // this module to ever safely report "ready": a handle it cannot reliably
+  // watch going forward (e.g. one whose real exit it could never actually
+  // observe) must never be reported ready, no matter what its pre-start
+  // probe says. See the round-5 F2/F4 fix.
+  return exitAttached && errorAttached;
 }
 
 // Resolves once this entry's process has been observed to truly exit, or
@@ -307,9 +334,26 @@ function waitForTerminal(entry) {
 // cannot be trusted to ever reach `deadlineAtMs` on its own. Uses the
 // driver's own injected clock throughout, so its timing matches the rest of
 // this round exactly.
+//
+// `realDeadlineAtMs` is checked inline, every loop iteration, against this
+// module's own real `Date.now()` — never the injected driver clock. See the
+// round-5 F3 (deadline) fix: a driver whose `now()` never advances, paired
+// with a `sleep()` that resolves immediately rather than after a real
+// delay, lets this loop spin through many iterations purely in microtask
+// -land. Real wall-clock time still passes (each iteration costs real CPU
+// time), but a spin that never yields to a macrotask never reaches the
+// event loop's timer phase either — so `boundedWait`'s own `setTimeout`
+// -based `abort`/backstop, which can only ever fire once that phase is
+// reached, can be starved of any chance to run even though real time well
+// past its nominal delay has already elapsed. An inline check against the
+// real clock, re-read on every iteration of this synchronous loop body
+// (never dependent on a timer callback actually being invoked), closes that
+// gap without weakening the driver-clock-based checks this function already
+// does for every ordinary (non-starved) case.
 async function pollForObserved(
   entry,
   deadlineAtMs,
+  realDeadlineAtMs,
   pollIntervalMs,
   probe,
   abort,
@@ -327,7 +371,8 @@ async function pollForObserved(
     if (entry.terminalInfo) {
       return { outcome: "exited", exitInfo: entry.terminalInfo };
     }
-    if (abort.fired || now() >= deadlineAtMs) return { outcome: "timedOut" };
+    if (abort.fired || Date.now() >= realDeadlineAtMs || now() >= deadlineAtMs)
+      return { outcome: "timedOut" };
 
     const probed = probe()
       .then((value) => ({ kind: "probe", value }))
@@ -356,10 +401,12 @@ async function pollForObserved(
       // however legitimate the value it carries — is a timeout, not a late
       // success; the bounded-wait invariant never lets a tardy observation
       // win just because nothing else raced it to the deadline first.
-      if (abort.fired || now() > deadlineAtMs) return { outcome: "timedOut" };
+      if (abort.fired || Date.now() > realDeadlineAtMs || now() > deadlineAtMs)
+        return { outcome: "timedOut" };
       return { outcome: "observed", observed: result.value };
     }
-    if (abort.fired || now() >= deadlineAtMs) return { outcome: "timedOut" };
+    if (abort.fired || Date.now() >= realDeadlineAtMs || now() >= deadlineAtMs)
+      return { outcome: "timedOut" };
 
     // The poll-cadence sleep itself must be interruptible: a bare
     // `await sleep(...)` here would let a cancellation, or an exit/error
@@ -414,6 +461,12 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   const { now } = entry;
   const startedAtMs = now();
   const deadlineAtMs = startedAtMs + timeoutMs;
+  // A real, driver-independent deadline this module reads directly — never
+  // through `entry.now` — so a poll loop that is spinning through many
+  // iterations purely in microtask-land (see the round-5 F3 deadline fix)
+  // is still bounded even while the macrotask-phase `backstop` timer below
+  // is starved of any chance to actually fire its callback.
+  const realDeadlineAtMs = Date.now() + timeoutMs + BACKSTOP_HEADROOM_MS;
   const abort = { fired: false, signal: null };
   let resolveAbortSignal;
   abort.signal = new Promise((resolve) => {
@@ -429,7 +482,14 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   });
   try {
     const result = await Promise.race([
-      pollForObserved(entry, deadlineAtMs, pollIntervalMs, probe, abort),
+      pollForObserved(
+        entry,
+        deadlineAtMs,
+        realDeadlineAtMs,
+        pollIntervalMs,
+        probe,
+        abort,
+      ),
       backstop,
     ]);
     if (result.outcome === "timedOut") {
@@ -551,14 +611,37 @@ function release(entry) {
       // trying to cause — a deadlock. Wrapping in a plain object with no
       // `then` of its own is never treated as a thenable.
       const { child } = await entry.spawnOutcome;
+      // Drop this entry's own reference to the resolved spawn outcome once
+      // consumed: the registry keeps every entry forever (by design, to
+      // enforce namespace single-use), and a settled promise's own
+      // internal result keeps whatever value it carried reachable for as
+      // long as the promise itself is reachable — retaining `{ child }`
+      // here would keep every spawned process handle (and anything it
+      // closes over) alive for the whole lifetime of this module instance.
+      // Nothing else ever needs to read `entry.spawnOutcome` again: this
+      // whole function only ever runs once per entry (memoized on
+      // `entry.releasePromise`). See the round-5 F2 resource-leak fix.
+      entry.spawnOutcome = null;
       if (!child) {
         resolveRelease({ confirmed: true });
         return;
       }
       const result = await terminate(entry);
-      entry.detachExitTracking?.();
-      entry.detachExitTracking = null;
-      entry.process = null;
+      // Only detach exit/error tracking, and drop this entry's own process
+      // reference, once termination is actually *confirmed* — see the
+      // round-5 F2/F4 fix: doing either on a merely *attempted* but
+      // unconfirmed stop/cancel (stop_timeout/cancel_timeout) would both
+      // (a) permanently lose the ability to ever learn of a real, later
+      // exit (so `releaseClaimedIdentity` — which reads `entry.process` —
+      // could never run, leaking this pid's claim forever even once the
+      // process genuinely does exit) and (b) remove the "error" listener
+      // from a process this module still cannot prove is gone, risking an
+      // uncaught exception from a later unsolicited "error".
+      if (result.confirmed) {
+        entry.detachExitTracking?.();
+        entry.detachExitTracking = null;
+        entry.process = null;
+      }
       resolveRelease(result);
     } catch (error) {
       // A partial attach/detach failure (or anything else unexpected in
@@ -721,13 +804,27 @@ export async function startRuntime(request) {
     );
   }
 
-  if (claimedProcesses.has(child) || claimedProcessIds.has(processId)) {
-    // An existing, foreign-round, or otherwise reused identity — whether via
-    // the exact same handle object or a different wrapper reporting the same
-    // `pid`. This round never had its own process — nothing to release, and
-    // no signal is ever sent to a handle whose ownership was never confirmed
-    // as this round's.
-    guardAgainstUnlistenedError(child);
+  const activelyOwnedElsewhere =
+    claimedProcesses.has(child) || claimedProcessIds.has(processId);
+  if (activelyOwnedElsewhere || everAdoptedProcesses.has(child)) {
+    // An existing, foreign-round, replayed, or otherwise reused identity —
+    // whether via the exact same handle object (currently owned elsewhere,
+    // or a stale replay of one this module already released) or a
+    // different wrapper reporting the same `pid`. This round never had its
+    // own process — nothing to release, and no signal is ever sent to a
+    // handle whose ownership was never confirmed as this round's.
+    if (!activelyOwnedElsewhere) {
+      // Not currently owned by any live entry (a replayed, already-
+      // released handle) — its true owner already detached its own
+      // listeners on confirmed release, so nothing else will ever attach a
+      // real one. Guard against an unsolicited later "error" crashing the
+      // process. A handle that *is* actively owned elsewhere already has
+      // its true owner's permanent listener; stacking another one here on
+      // every rejected replay attempt would leak a listener onto that
+      // other (unrelated) round's process for no benefit — see the
+      // round-5 F2 fix.
+      guardAgainstUnlistenedError(child);
+    }
     resolveSpawnOutcome({ child: null });
     return settleStarting(
       entry,
@@ -740,10 +837,29 @@ export async function startRuntime(request) {
   }
   claimedProcesses.add(child);
   claimedProcessIds.add(processId);
+  everAdoptedProcesses.add(child);
   entry.process = child;
   entry.processId = processId;
-  attachExitTracking(entry, child);
+  const trackingOk = attachExitTracking(entry, child);
   resolveSpawnOutcome({ child });
+
+  if (!trackingOk) {
+    // Necessary monitoring (confirmed-exit and/or error observation) could
+    // not be established for this handle — this module can never safely
+    // report "ready" for a process it cannot reliably watch going forward.
+    // Still attempt a best-effort, bounded cleanup signal. See the
+    // round-5 F2/F4 fix.
+    const released = await release(entry);
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "process_monitoring_unavailable",
+        runNamespaceHash,
+        candidateSha,
+        cleanupConfirmed: released.confirmed,
+      }),
+    );
+  }
 
   const probe = async () => driver.probePreStart(child);
   let wait;
@@ -834,6 +950,38 @@ export async function startRuntime(request) {
   // a real exit, or the deadline itself landing in the gap between
   // `pollForObserved`'s own internal decision and this line must never
   // still read back as a success. See the round-4 F3 fix.
+  //
+  // The round-4 fix itself had a gap here (see the round-5 F3/F4 fix): it
+  // called the injected driver's `now()` *before* re-checking
+  // `cancelRequested`/`terminalInfo`, both uncaught (a throw here escaped
+  // `startRuntime` entirely) and unordered (a reentrant side effect of that
+  // very `now()` call — e.g. a driver whose `now()` itself synchronously
+  // calls back into `cancelRuntime`, or emits a real "exit" — set
+  // `cancelRequested`/`terminalInfo` only *after* those had already been
+  // checked with their stale, still-false values, so the reentrant signal
+  // was never seen again before the "ready" commit below). Calling `now()`
+  // first, inside its own `try`/`catch`, and only then — in a callback-free
+  // synchronous block that makes no further driver calls — checking
+  // `cancelRequested`, `terminalInfo`, and the deadline it already read, is
+  // what makes this genuinely the last point that can matter: every driver
+  // call this function will ever make before the commit has already
+  // happened by the time these checks run.
+  let deadlinePassed;
+  try {
+    deadlinePassed = now() > wait.deadlineAtMs;
+  } catch (error) {
+    const released = await release(entry);
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "driver_error",
+        detail: error instanceof Error ? error.message : String(error),
+        runNamespaceHash,
+        candidateSha,
+        cleanupConfirmed: released.confirmed,
+      }),
+    );
+  }
   if (entry.cancelRequested) {
     const released = await release(entry);
     return settleStarting(
@@ -860,7 +1008,7 @@ export async function startRuntime(request) {
       }),
     );
   }
-  if (now() > wait.deadlineAtMs) {
+  if (deadlinePassed) {
     const released = await release(entry);
     return settleStarting(
       entry,
