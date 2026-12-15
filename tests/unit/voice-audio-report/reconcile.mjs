@@ -550,6 +550,34 @@ function retestGroupKey(candidateSha, profile, fixTaskId) {
   return JSON.stringify([candidateSha, profile, fixTaskId]);
 }
 
+function latestEntryKey(candidateSha, profile, caseId) {
+  return JSON.stringify([candidateSha, profile, caseId]);
+}
+
+// For every candidate SHA + profile + case, the single attempt that is
+// actually governing right now -- the chronologically latest one, whatever
+// it is tagged (or not tagged) with. This is deliberately independent of
+// `retestOf`: an explicit fix-task tag says what an attempt *claims* to be
+// evidence of, but it is this untagged, SHA/profile/case-wide view that
+// `remediationFulfilled` cross-checks a tagged retest pass against, so a
+// later attempt that regresses away from `passed` -- whether it carries no
+// `retestOf` at all, or one naming a different fix task -- can never be
+// invisible to the check just because it was not explicitly claimed as a
+// retest of *this* fix task.
+function buildLatestEntryIndex(state) {
+  const latest = new Map();
+  for (const [caseId, history] of state.caseHistories) {
+    for (const entry of history) {
+      const key = latestEntryKey(entry.candidateSha, entry.profile, caseId);
+      const current = latest.get(key);
+      if (!current || entry.attemptedAt > current.attemptedAt) {
+        latest.set(key, entry);
+      }
+    }
+  }
+  return latest;
+}
+
 // Identifies every candidate SHA + profile + fix-task identity a later
 // attempt has ever declared itself a retest of (via the explicit `retestOf`
 // tag), across *all* cases -- grouping is global because a remediation's own
@@ -634,12 +662,25 @@ function buildRetestIndex(state) {
 // any later attempt to be a retest of.
 //
 // `group.byCase.get(scopedCaseId)` (see `buildRetestIndex`) is the retest
-// SHA/profile's own *latest* attempt for that case, not merely some earlier
-// attempt that happened to pass -- so this also re-checks `formalStatus ===
-// "passed"` here explicitly: a scoped case whose latest attempt under the
-// claimed retest SHA/profile has since regressed to a fail/blocked/not_run
-// must never be treated as fulfilled just because an earlier attempt under
-// that same SHA/profile once passed.
+// SHA/profile's own *latest* attempt **explicitly tagged with this exact
+// fix task**, not merely some earlier attempt that happened to pass -- so
+// this also re-checks `formalStatus === "passed"` here explicitly: a scoped
+// case whose latest *tagged* attempt under the claimed retest SHA/profile
+// has since regressed to a fail/blocked/not_run must never be treated as
+// fulfilled just because an earlier attempt under that same SHA/profile once
+// passed. That tagged-only view is deliberately incomplete on its own,
+// though: it cannot see a *later, untagged* (or differently-tagged) attempt
+// for the exact same candidate SHA/profile/case, which is exactly how this
+// case's current real-world state under that SHA is actually determined. A
+// tagged retest pass is therefore never sufficient by itself -- it is cross-
+// checked here against `state.latestEntryByCandidateProfileCase` (see
+// `buildLatestEntryIndex`), the case's own *overall* latest attempt for that
+// candidate SHA/profile regardless of any `retestOf` tag. Both views must
+// independently read `formalStatus === "passed"`: the explicit fix-task
+// retest is evidence the fix was tested at all, and the untagged overall
+// latest is evidence the case has not since regressed under an attempt that
+// never bothered to (or could not truthfully) re-claim the same tag. Neither
+// view alone is trusted in isolation.
 function remediationFulfilled(entry, retestGroups, state) {
   if (!entry.remediation) return false;
   const { fixTaskId, retestScope } = entry.remediation;
@@ -655,6 +696,12 @@ function remediationFulfilled(entry, retestGroups, state) {
           retestEntry.formalStatus !== "passed" ||
           !(retestEntry.attemptedAt > entry.attemptedAt)
         ) {
+          return false;
+        }
+        const overallLatest = state.latestEntryByCandidateProfileCase.get(
+          latestEntryKey(group.candidateSha, group.profile, scopedCaseId),
+        );
+        if (!overallLatest || overallLatest.formalStatus !== "passed") {
           return false;
         }
         const scopedCaseEntry = state.caseEntries.get(scopedCaseId);
@@ -912,6 +959,7 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
     }
   });
 
+  state.latestEntryByCandidateProfileCase = buildLatestEntryIndex(state);
   const retestGroups = buildRetestIndex(state);
   const cases = [...state.caseEntries.entries()].map(([caseId, caseEntry]) => {
     const requiresD2Report = caseRequiresD2Report(caseEntry);

@@ -2560,3 +2560,289 @@ test("a multi-case retestScope with every named case initially retested and pass
     "VA-A04's later regression under the claimed retest SHA must prevent VA-A03's original failure from clearing, even though VA-A04 had passed once",
   );
 });
+
+// The retest-group view (`buildRetestIndex`'s `byCase`) only ever looks at
+// attempts explicitly tagged `retestOf` this exact fix task, so on its own
+// it cannot see a *later, untagged* attempt for the same candidate
+// SHA/profile/case -- it would still report the earlier tagged pass as
+// that group's "latest" entry for the case. The following four tests pin
+// down `remediationFulfilled`'s separate cross-check against
+// `state.latestEntryByCandidateProfileCase` (the case's true overall latest
+// attempt, tag or no tag), which is what actually prevents that blind spot.
+test("a tagged retest pass is never read as still fulfilling a remediation once a later, untagged attempt under the exact same candidate SHA/profile/case regresses to a fail", () => {
+  const d1OnlyCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const originalFailure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-regress-original-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-untagged-regress-original-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-A03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-012",
+        retestScope: ["VA-A03"],
+      },
+    },
+  });
+  const retestPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-regress-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-untagged-regress-retest-pass" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-012" },
+  });
+  // Same candidate SHA/profile/case, later than the tagged pass, but this
+  // attempt carries no `retestOf` tag at all -- e.g. a routine subsequent
+  // run rather than a submission explicitly claimed as a retest. The
+  // retest-group view alone would never see this attempt (it is not tagged
+  // with FAULT-012, or anything), so it would keep reporting the earlier
+  // tagged pass as FAULT-012's "latest" result for this case. The case's
+  // real current state under CANDIDATE_B is nonetheless a failure.
+  const laterUntaggedFail = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-regress-fail",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-untagged-regress-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+  });
+  const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
+    originalFailure,
+    retestPass,
+    laterUntaggedFail,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
+  assert.equal(reconciled.attempts[2].formalStatus, "failed");
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "an untagged later failure for the same candidate SHA/profile/case must prevent the original failure's remediation from reading as fulfilled, even though the explicit fix-task retest itself passed",
+  );
+  const retestScopeEntry = reconciled.byScope.find(
+    (scope) => scope.candidateSha === CANDIDATE_B,
+  );
+  assert.equal(
+    retestScopeEntry.latestFormalStatus,
+    "failed",
+    "the candidate SHA's own overall latest result for this case must read as failed, separately from the explicit fix-task retest outcome",
+  );
+});
+
+test("a tagged retest pass is never read as still fulfilling a remediation once a later, untagged attempt under the exact same candidate SHA/profile/case regresses to blocked", () => {
+  const d1OnlyCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const originalFailure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-blocked-original-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-untagged-blocked-original-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-A03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-013",
+        retestScope: ["VA-A03"],
+      },
+    },
+  });
+  const retestPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-blocked-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-untagged-blocked-retest-pass" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-013" },
+  });
+  const laterUntaggedBlocked = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-blocked-fail",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: blockedRecord({}),
+  });
+  const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
+    originalFailure,
+    retestPass,
+    laterUntaggedBlocked,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
+  assert.equal(reconciled.attempts[2].formalStatus, "blocked");
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "an untagged later blocked result for the same candidate SHA/profile/case must prevent the original failure's remediation from reading as fulfilled",
+  );
+});
+
+test("a multi-case retestScope naming a case that was never attempted at all under the new candidate SHA keeps the original failure's remediation pending (not_run is never read as satisfied)", () => {
+  const twoCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+    {
+      case_id: "VA-A04",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const remediation = {
+    "VA-A03": {
+      owner: "VCS-JOURNEYQA-001",
+      fixTaskId: "VOICE-E2E-FAULT-014",
+      retestScope: ["VA-A03", "VA-A04"],
+    },
+  };
+  const failingA03 = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-notrun-scope-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-notrun-scope-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation,
+  });
+  // VA-A03 itself retests and passes under the new candidate SHA; VA-A04 --
+  // the other case the claim's own `retestScope` names -- is never attempted
+  // at all under that SHA, so it has no history under CANDIDATE_B whatsoever
+  // and formally reads `not_run`.
+  const a03Retest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-notrun-scope-retest",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-notrun-scope-retest" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-014" },
+  });
+  const result = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
+    failingA03,
+    a03Retest,
+  ]);
+  const reconciledA03 = result.cases.find((entry) => entry.caseId === "VA-A03");
+  const reconciledA04 = result.cases.find((entry) => entry.caseId === "VA-A04");
+  assert.equal(reconciledA04.attempts.length, 0);
+  assert.ok(
+    reconciledA03.attempts[0].gaps.includes("pending_remediation_verification"),
+    "a retest-scope case that was never attempted at all (not_run) under the new candidate SHA must never be read as satisfying the claim",
+  );
+});
+
+test("a tagged retest pass still fulfils a remediation when a later, untagged attempt under the same candidate SHA/profile/case is also a genuine pass (no regression)", () => {
+  const d1OnlyCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const originalFailure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-copass-original-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-untagged-copass-original-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-A03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-015",
+        retestScope: ["VA-A03"],
+      },
+    },
+  });
+  const retestPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-copass-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-untagged-copass-retest-pass" }),
+    retestOf: { fixTaskId: "VOICE-E2E-FAULT-015" },
+  });
+  // Later than the tagged retest, same candidate SHA/profile/case, but
+  // itself an untagged *pass* -- the case has not regressed, it is simply
+  // still passing under a routine subsequent run that was never submitted
+  // as an explicit retest claim. This must not be penalized the same way an
+  // untagged regression is: the cross-check only ever blocks on the overall
+  // latest attempt failing to read `passed`, never on the tag being absent.
+  const laterUntaggedPass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-untagged-copass-pass",
+    attemptedAt: "2026-12-14T03:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-untagged-copass-pass" }),
+  });
+  const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
+    originalFailure,
+    retestPass,
+    laterUntaggedPass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.deepEqual(
+    reconciled.attempts[0].gaps,
+    [],
+    "an untagged later pass that does not regress the case must not block a genuinely fulfilled remediation",
+  );
+});
