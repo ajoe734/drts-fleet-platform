@@ -22,8 +22,10 @@ COPY operations/database/ operations/database/
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --input-type=module -e 'import "./tests/e2e/voice-audio/provider/full-booking/runtime.mjs"; import "./tests/e2e/voice-audio/api-db/run-fixture.ts"; import "./tests/e2e/voice-audio/api-db/postgres-run.ts"'
 
+# Verify both worker credential paths before provisioning a billable call.
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
-    node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs
+    node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs \
+    tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs
 
 # The 16-3.4 image uses the retired bullseye-pgdg repository. Keep PG 16
 # on Bookworm with the Node build and Python's audioop used by listen.py.

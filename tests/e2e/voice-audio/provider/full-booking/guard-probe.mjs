@@ -185,8 +185,12 @@ test("full booking authorization through the production Nest guard", async (t) =
         }),
       );
       await checkGuard(entry);
+      assert.ok(reads > 0, "the workload guard must verify the signing key");
       assert.equal(entry.request.identity.actorType, "system");
       assert.equal(entry.request.identity.principalId, "voice-media-worker");
+      assert.deepEqual(entry.request.identity.scopes, [
+        "voice:capability:issue",
+      ]);
     });
   }
   t.diagnostic("Workload guard JWKS requests = " + reads);
@@ -296,6 +300,8 @@ test("full booking authorization through the production Nest guard", async (t) =
         true,
       );
       await checkGuard(entry);
+      assert.equal(entry.request.identity, undefined);
+      assert.ok(entry.request.headers.authorization === "Bearer " + capability);
     });
   }
 });
