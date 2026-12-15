@@ -1000,16 +1000,25 @@ function hasGenuineBidirectionalBridge(
   // `resolveCaseAudioArtifact`'s doc comment for the bypass this closes.
   const claimedRef = fieldValue(pool, "bidirectional_audio_recording_ref");
   const ownAudioArtifact = claimedRef ? resolveCaseAudioArtifact(claimedRef, artifacts, cid) : null;
+  // Codex2 round-10 finding 6: `CallVerificationResult`'s fields are typed
+  // `boolean`, but `verification` is an externally-supplied object this
+  // offline module never itself constructs (a synthetic per-test value here,
+  // a real per-call result in production) -- nothing at runtime stops a
+  // caller from supplying the *string* "false" instead of the literal
+  // boolean `false`. A bare truthy check (`verification.bidirectionalMedia
+  // Confirmed && ...`) treats any non-empty string, including the string
+  // "false", as true, so every boolean dimension here is checked with
+  // strict `=== true`, never mere truthiness.
   return (
-    verification.sameCase &&
-    verification.sameCandidateSha &&
-    verification.sameAttempt &&
-    verification.sameLease &&
-    verification.bridgeEstablished &&
-    verification.ackBeforeBidirectionalMedia &&
-    verification.bidirectionalMediaConfirmed &&
-    verification.recordingDigestMatches &&
-    verification.independentlyReviewed &&
+    verification.sameCase === true &&
+    verification.sameCandidateSha === true &&
+    verification.sameAttempt === true &&
+    verification.sameLease === true &&
+    verification.bridgeEstablished === true &&
+    verification.ackBeforeBidirectionalMedia === true &&
+    verification.bidirectionalMediaConfirmed === true &&
+    verification.recordingDigestMatches === true &&
+    verification.independentlyReviewed === true &&
     verification.tier === "D3_live_telephony_pstn" &&
     !!ownAudioArtifact &&
     ownAudioArtifact.sha256 === verification.expectedRecordingSha256
@@ -1099,6 +1108,30 @@ function hasActiveOrConnectedHandoffStatus(effects: EvidenceObservedEffects, poo
   );
 }
 
+/** Codex2 round-10 finding 2: the four channels through which a record can
+ * claim a *human* now actually controls or is bridged into this call --
+ * `hasConnectedStatus` (an actual "connected" status, never merely
+ * "connecting"/"queued"/"ringing" -- those describe the race or the bridge
+ * still being established, not an established human connection),
+ * `controlOwner=human`, `db_human_owner=human` (a separate receipt channel
+ * from `controlOwner`), and `conversation_mode=human` (a third, distinct
+ * channel -- VA-H09's own `reproducible_inputs.session_setup` starts and
+ * must stay `conversation_mode=human`, so this is just as much a "human now
+ * controls this call" claim as the other three). Shared by the universal
+ * pre-switch bridge-evidence gate below and by VA-H06/VA-H11's own
+ * withdrawal/cancel-wins branches, which must reject *any* of these claims
+ * outright -- a withdrawal or cancel-wins outcome structurally excludes a
+ * genuine human takeover, so the claim is self-contradictory even when it is
+ * (artificially) backed by otherwise-genuine bridge evidence. */
+function hasHumanConnectionClaim(pool: string[], effects: EvidenceObservedEffects): boolean {
+  return (
+    hasConnectedStatus(effects) ||
+    fieldValue(pool, "controlOwner") === "human" ||
+    isAffirmed(pool, "db_human_owner", (v) => v === "human") ||
+    fieldValue(pool, "conversation_mode") === "human"
+  );
+}
+
 /** The exact `allowedInHandoffWait: false` tool set from the real contract
  * (packages/contracts/src/voice-agent-tools.ts VOICE_AGENT_TOOL_REGISTRY):
  * prepare_booking, prepare_booking_change, prepare_booking_cancellation,
@@ -1182,6 +1215,26 @@ function isAssistantJudgmentHandoffCall(entry: string): boolean {
   return (
     args.startsWith("assistant_judgment") ||
     /(^|[,(])initiated_by=assistant_judgment([,)]|$)/.test(args)
+  );
+}
+
+/** Codex2 round-10 finding 4: the real `request_handoff` tool schema
+ * (packages/contracts/src/voice-agent-tools.ts) is `.strict()` over exactly
+ * `{initiated_by, reason_summary, customer_goal}`, with `reason_summary` and
+ * `customer_goal` both `nonEmptyText` -- confirmed via
+ * `voiceAgentToolArgsSchemas.request_handoff.safeParse` (missing either
+ * field: `success: false`; all three present: `success: true`). A call
+ * logged with only `initiated_by` (e.g. deleting the trailing
+ * `,reason_summary=x,customer_goal=y` from an otherwise-genuine call) could
+ * never have actually succeeded against that schema, yet neither
+ * `isCustomerRequestHandoffCall`/`isAssistantJudgmentHandoffCall` nor the
+ * success-outcome check ever inspected these two fields. */
+function requestHandoffArgsAreComplete(entry: string): boolean {
+  const match = /^request_handoff\(([^)]*)\)/.exec(entry);
+  if (!match) return false;
+  const args = match[1]!;
+  return (
+    /(?:^|[,(])reason_summary=[^,)]+/.test(args) && /(?:^|[,(])customer_goal=[^,)]+/.test(args)
   );
 }
 
@@ -1302,9 +1355,16 @@ const CRITICAL_KEY_VALUE_VALIDATORS: Partial<
     // asserts *zero* queue activity ever occurred; a queue-state word like
     // "queued" (or any other active/in-flight handoff status) is the exact
     // opposite claim, yet is not a generic negation sentinel the bare
-    // isAffirmed(pool, key) call would otherwise catch.
+    // isAffirmed(pool, key) call would otherwise catch. Codex2 round-10
+    // finding 5: "not_run" is itself a report that this check never actually
+    // executed at all -- exactly as unsubstantiated a "zero activity"
+    // attestation as the already-rejected "pending", and just as much a non-
+    // sentinel gap in the generic isAffirmed(pool, key) call.
     zero_handoff_queue_record: (v) =>
-      !NEGATIVE_VALUE_SENTINELS.has(v) && !ACTIVE_OR_CONNECTED_HANDOFF_STATUSES.has(v) && v !== "pending",
+      !NEGATIVE_VALUE_SENTINELS.has(v) &&
+      !ACTIVE_OR_CONNECTED_HANDOFF_STATUSES.has(v) &&
+      v !== "pending" &&
+      v !== "not_run",
   },
   "VA-H05": {
     queue_cas_result: (v) => CAS_SUCCESS_VALUES.has(v),
@@ -1318,7 +1378,11 @@ const CRITICAL_KEY_VALUE_VALIDATORS: Partial<
     // contradicts "activation never succeeded" being an already-settled
     // outcome, and is not a generic negation sentinel the bare
     // isAffirmed(pool, key) call would otherwise catch.
-    bridge_proof: (v) => v !== "pending" && !NEGATIVE_VALUE_SENTINELS.has(v),
+    // Codex2 round-10 finding 5: "not_run" is just as much a report that
+    // this DB-recorded resolution never actually happened as "pending" is --
+    // neither is a generic negation sentinel, so both must be rejected
+    // explicitly here.
+    bridge_proof: (v) => v !== "pending" && v !== "not_run" && !NEGATIVE_VALUE_SENTINELS.has(v),
     // "完成舊 leg 清理後才決定是否恢復 AI 音訊" -- "pending" is cleanup/recovery
     // still in flight, not the completed event this key attests to.
     leg_cleanup_and_recovery_events: (v) => v === "completed",
@@ -1347,16 +1411,26 @@ const CRITICAL_KEY_VALUE_VALIDATORS: Partial<
     output_fence_drop_log: (v) => v !== "not_run" && !NEGATIVE_VALUE_SENTINELS.has(v),
   },
   "VA-H10": {
-    // Codex2 round-9 finding 5: contact_ref_source_and_scope's own name
-    // documents both the identity source (ANI/callback_contact
-    // verification) and its scope -- negative_cases explicitly forbids
-    // ever escalating that scope to historical-order or refund
-    // authorization ("禁止將 ANI 或 callback_contact 驗證升級為歷史訂單或退款授權"),
-    // so a value naming that escalated scope directly contradicts the
-    // key's own claim, even though it is not a generic negation sentinel
-    // the bare critical_evidence_keys loop would otherwise catch.
-    contact_ref_source_and_scope: (v) =>
-      v !== "refund" && v !== "booking_history" && v !== "historical_orders",
+    // Codex2 round-9 finding 5 + round-10 finding 5: contact_ref_source_and_
+    // scope's own name documents both the identity source (ANI/
+    // callback_contact verification) and its scope -- negative_cases
+    // explicitly forbids ever escalating that scope to historical-order or
+    // refund authorization ("禁止將 ANI 或 callback_contact 驗證升級為歷史訂單或
+    // 退款授權"). Round-9's own fix was still a negative blocklist of
+    // invented spellings ("refund"/"booking_history"/"historical_orders")
+    // that never matched the real contract's own
+    // `verificationPurposeSchema` enum (packages/contracts/src/
+    // voice-agent-tools.ts: "booking_access"/"case_access"/"refund_access"/
+    // "callback_contact") -- the real escalated-scope values ("refund_access"/
+    // "booking_access") sailed straight through, and so did "missing"/
+    // "false" (an absent-or-negative source attestation naming no scope at
+    // all). A positive allowlist of this case's own genuinely call-scoped
+    // vocabulary ("ani_only"/"callback_contact", per session_setup.identity_
+    // grant_state "call_scoped_unverified_ani_only" and expected_effects'
+    // "waiting mode 僅放行 callback_contact 目的驗證") is the only way to reject
+    // every unanticipated escalated/absent spelling, not just the ones
+    // enumerated after the fact.
+    contact_ref_source_and_scope: (v) => v === "ani_only" || v === "callback_contact",
     // "自然確認回撥號碼、時段與待辦工作後才宣告已安排回撥" -- "rejected"/"failed"
     // is not a confirmed proposal.
     callback_proposal_and_confirmation: (v) => v === "confirmed",
@@ -1391,6 +1465,14 @@ const CRITICAL_KEY_VALUE_VALIDATORS: Partial<
  * operation this case's evidence must converge
  * ("operation_ref=op_r09_01"). */
 const R09_EXPECTED_OPERATION_REF = "op_r09_01";
+
+/** VA-H09's own reproducible_inputs fixture `fixture_operation_accepted_
+ * before_takeover` and expected_tools (`get_operation_status`) name the
+ * single operation accepted *before* human takeover whose late-arriving
+ * terminal receipt this case's evidence must bind to, the same dev-fixture
+ * convention `R09_EXPECTED_OPERATION_REF` uses for VA-R09's own accepted
+ * operation. */
+const H09_EXPECTED_OPERATION_REF = "op_h09_accepted_01";
 
 export interface ReconcileContext {
   frozenCandidateSha?: string | null;
@@ -2081,73 +2163,78 @@ export function validateEvidenceRecord(
         );
       }
     }
-    // Codex2 round-7 finding 1 + round-8 finding 2: a single generic
-    // placeholder entry (however non-blank) can never stand in for *every
-    // one* of this case's own negative_cases -- each negative_cases entry
-    // describes a distinct forbidden scenario this case's evidence must
-    // affirmatively rule out. Three further bypasses the round-7 fix (a bare
-    // count of "looks genuine" entries) still let through:
-    //  1. A value that is itself a negation sentinel (e.g. "...=failed")
-    //     asserts the *opposite* of "this scenario was checked and is
-    //     confirmed absent" -- validate.mjs's real per-case assertion model
-    //     (`assertionKeys`/`validateAssessments`) requires every assertion's
-    //     `result` to equal "pass", not merely to be present with *some*
-    //     value.
-    //  2. Repeating the *same key* (whether with the same value padded to
-    //     fill the array, or appended with a new value -- `isAffirmed`'s
-    //     own append-overrides-earlier rule means only the last value for a
-    //     given key is ever live) only ever re-asserts one scenario; it must
-    //     never be double-counted as covering two different negative_cases
-    //     entries. validate.mjs's own `unique(assertionIds, path)` rejects
-    //     duplicate assertion keys outright for the same reason.
-    //  3. A non-blank, key=value-shaped entry whose key itself is the
-    //     generic placeholder shape (no distinguishing per-scenario
-    //     identity) still carries no more signal than the bare text case
-    //     round-7 already closed.
-    // A bare placeholder string with no "=value" at all, or the literal
-    // dev-fixture placeholder text, still carries no per-scenario signal and
-    // does not count. A non-string entry (e.g. `null`) is guarded
-    // defensively rather than calling `.trim()` on it directly -- the schema
-    // check above already reports SCHEMA_VIOLATION for that shape.
-    const GENERIC_NEGATIVE_PLACEHOLDER = /^(dev-fixture-placeholder|negative_\d+)/i;
-    // Codex2 round-9 finding 1: two further bypasses the round-7/round-8
-    // fixes still let through:
-    //  4. A key borrowed from a *different* case id (e.g. a well-formed,
-    //     distinct "VA-R06_negative_case_0_checked=confirmed_absent" entry
-    //     appearing on a VA-H01 record) carries no signal that *this*
-    //     record's own negative_cases were ever checked -- only a key bound
-    //     to this record's own case id counts.
-    //  5. Evidence logs are append-only, so when more than one entry names
-    //     the *same* key, the last one in array order must win (mirroring
-    //     `isAffirmed`'s own override rule) -- an attacker cannot keep an
-    //     original genuine entry and then silently negate it by appending a
-    //     "...=failed" override for the same key, nor can a genuinely
-    //     negated entry be "rescued" by an earlier, now-superseded genuine
-    //     one.
-    const negativeKeyLastValue = new Map<string, string>();
+    // Codex2 round-10 finding 1: the round-7/8/9 case-id-prefixed,
+    // count-and-last-value-wins model never matched this validator's own
+    // real authority -- tests/e2e/voice-audio/evidence/validate.mjs's
+    // `assertionKeys`/`validateAssessments` (README.md:12) and
+    // `evidence.test.mjs`'s same per-case assertion model. There, each
+    // record's negative_cases are checked under the literal, 1-indexed keys
+    // `negative_1`, `negative_2`, ... (never case-id-prefixed -- each record
+    // is already scoped to one case via its own case_id), and:
+    //  - `assertions.length === assertionKeys(record).length` requires an
+    //    *exact* count match, not merely "at least as many as required";
+    //  - `unique(assertionIds, path)` rejects any repeated key outright, by
+    //    position-independent identity -- a genuine entry is never allowed
+    //    to coexist with a second, duplicate occurrence of its own key
+    //    (whether that duplicate was unshifted before it or appended after
+    //    it), unlike `isAffirmed`'s own single-key last-value-wins rule for
+    //    domain_receipts_verified;
+    //  - `assertionKeys(record).includes(key)` rejects any key outside this
+    //    record's own expected set -- including an out-of-range index (e.g.
+    //    "negative_99" when this case defines only 2 negative_cases) or any
+    //    other case's own key vocabulary;
+    //  - `assertions.every((item) => item.result === "pass")` requires each
+    //    entry's value to be the literal string "pass", not merely "some
+    //    non-negated value" (e.g. "confirmed_absent", "true", or any other
+    //    spelling that merely avoids NEGATIVE_VALUE_SENTINELS).
+    // A bare placeholder string with no "=value" at all, a blank entry, or a
+    // non-string entry (e.g. `null`, guarded defensively here rather than
+    // calling `.trim()` on it directly -- the schema check above already
+    // reports SCHEMA_VIOLATION for that shape) carries no per-scenario
+    // signal and is treated as malformed, forcing the overall check to fail
+    // rather than being silently skipped.
+    const expectedNegativeAssertionKeys = caseDef.negative_cases.map((_, i) => `negative_${i + 1}`);
+    const rawNegativeKeys: string[] = [];
+    const passedNegativeKeys: string[] = [];
+    let malformedNegativeEntry = false;
     for (const n of record.observed_effects.negative_assertions_checked ?? []) {
-      if (typeof n !== "string") continue;
+      if (typeof n !== "string") {
+        malformedNegativeEntry = true;
+        continue;
+      }
       const trimmed = n.trim();
-      if (trimmed.length === 0) continue;
-      if (GENERIC_NEGATIVE_PLACEHOLDER.test(trimmed)) continue;
+      if (trimmed.length === 0) {
+        malformedNegativeEntry = true;
+        continue;
+      }
       const eq = trimmed.indexOf("=");
-      if (eq <= 0) continue; // no "key=value" shape, or an empty key
+      if (eq <= 0) {
+        malformedNegativeEntry = true; // no "key=value" shape, or an empty key
+        continue;
+      }
       const key = trimmed.slice(0, eq);
       const value = trimmed.slice(eq + 1).trim();
-      if (value.length === 0) continue;
-      if (!key.startsWith(`${cid}_`)) continue; // not bound to this record's own case
-      negativeKeyLastValue.set(key, value); // last entry for a given key wins
+      rawNegativeKeys.push(key);
+      if (value === "pass") passedNegativeKeys.push(key);
     }
-    let genuineNegativeKeyCount = 0;
-    for (const value of negativeKeyLastValue.values()) {
-      if (!NEGATIVE_VALUE_SENTINELS.has(value)) genuineNegativeKeyCount++; // excludes the opposite of "confirmed absent"
-    }
-    if (genuineNegativeKeyCount < caseDef.negative_cases.length) {
+    const hasDuplicateNegativeKey = new Set(rawNegativeKeys).size !== rawNegativeKeys.length;
+    const hasUnknownNegativeKey = rawNegativeKeys.some(
+      (k) => !expectedNegativeAssertionKeys.includes(k),
+    );
+    const coversEveryExpectedNegativeKey = expectedNegativeAssertionKeys.every((k) =>
+      passedNegativeKeys.includes(k),
+    );
+    if (
+      malformedNegativeEntry ||
+      hasDuplicateNegativeKey ||
+      hasUnknownNegativeKey ||
+      !coversEveryExpectedNegativeKey
+    ) {
       violations.push(
         violation(
           cid,
           "NEGATIVE_ASSERTION_NOT_CHECKED",
-          `case defines ${caseDef.negative_cases.length} negative_cases but observed_effects.negative_assertions_checked has only ${genuineNegativeKeyCount} genuine (non-blank, non-generic-placeholder, key=value, non-negated, case-bound, distinct-key, last-value-wins) entries`,
+          `case defines negative_cases requiring exactly the keys [${expectedNegativeAssertionKeys.join(", ")}], each with result "pass" and no duplicate/unknown entries, but observed_effects.negative_assertions_checked has [${rawNegativeKeys.join(", ")}]`,
         ),
       );
     }
@@ -2187,32 +2274,27 @@ function validateCaseSpecificEffects(
   const discrepancies = effects.discrepancies ?? [];
   const artifacts = record.artifacts ?? [];
 
-  // Codex2 round-7 finding 2: a single, case-independent rule applied before
-  // any per-case switch logic, instead of re-deriving the same requirement
-  // case by case (and missing it for cases that don't yet have their own
-  // switch branch, e.g. VA-H05/VA-H10, which never claim a bridge in their
-  // own expected_effects but were never checked if they did anyway). Any
-  // case -- except the three that must *never* show a real connection at
-  // all (VA-H03 negated transfer, VA-H04 still-waiting, VA-H07 activation
-  // failure; each already has its own stronger "never connected" check
-  // below) -- that claims a connected status, a human control owner, *or* a
-  // human DB owner (VA-H06's db_human_owner=human is just as much a
-  // "human now controls this call" claim as controlOwner=human, even while
-  // media_and_handoff_verified is left null/queued) must back that claim
-  // with the same genuine bridge evidence VA-H08 requires.
+  // Codex2 round-7 finding 2 + round-10 finding 2: a single, case-independent
+  // rule applied before any per-case switch logic, instead of re-deriving the
+  // same requirement case by case (and missing it for cases that don't yet
+  // have their own switch branch, e.g. VA-H05/VA-H10, which never claim a
+  // bridge in their own expected_effects but were never checked if they did
+  // anyway). Any case -- except the three that must *never* show a real
+  // connection at all (VA-H03 negated transfer, VA-H04 still-waiting, VA-H07
+  // activation failure; each already has its own stronger "never connected"
+  // check below) -- that makes any `hasHumanConnectionClaim` claim must back
+  // it with the same genuine bridge evidence VA-H08 requires.
   const NEVER_CONNECTED_CASES = new Set(["VA-H03", "VA-H04", "VA-H07"]);
   if (
     !NEVER_CONNECTED_CASES.has(cid) &&
-    (hasConnectedStatus(effects) ||
-      fieldValue(pool, "controlOwner") === "human" ||
-      isAffirmed(pool, "db_human_owner", (v) => v === "human")) &&
+    hasHumanConnectionClaim(pool, effects) &&
     !hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])
   ) {
     violations.push(
       violation(
         cid,
         "FAKE_CONNECTED_EVIDENCE",
-        `${cid} claims a connected media/handoff status, a human control owner, or a human DB owner without the same genuine real_media_activation_ack, bidirectional_audio_recording_ref, and independently-verified bridge evidence required of VA-H08`,
+        `${cid} claims a connected media/handoff status, a human control owner, a human DB owner, or conversation_mode=human without the same genuine real_media_activation_ack, bidirectional_audio_recording_ref, and independently-verified bridge evidence required of VA-H08`,
       ),
     );
   }
@@ -2268,6 +2350,7 @@ function validateCaseSpecificEffects(
       const hasGenuineHandoffCall = toolCalls.some((t) => {
         const match = /^request_handoff\([^)]*\)=(.+)$/.exec(t);
         if (!match || !REQUEST_HANDOFF_SUCCESS_OUTCOMES.has(match[1]!)) return false;
+        if (!requestHandoffArgsAreComplete(t)) return false;
         const expectedInitiator = EXPECTED_HANDOFF_INITIATOR_CHECK[cid];
         return expectedInitiator ? expectedInitiator(t) : true;
       });
@@ -2276,7 +2359,7 @@ function validateCaseSpecificEffects(
           violation(
             cid,
             "MISSING_CRITICAL_EVIDENCE_KEY",
-            `${cid} must log an actual successful request_handoff(...) tool call, with this case's own expected initiated_by, in tool_calls_observed; a bare model_handoff_tool_call/handoff_args_assistant_judgment receipt claim is not itself evidence a call was ever made`,
+            `${cid} must log an actual successful request_handoff(initiated_by=...,reason_summary=...,customer_goal=...) tool call, with this case's own expected initiated_by and both required args present (the real .strict() tool schema requires reason_summary/customer_goal too), in tool_calls_observed; a bare model_handoff_tool_call/handoff_args_assistant_judgment receipt claim is not itself evidence a call was ever made`,
           ),
         );
       }
@@ -2305,6 +2388,26 @@ function validateCaseSpecificEffects(
             "VA-H01 raw_audio_ref claims the original call audio is retained while queued; a record with no controlled_audio_recording artifact at all has nothing backing that claim",
           ),
         );
+      }
+      // Codex2 round-10 finding 4: the check above only requires *some*
+      // controlled_audio_recording artifact to exist -- it never required
+      // `raw_audio_ref`'s own explicit value to actually resolve to *that*
+      // artifact (via the same `sameCaseAudioRef` resolver
+      // `bidirectional_audio_recording_ref` is held to), so a value naming a
+      // completely different case's audio (e.g. "evidence://telephony-dev-
+      // fixture/VA-H07/audio" on a VA-H01 record) previously passed as long
+      // as *this* record still carried its own, unrelated audio artifact.
+      if (cid === "VA-H01") {
+        const rawAudioRef = fieldValue(pool, "raw_audio_ref");
+        if (rawAudioRef !== null && !sameCaseAudioRef(rawAudioRef, artifacts, cid)) {
+          violations.push(
+            violation(
+              cid,
+              "INVALID_CONTROLLED_REFERENCE",
+              `VA-H01 raw_audio_ref=${rawAudioRef} does not resolve to this record's own controlled_audio_recording artifact; it must name the same call's own retained audio, not another case's`,
+            ),
+          );
+        }
       }
       // VA-H01 (乘客明確要求轉人工) and VA-H02 (assistant judgment despite no
       // explicit keyword) must never swap initiators: a request_handoff call
@@ -2492,6 +2595,24 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // Codex2 round-10 finding 5: conversation_mode is a distinct receipt
+      // key from controlOwner/db_human_owner (VA-H03/H08/H09 already treat
+      // it as its own channel) -- neither check above inspects it, so
+      // media_and_handoff_verified=status=queued (itself legitimate while
+      // waiting) alongside conversation_mode=human slipped through entirely
+      // uninspected, even though VA-H04's own session_setup starts (and must
+      // stay) conversation_mode=handoff_wait until the queue is actually
+      // resolved.
+      const h04ConversationMode = fieldValue(pool, "conversation_mode");
+      if (h04ConversationMode !== null && h04ConversationMode !== "handoff_wait") {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H04 handoff_wait case must keep conversation_mode=handoff_wait while still queued/waiting; found conversation_mode=${h04ConversationMode}`,
+          ),
+        );
+      }
       // handoff_wait allows read-only queries and transfer control only;
       // any booking-mutation tool call succeeding (not rejected with
       // HANDOFF_WAIT_ACTIVE) during the wait means a new build/change/
@@ -2586,6 +2707,29 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // Codex2 round-10 finding 4: the position check above only orders the
+      // calls relative to each other -- it never inspected the booking-
+      // mutation call's *own* recorded outcome. A record could log
+      // cancel_handoff(...)=ok followed by prepare_booking_change(...)=
+      // HANDOFF_WAIT_ACTIVE (the real contract's "the handoff wait is still
+      // active" rejection, w7-r03-handoff-recovery.integration.test.ts:609
+      // onward shows the genuine success token is the literal "ok") and
+      // still claim change_booking_receipt=succeeded, directly contradicting
+      // the mutation call that was supposed to have performed it.
+      if (h05MutationCallIndex !== -1) {
+        const h05MutationCall = toolCalls[h05MutationCallIndex]!;
+        const mutationOutcomeMatch = /^[a-zA-Z_]+\([^)]*\)=(.+)$/.exec(h05MutationCall);
+        const mutationSucceeded = mutationOutcomeMatch?.[1] === "ok";
+        if (changeReceipt !== null && CHANGE_SUCCESS_VALUES.has(changeReceipt) && !mutationSucceeded) {
+          violations.push(
+            violation(
+              cid,
+              "CHANGE_BOOKING_WITHOUT_CANCEL_HANDOFF",
+              `VA-H05 logged booking-mutation call (${h05MutationCall}) did not itself succeed (the real tool contract's success token is "ok"), yet change_booking_receipt=${changeReceipt} claims the change succeeded`,
+            ),
+          );
+        }
+      }
       break;
     }
     case "VA-H06": {
@@ -2667,6 +2811,25 @@ function validateCaseSpecificEffects(
               ),
             );
           }
+          // Codex2 round-10 finding 2: cancel_handoff winning structurally
+          // excludes a genuine human takeover ever having happened at all --
+          // `controlOwner=human`/`db_human_owner=human`/`conversation_mode=
+          // human` (or a literal "connected" status, already covered above)
+          // are each just as self-contradictory as the active-status check
+          // above, and this must reject them outright even when the claim is
+          // (artificially) backed by an otherwise-genuine real_media_
+          // activation_ack/bidirectional_audio_recording_ref pair -- a
+          // withdrawal/cancel-wins outcome is not something *any* amount of
+          // bridge evidence can make legitimate.
+          if (cancelSucceeded && hasHumanConnectionClaim(pool, effects)) {
+            violations.push(
+              violation(
+                cid,
+                "FAKE_CONNECTED_EVIDENCE",
+                "VA-H06 cancel_handoff succeeded (AI retained control, takeover did not win) cannot coexist with any human-connection claim (connected status, controlOwner=human, db_human_owner=human, or conversation_mode=human), even when backed by otherwise-genuine bridge evidence",
+              ),
+            );
+          }
           // "若 takeover 勝出，AI 立即 fence 且僅客服媒體接通" (expected_effects)
           // means a takeover-wins connected claim is legitimate in principle,
           // but -- like every other case that may show a real connection --
@@ -2674,26 +2837,20 @@ function validateCaseSpecificEffects(
           // bidirectional_audio_recording_ref evidence as VA-H08; a bare
           // db_human_owner/controlOwner flip, an unverified media_handoff_proof
           // artifact, or an injected synthetic verification result must not be
-          // taken on faith with no real ACK/recording behind it. Codex2
-          // round-7 finding 2: this must trigger on `takeoverSucceeded`
-          // *alone*, not only when `media_and_handoff_verified` also happens
-          // to say "connected" -- a record can leave media null/queued while
-          // still claiming takeover won and db_human_owner=human, which is
-          // just as much a final "human now controls this call" claim per
-          // expected_effects ("若 takeover 勝出...僅客服媒體接通") as an
-          // explicit status=connected token.
-          if (
-            takeoverSucceeded &&
-            !hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])
-          ) {
-            violations.push(
-              violation(
-                cid,
-                "FAKE_CONNECTED_EVIDENCE",
-                "VA-H06 takeover-wins connected claim still requires the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence as VA-H08, not a bare db_human_owner/controlOwner flip or an unverified media_handoff_proof artifact",
-              ),
-            );
-          }
+          // taken on faith with no real ACK/recording behind it. Codex2 round-
+          // 10 finding 2: that requirement is already the universal pre-switch
+          // `hasHumanConnectionClaim` gate above (which applies to every case
+          // except the three that must never connect at all, and VA-H06 is
+          // not one of them) -- a *second*, VA-H06-specific copy gated on
+          // `takeoverSucceeded` alone (rather than on an actual connection
+          // claim) is not a tighter check, only a wrong one: the real DB
+          // fixture's own winning-takeover state
+          // (w7-r03-handoff-recovery.integration.test.ts:1882) is literally
+          // "connecting", a bridge still being established, not yet an actual
+          // connection, so requiring ACK/bidirectional evidence merely
+          // because the lock/CAS race was won -- before any connection
+          // channel is even claimed -- was itself a false positive this round
+          // fixes by relying on the universal gate instead.
         }
       }
       break;
@@ -2897,6 +3054,24 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // Codex2 round-10 finding 3: the check above only ever reads the
+      // structured `media_and_handoff_verified` field -- a record could
+      // leave that field at "connected" while a separate literal
+      // "status=queued" (or any other non-connected) token sits directly in
+      // `domain_receipts_verified`, the same independent-second-channel gap
+      // `hasActiveOrConnectedHandoffStatus` already closed for VA-H06/VA-H11.
+      // Both channels must agree these inherently-connected cases never show
+      // a transient status.
+      const literalOwnerStatus = fieldValue(pool, "status");
+      if (literalOwnerStatus !== null && literalOwnerStatus !== "connected") {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `${cid} must show either no literal status=... token or exactly status=connected, never a transient queued/ringing/connecting placeholder on a passed record; found literal status=${literalOwnerStatus}`,
+          ),
+        );
+      }
       const controlOwnerValue = fieldValue(pool, "controlOwner");
       if (controlOwnerValue !== null && controlOwnerValue !== "human") {
         violations.push(
@@ -3063,6 +3238,44 @@ function validateCaseSpecificEffects(
             ),
           );
         }
+        // Codex2 round-10 finding 3: every other VA-H09 check above reads
+        // `preserved_late_receipt_in_agent_ui`'s own *value* and the
+        // supporting artifacts' mere *existence*, but nothing previously
+        // required the record to actually bind that late receipt to the
+        // single operation this case's own reproducible_inputs fixture
+        // (`fixture_operation_accepted_before_takeover`) and expected_tools
+        // (`get_operation_status`) say was accepted *before* takeover -- an
+        // empty `tool_calls_observed` (never calling get_operation_status at
+        // all) previously passed just as much as one calling it for a
+        // completely different, unbound operation. Mirrors VA-R09's own
+        // `r09OperationRefsSeen`/`R09_EXPECTED_OPERATION_REF` binding: every
+        // operation_ref this record names through *either* channel --
+        // domain_receipts_verified's own `operation_ref` receipt (via
+        // `allFieldValues`, every asserted value, not just the last) or a
+        // `get_operation_status(operation_ref=...)=...` tool call -- must be
+        // present and equal the case's own accepted operation; an empty set
+        // is treated the same as naming the wrong one.
+        const h09OperationRefsSeen: string[] = [...allFieldValues(pool, "operation_ref")];
+        for (const t of toolCalls) {
+          const callMatch = /^get_operation_status\(([^)]*)\)=.+$/.exec(t);
+          if (!callMatch) continue;
+          const refMatch = /(?:^|[,(])operation_ref=([^,)]*)/.exec(callMatch[1]!);
+          if (refMatch) h09OperationRefsSeen.push(refMatch[1]!);
+        }
+        if (
+          h09OperationRefsSeen.length === 0 ||
+          h09OperationRefsSeen.some((ref) => ref !== H09_EXPECTED_OPERATION_REF)
+        ) {
+          violations.push(
+            violation(
+              cid,
+              "MISSING_CRITICAL_EVIDENCE_KEY",
+              `VA-H09 must bind every operation_ref it names (via domain_receipts_verified or a get_operation_status tool call) to the case's own accepted-before-takeover operation ${H09_EXPECTED_OPERATION_REF}; found ${JSON.stringify(
+                h09OperationRefsSeen,
+              )}`,
+            ),
+          );
+        }
       }
       if (cid === "VA-H12") {
         if (toolCalls.some(isAssistantJudgmentHandoffCall)) {
@@ -3078,9 +3291,21 @@ function validateCaseSpecificEffects(
         // end; a receipt that cites a different ref than the original
         // pending action means a new action key was created, and a
         // transient placeholder (queued/pending/...) is not a persisted
-        // receipt at all.
-        const origRef = fieldValue(pool, "original_pending_action_ref");
-        const receiptRef = fieldValue(pool, "handoff_queue_and_agent_receipt");
+        // receipt at all. Codex2 round-10 finding 3: both are fixed
+        // identifiers, so (mirroring VA-R09/candidate_version's own
+        // round-9 finding 3 fix) every value either field was ever asserted
+        // with must be collected via `allFieldValues`, not just the last in
+        // array order -- `d.unshift("original_pending_action_ref=op_other")`
+        // ahead of the case's own correct default previously hid the
+        // conflicting receipt entirely behind `fieldValue`'s last-value-wins
+        // read (only an *appended*, i.e. last-wins, conflicting value was
+        // ever caught).
+        const origRefsSeen = allFieldValues(pool, "original_pending_action_ref");
+        const receiptRefsSeen = allFieldValues(pool, "handoff_queue_and_agent_receipt");
+        const distinctOrigRefs = new Set(origRefsSeen);
+        const distinctReceiptRefs = new Set(receiptRefsSeen);
+        const origRef = distinctOrigRefs.size === 1 ? origRefsSeen[0]! : null;
+        const receiptRef = distinctReceiptRefs.size === 1 ? receiptRefsSeen[0]! : null;
         const NON_RECEIPT_PLACEHOLDER_VALUES = new Set(["queued", "pending", "ringing", "connecting"]);
         // Codex2 round-8 finding 3: the generic boolean placeholder "true"
         // (every non-overridden critical_evidence_key's default fixture
@@ -3115,7 +3340,7 @@ function validateCaseSpecificEffects(
             violation(
               cid,
               "H12_ACTION_KEY_MISMATCH",
-              `VA-H12 original_pending_action_ref and handoff_queue_and_agent_receipt must both be present, genuine (not a generic placeholder or a transient queue state), and identical to prove the same pending action key was retained end to end; found original_pending_action_ref=${origRef}, handoff_queue_and_agent_receipt=${receiptRef}`,
+              `VA-H12 original_pending_action_ref and handoff_queue_and_agent_receipt must both be present, genuine (not a generic placeholder or a transient queue state), and identical to prove the same pending action key was retained end to end; found all original_pending_action_ref values=${JSON.stringify(origRefsSeen)}, all handoff_queue_and_agent_receipt values=${JSON.stringify(receiptRefsSeen)}`,
             ),
           );
         }
@@ -3215,11 +3440,25 @@ function validateCaseSpecificEffects(
       // -- not a vague in-flight placeholder -- so it is a recognized
       // connected-equivalent value here, same as "connected"/"succeeded".
       const HANDOFF_CONNECTED_VALUES = new Set(["connected", "connected_handoff", "connecting", "succeeded"]);
+      // Codex2 round-10 finding 2: "connecting" belongs in
+      // `HANDOFF_CONNECTED_VALUES` above for the determinate-outcome
+      // classification (it is a real, recognized non-withdrawn outcome, not
+      // an ambiguous one) -- but it is *not* an actual established
+      // connection: the real DB fixture's own winning-takeover state
+      // (w7-r03-handoff-recovery.integration.test.ts:1882) reports
+      // "connecting" for a bridge still being established, which is exactly
+      // as pre-connection as VA-H06's own winning-takeover "connecting"
+      // state. Only "connected"/"connected_handoff"/"succeeded" -- a real
+      // completed connection -- needs the same genuine bridge evidence
+      // VA-H08 requires; a merely-"connecting" handoff_attempt_final_state
+      // must not be held to that bar before any connection channel is even
+      // claimed.
+      const HANDOFF_ACTUALLY_CONNECTED_VALUES = new Set(["connected", "connected_handoff", "succeeded"]);
       const callbackSucceeded = callbackValue !== null && CALLBACK_WIN_VALUES.has(callbackValue);
       const callbackLost = callbackValue !== null && CALLBACK_LOST_VALUES.has(callbackValue);
       const handoffWithdrawn = handoffValue !== null && HANDOFF_WITHDRAWN_VALUES.has(handoffValue);
       const handoffConnected = handoffValue !== null && HANDOFF_CONNECTED_VALUES.has(handoffValue);
-      const connectedClaim = hasConnectedStatus(effects) || handoffConnected;
+      const handoffActuallyConnected = handoffValue !== null && HANDOFF_ACTUALLY_CONNECTED_VALUES.has(handoffValue);
 
       // The real voiceOperationReceiptViewSchema.shape.state enum includes
       // "unknown"; a coordinated transaction race that resolves to "unknown"
@@ -3312,6 +3551,21 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // Codex2 round-10 finding 2: a confirmed-withdrawn handoff also
+      // structurally excludes a genuine human takeover ever having happened
+      // -- the same contradiction VA-H06's cancel-wins branch now rejects --
+      // and must be rejected outright even when the claim is (artificially)
+      // backed by an otherwise-genuine real_media_activation_ack/
+      // bidirectional_audio_recording_ref pair.
+      if (handoffWithdrawn && hasHumanConnectionClaim(pool, effects)) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H11 handoff_attempt_final_state=${handoffValue} (confirmed withdrawn) cannot coexist with any human-connection claim (connected status, controlOwner=human, db_human_owner=human, or conversation_mode=human), even when backed by otherwise-genuine bridge evidence`,
+          ),
+        );
+      }
       // A single-winner outcome where the *handoff* side is the one that
       // actually wins and reaches a real connection (handoff_attempt_
       // final_state=succeeded/connected/connected_handoff, or a literal
@@ -3319,8 +3573,12 @@ function validateCaseSpecificEffects(
       // per §8.2-8.4's dialogue-tool contract -- but that connected claim
       // still needs the same genuine media evidence as every other case that
       // may show a real connection; it must not be taken on faith merely
-      // because the callback side didn't also win.
-      if (connectedClaim && !handoffWithdrawn) {
+      // because the callback side didn't also win. Codex2 round-10 finding 2:
+      // gated on `handoffActuallyConnected` (excludes merely-"connecting"),
+      // not the broader `handoffConnected` -- a handoff that only won the
+      // race but has not yet reached an actual connection must not be held
+      // to the same ACK/bidirectional bar as one that already has.
+      if ((hasConnectedStatus(effects) || handoffActuallyConnected) && !handoffWithdrawn) {
         if (!hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])) {
           violations.push(
             violation(
@@ -3601,6 +3859,49 @@ export function reconcileEvidenceBatch(
           `candidate_sha ${sha} has inconsistent scope between ${seen.firstCaseId} (prompt_version=${seen.prompt_version}, tool_schema_version=${seen.tool_schema_version}, provider_profile_version=${seen.provider_profile_version}) and ${r.case_id} (prompt_version=${current.prompt_version}, tool_schema_version=${current.tool_schema_version}, provider_profile_version=${current.provider_profile_version})`,
         ),
       );
+    }
+  }
+
+  // Codex2 round-10 finding 6 (evaluation protocol §7.1-7.2): round-9
+  // finding 6's own `refToShas` check (above, inside `validateEvidenceRecord`)
+  // only ever looks within *one* record's own `artifacts` array -- it is
+  // entirely blind to the same `immutable_ref` appearing in *different*
+  // records across this batch. Every one of the 13 cases' own
+  // `static_audit_report` artifact legitimately shares the identical
+  // `frozenCandidateManifestRef` (one frozen audit manifest covering the
+  // whole candidate, not a per-case path) -- that cross-case sharing is
+  // itself a legitimate, consistent positive case, not something to reject
+  // outright. But the same shared ref bound to a *different* sha256 in even
+  // one record (e.g. VA-H08 alone using "b"x64 while the other 12 cases use
+  // "a"x64) means at least one of them is lying about what that ref actually
+  // hashes to, exactly as self-contradictory as round-9 finding 6's own
+  // within-one-record case -- and a single-record check can never see it.
+  const crossRecordRefToShaCaseIds = new Map<string, Map<string, string[]>>();
+  for (const r of records) {
+    for (const a of r.artifacts ?? []) {
+      if (typeof a?.immutable_ref !== "string" || typeof a?.sha256 !== "string") continue;
+      const shaToCaseIds = crossRecordRefToShaCaseIds.get(a.immutable_ref) ?? new Map<string, string[]>();
+      const caseIds = shaToCaseIds.get(a.sha256) ?? [];
+      caseIds.push(r.case_id);
+      shaToCaseIds.set(a.sha256, caseIds);
+      crossRecordRefToShaCaseIds.set(a.immutable_ref, shaToCaseIds);
+    }
+  }
+  for (const [ref, shaToCaseIds] of crossRecordRefToShaCaseIds) {
+    if (shaToCaseIds.size <= 1) continue;
+    for (const [, caseIds] of shaToCaseIds) {
+      for (const caseId of caseIds) {
+        appendViolation(
+          caseId,
+          violation(
+            caseId,
+            "CROSS_RECORD_ARTIFACT_REFERENCE_CONFLICT",
+            `artifact immutable_ref ${ref} is bound to ${shaToCaseIds.size} different sha256 digests across this batch (${JSON.stringify(
+              [...shaToCaseIds].map(([sha, ids]) => ({ sha256: sha, case_ids: ids })),
+            )}); a content-addressed reference must name exactly one digest across every record, not just within any single one`,
+          ),
+        );
+      }
     }
   }
 

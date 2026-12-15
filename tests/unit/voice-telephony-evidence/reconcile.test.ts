@@ -155,6 +155,11 @@ const DEFAULT_VALUE_SENSITIVE_RECEIPTS: Partial<Record<string, Record<string, st
     // queued/ringing value via reconcile.ts's CRITICAL_KEY_VALUE_VALIDATORS,
     // not the generic placeholder.
     queue_receipt: "queued",
+    // Codex2 round-10 finding 4: raw_audio_ref now requires a genuine ref
+    // that resolves (via sameCaseAudioRef) to this record's own
+    // controlled_audio_recording artifact, not the generic "true"
+    // placeholder.
+    raw_audio_ref: "evidence://telephony-dev-fixture/VA-H01/audio",
   },
   "VA-H05": {
     // Codex2 round-6 finding 3: both receipts now require an affirmatively
@@ -201,6 +206,10 @@ const DEFAULT_VALUE_SENSITIVE_RECEIPTS: Partial<Record<string, Record<string, st
     preserved_late_receipt_in_agent_ui: "succeeded",
   },
   "VA-H10": {
+    // Codex2 round-10 finding 5: contact_ref_source_and_scope now requires
+    // a genuinely call-scoped (never escalated) value, not the generic
+    // "true" placeholder.
+    contact_ref_source_and_scope: "callback_contact",
     // Codex2 round-4 finding 4: db_durable_callback_receipt now requires an
     // affirmatively successful value, not just a bare key -- see
     // reconcile.ts's VA-H10 case-specific check.
@@ -316,6 +325,11 @@ const DEFAULT_TOOL_CALLS: Partial<Record<string, readonly string[]>> = {
   "VA-H02": [
     "request_handoff(initiated_by=assistant_judgment,reason_summary=x,customer_goal=y)=queued",
   ],
+  // Codex2 round-10 finding 3: VA-H09's positive fixture must log an actual
+  // get_operation_status call binding this case's own accepted-before-
+  // takeover operation (op_h09_accepted_01), not leave tool_calls_observed
+  // empty while still claiming the late receipt was preserved.
+  "VA-H09": ["get_operation_status(operation_ref=op_h09_accepted_01)=succeeded"],
 };
 
 function makeObservedEffects(
@@ -327,13 +341,13 @@ function makeObservedEffects(
     tool_calls_observed: [...(DEFAULT_TOOL_CALLS[caseDef.case_id] ?? [])],
     domain_receipts_verified: defaultDomainReceipts(caseDef),
     media_and_handoff_verified: DEFAULT_MEDIA_STATUS[caseDef.case_id] ?? null,
-    // Codex2 round-7 finding 1: one genuine, distinct, `key=value`-shaped
-    // entry per negative_cases entry -- a single generic placeholder (or a
-    // "negative_N=..." bare counter) no longer satisfies
-    // NEGATIVE_ASSERTION_NOT_CHECKED's per-scenario count requirement.
-    negative_assertions_checked: caseDef.negative_cases.map(
-      (_, i) => `${caseDef.case_id}_negative_case_${i}_checked=confirmed_absent`,
-    ),
+    // Codex2 round-10 finding 1: the real per-case assertion model
+    // (tests/e2e/voice-audio/evidence/validate.mjs's `assertionKeys`/
+    // `validateAssessments`, README.md:12) uses the literal 1-indexed keys
+    // `negative_1`, `negative_2`, ... (never case-id-prefixed) with result
+    // "pass" -- an exact count, no duplicate/unknown key, and every value
+    // literally "pass".
+    negative_assertions_checked: caseDef.negative_cases.map((_, i) => `negative_${i + 1}=pass`),
     discrepancies: [],
     ...overrides,
   };
@@ -2758,8 +2772,9 @@ describe("Codex2 round-4 finding 4: VA-H05/H06/H09/H10/H11/R09 allowlist-vs-bare
 
     // "connecting" is the real DB's own winning-takeover state for this race
     // (w7-r03-handoff-recovery.integration.test.ts:1882) -- a recognized
-    // connected-equivalent value, so it still needs the same genuine bridge
-    // evidence every other connected claim requires.
+    // determinate outcome, but (Codex2 round-10 finding 2) not yet an actual
+    // connection, so genuine bridge evidence is no longer *required* for it;
+    // supplying it anyway (as here) remains legitimate and still passes.
     const rejectedConnecting = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
         domain_receipts_verified: [
@@ -3557,6 +3572,7 @@ describe("Codex2 round-6: H09 ownership-rejection evidence uses the real contrac
           ...(DEFAULT_EXTRA_RECEIPTS["VA-H09"] ?? []),
         ],
         tool_calls_observed: [
+          "get_operation_status(operation_ref=op_h09_accepted_01)=succeeded",
           "prepare_customer_case(mode=create,category=complaint)=VOICE_SESSION_NOT_OWNER",
         ],
       }),
@@ -4033,7 +4049,7 @@ describe("Codex2 round-8 finding 2: negative_assertions_checked requires a genui
   const telephonyCases = selectTelephonyCases(cases86);
   const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
 
-  it("batch: replacing every case's negative_assertions_checked 'confirmed_absent' value with 'failed' is rejected for every case with negative_cases, not silently passed", () => {
+  it("batch: replacing every case's negative_assertions_checked 'pass' value with 'failed' is rejected for every case with negative_cases, not silently passed", () => {
     const records = telephonyCases.map((c) => {
       const r = makePassedRecord(c);
       return {
@@ -4041,7 +4057,7 @@ describe("Codex2 round-8 finding 2: negative_assertions_checked requires a genui
         observed_effects: {
           ...r.observed_effects!,
           negative_assertions_checked: r.observed_effects!.negative_assertions_checked.map((s) =>
-            s.replace("confirmed_absent", "failed"),
+            s.replace("=pass", "=failed"),
           ),
         },
       };
@@ -4058,7 +4074,7 @@ describe("Codex2 round-8 finding 2: negative_assertions_checked requires a genui
 
   it("VA-H01 (2 negative_cases): repeating the first genuine entry to fill the array (same key twice) still fails -- a repeated key does not cover a second, distinct scenario", () => {
     const h01 = byId.get("VA-H01")!;
-    const first = "VA-H01_negative_case_0_checked=confirmed_absent";
+    const first = "negative_1=pass";
     const record = makePassedRecord(h01, {
       observed_effects: makeObservedEffects(h01, {
         negative_assertions_checked: [first, first],
@@ -4353,12 +4369,11 @@ describe("Codex2 round-8 finding 6: every artifact's immutable_ref must use a ge
   });
 });
 
-describe("Codex2 round-9 finding 1: negative_assertions_checked entries must be bound to this record's own case id, honor last-value-wins, and reject every negation spelling (not just 'failed')", () => {
+describe("Codex2 round-9 finding 1: negative_assertions_checked entries must reject every negation spelling (not just 'failed')", () => {
   const cases86 = loadCases86();
   const telephonyCases = selectTelephonyCases(cases86);
-  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
 
-  it("batch: replacing every case's negative_assertions_checked 'confirmed_absent' value with 'fail' (distinct from the already-rejected 'failed') is rejected for every case with negative_cases", () => {
+  it("batch: replacing every case's negative_assertions_checked 'pass' value with 'fail' (distinct from the already-rejected 'failed') is rejected for every case with negative_cases", () => {
     const records = telephonyCases.map((c) => {
       const r = makePassedRecord(c);
       return {
@@ -4366,7 +4381,7 @@ describe("Codex2 round-9 finding 1: negative_assertions_checked entries must be 
         observed_effects: {
           ...r.observed_effects!,
           negative_assertions_checked: r.observed_effects!.negative_assertions_checked.map((s) =>
-            s.replace("confirmed_absent", "fail"),
+            s.replace("=pass", "=fail"),
           ),
         },
       };
@@ -4380,16 +4395,32 @@ describe("Codex2 round-9 finding 1: negative_assertions_checked entries must be 
       }
     }
   });
+});
 
-  it("VA-H01: a negative_assertions_checked entry borrowing a different case's own key (VA-R06_negative_case_1_checked=confirmed_absent) does not count toward VA-H01's own negative_cases requirement", () => {
+describe("Codex2 round-10 finding 1: negative_assertions_checked must use validate.mjs's exact `negative_1`.. key set -- an out-of-range index, or a duplicate key at any array position, is rejected even when a genuine 'pass' entry for the same scenario is also present", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H01: the validate.mjs-shaped default fixture (negative_1=pass, negative_2=pass, ...) passes with zero NEGATIVE_ASSERTION_NOT_CHECKED violations", () => {
     const h01 = byId.get("VA-H01")!;
-    expect(h01.negative_cases.length).toBe(2);
+    const record = makePassedRecord(h01);
+    expect(record.observed_effects!.negative_assertions_checked).toEqual([
+      "negative_1=pass",
+      "negative_2=pass",
+    ]);
+    expect(
+      validateEvidenceRecord(h01, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "NEGATIVE_ASSERTION_NOT_CHECKED",
+      ),
+    ).toBe(false);
+  });
+
+  it("VA-H01 (2 negative_cases): swapping the default first key's index from 1 to the out-of-range 99 (negative_99=pass, negative_2=pass) is rejected -- an unknown key never substitutes for the missing negative_1, however genuine-looking its own value", () => {
+    const h01 = byId.get("VA-H01")!;
     const record = makePassedRecord(h01, {
       observed_effects: makeObservedEffects(h01, {
-        negative_assertions_checked: [
-          "VA-H01_negative_case_0_checked=confirmed_absent",
-          "VA-R06_negative_case_1_checked=confirmed_absent",
-        ],
+        negative_assertions_checked: ["negative_99=pass", "negative_2=pass"],
       }),
     });
     expect(
@@ -4399,16 +4430,25 @@ describe("Codex2 round-9 finding 1: negative_assertions_checked entries must be 
     ).toBe(true);
   });
 
-  it("VA-H01 (2 negative_cases): appending an override of the first genuine key's value to 'failed' at the end of the array negates it -- the last value for a given key wins, not the first", () => {
+  it("VA-H01: unshifting a failing duplicate of the first key before the genuine entry (negative_1=fail, negative_1=pass, negative_2=pass) is rejected -- a duplicate key is never resolved by last-value-wins, unlike domain_receipts_verified's isAffirmed", () => {
     const h01 = byId.get("VA-H01")!;
     const record = makePassedRecord(h01, {
       observed_effects: makeObservedEffects(h01, {
-        negative_assertions_checked: [
-          ...h01.negative_cases.map(
-            (_, i) => `VA-H01_negative_case_${i}_checked=confirmed_absent`,
-          ),
-          "VA-H01_negative_case_0_checked=failed",
-        ],
+        negative_assertions_checked: ["negative_1=fail", "negative_1=pass", "negative_2=pass"],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h01, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "NEGATIVE_ASSERTION_NOT_CHECKED",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H01: pushing a failing duplicate of the first key after every genuine entry (negative_1=pass, negative_2=pass, negative_1=fail) is rejected -- an attacker cannot keep the original genuine entry and silently negate it by appending a contradicting duplicate", () => {
+    const h01 = byId.get("VA-H01")!;
+    const record = makePassedRecord(h01, {
+      observed_effects: makeObservedEffects(h01, {
+        negative_assertions_checked: ["negative_1=pass", "negative_2=pass", "negative_1=fail"],
       }),
     });
     expect(
@@ -4424,7 +4464,14 @@ describe("Codex2 round-9 finding 2: VA-H11/VA-H06 active-or-connected status mus
   const telephonyCases = selectTelephonyCases(cases86);
   const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
 
-  it("VA-H11: callback rejected + handoff connecting (takeover winning) without genuine ACK/bidirectional evidence is rejected as FAKE_CONNECTED_EVIDENCE; supplying that evidence passes", () => {
+  it("VA-H11: callback rejected + handoff connecting (takeover winning the race but not yet an actual connection) does not itself require genuine ACK/bidirectional evidence; supplying that evidence also still passes", () => {
+    // Codex2 round-10 finding 2 narrows this: "connecting" is the real DB's
+    // own winning-takeover state (w7-r03-handoff-recovery.integration.test.ts
+    // :1882) for a bridge still being *established*, not yet an actual
+    // connection -- requiring ACK/bidirectional evidence merely because the
+    // race was won, before any connection channel is claimed, was itself a
+    // false positive this round corrects. See the round-10 finding 2 describe
+    // block below for the corresponding FAKE_CONNECTED_EVIDENCE regressions.
     const h11 = byId.get("VA-H11")!;
     const noAck = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
@@ -4439,7 +4486,7 @@ describe("Codex2 round-9 finding 2: VA-H11/VA-H06 active-or-connected status mus
       validateEvidenceRecord(h11, noAck, DEFAULT_FROZEN_CONTEXT).some(
         (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
       ),
-    ).toBe(true);
+    ).toBe(false);
 
     const withAck = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
@@ -4524,6 +4571,104 @@ describe("Codex2 round-9 finding 2: VA-H11/VA-H06 active-or-connected status mus
     });
     expect(
       validateEvidenceRecord(h06, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Codex2 round-10 finding 2: VA-H06/VA-H11 must distinguish takeover/race-won from an actual connection (only the latter needs ACK/bidirectional evidence), and a withdrawal/cancel-wins outcome must reject any human-connection claim outright, even one backed by otherwise-genuine bridge evidence", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H11: callback rejected, handoff_attempt_final_state=connecting, media status=connecting, controlOwner/db_human_owner/conversation_mode absent, and no ACK is NOT rejected -- takeover winning the race is not yet an actual connection", () => {
+    const h11 = byId.get("VA-H11")!;
+    const record = makePassedRecord(h11, {
+      observed_effects: makeObservedEffects(h11, {
+        domain_receipts_verified: [
+          ...receiptsFor(h11, {
+            callback_receipt_or_rejection: "rejected",
+            handoff_attempt_final_state: "connecting",
+          }),
+          "status=connecting",
+        ],
+        media_and_handoff_verified: "status=connecting",
+      }),
+    });
+    expect(validateEvidenceRecord(h11, record, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+  });
+
+  it("VA-H06: both_sides_final_outcome=cancel_handoff=failed,takeover=succeeded with status=connecting, controlOwner=coordinator, and conversation_mode=connecting is NOT rejected -- the race being won is not itself an actual connection claim", () => {
+    const h06 = byId.get("VA-H06")!;
+    const record = makePassedRecord(h06, {
+      observed_effects: makeObservedEffects(h06, {
+        domain_receipts_verified: [
+          ...receiptsFor(h06, {
+            both_sides_final_outcome: "cancel_handoff=failed,takeover=succeeded",
+          }),
+          "status=connecting",
+          "controlOwner=coordinator",
+          "conversation_mode=connecting",
+        ],
+        media_and_handoff_verified: "status=connecting",
+      }),
+    });
+    expect(validateEvidenceRecord(h06, record, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+  });
+
+  it("VA-H06: cancel_handoff wins (default) plus controlOwner=human, conversation_mode=human, real_media_activation_ack=true, and a valid bidirectional_audio_recording_ref is rejected -- a withdrawal outcome structurally excludes a genuine human takeover, even when the claim is backed by otherwise-genuine bridge evidence", () => {
+    const h06 = byId.get("VA-H06")!;
+    const record = makePassedRecord(h06, {
+      observed_effects: makeObservedEffects(h06, {
+        domain_receipts_verified: [
+          ...defaultDomainReceipts(h06),
+          "controlOwner=human",
+          "conversation_mode=human",
+          "real_media_activation_ack=true",
+          "bidirectional_audio_recording_ref=evidence://telephony-dev-fixture/VA-H06/audio",
+        ],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h06, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H11: callback wins and handoff confirmed withdrawn (default) plus controlOwner=human, conversation_mode=human, real_media_activation_ack=true, and a valid bidirectional_audio_recording_ref is rejected -- a confirmed-withdrawn handoff structurally excludes a genuine human takeover, even when the claim is backed by otherwise-genuine bridge evidence", () => {
+    const h11 = byId.get("VA-H11")!;
+    const record = makePassedRecord(h11, {
+      observed_effects: makeObservedEffects(h11, {
+        domain_receipts_verified: [
+          ...defaultDomainReceipts(h11),
+          "controlOwner=human",
+          "conversation_mode=human",
+          "real_media_activation_ack=true",
+          "bidirectional_audio_recording_ref=evidence://telephony-dev-fixture/VA-H11/audio",
+        ],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h11, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H11: handoff_attempt_final_state=succeeded (an actual completed connection, not merely 'connecting') still requires genuine ACK/bidirectional evidence", () => {
+    const h11 = byId.get("VA-H11")!;
+    const record = makePassedRecord(h11, {
+      observed_effects: makeObservedEffects(h11, {
+        domain_receipts_verified: receiptsFor(h11, {
+          callback_receipt_or_rejection: "rejected",
+          handoff_attempt_final_state: "succeeded",
+        }),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h11, record, DEFAULT_FROZEN_CONTEXT).some(
         (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
       ),
     ).toBe(true);
@@ -4616,6 +4761,73 @@ describe("Codex2 round-9 finding 3: fixed identifiers (candidate_version, operat
   });
 });
 
+describe("Codex2 round-10 finding 3: VA-H09 must bind its late-arriving receipt to the single operation accepted before takeover (via domain_receipts_verified or a get_operation_status tool call); VA-H12's original_pending_action_ref/handoff_queue_and_agent_receipt must collect every asserted value, not just the last; VA-H09/VA-H12 must reject a literal status=... token that contradicts their implicit connected status", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H09: empty tool_calls_observed and no operation_ref anywhere is rejected -- the default passing fixture must actually bind the accepted-before-takeover operation, not merely claim the late receipt was preserved", () => {
+    const h09 = byId.get("VA-H09")!;
+    const record = makePassedRecord(h09, {
+      observed_effects: makeObservedEffects(h09, { tool_calls_observed: [] }),
+    });
+    expect(
+      validateEvidenceRecord(h09, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H09: a domain_receipts_verified operation_ref and a get_operation_status tool call naming two different operations is rejected -- the two channels must agree, and both must still equal the case's own accepted operation", () => {
+    const h09 = byId.get("VA-H09")!;
+    const record = makePassedRecord(h09, {
+      observed_effects: makeObservedEffects(h09, {
+        domain_receipts_verified: [...defaultDomainReceipts(h09), "operation_ref=op_accepted_1"],
+        tool_calls_observed: ["get_operation_status(operation_ref=op_other)=succeeded"],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h09, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H12: unshifting a conflicting original_pending_action_ref (or handoff_queue_and_agent_receipt) ahead of the case's own correct default is rejected -- not only an appended (last-wins) conflicting value", () => {
+    const h12 = byId.get("VA-H12")!;
+    for (const key of ["original_pending_action_ref", "handoff_queue_and_agent_receipt"] as const) {
+      const positive = makePassedRecord(h12);
+      const domainReceipts = [...positive.observed_effects!.domain_receipts_verified];
+      domainReceipts.unshift(`${key}=op_other`);
+      const record = {
+        ...positive,
+        observed_effects: { ...positive.observed_effects!, domain_receipts_verified: domainReceipts },
+      };
+      expect(
+        validateEvidenceRecord(h12, record, DEFAULT_FROZEN_CONTEXT).some(
+          (v) => v.code === "H12_ACTION_KEY_MISMATCH",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("VA-H09/VA-H12: a literal status=queued receipt alongside the case's own implicit connected status is rejected -- the structured media_and_handoff_verified channel alone is not the only place a contradicting status can hide", () => {
+    for (const caseId of ["VA-H09", "VA-H12"] as const) {
+      const caseDef = byId.get(caseId)!;
+      const record = makePassedRecord(caseDef, {
+        observed_effects: makeObservedEffects(caseDef, {
+          domain_receipts_verified: [...defaultDomainReceipts(caseDef), "status=queued"],
+        }),
+      });
+      expect(
+        validateEvidenceRecord(caseDef, record, DEFAULT_FROZEN_CONTEXT).some(
+          (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+        ),
+      ).toBe(true);
+    }
+  });
+});
+
 describe("Codex2 round-9 finding 4: VA-H01/H02 request_handoff calls must positively carry this case's own expected initiator and a backing audio artifact; VA-H05's booking mutation must follow, not precede, a resolved cancel_handoff", () => {
   const cases86 = loadCases86();
   const telephonyCases = selectTelephonyCases(cases86);
@@ -4694,6 +4906,70 @@ describe("Codex2 round-9 finding 4: VA-H01/H02 request_handoff calls must positi
       }),
     });
     expect(validateEvidenceRecord(h05, cancelFirst, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+  });
+});
+
+describe("Codex2 round-10 finding 4: VA-H01/H02 request_handoff calls must carry the real tool schema's required reason_summary/customer_goal args; VA-H01's raw_audio_ref must resolve to this record's own audio artifact; VA-H05's booking-mutation call's own outcome must agree with change_booking_receipt", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H01/VA-H02: a request_handoff call missing reason_summary and/or customer_goal is rejected -- the real .strict() tool schema (voiceAgentToolArgsSchemas.request_handoff) requires both", () => {
+    for (const [caseId, initiator] of [
+      ["VA-H01", "customer_request"],
+      ["VA-H02", "assistant_judgment"],
+    ] as const) {
+      const caseDef = byId.get(caseId)!;
+      for (const args of [
+        `initiated_by=${initiator}`,
+        `initiated_by=${initiator},reason_summary=x`,
+        `initiated_by=${initiator},customer_goal=y`,
+      ]) {
+        const record = makePassedRecord(caseDef, {
+          observed_effects: makeObservedEffects(caseDef, {
+            tool_calls_observed: [`request_handoff(${args})=queued`],
+          }),
+        });
+        expect(
+          validateEvidenceRecord(caseDef, record, DEFAULT_FROZEN_CONTEXT).some(
+            (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+          ),
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("VA-H01: raw_audio_ref naming a different case's own dev-fixture audio ref (evidence://telephony-dev-fixture/VA-H07/audio) is rejected, even though this record still carries its own, unrelated controlled_audio_recording artifact", () => {
+    const h01 = byId.get("VA-H01")!;
+    const record = makePassedRecord(h01, {
+      observed_effects: makeObservedEffects(h01, {
+        domain_receipts_verified: receiptsFor(h01, {
+          raw_audio_ref: "evidence://telephony-dev-fixture/VA-H07/audio",
+        }),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h01, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "INVALID_CONTROLLED_REFERENCE",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H05: cancel_handoff(...)=ok followed by prepare_booking_change(...)=HANDOFF_WAIT_ACTIVE (the mutation call itself failing) is rejected even though change_booking_receipt still claims succeeded", () => {
+    const h05 = byId.get("VA-H05")!;
+    const record = makePassedRecord(h05, {
+      observed_effects: makeObservedEffects(h05, {
+        tool_calls_observed: [
+          "cancel_handoff(handoff_ref=ho)=ok",
+          "prepare_booking_change(booking_ref=old)=HANDOFF_WAIT_ACTIVE",
+        ],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h05, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "CHANGE_BOOKING_WITHOUT_CANCEL_HANDOFF",
+      ),
+    ).toBe(true);
   });
 });
 
@@ -4788,6 +5064,71 @@ describe("Codex2 round-9 finding 5: VA-H03/H04/H07/H08/H10 critical_evidence_key
   });
 });
 
+describe("Codex2 round-10 finding 5: VA-H10's contact_ref_source_and_scope must be a positive allowlist of the real verificationPurposeSchema's own call-scoped vocabulary, not a blocklist of invented spellings; VA-H03/H07 must reject 'not_run' the same way they already reject 'pending'; VA-H04 must keep conversation_mode=handoff_wait the same way it already keeps controlOwner/db_human_owner=ai", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H10: contact_ref_source_and_scope=missing/false/refund_access/booking_access are each rejected -- the real verificationPurposeSchema enum spells the escalated scopes 'refund_access'/'booking_access', not round-9's invented 'refund'/'booking_history'/'historical_orders', and an absent-or-negative source attestation names no genuine scope either", () => {
+    const h10 = byId.get("VA-H10")!;
+    for (const value of ["missing", "false", "refund_access", "booking_access"]) {
+      const record = makePassedRecord(h10, {
+        observed_effects: makeObservedEffects(h10, {
+          domain_receipts_verified: receiptsFor(h10, { contact_ref_source_and_scope: value }),
+        }),
+      });
+      expect(
+        validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).some(
+          (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("VA-H03: zero_handoff_queue_record=not_run is rejected -- 'not_run' reports the check never executed, which is not itself a 'zero activity' attestation", () => {
+    const h03 = byId.get("VA-H03")!;
+    const record = makePassedRecord(h03, {
+      observed_effects: makeObservedEffects(h03, {
+        domain_receipts_verified: receiptsFor(h03, { zero_handoff_queue_record: "not_run" }),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h03, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H07: bridge_proof=not_run is rejected -- 'not_run' is just as unresolved a DB record as the already-rejected 'pending'", () => {
+    const h07 = byId.get("VA-H07")!;
+    const record = makePassedRecord(h07, {
+      observed_effects: makeObservedEffects(h07, {
+        domain_receipts_verified: receiptsFor(h07, { bridge_proof: "not_run" }),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h07, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H04: media_and_handoff_verified=status=queued alongside conversation_mode=human is rejected -- conversation_mode is a distinct channel from controlOwner/db_human_owner and must also stay handoff_wait while queued", () => {
+    const h04 = byId.get("VA-H04")!;
+    const record = makePassedRecord(h04, {
+      observed_effects: makeObservedEffects(h04, {
+        domain_receipts_verified: [...receiptsFor(h04), "conversation_mode=human"],
+        media_and_handoff_verified: "status=queued",
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h04, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+      ),
+    ).toBe(true);
+  });
+});
+
 describe("Codex2 round-9 finding 6: an artifact's own reference must be more than a bare scheme prefix, and the same immutable_ref must never be bound to two different sha256 digests regardless of array order", () => {
   const cases86 = loadCases86();
   const telephonyCases = selectTelephonyCases(cases86);
@@ -4824,6 +5165,63 @@ describe("Codex2 round-9 finding 6: an artifact's own reference must be more tha
       validateEvidenceRecord(h08, unshifted, DEFAULT_FROZEN_CONTEXT).some(
         (v) => v.code === "AMBIGUOUS_ARTIFACT_REFERENCE",
       ),
+    ).toBe(true);
+  });
+});
+
+describe("Codex2 round-10 finding 6: the same artifact immutable_ref shared legitimately across every one of the 13 records must still be bound to exactly one sha256 digest batch-wide, not just within any single record; CallVerificationResult's boolean dimensions must be checked with strict === true, never mere truthiness", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+
+  it("batch: every case's static_audit_report artifact sharing the frozen candidate manifest ref with the SAME sha256 is a legitimate, consistent positive -- zero violations from the cross-record check", () => {
+    const records = telephonyCases.map((c) => {
+      const r = makePassedRecord(c);
+      const artifacts = [...r.artifacts];
+      const manifestIndex = artifacts.findIndex((a) => a.kind === "static_audit_report");
+      artifacts[manifestIndex] = {
+        ...artifacts[manifestIndex]!,
+        immutable_ref: DEFAULT_FROZEN_CONTEXT.frozenCandidateManifestRef!,
+        sha256: "a".repeat(64),
+      };
+      return { ...r, artifacts };
+    });
+    const result = reconcileEvidenceBatch(telephonyCases, records, DEFAULT_FROZEN_CONTEXT);
+    expect(
+      result.allViolations.some((v) => v.code === "CROSS_RECORD_ARTIFACT_REFERENCE_CONFLICT"),
+    ).toBe(false);
+  });
+
+  it("batch: VA-H08 alone binding that same shared static_audit_report ref to a different sha256 ('b' x64 vs. every other case's 'a' x64) is rejected for every case sharing that ref", () => {
+    const records = telephonyCases.map((c) => {
+      const r = makePassedRecord(c);
+      const artifacts = [...r.artifacts];
+      const manifestIndex = artifacts.findIndex((a) => a.kind === "static_audit_report");
+      artifacts[manifestIndex] = {
+        ...artifacts[manifestIndex]!,
+        immutable_ref: DEFAULT_FROZEN_CONTEXT.frozenCandidateManifestRef!,
+        sha256: c.case_id === "VA-H08" ? "b".repeat(64) : "a".repeat(64),
+      };
+      return { ...r, artifacts };
+    });
+    const result = reconcileEvidenceBatch(telephonyCases, records, DEFAULT_FROZEN_CONTEXT);
+    for (const c of telephonyCases) {
+      expect(
+        result.byCaseId.get(c.case_id)!.some((v) => v.code === "CROSS_RECORD_ARTIFACT_REFERENCE_CONFLICT"),
+      ).toBe(true);
+    }
+  });
+
+  it("VA-H08: a per-call verification whose bidirectionalMediaConfirmed is the *string* 'false' (not the boolean false) is still rejected -- a bare truthy check would treat any non-empty string as true", () => {
+    const h08 = telephonyCases.find((c) => c.case_id === "VA-H08")!;
+    const context: ReconcileContext = {
+      ...DEFAULT_FROZEN_CONTEXT,
+      callVerificationByCase: {
+        "VA-H08": fullCallVerification({ bidirectionalMediaConfirmed: "false" as unknown as boolean }),
+      },
+    };
+    const record = makePassedRecord(h08);
+    expect(
+      validateEvidenceRecord(h08, record, context).some((v) => v.code === "FAKE_CONNECTED_EVIDENCE"),
     ).toBe(true);
   });
 });
