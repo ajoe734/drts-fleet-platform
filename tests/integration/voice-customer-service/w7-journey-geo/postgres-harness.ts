@@ -1,5 +1,6 @@
 /** Isolated synthetic PG fixture; same official migration baseline as DBQA.
- * Only admission/session fixtures use SQL. No final receipt is SQL-seeded.
+ * Admission/session fixtures use SQL. The vehicle matrix is seeded through
+ * its repository. No final receipt is SQL-seeded.
  * Real service-area evaluator, repositories, confirmation and order service. */
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -277,12 +278,16 @@ export function createJourneyHarness(shared?: {
     await pool.query(migration("V0036__service_area_geofence_authority.sql"));
     await pool.query(migration("V0145__passenger_knowledge_corpus.sql"));
     // Both ordinary taxi licenses can serve the journey's two products.
-    const items = vehicleEligibility.listMatrix();
-    for (const row of items) {
-      if (row.supportedProducts.includes("taxi_realtime"))
-        row.supportedProducts.push("taxi_reservation");
+    const capabilities = vehicleEligibility.listMatrix();
+    for (const { supportedProducts } of capabilities) {
+      if (
+        supportedProducts.includes("taxi_realtime") &&
+        !supportedProducts.includes("taxi_reservation")
+      ) {
+        supportedProducts.push("taxi_reservation");
+      }
     }
-    await vehicleMatrix.replaceAll(items);
+    await vehicleMatrix.replaceAll(capabilities);
   }
 
   async function close() {

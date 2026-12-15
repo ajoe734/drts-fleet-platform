@@ -13,8 +13,9 @@
  *    is an in-process deterministic challenge verifier so no real SMS is sent.
  *  - Geo service-area evaluation uses a deterministic serviceable result.
  *    The confirmation path uses the real draft service and an in-memory
- *    catalog of the two ordinary taxi products. The preaccepted command
- *    fixture uses deterministic catalog and area lookups.
+ *    catalog of the two ordinary taxi products. Changes read the vehicle
+ *    matrix from the isolated database at preparation and confirmation.
+ *    The preaccepted command fixture uses deterministic catalog and area lookups.
  *  - Ephemeral synthetic AES-256-GCM snapshot encryption key and HMAC JWT
  *    signing secret are set in `beforeAll` and restored in `afterAll`.
  *
@@ -787,6 +788,15 @@ function buildW7PgHarness(
     vehicleMatrix,
     products,
   );
+  const capabilities = vehicleEligibility.listMatrix();
+  for (const { supportedProducts } of capabilities) {
+    if (
+      supportedProducts.includes("taxi_realtime") &&
+      !supportedProducts.includes("taxi_reservation")
+    ) {
+      supportedProducts.push("taxi_reservation");
+    }
+  }
   const bookingAreas: Pick<ServiceAreaService, "evaluate"> = {
     evaluate: ({ serviceProductType }) => ({
       decision: "serviceable",
@@ -842,14 +852,7 @@ function buildW7PgHarness(
   // changes made after playback, even when sessions overlap.
   let matrixSeed: Promise<void> | undefined;
   const seedSession: W7PgHarness["seedSession"] = async (options) => {
-    if (!matrixSeed) {
-      const items = vehicleEligibility.listMatrix();
-      for (const row of items) {
-        if (row.supportedProducts.includes("taxi_realtime"))
-          row.supportedProducts.push("taxi_reservation");
-      }
-      matrixSeed = vehicleMatrix.replaceAll(items);
-    }
+    matrixSeed ??= vehicleMatrix.replaceAll(capabilities);
     await matrixSeed;
     return seedW7Session(activePool, options);
   };
