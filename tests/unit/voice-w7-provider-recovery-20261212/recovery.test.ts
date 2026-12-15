@@ -2451,9 +2451,16 @@ it("VA-R06 D refuses to reopen a late success as a draft on the next disconnect"
 it("VA-R06 D retires a new proposal on receipt and permits a distinct task", async () => {
   const f = await setup();
   // This separate task was already issued while collecting locations.
-  Object.assign(f.snapshot.content.tasks, {
-    2: { kind: "booking", task_ref: "another", status: "collecting" },
-  });
+  f.store.snapshot = {
+    ...f.snapshot,
+    content: {
+      ...f.snapshot.content,
+      tasks: [
+        ...f.snapshot.content.tasks,
+        { kind: "booking", task_ref: "another", status: "collecting" },
+      ],
+    },
+  };
   const next = await drop(f);
   next.ready();
   await tick();
@@ -5223,6 +5230,8 @@ it.each([
   "foreign proposal",
   "wrong action",
   "wrong receipt",
+  "first wire same",
+  "first wire other",
   "different time",
 ])(
   "VA-R06 R checks the consumed booking under the session lock (%s)",
@@ -5241,26 +5250,33 @@ it.each([
         resourceRef: "different",
       };
     const count = d.intents.length;
-    const result = await d.invoke({
-      name: "prepare_booking",
-      args: {
-        ...booking("unissued-ref"),
-        dropoff_location_ref: ["same", "persisted", "different time"].includes(
-          scenario,
-        )
-          ? "dropoff"
-          : "elsewhere",
-        timing:
-          scenario === "different time"
-            ? {
-                mode: "scheduled",
-                pickup_at: "2030-12-20T08:30:00+08:00",
-                time_zone: "Asia/Taipei",
-              }
-            : { mode: "on_demand" },
+    const result = await d.invoke(
+      {
+        name: "prepare_booking",
+        args: {
+          ...booking("unissued-ref"),
+          dropoff_location_ref: [
+            "same",
+            "persisted",
+            "different time",
+            "first wire same",
+          ].includes(scenario)
+            ? "dropoff"
+            : "elsewhere",
+          timing:
+            scenario === "different time"
+              ? {
+                  mode: "scheduled",
+                  pickup_at: "2030-12-20T08:30:00+08:00",
+                  time_zone: "Asia/Taipei",
+                }
+              : { mode: "on_demand" },
+        },
       },
-    });
-    const allowed = scenario === "different time";
+      scenario.startsWith("first wire") ? 1 : 2,
+    );
+    const allowed =
+      scenario === "different time" || scenario === "first wire other";
     expect(result.outcome).toBe(allowed ? "ok" : "rejected");
     expect(d.intents).toHaveLength(count + Number(allowed));
   },
