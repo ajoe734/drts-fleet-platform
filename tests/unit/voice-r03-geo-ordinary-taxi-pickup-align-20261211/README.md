@@ -1,5 +1,67 @@
 # VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211 — R03 F13
 
+## 2026-12-15 follow-up on VA-G04 in PR #3972
+
+[Run 49376761548](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49376761548)
+attempt 1 tested `01b3e716c2fd7350452e484a70f5b86028f2ee1c` against
+`668749672b415755ffab6729345936581f36f3cb`. Checkout and the hosted PG
+artifact identify the temporary merge as `8ac7b7c41bafb480dc0e973be098a999b20ddad1`.
+[Shard 1 step 9](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49376761548/job/152024135125#step:9:1)
+exited 1 with 5332 passes, 51 skips and two failed assertions in one file.
+The [report](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49376761548/artifacts/16813560023)
+first shows `voice-w7-sip-replay-prep/replay.test.ts:61` in the batch,
+then line 75 in the individual case. Both saw `eligible` for VA-G04.
+The two failed aggregate jobs inherited this failure. Shards 2, 3 and 4
+passed the pickup, Google bridge and customer-service geo units respectively.
+
+The [VA-G04 script](../../fixtures/voice-customer-service/cases-86.json#L6673)
+only identifies a mall. [The replay provider](../voice-w7-sip-replay-prep/geo-seam.ts#L34)
+explicitly sets `requiresEntranceSelection`. The conversational selector
+had discarded that distinction when relaxing the metadata checks for taxis.
+The same replay passes with the base service. Neither the script nor the
+shared replay, ports or session code changed in this repair. PRs #3887 and
+#3968 leave the selector and these dedicated tests to #3972.
+
+| Finding / acceptance                                                          | Production path and change                                                                                                                                                                                                                                                                                                                       | Before and after                                                                                                                                                                                 | Evidence and limits                                                                                                 |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| F13 / VA-G04 mall centroid                                                    | `VoiceLocationService.executeConversationalResolve` asks for an entrance when the provider explicitly requires a meeting point for pickup and neither a provider point, entrance or zone nor a passenger entrance or relation identifies it.                                                                                                     | Base service passed both checks. The previous head failed both. The repair returns `resolved`, `needs_input` and `entrance_selection_required`.                                                  | A below. The unchanged W7 replay exercises the production geo bridge with synthetic map data.                       |
+| F13 continued dialogue                                                        | `pickup.test.ts` uses the official bridge, real GeoService and revision repository with only GeoProvider replaced. A landmark and mobility restriction alone leave the question open. Refining with 東側大門 or 後面 and selecting again records a passenger note, keeps the original coordinates and leaves entrance and pickup point IDs null. | Previous head passed 14/16 and prematurely accepted both mall cases. The fix passed 16/16 including ordinary hospital and restaurant pickups, provider choice, autonomous and curbside controls. | B below. Booking confirmation remains a separate transactional step.                                                |
+| `voice_r03_geo_ordinary_taxi_pickup_align_20261211_merged_with_ci_and_review` | [Previous integration job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49376761548/job/151993248015) steps 15–16 and [report 16809212617](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49376761548/artifacts/16809212617)                                                                                         | Previous head passed 231/231 hosted PG cases across 13 files, including all eight here with zero skips. Shard 4 skipped the eight DB cases in its unit run.                                      | New head requires fresh hosted CI and PG, Claude2 review, merge and acceptance. Only collection ran locally for PG. |
+
+### Commands and evidence
+
+Tested code and cases are at `995263b738d1b15e4d6cc2eaca8495e1483dfce9`.
+The next commit updates only this record. Use `E`, `D`, `I` and `NODE_PATH`
+from the original command block below. Machine logs are under the canonical
+root's `.local/voice-r03-geo-ordinary-taxi-pickup-align-20261211/` (`L`).
+`152024135125-step9-filtered.log` and `49376761548-shards-verified.json`
+record checkout, the first error and the four digest-checked shard reports.
+
+```bash
+W7=tests/unit/voice-w7-sip-replay-prep/replay.test.ts
+REPLAY_CASE=VA-G04 timeout 90s pnpm exec vitest run --config "$E/installed.config.ts" "$W7" -t 'selects the unchanged|VA-G04'
+timeout 100s pnpm exec vitest run --config "$E/installed.config.ts" "$D/pickup.test.ts"
+timeout 235s pnpm exec vitest run --config "$E/installed.config.ts" --maxWorkers=3 tests/unit/voice-customer-service tests/unit/voice-r03-geo-* tests/unit/voice-r03-qualification-20261210 tests/unit/voice-r03-confirm-tx-dispatch-20261210 tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts "$W7"
+```
+
+- A used the first command with the base service loaded via `git show` in
+  `base-service.config.ts` (exit 0), the previous head (exit 1) and the fix
+  (exit 0). Each run selected two tests and filtered out ten. See
+  `g04-668749672-repro.log`, `g04-01b3e716c.log` and `g04-995263b73.log`.
+- B ran the same 16 cases against the service from fetched dev
+  `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d` (7 passed, 9 failed, exit 1),
+  the previous head (exit 1) and the repair (exit 0). See `g04-pickup-<short SHA>.log`.
+  The unfiltered third command passed 430/430 tests in 35 files (exit 0),
+  including all 55 replay tests. See `g04-affected-995263b73.log`.
+- The scoped TypeScript, ESLint, coverage and PG collection commands below
+  exited 0. Broken dependency links required the existing package store,
+  `--typeRoots "$PWD/node_modules/.pnpm/@types+node@24.12.2/node_modules/@types"`
+  with `$L/local-config-0afe0e186/tsconfig.json`, and
+  `node --import "$L/g04-eslint-resolution.mjs" node_modules/eslint/bin/eslint.js`
+  for the installed `@eslint/js` 9.39.4. See `g04-tsc-resolved-995263b73.log`,
+  `g04-lint-resolved-995263b73.log`, `g04-coverage-995263b73.log` and
+  `g04-collect-995263b73.log`. No installation or local services were needed.
+
 ## 2026-12-14 follow-up on the PostgreSQL failure in PR #3972
 
 Claude2 approved `3365500b745c7f5006f3b9c5d4ed3d33062dfc4a`. The
