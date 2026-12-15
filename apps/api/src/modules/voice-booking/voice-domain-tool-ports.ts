@@ -1468,16 +1468,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       args.timing.mode === "scheduled"
         ? `預約時間 ${args.timing.pickup_at} (${args.timing.time_zone})`
         : "即時叫車";
-    const pickupAddr =
-      (pickupLoc.address as { normalizedAddress?: string; address?: string })
-        ?.normalizedAddress ??
-      (pickupLoc.address as { address?: string })?.address ??
-      "已驗證上車點";
-    const dropoffAddr =
-      (dropoffLoc.address as { normalizedAddress?: string; address?: string })
-        ?.normalizedAddress ??
-      (dropoffLoc.address as { address?: string })?.address ??
-      "已驗證下車點";
+    // Read back the same display address the driver receives, including
+    // passenger directions. The provider's normalized address omits them.
+    const readbackAddress = (location: Record<string, unknown>) => {
+      const address = location.address as
+        | VoiceResolvedLocation["address"]
+        | undefined;
+      return address?.address || address?.normalizedAddress;
+    };
+    const pickupAddr = readbackAddress(pickupLoc) || "已驗證上車點";
+    const dropoffAddr = readbackAddress(dropoffLoc) || "已驗證下車點";
     const authoritativeReadback = `請確認本次${timingLabel}：上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位${args.required_capabilities?.length ? `，需求 ${args.required_capabilities.join("、")}` : ""}。如果資料正確請告訴我確認。`;
 
     const payload = {

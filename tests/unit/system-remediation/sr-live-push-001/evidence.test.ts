@@ -25,6 +25,23 @@ import { WebhookDispatchService } from "../../../../apps/api/src/modules/tenant-
 import { notificationExpiresAt } from "../../../../apps/api/src/modules/multi-taxi/partner-notification.transport";
 import { PassengerPushPersistenceUnknownError } from "../../../../apps/api/src/modules/multi-taxi/multi-taxi.service";
 import type { OwnedOrderStatus } from "@drts/contracts";
+import {
+  PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS,
+  PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
+} from "@drts/contracts";
+import {
+  CANDIDATE_SHA,
+  OTHER_SHA,
+  ENDPOINT_URL_SYNTH,
+  ENDPOINT_EVENTS_SYNTH,
+  ENDPOINT_EVENTS_SYNTH_WITH_CANCEL,
+  ENDPOINT_SECRET_VERSION,
+  ENDPOINT_FP_SYNTH,
+  TRIP_CANCELLED_FIXED_MESSAGE,
+  frozenPolicy,
+  createSyntheticBundle,
+  createSyntheticBundleWithTripCancelled,
+} from "./partner-event-fixtures";
 
 /**
  * Offline synthetic regression suite for SR-LIVE-PUSH-001 evidence validator.
@@ -34,913 +51,6 @@ import type { OwnedOrderStatus } from "@drts/contracts";
  * `createSyntheticBundle()` is explicitly marked `evidenceSource: "synthetic_offline"`
  * and `isSynthetic: true`; it NEVER produces a live proof (`proof: null`).
  */
-
-const BASE_SHA = "1111111111111111111111111111111111111111";
-const CANDIDATE_SHA = "2222222222222222222222222222222222222222";
-const OTHER_SHA = "3333333333333333333333333333333333333333";
-
-const ENDPOINT_URL_SYNTH = "https://notify-sandbox.partner-example.com/v1/push";
-const ENDPOINT_EVENTS_SYNTH = [
-  "tenant.webhook.test",
-  "passenger.notification.test.v1",
-  "passenger.assignment_disclosure_ready.v1",
-  "passenger.assignment_replaced.v1",
-  "passenger.eta_changed.v1",
-  "passenger.driver_arrived.v1",
-  "passenger.receipt_ready.v1",
-];
-const ENDPOINT_SECRET_VERSION = 2;
-const ENDPOINT_FP_SYNTH = computePartnerEndpointFingerprint({
-  url: ENDPOINT_URL_SYNTH,
-  events: ENDPOINT_EVENTS_SYNTH,
-  secretVersion: ENDPOINT_SECRET_VERSION,
-  ownerRef: null,
-});
-
-function frozenPolicy() {
-  return {
-    maxAttempts: 5,
-    initialBackoffSeconds: 10,
-    backoffMultiplier: 2,
-    maxBackoffSeconds: 300,
-    retryableStatusCodes: [408, 429, 500, 502, 503, 504],
-  };
-}
-
-function buildDeliveryRecord(
-  overrides: Partial<LayerBDeliveryRecord> = {},
-): LayerBDeliveryRecord {
-  const outboxId = overrides.outboxId ?? "outbox-synth-001";
-  const notificationId = overrides.notificationId ?? outboxId;
-  const deliveryId = overrides.deliveryId ?? "deliv-synth-001";
-  const orderId = overrides.orderId ?? "order-synth-001";
-  const rideRef = overrides.rideRef ?? "ride-ref-synth-001";
-  const entrySlug = overrides.entrySlug ?? "entry-synth-alpha";
-  const tenantId = overrides.tenantId ?? "tenant-synth-001";
-  const partnerId = overrides.partnerId ?? "partner-synth-001";
-  const partnerUserRef = overrides.partnerUserRef ?? "opaque-resident-synth-a";
-  const eventSequence = overrides.eventSequence ?? 1;
-  const eventType = overrides.eventType ?? "assignment_disclosure_ready";
-  const wireEvent =
-    overrides.wireEvent ?? "passenger.assignment_disclosure_ready.v1";
-  const occurredAtUtc =
-    overrides.timestamps?.occurredAtUtc ?? "2026-12-13T10:00:00.000Z";
-  const expiresAtUtc =
-    overrides.wirePayload?.data?.expires_at ?? "2026-12-13T10:10:00.000Z";
-  const receiptId = overrides.ack?.receipt_id ?? "partner-rcpt-synth-001";
-  const deliveredAtUtc =
-    overrides.outbox?.deliveredAtUtc ?? "2026-12-13T10:00:05.000Z";
-  const fenceToken = overrides.claim?.fenceToken ?? 7;
-
-  const wirePayload: LayerBDeliveryRecord["wirePayload"] =
-    overrides.wirePayload ?? {
-      event: wireEvent,
-      deliveryId,
-      occurredAt: occurredAtUtc,
-      tenantId,
-      data: {
-        schema_version: "1.0",
-        notification_id: notificationId,
-        partner_entry_slug: entrySlug,
-        recipient: { partner_user_ref: partnerUserRef },
-        ride_ref: rideRef,
-        event_sequence: eventSequence,
-        assignment_version: 1,
-        expires_at: expiresAtUtc,
-        message: "車輛已安排，請回行程查看。",
-        navigation: { type: "ride", ride_ref: rideRef },
-      },
-    };
-  const wirePayloadHash =
-    overrides.wirePayloadHash ??
-    computePartnerNotificationWireHash(wirePayload);
-
-  return {
-    candidateSha: CANDIDATE_SHA,
-    deployedSha: CANDIDATE_SHA,
-    outboxId,
-    notificationId,
-    deliveryId,
-    orderId,
-    rideRef,
-    entrySlug,
-    tenantId,
-    partnerId,
-    partnerUserRef,
-    eventType,
-    wireEvent,
-    eventSequence,
-    channel: "partner_webhook",
-    failureReason: null,
-    route: overrides.route ?? {
-      orderId,
-      tenantId,
-      partnerId,
-      entrySlug,
-      partnerUserRef,
-      rideRef,
-      notificationPolicyVersion: "partner_notification_v1",
-      frozenAtUtc: "2026-12-13T09:59:50.000Z",
-    },
-    wirePayload,
-    wirePayloadHash,
-    http: overrides.http ?? {
-      status: 200,
-      redirectFollowed: false,
-      dnsResolvedPrivateIp: false,
-      hmacVerified: true,
-      ackBodyBytes: 184,
-      secretVersion: ENDPOINT_SECRET_VERSION,
-    },
-    ack: overrides.ack ?? {
-      notification_id: notificationId,
-      delivery_id: deliveryId,
-      partner_entry_slug: entrySlug,
-      status: "accepted",
-      receipt_id: receiptId,
-    },
-    outbox: overrides.outbox ?? {
-      outboxId,
-      status: "delivered",
-      attemptCount: 1,
-      nextAttemptAtUtc: deliveredAtUtc,
-      deliveredAtUtc,
-      partnerNotification: {
-        deliveryTarget: "partner_endpoint",
-        deliveryStage: "partner_accepted",
-        downstreamStatus: "unknown",
-        receiptId,
-        failureReason: null,
-        retryDisposition: "none",
-        expiresAtUtc,
-      },
-    },
-    deliveryContext: overrides.deliveryContext ?? {
-      retryPolicySnapshot: frozenPolicy(),
-      outboxId,
-      deliveryId,
-      orderId,
-      entrySlug,
-      tenantId,
-      partnerId,
-      bindingId: "binding-synth-001",
-      bindingVersion: 2,
-      webhookId: "webhook-synth-001",
-      endpointFingerprint: ENDPOINT_FP_SYNTH,
-      eventSequence,
-      wirePayloadHash,
-      expiresAtUtc,
-      deliveryTarget: "partner_endpoint",
-      deliveryStage: "partner_accepted",
-      retryDisposition: "none",
-      failureReason: null,
-      downstreamStatus: "unknown",
-      receiptId,
-      deliveredAtUtc,
-    },
-    pushDeliveryReceipt: overrides.pushDeliveryReceipt ?? {
-      outboxId,
-      fenceToken,
-      localReceiptRowId: "00000000-0000-4000-8000-000000000101",
-      providerName: "partner_webhook",
-      providerAckState: "provider_acknowledged",
-      providerMessageRef: receiptId,
-      deviceDeliveryState: "unknown",
-    },
-    claim: overrides.claim ?? {
-      outboxId,
-      claimState: "released",
-      fenceToken,
-    },
-    serviceReadback: overrides.serviceReadback ?? {
-      result: "delivered",
-    },
-    timestamps: overrides.timestamps ?? {
-      occurredAtUtc,
-      queuedAtUtc: "2026-12-13T10:00:01.000Z",
-      firstAttemptAtUtc: "2026-12-13T10:00:02.000Z",
-      partnerAcceptedAtUtc: "2026-12-13T10:00:04.000Z",
-    },
-    ...overrides,
-  };
-}
-
-function createSyntheticBundle(): LivePushAcceptanceBundle {
-  // Delivery 1: iOS background (resident A)
-  const delivery1 = buildDeliveryRecord();
-
-  // Delivery 2: Android cold_start with duplicate retry ACK & snake_case wire envelope (resident B)
-  const delivery2Wire: LayerBDeliveryRecord["wirePayload"] = {
-    event: "passenger.receipt_ready.v1",
-    delivery_id: "deliv-synth-002",
-    occurred_at: "2026-12-13T10:05:00.000Z",
-    tenant_id: "tenant-synth-001",
-    data: {
-      schema_version: "1.0",
-      notification_id: "outbox-synth-002",
-      partner_entry_slug: "entry-synth-alpha",
-      recipient: { partner_user_ref: "opaque-resident-synth-b" },
-      ride_ref: "ride-ref-synth-002",
-      event_sequence: 1,
-      assignment_version: 2,
-      expires_at: "2026-12-20T10:05:00.000Z",
-      message: "乘車證明已備妥，請回行程查看。",
-      navigation: { type: "ride", ride_ref: "ride-ref-synth-002" },
-    },
-  };
-  const delivery2 = buildDeliveryRecord({
-    outboxId: "outbox-synth-002",
-    notificationId: "outbox-synth-002",
-    deliveryId: "deliv-synth-002",
-    orderId: "order-synth-002",
-    rideRef: "ride-ref-synth-002",
-    partnerUserRef: "opaque-resident-synth-b",
-    eventType: "receipt_ready",
-    wireEvent: "passenger.receipt_ready.v1",
-    eventSequence: 1,
-    route: {
-      orderId: "order-synth-002",
-      tenantId: "tenant-synth-001",
-      partnerId: "partner-synth-001",
-      entrySlug: "entry-synth-alpha",
-      partnerUserRef: "opaque-resident-synth-b",
-      rideRef: "ride-ref-synth-002",
-      notificationPolicyVersion: "partner_notification_v1",
-      frozenAtUtc: "2026-12-13T10:04:50.000Z",
-    },
-    wirePayload: delivery2Wire,
-    wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
-    http: {
-      status: 201,
-      redirectFollowed: false,
-      dnsResolvedPrivateIp: false,
-      hmacVerified: true,
-      ackBodyBytes: 210,
-      secretVersion: ENDPOINT_SECRET_VERSION,
-    },
-    ack: {
-      schema_version: "1.0",
-      notification_id: "outbox-synth-002",
-      delivery_id: "deliv-synth-002",
-      partner_entry_slug: "entry-synth-alpha",
-      status: "duplicate",
-      receipt_id: "partner-rcpt-synth-002",
-    },
-    outbox: {
-      outboxId: "outbox-synth-002",
-      status: "delivered",
-      attemptCount: 2,
-      nextAttemptAtUtc: "2026-12-13T10:05:16.000Z",
-      deliveredAtUtc: "2026-12-13T10:05:16.000Z",
-      partnerNotification: {
-        deliveryTarget: "partner_endpoint",
-        deliveryStage: "partner_accepted",
-        downstreamStatus: "unknown",
-        receiptId: "partner-rcpt-synth-002",
-        failureReason: null,
-        retryDisposition: "none",
-        expiresAtUtc: "2026-12-20T10:05:00.000Z",
-      },
-    },
-    deliveryContext: {
-      retryPolicySnapshot: frozenPolicy(),
-      outboxId: "outbox-synth-002",
-      deliveryId: "deliv-synth-002",
-      orderId: "order-synth-002",
-      entrySlug: "entry-synth-alpha",
-      tenantId: "tenant-synth-001",
-      partnerId: "partner-synth-001",
-      bindingId: "binding-synth-001",
-      bindingVersion: 2,
-      webhookId: "webhook-synth-001",
-      endpointFingerprint: ENDPOINT_FP_SYNTH,
-      eventSequence: 1,
-      wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
-      expiresAtUtc: "2026-12-20T10:05:00.000Z",
-      deliveryTarget: "partner_endpoint",
-      deliveryStage: "partner_accepted",
-      retryDisposition: "none",
-      failureReason: null,
-      downstreamStatus: "unknown",
-      receiptId: "partner-rcpt-synth-002",
-      deliveredAtUtc: "2026-12-13T10:05:16.000Z",
-    },
-    pushDeliveryReceipt: {
-      outboxId: "outbox-synth-002",
-      fenceToken: 8,
-      localReceiptRowId: "00000000-0000-4000-8000-000000000202",
-      providerName: "partner_webhook",
-      providerAckState: "provider_acknowledged",
-      providerMessageRef: "partner-rcpt-synth-002",
-      deviceDeliveryState: "unknown",
-    },
-    claim: {
-      outboxId: "outbox-synth-002",
-      claimState: "released",
-      fenceToken: 8,
-    },
-    attempts: [
-      {
-        attemptNumber: 1,
-        fenceToken: 7,
-        attemptedAtUtc: "2026-12-13T10:05:02.000Z",
-        failedAtUtc: "2026-12-13T10:05:03.000Z",
-        nextAttemptAtUtc: "2026-12-13T10:05:13.000Z",
-        wirePayloadBytes: computePartnerNotificationWireBytes(delivery2Wire),
-        wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
-        outcome: "timeout",
-        retryDisposition: "automatic",
-        failureReason: "provider_transient_error",
-        httpStatus: null,
-        ackStatus: null,
-        receiptId: null,
-        secretVersion: ENDPOINT_SECRET_VERSION,
-      },
-      {
-        attemptNumber: 2,
-        fenceToken: 8,
-        attemptedAtUtc: "2026-12-13T10:05:13.000Z",
-        wirePayloadBytes: computePartnerNotificationWireBytes(delivery2Wire),
-        wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
-        outcome: "partner_accepted",
-        retryDisposition: "none",
-        failureReason: null,
-        httpStatus: 201,
-        ackStatus: "duplicate",
-        receiptId: "partner-rcpt-synth-002",
-        secretVersion: ENDPOINT_SECRET_VERSION,
-      },
-    ],
-    timestamps: {
-      occurredAtUtc: "2026-12-13T10:05:00.000Z",
-      queuedAtUtc: "2026-12-13T10:05:01.000Z",
-      firstAttemptAtUtc: "2026-12-13T10:05:02.000Z",
-      partnerAcceptedAtUtc: "2026-12-13T10:05:15.000Z",
-    },
-  });
-
-  // Delivery 3: iOS cold_start (resident A, order-synth-003)
-  const delivery3Wire: LayerBDeliveryRecord["wirePayload"] = {
-    event: "passenger.driver_arrived.v1",
-    deliveryId: "deliv-synth-003",
-    occurredAt: "2026-12-13T10:08:00.000Z",
-    tenantId: "tenant-synth-001",
-    data: {
-      schema_version: "1.0",
-      notification_id: "outbox-synth-003",
-      partner_entry_slug: "entry-synth-alpha",
-      recipient: { partner_user_ref: "opaque-resident-synth-a" },
-      ride_ref: "ride-ref-synth-003",
-      event_sequence: 1,
-      assignment_version: 1,
-      expires_at: "2026-12-13T10:13:00.000Z",
-      message: "司機已抵達，請回行程查看。",
-      navigation: { type: "ride", ride_ref: "ride-ref-synth-003" },
-    },
-  };
-  const delivery3 = buildDeliveryRecord({
-    outboxId: "outbox-synth-003",
-    notificationId: "outbox-synth-003",
-    deliveryId: "deliv-synth-003",
-    orderId: "order-synth-003",
-    rideRef: "ride-ref-synth-003",
-    partnerUserRef: "opaque-resident-synth-a",
-    eventType: "driver_arrived",
-    wireEvent: "passenger.driver_arrived.v1",
-    eventSequence: 1,
-    route: {
-      orderId: "order-synth-003",
-      tenantId: "tenant-synth-001",
-      partnerId: "partner-synth-001",
-      entrySlug: "entry-synth-alpha",
-      partnerUserRef: "opaque-resident-synth-a",
-      rideRef: "ride-ref-synth-003",
-      notificationPolicyVersion: "partner_notification_v1",
-      frozenAtUtc: "2026-12-13T10:07:50.000Z",
-    },
-    wirePayload: delivery3Wire,
-    wirePayloadHash: computePartnerNotificationWireHash(delivery3Wire),
-    ack: {
-      notification_id: "outbox-synth-003",
-      delivery_id: "deliv-synth-003",
-      partner_entry_slug: "entry-synth-alpha",
-      status: "accepted",
-      receipt_id: "partner-rcpt-synth-003",
-    },
-    outbox: {
-      outboxId: "outbox-synth-003",
-      status: "delivered",
-      attemptCount: 1,
-      nextAttemptAtUtc: "2026-12-13T10:08:05.000Z",
-      deliveredAtUtc: "2026-12-13T10:08:05.000Z",
-      partnerNotification: {
-        deliveryTarget: "partner_endpoint",
-        deliveryStage: "partner_accepted",
-        downstreamStatus: "unknown",
-        receiptId: "partner-rcpt-synth-003",
-        failureReason: null,
-        retryDisposition: "none",
-        expiresAtUtc: "2026-12-13T10:13:00.000Z",
-      },
-    },
-    deliveryContext: {
-      retryPolicySnapshot: frozenPolicy(),
-      outboxId: "outbox-synth-003",
-      deliveryId: "deliv-synth-003",
-      orderId: "order-synth-003",
-      entrySlug: "entry-synth-alpha",
-      tenantId: "tenant-synth-001",
-      partnerId: "partner-synth-001",
-      bindingId: "binding-synth-001",
-      bindingVersion: 2,
-      webhookId: "webhook-synth-001",
-      endpointFingerprint: ENDPOINT_FP_SYNTH,
-      eventSequence: 1,
-      wirePayloadHash: computePartnerNotificationWireHash(delivery3Wire),
-      expiresAtUtc: "2026-12-13T10:13:00.000Z",
-      deliveryTarget: "partner_endpoint",
-      deliveryStage: "partner_accepted",
-      retryDisposition: "none",
-      failureReason: null,
-      downstreamStatus: "unknown",
-      receiptId: "partner-rcpt-synth-003",
-      deliveredAtUtc: "2026-12-13T10:08:05.000Z",
-    },
-    pushDeliveryReceipt: {
-      outboxId: "outbox-synth-003",
-      fenceToken: 9,
-      localReceiptRowId: "00000000-0000-4000-8000-000000000303",
-      providerName: "partner_webhook",
-      providerAckState: "provider_acknowledged",
-      providerMessageRef: "partner-rcpt-synth-003",
-      deviceDeliveryState: "unknown",
-    },
-    claim: {
-      outboxId: "outbox-synth-003",
-      claimState: "released",
-      fenceToken: 9,
-    },
-    timestamps: {
-      occurredAtUtc: "2026-12-13T10:08:00.000Z",
-      queuedAtUtc: "2026-12-13T10:08:01.000Z",
-      firstAttemptAtUtc: "2026-12-13T10:08:02.000Z",
-      partnerAcceptedAtUtc: "2026-12-13T10:08:04.000Z",
-    },
-  });
-
-  // Delivery 4: Android background (resident B, order-synth-004)
-  const delivery4Wire: LayerBDeliveryRecord["wirePayload"] = {
-    event: "passenger.eta_changed.v1",
-    deliveryId: "deliv-synth-004",
-    occurredAt: "2026-12-13T10:10:00.000Z",
-    tenantId: "tenant-synth-001",
-    data: {
-      schema_version: "1.0",
-      notification_id: "outbox-synth-004",
-      partner_entry_slug: "entry-synth-alpha",
-      recipient: { partner_user_ref: "opaque-resident-synth-b" },
-      ride_ref: "ride-ref-synth-004",
-      event_sequence: 1,
-      assignment_version: 1,
-      expires_at: "2026-12-13T10:12:00.000Z",
-      message: "預計抵達時間已更新，請回行程查看。",
-      navigation: { type: "ride", ride_ref: "ride-ref-synth-004" },
-      eta: { minutes: 4, as_of: "2026-12-13T10:10:00.000Z" },
-    },
-  };
-  const delivery4 = buildDeliveryRecord({
-    outboxId: "outbox-synth-004",
-    notificationId: "outbox-synth-004",
-    deliveryId: "deliv-synth-004",
-    orderId: "order-synth-004",
-    rideRef: "ride-ref-synth-004",
-    partnerUserRef: "opaque-resident-synth-b",
-    eventType: "eta_changed",
-    wireEvent: "passenger.eta_changed.v1",
-    eventSequence: 1,
-    route: {
-      orderId: "order-synth-004",
-      tenantId: "tenant-synth-001",
-      partnerId: "partner-synth-001",
-      entrySlug: "entry-synth-alpha",
-      partnerUserRef: "opaque-resident-synth-b",
-      rideRef: "ride-ref-synth-004",
-      notificationPolicyVersion: "partner_notification_v1",
-      frozenAtUtc: "2026-12-13T10:09:50.000Z",
-    },
-    wirePayload: delivery4Wire,
-    wirePayloadHash: computePartnerNotificationWireHash(delivery4Wire),
-    ack: {
-      notification_id: "outbox-synth-004",
-      delivery_id: "deliv-synth-004",
-      partner_entry_slug: "entry-synth-alpha",
-      status: "accepted",
-      receipt_id: "partner-rcpt-synth-004",
-    },
-    outbox: {
-      outboxId: "outbox-synth-004",
-      status: "delivered",
-      attemptCount: 1,
-      nextAttemptAtUtc: "2026-12-13T10:10:05.000Z",
-      deliveredAtUtc: "2026-12-13T10:10:05.000Z",
-      partnerNotification: {
-        deliveryTarget: "partner_endpoint",
-        deliveryStage: "partner_accepted",
-        downstreamStatus: "unknown",
-        receiptId: "partner-rcpt-synth-004",
-        failureReason: null,
-        retryDisposition: "none",
-        expiresAtUtc: "2026-12-13T10:12:00.000Z",
-      },
-    },
-    deliveryContext: {
-      retryPolicySnapshot: frozenPolicy(),
-      outboxId: "outbox-synth-004",
-      deliveryId: "deliv-synth-004",
-      orderId: "order-synth-004",
-      entrySlug: "entry-synth-alpha",
-      tenantId: "tenant-synth-001",
-      partnerId: "partner-synth-001",
-      bindingId: "binding-synth-001",
-      bindingVersion: 2,
-      webhookId: "webhook-synth-001",
-      endpointFingerprint: ENDPOINT_FP_SYNTH,
-      eventSequence: 1,
-      wirePayloadHash: computePartnerNotificationWireHash(delivery4Wire),
-      expiresAtUtc: "2026-12-13T10:12:00.000Z",
-      deliveryTarget: "partner_endpoint",
-      deliveryStage: "partner_accepted",
-      retryDisposition: "none",
-      failureReason: null,
-      downstreamStatus: "unknown",
-      receiptId: "partner-rcpt-synth-004",
-      deliveredAtUtc: "2026-12-13T10:10:05.000Z",
-    },
-    pushDeliveryReceipt: {
-      outboxId: "outbox-synth-004",
-      fenceToken: 10,
-      localReceiptRowId: "00000000-0000-4000-8000-000000000404",
-      providerName: "partner_webhook",
-      providerAckState: "provider_acknowledged",
-      providerMessageRef: "partner-rcpt-synth-004",
-      deviceDeliveryState: "unknown",
-    },
-    claim: {
-      outboxId: "outbox-synth-004",
-      claimState: "released",
-      fenceToken: 10,
-    },
-    timestamps: {
-      occurredAtUtc: "2026-12-13T10:10:00.000Z",
-      queuedAtUtc: "2026-12-13T10:10:01.000Z",
-      firstAttemptAtUtc: "2026-12-13T10:10:02.000Z",
-      partnerAcceptedAtUtc: "2026-12-13T10:10:04.000Z",
-    },
-  });
-
-  return {
-    schemaVersion: "1.0",
-    evidenceSource: "synthetic_offline",
-    isSynthetic: true,
-    baseSha: BASE_SHA,
-    candidateSha: CANDIDATE_SHA,
-    deployedSha: CANDIDATE_SHA,
-    generatedAtUtc: "2026-12-13T10:20:00.000Z",
-    layerB: {
-      authorization: {
-        authorized: true,
-        approvalRef: "AUTH-SYNTH-B-20261213",
-        partnerCode: "PARTNER-SYNTH-01",
-        endpointCode: "EP-SYNTH-01",
-        entrySlug: "entry-synth-alpha",
-        endpointUrl: ENDPOINT_URL_SYNTH,
-        isControlledReceiver: false,
-        operatorOwnedEndpoint: false,
-      },
-      bindingSnapshot: {
-        bindingId: "binding-synth-001",
-        entrySlug: "entry-synth-alpha",
-        tenantId: "tenant-synth-001",
-        entryTenantId: "tenant-synth-001",
-        webhookTenantId: "tenant-synth-001",
-        partnerId: "partner-synth-001",
-        entryPartnerId: "partner-synth-001",
-        webhookId: "webhook-synth-001",
-        secretVersion: ENDPOINT_SECRET_VERSION,
-        ownerRef: null,
-        version: 2,
-        state: "ready",
-        entryStatus: "active",
-        webhookStatus: "active",
-        validatedEndpointFingerprint: ENDPOINT_FP_SYNTH,
-        currentEndpointFingerprint: ENDPOINT_FP_SYNTH,
-        contractTestEvent: "passenger.notification.test.v1",
-        contractTestPassed: true,
-        contractTestBindingVersion: 1,
-        activationTransition: {
-          bindingId: "binding-synth-001",
-          fromVersion: 1,
-          toVersion: 2,
-          fromState: "test_pending",
-          toState: "ready",
-          validatedEndpointFingerprint: ENDPOINT_FP_SYNTH,
-          activatedAtUtc: "2026-12-13T09:57:00.000Z",
-        },
-        bindingEventTypes: [
-          "assignment_disclosure_ready",
-          "assignment_replaced",
-          "eta_changed",
-          "driver_arrived",
-          "receipt_ready",
-        ],
-        endpointEvents: [...ENDPOINT_EVENTS_SYNTH],
-        hmacSecretVersion: "v2",
-        retryPolicySnapshot: {
-          ...frozenPolicy(),
-          attemptTimeoutMs: 10_000,
-          maxAckBodyBytes: 4096,
-        },
-      },
-      deliveries: [delivery1, delivery2, delivery3, delivery4],
-      expectedNonDeliveries: [
-        {
-          outboxId: "outbox-synth-no-channel-001",
-          orderId: "order-synth-phone-001",
-          channel: "none",
-          failureReason: "no_notification_channel",
-          retryDisposition: "none",
-          outboxStatus: "failed",
-          serviceResult: "provider_not_configured",
-          countedAsSuccess: false,
-          fallbackUsed: false,
-          receiptId: null,
-          deliveryStage: null,
-        },
-      ],
-    },
-    layerC: {
-      authorization: {
-        authorized: true,
-        approvalRef: "AUTH-SYNTH-C-20261213",
-        partnerCode: "PARTNER-SYNTH-01",
-        endpointCode: "EP-SYNTH-01",
-        nativeAppVersion: "2.4.0-rc1",
-        supportedPlatforms: ["ios", "android"],
-        verifiedPlatforms: ["ios", "android"],
-        devices: [
-          {
-            deviceCode: "DEV-SYNTH-IOS-01",
-            platform: "ios",
-            osVersion: "18.1",
-            notificationPermission: "granted",
-            testResidentAccountCode: "RESIDENT-SYNTH-A",
-            partnerUserRef: "opaque-resident-synth-a",
-          },
-          {
-            deviceCode: "DEV-SYNTH-AND-01",
-            platform: "android",
-            osVersion: "15",
-            notificationPermission: "granted",
-            testResidentAccountCode: "RESIDENT-SYNTH-B",
-            partnerUserRef: "opaque-resident-synth-b",
-          },
-        ],
-      },
-      deviceDeliveries: [
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-001",
-          deliveryId: "deliv-synth-001",
-          receiptId: "partner-rcpt-synth-001",
-          orderId: "order-synth-001",
-          rideRef: "ride-ref-synth-001",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-IOS-01",
-          platform: "ios",
-          appState: "background",
-          deliveryStage: "device_received",
-          deviceObservationRef: "obs-ios-bg-001",
-          partnerAcceptedAtUtc: "2026-12-13T10:00:04.000Z",
-          deviceReceivedAtUtc: "2026-12-13T10:00:08.000Z",
-        },
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-003",
-          deliveryId: "deliv-synth-003",
-          receiptId: "partner-rcpt-synth-003",
-          orderId: "order-synth-003",
-          rideRef: "ride-ref-synth-003",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-IOS-01",
-          platform: "ios",
-          appState: "cold_start",
-          deliveryStage: "device_received",
-          deviceObservationRef: "obs-ios-cs-003",
-          partnerAcceptedAtUtc: "2026-12-13T10:08:04.000Z",
-          deviceReceivedAtUtc: "2026-12-13T10:08:09.000Z",
-        },
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-004",
-          deliveryId: "deliv-synth-004",
-          receiptId: "partner-rcpt-synth-004",
-          orderId: "order-synth-004",
-          rideRef: "ride-ref-synth-004",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-AND-01",
-          platform: "android",
-          appState: "background",
-          deliveryStage: "device_received",
-          deviceObservationRef: "obs-and-bg-004",
-          partnerAcceptedAtUtc: "2026-12-13T10:10:04.000Z",
-          deviceReceivedAtUtc: "2026-12-13T10:10:09.000Z",
-        },
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-002",
-          deliveryId: "deliv-synth-002",
-          receiptId: "partner-rcpt-synth-002",
-          orderId: "order-synth-002",
-          rideRef: "ride-ref-synth-002",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-AND-01",
-          platform: "android",
-          appState: "cold_start",
-          deliveryStage: "device_received",
-          deviceObservationRef: "obs-and-cs-002",
-          partnerAcceptedAtUtc: "2026-12-13T10:05:15.000Z",
-          deviceReceivedAtUtc: "2026-12-13T10:05:20.000Z",
-        },
-      ],
-      dedupeVerifications: [
-        {
-          notificationId: "outbox-synth-002",
-          deviceCode: "DEV-SYNTH-AND-01",
-          resendAttemptCount: 2,
-          renderedCountOnDevice: 1,
-        },
-      ],
-      clickHandoffs: [
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-001",
-          receiptId: "partner-rcpt-synth-001",
-          orderId: "order-synth-001",
-          rideRef: "ride-ref-synth-001",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-IOS-01",
-          partnerUserRef: "opaque-resident-synth-a",
-          appState: "background",
-          clickedAtUtc: "2026-12-13T10:00:15.000Z",
-          openedAtUtc: "2026-12-13T10:00:17.000Z",
-          resolveEndpoint:
-            "/api/partner/entries/entry-synth-alpha/notification-navigation/resolve",
-          resolveHttpStatus: 201,
-          handoffTtlSeconds: 120,
-          singleUse: true,
-          freshHttpOnlySessionIssued: true,
-          stalePayloadIgnored: true,
-          handoffArtifactRedacted: true,
-          latestOrderStatus: "assigned",
-          landedView: "trip",
-          replayRejected: {
-            getNavigationStatus: 403,
-            postSessionExchangeStatus: 409,
-          },
-        },
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-003",
-          receiptId: "partner-rcpt-synth-003",
-          orderId: "order-synth-003",
-          rideRef: "ride-ref-synth-003",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-IOS-01",
-          partnerUserRef: "opaque-resident-synth-a",
-          appState: "cold_start",
-          clickedAtUtc: "2026-12-13T10:08:15.000Z",
-          openedAtUtc: "2026-12-13T10:08:17.000Z",
-          resolveEndpoint:
-            "/api/partner/entries/entry-synth-alpha/notification-navigation/resolve",
-          resolveHttpStatus: 201,
-          handoffTtlSeconds: 120,
-          singleUse: true,
-          freshHttpOnlySessionIssued: true,
-          stalePayloadIgnored: true,
-          handoffArtifactRedacted: true,
-          latestOrderStatus: "cancelled",
-          landedView: "cancelled",
-          replayRejected: {
-            getNavigationStatus: 403,
-            postSessionExchangeStatus: 409,
-          },
-        },
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-004",
-          receiptId: "partner-rcpt-synth-004",
-          orderId: "order-synth-004",
-          rideRef: "ride-ref-synth-004",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-AND-01",
-          partnerUserRef: "opaque-resident-synth-b",
-          appState: "background",
-          clickedAtUtc: "2026-12-13T10:10:15.000Z",
-          openedAtUtc: "2026-12-13T10:10:17.000Z",
-          resolveEndpoint:
-            "/api/partner/entries/entry-synth-alpha/notification-navigation/resolve",
-          resolveHttpStatus: 201,
-          handoffTtlSeconds: 120,
-          singleUse: true,
-          freshHttpOnlySessionIssued: true,
-          stalePayloadIgnored: true,
-          handoffArtifactRedacted: true,
-          latestOrderStatus: "assigned",
-          landedView: "trip",
-          replayRejected: {
-            getNavigationStatus: 403,
-            postSessionExchangeStatus: 409,
-          },
-        },
-        {
-          candidateSha: CANDIDATE_SHA,
-          deployedSha: CANDIDATE_SHA,
-          notificationId: "outbox-synth-002",
-          receiptId: "partner-rcpt-synth-002",
-          orderId: "order-synth-002",
-          rideRef: "ride-ref-synth-002",
-          entrySlug: "entry-synth-alpha",
-          deviceCode: "DEV-SYNTH-AND-01",
-          partnerUserRef: "opaque-resident-synth-b",
-          appState: "cold_start",
-          clickedAtUtc: "2026-12-13T10:05:25.000Z",
-          openedAtUtc: "2026-12-13T10:05:28.000Z",
-          resolveEndpoint:
-            "/api/partner/entries/entry-synth-alpha/notification-navigation/resolve",
-          resolveHttpStatus: 201,
-          handoffTtlSeconds: 120,
-          singleUse: true,
-          freshHttpOnlySessionIssued: true,
-          stalePayloadIgnored: true,
-          handoffArtifactRedacted: true,
-          latestOrderStatus: "completed",
-          landedView: "receipt",
-          replayRejected: {
-            getNavigationStatus: 403,
-            postSessionExchangeStatus: 409,
-          },
-        },
-      ],
-      negativeSecurity: {
-        logoutRevoked: {
-          httpStatus: 403,
-          sessionCleared: true,
-          autoCreatedOrder: false,
-          orderEnumerated: false,
-        },
-        accountSwitch: {
-          httpStatus: 403,
-          existingSessionUnchanged: true,
-          autoCreatedOrder: false,
-          orderEnumerated: false,
-        },
-        wrongEntrySlug: {
-          httpStatus: 403,
-          existingSessionUnchanged: true,
-          autoCreatedOrder: false,
-          orderEnumerated: false,
-        },
-        replayConsumedArtifact: {
-          getNavigationStatus: 403,
-          postSessionExchangeStatus: 409,
-          autoCreatedOrder: false,
-        },
-        expiredArtifact: {
-          getNavigationStatus: 403,
-          postSessionExchangeStatus: 410,
-          autoCreatedOrder: false,
-        },
-        expiredWebViewSessionWithAuthenticatedPartner: {
-          resolveHttpStatus: 201,
-          freshHttpOnlySessionIssued: true,
-        },
-        unauthenticatedPartner: {
-          httpStatus: 403,
-          freshHttpOnlySessionIssued: false,
-          autoCreatedOrder: false,
-          orderEnumerated: false,
-        },
-      },
-    },
-  };
-}
 
 describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtures only)", () => {
   describe("1. Structural parsing & B/C correlation (synthetic mode only, proof=null)", () => {
@@ -1123,8 +233,8 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
     });
   });
 
-  describe("2. Finding 1: Endpoint test subscriptions, delivery events, binding events, fingerprint & §5.2 restriction", () => {
-    it("rejects missing passenger.notification.test.v1, stale fingerprint, wildcard, test events as deliveries, and trip_cancelled in PUT binding", () => {
+  describe("2. Finding 1: Endpoint test subscriptions, delivery events, binding events, and fingerprint", () => {
+    it("rejects missing passenger.notification.test.v1, stale fingerprint, wildcard, and test events as deliveries", () => {
       // Missing passenger.notification.test.v1
       const missingContractTestSub = createSyntheticBundle();
       const filteredEvents = ENDPOINT_EVENTS_SYNTH.filter(
@@ -1178,14 +288,27 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         ),
       ).toBe(true);
 
-      // §5.2 restriction: trip_cancelled rejected in PUT bindingEventTypes
+      // Test event cannot be recorded as an actual passenger delivery
+      const testEventDelivery = createSyntheticBundle();
+      testEventDelivery.layerB!.deliveries![0]!.eventType =
+        "passenger.notification.test.v1";
+      const rTestDeliv = evaluateSyntheticLayerBEvidence(testEventDelivery);
+      expect(rTestDeliv.state).toBe("rejected");
+      expect(
+        rTestDeliv.reasons.some((r) => r.code === "invalid_event_type"),
+      ).toBe(true);
+    });
+  });
+
+  describe("2a. trip_cancelled subscription and delivery align with the formal contract (PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME)", () => {
+    it("no longer falsely rejects an explicit trip_cancelled PUT binding subscription (reproduces the pre-fix binding_event_trip_cancelled_unsupported false rejection)", () => {
       const tripCancelledBinding = createSyntheticBundle();
       tripCancelledBinding.layerB!.bindingSnapshot!.bindingEventTypes.push(
         "trip_cancelled",
       );
       const eventsWithCancel = [
         ...ENDPOINT_EVENTS_SYNTH,
-        "passenger.trip_cancelled.v1",
+        PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.trip_cancelled,
       ];
       const fpCancel = computePartnerEndpointFingerprint({
         url: ENDPOINT_URL_SYNTH,
@@ -1199,26 +322,190 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         fpCancel;
       tripCancelledBinding.layerB!.bindingSnapshot!.currentEndpointFingerprint =
         fpCancel;
+      delete tripCancelledBinding.layerB!.bindingSnapshot!.activationTransition;
+      tripCancelledBinding.layerB!.bindingSnapshot!.contractTestBindingVersion =
+        tripCancelledBinding.layerB!.bindingSnapshot!.version;
       tripCancelledBinding.layerB!.deliveries!.forEach((d) => {
         d.deliveryContext.endpointFingerprint = fpCancel;
       });
       const rTripCancel = evaluateSyntheticLayerBEvidence(tripCancelledBinding);
-      expect(rTripCancel.state).toBe("rejected");
       expect(
         rTripCancel.reasons.some(
           (r) => r.code === "binding_event_trip_cancelled_unsupported",
         ),
-      ).toBe(true);
+      ).toBe(false);
+      expect(rTripCancel.state).toBe("synthetic_valid");
+    });
 
-      // Test event cannot be recorded as an actual passenger delivery
-      const testEventDelivery = createSyntheticBundle();
-      testEventDelivery.layerB!.deliveries![0]!.eventType =
-        "passenger.notification.test.v1";
-      const rTestDeliv = evaluateSyntheticLayerBEvidence(testEventDelivery);
-      expect(rTestDeliv.state).toBe("rejected");
+    it("accepts a full trip_cancelled subscription and delivery matching the formal contract's external name, fixed message, 7-day TTL, fingerprint, wire hash, ACK, and outbox", () => {
+      const bundle = createSyntheticBundleWithTripCancelled();
+      const cancelled = bundle.layerB!.deliveries!.find(
+        (d) => d.eventType === "trip_cancelled",
+      )!;
+
+      // Item-by-item check against the formal contract before evaluating.
+      expect(cancelled.wireEvent).toBe(
+        PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.trip_cancelled,
+      );
+      expect(cancelled.wirePayload.event).toBe(
+        PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.trip_cancelled,
+      );
+      expect(cancelled.wirePayload.data.message).toBe(
+        TRIP_CANCELLED_FIXED_MESSAGE,
+      );
+      const occurredMs = Date.parse(cancelled.timestamps.occurredAtUtc);
+      const expiresMs = Date.parse(cancelled.wirePayload.data.expires_at);
+      expect(expiresMs - occurredMs).toBe(
+        PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS.trip_cancelled * 1000,
+      );
+      expect(cancelled.deliveryContext.endpointFingerprint).toBe(
+        bundle.layerB!.bindingSnapshot!.validatedEndpointFingerprint,
+      );
+      expect(cancelled.deliveryContext.wirePayloadHash).toBe(
+        cancelled.wirePayloadHash,
+      );
+      expect(cancelled.ack.status).toBe("accepted");
+      expect(cancelled.ack.receipt_id).toBe(
+        cancelled.outbox.partnerNotification.receiptId,
+      );
+      expect(cancelled.outbox.partnerNotification.deliveryStage).toBe(
+        "partner_accepted",
+      );
+      expect(bundle.layerB!.bindingSnapshot!.bindingEventTypes).toContain(
+        "trip_cancelled",
+      );
+      expect(bundle.layerB!.bindingSnapshot!.endpointEvents).toContain(
+        PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.trip_cancelled,
+      );
+
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("synthetic_valid");
+      expect(result.reasons).toEqual([]);
+    });
+
+    it("rejects a trip_cancelled delivery whose event is not in binding.bindingEventTypes (unsubscribed)", () => {
+      const bundle = createSyntheticBundleWithTripCancelled();
+      bundle.layerB!.bindingSnapshot!.bindingEventTypes =
+        bundle.layerB!.bindingSnapshot!.bindingEventTypes.filter(
+          (e) => e !== "trip_cancelled",
+        );
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
       expect(
-        rTestDeliv.reasons.some((r) => r.code === "invalid_event_type"),
+        result.reasons.some((r) => r.code === "event_not_in_binding_allowlist"),
       ).toBe(true);
+    });
+
+    it("rejects a trip_cancelled delivery whose wireEvent does not match the contract's external name (external event mismatch)", () => {
+      const bundle = createSyntheticBundleWithTripCancelled();
+      const cancelled = bundle.layerB!.deliveries!.find(
+        (d) => d.eventType === "trip_cancelled",
+      )!;
+      cancelled.wireEvent = "passenger.eta_changed.v1";
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
+      expect(result.reasons.some((r) => r.code === "wire_event_mismatch")).toBe(
+        true,
+      );
+    });
+
+    it("rejects a trip_cancelled delivery when the endpoint fingerprint is stale (not recomputed after subscribing)", () => {
+      const bundle = createSyntheticBundleWithTripCancelled();
+      bundle.layerB!.bindingSnapshot!.endpointEvents =
+        ENDPOINT_EVENTS_SYNTH_WITH_CANCEL.filter(
+          (e) => e !== "tenant.webhook.test",
+        );
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
+      expect(
+        result.reasons.some((r) => r.code === "endpoint_fingerprint_mismatch"),
+      ).toBe(true);
+    });
+
+    it("rejects a trip_cancelled delivery whose expires_at exceeds the formal contract's 7-day default TTL", () => {
+      const occurredAtUtc = "2026-12-13T11:00:00.000Z";
+      const tooLateExpiresAtUtc = new Date(
+        Date.parse(occurredAtUtc) +
+          (PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS.trip_cancelled + 3600) *
+            1000,
+      ).toISOString();
+      const bundle = createSyntheticBundleWithTripCancelled({
+        timestamps: {
+          occurredAtUtc,
+          queuedAtUtc: "2026-12-13T11:00:01.000Z",
+          firstAttemptAtUtc: "2026-12-13T11:00:02.000Z",
+          partnerAcceptedAtUtc: "2026-12-13T11:00:04.000Z",
+        },
+        wirePayload: {
+          event: PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.trip_cancelled,
+          deliveryId: "deliv-synth-cancel-001",
+          occurredAt: occurredAtUtc,
+          tenantId: "tenant-synth-001",
+          data: {
+            schema_version: "1.0",
+            notification_id: "outbox-synth-cancel-001",
+            partner_entry_slug: "entry-synth-alpha",
+            recipient: { partner_user_ref: "opaque-resident-synth-a" },
+            ride_ref: "ride-ref-synth-cancel-001",
+            event_sequence: 2,
+            assignment_version: null,
+            expires_at: tooLateExpiresAtUtc,
+            message: TRIP_CANCELLED_FIXED_MESSAGE,
+            navigation: { type: "ride", ride_ref: "ride-ref-synth-cancel-001" },
+          },
+        },
+      });
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
+      expect(
+        result.reasons.some(
+          (r) => r.code === "notification_expiry_exceeds_event_ttl",
+        ),
+      ).toBe(true);
+    });
+
+    it("rejects a trip_cancelled delivery with an invalid ACK status", () => {
+      const bundle = createSyntheticBundleWithTripCancelled({
+        ack: {
+          notification_id: "outbox-synth-cancel-001",
+          delivery_id: "deliv-synth-cancel-001",
+          partner_entry_slug: "entry-synth-alpha",
+          status: "rejected",
+          receipt_id: "partner-rcpt-synth-cancel-001",
+        },
+      });
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
+      expect(result.reasons.some((r) => r.code === "ack_status_invalid")).toBe(
+        true,
+      );
+    });
+
+    it("rejects a trip_cancelled delivery missing persistent outbox readback", () => {
+      const bundle = createSyntheticBundleWithTripCancelled();
+      const cancelled = bundle.layerB!.deliveries!.find(
+        (d) => d.eventType === "trip_cancelled",
+      )!;
+      // @ts-expect-error — exercising a missing durable outbox readback
+      delete cancelled.outbox;
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
+      expect(
+        result.reasons.some((r) => r.code === "outbox_readback_mismatch"),
+      ).toBe(true);
+    });
+
+    it("rejects a test event masquerading as a trip_cancelled-subscribed delivery", () => {
+      const bundle = createSyntheticBundleWithTripCancelled();
+      const cancelled = bundle.layerB!.deliveries!.find(
+        (d) => d.eventType === "trip_cancelled",
+      )!;
+      cancelled.eventType = "passenger.notification.test.v1";
+      const result = evaluateSyntheticLayerBEvidence(bundle);
+      expect(result.state).toBe("rejected");
+      expect(result.reasons.some((r) => r.code === "invalid_event_type")).toBe(
+        true,
+      );
     });
   });
 

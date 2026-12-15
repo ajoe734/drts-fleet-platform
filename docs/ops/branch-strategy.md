@@ -41,7 +41,7 @@ You get a stable dev VM, a small list of meaningful tags, and a clear "which ver
                                                   ci-integ on push)
                                                        │
                                                        │ 03:00 UTC nightly-publish.yml
-                                                       │  ─ require ci-integ green on dev HEAD
+                                                       │  ─ take newest dev commit with green ci-integ
                                                        │  ─ require content delta vs last publish
                                                        │  ─ cut snapshot
                                                        ▼
@@ -109,7 +109,7 @@ The `prod/v<date>` tag is created when `hourly-promote.yml` successfully merges 
 | --------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `ci.yml` (3 named gates)                | PR to main / dev; push main                               | Commit trailers + Runtime mirror guard + scoped Smoke acceptance                                              |
 | `ci-integ.yml`                          | PR to dev; push dev; workflow_dispatch                    | scope-aware PR checks; full integration on dev push — prerequisite for `nightly-publish`                       |
-| `nightly-publish.yml`                   | cron `0 3 * * *`; workflow_dispatch                       | cut `publish/v<date>` + tag `release/v<date>` from dev HEAD                                                   |
+| `nightly-publish.yml`                   | cron `0 3 * * *`; workflow_dispatch                       | cut `publish/v<date>` + tag `release/v<date>` from the newest dev commit with green `ci-integ`                |
 | `deploy-dev.yml`                        | push to `publish/v*`; workflow_dispatch                   | deploy to dev GCP (this is what makes dev VM roll)                                                            |
 | `hourly-promote.yml` (promote job)      | cron `15 * * * *`; green dev deploy; workflow_dispatch    | open auto-PR `publish/v<date> → main`, auto-merge                                                             |
 | `hourly-promote.yml` (tag-on-merge job) | push to main                                              | tag `prod/v<date>` if main's tree matches a publish snapshot                                                  |
@@ -129,7 +129,7 @@ The `prod/v<date>` tag is created when `hourly-promote.yml` successfully merges 
 
 ### Gate 2: dev → publish snapshot (once a day, nightly cron)
 
-- `ci-integ` must be green on dev HEAD (skip publish otherwise)
+- the snapshot is the newest dev commit (first-parent from HEAD, newer than the latest publish) whose `ci-integ` concluded `success`; skip publish if there is none. ci-integ runs 80-110 minutes and each push cancels the previous run, so HEAD itself is rarely green when the nightly looks (changed 2026-12-15)
 - content delta vs latest publish required (skip if no real changes)
 
 ### Gate 3: publish → main (hourly cron)
@@ -423,8 +423,13 @@ The task state machine has one completion path:
 
 `backlog/todo -> in_progress -> review -> integrating -> acceptance -> done`
 
-The owner may push anchor commits while working. Once implementation verification
-is complete, the owner records the pushed `CANDIDATE_SHA` and
+The owner may push anchor commits while working. After a reviewer `reopen`, the
+PR is already ready and every push starts the full CI, so the owner keeps that
+round's anchors local and pushes once, when all findings are fixed and the
+related local tests pass. The exceptions are in
+`tools/development-orchestrator/skills/worker-anchor-commit.md`, step 6.
+
+Once implementation verification is complete, the owner records the pushed `CANDIDATE_SHA` and
 `CANDIDATE_BRANCH` with `ai-status.sh handoff`. The reviewer checks that exact
 SHA and records the same value as `REVIEWED_SHA`; reviewers never modify the
 candidate branch.

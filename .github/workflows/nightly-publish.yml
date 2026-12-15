@@ -1,9 +1,9 @@
 name: Nightly publish (cut snapshot)
 
 # T4-T7 of v4 branch strategy: once per night (03:00 UTC = 11:00 Taipei), cut
-# an immutable publish/v<date> branch from dev's current HEAD AND tag it
-# release/v<date>. Pushing the publish branch triggers Deploy — Dev separately
-# so the dev VM rolls over to this snapshot.
+# an immutable publish/v<date> branch from the newest dev commit whose ci-integ
+# passed AND tag it release/v<date>. Pushing the publish branch triggers
+# Deploy — Dev separately so the dev VM rolls over to this snapshot.
 #
 # Idempotent: if today's first publish already exists, increment the .N suffix
 # (v2026.05.18.0 -> v2026.05.18.1).
@@ -45,65 +45,75 @@ jobs:
           # when it is unset the old GITHUB_TOKEN path is used unchanged.
           token: ${{ secrets.PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Resolve source SHA
+      - name: Resolve source HEAD and latest publish
         id: src
         run: |
+          set -euo pipefail
           git fetch origin "$SOURCE" --quiet
-          sha=$(git rev-parse "origin/$SOURCE")
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Snapshotting $SOURCE @ $sha"
+          head=$(git rev-parse "origin/$SOURCE")
+          latest_publish=$(git ls-remote --heads origin "refs/heads/publish/v*" \
+            | awk '{print $2}' | sort -V | tail -1 | sed 's|refs/heads/||')
+          published_sha=""
+          if [ -n "$latest_publish" ]; then
+            git fetch origin "$latest_publish" --quiet
+            published_sha=$(git rev-parse "origin/$latest_publish")
+          fi
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "latest_publish=$latest_publish" >> "$GITHUB_OUTPUT"
+          echo "published_sha=$published_sha" >> "$GITHUB_OUTPUT"
+          echo "$SOURCE HEAD @ $head; latest publish ${latest_publish:-none} @ ${published_sha:-none}"
 
-      - name: Verify dev's latest ci-integ is green
+      - name: Select the newest commit with a green ci-integ
         id: green
         env:
-          SRC_SHA: ${{ steps.src.outputs.sha }}
+          HEAD_SHA: ${{ steps.src.outputs.head }}
+          PUBLISHED_SHA: ${{ steps.src.outputs.published_sha }}
+          LATEST_PUBLISH: ${{ steps.src.outputs.latest_publish }}
         run: |
           set -euo pipefail
 
-          # This gate used to read the check-run once and skip on anything that
-          # was not "success" -- including "missing", which means the check has
-          # not been created yet rather than that it failed.
+          # Until 2026-12-15 this gate snapshotted dev HEAD only and waited up
+          # to 20 minutes for HEAD's ci-integ. ci-integ on dev runs 80-110
+          # minutes and every push cancels the run before it (concurrency
+          # cancel-in-progress), so HEAD was almost never green when the
+          # nightly looked: on 2026-12-14 about 25 runs started and 3 passed.
+          # The nightly skipped 12-12 (HEAD failed), 12-13 (still pending) and
+          # 12-14 (missing; that commit passed 93 minutes later), and a Docker
+          # fix merged on 12-12 never reached shared dev.
           #
-          # On 2026-08-22 a PR merged at 03:36:59, this ran at 03:37:39, and
-          # ci-integ was not created until 03:46:01. Forty seconds of GitHub
-          # latency cancelled that day's publish and deploy. The check itself
-          # passed. The cron fires at 03:00 and merges land continuously, so
-          # this race is a matter of timing, not of anything being wrong.
-          #
-          # Not-yet-started and failed are now different answers: wait for the
-          # first, skip on the second.
-          deadline=$(( SECONDS + 20 * 60 ))
-          state="missing"
-          while :; do
-            state=$(gh api "repos/${{ github.repository }}/commits/${SRC_SHA}/check-runs" \
-              --jq '[.check_runs[] | select(.name=="ci-integ")] | (if length==0 then "missing" else (.[0].conclusion // "pending") end)')
-            case "${state}" in
-              # A check filtered out by path rules is not a broken dev, and
-              # blocking on it would stop publishing on documentation-only days.
-              success|skipped|neutral)
-                echo "ci-integ on dev HEAD = ${state}"
-                echo "skip=false" >> "$GITHUB_OUTPUT"
-                echo "reason=" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-              missing|pending|queued|in_progress)
-                if (( SECONDS >= deadline )); then
-                  echo "::warning::ci-integ on dev HEAD is still ${state} after 20 minutes. Skipping nightly publish."
-                  echo "skip=true" >> "$GITHUB_OUTPUT"
-                  echo "reason=ci-integ never concluded (last seen: ${state})" >> "$GITHUB_OUTPUT"
-                  exit 0
-                fi
-                echo "ci-integ on dev HEAD = ${state}; waiting."
-                sleep 30
-                ;;
-              *)
-                echo "::warning::ci-integ on dev HEAD is ${state} (need success). Skipping nightly publish."
-                echo "skip=true" >> "$GITHUB_OUTPUT"
-                echo "reason=ci-integ concluded ${state}" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-            esac
-          done
+          # Walk dev's first-parent history from HEAD and take the newest
+          # commit whose ci-integ concluded "success". A pending, cancelled,
+          # failed or missing commit is passed over, never published. The walk
+          # stops at the latest publish, because nothing older can be a new
+          # snapshot. The ci-integ aggregate job runs with `if: always()` on
+          # every dev push, so "success" is the only result that means the
+          # whole gate ran and passed.
+          max_commits=300
+          checked=0
+          while read -r sha; do
+            if [ -n "${PUBLISHED_SHA}" ] && [ "${sha}" = "${PUBLISHED_SHA}" ]; then
+              break
+            fi
+            checked=$((checked + 1))
+            state=$(gh api "repos/${{ github.repository }}/commits/${sha}/check-runs?check_name=ci-integ" \
+              --jq '.check_runs | (if length==0 then "missing" else (.[0].conclusion // "pending") end)') \
+              || state="api-error"
+            if [ "${state}" = "success" ]; then
+              behind=$((checked - 1))
+              echo "ci-integ green on ${sha} (${behind} commit(s) behind ${SOURCE} HEAD)"
+              echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+              echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              echo "reason=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "ci-integ on ${sha} = ${state}; trying the previous commit."
+          done < <(git rev-list --first-parent --max-count="${max_commits}" "${HEAD_SHA}")
+
+          since="${LATEST_PUBLISH:-the start of history}"
+          echo "::warning::No commit newer than ${since} has a green ci-integ (checked ${checked}). Skipping nightly publish."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          echo "reason=no commit newer than ${since} has a green ci-integ (checked ${checked})" >> "$GITHUB_OUTPUT"
 
       - name: Compute next version
         if: steps.green.outputs.skip != 'true'
@@ -135,8 +145,8 @@ jobs:
             exit 0
           fi
           git fetch origin "$latest_publish" --quiet
-          if git diff --quiet "origin/$latest_publish..${{ steps.src.outputs.sha }}"; then
-            echo "::notice::No content delta between $latest_publish and dev HEAD; skipping nightly publish."
+          if git diff --quiet "origin/$latest_publish..${{ steps.green.outputs.sha }}"; then
+            echo "::notice::No content delta between $latest_publish and ${{ steps.green.outputs.sha }}; skipping nightly publish."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "reason=no content delta since $latest_publish" >> "$GITHUB_OUTPUT"
           else
@@ -149,7 +159,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
           version="${{ steps.ver.outputs.version }}"
-          sha="${{ steps.src.outputs.sha }}"
+          sha="${{ steps.green.outputs.sha }}"
           branch="publish/$version"
           tag="release/$version"
           # Push branch
@@ -194,14 +204,16 @@ jobs:
           DELTA_SKIP: ${{ steps.delta.outputs.skip }}
           DELTA_REASON: ${{ steps.delta.outputs.reason }}
           VERSION: ${{ steps.ver.outputs.version }}
-          SRC_SHA: ${{ steps.src.outputs.sha }}
+          SRC_SHA: ${{ steps.green.outputs.sha }}
+          HEAD_SHA: ${{ steps.src.outputs.head }}
+          BEHIND: ${{ steps.green.outputs.behind }}
           PUBLISH_TOKEN_SET: ${{ secrets.PUBLISH_TOKEN != '' }}
         run: |
           set -euo pipefail
 
           if [ "${GREEN_SKIP:-}" = "true" ]; then
             published="no"
-            reason="${GREEN_REASON:-dev HEAD was not verified green}"
+            reason="${GREEN_REASON:-no commit with a green ci-integ was selected}"
           elif [ "${DELTA_SKIP:-}" = "true" ]; then
             published="no"
             reason="${DELTA_REASON:-no content delta}"
@@ -220,7 +232,7 @@ jobs:
             echo ""
             if [ "${published}" = "yes" ]; then
               echo "- Version: \`${VERSION}\`"
-              echo "- Source: \`${SOURCE}\` @ \`${SRC_SHA:0:12}\`"
+              echo "- Source: \`${SOURCE}\` @ \`${SRC_SHA:0:12}\` (${BEHIND:-0} commit(s) behind HEAD \`${HEAD_SHA:0:12}\`; newest with a green ci-integ)"
               echo "- Branch: \`publish/${VERSION}\` (immutable snapshot)"
               echo "- Tag:    \`release/${VERSION}\` (same SHA)"
               if [ "${PUBLISH_TOKEN_SET:-}" = "true" ]; then
