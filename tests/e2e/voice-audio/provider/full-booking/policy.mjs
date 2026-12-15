@@ -1,0 +1,135 @@
+import { PRICED_JOB_REGION, pricingSha256 } from "../preflight.mjs";
+import {
+  CONSERVATIVE_PRICING_SCHEDULE as rates,
+  MAX_DISPATCH_BUDGET_USD,
+} from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+
+export const profile = Object.freeze({
+  project: "drts-dev-devcc-20260825",
+  provider: "gemini_live",
+  model: "gemini-live-2.5-flash-native-audio",
+  region: "us-central1",
+  protocol: "v1beta1",
+  media_path: "ari_loopback",
+  pricingSha256,
+});
+export const cases = Object.freeze(["B01", "B01-reject"]);
+export const maxCallMs = 210_000;
+export const maxTurns = 10;
+
+// Burn a whole slot even on cancellation, lost logs, or a failed boot.
+// Actions run numbers are monotonically increasing for this one workflow.
+// No manual entry, reruns or retrying a Cloud Run task.
+export const reservationMicros = 750_000;
+export function reserve(number, attempt) {
+  const cumulative = Number(number) * cases.length * reservationMicros;
+  if (
+    !/^[1-9]\d*$/.test(String(number)) ||
+    String(attempt) !== "1" ||
+    profile.region !== PRICED_JOB_REGION ||
+    !Number.isSafeInteger(cumulative) ||
+    cumulative > 4_500_000 ||
+    cumulative >= MAX_DISPATCH_BUDGET_USD * 1e6
+  )
+    throw Error("budget_exhausted");
+  return cumulative;
+}
+
+// Vertex can report responseTokenCount or candidatesTokenCount. Count
+// repeated prompt context every time and price all modalities as audio.
+// Charge unattributed tokens at the more expensive output rate.
+export function usageSample(metadata) {
+  const { promptTokenCount: input, totalTokenCount: total } = metadata;
+  const output =
+    metadata.responseTokenCount ??
+    metadata.candidatesTokenCount ??
+    total - input;
+  if (
+    ![input, output, total].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+    total < 1 ||
+    input + output > total
+  )
+    throw Error("usage_invalid");
+  const micros = Math.ceil(
+    input * rates.gemini_live_audio_input_usd_per_million_tokens +
+      (total - input) * rates.gemini_live_audio_output_usd_per_million_tokens,
+  );
+  if (!Number.isSafeInteger(micros) || micros <= 0)
+    throw Error("pricing_invalid");
+  return { input, output, total, micros };
+}
+
+export const phrases = Object.freeze({
+  request: "你好，我現在要叫一台一般計程車，一個人搭。",
+  pickup: "上車地點是桃園市中壢區中山路一百號。",
+  dropoff: "我要去桃園市中壢區中央路二十號。",
+  route: "從中壢區中山路一百號上車，到中壢區中央路二十號下車。",
+  party: "只有我一位，沒有行李，普通計程車就好。",
+  timing: "現在出發，馬上叫車。",
+  contact: "我自己搭車，請用這通來電聯絡我。",
+  repeat: "請先完整覆誦這次叫車資料給我聽。",
+  confirm: "好，照這樣",
+  reject: "不要，先不用",
+});
+
+// Text stays in memory. Only the branch name belongs in the receipt.
+// A conversational question can never authorize the final decision.
+export function answerQuestion(text, previous) {
+  const q = text.replace(/\s+/gu, "");
+  const pickup = /上[車车]|出[發发]地|接您|接你|目前位置|中山路/.test(q);
+  const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路/.test(q);
+  if (pickup && dropoff) return previous.includes("route") ? "repeat" : "route";
+  if (pickup) return "pickup";
+  if (dropoff) return "dropoff";
+  if (/幾位|几位|人数|人數|行李|乘客|車型|车型/.test(q)) return "party";
+  if (/時間|时间|几点|幾點|現在|现在|預約|预约/.test(q)) return "timing";
+  if (/電話|电话|聯絡|联系|本人/.test(q)) return "contact";
+  if (/確認|确认|正確|正确|核對|核对|對嗎|对吗/.test(q)) return "repeat";
+  if (!previous.includes("route")) return "route";
+  return "repeat";
+}
+
+export function nextTurn({
+  scenario,
+  history,
+  session,
+  ready,
+  question,
+  armed,
+  drained,
+}) {
+  if (!cases.includes(scenario)) throw Error("invalid_case");
+  if (history.length >= maxTurns) throw Error("turn_limit");
+  if (
+    !session ||
+    session.control_owner !== "ai" ||
+    session.dialog_state === "closed" ||
+    !ready ||
+    !drained ||
+    history.some((t) => t === "confirm" || t === "reject")
+  )
+    return null;
+  if (!history.length)
+    return session.confirmation_state === "absent" ? "request" : null;
+  if (session.confirmation_state === "awaiting_answer") {
+    if (
+      !armed ||
+      !session.active_confirmation_id ||
+      armed.confirmation !== session.active_confirmation_id ||
+      armed.session !== session.voice_session_id ||
+      armed.sequence !== Number(session.armed_after_playback_seq) ||
+      armed.generation !== session.playback_generation ||
+      session.state !== "awaiting_answer" ||
+      session.effect !== "create_booking" ||
+      session.timing !== "on_demand" ||
+      !session.route_matches
+    )
+      return null;
+    return scenario === "B01" ? "confirm" : "reject";
+  }
+  if (session.confirmation_state !== "absent" || question == null) return null;
+  const next = answerQuestion(question, history);
+  if (history.filter((t) => t === next).length >= 3)
+    throw Error("needs_input_loop");
+  return next;
+}
