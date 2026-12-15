@@ -48,6 +48,11 @@ describe("W7 rebook SQL boundary (no database)", () => {
     expect(statement).toContain(
       "FROM voice.intent WHERE voice_session_id = $1 AND operation_ref = ANY($2::varchar[])",
     );
+    expect(statement).toContain("record->>'orderId' AS record_order_id");
+    expect(statement).toContain("record->>'status' AS record_status");
+    expect(statement).toContain(
+      "record#>>'{bookingActor,voiceSessionId}' AS record_voice_session_id FROM ops.phase1_owned_orders",
+    );
     expect(statement).toContain(
       "FROM ops.phase1_owned_orders WHERE call_id = $4 OR voice_intent_id = ANY($3::uuid[]) OR order_id = $5",
     );
@@ -146,11 +151,15 @@ function snapshot(
       });
     }
     if (orderId) {
+      const orderStatus = id === "first" ? "cancelled" : "created";
       rows.orders.push({
         order_id: orderId,
         call_id: "call",
         voice_intent_id: id,
-        status: id === "first" ? "cancelled" : "created",
+        status: orderStatus,
+        record_order_id: orderId,
+        record_status: orderStatus,
+        record_voice_session_id: session.voice_session_id,
         aggregate_version: id === "first" ? 2 : 1,
         service_product_code: null,
       });
@@ -260,6 +269,29 @@ describe("W7 cancellation and replacement identity", () => {
 });
 
 describe("W7 inconsistent evidence with unchanged row counts", () => {
+  it.each([
+    ["committed", 0, { record_status: "created" }],
+    ["committed", 0, { record_order_id: "new" }],
+    ["committed", 0, { record_voice_session_id: "foreign" }],
+    ["committed", 1, { record_status: "cancelled" }],
+    ["committed", 1, { record_order_id: "old" }],
+    ["committed", 1, { record_voice_session_id: "foreign" }],
+    ["rejected", 0, { record_status: "created" }],
+    ["failed", 0, { record_order_id: null }],
+    ["drafting", 0, { record_voice_session_id: null }],
+    ["committed", 0, { record_status: null }],
+    ["committed", 1, { record_status: null }],
+    ["committed", 1, { record_order_id: null }],
+    ["committed", 1, { record_voice_session_id: null }],
+  ] as const)(
+    "rejects a %s replacement when order record [%i] has %j",
+    (status, index, patch) => {
+      const rows = snapshot(status);
+      Object.assign(rows.orders[index]!, patch);
+      expectInsufficient(rows);
+    },
+  );
+
   it.each([
     ["committed", { status: "cancelled" }],
     ["committed", { error_code: "INVALID" }],
@@ -426,6 +458,7 @@ describe("W7 partial success and replay", () => {
         ...rows.orders[1]!,
         voice_intent_id,
         order_id: "another",
+        record_order_id: "another",
       });
       expectInsufficient(rows);
     },

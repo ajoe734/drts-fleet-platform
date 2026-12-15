@@ -46,6 +46,9 @@ export type RebookRows = {
     call_id: string | null;
     voice_intent_id: string | null;
     status: string;
+    record_order_id: string | null;
+    record_status: string | null;
+    record_voice_session_id: string | null;
     aggregate_version: number;
     service_product_code: string | null;
   }[];
@@ -88,7 +91,10 @@ const readbackSql = `
     FROM voice.intent
     WHERE voice_session_id = $1 AND operation_ref = ANY($2::varchar[])
   ), orders AS (
-    SELECT order_id, call_id, voice_intent_id, status, aggregate_version, service_product_code
+    SELECT order_id, call_id, voice_intent_id, status, aggregate_version, service_product_code,
+           record->>'orderId' AS record_order_id,
+           record->>'status' AS record_status,
+           record#>>'{bookingActor,voiceSessionId}' AS record_voice_session_id
     FROM ops.phase1_owned_orders
     WHERE call_id = $4 OR voice_intent_id = ANY($3::uuid[]) OR order_id = $5
   ), receipts AS (
@@ -194,6 +200,10 @@ function matchesCreation(
     receipt.error_code === null &&
     order?.order_id === orderId &&
     order.status === (cancelled ? "cancelled" : "created") &&
+    // findOrderById reads record. V0088 only reports status drift.
+    order.record_order_id === orderId &&
+    order.record_status === order.status &&
+    order.record_voice_session_id === intent.voice_session_id &&
     order.aggregate_version === (cancelled ? 2 : 1) &&
     link?.resource_type === "order" &&
     link.resource_ref === orderId &&
