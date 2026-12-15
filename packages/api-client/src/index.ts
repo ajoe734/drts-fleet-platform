@@ -4601,10 +4601,11 @@ export class ApiClient {
   async updateSubsidyDraft(
     version: number,
     command: UpdateSubsidyDraftCommand,
+    idempotencyKey: string,
   ) {
     return this.patch<SubsidyDraft>(
       `/api/platform-admin/subsidy-rules/${version}`,
-      { body: command },
+      { body: command, idempotencyKey },
     );
   }
 

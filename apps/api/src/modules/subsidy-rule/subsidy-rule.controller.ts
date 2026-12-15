@@ -112,13 +112,21 @@ export class SubsidyRuleController {
   async update(
     @Param("version") version: string,
     @Body() body: unknown,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Res({ passthrough: true }) response: PassthroughResponseLike,
+    @Headers("idempotency-key") idempotencyKey?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    const actor = requireAdmin(identity);
     const command = validated(updateSubsidyDraftSchema.safeParse(body));
-    return toApiSuccessEnvelope(
-      await this.rules.update(positiveId(version), command),
-      requestId,
+    const result = await this.rules.update(
+      positiveId(version),
+      command,
+      actor,
+      idempotencyKey,
     );
+    applyIdempotentResponseHeaders(response, result);
+    return toApiSuccessEnvelope(result.data, requestId);
   }
 
   @Delete(":version")

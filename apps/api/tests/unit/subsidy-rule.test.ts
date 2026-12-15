@@ -94,11 +94,17 @@ describe("platform subsidy rules", () => {
       code: "SUBSIDY_INVALID_COMMAND",
     });
     await expect(
-      api.update("1", { ...input, revision: 1 }),
+      api.update(
+        "1",
+        { ...input, revision: 1 },
+        identity,
+        response(),
+        "invalid",
+      ),
     ).rejects.toMatchObject({ code: "SUBSIDY_INVALID_COMMAND" });
   });
 
-  it("rejects missing or non-platform administrators before either POST can replay", async () => {
+  it("rejects missing or non-platform administrators before any command can replay", async () => {
     for (const actor of [
       null,
       { ...identity, actorId: " " },
@@ -107,6 +113,15 @@ describe("platform subsidy rules", () => {
     ]) {
       await expect(
         api.create(period, actor, response(), "attempt"),
+      ).rejects.toMatchObject({ code: "SUBSIDY_ADMIN_REQUIRED" });
+      await expect(
+        api.update(
+          "1",
+          { ...period, revision: 1 },
+          actor,
+          response(),
+          "attempt",
+        ),
       ).rejects.toMatchObject({ code: "SUBSIDY_ADMIN_REQUIRED" });
       await expect(
         api.publish(
@@ -146,7 +161,13 @@ describe("platform subsidy rules", () => {
       unavailable.create(period, identity, response(), "create"),
     ).rejects.toMatchObject(failure);
     await expect(
-      unavailable.update("1", { revision: 1, effectiveFrom: start }),
+      unavailable.update(
+        "1",
+        { revision: 1, effectiveFrom: start },
+        identity,
+        response(),
+        "edit",
+      ),
     ).rejects.toMatchObject(failure);
     await expect(unavailable.delete("1", "1")).rejects.toMatchObject(failure);
     await expect(
@@ -219,9 +240,27 @@ it.skipIf(!process.env.DATABASE_URL)(
         ).data;
         const version = String(original.version);
         expect(original).toMatchObject({ status: "draft", effectiveTo: null });
+        const edit = { ...period, revision: original.revision };
         const edited = (
-          await api.update(version, { ...period, revision: original.revision })
+          await api.update(version, edit, identity, response(), key)
         ).data;
+        const retryEdit = response();
+        const replayEdit = await controller().update(
+          version,
+          edit,
+          identity,
+          retryEdit,
+          key,
+        );
+        expect(replayEdit.data).toEqual(edited);
+        expect(retryEdit.status).toHaveBeenCalledWith(200);
+        expect(retryEdit.setHeader).toHaveBeenCalledWith(
+          "x-idempotent-replay",
+          "true",
+        );
+        await expect(
+          api.update(version, edit, identity, response(), "new-edit"),
+        ).rejects.toMatchObject(stale);
         expect(edited.effectiveFrom).toBe("2026-12-14T16:00:00.000Z");
         expect((await api.list()).data.items).toContainEqual(edited);
         expect((await api.versions()).data.items).not.toContainEqual(edited);
@@ -306,7 +345,13 @@ it.skipIf(!process.env.DATABASE_URL)(
           newValuesSummary: published,
         });
         await expect(
-          api.update(version, { ...period, revision: edited.revision }),
+          api.update(
+            version,
+            { ...period, revision: edited.revision },
+            identity,
+            response(),
+            "after-publish",
+          ),
         ).rejects.toMatchObject(stale);
         await expect(
           api.delete(version, String(edited.revision)),

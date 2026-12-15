@@ -91,26 +91,31 @@ export class SubsidyRuleRepository {
     return result.rows.map(readRule);
   }
 
-  private executePost<T extends SubsidyRuleRecord>(
+  private executeCommand<T extends SubsidyRuleRecord>(
     options: {
+      method: "POST" | "PATCH";
       actorId: string;
       requestPath: string;
       idempotencyKey: string | undefined;
-      payload: CreateSubsidyDraftCommand | PublishSubsidyRuleCommand;
+      payload:
+        | CreateSubsidyDraftCommand
+        | UpdateSubsidyDraftCommand
+        | PublishSubsidyRuleCommand;
     },
     write: () => Promise<T>,
   ) {
     const db = this.db;
-    const { actorId, requestPath } = options;
+    const { method, ...request } = options;
+    const { actorId, requestPath } = request;
     // V0079 stores the replay result in the same transaction as the rule and
     // its audit. A savepoint lets the service clean up after a rejected write.
     return db.withTransaction(() =>
       this.idempotency.execute<T>({
-        ...options,
-        scope: `subsidy-rule:${computePayloadHash({ actorId, requestPath })}`,
+        ...request,
+        scope: `subsidy-rule:${computePayloadHash({ actorId, method, requestPath })}`,
         execute: async () => ({
           data: await db.withTransaction(write),
-          statusCode: 201,
+          statusCode: method === "POST" ? 201 : 200,
         }),
       }),
     );
@@ -121,8 +126,14 @@ export class SubsidyRuleRepository {
     actorId: string,
     idempotencyKey: string | undefined,
   ) {
-    return this.executePost(
-      { actorId, requestPath: rulesPath, idempotencyKey, payload: command },
+    return this.executeCommand(
+      {
+        method: "POST",
+        actorId,
+        requestPath: rulesPath,
+        idempotencyKey,
+        payload: command,
+      },
       async () => {
         const result = await this.db.query<RuleRow>(
           `INSERT INTO billing.subsidy_rules (effective_from, effective_to)
@@ -134,20 +145,36 @@ export class SubsidyRuleRepository {
     );
   }
 
-  async update(version: number, command: UpdateSubsidyDraftCommand) {
-    const result = await this.db.query<RuleRow>(
-      `UPDATE billing.subsidy_rules
-       SET effective_from = $3, effective_to = $4, revision = revision + 1
-       WHERE version = $1 AND revision = $2 AND published_at IS NULL
-       RETURNING *`,
-      [
-        version,
-        command.revision,
-        command.effectiveFrom,
-        command.effectiveTo ?? null,
-      ],
+  async update(
+    version: number,
+    command: UpdateSubsidyDraftCommand,
+    actorId: string,
+    idempotencyKey: string | undefined,
+  ) {
+    return this.executeCommand(
+      {
+        method: "PATCH",
+        actorId,
+        requestPath: `${rulesPath}/${version}`,
+        idempotencyKey,
+        payload: command,
+      },
+      async () => {
+        const result = await this.db.query<RuleRow>(
+          `UPDATE billing.subsidy_rules
+           SET effective_from = $3, effective_to = $4, revision = revision + 1
+           WHERE version = $1 AND revision = $2 AND published_at IS NULL
+           RETURNING *`,
+          [
+            version,
+            command.revision,
+            command.effectiveFrom,
+            command.effectiveTo ?? null,
+          ],
+        );
+        return changedRule(result.rows[0]) as SubsidyDraft;
+      },
     );
-    return changedRule(result.rows[0]) as SubsidyDraft;
   }
 
   async delete(version: number, revision: number) {
@@ -167,8 +194,9 @@ export class SubsidyRuleRepository {
     requestId: string,
   ) {
     try {
-      return await this.executePost(
+      return await this.executeCommand(
         {
+          method: "POST",
           actorId,
           requestPath: `${rulesPath}/${version}/publish`,
           idempotencyKey,
@@ -177,9 +205,9 @@ export class SubsidyRuleRepository {
         async () => {
           const result = await this.db.query<RuleRow>(
             `UPDATE billing.subsidy_rules
-           SET published_at = clock_timestamp(), published_by = $3, publish_reason = $4, audit_id = $5
-           WHERE version = $1 AND revision = $2 AND published_at IS NULL
-           RETURNING *`,
+             SET published_at = clock_timestamp(), published_by = $3, publish_reason = $4, audit_id = $5
+             WHERE version = $1 AND revision = $2 AND published_at IS NULL
+             RETURNING *`,
             [version, command.revision, actorId, command.reason, randomUUID()],
           );
           const rule = changedRule(result.rows[0]) as PublishedSubsidyRule;

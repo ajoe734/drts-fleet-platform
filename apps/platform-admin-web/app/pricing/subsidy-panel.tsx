@@ -144,13 +144,16 @@ export function SubsidyPanel() {
           return;
         }
         const period = { effectiveFrom, effectiveTo };
-        result =
-          action.mode === "create"
-            ? await client.createSubsidyDraft(period, keyFor(period))
-            : await client.updateSubsidyDraft(action.draft.version, {
-                ...period,
-                revision: action.draft.revision,
-              });
+        if (action.mode === "create") {
+          result = await client.createSubsidyDraft(period, keyFor(period));
+        } else {
+          const command = { ...period, revision: action.draft.revision };
+          result = await client.updateSubsidyDraft(
+            action.draft.version,
+            command,
+            keyFor(command),
+          );
+        }
       }
       const others = rules.filter((row) => row.version !== result.version);
       setRules(action.mode === "delete" ? others : [result, ...others]);
