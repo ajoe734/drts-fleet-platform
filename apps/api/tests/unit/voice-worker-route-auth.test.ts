@@ -27,7 +27,9 @@ import { VoiceBookingController } from "../../src/modules/voice-booking/voice-bo
 const issueScope = "voice:capability:issue";
 const account = "worker@unit.invalid";
 const audience = "https://voice-api.unit.invalid";
-const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+});
 const kid = randomUUID();
 const sessionId = randomUUID();
 const confirmationId = randomUUID();
@@ -51,31 +53,42 @@ const worker: BootstrapRequestIdentity = {
 };
 
 function googleToken(overrides: jwt.JwtPayload = {}) {
-  return jwt.sign({
-    iss: "https://accounts.google.com",
-    sub: "worker-subject",
-    email: account,
-    email_verified: true,
-    aud: audience,
-    ...overrides,
-  }, privateKey, { algorithm: "RS256", keyid: kid, expiresIn: 300 });
+  return jwt.sign(
+    {
+      iss: "https://accounts.google.com",
+      sub: "worker-subject",
+      email: account,
+      email_verified: true,
+      aud: audience,
+      ...overrides,
+    },
+    privateKey,
+    { algorithm: "RS256", keyid: kid, expiresIn: 300 },
+  );
 }
 
 beforeAll(() => {
   vi.stubEnv("DRTS_ENV", "staging");
   vi.stubEnv("JWT_SECRET", randomUUID());
-  vi.stubEnv("WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS", JSON.stringify([{
-    principalId: worker.principalId,
-    serviceAccountEmail: account,
-    allowedTokenAudiences: [audience],
-    scopes: [issueScope],
-    routeScopes: ["GET callcenter/voice/*", "POST callcenter/voice/*"],
-  }]));
+  vi.stubEnv(
+    "WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS",
+    JSON.stringify([
+      {
+        principalId: worker.principalId,
+        serviceAccountEmail: account,
+        allowedTokenAudiences: [audience],
+        scopes: [issueScope],
+        routeScopes: ["GET callcenter/voice/*", "POST callcenter/voice/*"],
+      },
+    ]),
+  );
   // Only the remote key set is substituted. The adapter validates each signed
   // assertion against the registry and uses the real in-memory replay ledger.
   vi.stubGlobal("fetch", async (url: string) => {
     expect(url).toBe("https://www.googleapis.com/oauth2/v3/certs");
-    return Response.json({ keys: [{ kid, ...publicKey.export({ format: "jwk" }) }] });
+    return Response.json({
+      keys: [{ kid, ...publicKey.export({ format: "jwk" }) }],
+    });
   });
 });
 
@@ -88,47 +101,76 @@ function fixture() {
   const repo = new IdentityRepository();
   const adapter = new GoogleWorkloadIdentityAdapter(repo);
   const guard = new BootstrapAuthGuard(
-    new Reflector(), new JwtAuthService(repo), undefined, undefined,
-    undefined, undefined, undefined, adapter,
+    new Reflector(),
+    new JwtAuthService(repo),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    adapter,
   );
   return { guard, adapter };
 }
 
 const controller = VoiceBookingController;
 const prefix = Reflect.getMetadata(PATH_METADATA, controller);
-const routes = Object.getOwnPropertyNames(controller.prototype).flatMap((name) => {
-  const handler = controller.prototype[name as keyof VoiceBookingController];
-  const method = RequestMethod[Reflect.getMetadata(METHOD_METADATA, handler)];
-  if (!method) return [];
-  const paths: string | string[] = Reflect.getMetadata(PATH_METADATA, handler);
-  const realms: string[] = Reflect.getMetadata(AUTH_ALLOWED_REALMS_KEY, handler) ?? [];
-  const open = Reflect.getMetadata(AUTH_OPEN_ROUTE_KEY, handler) === true;
-  return [paths].flat().map((path) => ({
-    name, handler, method, realms, open, path,
-    originalUrl: "/api/" + prefix + "/" + path
-      .replace(":sessionId", sessionId)
-      .replace(":confirmationId", confirmationId)
-      .replace(":handoffId", randomUUID())
-      .replace(":workId", randomUUID()),
-  }));
-});
+const routes = Object.getOwnPropertyNames(controller.prototype).flatMap(
+  (name) => {
+    const handler = controller.prototype[name as keyof VoiceBookingController];
+    const method = RequestMethod[Reflect.getMetadata(METHOD_METADATA, handler)];
+    if (!method) return [];
+    const paths: string | string[] = Reflect.getMetadata(
+      PATH_METADATA,
+      handler,
+    );
+    const realms: string[] =
+      Reflect.getMetadata(AUTH_ALLOWED_REALMS_KEY, handler) ?? [];
+    const open = Reflect.getMetadata(AUTH_OPEN_ROUTE_KEY, handler) === true;
+    return [paths].flat().map((path) => ({
+      name,
+      handler,
+      method,
+      realms,
+      open,
+      path,
+      originalUrl:
+        "/api/" +
+        prefix +
+        "/" +
+        path
+          .replace(":sessionId", sessionId)
+          .replace(":confirmationId", confirmationId)
+          .replace(":handoffId", randomUUID())
+          .replace(":workId", randomUUID()),
+    }));
+  },
+);
 type Route = (typeof routes)[number];
-const workloads = routes.filter(({ realms }) => realms.length === 1 && realms[0] === "system");
+const workloads = routes.filter(
+  ({ realms }) => realms.length === 1 && realms[0] === "system",
+);
 const dedicated = routes.filter(({ open }) => open);
 const capabilities = new VoiceCapabilityService();
 
 function capabilityToken() {
   return capabilities.issue(worker, {
-    ...binding, scopes: ["session_execute", "order_read_bound"],
+    ...binding,
+    scopes: ["session_execute", "order_read_bound"],
   }).token;
 }
 
 function requestFor(route: Route, token: string) {
   const request: AuthenticatedRequestLike = {
-    method: route.method, originalUrl: route.originalUrl,
+    method: route.method,
+    originalUrl: route.originalUrl,
     headers: { authorization: "Bearer " + token },
   };
-  const context = new ExecutionContextHost([request], controller, route.handler);
+  const context = new ExecutionContextHost(
+    [request],
+    controller,
+    route.handler,
+  );
   return { request, context };
 }
 
@@ -136,8 +178,12 @@ describe("voice worker route authentication", () => {
   it("keeps the workload policy as narrow as the controller contract", () => {
     expect(workloads).toHaveLength(27);
     for (const route of workloads) {
-      expect(resolveRouteAuthPolicy(route.method, route.originalUrl), route.path).toMatchObject({
-        allowedRealms: ["system"], requiredScopes: [issueScope],
+      expect(
+        resolveRouteAuthPolicy(route.method, route.originalUrl),
+        route.path,
+      ).toMatchObject({
+        allowedRealms: ["system"],
+        requiredScopes: [issueScope],
       });
     }
   });
@@ -155,9 +201,16 @@ describe("voice worker route authentication", () => {
   it("retains the adapter's default one-time consumption", async () => {
     const { adapter } = fixture();
     const headers = { [GOOGLE_WORKLOAD_IDENTITY_HEADER]: googleToken() };
-    const context = { requestPath: "/api/callcenter/voice/pbx/admissions", requestMethod: "POST" };
-    await expect(adapter.verifyServicePrincipal(headers, context)).resolves.toMatchObject({scopes: [issueScope]});
-    await expect(adapter.verifyServicePrincipal(headers, context)).rejects.toMatchObject({ code: "WORKLOAD_ASSERTION_REPLAYED" });
+    const context = {
+      requestPath: "/api/callcenter/voice/pbx/admissions",
+      requestMethod: "POST",
+    };
+    await expect(
+      adapter.verifyServicePrincipal(headers, context),
+    ).resolves.toMatchObject({ scopes: [issueScope] });
+    await expect(
+      adapter.verifyServicePrincipal(headers, context),
+    ).rejects.toMatchObject({ code: "WORKLOAD_ASSERTION_REPLAYED" });
   });
 
   it("leaves the bearer to the voice verifier without granting IAM identity", async () => {

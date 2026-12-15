@@ -26,7 +26,10 @@ import type {
   RequestIdentity,
 } from "./auth.types";
 import { extractBootstrapRequestIdentity } from "./auth.extractor";
-import { resolveRouteAuthPolicy } from "./auth.policy";
+import {
+  resolveRouteAuthPolicy,
+  VOICE_WORKLOAD_ROUTE_KEY,
+} from "./auth.policy";
 import { JwtAuthService } from "./jwt-auth.service";
 import { PassengerAccountService } from "../../modules/passenger-app/account/passenger-account.service";
 import {
@@ -183,6 +186,12 @@ const REPLAY_TOLERANT_SYSTEM_ROUTE_KEYS = new Set([
   "internal:scheduled-tasks:approval-timeout-reminders:run",
   "internal:scheduled-tasks:billing-monthly:run",
   "internal:scheduled-tasks:regulatory-expiry:run",
+  // GoogleMetadataIdentityTokenSource caches one ID token across admission,
+  // session reads and PBX commands. It authenticates the worker, not a single
+  // command. Only the enumerated workload routes skip assertion consumption.
+  // Each request still verifies the token, registry, route and IAM scope;
+  // per-call proofs and command idempotency remain with the handlers.
+  VOICE_WORKLOAD_ROUTE_KEY,
 ]);
 
 interface ResolvedBootstrapAuthPolicy {
