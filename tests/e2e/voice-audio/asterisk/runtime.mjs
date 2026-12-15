@@ -33,6 +33,13 @@ export const RUNTIME_STATUSES = Object.freeze([
 
 const DEFAULT_POLL_INTERVAL_MS = 50;
 const DEFAULT_STOP_GRACE_MS = 3000;
+// Headroom added on top of a caller-supplied deadline for the one real,
+// driver-independent backstop timer this module ever starts (see
+// `boundedWait` and `terminate`). It exists only to let the driver's own
+// (possibly virtual/fake) clock win the ordinary race first; the backstop is
+// the last-resort bound for a driver that cannot be trusted to resolve at
+// all, so it always fires slightly after the nominal deadline, never before.
+const BACKSTOP_HEADROOM_MS = 50;
 
 function fn(value, path) {
   check(typeof value === "function", path, "expected_function");
@@ -66,6 +73,36 @@ const requestShape = shape(
   { stopTimeoutMs: positive },
 );
 
+// The trusted boundary for whatever `driver.spawn()` hands back. This module
+// cannot prove a handle corresponds to a genuinely new OS process it never
+// controlled before (that is the authorized, already-isolated driver's own
+// job, same as the `isolated_hosted` claim itself) — but it can and does
+// require a stable identity (`pid`) it can dedupe on, instead of trusting
+// the returned handle's own JS object identity. A driver that hands back a
+// *different* JS wrapper object aliasing a `pid` this module has already
+// claimed — under this namespace or any other this module instance has ever
+// registered — is rejected exactly like a literal repeated handle; neither
+// ever reaches a listener or a signal. See the F1 fix in runtime.md.
+//
+// `shape()` is not reused here: it requires a plain data object, but a real
+// `child_process.ChildProcess` (and this module's own `once`/`removeListener`
+// /`kill` contract) is necessarily a class instance with methods on its
+// prototype, not an own-properties-only record.
+function claimedProcessIdentity(child) {
+  if (
+    child === null ||
+    typeof child !== "object" ||
+    typeof child.once !== "function" ||
+    typeof child.removeListener !== "function" ||
+    typeof child.kill !== "function" ||
+    !Number.isSafeInteger(child.pid) ||
+    child.pid <= 0
+  ) {
+    return undefined;
+  }
+  return child.pid;
+}
+
 // One namespace hash is a single-use identity for exactly one controlled
 // process, for the lifetime of this module instance (i.e. this test/worker
 // process). It is never recycled across rounds and never read back by
@@ -74,14 +111,16 @@ const requestShape = shape(
 const registry = new Map();
 
 // Every process handle this module has ever taken ownership of from
-// `driver.spawn()`, across every namespace this module instance has ever
-// registered. A driver that hands back a handle already in this set (an
-// existing, foreign-round or otherwise reused process) is rejected on sight,
-// before any listener is attached and before any signal is ever sent to it —
-// this is what stops one round from ever terminating a process that belongs
-// to a different round just because a buggy or malicious driver returned the
-// same handle twice (see runtime.md's "handle authorization" invariant).
+// `driver.spawn()` (by JS object identity), across every namespace this
+// module instance has ever registered.
 const claimedProcesses = new Set();
+
+// Every process *identity* (`pid`) this module has ever taken ownership of,
+// independent of which JS wrapper object reported it. This is what actually
+// closes the F1 gap `claimedProcesses` alone cannot: two distinct `spawn()`
+// return values that report the same `pid` are the same underlying process
+// no matter how many different wrapper objects a driver hands out for it.
+const claimedProcessIds = new Set();
 
 function defaultNow() {
   return Date.now();
@@ -93,24 +132,60 @@ function defaultSleep(ms) {
   });
 }
 
-// Records this entry's process exit/error exactly once, for the entry's
-// entire lifetime (not just while a particular wait is in flight). Every
-// later consumer — a concurrent boundedWait, a stop arriving after natural
-// exit, a cancel racing a late failure — reads the same single observation
-// instead of each wiring up its own transient listener that can miss an
-// event emitted outside its own narrow attachment window.
+// A single real, cancelable timer — never the injected `driver.sleep` — used
+// only by `terminate()`'s own grace/kill waits (see the F2 fix). Safety
+// -critical cleanup must never depend on a driver-supplied clock that could
+// itself be broken or hung; calling `.cancel()` once the race that started it
+// has already settled some other way is what keeps a confirmed-early exit
+// from leaving a dangling `Timeout` resource behind.
+function delay(ms) {
+  let timer;
+  const promise = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  promise.cancel = () => clearTimeout(timer);
+  return promise;
+}
+
+function flushWaiters(waiters, info) {
+  const pending = waiters.splice(0, waiters.length);
+  for (const resolve of pending) resolve(info);
+}
+
+// Records this entry's process termination signal exactly once, for the
+// entry's entire lifetime (not just while a particular wait is in flight).
+// Two independent signals are tracked, never conflated:
+//  - `exitInfo` is set **only** by a real "exit" event. This is the sole
+//    proof `terminate()` ever accepts that the process has actually
+//    terminated — see the F2 fix: an "error" event (e.g. a failed `kill()`
+//    call) is never treated as confirmation that the process is gone.
+//  - `terminalInfo` is set by either "exit" or "error", and is what ends the
+//    pre-start readiness wait early (an error while waiting to become ready
+//    is still a failed attempt, matching this module's original behavior).
+// Every later consumer — a concurrent boundedWait, a stop arriving after
+// natural exit, a cancel racing a late failure — reads the same single
+// observation instead of each wiring up its own transient listener that can
+// miss an event emitted outside its own narrow attachment window.
 function attachExitTracking(entry, child) {
   const onExit = (code, signal) => {
-    if (entry.exitInfo) return;
-    entry.exitInfo = { code: code ?? null, signal: signal ?? null };
-    flushExitWaiters(entry);
+    const info = { code: code ?? null, signal: signal ?? null };
+    if (!entry.exitInfo) {
+      entry.exitInfo = info;
+      flushWaiters(entry.exitWaiters, info);
+    }
+    if (!entry.terminalInfo) {
+      entry.terminalInfo = info;
+      flushWaiters(entry.terminalWaiters, info);
+    }
   };
   const onError = (error) => {
-    if (entry.exitInfo) return;
-    entry.exitInfo = {
-      error: error instanceof Error ? error.message : String(error),
-    };
-    flushExitWaiters(entry);
+    if (!entry.terminalInfo) {
+      const info = {
+        error: error instanceof Error ? error.message : String(error),
+      };
+      entry.terminalInfo = info;
+      flushWaiters(entry.terminalWaiters, info);
+    }
   };
   child.once("exit", onExit);
   child.once("error", onError);
@@ -120,16 +195,11 @@ function attachExitTracking(entry, child) {
   };
 }
 
-function flushExitWaiters(entry) {
-  const waiters = entry.exitWaiters;
-  entry.exitWaiters = [];
-  for (const resolve of waiters) resolve(entry.exitInfo);
-}
-
-// Resolves once this entry's process has been observed to exit/error, or
+// Resolves once this entry's process has been observed to truly exit, or
 // immediately if that was already observed. Never attaches a new listener to
 // the process itself — it only ever reads `entry.exitInfo`, which
-// `attachExitTracking` is the sole writer of.
+// `attachExitTracking` is the sole writer of. This is the only signal
+// `terminate()` ever accepts as confirmed termination.
 function waitForExit(entry) {
   if (entry.exitInfo) return Promise.resolve(entry.exitInfo);
   return new Promise((resolve) => {
@@ -137,47 +207,60 @@ function waitForExit(entry) {
   });
 }
 
+// Resolves once this entry's process has exited *or* errored, or
+// immediately if either was already observed. Used only by the pre-start
+// readiness wait, where either outcome ends the attempt as a failure.
+function waitForTerminal(entry) {
+  if (entry.terminalInfo) return Promise.resolve(entry.terminalInfo);
+  return new Promise((resolve) => {
+    entry.terminalWaiters.push(resolve);
+  });
+}
+
 // Polls `probe()` until it reports a defined value, the process is observed
-// to exit, a cancellation lands, or `deadlineAtMs` passes — whichever first.
-// Every per-iteration wait races the probe call itself (never a bare
-// unguarded `await probe()`) against the same permanent exit observation and
-// a promise-based cancel signal, so a probe that never resolves can still be
-// interrupted by a real process exit or a cancellation instead of hanging
-// this round's start forever. Uses the driver's own injected clock
-// throughout, so its timing matches the rest of this round exactly.
+// to exit/error, a cancellation lands, or `deadlineAtMs` passes — whichever
+// first. Every per-iteration wait — the probe call itself, and (see the F3
+// fix) the poll-cadence sleep between probes — races the same permanent
+// exit/error observation and a promise-based cancel signal, so neither a
+// probe that never resolves nor a sleep that outlasts a cancellation can
+// hang this round's start, or its cancellation, past that cancellation
+// actually having landed. Uses the driver's own injected clock throughout,
+// so its timing matches the rest of this round exactly.
 async function pollForObserved(entry, deadlineAtMs, pollIntervalMs, probe) {
   const { now, sleep } = entry;
-  const exited = waitForExit(entry).then((exitInfo) => ({
-    kind: "exit",
-    exitInfo,
+  const terminal = waitForTerminal(entry).then((terminalInfo) => ({
+    kind: "terminal",
+    terminalInfo,
   }));
   const cancelled = entry.cancelSignal.then(() => ({ kind: "cancelled" }));
 
   for (;;) {
     if (entry.cancelRequested) return { outcome: "cancelled" };
-    if (entry.exitInfo) return { outcome: "exited", exitInfo: entry.exitInfo };
+    if (entry.terminalInfo) {
+      return { outcome: "exited", exitInfo: entry.terminalInfo };
+    }
     if (now() >= deadlineAtMs) return { outcome: "timedOut" };
 
     const probed = probe()
       .then((value) => ({ kind: "probe", value }))
       .catch((error) => ({ kind: "probeError", error }));
-    const result = await Promise.race([probed, exited, cancelled]);
+    const result = await Promise.race([probed, terminal, cancelled]);
 
-    // Re-check after the race settles: a cancellation or a real exit may
-    // have landed in the same tick as a probe value that was already in
+    // Re-check after the race settles: a cancellation or a real exit/error
+    // may have landed in the same tick as a probe value that was already in
     // flight, and neither may ever be reported back as success.
     if (entry.cancelRequested || result.kind === "cancelled") {
       return { outcome: "cancelled" };
     }
-    if (result.kind === "exit") {
-      return { outcome: "exited", exitInfo: result.exitInfo };
+    if (result.kind === "terminal") {
+      return { outcome: "exited", exitInfo: result.terminalInfo };
     }
     if (result.kind === "probeError") {
       return { outcome: "probeError", error: result.error };
     }
     if (result.value !== undefined) {
-      if (entry.exitInfo) {
-        return { outcome: "exited", exitInfo: entry.exitInfo };
+      if (entry.terminalInfo) {
+        return { outcome: "exited", exitInfo: entry.terminalInfo };
       }
       // A probe that only resolves after the deadline has already passed —
       // however legitimate the value it carries — is a timeout, not a late
@@ -187,21 +270,40 @@ async function pollForObserved(entry, deadlineAtMs, pollIntervalMs, probe) {
       return { outcome: "observed", observed: result.value };
     }
     if (now() >= deadlineAtMs) return { outcome: "timedOut" };
-    await sleep(Math.min(pollIntervalMs, Math.max(deadlineAtMs - now(), 1)));
+
+    // The poll-cadence sleep itself must be interruptible: a bare
+    // `await sleep(...)` here would let a cancellation, or an exit/error
+    // observed while this sleep is in flight, sit unnoticed for up to one
+    // whole poll interval before this loop's next top-of-loop check ever
+    // ran. Racing it the same way as the probe call is what bounds a
+    // cancellation's own latency to this interruption, not to
+    // `pollIntervalMs` — see the F3 fix.
+    const remainingMs = Math.max(deadlineAtMs - now(), 1);
+    const slept = sleep(Math.min(pollIntervalMs, remainingMs)).then(() => ({
+      kind: "slept",
+    }));
+    const afterSleep = await Promise.race([slept, terminal, cancelled]);
+    if (entry.cancelRequested || afterSleep.kind === "cancelled") {
+      return { outcome: "cancelled" };
+    }
+    if (afterSleep.kind === "terminal") {
+      return { outcome: "exited", exitInfo: afterSleep.terminalInfo };
+    }
   }
 }
 
 // A single bounded wait: poll `probe()` until it returns a defined value,
-// the process exits, a cancellation lands, or `timeoutMs` elapses. Mirrors
-// readiness.mjs's bounded-wait invariant (timeoutMs, waitedMs <= timeoutMs,
-// timedOut) instead of redefining it. `pollForObserved`'s own deadline check
-// (driven by the driver's injected clock) is what bounds every ordinary
-// case, including a probe that keeps responding but never with a defined
-// value. The real (non-injected) timer raced alongside it here is a
-// last-resort backstop for the one case that check can never reach: a
-// `probe()` call whose returned promise never settles at all, not even to
-// `undefined` — nothing short of a genuine, driver-independent timer can
-// interrupt an `await` on a promise that never resolves.
+// the process exits/errors, a cancellation lands, or `timeoutMs` elapses.
+// Mirrors readiness.mjs's bounded-wait invariant (timeoutMs, waitedMs <=
+// timeoutMs, timedOut) instead of redefining it. `pollForObserved`'s own
+// deadline check (driven by the driver's injected clock) is what bounds
+// every ordinary case, including a probe that keeps responding but never
+// with a defined value. The real (non-injected) timer raced alongside it
+// here is a last-resort backstop for the cases that check can never reach on
+// its own: a `probe()` call (or, see the F4 fix, the driver's own `now()`/
+// `sleep()`) whose returned promise never settles at all, or that throws/
+// rejects outside the probe-error path — nothing short of a genuine,
+// driver-independent timer can bound a wait on a promise that never settles.
 async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   const { now } = entry;
   const startedAtMs = now();
@@ -210,7 +312,7 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   const backstop = new Promise((resolve) => {
     backstopTimer = setTimeout(
       () => resolve({ outcome: "timedOut" }),
-      timeoutMs + 50,
+      timeoutMs + BACKSTOP_HEADROOM_MS,
     );
   });
   try {
@@ -228,13 +330,28 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   }
 }
 
+function safeKill(child, signal) {
+  try {
+    child.kill(signal);
+  } catch {
+    // Treat as already gone; the exit observation (or the escalation below)
+    // is what actually settles this, not the kill() call's own outcome.
+  }
+}
+
 // Terminates one already-spawned process exactly once: SIGTERM, a bounded
 // grace wait, SIGKILL if it has not exited by then, and a second bounded
-// wait up to this round's overall stop deadline. Never sends a second signal
-// once `entry.exitInfo` is already recorded — including when it was recorded
-// before `terminate` was ever called — and never waits past that deadline:
-// an exit that genuinely never arrives resolves as `confirmed: false` rather
-// than hanging the caller forever.
+// wait up to this round's overall stop deadline. Only a real "exit" event
+// ever counts as confirmed termination (see the F2 fix: a mere "error" event
+// — e.g. a `kill()` call that itself failed — is never accepted as proof the
+// process is gone, and never causes a second signal to be skipped on that
+// basis alone). Never sends a second signal once `entry.exitInfo` is already
+// recorded — including when it was recorded before `terminate` was ever
+// called. Every wait here is a real, driver-independent timer (`delay`),
+// never the injected `driver.sleep`, bounded in total by one shared
+// `backstop` covering the whole function at `stopTimeoutMs` — so a hung or
+// broken driver clock can never make this round's own cleanup hang, and an
+// exit confirmed early never leaves a dangling timer resource behind.
 async function terminate(entry) {
   if (entry.exitInfo) return { confirmed: true, exitInfo: entry.exitInfo };
   const child = entry.process;
@@ -242,52 +359,77 @@ async function terminate(entry) {
   const stopTimeoutMs = entry.stopTimeoutMs;
   const graceMs = Math.min(entry.stopGraceMs, stopTimeoutMs);
 
+  let backstopTimer;
+  const backstop = new Promise((resolve) => {
+    backstopTimer = setTimeout(
+      () => resolve({ settled: false }),
+      stopTimeoutMs + BACKSTOP_HEADROOM_MS,
+    );
+  });
+
   try {
-    child.kill("SIGTERM");
-  } catch {
-    // Treat as already gone; the exit observation (or the escalation below)
-    // is what actually settles this, not the kill() call's own outcome.
-  }
+    safeKill(child, "SIGTERM");
 
-  const afterTerm = await Promise.race([
-    exited.then((exitInfo) => ({ settled: true, exitInfo })),
-    entry.sleep(graceMs).then(() => ({ settled: false })),
-  ]);
-  if (afterTerm.settled)
-    return { confirmed: true, exitInfo: afterTerm.exitInfo };
-
-  if (!entry.exitInfo) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // Already gone; the exit observation below is authoritative.
+    const graceDelay = delay(graceMs);
+    const afterTerm = await Promise.race([
+      exited.then((exitInfo) => ({ settled: true, exitInfo })),
+      graceDelay.then(() => ({ settled: false })),
+      backstop,
+    ]);
+    graceDelay.cancel();
+    if (afterTerm.settled) {
+      return { confirmed: true, exitInfo: afterTerm.exitInfo };
     }
-  }
 
-  const remainingMs = Math.max(stopTimeoutMs - graceMs, 0);
-  const afterKill = await Promise.race([
-    exited.then((exitInfo) => ({ settled: true, exitInfo })),
-    entry.sleep(remainingMs).then(() => ({ settled: false })),
-  ]);
-  return afterKill.settled
-    ? { confirmed: true, exitInfo: afterKill.exitInfo }
-    : { confirmed: false };
+    if (!entry.exitInfo) safeKill(child, "SIGKILL");
+
+    const remainingMs = Math.max(stopTimeoutMs - graceMs, 0);
+    const killDelay = delay(remainingMs);
+    const afterKill = await Promise.race([
+      exited.then((exitInfo) => ({ settled: true, exitInfo })),
+      killDelay.then(() => ({ settled: false })),
+      backstop,
+    ]);
+    killDelay.cancel();
+    return afterKill.settled
+      ? { confirmed: true, exitInfo: afterKill.exitInfo }
+      : { confirmed: false };
+  } finally {
+    clearTimeout(backstopTimer);
+  }
 }
 
-// Releases the one process resource this entry owns. Memoized on
-// `entry.releasePromise`, set synchronously before any `await` inside this
-// function's own call frame, so a duplicate `stopRuntime`, a `cancelRuntime`
-// racing a late failure, and a cancellation landing immediately after a
-// passing pre-start probe all converge on exactly one termination attempt
-// and share its one outcome, instead of each independently signalling (or
-// waiting on) the process.
+// Releases the one process resource this entry owns. The result promise
+// (and its resolver) is registered on `entry.releasePromise` synchronously,
+// *before* any code here calls anything that could reenter this module (in
+// particular before ever awaiting `entry.spawnOutcome`, and transitively
+// before `terminate()`'s own `safeKill`) — see the F5 fix. Without this
+// ordering, a driver that synchronously calls back into `cancelRuntime`/
+// `stopRuntime` for the same namespace from inside `spawn()` or `kill()`
+// could run this function's own body twice before either invocation had
+// published its memo, double-signalling the process and leaving two
+// disagreeing result objects. Awaiting `entry.spawnOutcome` (resolved by
+// `startRuntime` once it has either taken ownership of a process or
+// determined it never will) rather than reading `entry.process` directly is
+// what closes the companion half of that same race: a release requested
+// while `startRuntime` is still inside `driver.spawn()` now waits for that
+// call to actually finish instead of concluding "nothing to release" from a
+// process field that simply hasn't been assigned yet.
 function release(entry) {
   if (entry.releasePromise) return entry.releasePromise;
-  entry.releasePromise = (async () => {
-    if (!entry.process) return { confirmed: true };
+  let resolveRelease;
+  entry.releasePromise = new Promise((resolve) => {
+    resolveRelease = resolve;
+  });
+  (async () => {
+    const child = await entry.spawnOutcome;
+    if (!child) {
+      resolveRelease({ confirmed: true });
+      return;
+    }
     const result = await terminate(entry);
     entry.detachExitTracking?.();
-    return result;
+    resolveRelease(result);
   })();
   return entry.releasePromise;
 }
@@ -319,9 +461,11 @@ function outcome(status, extra = {}) {
  * checkPreStart). Never registers a second process under a namespace hash
  * that has already been used, so one round can never adopt, double-start, or
  * clean up a process that belongs to a different round. Also never adopts a
- * process handle this module has already claimed under any namespace — a
- * driver that hands back an existing or foreign-round handle is rejected
- * before any listener is attached or any signal is ever sent to it.
+ * process handle whose shape doesn't expose a stable `pid` identity, or
+ * whose `pid` (or JS object identity) this module has already claimed under
+ * any namespace — a driver that hands back an existing, foreign-round, or
+ * differently-wrapped-but-aliased handle is rejected before any listener is
+ * attached or any signal is ever sent to it.
  */
 export async function startRuntime(request) {
   requestShape(request, "request");
@@ -365,6 +509,7 @@ export async function startRuntime(request) {
   const stopGraceMs = driver.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
 
   let resolveCancelSignal;
+  let resolveSpawnOutcome;
   const entry = {
     status: "starting",
     process: null,
@@ -372,8 +517,19 @@ export async function startRuntime(request) {
     cancelSignal: new Promise((resolve) => {
       resolveCancelSignal = resolve;
     }),
+    // Resolves to the claimed process handle once `driver.spawn()` has
+    // actually been taken ownership of, or to `null` once this attempt has
+    // definitively concluded it will never own one (a thrown spawn, or a
+    // handle rejected as reused/unidentifiable). `release()` awaits this
+    // rather than reading `entry.process` synchronously — see its own
+    // comment and the F5 fix.
+    spawnOutcome: new Promise((resolve) => {
+      resolveSpawnOutcome = resolve;
+    }),
     exitInfo: undefined,
     exitWaiters: [],
+    terminalInfo: undefined,
+    terminalWaiters: [],
     detachExitTracking: null,
     releasePromise: null,
     stopPromise: null,
@@ -391,6 +547,7 @@ export async function startRuntime(request) {
   try {
     child = driver.spawn();
   } catch (error) {
+    resolveSpawnOutcome(null);
     return settleStarting(
       entry,
       outcome("failed", {
@@ -402,10 +559,28 @@ export async function startRuntime(request) {
     );
   }
 
-  if (claimedProcesses.has(child)) {
-    // An existing, foreign-round, or otherwise reused handle. This round
-    // never had its own process — nothing to release, and no signal is ever
-    // sent to a handle whose ownership was never confirmed as this round's.
+  const processId = claimedProcessIdentity(child);
+  if (processId === undefined) {
+    // No verifiable, stable identity at all — refuse to adopt or signal it;
+    // this module never guesses at ownership of an unidentifiable handle.
+    resolveSpawnOutcome(null);
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "process_identity_missing",
+        runNamespaceHash,
+        candidateSha,
+      }),
+    );
+  }
+
+  if (claimedProcesses.has(child) || claimedProcessIds.has(processId)) {
+    // An existing, foreign-round, or otherwise reused identity — whether via
+    // the exact same handle object or a different wrapper reporting the same
+    // `pid`. This round never had its own process — nothing to release, and
+    // no signal is ever sent to a handle whose ownership was never confirmed
+    // as this round's.
+    resolveSpawnOutcome(null);
     return settleStarting(
       entry,
       outcome("failed", {
@@ -416,11 +591,32 @@ export async function startRuntime(request) {
     );
   }
   claimedProcesses.add(child);
+  claimedProcessIds.add(processId);
   entry.process = child;
   attachExitTracking(entry, child);
+  resolveSpawnOutcome(child);
 
   const probe = async () => driver.probePreStart(child);
-  const wait = await boundedWait(entry, readyTimeoutMs, pollIntervalMs, probe);
+  let wait;
+  try {
+    wait = await boundedWait(entry, readyTimeoutMs, pollIntervalMs, probe);
+  } catch (error) {
+    // Any driver exception that escaped the probe-specific handling above —
+    // in particular a thrown `now()` or a rejecting `sleep()` — must still
+    // settle this entry exactly once and release whatever was spawned,
+    // rather than leaving it stuck `starting` forever. See the F4 fix.
+    const released = await release(entry);
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "driver_error",
+        detail: error instanceof Error ? error.message : String(error),
+        runNamespaceHash,
+        candidateSha,
+        cleanupConfirmed: released.confirmed,
+      }),
+    );
+  }
 
   if (wait.outcome === "cancelled") {
     const released = await release(entry);
@@ -552,15 +748,18 @@ export async function cancelRuntime(runNamespaceHash) {
 
 /**
  * Stops a runtime that has already reached "ready", releasing its process
- * exactly once. Memoized on `entry.stopPromise`, set synchronously before any
- * `await`, so two `stopRuntime` calls issued back-to-back without awaiting
- * between them (a duplicate stop racing itself) always resolve to the exact
- * same result instead of each independently computing — and possibly
- * disagreeing on — the outcome. A namespace this module never registered, or
- * one still mid-start, is rejected without any attempt to resolve it to a
- * process. If the process does not confirm its exit within this round's stop
- * deadline, the result is `failed`/`stop_timeout` rather than a false
- * `stopped`.
+ * exactly once. The result promise (and its resolver) is registered on
+ * `entry.stopPromise` synchronously, before `release()`/`terminate()` is
+ * ever invoked — exactly the same ordering `release()` itself uses, and for
+ * the same reason (see the F5 fix): a duplicate `stopRuntime` call issued
+ * back-to-back without awaiting between them, or one a driver's own `kill()`
+ * implementation calls synchronously/reentrantly on the same namespace, must
+ * see the memo already published and return that exact same promise, never
+ * independently recompute (and re-signal) its own outcome. A namespace this
+ * module never registered, or one still mid-start, is rejected without any
+ * attempt to resolve it to a process. If the process does not confirm its
+ * exit within this round's stop deadline, the result is `failed`/
+ * `stop_timeout` rather than a false `stopped`.
  */
 export async function stopRuntime(runNamespaceHash) {
   const entry = registry.get(runNamespaceHash);
@@ -575,7 +774,11 @@ export async function stopRuntime(runNamespaceHash) {
     // Already failed, cancelled, or stopped by an earlier call.
     return entry.result;
   }
-  entry.stopPromise = (async () => {
+  let resolveStop;
+  entry.stopPromise = new Promise((resolve) => {
+    resolveStop = resolve;
+  });
+  (async () => {
     const released = await release(entry);
     const result = released.confirmed
       ? outcome("stopped", {
@@ -589,7 +792,7 @@ export async function stopRuntime(runNamespaceHash) {
         });
     entry.status = result.status;
     entry.result = result;
-    return result;
+    resolveStop(result);
   })();
   return entry.stopPromise;
 }
