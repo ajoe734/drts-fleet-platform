@@ -113,6 +113,27 @@ def trim_text(value: str | None, limit: int = 400) -> str:
     return text[: limit - 3].rstrip() + "..."
 
 
+_HTTP_STATUS_IN_TEXT_RE = re.compile(r"\bhttp\s+(\d{3})\b", re.IGNORECASE)
+
+
+def classify_candidate_read_error(exc: Exception) -> str:
+    """A safe, de-identified label for an isolated single-candidate GitHub
+    read failure (DEV-FIX-1992273A4B060926).
+
+    Raw `gh` stderr can carry account identifiers, emails, or other repo
+    detail that must never land in the activity log. Every per-candidate
+    isolation site logs only this classification -- never `str(exc)` -- plus
+    the already-structured, safe locating fields (task_id, github_pr).
+    """
+    text = str(exc)
+    match = _HTTP_STATUS_IN_TEXT_RE.search(text)
+    if match:
+        return f"github_http_{match.group(1)}"
+    if "did not return" in text.lower():
+        return "malformed_response"
+    return "github_read_error"
+
+
 def infer_repo_slug(config: dict[str, Any], bus_state: dict[str, Any]) -> str | None:
     configured = (config.get("github_bus", {}) or {}).get("repo")
     if configured:
@@ -200,6 +221,21 @@ def run_gh_process(args: list[str], *, timeout_seconds: float) -> subprocess.Com
         return subprocess.CompletedProcess(["gh", *args], process.returncode or 0, stdout, stderr)
 
 
+# Connectivity, auth, and rate-limit failures are global: they apply to
+# every candidate in this round, not just the one being read when `gh`
+# reported them. They must reach the caller's offline backoff rather than
+# being isolated as a single candidate's bad read (DEV-FIX-1992273A4B060926).
+_GLOBAL_GITHUB_FAILURE_MARKERS = (
+    "error connecting to api.github.com",
+    "check your internet connection",
+    "dial tcp",
+    "no such host",
+    "bad credentials",
+    "rate limit exceeded",
+    "too many requests",
+)
+
+
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
     if not command_exists("gh"):
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
@@ -220,12 +256,7 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
     lowered = combined.lower()
-    if allow_offline and (
-        "error connecting to api.github.com" in lowered
-        or "check your internet connection" in lowered
-        or "dial tcp" in lowered
-        or "no such host" in lowered
-    ):
+    if allow_offline and any(marker in lowered for marker in _GLOBAL_GITHUB_FAILURE_MARKERS):
         raise GitHubBusOffline(trim_text(combined, 600))
     raise GitHubBusError(trim_text(combined, 600))
 
@@ -869,6 +900,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             known_ids = {run["id"] for run in runs if isinstance(run, dict) and isinstance(run.get("id"), int)}
             missing_run_ids = observed_run_ids - known_ids
             data["workflowRuns"] = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
+        except GitHubBusOffline:
+            # Connectivity/global-outage signals are not this PR's problem
+            # to isolate; let the caller apply the usual backoff.
+            raise
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
@@ -1225,8 +1260,16 @@ def reconcile_candidate_lifecycle(
     repo: str,
     *,
     runtime_state: dict[str, Any] | None = None,
+    unverified_candidates: set[str] | None = None,
 ) -> bool:
-    """Write GitHub CI/merge evidence only through ai-status' candidate transaction."""
+    """Write GitHub CI/merge evidence only through ai-status' candidate transaction.
+
+    `unverified_candidates`, when given, collects the id of every task whose
+    GitHub read was isolated this round (DEV-FIX-1992273A4B060926): the
+    caller must not let a later stage of the same sync cycle (auto-merge)
+    act on that task's possibly-stale board fields as if they had just been
+    reconfirmed.
+    """
     if not (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True):
         return False
 
@@ -1266,12 +1309,14 @@ def reconcile_candidate_lifecycle(
         except GitHubBusError as exc:
             # A single candidate's malformed or missing GitHub read must not
             # abort reconciliation for every other candidate in this round.
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             write_activity_log(
                 config,
                 {
                     "type": "github_candidate_sync_deferred",
                     "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot verify candidate PR: {exc}", 600),
+                    "message": f"Cannot verify candidate PR: {classify_candidate_read_error(exc)}",
                 },
             )
             continue
@@ -1402,13 +1447,21 @@ def request_candidate_auto_merge(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    *,
+    unverified_candidates: set[str] | None = None,
 ) -> bool:
+    """`unverified_candidates`: task ids whose GitHub read was isolated to a
+    single-candidate failure earlier this same sync cycle (DEV-FIX-1992273A4B060926).
+    Their `ci_sha`/`ci_status` fields may be an unverified, stale green light
+    from a previous round -- never request a merge for them this round."""
     settings = (config.get("github_bus", {}) or {}).get("auto_merge", {}) or {}
     if not settings.get("enabled", False):
         return False
     changed = False
     for task in status.get("tasks", []):
         if task.get("status") != "integrating":
+            continue
+        if unverified_candidates and str(task.get("id")) in unverified_candidates:
             continue
         candidate_sha = str(task.get("candidate_sha") or "")
         if not candidate_sha or task.get("reviewed_sha") != candidate_sha:
@@ -1425,7 +1478,7 @@ def request_candidate_auto_merge(
                 {
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot resolve candidate PR: {exc}", 600),
+                    "message": f"Cannot resolve candidate PR: {classify_candidate_read_error(exc)}",
                 },
             )
             continue
@@ -1444,7 +1497,7 @@ def request_candidate_auto_merge(
                 {
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot verify PR head: {exc}", 600),
+                    "message": f"Cannot verify PR head: {classify_candidate_read_error(exc)}",
                     "github_pr": number,
                 },
             )
@@ -1483,6 +1536,10 @@ def request_candidate_auto_merge(
         entry.pop("premerge_blocked_sha", None)
         try:
             run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash"])
+        except GitHubBusOffline:
+            # A global outage while requesting the merge is not this
+            # candidate's problem to isolate; let the caller back off.
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
@@ -1848,7 +1905,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 {
                     "type": "github_pr_reviews_sync_deferred",
                     "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot fetch PR reviews: {exc}", 600),
+                    "message": f"Cannot fetch PR reviews: {classify_candidate_read_error(exc)}",
                     "github_pr": number,
                 },
             )
@@ -2141,15 +2198,27 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
 
     try:
         changed = False
+        # Collects task ids whose GitHub read was isolated to a single-candidate
+        # failure anywhere in this cycle's two reconciliation passes, so the
+        # auto-merge pass below never acts on their possibly-stale board
+        # fields as if they had just been reconfirmed (DEV-FIX-1992273A4B060926).
+        unverified_candidates: set[str] = set()
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
-        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo, runtime_state=runtime_state) or changed
+        changed = reconcile_candidate_lifecycle(
+            config, bus_state, status, repo, runtime_state=runtime_state,
+            unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
         status = load_status(config)
-        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        changed = reconcile_candidate_lifecycle(
+            config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
-        changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
+        changed = request_candidate_auto_merge(
+            config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)
