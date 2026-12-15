@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import { buffer } from "node:stream/consumers";
 import { describe, expect, it, vi } from "vitest";
-import type { DriverTaskRecord } from "@drts/contracts";
-import { buildRevenueExport } from "../../../ops-console-web/app/revenue/revenue-export";
-import { buildRevenueInsights } from "../../../ops-console-web/lib/ops-analytics";
+import {
+  opsRevenueSnapshotPayload,
+  selectOpsRevenueRows,
+  type DriverTaskRecord,
+} from "@drts/contracts";
 import {
   AUTH_ALLOWED_REALMS_KEY,
   type BootstrapRequestIdentity,
@@ -98,10 +100,22 @@ function setup() {
     new ReportingFilingService(audit, undefined, undefined, undefined, source),
   );
   function query() {
-    const { query } = buildRevenueExport(orders, tasks, filters, reference);
-    return Object.fromEntries(
-      Object.entries(query).map(([key, value]) => [key, String(value)]),
-    );
+    const selection = {
+      ...filters,
+      referenceMs: reference.getTime(),
+      startMs: today.getTime(),
+      endMs: new Date("2026-10-16T00:00:00").getTime(),
+    };
+    const rows = selectOpsRevenueRows(orders, tasks, selection);
+    return {
+      ...filters,
+      referenceMs: String(selection.referenceMs),
+      startMs: String(selection.startMs),
+      endMs: String(selection.endMs),
+      snapshot: createHash("sha256")
+        .update(opsRevenueSnapshotPayload(rows))
+        .digest("hex"),
+    };
   }
   return { orders, tasks, source, audit, controller, query };
 }
@@ -110,7 +124,7 @@ describe("Ops revenue export", () => {
   it.each(["ops_finance_reviewer", "ops_manager"])(
     "sends only the ten trip fields to %s and audits every download",
     async (role) => {
-      const { controller, orders, tasks, audit, query } = setup();
+      const { controller, audit, query } = setup();
       const actor = { ...manager, roles: [role] };
       expect(
         controller.getOpsRevenueExportDescriptor(actor).data,
@@ -131,12 +145,6 @@ describe("Ops revenue export", () => {
         `"${reference.toISOString()}","tenant-a","zero","task-zero","A","standard_taxi","platform","0.00","TWD","actual"`,
         `"${reference.toISOString()}","租戶乙","quoted","task-quoted","A","standard_taxi","phone","34.56","TWD","quoted"`,
       ]);
-      const page = buildRevenueInsights(orders, tasks, [], filters, reference);
-      expect(lines.length - 1).toBe(page.completedTrips);
-      const sum = lines
-        .slice(1)
-        .reduce((n, line) => n + Number(line.split('","')[7]), 0);
-      expect(Math.round(sum * 100)).toBe(page.totalRevenueMinor);
       await controller.downloadOpsRevenueExport(actor, query(), "same-id");
       const logs = audit
         .getAuditLogsSnapshot()
@@ -226,25 +234,6 @@ describe("Ops revenue export", () => {
       controller.downloadOpsRevenueExport(null, query()),
     ).rejects.toMatchObject({ status: 403 });
   });
-
-  it.each(["today", "yesterday", "7d", "30d"] as const)(
-    "honors the dashboard's %s window, including a header-only empty file",
-    async (period) => {
-      const { controller, orders, tasks } = setup();
-      const selected = { ...filters, period, vehicleId: "all" };
-      const page = buildRevenueInsights(orders, tasks, [], selected, reference);
-      const { query } = buildRevenueExport(orders, tasks, selected, reference);
-      const file = await controller.downloadOpsRevenueExport(
-        manager,
-        Object.fromEntries(
-          Object.entries(query).map(([key, value]) => [key, String(value)]),
-        ),
-      );
-      const lines = (await buffer(file.getStream())).toString().split("\r\n");
-      expect(lines).toHaveLength(page.completedTrips + 1);
-      expect(lines[0]).toContain('"fareSource"');
-    },
-  );
 
   it("keeps mixed and missing fares separate, escaping spreadsheet formulas without a total", async () => {
     const { controller, orders, tasks, audit, query } = setup();

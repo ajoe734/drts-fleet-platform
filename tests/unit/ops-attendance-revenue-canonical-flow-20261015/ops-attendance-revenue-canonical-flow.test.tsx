@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { buffer } from "node:stream/consumers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
@@ -21,9 +22,13 @@ import type {
   TenantInvoiceRecord,
   VehicleRegistryRecord,
 } from "@drts/contracts";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { ReportingFilingController } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.controller";
+import { ReportingFilingService } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.service";
 import AttendancePage from "../../../apps/ops-console-web/app/attendance/page";
 import { GET as exportAttendanceGet } from "../../../apps/ops-console-web/app/attendance/export/route";
 import RevenuePage from "../../../apps/ops-console-web/app/revenue/page";
+import { buildRevenueExport } from "../../../apps/ops-console-web/app/revenue/revenue-export";
 import BillingPage from "../../../apps/ops-console-web/app/billing/page";
 import { OpsAttendanceExportButton } from "../../../apps/ops-console-web/components/ops-attendance-filter-export";
 import {
@@ -620,6 +625,88 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(channelTripsSum).toBe(all30d.completedTrips);
       expect(channelRevSum).toBe(all30d.totalRevenueMinor);
     });
+
+    it.each([
+      ["today", "ops_finance_reviewer", ["TASK-A", "TASK-ZERO"]],
+      ["yesterday", "ops_manager", []],
+      ["7d", "ops_manager", ["TASK-A", "TASK-ZERO"]],
+      [
+        "30d",
+        "ops_finance_reviewer",
+        ["TASK-A", "TASK-OCT-EARLY", "TASK-ZERO"],
+      ],
+    ] as const)(
+      "matches the %s page query, trips and amount to the CSV downloaded by %s",
+      async (period, role, taskIds) => {
+        const reference = new Date(FIXED_NOW_ISO);
+        const filters = resolveRevenueFilters({
+          period,
+          serviceBucket: "standard_taxi",
+          vehicleId: "VEH-A",
+        });
+        const orders = controlledOrders.map((order) => ({
+          ...order,
+          tenantId: order.orderId === "ORD-ZERO" ? "tenant-b" : "tenant-a",
+        }));
+        const tasks = controlledTasks.map((task) =>
+          task.taskId === "TASK-A" ? { ...task, fare: null } : task,
+        );
+        const page = buildRevenueInsights(
+          orders,
+          tasks,
+          [],
+          filters,
+          reference,
+        );
+        const { query } = buildRevenueExport(orders, tasks, filters, reference);
+        const controller = new ReportingFilingController(
+          new ReportingFilingService(
+            new AuditNotificationService(),
+            undefined,
+            undefined,
+            undefined,
+            {
+              listOrdersForRead: async () => orders,
+              listDriverTasksForRead: async () => tasks,
+            },
+          ),
+        );
+        const file = await controller.downloadOpsRevenueExport(
+          {
+            authMode: "jwt_bearer",
+            realm: "ops",
+            actorType: "ops_user",
+            actorId: "ops-1",
+            tenantId: null,
+            roles: [role],
+            roleFamilies: ["ops"],
+            scopes: ["reports:read", "driver:read", "owned:read"],
+            requestId: "revenue-parity",
+          },
+          Object.fromEntries(
+            Object.entries(query).map(([key, value]) => [key, String(value)]),
+          ),
+        );
+        const csv = (await buffer(file.getStream())).toString("utf8");
+        const [header, ...lines] = csv.split("\r\n");
+        expect(header).toContain('"fareSource"');
+        expect(lines).toHaveLength(page.completedTrips);
+        // These fixture fields contain no quotes or separators.
+        const rows = lines.map((line) => line.slice(1, -1).split('","'));
+        expect(rows.map((row) => row[3])).toEqual(taskIds);
+        expect(
+          rows.reduce((sum, row) => sum + Math.round(Number(row[7]) * 100), 0),
+        ).toBe(page.totalRevenueMinor);
+        if (taskIds.length) {
+          expect(rows[0]).toEqual(
+            expect.arrayContaining(["tenant-a", "300.00", "quoted"]),
+          );
+          expect(rows.at(-1)).toEqual(
+            expect.arrayContaining(["tenant-b", "0.00", "actual"]),
+          );
+        }
+      },
+    );
 
     it("renders mounted /revenue with consistent KPI, Insight, and Channel mix numbers plus selected-period Billed label instead of hardcoded (MTD)", async () => {
       // The API has evaluated an ops_user with no export role.
