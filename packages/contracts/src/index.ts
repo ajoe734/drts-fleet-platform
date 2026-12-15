@@ -7,6 +7,7 @@ import type {
   BookingQualification,
 } from "./booking-requirements";
 export * from "./booking-requirements";
+export * from "./subsidy-rule";
 import type { PassengerServiceSelection } from "./passenger-app";
 import { PLATFORM_CODES } from "./platform-codes";
 import type { PlatformCode } from "./platform-codes";

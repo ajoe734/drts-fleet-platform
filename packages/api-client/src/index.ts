@@ -90,6 +90,12 @@ import type {
   CreatePlatformAdminUserCommand,
   CreatePlatformNoticeCommand,
   CreatePlatformPricingRuleCommand,
+  CreateSubsidyDraftCommand,
+  UpdateSubsidyDraftCommand,
+  PublishSubsidyRuleCommand,
+  SubsidyDraft,
+  PublishedSubsidyRule,
+  SubsidyRuleRecord,
   CreatePlatformTenantCommand,
   CreateRegulatoryReportJobCommand,
   CreateReportJobCommand,
@@ -4570,6 +4576,48 @@ export class ApiClient {
       { body: command, idempotencyKey },
     );
     return decodeManagedFareVersion(result.data);
+  }
+
+  async listSubsidyRules() {
+    return this.getList<SubsidyRuleRecord>("/api/platform-admin/subsidy-rules");
+  }
+
+  async listSubsidyRuleVersions() {
+    return this.getList<PublishedSubsidyRule>(
+      "/api/platform-admin/subsidy-rules/versions",
+    );
+  }
+
+  async createSubsidyDraft(command: CreateSubsidyDraftCommand) {
+    return this.post<SubsidyDraft>("/api/platform-admin/subsidy-rules", {
+      body: command,
+    });
+  }
+
+  async updateSubsidyDraft(
+    version: number,
+    command: UpdateSubsidyDraftCommand,
+  ) {
+    return this.patch<SubsidyDraft>(
+      `/api/platform-admin/subsidy-rules/${version}`,
+      { body: command },
+    );
+  }
+
+  async deleteSubsidyDraft(version: number, revision: number) {
+    return this.delete<SubsidyDraft>(
+      `/api/platform-admin/subsidy-rules/${version}?revision=${revision}`,
+    );
+  }
+
+  async publishSubsidyRule(
+    version: number,
+    command: PublishSubsidyRuleCommand,
+  ) {
+    return this.post<PublishedSubsidyRule>(
+      `/api/platform-admin/subsidy-rules/${version}/publish`,
+      { body: command },
+    );
   }
 
   async listPlatformPricingRules(): Promise<PlatformPricingRuleRecord[]> {
