@@ -1,7 +1,11 @@
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import manifest from "../../../docs/03-runbooks/target-voice-customer-service-task-manifest.json";
 import { buildCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
+import schema from "../../fixtures/voice-customer-service/evidence-record.schema.json";
+import plan from "../../fixtures/voice-customer-service/stratified-corpus-plan.json";
 
 const owner = "VCS-LANGGEOQA-001";
 // Use the existing offline validator for the 86 unique IDs, layers and owners.
@@ -55,21 +59,537 @@ function obligations(spec: Spec) {
   };
 }
 
-export function reconcileLangGeoEvidence(ledger: Ledger = initial) {
-  const { groups, ledgerGaps } = indexRecords(ledger);
-  const cases = assigned.map((spec) => {
-    const rows = groups.get(spec.case_id) ?? [];
-    const row = rows.length === 1 ? rows[0] : undefined;
+// Draft 2020-12 with date-time checks. Resolve the locked ajv-formats peer
+// (Ajv 8) in this pnpm workspace, which also has Ajv 6.
+const load = createRequire(import.meta.url);
+const formats = load.resolve("ajv-formats", {
+  paths: [resolve("node_modules/.pnpm")],
+});
+const Ajv2020 = createRequire(formats)("ajv/dist/2020");
+const ajv = new Ajv2020({ strictTypes: false });
+load(formats)(ajv);
+const validate: {
+  (row: unknown): row is EvidenceRecord;
+  errors: unknown;
+} = ajv.compile(schema);
+
+// Only the projection consumed after checking the complete formal schema.
+interface EvidenceRecord {
+  full_acceptance_owner: string;
+  requirement_ids: string[];
+  required_evidence_levels: string[];
+  status: string;
+  candidate_sha: string | null;
+  executed_at: string | null;
+  scope: Record<string, string | null>;
+  evidence_levels: string[];
+  evidence_class: string | null;
+  artifacts: {
+    kind: string;
+    immutable_ref: string;
+    sha256: string;
+    storage_tier: string;
+    pii_redacted: boolean;
+  }[];
+  observed_effects: {
+    dialogue_summary: string;
+    tool_calls_observed: string[];
+    domain_receipts_verified: string[];
+    media_and_handoff_verified: string | null;
+    negative_assertions_checked: string[];
+    discrepancies: string[];
+  } | null;
+  reviewer: {
+    reviewer_id: string;
+    review_role: string;
+    verdict: string;
+  } | null;
+  blocker: { reason: string } | null;
+  full_service_still_unverified: boolean;
+}
+
+export type EvidenceArtifact = EvidenceRecord["artifacts"][number];
+
+const metrics = [
+  "understanding",
+  "output",
+  "critical_readback",
+  "location",
+  "pickup_qualification",
+] as const;
+type Metric = (typeof metrics)[number];
+const sources = ["human", "synthetic", "replay", "missing"] as const;
+type Source = (typeof sources)[number];
+const humanLevel = "D3_human_audio_stratified";
+const pstnLevel = "D3_live_telephony_pstn";
+const protocol = plan.human_annotation_and_adjudication_protocol;
+
+// Case-level diagnostics, not sample rates or a capability grant. Output
+// includes appropriate fallback (M07). Only M06 tests native output quality.
+// A confirmation/correction or explicit critical-field check needs readback.
+// Include negative pickup decisions alongside successful booking scenarios.
+function applicability(spec: Spec): Record<Metric, boolean> {
+  const { expected_tools: tools, expected_proposal_effects: effects } =
+    spec.reproducible_inputs;
+  const tasks = spec.stratification.task_types;
+  const speech = spec.required_evidence_levels.includes(pstnLevel);
+  return {
+    understanding: speech,
+    output: speech,
+    critical_readback:
+      tools.includes("present_confirmation") ||
+      tools.includes("respond_to_confirmation") ||
+      tasks.includes("critical_fields_taiwanese"),
+    location: tools.includes("resolve_location"),
+    pickup_qualification:
+      effects.some((effect) => effect === "create_booking") ||
+      tasks.includes("poi_centroid_vs_pickup_point") ||
+      tasks.includes("geo_not_found_and_honest_uncertainty") ||
+      tasks.includes("geo_typed_clue_delta"),
+  };
+}
+
+// A projection supplied by the authorized evidence reader, never fields
+// added to ledger records. Return undefined for any unverifiable reference.
+// Measurements are explicit adjudicated findings, not inferred from text,
+// the existence of an artifact, a case verdict, or the synthetic seed plan.
+export interface ArtifactReceipt {
+  candidate_sha: string;
+  case_id: string;
+  kind: string;
+  sha256: string;
+  critical_evidence_keys?: readonly string[];
+  evidence_levels?: readonly string[];
+  measurements?: Partial<Record<Metric, boolean>>;
+  // Input provenance from the execution trace, referring to the caller audio.
+  provenance?: {
+    synthetic_or_human: "synthetic" | "human";
+    modality_origin: string;
+    replay: boolean;
+    real_human_audio_acquired: boolean;
+    consent_and_license_status: string;
+    annotation_status: string;
+    partition: string;
+    audio_sha256: string | null;
+  };
+  // Controlled rater sheet, including the actual output audio for M06.
+  audio_sha256?: string;
+  raters?: readonly {
+    reviewer_id: string;
+    qualification: string;
+    double_blind: boolean;
+    intelligibility?: number;
+    naturalness?: number;
+    critical_content_fidelity?: number;
+    critical_distortion?: boolean;
+  }[];
+  // M05 per-stratum results from the controlled holdout report.
+  strata?: readonly {
+    stratum_id: string;
+    human_samples: number;
+    distinct_speakers: number;
+    minimum_raters_per_sample: number;
+    excluded_samples_count: number;
+  }[];
+}
+
+export interface FrozenCandidate {
+  sha: string;
+  manifestRef: string;
+  providerProfileVersion: string;
+  promptVersion: string;
+  resolveArtifact(
+    caseId: string,
+    kind: string,
+    immutableRef: string,
+  ): ArtifactReceipt | undefined;
+}
+
+function matchesFreeze(
+  ledger: Ledger,
+  frozen: FrozenCandidate | null,
+): frozen is FrozenCandidate {
+  return (
+    !!frozen &&
+    nonblank(frozen.sha) &&
+    new RegExp(schema.properties.candidate_sha.pattern).test(frozen.sha) &&
+    ledger.frozen_candidate_f_sha === frozen.sha &&
+    nonblank(frozen.manifestRef) &&
+    ledger.frozen_candidate_f_manifest_ref === frozen.manifestRef &&
+    nonblank(frozen.providerProfileVersion) &&
+    nonblank(frozen.promptVersion) &&
+    typeof frozen.resolveArtifact === "function"
+  );
+}
+
+function receiptsFor(
+  spec: Spec,
+  record: EvidenceRecord,
+  frozen: FrozenCandidate,
+  gaps: string[],
+) {
+  const seen = new Set<string>();
+  const receipts: ArtifactReceipt[] = [];
+  for (const {
+    kind,
+    immutable_ref: ref,
+    storage_tier,
+    pii_redacted,
+    sha256,
+  } of record.artifacts) {
+    const receipt = frozen.resolveArtifact(spec.case_id, kind, ref);
+    if (
+      !nonblank(ref) ||
+      seen.has(ref) ||
+      !receipt ||
+      receipt.case_id !== spec.case_id ||
+      receipt.kind !== kind ||
+      receipt.candidate_sha !== frozen.sha ||
+      receipt.sha256 !== sha256 ||
+      (storage_tier === "repo_redacted_summary" && !pii_redacted) ||
+      (kind === "controlled_audio_recording" &&
+        storage_tier !== "controlled_external_evidence_store")
+    ) {
+      gaps.push(`artifact:${kind}`);
+    } else {
+      receipts.push(receipt);
+    }
+    seen.add(ref);
+  }
+  return receipts;
+}
+
+function inputSource(provenance: ArtifactReceipt["provenance"]): Source {
+  if (!provenance) return "missing";
+  if (
+    provenance.synthetic_or_human === "synthetic" ||
+    ["synthetic_text_script", "synthetic_tts_audio"].includes(
+      provenance.modality_origin,
+    )
+  )
+    return "synthetic";
+  if (provenance.replay === true) return "replay";
+  return provenance.replay === false &&
+    provenance.synthetic_or_human === "human" &&
+    provenance.modality_origin === "human_pstn_recording" &&
+    provenance.real_human_audio_acquired === true
+    ? "human"
+    : "missing";
+}
+
+function checkCohort(sheet: ArtifactReceipt | undefined, gaps: string[]) {
+  const strata = sheet?.strata ?? [];
+  for (const required of plan.mandatory_language_strata) {
+    const matches = strata.filter(
+      (entry) => entry.stratum_id === required.stratum_id,
+    );
+    const row = matches[0];
+    if (
+      !row ||
+      matches.length !== 1 ||
+      row.excluded_samples_count !== 0 ||
+      !Number.isInteger(row.human_samples) ||
+      row.human_samples < required.min_holdout_samples_required ||
+      !Number.isInteger(row.distinct_speakers) ||
+      row.distinct_speakers < required.min_distinct_speakers_required ||
+      row.distinct_speakers > row.human_samples ||
+      !Number.isInteger(row.minimum_raters_per_sample) ||
+      row.minimum_raters_per_sample < protocol.minimum_raters_per_holdout_sample
+    )
+      gaps.push(`insufficient:${required.stratum_id}`);
+  }
+}
+
+function checkRatings(
+  spec: Spec,
+  sheet: ArtifactReceipt | undefined,
+  audio: Set<string>,
+  inputHash: string | null | undefined,
+  gaps: string[],
+) {
+  const evaluator = spec.required_environment.human_evaluator;
+  const native = evaluator === "required_native_taiwanese_output_raters";
+  if (
+    !sheet?.audio_sha256 ||
+    !audio.has(sheet.audio_sha256) ||
+    (native
+      ? sheet.audio_sha256 === inputHash
+      : sheet.audio_sha256 !== inputHash)
+  )
+    gaps.push("rated_audio");
+  const raters = sheet?.raters ?? [];
+  const ids = new Set(raters.map((rater) => rater.reviewer_id.trim()));
+  if (
+    ids.size < protocol.minimum_raters_per_holdout_sample ||
+    ids.size !== raters.length ||
+    ids.has("") ||
+    !raters.every(
+      (rater) =>
+        rater.double_blind === true && rater.qualification === evaluator,
+    )
+  )
+    gaps.push("dual_raters");
+  if (native) {
+    const { scale_min, scale_max } = protocol.taiwanese_output_rubric;
+    for (const rater of raters) {
+      if (
+        typeof rater.critical_distortion !== "boolean" ||
+        ![
+          rater.intelligibility,
+          rater.naturalness,
+          rater.critical_content_fidelity,
+        ].every(
+          (score) =>
+            typeof score === "number" &&
+            score >= scale_min &&
+            score <= scale_max,
+        )
+      )
+        gaps.push("output_rubric");
+    }
+  }
+  if (spec.stratification.language_stratum === "multi_stratum_cohort")
+    checkCohort(sheet, gaps);
+}
+
+function checkExecution(
+  spec: Spec,
+  row: EvidenceRecord,
+  frozen: FrozenCandidate,
+  gaps: string[],
+) {
+  const { scope, observed_effects: effects, reviewer } = row;
+  const { requiredLevels, language, requiredEvaluator } = obligations(spec);
+  const pstn = requiredLevels.includes(pstnLevel);
+  const human = requiredLevels.includes(humanLevel);
+  const db = requiredLevels.includes("D1_real_db");
+  const expectedClass = human
+    ? "human_audio_eval"
+    : pstn
+      ? "live_pstn_telephony"
+      : "live_provider";
+  if (row.evidence_class !== expectedClass) gaps.push("evidence_class");
+  if (
+    !row.executed_at ||
+    !nonblank(scope.product_ref) ||
+    (pstn && !nonblank(scope.line_ref)) ||
+    scope.language_stratum !== language ||
+    scope.provider_profile_version !== frozen.providerProfileVersion ||
+    scope.prompt_version !== frozen.promptVersion ||
+    scope.tool_schema_version !== catalog.tool_contract_version
+  )
+    gaps.push("execution_scope");
+  const reviewerRole =
+    requiredEvaluator === "automated_and_reviewer_audit"
+      ? "independent_agent_reviewer"
+      : requiredEvaluator === "required_native_taiwanese_output_raters"
+        ? "native_taiwanese_rater"
+        : "human_domain_evaluator";
+  if (
+    !nonblank(reviewer?.reviewer_id) ||
+    reviewer?.review_role !== reviewerRole ||
+    (row.status === "failed" && reviewer.verdict !== "rejected")
+  )
+    gaps.push("reviewer");
+  if (
+    !effects ||
+    !nonblank(effects.dialogue_summary) ||
+    !effects.tool_calls_observed.some(nonblank) ||
+    !effects.negative_assertions_checked.every(nonblank) ||
+    (db && !effects.domain_receipts_verified.some(nonblank)) ||
+    (pstn && !nonblank(effects.media_and_handoff_verified))
+  )
+    gaps.push("observed_effects");
+
+  const receipts = receiptsFor(spec, row, frozen, gaps);
+  const one = (kind: string) => {
+    const matches = receipts.filter((receipt) => receipt.kind === kind);
+    if (matches.length === 1) return matches[0];
+    gaps.push(kind);
+  };
+  const trace = one("tool_execution_trace");
+  const media = pstn ? one("media_handoff_proof") : undefined;
+  const sheet = human ? one("human_rater_sheet") : undefined;
+  if (db) one("db_receipt_snapshot");
+  const input = trace?.provenance;
+  const source = inputSource(input);
+  const audio = new Set(
+    receipts
+      .filter((r) => r.kind === "controlled_audio_recording")
+      .map((r) => r.sha256),
+  );
+  if (
+    !input ||
+    source === "missing" ||
+    !nonblank(input.consent_and_license_status) ||
+    (pstn &&
+      (source !== "human" ||
+        !input.audio_sha256 ||
+        !audio.has(input.audio_sha256))) ||
+    (human &&
+      (input.partition !== "final_holdout" ||
+        input.annotation_status !== "adjudicated_dual_rater"))
+  )
+    gaps.push("provenance");
+  if (human) checkRatings(spec, sheet, audio, input?.audio_sha256, gaps);
+
+  const attested = new Set(receipts.flatMap((r) => r.evidence_levels ?? []));
+  const keys = new Set(receipts.flatMap((r) => r.critical_evidence_keys ?? []));
+  for (const level of requiredLevels)
+    if (!row.evidence_levels.includes(level) || !attested.has(level))
+      gaps.push(`level:${level}`);
+  for (const key of spec.critical_evidence_keys)
+    if (!keys.has(key)) gaps.push(`critical:${key}`);
+
+  const measurements: Partial<Record<Metric, boolean>> = {};
+  if (!gaps.length) {
+    // Only the corresponding verified projection can establish each result.
+    // A missing dimension does not erase measurements of its siblings.
+    for (const metric of metrics) {
+      const evidence =
+        metric === "location" || metric === "pickup_qualification"
+          ? trace
+          : metric === "critical_readback"
+            ? media
+            : (sheet ?? media);
+      const value = evidence?.measurements?.[metric];
+      if (typeof value === "boolean")
+        measurements[metric] =
+          value &&
+          !(
+            metric === "output" &&
+            sheet?.raters?.some((r) => r.critical_distortion)
+          );
+    }
+  }
+  return { source, measurements };
+}
+
+function sameMembers(actual: string[], expected: string[]) {
+  return (
+    actual.length === expected.length &&
+    expected.every((item) => actual.includes(item))
+  );
+}
+
+function checkCase(
+  spec: Spec,
+  rows: Record<string, unknown>[],
+  frozen: FrozenCandidate | null,
+) {
+  const row = rows.length === 1 ? rows[0] : undefined;
+  const gaps: string[] = [];
+  let source: Source = "missing";
+  let measurements: Partial<Record<Metric, boolean>> = {};
+  let blocker: string | null = null;
+  if (!row) {
+    gaps.push(rows.length ? "duplicate_record" : "missing_record");
+  } else if (!validate(row)) {
+    gaps.push(`schema:${ajv.errorsText(validate.errors)}`);
+  } else {
+    if (row.full_acceptance_owner !== owner) gaps.push("owner");
+    if (!sameMembers(row.requirement_ids, spec.requirement_ids))
+      gaps.push("requirement_ids");
+    if (
+      !sameMembers(row.required_evidence_levels, spec.required_evidence_levels)
+    )
+      gaps.push("required_evidence_levels");
+    if (!frozen || row.candidate_sha !== frozen.sha) gaps.push("candidate_sha");
+    if (
+      frozen &&
+      !gaps.length &&
+      (row.status === "passed" || row.status === "failed")
+    )
+      ({ source, measurements } = checkExecution(spec, row, frozen, gaps));
+    if (row.status !== "passed") gaps.push(`status:${row.status}`);
+    if (row.status === "passed" && row.full_service_still_unverified)
+      gaps.push("still_unverified");
+    if (row.observed_effects?.discrepancies.length) gaps.push("discrepancies");
+    blocker = row.blocker?.reason ?? null;
+  }
+  const applicable = applicability(spec);
+  for (const metric of metrics) {
+    if (!applicable[metric]) continue;
+    if (measurements[metric] === undefined) gaps.push(`missing:${metric}`);
+    else if (!measurements[metric]) gaps.push(`failed:${metric}`);
+  }
+  const levels = Array.isArray(row?.evidence_levels) ? row.evidence_levels : [];
+  return {
+    ...obligations(spec),
+    missingLevels: spec.required_evidence_levels.filter(
+      (level) => !levels.includes(level),
+    ),
+    candidateSha: nonblank(row?.candidate_sha) ? row.candidate_sha : null,
+    status: nonblank(row?.status) ? row.status : null,
+    blocker,
+    source,
+    applicable,
+    measurements,
+    gaps,
+    passed: gaps.length === 0,
+  };
+}
+
+function summarize(cases: ReturnType<typeof checkCase>[]) {
+  return metrics.map((metric) => {
+    const applicable = cases.filter((item) => item.applicable[metric]);
+    const measured = applicable.filter(
+      (item) => item.measurements[metric] !== undefined,
+    );
     return {
-      ...obligations(spec),
-      status: row?.status ?? null,
-      gaps: row ? [] : [rows.length ? "duplicate_record" : "missing_record"],
+      metric,
+      applicable: applicable.length,
+      measured: measured.length,
+      passed: measured.filter((item) => item.measurements[metric]).length,
+      missing: applicable.length - measured.length,
     };
   });
+}
+
+/** VCS-LANGGEOQA-001 offline reconciliation only. Even a complete match
+ * cannot grant F4, INTEGRATION, human evaluation or 86-case RELEASE. */
+export function reconcileLangGeoEvidence(
+  ledger: Ledger = initial,
+  frozen: FrozenCandidate | null = null,
+) {
+  const { groups, ledgerGaps } = indexRecords(ledger);
+  const candidate = matchesFreeze(ledger, frozen) ? frozen : null;
+  if (!candidate) ledgerGaps.push("frozen_candidate");
+  const cases = assigned.map((spec) =>
+    checkCase(spec, groups.get(spec.case_id) ?? [], candidate),
+  );
+  const passed = cases.filter((item) => item.passed).length;
+  const reported = Object.fromEntries(
+    schema.properties.status.enum.map((status) => [
+      status,
+      cases.filter((item) => item.status === status).length,
+    ]),
+  );
+  const bySource = (items: typeof cases) =>
+    sources.map((source) => ({
+      source,
+      metrics: summarize(items.filter((item) => item.source === source)),
+    }));
+  // M05 is one multi-stratum case, never five additional successful cases.
+  const languages = new Set([
+    ...plan.mandatory_language_strata.map((s) => s.stratum_id),
+    ...cases.map((item) => item.language),
+  ]);
   return {
+    frozenCandidateSha: candidate?.sha ?? null,
     denominator: cases.length,
+    reported,
+    passed,
+    unresolved: cases.length - passed,
+    complete: !ledgerGaps.length && passed === cases.length,
+    full_service_still_unverified: true,
     cases,
     ledgerGaps,
-    full_service_still_unverified: true,
+    metrics: summarize(cases),
+    bySource: bySource(cases),
+    byLanguage: [...languages].map((language) => {
+      const group = cases.filter((item) => item.language === language);
+      return { language, metrics: summarize(group), bySource: bySource(group) };
+    }),
   };
 }
