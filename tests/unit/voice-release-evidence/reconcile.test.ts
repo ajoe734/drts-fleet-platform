@@ -42,6 +42,8 @@ function observations() {
   const active = [hash("call-A"), hash("call-B")];
   const accepted = active.map((session_id, i) => ({
     session_id,
+    accepted_at: at(1),
+    effect: "create_booking",
     operation_ref: hash("op" + i),
     action_key: hash("key" + i),
     task_ref: hash("task" + i),
@@ -113,8 +115,14 @@ function observations() {
         kind: "stop",
         stopped_at: at(11),
         operations_connected: true,
+        admitted_after_stop: [],
       } as
-        | { kind: string; stopped_at: string; operations_connected: boolean }
+        | {
+            kind: "stop";
+            stopped_at: string;
+            operations_connected: boolean;
+            admitted_after_stop: string[];
+          }
         | ReturnType<typeof restore>,
     },
     evt_a08_audit: {
@@ -129,6 +137,7 @@ function observations() {
           session_id: hash("new-call"),
           outcome: "operations_connected",
           engine: "none",
+          engine_history: [deployment.deployed_sha],
         },
       ],
       open_media: [],
@@ -141,7 +150,7 @@ function observations() {
 function restore() {
   const sha = "c".repeat(40);
   return {
-    kind: "restore",
+    kind: "restore" as const,
     verified_sha: sha,
     verified_at: at(11),
     readable_data_version: deployment.data_version,
@@ -412,7 +421,7 @@ function rejects(
   index: number,
   examples: [string, (sample: Sample) => void][],
 ) {
-  it.each(examples)("detects %s", (issue, mutate) => {
+  it.each(examples)("detects %s (sample %#)", (issue, mutate) => {
     const sample = observations();
     mutate(sample);
     const result = check(capture(sample));
@@ -440,6 +449,15 @@ describe("evt_a07_drain → evt_a07_deploy", () => {
     ["outcome", (s) => (s.evt_a07_drain.sessions[1]!.outcome = "queued")],
     ["accepted.invalid_list", (s) => (s.evt_a07_drain.accepted = [])],
     ["unreconciled", (s) => s.evt_a07_drain.receipts.pop()],
+    [
+      "unreconciled",
+      (s) => (s.evt_a07_drain.receipts[0]!.receipt.updatedAt = at(0)),
+    ],
+    ["unreconciled", (s) => (s.evt_a07_drain.accepted[0]!.accepted_at = at(3))],
+    [
+      "unreconciled",
+      (s) => (s.evt_a07_drain.receipts[0]!.receipt.effect = "change_booking"),
+    ],
     [
       "unreconciled",
       (s) => (s.evt_a07_drain.receipts[0]!.receipt.taskRef = hash("another")),
@@ -494,6 +512,13 @@ describe("evt_a08_drill → evt_a08_audit", () => {
   rejects(1, [
     ["strategy", (s) => Reflect.deleteProperty(s.evt_a08_drill, "strategy")],
     ["drill.stop", (s) => (s.evt_a08_audit.admissions_stopped = false)],
+    [
+      "admitted_after_stop",
+      (s) =>
+        Object.assign(s.evt_a08_drill.strategy, {
+          admitted_after_stop: [hash("intruder")],
+        }),
+    ],
     ["audit.at", (s) => (s.evt_a08_audit.at = at(9))],
     [
       "readable_data_version",
@@ -548,6 +573,10 @@ describe("evt_a08_drill → evt_a08_audit", () => {
     ["legacy_classifier", (s) => (s.evt_a08_audit.legacy_classifier = true)],
     ["routes", (s) => (s.evt_a08_audit.routes = ["legacy"])],
     ["engine", (s) => (s.evt_a08_audit.sessions[0]!.engine = "old")],
+    [
+      "engine_history",
+      (s) => s.evt_a08_audit.sessions[0]!.engine_history.push("c".repeat(40)),
+    ],
     [
       "sessions.missing",
       (s) => (s.evt_a08_audit.sessions[0]!.session_id = hash("other")),

@@ -48,8 +48,8 @@ const {
 
 const owner = "VCS-RELEASE-001";
 const level = "D4_pilot_cutover";
-const digest = /^[a-f0-9]{64}$/;
-const commit = /^[a-f0-9]{40}$/;
+const digest = /^(?!0+$)[a-f0-9]{64}$/;
+const commit = /^(?!0+$)[a-f0-9]{40}$/;
 const version =
   /^(?!unknown$|pending$|unset$|null$|n\/a$)[a-z0-9][a-z0-9._:/+-]*$/i;
 
@@ -131,7 +131,10 @@ function compareSource(
   path: string,
   issues: string[],
 ) {
-  if (!object(actual)) return issues.push(path);
+  if (!object(actual)) {
+    issues.push(path);
+    return;
+  }
   for (const [key, value] of Object.entries(expected)) {
     if (!isDeepStrictEqual(actual[key], value)) issues.push(`${path}.${key}`);
   }
@@ -188,32 +191,18 @@ function readEvents(
 ) {
   const verified = readArtifacts(record.artifacts, store, issues);
   const workflow = readObject(verified.get(pins.workflow_sha256));
-  const {
-    candidate_sha,
-    deployed_sha,
-    run_id,
-    config_version,
-    data_version,
-    scope,
-  } = pins;
-  const source = {
-    candidate_sha,
-    deployed_sha,
-    run_id,
-    config_version,
-    data_version,
-    scope,
-    deployed_product_sha256: pins.product_sha256,
-  };
+  const { workflow_sha256, product_sha256, ...release } = pins;
+  const source = { ...release, deployed_product_sha256: product_sha256 };
   const runs = record.artifacts.filter((a) => a.kind === "hosted_workflow_run");
-  if (
-    !workflow ||
-    runs.length !== 1 ||
-    runs[0]?.sha256 !== pins.workflow_sha256
-  )
+  if (!workflow || runs.length !== 1 || runs[0]?.sha256 !== workflow_sha256)
     issues.push("hosted_workflow_run");
   compareSource(workflow?.source, source, "workflow.source", issues);
   const hashes = workflow?.events;
+  if (object(hashes)) {
+    const bound = new Set([workflow_sha256, ...refs.map((ref) => hashes[ref])]);
+    for (const sha of verified.keys())
+      if (!bound.has(sha)) issues.push("artifacts.unbound." + sha);
+  }
   return refs.map((ref) => {
     const hash = object(hashes) ? hashes[ref] : undefined;
     const event =
@@ -231,7 +220,10 @@ function readEvents(
  * VCS-RELEASE-001 intake only. The pinned hosted_workflow_run object contains
  * {source, events: {<fixture event_ref>: sha256}}. Each referenced controlled
  * JSON object is {case_id, event_ref, source, observed}. Keep the store private.
- * Empty issues mean offline consistency only. No ledger or acceptance output.
+ * IDs use run-scoped HMACs. Normalize timestamps to UTC milliseconds and
+ * executed_at to end of capture. The record's domain_receipts_verified lists
+ * the receipt IDs in the controlled snapshot. Empty issues mean offline
+ * consistency only. No ledger or acceptance output.
  */
 export function reconcileReleaseEvidence(
   records: readonly unknown[],
@@ -259,6 +251,7 @@ export function reconcileReleaseEvidence(
     const raw = matches[0];
     const result = {
       case_id,
+      required_event_refs: refs,
       source_status:
         matches.length === 1 &&
         typeof raw?.status === "string" &&
@@ -329,7 +322,10 @@ export function reconcileReleaseEvidence(
     }
     if (
       !record.reviewer?.reviewer_id.trim() ||
-      Date.parse(record.reviewer.reviewed_at) < Date.parse(record.executed_at!)
+      !(
+        Date.parse(record.reviewer.reviewed_at) >=
+        Date.parse(record.executed_at!)
+      )
     )
       issues.push("reviewer");
     if (
@@ -456,6 +452,8 @@ const drainShape = shape({
   accepted: list(
     shape({
       session_id: hash,
+      accepted_at: timestamp,
+      effect: oneOf(...voiceOperationReceiptViewSchema.shape.effect.options),
       operation_ref: hash,
       task_ref: hash,
       action_key: hash,
@@ -519,13 +517,18 @@ function cutover(
     "evt_a07_drain.accepted",
     issues,
   );
+  const closed = new Map(drain.sessions.map((s) => [s.session_id, s.at]));
   for (const [key, op] of accepted) {
     const r = receipts.get(key)?.receipt;
+    const end = closed.get(op.session_id);
     if (
-      !drain.active.includes(op.session_id) ||
+      !end ||
+      op.accepted_at > end ||
       !r ||
+      r.effect !== op.effect ||
       r.taskRef !== op.task_ref ||
       r.actionKey !== op.action_key ||
+      Date.parse(r.updatedAt) < Date.parse(op.accepted_at) ||
       Date.parse(r.updatedAt) > Date.parse(drain.reconciled_at)
     )
       issues.push("evt_a07_drain.unreconciled." + key);
@@ -570,6 +573,7 @@ const stop = shape({
   kind: oneOf("stop"),
   stopped_at: timestamp,
   operations_connected: oneOf(true),
+  admitted_after_stop: empty,
 });
 const restore = shape({
   kind: oneOf("restore"),
@@ -601,7 +605,12 @@ const auditShape = shape({
   unique_call_index: oneOf(false),
   destructive_migration: oneOf(false),
   sessions: list(
-    shape({ session_id: hash, outcome, engine: oneOf("none") }),
+    shape({
+      session_id: hash,
+      outcome,
+      engine: oneOf("none"),
+      engine_history: list(commitSha, 1),
+    }),
     1,
   ),
   open_media: empty,
@@ -669,6 +678,11 @@ function recovery(
     "evt_a08_audit.sessions",
     issues,
   );
+  // The final owner alone cannot rule out a transient legacy takeover.
+  for (const session of audit.sessions) {
+    if (session.engine_history.some((sha) => sha !== pins.deployed_sha))
+      issues.push("evt_a08_audit.engine_history." + session.session_id);
+  }
   const sessions = drill.orders.map((row) => row.session_id);
   if (new Set(sessions).size === sessions.length)
     issues.push("evt_a08_drill.multiple_orders_per_call");
