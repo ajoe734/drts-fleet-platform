@@ -133,19 +133,31 @@ class NativeTasks {
   >();
   private requireFreshConfirmation = false;
 
-  beginRecovery(tasks: Task[]) {
+  beginRecovery(stored: Task[]) {
+    const tasks = [...stored];
     for (const known of this.known.values()) {
+      const saved = stored.find((task) => task.taskRef === known.taskRef);
+      if (saved) {
+        requireValid(
+          saved.kind === known.kind &&
+            saved.operationRef === known.operationRef,
+        );
+        this.deferredReceipts.delete(known);
+        continue;
+      }
+      // A read does not write a turn. Only an outstanding receipt can add
+      // an operation to the lookup list. It still needs an authoritative
+      // result on every wire, until a normal mutation saves it.
       requireValid(
-        tasks.some(
-          (task) =>
-            task.taskRef === known.taskRef &&
-            task.kind === known.kind &&
-            task.operationRef === known.operationRef,
-        ),
+        this.deferredReceipts.has(known) &&
+          !canPrepare(known) &&
+          validRef(known.operationRef),
       );
+      tasks.push(known);
     }
-    this.deferredReceipts.clear();
+    validateTaskRefs(tasks);
     this.invalidateConfirmations();
+    return tasks;
   }
 
   invalidateConfirmations() {
@@ -966,8 +978,7 @@ export class NativeProviderRecovery {
     check();
     const { voiceSessionId } = binding;
     requireValid(snapshot && content?.tasks?.length);
-    const tasks = content.tasks;
-    this.tasks.beginRecovery(tasks);
+    const tasks = this.tasks.beginRecovery(content.tasks);
     if (content.activeConfirmationSlot)
       this.tasks.retire(content.activeConfirmationSlot.proposalRef);
     const projection = [];
@@ -1106,7 +1117,9 @@ function checkOperation(
   if (task.status === "succeeded") {
     requireValid(status === "succeeded");
     if (
-      (task.kind === "booking" || task.kind === "callback") &&
+      (task.kind === "booking" ||
+        task.kind === "callback" ||
+        task.kind === "refund") &&
       task.resourceRefs?.length
     )
       requireValid(
