@@ -777,6 +777,10 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       return;
     }
     record.submitted = true;
+    this.sendFunctionOutput(callId, result);
+  }
+
+  private sendFunctionOutput(callId: string, result: object): void {
     this.sendClientEvent({
       type: "conversation.item.create",
       item: {
@@ -934,6 +938,18 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       if (oldest !== undefined) this.seenEventIdSet.delete(oldest);
     }
     return true;
+  }
+
+  // Recovery sends run inside the transport's message callback. Contain a
+  // failed send here, and only retire the connection that actually failed.
+  private sendArgumentRecovery(send: () => void): void {
+    const transport = this.transport;
+    if (!transport) return;
+    try {
+      send();
+    } catch {
+      this.failEstablishedTransport(transport, "Realtime tool recovery failed");
+    }
   }
 
   private trackPendingToolCall(callId: string, submitted = false): void {
@@ -1125,24 +1141,19 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             code: "voice_tool_proposal_invalid",
             message: "Invalid Realtime tool call",
           });
+          const feedback = !parsed.success && parsed.feedback;
           if (
-            !parsed.success &&
-            parsed.feedback &&
+            feedback &&
             validId &&
             !isolated &&
             this.activeResponseId === event.response_id
           ) {
             this.trackPendingToolCall(id, true);
-            this.sendClientEvent({
-              type: "conversation.item.create",
-              item: {
-                type: "function_call_output",
-                call_id: id,
-                output: JSON.stringify(parsed.feedback),
-              },
-            });
             if (this.argumentRecovery === "idle")
               this.argumentRecovery = "pending";
+            this.sendArgumentRecovery(() =>
+              this.sendFunctionOutput(id, feedback),
+            );
           }
           return;
         }
@@ -1253,7 +1264,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           this.isConnected()
         ) {
           this.correctionAttempted = true;
-          this.requestResponse();
+          this.sendArgumentRecovery(() => this.requestResponse());
         }
         if (event.response.usage) {
           this.emit({

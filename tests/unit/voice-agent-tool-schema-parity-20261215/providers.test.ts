@@ -142,6 +142,88 @@ const flows: [string, object, object, string[]][] = [
     { ...proposal, decision: "private-value" },
     ["proposal_ref", "decision", "confirm", "reject", "correct", "unclear"],
   ],
+  ["search_service_knowledge", { query: "fixture" }, { query: " " }, ["query"]],
+  [
+    "begin_identity_verification",
+    {
+      purpose: "booking_access",
+      method: "sms_otp",
+      target: { kind: "claimed_contact", phone: "+12345678" },
+    },
+    {
+      purpose: "booking_access",
+      method: "sms_otp",
+      target: { kind: "claimed_contact", phone: "private-value" },
+    },
+    ["purpose", "method", "target", "claimed_contact", "phone", "8-15"],
+  ],
+  [
+    "complete_identity_verification",
+    { challenge_ref: "challenge", code: "fixture" },
+    { challenge_ref: "private-ref", code: "private-code".repeat(5) },
+    ["challenge_ref", "code", "1-32"],
+  ],
+  ["list_bookings", {}, { from: "private-time" }, ["from", "to", "+08:00"]],
+  [
+    "get_operation_status",
+    { operation_ref: "operation" },
+    { operation_ref: null },
+    ["operation_ref"],
+  ],
+  [
+    "prepare_customer_case",
+    {
+      mode: "append",
+      category: "complaint",
+      description: "fixture",
+      case_ref: "case",
+    },
+    { mode: "append", category: "complaint", description: "private-value" },
+    ["append", "category", "description", "case_ref"],
+  ],
+  ["get_customer_case", { hint: "fixture" }, {}, ["hint", "case_ref"]],
+  [
+    "prepare_refund",
+    { booking_ref: "booking", reason: "fixture", requested_amount_minor: 1 },
+    {
+      booking_ref: "private-ref",
+      reason: "private-reason",
+      requested_amount_minor: 0,
+    },
+    ["booking_ref", "reason", "requested_amount_minor"],
+  ],
+  [
+    "request_handoff",
+    {
+      initiated_by: "customer_request",
+      reason_summary: "fixture",
+      customer_goal: "fixture",
+    },
+    { initiated_by: "private-mode" },
+    ["initiated_by", "reason_summary", "customer_goal"],
+  ],
+  [
+    "get_handoff_status",
+    { handoff_ref: "handoff" },
+    { handoff_ref: "" },
+    ["handoff_ref"],
+  ],
+  [
+    "cancel_handoff",
+    { handoff_ref: "handoff" },
+    { handoff_ref: "private-ref", confirmed: true },
+    ["handoff_ref"],
+  ],
+  [
+    "prepare_callback",
+    {
+      contact_ref: "contact",
+      callback_window: "fixture",
+      pending_goal: "fixture",
+    },
+    { contact_ref: "private-ref", phone: "private-phone" },
+    ["contact_ref", "callback_window", "pending_goal"],
+  ],
 ];
 
 it("describes the search requirement that rejects a mode + field only call", () => {
@@ -158,6 +240,12 @@ it("describes the search requirement that rejects a mode + field only call", () 
     (tool.parameters.properties as { mode: { description: string } }).mode
       .description,
   ).toMatch(/search.*required.*description/);
+});
+
+it("exercises every declared tool through both native sessions", () => {
+  expect(new Set(flows.map(([name]) => name))).toEqual(
+    new Set(buildProviderToolCatalog().map((tool) => tool.name)),
+  );
 });
 
 describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
@@ -199,23 +287,38 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
             response: { id: "response", status: "in_progress" },
           });
         }
-        const call = (id: string, args: object) =>
+        let responseId = "response";
+        const call = (id: string, args: object, tool = name) =>
           wire.message(
             gemini
-              ? { toolCall: { functionCalls: [{ id, name, args }] } }
+              ? { toolCall: { functionCalls: [{ id, name: tool, args }] } }
               : {
                   type: "response.function_call_arguments.done",
-                  response_id: "response",
+                  response_id: responseId,
                   item_id: "item",
                   output_index: 0,
                   call_id: id,
-                  name,
+                  name: tool,
                   arguments: JSON.stringify(args),
                 },
           );
         const before = wire.sent.length;
         call("bad", invalid);
         call("bad", invalid);
+        call("bad", valid);
+        call(" bad-id", valid);
+        call("", invalid);
+        call("unknown", {}, "private-unknown-tool");
+        call("array", []);
+        if (!gemini)
+          wire.message({
+            type: "response.function_call_arguments.done",
+            response_id: responseId,
+            item_id: "item",
+            call_id: "malformed",
+            name,
+            arguments: "{private-json",
+          });
         expect(events.some((e) => e.kind === "tool_proposal")).toBe(false);
         expect(JSON.stringify(events)).not.toContain("private-");
         const replies = wire.sent.slice(before);
@@ -250,7 +353,38 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
         );
         for (const field of expected)
           expect(result.error_message).toContain(field);
-        call("fixed", valid);
+        if (!gemini) {
+          wire.message({
+            type: "response.done",
+            response: {
+              id: responseId,
+              status: "completed",
+              output: [
+                {
+                  type: "function_call",
+                  id: "item",
+                  call_id: "bad",
+                  name,
+                  arguments: JSON.stringify(invalid),
+                },
+              ],
+            },
+          });
+          expect(wire.sent.slice(before + 1)).toMatchObject([
+            { type: "response.create" },
+          ]);
+          responseId = "correction";
+          wire.message({
+            type: "response.created",
+            response: { id: responseId, status: "in_progress" },
+          });
+        }
+        const corrected =
+          valid === search
+            ? { ...search, candidate_ref: null, clue_updates: [] }
+            : valid;
+        call("fixed", corrected);
+        call("fixed", corrected);
         expect(
           events
             .filter((e) => e.kind === "tool_proposal")
@@ -261,4 +395,125 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
       }
     },
   );
+});
+
+describe("Realtime invalid-only continuation", () => {
+  it.each([
+    "mixed",
+    "cancelled",
+    "barge-in",
+    "failed",
+    "incomplete",
+    "retry",
+    "confirmation",
+    "send error",
+    "follow-up send error",
+  ])("does not resume on %s", async (scenario) => {
+    const wire = new Wire();
+    const session = new OpenAiRealtimeDuplexSession(
+      () => wire,
+      "wss://fixture.invalid",
+      "fixture",
+    );
+    const events: NativeVoiceDuplexEvent[] = [];
+    session.onEvent((event) => events.push(event));
+    const ready = session.connect();
+    wire.open();
+    wire.message({ type: "session.created", session: { id: "session" } });
+    await ready;
+    try {
+      const isolated = scenario === "confirmation";
+      const metadata = isolated
+        ? { confirmation_request_id: "request" }
+        : undefined;
+      if (isolated)
+        session.requestConfirmationDecision(
+          {
+            requestId: "request",
+            audio: new Uint8Array([1]),
+            instructions: "fixture",
+          },
+          new AbortController().signal,
+        );
+      const before = wire.sent.length;
+      const start = (id: string) =>
+        wire.message({
+          type: "response.created",
+          response: { id, status: "in_progress", metadata },
+        });
+      const bad = (id: string) =>
+        wire.message({
+          type: "response.function_call_arguments.done",
+          response_id: id,
+          item_id: "item",
+          call_id: id,
+          name: isolated ? "respond_to_confirmation" : "resolve_location",
+          arguments: JSON.stringify({
+            mode: "search",
+            field: "pickup",
+            "private-key": "private-content",
+          }),
+        });
+      const done = (id: string, status = "completed") =>
+        wire.message({
+          type: "response.done",
+          response: { id, status, output: [] },
+        });
+      start("original");
+      if (scenario.endsWith("send error")) {
+        if (scenario === "follow-up send error") bad("original");
+        wire.send = () => {
+          throw new Error("private-wire");
+        };
+        expect(() =>
+          scenario === "send error" ? bad("original") : done("original"),
+        ).not.toThrow();
+        expect(session.isConnected()).toBe(false);
+        expect(JSON.stringify(events)).not.toContain("private-");
+        return;
+      }
+      bad("original");
+      if (scenario === "mixed") {
+        wire.message({
+          type: "response.function_call_arguments.done",
+          response_id: "original",
+          item_id: "other",
+          call_id: "good",
+          name: "resolve_location",
+          arguments: JSON.stringify(search),
+        });
+        expect(
+          events.filter((event) => event.kind === "tool_proposal"),
+        ).toHaveLength(1);
+      }
+      if (scenario === "barge-in")
+        wire.message({
+          type: "input_audio_buffer.speech_started",
+          item_id: "utterance",
+        });
+      done(
+        "original",
+        ["cancelled", "failed", "incomplete"].includes(scenario)
+          ? scenario
+          : "completed",
+      );
+      if (scenario === "retry") {
+        start("retry");
+        bad("retry");
+        done("retry");
+      }
+      const sent = wire.sent.slice(before);
+      expect(
+        sent.filter((event) => event.type === "response.create"),
+      ).toHaveLength(scenario === "retry" ? 1 : 0);
+      if (isolated) {
+        expect(sent).toHaveLength(0);
+        expect(events.some((event) => event.kind === "tool_proposal")).toBe(
+          false,
+        );
+      }
+    } finally {
+      session.terminate();
+    }
+  });
 });
