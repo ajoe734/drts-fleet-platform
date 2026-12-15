@@ -1772,9 +1772,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             (i.status === "committed" || isDraftIntent(i)) &&
             (i.action === action || i.effect === effect),
         );
+      // On the first wire, create and append are independent actions.
+      // Only a repeat of the same action needs the previous goal.
       const priorCase =
         tool === "prepare_customer_case" &&
-        intents?.some((i) => i.operationRef && caseIntent(i));
+        intents?.some(
+          (i) => i.operationRef && (i.action === action || i.effect === effect),
+        );
       if (!existing && !priorTrip && !priorCase) return save(newOperation);
     }
     const needsSnapshot =
