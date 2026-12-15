@@ -1569,6 +1569,26 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
           })),
       };
     }
+    if (
+      sql.includes("FROM voice.proposal") &&
+      sql.includes("ORDER BY proposal_version DESC")
+    ) {
+      return {
+        rows: [...proposals.values()]
+          .filter(
+            (p) =>
+              p.voiceSessionId === args[0] &&
+              p.intentId === args[1] &&
+              p.operationRef === args[2],
+          )
+          .sort((a, b) => b.proposalVersion - a.proposalVersion)
+          .map((p) => ({
+            proposal_ref: p.proposalRef,
+            proposal_version: p.proposalVersion,
+            status: p.status,
+          })),
+      };
+    }
     if (sql.includes("FROM voice.proposal")) {
       return {
         rows: [...proposals.values()]

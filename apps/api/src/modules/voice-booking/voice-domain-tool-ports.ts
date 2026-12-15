@@ -2034,6 +2034,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     });
   }
 
+  private async proposalVersions(
+    tx: VoiceQueryExecutor,
+    intent: VoiceIntentRecord,
+  ) {
+    const { rows } = await tx.query<{
+      proposal_ref: string;
+      proposal_version: number;
+      status: string;
+    }>(
+      `SELECT proposal_ref, proposal_version, status FROM voice.proposal
+        WHERE voice_session_id = $1 AND intent_id = $2 AND operation_ref = $3
+        ORDER BY proposal_version DESC`,
+      [intent.voiceSessionId, intent.intentId, intent.operationRef],
+    );
+    return rows;
+  }
+
   // Waiting previews are intentionally absent from the active snapshot.
   // Match the sole outstanding proposal against the live queue in this
   // transaction. A concurrent takeover can lock the queue before the session,
@@ -4689,6 +4706,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // An interrupted prepare may have committed after the last native
     // snapshot. Only that exact proposal can complete the missing binding.
     // Normal provider reads still require the persisted task and proposal.
+    const firstBinding =
+      interruptedRef &&
+      !receipt &&
+      isDraftIntent(intent) &&
+      task?.status === "collecting" &&
+      !task.operationRef &&
+      !task.activeProposalRef;
     const proposalRef = interruptedRef ?? task?.activeProposalRef;
     if (
       !proposalRef ||
@@ -4696,8 +4720,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       (!task && !interruptedRef) ||
       (task &&
         (task.taskRef !== intent.taskRef ||
-          task.operationRef !== intent.operationRef ||
-          !["prepared", "awaiting_confirmation"].includes(task.status)))
+          (!firstBinding &&
+            (task.operationRef !== intent.operationRef ||
+              !["prepared", "awaiting_confirmation"].includes(task.status)))))
     )
       return;
     const repo = this.booking!.repository;
@@ -4717,6 +4742,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
       if (bindings.length !== 1 || bindings[0]?.intentId !== intent.intentId)
         return;
+      if (firstBinding) {
+        // A collecting task has no earlier proposal to compare against.
+        // Only its sole, first preparation can fill the gap in the snapshot.
+        const versions = await repo.withTransaction((tx) =>
+          this.proposalVersions(tx, intent),
+        );
+        if (
+          versions.length !== 1 ||
+          versions[0]?.proposal_version !== 1 ||
+          versions[0].proposal_ref !== interruptedRef
+        )
+          return;
+      }
     }
     const proposal = await repo.findProposalByRef(proposalRef);
     if (
