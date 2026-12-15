@@ -2742,7 +2742,7 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Stays `always()`. ci-integ is a required check on main, and GitHub
+    # Stays `always()`. ci-integ is a required check on dev, and GitHub
     # reports a skipped job as a passing check, so `!cancelled()` here would
     # let a cancelled run satisfy the requirement without any test running.
     # In a cancelled run this job fails, because `e2e` is not "success".
