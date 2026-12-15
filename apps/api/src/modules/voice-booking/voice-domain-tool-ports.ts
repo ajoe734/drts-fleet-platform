@@ -11,6 +11,7 @@ import {
   type VoiceResolvedLocation,
   type VoiceToolErrorCode,
   type VoiceToolExecutionResult,
+  bookingTimingSchema,
   verificationTargetSchema,
   voiceAgentToolCallSchema,
   voiceToolErrorCodeSchema,
@@ -114,6 +115,30 @@ function isUnboundBooking(intent: VoiceIntentRecord) {
     intent.targetResourceRef == null &&
     (intent.targetResourceType == null || intent.targetResourceType === "order")
   );
+}
+
+// A different passenger count or spelling of the same instant is a
+// correction, not evidence of a second trip. Compare server location refs.
+function distinctTrip(prior: VoiceProposalRecord, next: PrepareInput) {
+  const before = bookingTimingSchema.safeParse(prior.payload.timing);
+  const after = bookingTimingSchema.safeParse(next.payload.timing);
+  if (
+    !before.success ||
+    !after.success ||
+    prior.locationEvidenceRefs.length !== 2
+  )
+    return false;
+  if (
+    prior.locationEvidenceRefs.some(
+      (ref, index) => ref !== next.locationEvidenceRefs[index],
+    )
+  )
+    return true;
+  if (before.data.mode !== "scheduled" || after.data.mode !== "scheduled")
+    return before.data.mode !== after.data.mode;
+  const first = Date.parse(before.data.pickup_at);
+  const second = Date.parse(after.data.pickup_at);
+  return Number.isFinite(first) && Number.isFinite(second) && first !== second;
 }
 
 // Never serialize a proposal payload, resolved addresses, financial terms,
@@ -1754,6 +1779,45 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // leave an orphan intent on a proposal_ref conflict.
         if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
           return conflict();
+        // A collecting task already present in the snapshot has its own
+        // identity. For unbound requests, including arbitrary task_ref,
+        // require evidence of a different trip before allocating an intent.
+        if (tool === "prepare_booking" && !task) {
+          for (const saved of tasks) {
+            if (
+              saved.kind !== "booking" ||
+              !saved.operationRef ||
+              !["collecting", "prepared", "awaiting_confirmation"].includes(
+                saved.status,
+              )
+            )
+              continue;
+            const intent = intents.find(
+              (i) => i.operationRef === saved.operationRef,
+            );
+            if (
+              !intent ||
+              intent.voiceSessionId !== sid ||
+              intent.taskRef !== saved.taskRef
+            )
+              return conflict();
+            if (!isDraftIntent(intent)) continue;
+            const proposal =
+              saved.activeProposalRef &&
+              (await repo.findProposalByRef(saved.activeProposalRef, tx));
+            if (
+              !proposal ||
+              proposal.voiceSessionId !== sid ||
+              proposal.intentId !== intent.intentId ||
+              proposal.taskRef !== saved.taskRef ||
+              proposal.operationRef !== saved.operationRef ||
+              proposal.proposalRef !== saved.activeProposalRef ||
+              proposal.effect !== "create_booking" ||
+              !distinctTrip(proposal, input)
+            )
+              return conflict();
+          }
+        }
         // An unbound task (including a provider-supplied reference) cannot
         // give the same refund a second action key. Compare the original
         // orders, never a refund/case number written back after commitment.

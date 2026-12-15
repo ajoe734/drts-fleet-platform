@@ -165,6 +165,7 @@ class NativeTasks {
   private readonly effects = new Map<string, string>();
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Set<Task>();
+  private readonly collectingBookings = new Set<string>();
   private readonly deferredReceipts = new Set<Task>();
   private readonly retiredPreviews = new Map<string, Task>();
   private readonly waitingCallbacks = new Map<
@@ -179,6 +180,16 @@ class NativeTasks {
 
   beginRecovery(stored: Task[]) {
     const tasks = [...stored];
+    this.collectingBookings.clear();
+    for (const task of stored) {
+      if (
+        task.kind === "booking" &&
+        task.status === "collecting" &&
+        !task.operationRef &&
+        !task.activeProposalRef
+      )
+        this.collectingBookings.add(task.taskRef);
+    }
     for (const known of this.known.values()) {
       const saved = stored.find((task) => task.taskRef === known.taskRef);
       if (saved) {
@@ -532,9 +543,14 @@ class NativeTasks {
       bound ??
       [...this.known.values()].find((t) => {
         if (t.kind !== kind) return false;
-        // A new trip can have its own task even on the same route. For
-        // actions on an existing order an unknown ref proves no such thing.
-        if (ref && kind === "booking") return false;
+        // Another server-issued task can describe the same route. A
+        // model-supplied string alone cannot split an unfinished trip.
+        if (
+          ref &&
+          kind === "booking" &&
+          (!canPrepare(t) || this.collectingBookings.has(ref))
+        )
+          return false;
         const existing = this.targets.get(t.taskRef);
         // Missing target evidence cannot establish distinct new work.
         return !target || !existing || target === existing;
