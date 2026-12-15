@@ -25,22 +25,32 @@ import {
 const ledger = createFaultExecutionLedger();
 const schedulingNowMs = callerClock.now();
 const schedule = scheduleFaults(plan, events, schedulingNowMs);
-const results = await Promise.all(schedule.map(async (trigger) => {
-  const execution = executeFault(
-    ledger, runIdHash, trigger, boundariesByKind, () => callerClock.now(),
-  );
-  if (execution.status === "ineligible") return execution; // waiting/timeout/逾期不等待
-  // 邊界永不回應時不可直接 await execution.promise；須由呼叫端時鐘提供
-  // 有界截止訊號。若成功先結算，cleanup 已由執行帳本分類。
-  await awaitFaultSettlement(
-    execution, callerClock.waitUntil(execution.cleanupDeadlineMs),
-  );
-  if (execution.status !== "succeeded" || execution.firstFailedStage)
-    return execution; // 失敗／取消／unknown／逾期後到成功均不可評為恢復
-  return assessRecovery(
-    trigger, observationsByKind[trigger.kind], callerClock.now(), readback,
-  );
-}));
+const results = await Promise.all(
+  schedule.map(async (trigger) => {
+    const execution = executeFault(
+      ledger,
+      runIdHash,
+      trigger,
+      boundariesByKind,
+      () => callerClock.now(),
+    );
+    if (execution.status === "ineligible") return execution; // waiting/timeout/逾期不等待
+    // 邊界永不回應時不可直接 await execution.promise；須由呼叫端時鐘提供
+    // 有界截止訊號。若成功先結算，cleanup 已由執行帳本分類。
+    await awaitFaultSettlement(
+      execution,
+      callerClock.waitUntil(execution.cleanupDeadlineMs),
+    );
+    if (execution.status !== "succeeded" || execution.firstFailedStage)
+      return execution; // 失敗／取消／unknown／逾期後到成功均不可評為恢復
+    return assessRecovery(
+      trigger,
+      observationsByKind[trigger.kind],
+      callerClock.now(),
+      readback,
+    );
+  }),
+);
 // 重播同一前綴時重呼 executeFault 只會讀回既有 record，不會重送邊界。
 ```
 
@@ -82,9 +92,14 @@ const ledger = createFaultExecutionLedger();
 // boundaries 依 FAULT_KINDS 鍵名，值是呼叫端對該故障種類的真實邊界呼叫，回傳
 // Promise 或同步結果。此模組不呼叫 RTP、工具或 DB。非同步執行必須傳入
 // 同一單調時鐘的讀取函式，不接受固定數字冒充結算時刻。
-const record = executeFault(ledger, runIdHash, trigger, boundaries, () => callerClock.now());
+const record = executeFault(ledger, runIdHash, trigger, boundaries, () =>
+  callerClock.now(),
+);
 if (record.status !== "ineligible")
-  await awaitFaultSettlement(record, callerClock.waitUntil(record.cleanupDeadlineMs));
+  await awaitFaultSettlement(
+    record,
+    callerClock.waitUntil(record.cleanupDeadlineMs),
+  );
 ```
 
 去重鍵由 `runIdHash`、`trigger.callIdHash`、`sessionIdHash`、`generation`、`operationRef`、`kind` 及 `triggerId` 以 `JSON.stringify` 編碼成單一字串（而非以分隔字元 `join`）：任一欄位本身若含有分隔字元，單純 `join` 會讓兩組不同的元組拼出同一個字串而互相覆蓋；`JSON.stringify` 的引號與逸出規則讓每個欄位邊界保持無歧義，即使欄位值本身帶有任意控制字元也不會碰撞。這與 §0.7 要求的隔離維度一致：錯通話、錯 session、錯代次、別筆操作或不同故障種類都落在不同鍵，互不影響、互不阻塞。同一鍵不論是在第一次邊界呼叫已完成後才重播，或是在仍進行中時就並行再送一次，`executeFault` 都只回傳同一筆既有 record（附帶同一個 `promise`），邊界函式只會被呼叫一次——這正是直接逐次呼叫邊界會造成的重複副作用。
@@ -146,7 +161,7 @@ timeout 10s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --he
 
 ### `fault-execution.mjs`（VOICE-E2E-FAULT-001-DEV-2）
 
-基準沒有執行帳本，一樣無舊產品故障重現主張。本卡第一輪候選 `0d867dcbffa8dae1ba5ff60ed81180fbf98ab94f`（candidate_generation `78405b267fc74744af7529684db4a542`）經 Codex2 獨審退回六項缺陷，下表改列每項缺陷與本輪修正，不是先列的假想反例：
+基準沒有執行帳本，一樣無舊產品故障重現主張。本卡第一輪候選 `0d867dcbffa8dae1ba5ff60ed81180fbf98ab94f`（generation `78405b267fc74744af7529684db4a542`）經 Codex2 獨審退回六項缺陷；以下是**第二候選 f8f77e5 的歷史修正紀錄**，不是本次最終驗證結論。Codex 隨後以同版重現其中的數字時鐘及後到結果問題，並補出四項新反例，見緊接下表的本輪紀錄：
 
 | 缺陷                                                                                                | 原因                                                                                   | 修正                                                                                                                                                                                                                                                                                                     | 迴歸                                                                                                                                                |
 | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -158,9 +173,9 @@ timeout 10s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --he
 | 5b. 去重鍵用分隔字元 `join`，欄位值本身含分隔字元時兩組不同元組可拼出同一字串而碰撞                 | `executionKey` 用 `.join("\u0000")`                                                    | 改用 `JSON.stringify([...])`，引號與逸出規則保證欄位邊界無歧義                                                                                                                                                                                                                                           | 建構 `(operationRef, triggerId)` 分別為 `("operation", "A\0hangup\0B")` 與 `("operation\0hangup\0A", "B")`：鍵不同、各呼叫 1 次（共 2 次），退出 0  |
 | 6. ESLint 兩個未使用的 `no-await-in-loop` disable；README 缺實際基準、直接重送對照與新舊結果        | 本專案設定未啟用 `no-await-in-loop`，disable 被判定未使用                              | 移除兩處 disable；README 補本輪實際基準 SHA、上表缺陷→修正對照與完整驗證紀錄                                                                                                                                                                                                                             | `eslint --max-warnings=0` 退出 0                                                                                                                    |
 
-以下為修正後維持通過、本輪重新核對過的既有保證（沿用第一輪已核對的正例，重跑確認未被上述修正破壞）：同一事件前綴連續或並行重播只呼叫邊界一次；`waiting`／`timeout` 一律 `ineligible`；`triggered` 缺必要欄位則拋 `invalid_trigger`，邊界計數 0；邊界一般錯誤與 `FaultExecutionCancelled` 分流為 `"failed"`／`"cancelled"`，兩者重播都不再呼叫邊界；未登記前取消留下墓碑且阻擋後續重播；兩個不同通話各自觸發同一故障種類互不干擾；九種故障種類各自路由到各自的邊界；執行後的結果仍可餵給正式 `assessRecovery`（dispatch 於 recoveryDeadlineMs 之前完成，評估時刻與派送時刻分屬兩個獨立時鐘讀數，不再混用同一個過晚的 `nowMs`）。
+以下為前輪修正後仍需本輪核對的既有保證（沿用第一輪已核對的正例，重跑確認未被上述修正破壞）：同一事件前綴連續或並行重播只呼叫邊界一次；`waiting`／`timeout` 一律 `ineligible`；`triggered` 缺必要欄位則拋 `invalid_trigger`，邊界計數 0；邊界一般錯誤與 `FaultExecutionCancelled` 分流為 `"failed"`／`"cancelled"`，兩者重播都不再呼叫邊界；未登記前取消留下墓碑且阻擋後續重播；兩個不同通話各自觸發同一故障種類互不干擾；九種故障種類各自路由到各自的邊界；執行後的結果仍可餵給正式 `assessRecovery`（dispatch 於 recoveryDeadlineMs 之前完成，評估時刻與派送時刻分屬兩個獨立時鐘讀數，不再混用同一個過晚的 `nowMs`）。
 
-執行帳本單測 22/22，失敗、取消及略過均為 0；`fault-policy.test.mjs` 31/31 不受影響。以下為本輪實際執行並讀完結果的指令：
+第二候選執行帳本單測 22/22，`fault-policy.test.mjs` 31/31；以下為前輪指令，並非本輪的新跑數：
 
 ```sh
 timeout 60s node --test --test-reporter=spec tests/e2e/voice-audio/faults/fault-execution.test.mjs tests/e2e/voice-audio/faults/fault-policy.test.mjs
@@ -171,9 +186,25 @@ git diff --check origin/dev...HEAD
 timeout 10s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
 ```
 
-實跑 53/53（22+31）通過，失敗／取消／略過均為 0；`git diff --check`、trailer 檢查均退出 0。本輪這次工作樹的套件連結正常：ESLint 與 API-DB 的 Vitest 離線 suite 均可直接執行，不必降級為「未重跑」或另外的降級指令組；以下兩條本輪同樣實際執行並讀完結果：
+前輪 53/53（22+31）通過，失敗／取消／略過均為 0；以下是第二候選另外執行過的指令，不冒充本次跑數：
 
 ```sh
 timeout 60s ./node_modules/.bin/eslint tests/e2e/voice-audio/faults --max-warnings=0
 timeout 90s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TEST_DATABASE_URL VOICE_AUDIO_HOSTED_PG=0 ./node_modules/.bin/vitest run tests/e2e/voice-audio/api-db/{readback,handoff,dispatch}.test.ts --maxWorkers=1 --no-cache
 ```
+
+### Pi 接手 Codex 退修：同一原卡交接與本輪證據
+
+原卡 `VOICE-E2E-FAULT-001` 接真實邊界、程序重啟及 API-DB 持久對帳；下列僅本機合成回呼／正式 `scheduleFaults`、`assessRecovery`、`executeFault` 的離線核對。Codex [PR #4025](https://github.com/ajoe734/drts-fleet-platform/pull/4025) 對 `f8f77e5cd576e17ba118872237798ef713c4d482`（generation `395b422a1fdd4015bff39d6c9658cb54`）記錄 27 通過／18 不符／0 略過。舊版實際反例由該次審查記錄；本輪新增測試定位於 `fault-execution.test.mjs` 尾端，勿將本機通過算作 hosted CI 或真人驗收。
+
+| 退修情境／所需驗收                                                      | 原始碼與修正邊界                                                                                                                                                                    | 舊候選重現 → 本輪結果                                                                            | 未驗範圍                   |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------- |
+| #1 登記 69、微任務前時鐘到 70／80／85（含先 sweep）                     | `executeFault` 在真正派送前重讀時鐘，逾期鍵保留不重送                                                                                                                               | 舊版三次各實呼 1 → 新測 69 一次、其餘零次                                                        | 真邊界                     |
+| #2 前輪同缺陷：數字 40 登記、90 結算，三種結果誤記 40                   | `readClock` 強制 reader；`settleBoundary` 結算時讀同一 clock；41 準時結算、90 晚 sweep 保留 clean                                                                                   | 舊版三種誤判 clean → 數字明確拒絕，函式讀 90 並分類 timeout                                      | 實體單調時鐘               |
+| #3 前輪同缺陷：80 sweep／單筆 deadline、後到 success／reject 與同刻賽跑 | `markTimedOutIfPending`、`settleBoundary`、`awaitFaultSettlement`：逾期保留 unknown／boundary／cleanup_deadline_exceeded／dispatched；後到結果隔離在 `lateResult`，準時結算即 clean | 舊版首敗／最後階段被蓋或漏分類 → 三結果 × 三條 deadline 路徑、同刻及晚掃回歸                     | 真清理及跨程序恢復         |
+| #4 同步 throw 一般錯誤／取消                                            | `executeFault` 同步 try/catch 接回同一 `settleBoundary`                                                                                                                             | 舊版 promise reject、帳本 pending → failed／cancelled 皆 resolve、一次邊界                       | 真邊界                     |
+| #5 `handoff` 登記 h1/2/3 後原地改為 h2/5/6                              | `executeFault` 複製凍結內層 handoff，保留 null／既有頂層隔離                                                                                                                        | 舊版派送看到 h2/5/6 → 派送 h1/2/3                                                                | 真席位交接                 |
+| #6 README 時鐘／評估：72 首次執行、waiting／timeout 被假評為成功        | README 拆排程整數、派送讀取函式與評估整數，先拒絕 ineligible／失敗；`assessRecovery` 僅在執行成功後呼叫                                                                             | 舊版 invalid_fault_plan／錯誤評成功 → 20 派送、72 評估可通過；72 首送、waiting、timeout 均無邊界 | 真觀測／交易               |
+| 原卡既有 acceptance：重播／九路／取消／錯通話                           | `executionKey`、`cancelFault`、正式判定器及此檔既有回歸；直接並行呼叫邊界 2 次 vs ledger 1 次                                                                                       | 前兩候選正例 → 本輪回歸保留                                                                      | 真通話／CI／merge 由原流程 |
+
+本次 Node.js 22.23.2（Vitest 4.1.4）。`timeout -k 5s 180s node --test --test-reporter=spec tests/e2e/voice-audio/faults/fault-execution.test.mjs tests/e2e/voice-audio/faults/fault-policy.test.mjs`：60/60（29+31）通過，失敗／取消／略過／todo 均 0，退出 0；首輪補測前 59/59 同樣退出 0。`timeout 65s ./node_modules/.bin/eslint tests/e2e/voice-audio/faults --max-warnings=0`、`timeout 35s ./node_modules/.bin/prettier --check tests/e2e/voice-audio/faults`、兩個檔的 `timeout 10s node --check` 及 `git diff --check` 各退出 0。`timeout 100s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TEST_DATABASE_URL VOICE_AUDIO_HOSTED_PG=0 ./node_modules/.bin/vitest run tests/e2e/voice-audio/api-db/{readback,handoff,dispatch}.test.ts --maxWorkers=1 --no-cache`：3 files、332/332 通過，退出 0；PG 環境明確排除，這不是真實資料庫測試。CI、review、merge 及真實通話／交易均待原流程，不宣稱通過；原卡交接點仍為 `scheduleFaults` 之後、真實邊界之前。

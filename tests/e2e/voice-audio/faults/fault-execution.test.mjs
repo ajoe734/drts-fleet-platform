@@ -94,7 +94,10 @@ function countingBoundary(outcome = { injected: true }) {
 // only the mutable-clock cases can demonstrate elapsed asynchronous time.
 function executeFault(ledger, run, trigger, boundaries, clockOrMs) {
   return executeFaultWithClock(
-    ledger, run, trigger, boundaries,
+    ledger,
+    run,
+    trigger,
+    boundaries,
     typeof clockOrMs === "number" ? () => clockOrMs : clockOrMs,
   );
 }
@@ -286,8 +289,11 @@ test("a second send before the first boundary call completes still dispatches on
   await Promise.resolve();
   assert.equal(calls, 1);
 
-  // Reproduces direct per-call execution's duplicate side effect: the second
-  // send arrives while the first boundary call is still in flight.
+  // The same two schedule results sent straight to a boundary would cause
+  // two side effects, including while the first boundary is still pending.
+  const raw = countingBoundary();
+  await Promise.all([raw(trigger), raw(replay)]);
+  assert.equal(raw.calls, 2);
   const second = executeFault(
     ledger,
     runIdHash,
@@ -1092,7 +1098,7 @@ test("a single executed trigger still composes with the official recovery assess
   // observations have accumulated -- these are two independent clocks, and
   // conflating them would let a too-late first dispatch masquerade as a
   // recovered run.
-  const dispatchNowMs = 40;
+  const dispatchNowMs = 20;
   const assessmentNowMs = 72;
 
   const first = scheduleFaults(hangupPlan, [hangupAccepted], dispatchNowMs)[0];
@@ -1128,25 +1134,98 @@ test("a single executed trigger still composes with the official recovery assess
   assert.equal(assessment.ok, true);
 });
 
+test("README integration uses separate integer scheduling and assessment times", async () => {
+  const ledger = createFaultExecutionLedger();
+  const boundary = countingBoundary();
+  const run = async (events, scheduleMs, executeMs, assessmentMs) => {
+    const schedule = scheduleFaults(hangupPlan, events, scheduleMs);
+    const records = schedule.map((trigger) =>
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        { hangup: boundary },
+        () => executeMs,
+      ),
+    );
+    const result = [];
+    for (const [index, record] of records.entries()) {
+      if (record.status === "ineligible") {
+        result.push(record);
+        continue;
+      }
+      await awaitFaultSettlement(record, Promise.resolve(assessmentMs));
+      if (record.status !== "succeeded" || record.firstFailedStage) {
+        result.push(record);
+        continue;
+      }
+      result.push(
+        assessRecovery(
+          schedule[index],
+          hangupObservations(),
+          assessmentMs,
+          readback,
+        ),
+      );
+    }
+    return result[0];
+  };
+  assert.equal((await run([], 20, 20, 20)).reason, "waiting");
+  assert.equal((await run([], 30, 30, 30)).reason, "timeout");
+  assert.equal(boundary.calls, 0);
+  assert.equal(
+    (await run([hangupAccepted], 72, 72, 72)).reason,
+    "recovery_timeout",
+  );
+  assert.equal(boundary.calls, 0);
+  assert.equal((await run([hangupAccepted], 20, 20, 72)).ok, true);
+  assert.equal(boundary.calls, 1);
+});
+
 test("queued dispatch rechecks recovery deadline and respects pre-dispatch sweep", async () => {
   for (const dispatchNow of [69, 70, 80, 85]) {
     const clock = mutableClock(69);
     const ledger = createFaultExecutionLedger();
     const trigger = triggeredFor("hangup", 20, 69);
     const boundary = countingBoundary();
-    const record = executeFaultWithClock(ledger, runIdHash, trigger, { hangup: boundary }, clock);
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      { hangup: boundary },
+      clock,
+    );
     clock.advanceTo(dispatchNow);
     if (dispatchNow === 80) sweepFaultLedger(ledger, dispatchNow);
     await record.promise;
     assert.equal(boundary.calls, dispatchNow === 69 ? 1 : 0);
     assert.equal(record.dispatched, dispatchNow === 69);
-    assert.equal(executeFaultWithClock(ledger, runIdHash, trigger, { hangup: boundary }, clock), record);
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        { hangup: boundary },
+        clock,
+      ),
+      record,
+    );
   }
 });
 
 test("numeric clocks cannot claim asynchronous settlement timestamps", () => {
   const trigger = triggeredFor("hangup", 20, 40);
-  assert.throws(() => executeFaultWithClock(createFaultExecutionLedger(), runIdHash, trigger, { hangup: countingBoundary() }, 40), { message: "invalid_clock" });
+  assert.throws(
+    () =>
+      executeFaultWithClock(
+        createFaultExecutionLedger(),
+        runIdHash,
+        trigger,
+        { hangup: countingBoundary() },
+        40,
+      ),
+    { message: "invalid_clock" },
+  );
 });
 
 test("late outcomes preserve the deadline failure and stage across both deadline paths", async () => {
@@ -1157,13 +1236,30 @@ test("late outcomes preserve the deadline failure and stage across both deadline
       const gate = deferred();
       let calls = 0;
       const trigger = triggeredFor("hangup", 20, 40);
-      const record = executeFaultWithClock(ledger, runIdHash, trigger, { hangup: () => { calls++; return gate.promise; } }, clock);
+      const record = executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        {
+          hangup: () => {
+            calls++;
+            return gate.promise;
+          },
+        },
+        clock,
+      );
       await Promise.resolve();
       clock.advanceTo(deadlinePath === "settlement" ? 90 : 80);
       if (deadlinePath === "sweep") sweepFaultLedger(ledger, 80);
-      if (deadlinePath === "single") await awaitFaultSettlement(record, Promise.resolve(80));
+      if (deadlinePath === "single")
+        await awaitFaultSettlement(record, Promise.resolve(80));
       if (variant === "succeeded") gate.resolve("late");
-      else gate.reject(variant === "failed" ? new Error("late") : new FaultExecutionCancelled("late_cancel"));
+      else
+        gate.reject(
+          variant === "failed"
+            ? new Error("late")
+            : new FaultExecutionCancelled("late_cancel"),
+        );
       await record.promise;
       sweepFaultLedger(ledger, 90);
       assert.equal(record.status, "unknown", `${deadlinePath}/${variant}`);
@@ -1184,7 +1280,13 @@ test("deadline and boundary in the same turn cannot hide timeout; on-time late s
     const ledger = createFaultExecutionLedger();
     const gate = deferred();
     const trigger = triggeredFor("hangup", 20, 40);
-    const record = executeFaultWithClock(ledger, runIdHash, trigger, { hangup: () => gate.promise }, clock);
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      { hangup: () => gate.promise },
+      clock,
+    );
     await Promise.resolve();
     clock.advanceTo(when);
     gate.resolve("ok");
@@ -1199,17 +1301,50 @@ test("deadline and boundary in the same turn cannot hide timeout; on-time late s
 });
 
 test("synchronous boundary throws settle, remain bounded and never retry", async () => {
-  for (const error of [new Error("sync_problem"), new FaultExecutionCancelled("sync_cancel")]) {
+  for (const error of [
+    new Error("sync_problem"),
+    new FaultExecutionCancelled("sync_cancel"),
+  ]) {
     const ledger = createFaultExecutionLedger();
     let calls = 0;
     const trigger = triggeredFor("hangup", 20, 40);
-    const record = executeFaultWithClock(ledger, runIdHash, trigger, { hangup: () => { calls++; throw error; } }, () => 40);
-    assert.equal(await awaitFaultSettlement(record, deferred().promise), record);
-    assert.equal(record.status, error instanceof FaultExecutionCancelled ? "cancelled" : "failed");
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      {
+        hangup: () => {
+          calls++;
+          throw error;
+        },
+      },
+      () => 40,
+    );
+    assert.equal(
+      await awaitFaultSettlement(record, deferred().promise),
+      record,
+    );
+    assert.equal(
+      record.status,
+      error instanceof FaultExecutionCancelled ? "cancelled" : "failed",
+    );
     assert.equal(record.reason, error.message);
     assert.equal(record.cleanup, "clean");
     assert.equal(record.settledAtMs, 40);
-    assert.equal(executeFaultWithClock(ledger, runIdHash, trigger, { hangup: () => { calls++; } }, () => 41), record);
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        {
+          hangup: () => {
+            calls++;
+          },
+        },
+        () => 41,
+      ),
+      record,
+    );
     assert.equal(calls, 1);
   }
 });
@@ -1219,8 +1354,23 @@ test("nested handoff is pinned at registration for the boundary", async () => {
   const plan = { ...hangupPlan, handoff };
   const trigger = scheduleFaults(plan, [hangupAccepted], 40)[0];
   const seen = [];
-  const record = executeFaultWithClock(createFaultExecutionLedger(), runIdHash, trigger, { hangup: (snapshot) => { seen.push(snapshot.handoff); return Promise.resolve(); } }, () => 40);
-  Object.assign(trigger.handoff, { handoffId: "h2", lease: 5, mediaAckVersion: 6 });
+  const record = executeFaultWithClock(
+    createFaultExecutionLedger(),
+    runIdHash,
+    trigger,
+    {
+      hangup: (snapshot) => {
+        seen.push(snapshot.handoff);
+        return Promise.resolve();
+      },
+    },
+    () => 40,
+  );
+  Object.assign(trigger.handoff, {
+    handoffId: "h2",
+    lease: 5,
+    mediaAckVersion: 6,
+  });
   await record.promise;
   assert.deepEqual(seen, [{ handoffId: "h1", lease: 2, mediaAckVersion: 3 }]);
 });

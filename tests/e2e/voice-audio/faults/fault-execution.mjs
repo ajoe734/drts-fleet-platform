@@ -175,7 +175,8 @@ function settleBoundary(record, now, outcome, error) {
   if (error) {
     record.firstFailedStage ??= "boundary";
     record.error = error;
-    record.status = error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
+    record.status =
+      error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
     record.ok = false;
     record.reason = error?.message ?? "boundary_rejected";
   } else {
@@ -277,7 +278,8 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     if (dispatchAtMs >= snapshot.recoveryDeadlineMs) {
       record.status = "ineligible";
       record.reason = "recovery_timeout";
-      record.cleanup = dispatchAtMs < record.cleanupDeadlineMs ? "clean" : "timeout";
+      record.cleanup =
+        dispatchAtMs < record.cleanupDeadlineMs ? "clean" : "timeout";
       return record; // Keep the registered key; replay cannot retry it.
     }
     record.dispatched = true;
