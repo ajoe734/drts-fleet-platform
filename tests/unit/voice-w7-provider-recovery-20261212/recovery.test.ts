@@ -2702,12 +2702,25 @@ it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
     });
     await tick();
     expect(first.outputs()).toEqual([["one", "ok"]]);
+    first.propose("initial", "one", name, {
+      booking_ref: "other",
+      reason: "duplicate",
+    });
+    await tick();
+    expect(f.calls).toHaveLength(1);
     first.close();
     await tick(250);
     const next = f.wires[1]!;
     next.ready();
     await tick();
     next.start("resumed");
+    next.propose("resumed", "one", name, {
+      booking_ref: "order",
+      reason: "duplicate",
+    });
+    await tick();
+    expect(next.outputs()).toEqual([]);
+    expect(f.calls.filter((c) => c.toolCall.name === name)).toHaveLength(1);
     next.propose("resumed", "one", name, {
       booking_ref: "other",
       reason: "duplicate",
@@ -2804,7 +2817,7 @@ it.each(["prepare_booking", "prepare_customer_case"] as const)(
   },
 );
 
-it("distinct targets never take a refund receipt id as a booking or bypass order authorization", async () => {
+it("distinct targets still require authorization for the new order", async () => {
   const f = await setup();
   const d = domain(f);
   const first = f.wires[0]!;

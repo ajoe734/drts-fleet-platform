@@ -288,7 +288,13 @@ export class NativeVoiceCallRoute {
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
   /** Per-session Tool Execution & Response Scheduler state */
-  private readonly submittedToolCallIds = new Set<string>();
+  private readonly submittedToolCallIds = new Map<
+    string,
+    {
+      generation: number;
+      preparedTask?: string;
+    }
+  >();
   private toolConnection = new AbortController();
   private readyConnectionGeneration = 0;
   private responseConnectionGeneration: number | undefined;
@@ -1324,7 +1330,6 @@ export class NativeVoiceCallRoute {
       !callId ||
       callId.length > 155 ||
       callId.trim() !== callId ||
-      this.submittedToolCallIds.has(callId) ||
       (this.duplexSession.getConnectionGeneration &&
         !isolatedDecision &&
         (!this.activeResponseId ||
@@ -1341,7 +1346,23 @@ export class NativeVoiceCallRoute {
       responseId.length > 0 &&
       responseId.length <= 160 &&
       responseId.trim() === responseId;
-    this.submittedToolCallIds.add(callId);
+    // A wire id can restart on a replacement socket. Require a completed,
+    // persisted prepare for a different target before accepting that id
+    // again. Pending calls, decisions and same-generation replays stay fenced.
+    const prior = this.submittedToolCallIds.get(callId);
+    if (
+      prior &&
+      (!prior.preparedTask ||
+        prior.generation >= providerConnectionGeneration ||
+        !this.recovery?.tasks.isDistinctNewTask(
+          event.proposal,
+          prior.preparedTask,
+        ))
+    )
+      return;
+    this.submittedToolCallIds.set(callId, {
+      generation: providerConnectionGeneration,
+    });
 
     const decision = this.claimConfirmation(event);
     const confirming =
@@ -1487,6 +1508,11 @@ export class NativeVoiceCallRoute {
           if (changed && !waitingForHandoff && changed.status !== "pending") {
             await this.recovery.persistTask(changed, signal);
             if (!isConnectionCurrent()) return;
+            if (changed.status === "prepared")
+              this.submittedToolCallIds.set(callId, {
+                generation: providerConnectionGeneration,
+                preparedTask: changed.taskRef,
+              });
           }
         } catch {
           this.close();

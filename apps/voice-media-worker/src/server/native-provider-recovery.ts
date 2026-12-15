@@ -345,6 +345,20 @@ class NativeTasks {
     });
   }
 
+  isDistinctNewTask(call: VoiceAgentToolCall, priorTaskRef: string) {
+    if ("task_ref" in call.args && call.args.task_ref) return false;
+    const prior = this.known.get(priorTaskRef);
+    const target = preparationTarget(call);
+    const previousTarget = this.targets.get(priorTaskRef);
+    return (
+      prior &&
+      prior.kind === prepareKinds[call.name] &&
+      !!target &&
+      !!previousTarget &&
+      target !== previousTarget
+    );
+  }
+
   rejection(
     call: VoiceAgentToolCall,
     callId: string,
