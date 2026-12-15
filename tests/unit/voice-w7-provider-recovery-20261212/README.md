@@ -543,3 +543,45 @@ bash "$PREV/cmd50.sh"
 | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `voice_w7_provider_session_recovery_20261212_offline_regression` | 上述 107 例與四組舊版對照。候選 37 檔、專項、原探針、前三輪探針及型別、格式、lint、diff、trailers 結果見 `candidate*.log`、`candidate.json` 與交接記錄。`verify.py` 逐案核對前版 1360 例、四組新增例數與略過數。 | 既有轉接替身缺快照方法會發出警告。未驗 PostgreSQL 交易、鎖或回滾。未開 listener、服務、Docker、資料庫、瀏覽器或真 provider，未撥號、部署或計費。F4 仍留給 VCS-INTEGRATION-001。 |
 | `same_sha_review_ci_dev_merge`                                   | PR #3968 → dev。退回版三方 SHA 一致，當時 checks 為空。新候選以 `remote-head.txt`、`confirmed-pr.json` 及 `candidate-identity.log` 核對。                                                                        | 同 SHA 的 Codex2 獨審、受保護 CI 與 dev 合併待既有 GitHub bus 收錄。                                                                                                            |
+
+## PR #3968 定位歸屬、首次改單、提案更正與撤回等待
+
+Codex2 退回 `a9a88d889bacfbb01584b4f682818599a1149e9e`，generation `d9d0358342324e46856e692487f98ef0`。相鄰前版 `fde9ab8a83f142443d10ddc07f42a03fb0d8f141` 的 Z 至 AC 繼續回歸。這輪以 [VA-R06](../../fixtures/voice-customer-service/cases-86.json#L8178)、[工具契約 §2、4、8、9](../../../docs/02-architecture/target-voice-dialogue-and-tool-contracts.md) 及[定位契約](../../../docs/02-architecture/target-voice-multilingual-and-conversational-geo.md#L228) 為準。程式與固定測試版 `1d8242524fa4e1892213ac211684ded1b998772c`，交審版只追加本文，完整 SHA 見 `candidate.sha`、`results.log` 及 handoff。
+
+| Codex2 退修情境                             | 正式路徑與邊界                                                                                                                                                                                                                                                                                                                              | 退回版 → 修正版，固定案例                                                                                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1，AD，同一定位工作在首次準備時被拆分       | `VoiceDomainToolPorts.savePreparedProposal` 在通話鎖內用 `selectedStopOwners` 鎖定 V0147 的唯一對應列，經 `findLocationTaskByRef` 比對通話、工作、上下車欄位、候選、資格和效期。首次準備缺原工作或帶錯工作，在配置 intent 前拒絕。沿用正式回讀組合測試，第二點搜尋及準備都帶第一點核發的工作。                                              | 29 敗、8 過 → 37 過。第一、二代 Wire 和直接 ports 涵蓋漏帶、假參照、另一工作、交換欄位及同址獨立工作。原 Z 的不同時段仍須有已比較的原行程，第三代只能用該趟已核實的地點和時間重驗。 |
+| 2，AE，僅選了新地點，沿用同一工作第一次改單 | `handlePrepareBookingChange` 保留原訂單與 grant 檢查。只容許無操作、提案或資源的 collecting 工作憑已核實位置首次綁定。回應中斷由 `readPreparation` 比對唯一首版、工作和位置。worker 的 `canBindKind` 限制 `merge` 及 `restore` 的轉換。                                                                                                     | 17 敗、7 過 → 24 過。驗證兩個欄位、第一或第二代綁定、中斷後續用、拒絕改種類與換單、無權訂單和已撤銷候選。只改一點不把另一點加入 changes。                                           |
+| 3，AF，已準備，更正地點後未再準備就斷線     | `handleResolveLocation` 在外部 Geo 回來後，以正式 repository 在同一交易更新定位、作廢未提交提案及舊確認。保留原操作及準備條件。經 `readCollectingLocation`、`NativeTasks.restoreLocation/projectPreparation` 核對位置版本及有效證據。搜尋中用 `locations` 和缺少失效欄位的 `partial_preparation` 接續選取。只有資料完整才提供可執行的重驗。 | 31 敗 → 31 過。兩欄位重搜、選新點、重選、未改和已再準備。核對第三代與同一操作、過期、缺件、錯通話、版本變動、撤銷候選、舊回讀和舊 slot。                                            |
+| 4，AG，排隊時定位，成功撤回後才斷線         | 正式 gateway 在等待中只允許既定工具。worker 的 `recordLocation` 暫存各工作，`endWait/finishWait` 經撤回結果核實，再由 `persistTask` 重查同一通話、scope、owner、lease 及 active 版本，一起寫入定位和待保存收據。重連仍要依授權重讀位置。                                                                                                    | 8 敗、14 過 → 22 過。第二、三代恢復搜尋、選取、多工作及回撥更正。排隊時不能建單，不落 active 快照。未撤回、撤權、租約或通話變更、轉人都不保存。                                     |
+
+### 本輪證據與重跑
+
+主工作區 `.local/voice-w7-provider-recovery-20261212/rework-a9a88d889b/` 僅留本輪增量。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3、ESLint 9.39.4、Prettier 3.8.2，沿用 zod 4.6.7 alias。指令及每次執行的起訖 SHA、退出碼見 `commands.log`、`results.log`。單檔篩選有未選案例，完整回歸逐案核對舊版。
+
+- 主工作區 `.orchestrator/logs/20261215T192801088556Z-codex-codex2-236620.log` 第 71 行的原命令保存在 `review.sh`。退回版 `before.log` 17 敗、11 過、664 未選，退出 1。修正後 `review-first.log` 28 過，退出 0。交審版再看 `candidate-probe.log`。
+- `old.mjs` 只在記憶體用 git show 換回退回版的 domain ports、native route 與 recovery。相同 114 例從 85 敗、29 過，退出 1，變成 114 過，退出 0。兩次各 664 未選，分見 `old-final.log`、`code-delta.{log,json}`。各階段見 `ad-ae-before`、`ad-first`、`ae-first`、`af-ag-before`、`af-ag-fixed`。
+- 中間檢查 `af-first.log` 兩例誤改寫入紀錄，改測恢復實讀快照。初次型別檢查修正 optional 欄位與聯合型別。`first-combined.log` 1566 過、5 敗，非 DB SIP 重播沒有快照讀取。持久化儲存才需位置列鎖，原重播未改。`extra-before.log` 另見單點改單多帶欄位和不同時段重驗失敗，修正後 `extra-fixed.log` 含 SIP 重播 250 過。`delta.log` 的 refine 測試漏填必要 description，補齊後才作上述前後對照。
+- 只關閉行程內 Wire。正式 main、route、OpenAI adapter、VoiceApiClient、gateway、領域、定位、確認及轉接服務，HTTP、PBX、傳輸、外部 Geo、SQL IO、身分、OTP、播放與語音證據、資格和訂單等為替身。既有轉接替身缺快照方法仍有警告。測試日誌的 3002 來自 FakeMediaWorkerServer 回傳值。未開 listener、服務、Docker、DB 或瀏覽器，未連真 provider、撥號、部署或計費，未驗 PostgreSQL 交易、鎖及回滾。F4 留給 VCS-INTEGRATION-001。
+
+```bash
+base=/home/lupin/workspace/drts-fleet-platform/.local/voice-w7-provider-recovery-20261212
+export E="$base/rework-a9a88d889b" PREV="$base/rework-6c90cb1405" LAST="$base/rework-fde9ab8a83"
+dir=tests/unit/voice-w7-provider-recovery-20261212
+bash "$base/rework-7902d2ff21/old.sh" # 預期退出 1
+bash "$E/review.sh"
+bash "$LAST/review.sh"
+bash "$base/rework-7902d2ff21/review.sh"
+bash "$base/rework-2c75347c64/review.sh"
+bash "$PREV/cmd79.sh"
+TAG=delta-replay FILTER='VA-R06 (AD|AE|AF|AG) ' bash "$PREV/suite.sh" "$dir"
+TAG=all-replay bash "$PREV/suite.sh" $(cat "$base/rework-2aa4341170"/candidate-{combined,related}.txt)
+timeout 40s python3 -B "$E/verify.py" all-replay
+bash "$PREV/cmd55.sh"
+bash "$PREV/cmd50.sh"
+```
+
+| 驗收項                                                           | 證據與判讀                                                                                                                                                                                                                                         |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `voice_w7_provider_session_recovery_20261212_offline_regression` | 以上四組前後對照。交審版 37 檔、專項、原探針與前四輪探針、兩個 app 的型別（依賴宣告只在記憶體）、專項 tsc、格式、lint、diff、trailers 見 `candidate*.log` 與 `candidate.json`。`verify.py` 逐案核對前版 1467 例及新增 114 例，要求無失敗、無略過。 |
+| `same_sha_review_ci_dev_merge`                                   | PR #3968 → dev。核對本機、遠端與 PR 的資料見 `candidate.sha`、`remote-head.txt`、`confirmed-pr.json`、`candidate-identity.log`。同一候選的 Codex2 獨審、受保護 CI 和 dev 合併待 GitHub bus 收錄。                                                  |
