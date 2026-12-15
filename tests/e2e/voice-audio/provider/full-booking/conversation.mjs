@@ -1,6 +1,7 @@
 import { setTimeout as retry } from "node:timers/promises";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { readSlot, offered, publicState } from "./database.ts";
+import db from "./database.ts";
+const { readSlot, offered, publicState } = db;
 import { nextTurn } from "./policy.mjs";
 import { recognize } from "./media.mjs";
 

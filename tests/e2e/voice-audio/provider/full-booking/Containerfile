@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1.7
+FROM node:22-bookworm-slim AS build
+ENV CI=1 HUSKY=0
+WORKDIR /workspace
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig*.json ./
+COPY patches/ patches/
+COPY packages/ packages/
+COPY apps/api/package.json apps/api/
+COPY apps/voice-media-worker/package.json apps/voice-media-worker/
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+COPY apps/api/ apps/api/
+COPY apps/voice-media-worker/ apps/voice-media-worker/
+RUN pnpm --filter @drts/contracts build && pnpm --filter @drts/control-plane-auth build && \
+    pnpm --filter @drts/api build && pnpm --filter @drts/voice-media-worker build
+COPY tools/voice-d2-live-provider/ tools/voice-d2-live-provider/
+COPY tests/fixtures/voice-customer-service/cases-86.json tests/fixtures/voice-customer-service/
+COPY tests/e2e/voice-audio/ tests/e2e/voice-audio/
+COPY infra/migrations/ infra/migrations/
+COPY operations/database/ operations/database/
+# Load the same modules as the job without starting any process or socket.
+RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
+    node --import tsx --input-type=module -e 'import "./tests/e2e/voice-audio/provider/full-booking/runtime.mjs"; import "./tests/e2e/voice-audio/api-db/run-fixture.ts"; import "./tests/e2e/voice-audio/api-db/postgres-run.ts"'
+
+FROM postgis/postgis:16-3.4
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl unzip python3-venv ffmpeg espeak-ng libatomic1 && \
+    python3 -m venv /opt/asr && /opt/asr/bin/pip install --no-cache-dir vosk==0.3.45 && \
+    curl --fail --retry 2 --max-time 120 -o /tmp/model.zip https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip && \
+    unzip -q /tmp/model.zip -d /opt && mv /opt/vosk-model-small-cn-0.22 /opt/mandarin && \
+    rm -rf /tmp/model.zip /var/lib/apt/lists/*
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+WORKDIR /workspace
+COPY --from=build /workspace/ ./
+USER postgres
+ENTRYPOINT ["bash", "tests/e2e/voice-audio/provider/full-booking/entry.sh"]
