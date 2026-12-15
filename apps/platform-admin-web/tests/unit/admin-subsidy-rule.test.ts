@@ -74,7 +74,14 @@ function mount(
     if (method === "POST" && path === base + "/7/publish") {
       return options.conflict
         ? Response.json(
-            { error: { code: "SUBSIDY_PERIOD_OVERLAP", message: "Overlap" } },
+            {
+              error: {
+                code: "SUBSIDY_PERIOD_OVERLAP",
+                message: "Overlap",
+                retryable: false,
+                trace_id: "test-conflict",
+              },
+            },
             { status: 409 },
           )
         : ok(published);

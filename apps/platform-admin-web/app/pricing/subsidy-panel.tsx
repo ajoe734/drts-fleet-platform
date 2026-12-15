@@ -202,7 +202,7 @@ export function SubsidyPanel() {
             body={t("pricing.banner.publishUnsupported.body")}
           />
         ) : !rules ? (
-          t("pricing.loading")
+          <span role="status">{t("pricing.loadingWorkspace")}</span>
         ) : null}
         {action && writable ? (
           <form

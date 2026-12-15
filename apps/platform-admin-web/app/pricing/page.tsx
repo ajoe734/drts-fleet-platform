@@ -17,6 +17,7 @@ import type {
   DriverFeePlanRecord,
   PlatformPricingRuleRecord,
   ProductRuleCatalog,
+  PublishedSubsidyRule,
   PublishDriverFeePlanCommand,
   PublishPlatformPricingRuleCommand,
 } from "@drts/contracts";
@@ -33,6 +34,8 @@ import {
   type CanvasTableColumn,
   type CanvasTone,
 } from "@drts/ui-web";
+
+import { SubsidyPanel, subsidyTime } from "./subsidy-panel";
 
 type TabId = "passenger" | "driver" | "subsidy" | "history";
 
@@ -51,17 +54,6 @@ type FeePlanRow = DriverFeePlanRecord &
     scope: string;
   };
 
-type SubsidyRow = Record<string, unknown> & {
-  version: string;
-  name: string;
-  status: "published" | "draft";
-  trigger: string;
-  amount: string;
-  scope: string;
-  from: string;
-  to: string;
-};
-
 type HistoryRow = Record<string, unknown> & {
   version: string;
   type: "passenger" | "driver_fee" | "subsidy";
@@ -69,6 +61,7 @@ type HistoryRow = Record<string, unknown> & {
   scope: string;
   publishedAt: string;
   publishedBy: string;
+  publishReason?: string;
   status: "published" | "retired";
 };
 
@@ -339,29 +332,6 @@ const emptyStateStyle = {
   fontSize: 12.5,
 } satisfies CSSProperties;
 
-const FALLBACK_SUBSIDY_ROWS = [
-  {
-    version: "sb_v04",
-    nameKey: "pricing.subsidy.name.wheelchair",
-    status: "published",
-    trigger: "service=wheelchair",
-    amountKey: "pricing.subsidy.amount.wheelchair",
-    scope: "wheelchair",
-    from: "2026-01-01",
-    to: null,
-  },
-  {
-    version: "sb_v05",
-    nameKey: "pricing.subsidy.name.airportNight",
-    status: "published",
-    trigger: "service=airport && hour∈[22,5]",
-    amountKey: "pricing.subsidy.amount.airportNight",
-    scope: "airport_transfer",
-    from: "2026-04-01",
-    to: "2026-06-30",
-  },
-] as const;
-
 const SERVICE_BUCKET_META: Record<
   string,
   {
@@ -396,19 +366,6 @@ const SERVICE_BUCKET_META: Record<
     feeKey: "pricing.bucket.wheelchair.fee",
   },
 };
-
-function buildSubsidyRows(t: TranslateFn): SubsidyRow[] {
-  return FALLBACK_SUBSIDY_ROWS.map((row) => ({
-    version: row.version,
-    name: t(row.nameKey),
-    status: row.status,
-    trigger: row.trigger,
-    amount: t(row.amountKey),
-    scope: row.scope,
-    from: row.from,
-    to: row.to ?? t("pricing.value.open"),
-  }));
-}
 
 function formatRange(t: TranslateFn, from: string, to: string | null) {
   return `${from || t("pricing.value.empty")} ${t("pricing.value.rangeArrow")} ${
@@ -527,6 +484,7 @@ function buildFeePlanRows(
 function buildHistoryRows(
   rules: PlatformPricingRuleRecord[],
   plans: DriverFeePlanRecord[],
+  subsidies: PublishedSubsidyRule[],
   t: TranslateFn,
 ): HistoryRow[] {
   return [
@@ -552,14 +510,15 @@ function buildHistoryRows(
       publishedBy: t("pricing.actor.platformAdmin"),
       status: "published",
     })),
-    ...buildSubsidyRows(t).map<HistoryRow>((row) => ({
-      version: row.version,
+    ...subsidies.map<HistoryRow>((row) => ({
+      version: String(row.version),
       type: "subsidy",
-      name: row.name,
-      scope: row.scope,
-      publishedAt: `${row.from} 00:00`,
-      publishedBy: t("pricing.actor.samplePublisher"),
-      status: row.status === "draft" ? "retired" : "published",
+      name: t("pricing.subsidy.name"),
+      scope: t("pricing.subsidy.owned"),
+      publishedAt: row.publishedAt,
+      publishedBy: row.publishedBy,
+      publishReason: row.publishReason,
+      status: "published",
     })),
   ].sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
 }
@@ -972,10 +931,7 @@ function DriverFeePlanModal({
 
   const isPublish = mode === "publish";
   const submitDisabled =
-    submitting ||
-    !planName.trim() ||
-    !version.trim() ||
-    !serviceFeeBps.trim();
+    submitting || !planName.trim() || !version.trim() || !serviceFeeBps.trim();
 
   return (
     <div style={modalBackdropStyle}>
@@ -1234,11 +1190,30 @@ export default function PricingPage() {
 
   const pricingRows = useMemo(() => buildPricingRows(rules, t), [rules, t]);
   const feePlanRows = useMemo(() => buildFeePlanRows(plans, t), [plans, t]);
+  const [versions, setVersions] = useState<PublishedSubsidyRule[]>([]);
+  const [historyError, setHistoryError] = useState(false);
+  useEffect(() => {
+    if (activeTab !== "history") return;
+    let current = true;
+    setHistoryError(false);
+    setVersions([]);
+    client
+      .listSubsidyRuleVersions()
+      .then((items) => {
+        if (current) setVersions(items);
+      })
+      .catch(() => {
+        if (current) setHistoryError(true);
+      });
+    return () => {
+      current = false;
+    };
+  }, [activeTab, client]);
+
   const historyRows = useMemo(
-    () => buildHistoryRows(rules, plans, t),
-    [plans, rules, t],
+    () => buildHistoryRows(rules, plans, versions, t),
+    [plans, rules, versions, t],
   );
-  const subsidyRows = useMemo(() => buildSubsidyRows(t), [t]);
 
   const activeRule =
     rules.find((rule) => rule.status === "active") ??
@@ -1265,7 +1240,7 @@ export default function PricingPage() {
     return ["all", ...new Set(historyRows.map((row) => row.scope))];
   }, [historyRows]);
   const filteredHistoryRows = useMemo(() => {
-    const now = new Date("2026-06-02T00:00:00Z");
+    const now = new Date();
     return historyRows.filter((row) => {
       if (historyTypeFilter !== "all" && row.type !== historyTypeFilter) {
         return false;
@@ -1305,17 +1280,12 @@ export default function PricingPage() {
       ? t("pricing.action.createPassengerDraft")
       : activeTab === "driver"
         ? t("pricing.action.createDriverDraft")
-        : activeTab === "subsidy"
-          ? t("pricing.action.createSubsidyDraft")
-          : t("pricing.action.viewHistory");
+        : t("pricing.action.viewHistory");
   const publishButtonLabel =
     activeTab === "driver"
       ? t("pricing.action.publishDriverPlan")
-      : activeTab === "subsidy"
-        ? t("pricing.action.publishSubsidyRule")
-        : t("common.publish");
-  const publishSupported =
-    activeTab === "passenger" || activeTab === "driver";
+      : t("common.publish");
+  const publishSupported = activeTab === "passenger" || activeTab === "driver";
   const publishDisabled =
     !publishSupported || (activeTab === "passenger" && !selectedDraft);
   const duplicateDriverPlanWarning =
@@ -1472,34 +1442,6 @@ export default function PricingPage() {
     },
   ];
 
-  const subsidyColumns: CanvasTableColumn<SubsidyRow>[] = [
-    { h: t("pricing.col.versionUpper"), k: "version", mono: true, w: 108 },
-    { h: t("pricing.col.name"), k: "name", w: 220 },
-    {
-      h: t("pricing.col.statusUpper"),
-      w: 108,
-      r: (row) => (
-        <CanvasPill
-          theme={theme}
-          tone={row.status === "published" ? "success" : "warn"}
-          dot
-        >
-          {t(`pricing.status.${row.status}`)}
-        </CanvasPill>
-      ),
-    },
-    { h: t("pricing.col.triggerUpper"), k: "trigger", mono: true, w: 300 },
-    { h: t("pricing.col.amountUpper"), k: "amount", mono: true, w: 160 },
-    { h: t("pricing.col.scopeUpper"), k: "scope", mono: true, w: 140 },
-    {
-      h: t("pricing.col.effectiveUpper"),
-      w: 210,
-      r: (row) => (
-        <span style={monoTextStyle}>{formatRange(t, row.from, row.to)}</span>
-      ),
-    },
-  ];
-
   const historyColumns: CanvasTableColumn<HistoryRow>[] = [
     { h: t("pricing.col.versionUpper"), k: "version", mono: true, w: 108 },
     { h: t("pricing.col.typeUpper"), k: "type", mono: true, w: 132 },
@@ -1508,9 +1450,16 @@ export default function PricingPage() {
     {
       h: t("pricing.col.publishedAtUpper"),
       w: 170,
-      r: (row) => <span style={monoTextStyle}>{row.publishedAt}</span>,
+      r: (row) => (
+        <span style={monoTextStyle}>
+          {row.type === "subsidy"
+            ? subsidyTime(row.publishedAt) + " (Asia/Taipei)"
+            : row.publishedAt}
+        </span>
+      ),
     },
     { h: t("pricing.col.publishedByUpper"), k: "publishedBy", w: 180 },
+    { h: t("pricing.subsidy.reason"), r: (row) => row.publishReason ?? "—" },
     {
       h: t("pricing.col.statusUpper"),
       w: 108,
@@ -1745,58 +1694,59 @@ export default function PricingPage() {
         title={t("pricing.pageTitle")}
         subtitle={t("pricing.pageSubtitle")}
         actions={
-          <>
-            <CanvasBtn
-              theme={theme}
-              icon="plus"
-              disabled={activeTab === "subsidy"}
-              onClick={() => {
-                if (activeTab === "passenger") {
-                  setCreateError(null);
-                  setDraftRuleName(
-                    activeRule?.ruleName ?? "Standard Service Fee",
+          activeTab === "subsidy" ? null : (
+            <>
+              <CanvasBtn
+                theme={theme}
+                icon="plus"
+                onClick={() => {
+                  if (activeTab === "passenger") {
+                    setCreateError(null);
+                    setDraftRuleName(
+                      activeRule?.ruleName ?? "Standard Service Fee",
+                    );
+                    setDraftServiceFeeBps(
+                      String(activeRule?.serviceFeeBps ?? 1500),
+                    );
+                    setDraftReimbMode(
+                      activeRule?.reimbursementMode ?? "platform_funded",
+                    );
+                    setDraftApplicableTo(activeRule?.applicableTo ?? "all");
+                    setCreateModalOpen(true);
+                    return;
+                  }
+                  if (activeTab === "driver") {
+                    openDriverModal("draft");
+                    return;
+                  }
+                  handleTabChange(
+                    activeTab === "history" ? "passenger" : activeTab,
                   );
-                  setDraftServiceFeeBps(
-                    String(activeRule?.serviceFeeBps ?? 1500),
-                  );
-                  setDraftReimbMode(
-                    activeRule?.reimbursementMode ?? "platform_funded",
-                  );
-                  setDraftApplicableTo(activeRule?.applicableTo ?? "all");
-                  setCreateModalOpen(true);
-                  return;
-                }
-                if (activeTab === "driver") {
-                  openDriverModal("draft");
-                  return;
-                }
-                handleTabChange(
-                  activeTab === "history" ? "passenger" : activeTab,
-                );
-              }}
-            >
-              {createDraftLabel}
-            </CanvasBtn>
-            <CanvasBtn
-              theme={theme}
-              variant="primary"
-              icon="check"
-              disabled={publishDisabled}
-              onClick={() => {
-                if (!publishSupported) {
-                  return;
-                }
-                if (activeTab === "driver") {
-                  openDriverModal("publish");
-                  return;
-                }
-                setPublishModalOpen(true);
-                setPublishError(null);
-              }}
-            >
-              {publishButtonLabel}
-            </CanvasBtn>
-          </>
+                }}
+              >
+                {createDraftLabel}
+              </CanvasBtn>
+              <CanvasBtn
+                theme={theme}
+                variant="primary"
+                icon="check"
+                disabled={publishDisabled}
+                onClick={() => {
+                  if (!publishSupported) {
+                    return;
+                  }
+                  if (activeTab === "driver") {
+                    openDriverModal("publish");
+                    return;
+                  }
+                  setPublishModalOpen(true);
+                  setPublishError(null);
+                }}
+              >
+                {publishButtonLabel}
+              </CanvasBtn>
+            </>
+          )
         }
       />
 
@@ -1826,18 +1776,6 @@ export default function PricingPage() {
             icon="check"
             title={t("pricing.banner.receipt.title")}
             body={publishReceipt}
-          />
-        ) : null}
-
-        {!publishSupported && activeTab !== "history" ? (
-          <CanvasBanner
-            theme={theme}
-            tone="warn"
-            icon="warn"
-            title={t("pricing.banner.publishUnsupported.title", {
-              action: publishButtonLabel,
-            })}
-            body={t("pricing.banner.publishUnsupported.body")}
           />
         ) : null}
 
@@ -2370,87 +2308,19 @@ export default function PricingPage() {
           </div>
         ) : null}
 
-        {activeTab === "subsidy" ? (
-          <div style={splitGridStyle}>
-            <CanvasCard theme={theme} padding={0}>
-              <CanvasTable<SubsidyRow>
-                theme={theme}
-                columns={subsidyColumns}
-                rows={subsidyRows}
-              />
-            </CanvasCard>
-
-            <div style={{ display: "grid", gap: 16 }}>
-              <CanvasCard
-                theme={theme}
-                title={t("pricing.card.subsidyLinkage.title")}
-                subtitle={t("pricing.card.subsidyLinkage.subtitle")}
-              >
-                <CanvasDL
-                  theme={theme}
-                  items={[
-                    {
-                      label: t("pricing.col.queueUpper"),
-                      value: "/payments/reimbursements",
-                    },
-                    {
-                      label: t("pricing.col.triggerCountUpper"),
-                      value: String(subsidyRows.length),
-                    },
-                    {
-                      label: t("pricing.col.canonicalVersionUpper"),
-                      value:
-                        catalog?.pricingAuthority.canonicalPricingRuleVersion ??
-                        activeRule?.version ??
-                        t("pricing.value.empty"),
-                    },
-                    {
-                      label: t("pricing.col.reimbursementModeUpper"),
-                      value: activeRule?.reimbursementMode ?? "platform_funded",
-                    },
-                  ]}
-                />
-              </CanvasCard>
-
-              <CanvasCard
-                theme={theme}
-                title={t("pricing.card.override.title")}
-                subtitle={t("pricing.card.subsidyOverride.subtitle")}
-              >
-                <CanvasDL
-                  theme={theme}
-                  items={[
-                    {
-                      label: t("pricing.col.manualOverrideUpper"),
-                      value: manualOverrideActors.join(", "),
-                    },
-                    {
-                      label: t("pricing.col.requiredFieldsUpper"),
-                      value: requiredFields.join(", "),
-                    },
-                    {
-                      label: t("pricing.col.tenantCanSetQuotedFareUpper"),
-                      value: String(
-                        catalog?.pricingAuthority.tenantCanSetQuotedFare ??
-                          false,
-                      ),
-                    },
-                    {
-                      label: t("pricing.col.partnerCanSetQuotedFareUpper"),
-                      value: String(
-                        catalog?.pricingAuthority.partnerCanSetQuotedFare ??
-                          false,
-                      ),
-                    },
-                  ]}
-                />
-              </CanvasCard>
-            </div>
-          </div>
-        ) : null}
+        {activeTab === "subsidy" ? <SubsidyPanel /> : null}
 
         {activeTab === "history" ? (
           <div style={{ display: "grid", gap: 16 }}>
+            {historyError ? (
+              <CanvasBanner
+                theme={theme}
+                tone="warn"
+                icon="warn"
+                title={t("pricing.subsidy.historyError")}
+                body={t("pricing.banner.publishUnsupported.body")}
+              />
+            ) : null}
             <CanvasCard
               theme={theme}
               title={t("pricing.card.historyFilters.title")}
