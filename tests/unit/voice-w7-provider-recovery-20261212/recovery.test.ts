@@ -7892,6 +7892,7 @@ it.each(["search", "reselect", "refine"])(
     else
       await locate({
         mode: "refine",
+        description: "rear",
         field: "dropoff",
         location_task_ref: dropoff.location_task_ref,
         expected_resolution_version: dropoff.resolution_version,
