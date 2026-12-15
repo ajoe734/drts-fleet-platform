@@ -123,6 +123,7 @@ The `prod/v<date>` tag is created when `hourly-promote.yml` successfully merges 
 ### Gate 1: feat → dev (every PR)
 
 - 4 named CI checks: `Commit trailers`, `Runtime mirror guard`, `Smoke acceptance`, `ci-integ`
+- a draft PR reports `ci-integ (draft checkpoint)` instead, so a draft run never satisfies the `ci-integ` requirement
 - internal-tool-only PRs run orchestrator tests without product build/E2E; product and mixed PRs run product gates
 - 0 reviewers required
 - `auto-merge` enabled per PR
@@ -414,8 +415,12 @@ git add <files>
 git commit -m "<TASK-ID>: <summary>" \
   -m "LLM-Agent: <lane>" -m "Task-ID: <TASK-ID>" -m "Reviewer: <reviewer>"
 git push -u origin <lane>/<topic>
-gh pr create --base dev --title "<TASK-ID>: <summary>" ...
+gh pr create --draft --base dev --title "<TASK-ID>: <summary>" ...
 ```
+
+Open worker PRs as drafts. The GitHub bus marks the PR ready after `handoff`, and
+only then does `ci-integ` run the full suite. A PR with no orchestrator task has no
+handoff, so whoever opened it runs `gh pr ready` when it is final.
 
 ### 11.6 Candidate lifecycle is the development closeout
 
