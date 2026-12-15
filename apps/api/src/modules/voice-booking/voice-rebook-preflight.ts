@@ -62,6 +62,19 @@ export function isDispatched(order: OwnedOrderRecord) {
   return order.status === "assigned" || order.status === "driver_accepted";
 }
 
+// ORDERCORE keeps an accepted assignment through pickup and the trip.
+// An order-only edit cannot safely change a journey already in progress.
+export function canPrepareVoiceChange(order: OwnedOrderRecord) {
+  return ![
+    "enroute_pickup",
+    "arrived_pickup",
+    "on_trip",
+    "proof_pending",
+    "completed",
+    "cancelled",
+  ].includes(order.status);
+}
+
 export async function assessChange(
   order: OwnedOrderRecord,
   changes: Changes,

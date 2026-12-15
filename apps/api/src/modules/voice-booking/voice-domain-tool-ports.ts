@@ -18,6 +18,7 @@ import {
   beginPreflight,
   cancellationCommitted,
   bookingCommand,
+  canPrepareVoiceChange,
   changesVehicleNeeds,
   assessChange,
   assignedChangeHash,
@@ -2188,7 +2189,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    if (order.status === "cancelled" || order.status === "completed") {
+    if (!canPrepareVoiceChange(order)) {
       return this.rejected(
         "prepare_booking_change",
         "ORDER_VERSION_CHANGED",
@@ -4088,6 +4089,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         message: "原派車或資格已變更，原單保留，請重新核對或轉人工。",
       } as const;
       if (
+        !canPrepareVoiceChange(currentOrder) ||
         dispatched !== (typeof dispatchHash === "string") ||
         (dispatched &&
           computePayloadHash(proposal.payload) !== proposal.payloadHash)
@@ -4178,6 +4180,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           (current, currentVersion) => {
             if (
               currentVersion !== expectedVersion ||
+              !canPrepareVoiceChange(current) ||
               isDispatched(current) !== dispatched ||
               (assigned &&
                 (!this.stillQualified(qualifyResult) ||
