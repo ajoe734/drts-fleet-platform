@@ -57,8 +57,8 @@ function fn(value, path) {
 // -error branch that exists solely to report a bounded failure, must never
 // itself escape uncaught and leave `entry.spawnOutcome` pending forever.
 function describeError(error) {
-  if (error instanceof Error) return error.message;
   try {
+    if (error instanceof Error) return error.message;
     return String(error);
   } catch {
     return "non_stringifiable_error";
@@ -251,6 +251,27 @@ const claimedProcesses = new WeakSet();
 // `pid`); it is rejected exactly like a currently-claimed handle, without
 // ever attaching a listener or sending it a signal. See the round-5 F1 fix.
 const everAdoptedProcesses = new WeakSet();
+
+// Every handle `driver.spawn()` has *ever* returned to this module
+// instance, regardless of whether this module went on to adopt it — see
+// the round-10 F1 fix. `everAdoptedProcesses` above only remembers handles
+// that passed every ownership check and were legitimately claimed; a
+// handle a *different*, earlier namespace's own `spawn()` already offered
+// and this module *rejected* (e.g. for self-reporting that earlier
+// namespace's own foreign identity, never this one's) is still a handle a
+// driver has shown this module once already. Without this record, a later
+// namespace whose own `isolation` happens to match whatever that exact
+// object's self-report currently claims — whether because a driver
+// mutated it, or because it is the same already-existing, non-isolated
+// instance replayed under a name that now happens to agree — would pass
+// `foreignAtSpawn` cleanly and be legitimately adopted, exactly the
+// "existing instance eventually gets waved through" gap a prior round's
+// own test for this scenario encoded as correct. Whether this module has
+// already been shown a given object, under any namespace, for any reason,
+// is judged independently of — and before — whatever that object
+// currently claims about itself; see the rejection gate in `startRuntime`
+// that reads this set immediately after every `driver.spawn()` call.
+const everOfferedProcesses = new WeakSet();
 
 // Every process *identity* (`pid`) this module has ever taken ownership of,
 // independent of which JS wrapper object reported it. This is what actually
@@ -697,6 +718,21 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
   const realDeadlineAtMs = Date.now() + timeoutMs;
   const startedAtMs = now();
   const deadlineAtMs = startedAtMs + timeoutMs;
+  // The backstop timer below must fire at `realDeadlineAtMs`, not
+  // `timeoutMs` from *this* instant — see the round-9 F3 fix. `now()` just
+  // above is itself an external, untrusted call that can burn an arbitrary
+  // amount of genuine wall-clock time before returning (the same busy-wait
+  // the round-8 F3 fix already accounts for when pinning `realDeadlineAtMs`
+  // itself); arming a fresh full-`timeoutMs` timer *after* that call
+  // returns would let the backstop fire that same stolen duration late,
+  // silently re-opening the exact "treat the buffer as a success window"
+  // gap the round-6 F3 fix closed. If `now()` alone already consumed the
+  // entire budget, there is nothing left to bound a poll with: report
+  // `timedOut` immediately rather than ever invoking `probe()`.
+  const backstopDelayMs = Math.max(realDeadlineAtMs - Date.now(), 0);
+  if (backstopDelayMs === 0) {
+    return { outcome: "timedOut", waitedMs: timeoutMs };
+  }
   const abort = { fired: false, signal: null };
   let resolveAbortSignal;
   abort.signal = new Promise((resolve) => {
@@ -708,7 +744,7 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
       abort.fired = true;
       resolveAbortSignal();
       resolve({ outcome: "timedOut" });
-    }, timeoutMs);
+    }, backstopDelayMs);
   });
   try {
     const result = await Promise.race([
@@ -775,27 +811,34 @@ function safeKill(child, signal) {
 // broken driver clock can never make this round's own cleanup hang, and an
 // exit confirmed early never leaves a dangling timer resource behind.
 //
-// `realDeadlineAtMs` is read *before* `safeKill`'s very first call — see the
-// round-8 F3 fix. `child.kill()` is an external, untrusted call this
+// `realDeadlineAtMs` is the caller's — see the round-9 F3 fix. `release()`
+// (this function's only caller) computes it synchronously, the instant
+// `cancelRuntime`/`stopRuntime` first calls `release()`, *before* that
+// function's own `await entry.spawnOutcome`. Computing it fresh in here
+// instead (as a prior round did) would only start the stop-deadline clock
+// once this function actually runs — arbitrarily later than the caller's
+// own request, by however long `spawn()`/the readiness probe/the caller's
+// own busy-wait between requesting release and this function finally
+// starting took. `child.kill()` is itself an external, untrusted call this
 // function cannot bound from the outside; one that itself blocks
-// synchronously for longer than `stopTimeoutMs` before ever returning must
-// not let that already-elapsed time go unaccounted for simply because every
-// wait below would otherwise start counting a fresh `graceMs`/remaining-ms
-// duration only once this function resumes from that call. Both the grace
-// and kill waits below are sized against *remaining* time to this one fixed
-// deadline, not fresh fixed durations, and a confirmed exit observed only
-// after that deadline has already passed is never read back as success —
-// it still stops the process from being re-signalled or left unmanaged, but
-// is reported `confirmed: false`, exactly like a real timeout. See
-// runtime.md's own "If the process does not confirm its exit within this
-// round's `stopTimeoutMs`... never a false `cancelled`/`stopped`" invariant.
-async function terminate(entry) {
+// synchronously for longer than the time remaining to this deadline before
+// ever returning must not let that already-elapsed time go unaccounted for
+// simply because every wait below would otherwise start counting a fresh
+// `graceMs`/remaining-ms duration only once this function resumes from that
+// call. Both the grace and kill waits below are sized against *remaining*
+// time to this one fixed deadline, not fresh fixed durations, and a
+// confirmed exit observed only after that deadline has already passed is
+// never read back as success — it still stops the process from being
+// re-signalled or left unmanaged, but is reported `confirmed: false`,
+// exactly like a real timeout. See runtime.md's own "If the process does
+// not confirm its exit within this round's `stopTimeoutMs`... never a false
+// `cancelled`/`stopped`" invariant.
+async function terminate(entry, realDeadlineAtMs) {
   if (entry.exitInfo) return { confirmed: true, exitInfo: entry.exitInfo };
   const child = entry.process;
   const exited = waitForExit(entry);
   const stopTimeoutMs = entry.stopTimeoutMs;
   const graceMs = Math.min(entry.stopGraceMs, stopTimeoutMs);
-  const realDeadlineAtMs = Date.now() + stopTimeoutMs;
 
   let backstopTimer;
   const backstop = new Promise((resolve) => {
@@ -869,8 +912,22 @@ async function terminate(entry) {
 // while `startRuntime` is still inside `driver.spawn()` now waits for that
 // call to actually finish instead of concluding "nothing to release" from a
 // process field that simply hasn't been assigned yet.
+//
+// `realDeadlineAtMs` is computed here, synchronously, on this function's
+// first call for this entry — before the `entry.releasePromise` memo is
+// even created — and handed to `terminate()` below rather than letting
+// that function compute its own fresh deadline once it finally runs. See
+// the round-9 F3 fix: `cancelRuntime`/`stopRuntime` both call `release()`
+// as their very first async step, so this is the earliest point this
+// round's own stop-deadline clock can start; computing it instead inside
+// `terminate()` — reached only after `await entry.spawnOutcome` below,
+// itself possibly still waiting on a slow `driver.spawn()`/pre-start probe
+// — would silently grant extra, unaccounted-for real time to whatever
+// caused that wait, the same "treat an external call's own latency as free
+// time" gap the round-8 F3 fix already closed for `boundedWait`.
 function release(entry) {
   if (entry.releasePromise) return entry.releasePromise;
+  const realDeadlineAtMs = Date.now() + entry.stopTimeoutMs;
   let resolveRelease;
   entry.releasePromise = new Promise((resolve) => {
     resolveRelease = resolve;
@@ -901,7 +958,7 @@ function release(entry) {
         resolveRelease({ confirmed: true });
         return;
       }
-      const result = await terminate(entry);
+      const result = await terminate(entry, realDeadlineAtMs);
       // Only detach exit/error tracking, and drop this entry's own process
       // reference, once this module actually *knows* the process exited —
       // see the round-5 F2/F4 fix: doing either while that is still
@@ -1018,7 +1075,9 @@ function outcome(status, extra = {}) {
  * process handle that self-reports (via optional `environment`/
  * `runNamespaceHash` own-properties) a different authorized target than
  * this round's own `isolation` claim (`foreignAtSpawn`), one whose shape
- * doesn't expose a stable `pid` identity, or one whose `pid` (or JS object
+ * doesn't expose a stable `pid` identity, one this module has already been
+ * shown before under any namespace regardless of what it currently
+ * self-reports, or one whose `pid` (or JS object
  * identity) this module has already claimed under any namespace — a driver
  * that hands back a foreign, existing, foreign-round, or
  * differently-wrapped-but-aliased handle is rejected before any listener is
@@ -1029,15 +1088,23 @@ export async function startRuntime(request) {
   const { isolation, build, driver, readyTimeoutMs } = request;
   const stopTimeoutMs = request.stopTimeoutMs ?? readyTimeoutMs;
   const { environment, runNamespaceHash, candidateSha } = isolation;
-  // A plain snapshot, captured once, right after shape validation and
+  // A frozen snapshot, captured once, right after shape validation and
   // before `driver.spawn()` is ever called — never the live `isolation`
   // object itself. See the round-9 F1 fix on `foreignAtSpawn`: `spawn()` is
   // the caller's own closure and may hold this exact `isolation` object by
   // reference; comparing a spawned handle's self-report against this frozen
   // -by-construction copy, rather than against `isolation` read again after
   // `spawn()` has already run, is immune to anything that call does to the
-  // object it closed over.
-  const authorizedIdentity = { environment, runNamespaceHash, candidateSha };
+  // object it closed over. `Object.freeze` (round-10 F1 fix) closes the
+  // companion gap: this exact object is now also handed to `driver.spawn()`
+  // itself (below) as its own authorized-target argument, so a driver is
+  // never able to mutate the one value this round's own ownership check
+  // compares every spawned handle's self-report against.
+  const authorizedIdentity = Object.freeze({
+    environment,
+    runNamespaceHash,
+    candidateSha,
+  });
 
   if (registry.has(runNamespaceHash)) {
     return outcome("failed", {
@@ -1179,9 +1246,35 @@ export async function startRuntime(request) {
     );
   }
 
+  // A reentrant `cancelRuntime(runNamespaceHash)` call — triggered as a side
+  // effect of merely reading one of the caller-controlled values already
+  // read above (e.g. a getter on `build`'s own fields) — may have already
+  // landed by this point, synchronously, before this function ever reaches
+  // `driver.spawn()`. See the round-9 F3 fix: that reentrant call's own
+  // `release()` is already awaiting `entry.spawnOutcome` above; spawning
+  // anyway here would still hand this round a real process only to
+  // immediately terminate it, `driver.spawn()` having been called (and a
+  // signal sent) for an attempt this module already knows was cancelled
+  // before it ever started. Checked last, right before the one call this
+  // module can still avoid making at all — no earlier check in this
+  // function can substitute for it, since cancellation can land at any
+  // point up to this exact line.
+  if (entry.cancelRequested) {
+    resolveSpawnOutcome({ child: null });
+    return settleStarting(
+      entry,
+      outcome("cancelled", { runNamespaceHash, candidateSha }),
+    );
+  }
+
   let child;
   try {
-    child = driver.spawn();
+    // The frozen `authorizedIdentity` snapshot is handed to `driver.spawn()`
+    // itself — see the round-10 F1 fix — so an authorized, well-behaved
+    // driver has what it needs to mint a genuinely new handle attesting
+    // *this* round's own target, rather than this module having to infer
+    // that solely from whatever the returned handle chooses to self-report.
+    child = driver.spawn(authorizedIdentity);
   } catch (error) {
     resolveSpawnOutcome({ child: null });
     return settleStarting(
@@ -1194,6 +1287,20 @@ export async function startRuntime(request) {
       }),
     );
   }
+
+  // Round-10 F1 fix: record that this module has now been shown this exact
+  // object, independent of whatever this attempt goes on to decide about
+  // it — `alreadyOffered` (read below, *after* the `foreignAtSpawn` check)
+  // is what rejects a handle a different, earlier namespace's own
+  // `driver.spawn()` already offered, no matter what it currently
+  // self-reports. See `everOfferedProcesses`'s own comment for the
+  // "existing instance" gap this closes. Membership is checked before this
+  // exact call's own offering is recorded, so the very first namespace to
+  // ever see a given object always reads `false` here and proceeds
+  // normally through the checks below.
+  const isObjectHandle = child !== null && typeof child === "object";
+  const alreadyOffered = isObjectHandle && everOfferedProcesses.has(child);
+  if (isObjectHandle) everOfferedProcesses.add(child);
 
   // F1 fix (round-8): this is the one and only point, for this attempt,
   // that ever judges whether `child` belongs to a different execution —
@@ -1226,6 +1333,35 @@ export async function startRuntime(request) {
       entry,
       outcome("failed", {
         reason: "process_authorization_mismatch",
+        runNamespaceHash,
+        candidateSha,
+      }),
+    );
+  }
+
+  // Round-10 F1 fix: `foreignAtSpawn` just above only ever rejects a
+  // self-report that *disagrees* with this round's own authorized target —
+  // it has nothing to say about a handle whose self-report now happens to
+  // *agree*, even though a different, earlier namespace's own `spawn()`
+  // already offered this exact object (and was rejected, there, for
+  // disagreeing with *that* namespace's own target instead). `alreadyOffered`
+  // (computed immediately after `driver.spawn()` returned, above) is what
+  // closes that gap: an object this module has already been shown once,
+  // under any namespace, is never adopted by a later one just because its
+  // self-report — mutable, and never proof of which execution actually
+  // spawned it — currently matches. Still zero probe, zero signal; the
+  // guard-skip condition mirrors the identical one in the
+  // `activelyOwnedElsewhere` branch below, for the same reason (this
+  // object's true owner, if any, already has its own real listener).
+  if (alreadyOffered) {
+    if (!claimedProcesses.has(child)) {
+      guardAgainstUnlistenedError(child);
+    }
+    resolveSpawnOutcome({ child: null });
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "process_handle_reused",
         runNamespaceHash,
         candidateSha,
       }),

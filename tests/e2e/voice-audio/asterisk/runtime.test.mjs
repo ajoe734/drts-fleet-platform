@@ -3678,17 +3678,21 @@ test("startRuntime rejects a handle self-reporting this round's own environment 
   assert.deepEqual(process_.calls, []);
 });
 
-// F1 (round-9) "existing instance" case, and F2 (round-9) listener
-// regression: a handle whose own fields genuinely match a *different*,
-// still-unclaimed namespace's identity is correctly rejected for a second
-// namespace it does not belong to — and, separately, once the first
-// namespace's own legitimate `startRuntime` call later adopts that exact
-// same handle, its real "error" listener must be the only one left on it:
-// not stacked on top of the best-effort guard the earlier rejection
-// attached while the handle was still unowned (the guard is revoked in
-// favor of the real listener — see `revokeUnlistenedErrorGuard`), and not
-// left behind once that owner's own stop cleanly detaches it.
-test("a handle rejected once for a different namespace, then legitimately adopted by its own namespace, ends up with exactly one error listener, never stacked, never leaked", async () => {
+// F1 (round-10): a prior round's own test for this exact "existing
+// instance" scenario asserted that once a handle is rejected for a
+// different, foreign namespace, a *second* namespace whose own `isolation`
+// happens to match that handle's self-report may then legitimately adopt
+// it — encoding the very gap the round-10 review found as correct
+// behavior. A handle `driver.spawn()` has already returned once, to *any*
+// namespace, for *any* reason, must never be adopted later just because
+// its self-report (mutable, and never proof of which execution actually
+// spawned it) now happens to agree with a different caller's own claim;
+// see `everOfferedProcesses`'s own comment in runtime.mjs. Both attempts
+// below are now rejected — zero probe, zero signal — and the best-effort
+// guard attached by the first rejection is never joined by a second,
+// stacked listener when the second, "legitimate-looking" attempt is itself
+// also rejected rather than adopting the handle.
+test("a handle rejected once for a different namespace is never legitimately adopted by a later namespace its self-report happens to match", async () => {
   const nsOwner = freshNamespace();
   const nsOther = freshNamespace();
   const ownerIsolation = isolation(nsOwner);
@@ -3713,6 +3717,7 @@ test("a handle rejected once for a different namespace, then legitimately adopte
     1,
     "the rejected attempt's best-effort guard is the only listener so far",
   );
+  assert.deepEqual(process_.calls, []);
 
   const ownerResult = await startRuntime({
     isolation: ownerIsolation,
@@ -3726,20 +3731,17 @@ test("a handle rejected once for a different namespace, then legitimately adopte
     readyTimeoutMs: 500,
     stopTimeoutMs: 150,
   });
-  assert.equal(ownerResult.status, "ready");
+  assert.equal(ownerResult.status, "failed");
+  assert.equal(ownerResult.reason, "process_handle_reused");
   assert.equal(
     process_.listenerCount("error"),
     1,
-    "the owner's real listener must replace the earlier guard, never stack alongside it",
+    "an already-offered handle's second, rejected attempt never stacks a second guard listener",
   );
-
-  const stopResult = await stopRuntime(nsOwner);
-  assert.equal(stopResult.status, "stopped");
-  assert.deepEqual(process_.calls, ["SIGTERM"]);
-  assert.equal(
-    process_.listenerCount("error"),
-    0,
-    "the owner's clean stop must detach its own listener down to zero, with nothing leaked behind",
+  assert.deepEqual(
+    process_.calls,
+    [],
+    "a handle no namespace ever legitimately adopted is never signalled",
   );
 });
 
@@ -3918,6 +3920,211 @@ test("a ready-then-stopped attempt's own pre-start evidence becomes collectible 
     undefined,
     "the pre-start evidence object (and anything its own getters close over) must become collectible",
   );
+});
+
+// --- round-10 regressions -------------------------------------------------
+//
+// Each case below reproduces a finding the round-10 review demonstrated
+// still reaches against the round-9 candidate
+// (`5544b2c611415eb562d34d9e9be70863bf1741e4`), using the exact shape of its
+// own repro (restated against this file's own fixtures/doubles). See
+// runtime.md's own round-10 table for the full writeup.
+
+// F2/F4 (round-10): `describeError`'s own `error instanceof Error` check and
+// `error.message` read previously happened *outside* its own try/catch — a
+// `message` accessor that itself throws (not merely a non-stringifiable
+// value, the round-9 F2/F4 trigger above) escaped uncaught from a branch
+// that exists solely to report a bounded failure.
+test("startRuntime settles as a bounded spawn_failed, never an unhandled throw, when the thrown error's own message getter throws", async () => {
+  const ns = freshNamespace();
+  const thrown = Object.defineProperty(new Error("placeholder"), "message", {
+    get() {
+      throw new Error("message read failed");
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => {
+        throw thrown;
+      },
+      probePreStart: () => undefined,
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "spawn_failed");
+  assert.equal(result.detail, "non_stringifiable_error");
+});
+
+// F2/F4 (round-10) companion: the same throwing-`message` error, delivered
+// asynchronously via the process's own "error" event while this attempt is
+// still waiting for ready, must settle `attachExitTracking`'s own `onError`
+// the same bounded way, not escape uncaught out of the event emitter.
+test("startRuntime treats a process error whose own message getter throws as a bounded partial failure, never an unhandled throw", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const driver = driverFor(process_, { probePreStart: () => undefined });
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 5000,
+  });
+  const thrown = Object.defineProperty(new Error("placeholder"), "message", {
+    get() {
+      throw new Error("message read failed");
+    },
+  });
+  process_.emit("error", thrown);
+  const result = await startPromise;
+  assert.equal(result.reason, "process_exited_before_ready");
+  assert.equal(result.detail.error, "non_stringifiable_error");
+});
+
+// F3(a) (round-10): `boundedWait`'s real backstop timer previously armed a
+// fresh, full `timeoutMs` delay *after* the injected `now()` call returned,
+// rather than the remaining time to `realDeadlineAtMs` (pinned, per the
+// round-8 F3 fix, before that call). A `now()` whose own first call busy
+// -waits part of the budget — but not all of it, unlike the round-8 F3 test
+// above, which busy-waits past the entire deadline — must still have its
+// backstop fire at the real deadline, not at the busy-wait's own latency
+// added on top of a fresh `timeoutMs`.
+test("a readiness wait whose first injected now() call partially consumes the budget still sends SIGTERM at the real deadline, not deadline-plus-latency", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const startedAtMs = Date.now();
+  let sigtermAtMs = null;
+  const realKill = process_.kill.bind(process_);
+  process_.kill = function (signal) {
+    if (signal === "SIGTERM" && sigtermAtMs === null) {
+      sigtermAtMs = Date.now() - startedAtMs;
+    }
+    return realKill(signal);
+  };
+  let calls = 0;
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => new Promise(() => {}), // never resolves
+      now: () => {
+        calls += 1;
+        if (calls === 1) {
+          const until = Date.now() + 75;
+          while (Date.now() < until) {
+            // Simulate a slow first clock read that consumes most, but not
+            // all, of this round's own readyTimeoutMs budget.
+          }
+        }
+        return 0;
+      },
+      pollIntervalMs: 1,
+      stopGraceMs: 10,
+    },
+    readyTimeoutMs: 100,
+    stopTimeoutMs: 100,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.equal(result.waitedMs, 100);
+  assert.ok(
+    sigtermAtMs !== null && sigtermAtMs < 150,
+    `SIGTERM must land near the real ~100ms deadline, not ~175ms (deadline + the first now() call's own 75ms latency); got ${sigtermAtMs}ms`,
+  );
+});
+
+// F3(b) (round-10): `terminate()` previously computed its own real stop
+// deadline fresh, inside `release()`'s async IIFE, only once that IIFE
+// actually resumed from `await entry.spawnOutcome` — not synchronously, the
+// instant `cancelRuntime`/`stopRuntime` first called `release()`. A driver
+// that busy-waits inside `spawn()` (here, triggered reentrantly by
+// `cancelRuntime` called from inside `spawn()` itself, before it returns)
+// must not get that busy-wait's own duration for free, on top of a fresh
+// `stopTimeoutMs` started only once `spawn()` finally returns.
+test("cancelRuntime reports a bounded cancel_timeout, never a false cancelled, when spawn() itself busy-waits past stopTimeoutMs before ever returning", async () => {
+  const ns = freshNamespace();
+  // A handle that confirms its own exit synchronously, inside kill() itself
+  // — unlike `FakeProcess`'s own `setImmediate`-deferred exit — so this
+  // test's own assertion is not racing Node's own timer-vs-immediate
+  // ordering once the deadline has already elapsed by the time `terminate()`
+  // ever gets to send a signal at all.
+  const process_ = new EventEmitter();
+  process_.calls = [];
+  process_.pid = nextPid++;
+  process_.kill = (signal) => {
+    process_.calls.push(signal);
+    process_.emit("exit", null, signal);
+  };
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => {
+        // Reentrant: fires before this call ever returns, synchronously
+        // setting entry.cancelRequested and starting release()'s own
+        // deadline — well before this busy-wait below ever finishes.
+        cancelRuntime(ns);
+        const until = Date.now() + 45;
+        while (Date.now() < until) {
+          // Simulate a slow spawn.
+        }
+        return process_;
+      },
+      probePreStart: () => new Promise(() => {}),
+      pollIntervalMs: 1,
+      stopGraceMs: 10,
+    },
+    readyTimeoutMs: 1000,
+    stopTimeoutMs: 20,
+  });
+  const result = await startPromise;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "cancel_timeout");
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F3(c) (round-10): `startRuntime` previously called `driver.spawn()`
+// unconditionally, even when `entry.cancelRequested` had already been set by
+// a reentrant `cancelRuntime` call triggered as a side effect of reading one
+// of this function's own already-validated caller-controlled values (here,
+// `build.asteriskVersion`'s own getter) — spawning (and then immediately
+// signalling) a process for an attempt this module already knew was
+// cancelled before it ever started.
+test("startRuntime never calls driver.spawn() when build's own getter reentrantly cancels this namespace first", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  let spawnCalls = 0;
+  const b = build(ns);
+  Object.defineProperty(b, "asteriskVersion", {
+    get() {
+      cancelRuntime(ns);
+      return PINS.asteriskVersion;
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: b,
+    driver: {
+      spawn: () => {
+        spawnCalls += 1;
+        return process_;
+      },
+      probePreStart: () => new Promise(() => {}),
+      pollIntervalMs: 1,
+      stopGraceMs: 10,
+    },
+    readyTimeoutMs: 1000,
+    stopTimeoutMs: 100,
+  });
+  assert.equal(result.status, "cancelled");
+  assert.equal(spawnCalls, 0);
+  assert.deepEqual(process_.calls, []);
 });
 
 // --- inspectRuntime -----------------------------------------------------
