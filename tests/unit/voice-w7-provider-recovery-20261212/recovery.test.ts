@@ -1032,6 +1032,18 @@ it("rejects old proposals and completed task retries, then permits fresh prepare
 
 it("detaches a hung mutation and queued reads without sending late results or replaying caller refs", async () => {
   const f = await setup();
+  // The dropped request must be verifiable without its HTTP callback.
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  const old = f.wires[0]!;
+  old.ready();
+  old.start("seed-response");
+  old.propose("seed-response", "seed", "prepare_booking", {
+    ...booking("seed"),
+    dropoff_location_ref: "earlier-trip",
+  });
+  await tick();
+  expect(old.outputs()).toEqual([["seed", "ok"]]);
   const gate = deferred();
   const execute = f.api.executeToolCall.bind(f.api);
   const oldCall = vi
@@ -1041,21 +1053,23 @@ it("detaches a hung mutation and queued reads without sending late results or re
       await gate.ready;
       return result;
     });
-  const old = f.wires[0]!;
-  old.ready();
   inbound(f, 0x1e);
   old.start("old-response");
   old.propose("old-response", "late", "prepare_booking", booking("next"));
   old.propose("old-response", "queued");
   await tick();
   expect(oldCall).toHaveBeenCalledOnce();
-  expect(f.calls[0]!.trustedContext.sourceUtteranceRefs).not.toHaveLength(0);
+  expect(f.calls.at(-1)!.trustedContext.sourceUtteranceRefs).not.toHaveLength(
+    0,
+  );
   old.close();
   expect(oldCall.mock.calls[0]![3]?.aborted).toBe(true);
   await tick(250);
   const next = f.wires[1]!;
   next.ready();
   await tick();
+  expect(restoredPreparation(next, 1).args).toMatchObject({ task_ref: "next" });
+  f.store.execute = undefined; // Unrelated knowledge service.
   next.start("fresh-response");
   next.propose("fresh-response", "new");
   await tick();
@@ -3093,8 +3107,16 @@ async function completedRefund(
     "prior",
   );
   expect(prepared.outcome).toBe("ok");
-  const proposal = d.proposals.get(String(prepared.data.proposal_ref))!;
-  const proposal_ref = proposal.proposalRef;
+  return confirmRefund(f, d, String(prepared.data.proposal_ref));
+}
+
+async function confirmRefund(
+  f: Fixture,
+  d: ReturnType<typeof domain>,
+  proposal_ref: string,
+) {
+  const eligibility = d.state.eligibility;
+  const proposal = d.proposals.get(proposal_ref)!;
   const presented = await d.invoke(
     {
       name: "present_confirmation",
@@ -4642,14 +4664,14 @@ async function interruptedPreparation(
 
 it.each(
   interruptedTools.flatMap((name) =>
-    ["response", "none"].map((pause) => [name, pause] as const),
+    (["response", "none"] as const).map((pause) => [name, pause] as const),
   ),
 )(
   "VA-R06 O restores the same %s with a pause at %s before allowing another prepare",
   async (name, pause) => {
     const { f, d, wire, original, gate, resume } = await interruptedPreparation(
       name,
-      pause as "response" | "none",
+      pause,
     );
     const next = await resume();
     expect(f.route.isConnected()).toBe(true);
@@ -4741,7 +4763,7 @@ it.each([
     if (reason === "wrong effect") original.effect = "cancel_booking";
     if (reason === "wrong target") original.payload.bookingRef = "other";
     if (reason === "revoked") d.state.authorizedOrders = [];
-    if (reason === "lease") d.state.session.leaseEpoch++;
+    if (reason === "lease") d.state.session.leaseEpoch = 9;
     if (reason === "snapshot write")
       vi.spyOn(f.api, "persistDialogueSnapshot").mockRejectedValue(
         new Error("no storage"),
@@ -4770,3 +4792,30 @@ it.each([
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+
+it("VA-R06 O reconciles a committed refund before resumption without offering another preparation", async () => {
+  const { f, d, original, gate, resume, args } =
+    await interruptedPreparation("prepare_refund");
+  const { resultRef } = await confirmRefund(f, d, original.proposalRef);
+  const next = await resume();
+  expect(restoredProjection(next).tasks[1]).toMatchObject({
+    task_ref: original.taskRef,
+    operation_ref: original.operationRef,
+    status: "succeeded",
+    resource_ref: resultRef,
+    revalidation_required: false,
+  });
+  expect(restoredProjection(next).tasks[1]?.revalidation).toBeUndefined();
+  next.start("retry");
+  next.propose("retry", "again", "prepare_refund", args);
+  gate.release();
+  await tick();
+  expect(next.outputs()).toEqual([["again", "rejected"]]);
+  expect(f.store.writes[1]?.content.tasks?.[1]).toMatchObject({
+    activeProposalRef: null,
+    status: "succeeded",
+    operationRef: original.operationRef,
+  });
+  expect(d.executeRefund).toHaveBeenCalledOnce();
+  expect(d.intents).toHaveLength(2);
+});
