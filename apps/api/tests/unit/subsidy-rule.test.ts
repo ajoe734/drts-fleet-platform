@@ -73,6 +73,7 @@ describe("platform subsidy rules", () => {
     { ...period, effectiveFrom: "2026-12-15T00:00" },
     { ...period, effectiveFrom: "2026-02-30T01:00:00Z" },
     { ...period, effectiveFrom: end },
+    { ...period, effectiveTo: "2026-12-14T16:00:00Z" },
     { ...period, effectiveTo: "2026-12-14T15:59:59Z" },
   ])("rejects unsupported policies or invalid periods %j", async (input) => {
     await expect(api.create(input)).rejects.toMatchObject({
@@ -105,6 +106,23 @@ describe("platform subsidy rules", () => {
     await expect(api.delete("1", "1abc")).rejects.toMatchObject({
       code: "SUBSIDY_INVALID_VERSION",
     });
+  });
+
+  it("refuses valid requests without durable audit storage instead of serving demo data", async () => {
+    const unavailable = new SubsidyRuleController(
+      new SubsidyRuleRepository(db, new AuditLogRepository()),
+    );
+    const failure = { status: 503, code: "SUBSIDY_STORAGE_UNAVAILABLE" };
+    await expect(unavailable.list()).rejects.toMatchObject(failure);
+    await expect(unavailable.versions()).rejects.toMatchObject(failure);
+    await expect(unavailable.create(period)).rejects.toMatchObject(failure);
+    await expect(
+      unavailable.update("1", { revision: 1, effectiveFrom: start }),
+    ).rejects.toMatchObject(failure);
+    await expect(unavailable.delete("1", "1")).rejects.toMatchObject(failure);
+    await expect(
+      unavailable.publish("1", { revision: 1, reason: "approval" }, identity),
+    ).rejects.toMatchObject(failure);
   });
 });
 
