@@ -1437,7 +1437,11 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   type Intent = Parameters<VoiceBookingRepository["createOrGetTaskIntent"]>[0];
   type Proposal = Parameters<VoiceBookingRepository["createProposal"]>[0];
   const intents: Intent[] = [];
-  const rows = new Map<string, Intent & { intentId: string; status: string }>();
+  const rows = new Map<
+    string,
+    Intent & { intentId: string; status: string; boundOrderId?: string }
+  >();
+  const receipts = new Map<string, object>();
   const proposals = new Map<
     string,
     Proposal & { proposalId: string; status: string }
@@ -1458,7 +1462,22 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   const query = vi.fn(async (sql: string, args: unknown[]) => {
     if (sql.includes("UPDATE voice.intent")) {
       const row = [...rows.values()].find((r) => r.intentId === args[0])!;
-      Object.assign(row, { targetResourceRef: args[2], status: args[3] });
+      Object.assign(row, {
+        boundOrderId: args[1],
+        targetResourceRef: args[2],
+        status: args[3],
+      });
+    }
+    if (sql.includes("INSERT INTO voice.command_receipt")) {
+      const [command_id, intentId, brand_id, call_id, , order_id] = args;
+      receipts.set(String(intentId), {
+        command_id,
+        brand_id,
+        call_id,
+        order_id,
+        receipt_status: "succeeded",
+      });
+      return { rows: [{ command_id }] };
     }
     if (sql.includes("FROM voice.intent")) {
       const row = rows.get(String(args[1]));
@@ -1476,6 +1495,8 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
               target_resource_type: row.targetResourceType,
               status: row.status,
               intent_status: row.status,
+              bound_order_id: row.boundOrderId,
+              ...receipts.get(row.intentId),
               created_at: new Date(),
               updated_at: new Date(),
             },
@@ -1504,7 +1525,13 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     if (sql.includes("FROM voice.proposal")) {
       return {
         rows: [...proposals.values()]
-          .filter((p) => p.status === "consumed")
+          .filter(
+            (p) =>
+              p.voiceSessionId === args[0] &&
+              p.intentId === args[1] &&
+              p.operationRef === args[2] &&
+              p.status === "consumed",
+          )
           .map((p) => ({ proposal_ref: p.proposalRef })),
       };
     }
@@ -1624,6 +1651,21 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
         {} as never,
       ),
       contacts: { getCallbackContactVersion: async () => 1 },
+      commands: { enqueue: vi.fn() },
+      sessionRepository: { findAssertedCallerPhone: async () => "0900000000" },
+      drafts: {
+        qualifyResolved: async (
+          _sid: string,
+          req: Record<string, unknown>,
+        ) => ({
+          bookingRequirements: req.requirements,
+          bookingQualification: {
+            pickup: req.pickup,
+            dropoff: req.dropoff,
+            timingMode: req.timingMode,
+          },
+        }),
+      },
     } as never,
     undefined,
     undefined,
@@ -1631,6 +1673,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       otp: callbackOtpProvider(),
       complaints: { createComplaintCase: submitReview },
       ownedMobility: {
+        createVoiceOrder: async (order: object) => order,
         getOrderForRead: async (orderId: string) => ({
           orderId,
           status: "pending",
@@ -2241,12 +2284,18 @@ it("VA-R06 B does not accept a changed payload on the same tool event", async ()
 });
 
 it("VA-R06 B permits a distinct task after acceptance without reusing its operation", async () => {
-  const { invoke, row, rows } = await preparedDomain();
-  row.status = "committed";
-  const result = await invoke(prepare("different"));
+  const { d, original } = await completedTrip(false);
+  const result = await d.invoke({
+    name: "prepare_booking",
+    args: {
+      ...booking("different"),
+      timing: { mode: "on_demand" },
+      dropoff_location_ref: "elsewhere",
+    },
+  });
   expect(result.outcome).toBe("ok");
-  expect(result.data.operation_ref).not.toBe(row.operationRef);
-  expect(rows.size).toBe(2);
+  expect(result.data.operation_ref).not.toBe(original.operationRef);
+  expect(d.rows.size).toBe(2);
 });
 
 it.each(["media.ready", "call.media_attached"])(
@@ -2354,6 +2403,10 @@ it("VA-R06 D refuses to reopen a late success as a draft on the next disconnect"
 
 it("VA-R06 D retires a new proposal on receipt and permits a distinct task", async () => {
   const f = await setup();
+  // This separate task was already issued while collecting locations.
+  Object.assign(f.snapshot.content.tasks, {
+    2: { kind: "booking", task_ref: "another", status: "collecting" },
+  });
   const next = await drop(f);
   next.ready();
   await tick();
@@ -2366,7 +2419,10 @@ it("VA-R06 D retires a new proposal on receipt and permits a distinct task", asy
     proposal_ref: "new-proposal",
   });
   next.propose("new", "retry", "prepare_booking", booking("next"));
-  next.propose("new", "another", "prepare_booking", booking("another"));
+  next.propose("new", "another", "prepare_booking", {
+    ...booking("another"),
+    dropoff_location_ref: "elsewhere",
+  });
   await tick();
   expect(next.outputs()).toEqual([
     ["fresh", "ok"],
@@ -3112,12 +3168,11 @@ async function completedRefund(
   return confirmRefund(f, d, String(prepared.data.proposal_ref));
 }
 
-async function confirmRefund(
+async function confirmProposal(
   f: Fixture,
   d: ReturnType<typeof domain>,
   proposal_ref: string,
 ) {
-  const eligibility = d.state.eligibility;
   const proposal = d.proposals.get(proposal_ref)!;
   const presented = await d.invoke(
     {
@@ -3173,7 +3228,18 @@ async function confirmRefund(
     data: { receipt_status: "succeeded" },
   });
   d.state.confirmation = null;
-  const automatic = eligibility === "eligible_auto";
+  expect(proposal.status).toBe("consumed");
+  return confirmed;
+}
+
+async function confirmRefund(
+  f: Fixture,
+  d: ReturnType<typeof domain>,
+  proposal_ref: string,
+) {
+  const proposal = d.proposals.get(proposal_ref)!;
+  await confirmProposal(f, d, proposal_ref);
+  const automatic = d.state.eligibility === "eligible_auto";
   expect(d.executeRefund).toHaveBeenCalledTimes(automatic ? 1 : 0);
   expect(d.submitReview).toHaveBeenCalledTimes(automatic ? 0 : 1);
   expect(proposal.status).toBe("consumed");
@@ -5006,3 +5072,149 @@ it("VA-R06 O keeps the interrupted proposal inaccessible to a normal provider lo
   await tick();
   expect(f.store.writes).toHaveLength(2);
 });
+
+async function completedTrip(persisted: boolean) {
+  const f = await setup();
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  const wire = f.wires[0]!;
+  wire.ready();
+  wire.start("initial");
+  const args = { ...booking(""), task_ref: undefined };
+  wire.propose("initial", "first", "prepare_booking", args);
+  await tick();
+  expect(wire.outputs()).toEqual([["first", "ok"]]);
+  const original = [...d.proposals.values()][0]!;
+  const result = await confirmProposal(f, d, original.proposalRef);
+  const order = result.data.booking_ref;
+  expect(order).toEqual(expect.any(String));
+  expect(d.rows.get(original.operationRef)).toMatchObject({
+    status: "committed",
+    boundOrderId: order,
+  });
+  if (persisted) {
+    wire.propose("initial", "lookup", "get_operation_status", {
+      operation_ref: original.operationRef,
+    });
+    wire.propose("initial", "different", "prepare_booking", {
+      ...args,
+      dropoff_location_ref: "third",
+    });
+    await tick();
+    expect(wire.outputs().slice(-2)).toEqual([
+      ["lookup", "ok"],
+      ["different", "ok"],
+    ]);
+    expect(f.store.writes.at(-1)?.content.tasks?.[0]).toMatchObject({
+      status: "succeeded",
+      resourceRefs: [order],
+    });
+  }
+  return { f, d, original, order };
+}
+
+it.each(
+  [false, true].flatMap((persisted) =>
+    [
+      "original",
+      "unissued",
+      "omit",
+      "change passengers",
+      "new trip",
+      "issued",
+    ].map((scenario) => [persisted, scenario] as const),
+  ),
+)(
+  "VA-R06 R protects the completed trip on recovery (persisted=%s, %s)",
+  async (persisted, scenario) => {
+    const { f, d, original, order } = await completedTrip(persisted);
+    if (scenario === "issued") {
+      const saved = f.store.snapshot as {
+        content: PersistDialogueSnapshotCommand["content"];
+      };
+      saved.content.tasks!.push({
+        kind: "booking",
+        taskRef: "issued",
+        status: "collecting",
+      });
+    }
+    const next = await replaceWire(f);
+    expect(restoredProjection(next).tasks[0]).toMatchObject({
+      operation_ref: original.operationRef,
+      status: "succeeded",
+      resource_ref: order,
+    });
+    const count = f.calls.length;
+    next.propose("resumed", "again", "prepare_booking", {
+      ...booking("unissued-ref"),
+      ...(scenario === "original" ? { task_ref: original.taskRef } : {}),
+      ...(scenario === "issued" ? { task_ref: "issued" } : {}),
+      ...(scenario === "omit" ? { task_ref: undefined } : {}),
+      ...(scenario === "change passengers" ? { passenger_count: 2 } : {}),
+      ...(scenario === "new trip" ? { dropoff_location_ref: "elsewhere" } : {}),
+    });
+    await tick();
+    const allowed = scenario === "new trip" || scenario === "issued";
+    expect(next.outputs()).toEqual([["again", allowed ? "ok" : "rejected"]]);
+    expect(f.calls).toHaveLength(count + Number(allowed));
+    const total = 1 + Number(persisted) + Number(allowed);
+    expect(d.rows.size).toBe(total);
+    expect(d.proposals.size).toBe(total);
+    expect(f.store.writes).toHaveLength(total);
+    expect(
+      d.query.mock.calls.filter(([q]) =>
+        q.includes("INSERT INTO voice.command_receipt"),
+      ),
+    ).toHaveLength(1);
+  },
+);
+
+it.each([
+  "same",
+  "persisted",
+  "missing consumed",
+  "foreign proposal",
+  "wrong action",
+  "wrong receipt",
+  "different time",
+])(
+  "VA-R06 R checks the consumed booking under the session lock (%s)",
+  async (scenario) => {
+    const { d, original } = await completedTrip(scenario === "persisted");
+    if (scenario === "missing consumed") original.status = "invalidated";
+    if (scenario === "foreign proposal") original.voiceSessionId = "another";
+    if (scenario === "wrong action")
+      d.rows.get(original.operationRef)!.action = "cancel_booking";
+    if (scenario === "wrong receipt")
+      d.state.receipt = {
+        state: "succeeded",
+        taskRef: original.taskRef,
+        operationRef: original.operationRef,
+        effect: original.effect,
+        resourceRef: "different",
+      };
+    const count = d.intents.length;
+    const result = await d.invoke({
+      name: "prepare_booking",
+      args: {
+        ...booking("unissued-ref"),
+        dropoff_location_ref: ["same", "persisted", "different time"].includes(
+          scenario,
+        )
+          ? "dropoff"
+          : "elsewhere",
+        timing:
+          scenario === "different time"
+            ? {
+                mode: "scheduled",
+                pickup_at: "2030-12-20T08:30:00+08:00",
+                time_zone: "Asia/Taipei",
+              }
+            : { mode: "on_demand" },
+      },
+    });
+    const allowed = scenario === "different time";
+    expect(result.outcome).toBe(allowed ? "ok" : "rejected");
+    expect(d.intents).toHaveLength(count + Number(allowed));
+  },
+);
