@@ -11,9 +11,9 @@
 - `VOICE-E2E-86-RUN-001` smoke 第 2 項接 `calls[0]` 的 B01，第 3 項接 `calls[1]` 的拒絕對照。未通過或缺項不得計分。未執行選配 B02。
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
-- 語音由容器內 eSpeak NG 合成，覆誦使用 worker 現有 TTS 介面和本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
+- 來電者使用容器內的 MeloTTS。十個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
 - Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 210 秒、10 個來電者回合及兩條 Vertex 連線（含獨立確認）。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
-- 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
+- 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
 ## 本卡費用
 
@@ -76,6 +76,36 @@ Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platfor
 
 主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/6fb21695d/20261215T1031Z/`。見 `guard-before.log`、`guard-merged.log`、`voice-worker-auth.log`、`build-tests.log`、`preflight-anchor.log`、`readback-anchor.log`。前三輪依首次建置失敗紀錄及兩份原收據重算合計 US$0，見 `history.log` 和 `cost-inputs.sha256`。新通話的用量與業務結果以同 SHA 的 hosted 收據為準。
 
+### 第四次執行通過認證，兩通都未建單
+
+依 Supervisor 2026-12-15 11:13 UTC 的指示，對照 [run 49520633316，job 152458901646](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49520633316/job/152458901646) 和 `5c47e8f1820e49e7547274d8a216127bde0d5339`。收據為 `full-booking-49520633316-5c47e8f1820e49e7547274d8a216127bde0d5339/receipt.json`。兩通的 admission 都回 201，Call-ID 不同，API 同版，協定、雙向有聲 RTP 與 WAV 摘要均有記錄。兩通最終 `caller_present=false`，都停在 `model_response`，提案及覆誦證據缺席，七項計數全為零。
+
+| 案例       | 實際事件                                                                                                                                                                                                       | 驗收及費用                                         |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| B01        | 模型依序選 `list_bookings`（`IDENTITY_REQUIRED`）、兩次 `begin_identity_verification`（`CAPABILITY_UNAVAILABLE`）、`request_handoff`（500）。最終 `handoff_wait`，未選 `resolve_location` 或 `prepare_booking` | 建單、派單與司機任務失敗。8 筆用量合計 US$0.036081 |
+| B01-reject | 來電端送出 request 及 timing。沒有工具、覆誦或拒絕決定                                                                                                                                                         | 不能以零訂單判定拒絕通過。1 筆用量 US$0.002148     |
+
+前三輪加本輪的 `priorSpend` 已重算為 38,229 微美元，包含失敗通話，Geo 為零。下輪沿用動態歷史核對。若新收據顯示語音預檢通過後仍先查單，保留兩輪工具和讀回對照並交 Supervisor。不可改提示詞、工具、來電身分或交易條件。
+
+#### 來電端辨識對照
+
+以 `e4aa7df73c2b993586815b40c8494175e78f2e75` 的 `caller.mjs`、`caller.py` 和 `listen.py` 實測。十句原始台詞與第四輪一致。舊版依照 `audio-synth.mjs` 的 cmn、速率 155、音量 95，直接以 eSpeak NG 1.51 和 FFmpeg 經管線產生 PCMU，再按舊版重新編碼。新版使用 [MyShell MeloTTS 中文模型](https://huggingface.co/myshell-ai/MeloTTS-Chinese) 及 [sherpa-onnx 轉換版](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/vits.html#vits-melo-tts-zh-en-chinese-english-1-speaker)。映像保留隨附的 MyShell MIT 授權及著作權聲明，與[上游授權](https://github.com/myshell-ai/MeloTTS/blob/main/LICENSE) 逐位元組相同。建置先核對模型封裝與 Vosk 下載檔的 SHA-256。每次合成前核對 ONNX 權重 `bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d`。
+
+| 觸發情境                                    | 變更和驗證                                                                                                                                                                                                                                                                                 | 限制                                                                                                                                                                          |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 8 kHz μ-law 經 20 ms 分包、解碼和升頻後辨識 | 以相同的 Vosk 0.3.45、small-cn-0.22 和 `intelligible` 檢查 request、pickup、dropoff、route、party、timing、contact、repeat、confirm、reject。eSpeak NG 0/10，MeloTTS 10/10。OpenCC 僅供簡體字典轉字形。短決定句以 0.85 倍速保留首尾，其他句為 1 倍速。路線要求兩個路名，確認和拒絕分開檢查 | 本機 Python 3.12.3、FFmpeg 7.0.2。這是離線關鍵詞檢查。Gemini 的 `gemini-live-duplex-session.ts:56` 宣告 `supportsInputTranscript=false`，無法從轉錄驗證模型理解，未加推測欄位 |
+| 預檢缺失、合成失敗或語音不符                | `0dd37fd90` 的 `run.mjs` 在啟動 API、worker 和撥號前完成整批檢查。兩通送出同一批通過檢查的幀。失敗即停，無其他合成器。收據的 `caller` 僅有合成器、模型雜湊及十個布林值。覆誦由獨立的本機 eSpeak NG 處理，僅接收 worker 的權威文字                                                          | `d8f38dca8` 的 `collect.py` 實測 1 個可收及 7 個拒收情境。仍須核對 hosted 預檢與兩通實際結果                                                                                  |
+| 空白或無對應分支的回應                      | 在 `0dd37fd90` 都誤選 route。相同 `nextTurn` 探針在 `d10bc63dc` 都回 null。`stall_code` 區分未回應、未完成、無音訊、辨識器失敗、空白、無腳本分支及轉人工等待。未收到同一張票據的覆誦和播放證據仍不能決定                                                                                   | 無法單憑聽到但未匹配的詞判定模型語意。線上以實際分類與狀態讀回為準                                                                                                            |
+
+#### 轉人工 500 的修正邊界
+
+- [工具契約](../../../../../docs/02-architecture/target-voice-dialogue-and-tool-contracts.md) 允許未驗證身分使用轉人工。D1 的 `run-fixture.ts` 已設定 `ops-default-queue`。`VoiceHandoffQueueRepository.save` 不查真人席位，V0086 的佇列 ID 可空，V0136 的目標是字串，V0147 允許 queued。沒有證據顯示需補 fixture 或來電身分。
+- 確認產品有欄寬與交易邊界風險。`packages/contracts/src/voice-agent-tools.ts` 的 `reason_summary` 上限 600。經 `VoiceDomainToolPorts.executeToolCall`、`VoiceHandoffToolPorts.executeHandoffTool`、`VoiceHandoffService.enqueueWaitingHandoff` 及 `VoiceHandoffQueueService.enqueue` 傳至 V0086 的 `voice.handoff.reason varchar(60)`。`VoiceSessionRepository.casUpdateSessionControl` 自行完成交易後才入隊，寫入失敗未復原。原收據沒有例外細節或佇列列數，不能把這次 500 歸因於特定 SQLSTATE。
+- `1f1bdefe5` 的 `handoff-probe.mjs` 測到正式 schema 接受 61 字、正式 service 和 repository 原樣送至寫入邊界。替代會話儲存、快照來源及資料庫 I/O，在寫入邊界模擬 22001，觀察會話留在 handoff_wait 且確認失效。這項定位探針獨立執行，未以產品缺陷持續存在作為通話前提。由 Supervisor 另案處理產品修復。
+- `02f961aca` 至 `d8f38dca8` 以 `api-preload.mjs` 在原 `SnakeCaseExceptionFilter` 丟棄細節前觀察 request_handoff 的 500。`diagnostics.handoff_failure` 僅保留例外類別、SQLSTATE、已知表名、約束及函式名，未知欄位留空。原回應和權限不變。會話增加同一通的 `handoff_queued` 讀回。離線探針通過兩項，認證探針在分離編譯檔載入後通過 13 項。新一輪若無該工具失敗，不會補造原因。
+
+機器證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/5c47e8f18/20261215T111407Z/`。見 `history.log`、`baseline.log`、`new-voice.log`、`decision.log`、`preflight.log`、`render.log`、`branch-before.log`、`branch-after.log`、`handoff.log`、`guard-preload-after.log`、`verification.log` 及 `result.txt`。完整語音比較、工具探針、收據測試和既有離線回歸的命令與退出碼分列。未在 VM 執行產品服務、資料庫或撥號。
+
 ### 逐項驗收
 
 | 驗收項               | 正式依據與改動                                                                                                                                                                                                      | 基準與本版差異                                                                 | 檢查與證據                                        | 待驗                                                      |
@@ -88,12 +118,13 @@ Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platfor
 | 範圍與交接           | 本文件開頭三張卡的接點、PR #3991                                                                                                                                                                                    | 變更僅限 full-booking 與專用 workflow                                          | 差異路徑及提交 trailers 檢查                      | 由同 SHA 收據、CI、獨立審查與合併確認                     |
 | 產品行為風險         | `VoicePbxAdmissionService.ensureCrmCallRow` 建立 CRM 的 `unknown`，`VoiceSessionRepository.findAssertedCallerPhone` 回傳 null，`VoiceDomainToolPorts.executeConfirmedProposalEffect` 缺號碼時回 `IDENTITY_REQUIRED` | 兩階段認證已通過離線探針。未補寫來電號碼或修改產品                             | `guard-probe.mjs` 及 `offline.mjs`                | 核對 hosted 收據的 `caller_present`、工具結果和資料庫計數 |
 
-早期檢查版 `07e71edd7ad0b37b0d71c683e89b861001a26ff9` 尚未加入探針，三組分別 13、19、381 項通過。併入 #4006 後的命令如下。最終候選、PR、CI 及後續審查以同卡狀態紀錄為準。
+早期檢查版 `07e71edd7ad0b37b0d71c683e89b861001a26ff9` 尚未加入探針，三組分別 13、19、381 項通過。第四輪後的離線檢查另加獨立的轉人工定位探針。最終候選、PR、CI 及後續審查以同卡狀態紀錄為準。
 
 ```sh
 F=tests/e2e/voice-audio/provider/full-booking
 V=tests/e2e/voice-audio
 timeout 90 env TSX_TSCONFIG_PATH="$PWD/$F/loader.json" node --import tsx --test "$F/offline.mjs" "$F/guard-probe.mjs"
+timeout 90 env TSX_TSCONFIG_PATH="$PWD/$F/loader.json" node --import tsx --test "$F/handoff-probe.mjs"
 timeout 90 node --test "$V/provider/preflight.test.mjs" tests/d2/voice-customer-service/budget-and-privacy.test.mjs
 timeout 120 env -u DATABASE_URL -u VOICE_AUDIO_PG_CONTROL_URL VOICE_AUDIO_HOSTED_PG=0 pnpm exec vitest run "$V/provider/native-tool-events.test.ts" "$V/provider/worker-profile.test.ts" "$V/api-db/readback.test.ts" "$V/api-db/dispatch.test.ts" --maxWorkers=2 --no-cache
 ```
