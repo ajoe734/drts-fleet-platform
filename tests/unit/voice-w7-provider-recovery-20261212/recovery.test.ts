@@ -3159,6 +3159,11 @@ it.each([
     });
     expect(data.revalidation).toBeUndefined();
     expect.soft(data.target_booking_ref).toBe("order");
+    expect(
+      d.query.mock.calls.find(([sql]) =>
+        sql.includes("FROM voice.proposal"),
+      )?.[1],
+    ).toEqual(["voice", proposal.intentId, proposal.operationRef]);
     for (const [id, booking_ref] of [
       ["repeat", "order"],
       ["new", "other"],
@@ -3184,6 +3189,32 @@ it.each([
     expect(
       d.executeRefund.mock.calls.length + d.submitReview.mock.calls.length,
     ).toBe(1);
+    // The read must not take a new turn. The next mutation should carry
+    // both the previously unseen receipt and the new order into recovery.
+    expect(f.store.writes).toHaveLength(replace ? 2 : 1);
+    wire.close();
+    await tick(replace ? 500 : 250);
+    const next = f.wires.at(-1)!;
+    next.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+    const tasks = restoredProjection(next).tasks;
+    expect(tasks).toContainEqual(
+      expect.objectContaining({
+        operation_ref: proposal.operationRef,
+        status: "succeeded",
+        resource_ref: resultRef,
+        revalidation_required: false,
+      }),
+    );
+    expect(tasks).toContainEqual(
+      expect.objectContaining({
+        revalidation: expect.objectContaining({
+          name: "prepare_refund",
+          args: expect.objectContaining({ booking_ref: "other" }),
+        }),
+      }),
+    );
   },
 );
 
@@ -3224,6 +3255,22 @@ it.each([
     expect(status.data.resource_ref).toBe(resultRef);
     expect(status.data.target_booking_ref).toBeUndefined();
     expect(status.data.revalidation).toBeUndefined();
+    const wire = f.wires[0]!;
+    wire.ready();
+    wire.start("receipt");
+    wire.propose("receipt", "lookup", "get_operation_status", {
+      operation_ref,
+    });
+    wire.propose("receipt", "retry", "prepare_refund", {
+      booking_ref: "order",
+      reason: "duplicate",
+    });
+    await tick();
+    expect(wire.outputs()).toEqual([
+      ["lookup", "ok"],
+      ["retry", "rejected"],
+    ]);
+    expect(f.calls).toHaveLength(1);
   },
 );
 
