@@ -69,6 +69,28 @@ function setup() {
 
 it("requires complete, schema-valid OpenAI arguments before the first dispatch and does not wait for response.done", async () => {
   const { socket, events, dispatches, finish, release } = setup();
+  // A schema rejection sends a result without going through executeToolCall.
+  const expectReplies = (
+    ...expected: { call_id: string; output: object }[]
+  ) => {
+    expect(
+      events
+        .filter((e) => e.event_type === "tool_result_sent")
+        .map((e) => e.call_id_sha256),
+    ).toEqual(expected.map(({ call_id }) => digest(call_id)));
+    const outputs = socket.sent
+      .map((s) => JSON.parse(s))
+      .filter((f) => f.type === "conversation.item.create")
+      .map(({ item }) => ({ ...item, output: JSON.parse(item.output) }));
+    expect(outputs).toMatchObject(
+      expected.map((reply) => ({ type: "function_call_output", ...reply })),
+    );
+  };
+  const rejection = {
+    call_id: "bad-schema",
+    output: { outcome: "invalid_input", error_code: "INVALID_TOOL_ARGUMENTS" },
+  };
+  const success = { call_id: "first-call", output: { outcome: "ok" } };
   socket.frame(delta);
   await tick();
   expect(events.at(-1)).toMatchObject({
@@ -77,9 +99,14 @@ it("requires complete, schema-valid OpenAI arguments before the first dispatch a
   });
   expect(dispatches).toEqual([]);
   socket.frame({ ...done("bad-json"), arguments: '{"query":' });
-  socket.frame(done("bad-schema", "search_service_knowledge", { query: 34 }));
+  await tick();
+  expectReplies();
+  const invalid = done("bad-schema", "search_service_knowledge", { query: 34 });
+  socket.frame(invalid);
   await tick();
   expect(dispatches).toEqual([]);
+  expectReplies(rejection);
+  socket.frame({ ...invalid, event_id: "replayed-bad-schema" });
   socket.frame({ ...delta, event_id: "second-fragment", delta: 'question"}' });
   await tick();
   expect(dispatches).toEqual([]);
@@ -101,17 +128,26 @@ it("requires complete, schema-valid OpenAI arguments before the first dispatch a
   expect(
     events.filter((e) => e.event_id_sha256 === digest(complete.event_id)),
   ).toHaveLength(2);
+  expectReplies(rejection);
   await release("first-call");
   expect(events.at(-1)?.event_type).toBe("tool_result_sent");
+  expectReplies(rejection, success);
+  socket.frame({ ...complete, event_id: "replayed-after-output" });
+  await tick();
+  expectReplies(rejection, success);
   finish();
   await tick();
   expect(events.slice(-2).map((e) => e.event_type)).toEqual([
     "response_done",
     "response_create",
   ]);
-  expect(
-    events.filter((e) => e.event_type === "tool_result_sent"),
-  ).toHaveLength(1);
+  expect(dispatches).toEqual([
+    { call: "first-call", afterSequence: observed.sequence },
+  ]);
+  expectReplies(rejection, success);
+  expect(events.filter((e) => e.event_type === "response_create")).toHaveLength(
+    1,
+  );
 });
 
 it("joins two same-turn results to the exact original call and emits a single response.create after both", async () => {
