@@ -216,6 +216,9 @@ export interface OpsRevenueExportQuery extends OpsRevenueSelection {
 /** Fixed field order avoids relying on the property order of API money objects. */
 export function opsRevenueExportFields(row: OpsRevenueRow) {
   const fare = hasValidFare(row.fare) ? row.fare : null;
+  // The dashboard displays hundredths. Split the integer as text to avoid
+  // rounding the last digit when converting large amounts to display units.
+  const digits = fare && String(fare.amountMinor).padStart(3, "0");
   return [
     row.completedAt,
     row.tenantId ?? null,
@@ -224,7 +227,7 @@ export function opsRevenueExportFields(row: OpsRevenueRow) {
     row.vehicleId,
     row.serviceBucket,
     row.channelKey,
-    fare?.amountMinor ?? null,
+    digits && `${digits.slice(0, -2)}.${digits.slice(-2)}`,
     fare?.currency ?? null,
     !fare ? null : row.fareSource === "task.fare" ? "actual" : "quoted",
   ] as const;

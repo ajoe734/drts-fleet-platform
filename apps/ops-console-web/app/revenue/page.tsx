@@ -937,10 +937,21 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
   const financeIssues = financeIssuesOutcome.data;
 
   const reference = new Date();
-  const insights = buildRevenueInsights(orders, tasks, statements, filters, reference);
+  const insights = buildRevenueInsights(
+    orders,
+    tasks,
+    statements,
+    filters,
+    reference,
+  );
   const revenueExport = buildRevenueExport(orders, tasks, filters, reference);
   const { rowCount, singleCurrency } = revenueExport.integrity;
-  const complete = ordersAndTasksOk && rowCount === insights.completedTrips;
+  const complete =
+    ordersAndTasksOk &&
+    rowCount === insights.completedTrips &&
+    (revenueExport.totalMinor === null ||
+      (Number.isSafeInteger(revenueExport.totalMinor) &&
+        revenueExport.totalMinor === insights.totalRevenueMinor));
   const hasAmount = complete && (rowCount === 0 || singleCurrency !== null);
   const formatRevenue = (minor: number) =>
     hasAmount ? formatMinorCurrency(minor, singleCurrency ?? "TWD") : "—";
@@ -1156,7 +1167,9 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
             label={billedKpiLabel}
             value={formatRevenue(recognisedRevenueMinor)}
             sub={t(
-              complete && !hasAmount ? "revenue.kpi.incomplete" : "revenue.kpi.billedSub",
+              complete && !hasAmount
+                ? "revenue.kpi.incomplete"
+                : "revenue.kpi.billedSub",
               locale,
             )}
           />
@@ -1205,7 +1218,9 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
         ))}
         <RevenueExportButton
           descriptor={exportDescriptor}
-          query={complete && exportDescriptor?.enabled ? revenueExport.query : null}
+          query={
+            complete && exportDescriptor?.enabled ? revenueExport.query : null
+          }
           locale={locale}
         />
       </>

@@ -18,6 +18,8 @@ export function describeOpsRevenueExport(
   const enabled =
     identity?.realm === "ops" &&
     identity.actorType === "ops_user" &&
+    // The non-strict bootstrap path accepts caller-supplied role headers.
+    identity.authMode === "jwt_bearer" &&
     !!identity.actorId?.trim() &&
     identity.tenantId == null &&
     identity.partnerId == null &&
@@ -122,18 +124,7 @@ export function renderOpsRevenueCsv(rows: OpsRevenueRow[], snapshot: string) {
       "currency",
       "fareSource",
     ],
-    ...rows.map((row) => {
-      const fields = opsRevenueExportFields(row);
-      const minor = fields[7];
-      // Decimal display units, without rounding a large integer via floating point.
-      const fare =
-        minor == null
-          ? null
-          : Math.floor(minor / 100) +
-            "." +
-            String(minor % 100).padStart(2, "0");
-      return [...fields.slice(0, 7), fare, fields[8], fields[9]];
-    }),
+    ...rows.map(opsRevenueExportFields),
   ]);
   return Buffer.from(csv, "utf8");
 }

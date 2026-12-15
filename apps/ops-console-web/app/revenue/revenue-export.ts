@@ -35,8 +35,12 @@ export function buildRevenueExport(
   };
   const rows = selectOpsRevenueRows(orders, tasks, selection);
   const integrity = checkOpsRevenueCurrencyIntegrity(rows);
+  const totalMinor =
+    integrity.singleCurrency === null
+      ? null
+      : rows.reduce((sum, row) => sum + row.fare!.amountMinor, 0);
   const snapshot = createHash("sha256")
     .update(opsRevenueSnapshotPayload(rows))
     .digest("hex");
-  return { query: { ...selection, snapshot }, integrity };
+  return { query: { ...selection, snapshot }, integrity, totalMinor };
 }

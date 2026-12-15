@@ -174,6 +174,7 @@ describe("Ops revenue export", () => {
       "platform_admin",
     ].map((role) => ({ roles: [role] })),
     { roles: [] },
+    { authMode: "bootstrap_headers" },
     { actorId: null },
     { actorType: "ops_observer" },
     { roles: ["ops_observer", "ops_manager"] },
@@ -225,6 +226,25 @@ describe("Ops revenue export", () => {
       controller.downloadOpsRevenueExport(null, query()),
     ).rejects.toMatchObject({ status: 403 });
   });
+
+  it.each(["today", "yesterday", "7d", "30d"] as const)(
+    "honors the dashboard's %s window, including a header-only empty file",
+    async (period) => {
+      const { controller, orders, tasks } = setup();
+      const selected = { ...filters, period, vehicleId: "all" };
+      const page = buildRevenueInsights(orders, tasks, [], selected, reference);
+      const { query } = buildRevenueExport(orders, tasks, selected, reference);
+      const file = await controller.downloadOpsRevenueExport(
+        manager,
+        Object.fromEntries(
+          Object.entries(query).map(([key, value]) => [key, String(value)]),
+        ),
+      );
+      const lines = (await buffer(file.getStream())).toString().split("\r\n");
+      expect(lines).toHaveLength(page.completedTrips + 1);
+      expect(lines[0]).toContain('"fareSource"');
+    },
+  );
 
   it("keeps mixed and missing fares separate, escaping spreadsheet formulas without a total", async () => {
     const { controller, orders, tasks, audit, query } = setup();
