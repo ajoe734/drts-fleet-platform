@@ -198,6 +198,12 @@ export interface FrozenCandidate {
   manifestRef: string;
   providerProfileVersion: string;
   promptVersion: string;
+  // Lookup against independently checked consent receipts for this F.
+  isConsentCurrent(
+    caseId: string,
+    audioSha256: string,
+    licenseRef: string,
+  ): boolean;
   resolveArtifact(
     caseId: string,
     kind: string,
@@ -268,11 +274,17 @@ function inputSource(provenance: ArtifactReceipt["provenance"]): Source {
     )
   )
     return "synthetic";
+  if (
+    provenance.synthetic_or_human !== "human" ||
+    !["human_pstn_recording", "human_studio_recording"].includes(
+      provenance.modality_origin,
+    ) ||
+    provenance.real_human_audio_acquired !== true
+  )
+    return "missing";
   if (provenance.replay === true) return "replay";
   return provenance.replay === false &&
-    provenance.synthetic_or_human === "human" &&
-    provenance.modality_origin === "human_pstn_recording" &&
-    provenance.real_human_audio_acquired === true
+    provenance.modality_origin === "human_pstn_recording"
     ? "human"
     : "missing";
 }
@@ -318,7 +330,11 @@ function checkRatings(
   )
     gaps.push("rated_audio");
   const raters = sheet?.raters ?? [];
-  const ids = new Set(raters.map((rater) => rater.reviewer_id.trim()));
+  const ids = new Set(
+    raters.map((rater) =>
+      nonblank(rater.reviewer_id) ? rater.reviewer_id.trim() : "",
+    ),
+  );
   if (
     ids.size < protocol.minimum_raters_per_holdout_sample ||
     ids.size !== raters.length ||
@@ -329,27 +345,24 @@ function checkRatings(
     )
   )
     gaps.push("dual_raters");
-  if (native) {
-    const { scale_min, scale_max } = protocol.taiwanese_output_rubric;
-    for (const rater of raters) {
-      if (
-        typeof rater.critical_distortion !== "boolean" ||
-        ![
-          rater.intelligibility,
-          rater.naturalness,
-          rater.critical_content_fidelity,
-        ].every(
-          (score) =>
-            typeof score === "number" &&
-            score >= scale_min &&
-            score <= scale_max,
-        )
-      )
-        gaps.push("output_rubric");
-    }
-  }
   if (spec.stratification.language_stratum === "multi_stratum_cohort")
     checkCohort(sheet, gaps);
+}
+
+function hasOutputScores(sheet: ArtifactReceipt | undefined) {
+  const { scale_min, scale_max } = protocol.taiwanese_output_rubric;
+  return sheet?.raters?.every(
+    (rater) =>
+      typeof rater.critical_distortion === "boolean" &&
+      [
+        rater.intelligibility,
+        rater.naturalness,
+        rater.critical_content_fidelity,
+      ].every(
+        (score) =>
+          typeof score === "number" && score >= scale_min && score <= scale_max,
+      ),
+  );
 }
 
 function checkExecution(
@@ -410,7 +423,13 @@ function checkExecution(
   const trace = one("tool_execution_trace");
   const media = pstn ? one("media_handoff_proof") : undefined;
   const sheet = human ? one("human_rater_sheet") : undefined;
-  if (db) one("db_receipt_snapshot");
+  const proof: Record<string, ArtifactReceipt | undefined> = {
+    D1_contract_unit: trace,
+    D1_real_db: db ? one("db_receipt_snapshot") : undefined,
+    D2_formal_composition_live_provider: trace,
+    [pstnLevel]: media,
+    [humanLevel]: sheet,
+  };
   const input = trace?.provenance;
   const source = inputSource(input);
   const audio = new Set(
@@ -422,10 +441,16 @@ function checkExecution(
     !input ||
     source === "missing" ||
     !nonblank(input.consent_and_license_status) ||
-    (pstn &&
-      (source !== "human" ||
-        !input.audio_sha256 ||
-        !audio.has(input.audio_sha256))) ||
+    (pstn && source !== "human") ||
+    (source === "synthetic" && input.real_human_audio_acquired !== false) ||
+    (input.synthetic_or_human === "human" &&
+      (!input.audio_sha256 ||
+        !audio.has(input.audio_sha256) ||
+        frozen.isConsentCurrent?.(
+          spec.case_id,
+          input.audio_sha256,
+          input.consent_and_license_status,
+        ) !== true)) ||
     (human &&
       (input.partition !== "final_holdout" ||
         input.annotation_status !== "adjudicated_dual_rater"))
@@ -433,10 +458,12 @@ function checkExecution(
     gaps.push("provenance");
   if (human) checkRatings(spec, sheet, audio, input?.audio_sha256, gaps);
 
-  const attested = new Set(receipts.flatMap((r) => r.evidence_levels ?? []));
   const keys = new Set(receipts.flatMap((r) => r.critical_evidence_keys ?? []));
   for (const level of requiredLevels)
-    if (!row.evidence_levels.includes(level) || !attested.has(level))
+    if (
+      !row.evidence_levels.includes(level) ||
+      !proof[level]?.evidence_levels?.includes(level)
+    )
       gaps.push(`level:${level}`);
   for (const key of spec.critical_evidence_keys)
     if (!keys.has(key)) gaps.push(`critical:${key}`);
@@ -445,21 +472,27 @@ function checkExecution(
   if (!gaps.length) {
     // Only the corresponding verified projection can establish each result.
     // A missing dimension does not erase measurements of its siblings.
+    const applicable = applicability(spec);
+    const speech = human ? sheet : media;
+    const evidence = {
+      understanding: speech,
+      output: speech,
+      critical_readback: media,
+      location: trace,
+      pickup_qualification: trace,
+    };
     for (const metric of metrics) {
-      const evidence =
-        metric === "location" || metric === "pickup_qualification"
-          ? trace
-          : metric === "critical_readback"
-            ? media
-            : (sheet ?? media);
-      const value = evidence?.measurements?.[metric];
-      if (typeof value === "boolean")
-        measurements[metric] =
-          value &&
-          !(
-            metric === "output" &&
-            sheet?.raters?.some((r) => r.critical_distortion)
-          );
+      const value = evidence[metric]?.measurements?.[metric];
+      if (applicable[metric] && typeof value === "boolean")
+        measurements[metric] = value;
+    }
+    if (requiredEvaluator === "required_native_taiwanese_output_raters") {
+      if (!hasOutputScores(sheet)) {
+        gaps.push("output_rubric");
+        delete measurements.output;
+      } else if (sheet?.raters?.some((r) => r.critical_distortion)) {
+        measurements.output = false;
+      }
     }
   }
   return { source, measurements };
@@ -517,7 +550,7 @@ function checkCase(
   return {
     ...obligations(spec),
     missingLevels: spec.required_evidence_levels.filter(
-      (level) => !levels.includes(level),
+      (level) => !levels.includes(level) || gaps.includes(`level:${level}`),
     ),
     candidateSha: nonblank(row?.candidate_sha) ? row.candidate_sha : null,
     status: nonblank(row?.status) ? row.status : null,

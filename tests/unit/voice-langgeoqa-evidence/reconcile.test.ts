@@ -112,6 +112,9 @@ function control() {
     providerProfileVersion: "test-profile",
     promptVersion: "test-prompt",
     resolveArtifact: (_id, _kind, ref) => store.get(ref),
+    isConsentCurrent: (id, digest, license) =>
+      store.get(`urn:test:${id}:controlled_audio_recording`)?.sha256 ===
+        digest && license === "urn:test:authorization",
   };
   const records = structuredClone(originals).map((original) => {
     const id = original.case_id;
@@ -145,8 +148,8 @@ function control() {
       });
       return sha256;
     }
-    const caller = phone ? add("controlled_audio_recording") : null;
     const replay = id === "VA-G08";
+    const caller = phone || replay ? add("controlled_audio_recording") : null;
     add("tool_execution_trace", {
       critical_evidence_keys: [...spec.critical_evidence_keys],
       evidence_levels: levels.filter(
@@ -307,4 +310,580 @@ it("matches a complete synthetic control without authorizing external acceptance
     ["missing", 0],
   ]);
   expect(ledger).toEqual(before);
+});
+
+type Control = ReturnType<typeof control>;
+type Mutation = (test: Control) => void;
+const trace = "tool_execution_trace";
+const sheet = "human_rater_sheet";
+const media = "media_handoff_proof";
+const m1 = "VA-M01";
+const m6 = "VA-M06";
+const g3 = "VA-G03";
+
+const defects: [string, string, Mutation][] = [
+  [
+    "missing_record",
+    m1,
+    ({ ledger }) => {
+      ledger.records = ledger.records.filter((row) => row.case_id !== m1);
+    },
+  ],
+  [
+    "duplicate_record",
+    m1,
+    ({ ledger, row }) => {
+      ledger.records.push({
+        ...row(m1),
+        full_acceptance_owner: "VCS-JOURNEYQA-001",
+        candidate_sha: "b".repeat(40),
+      });
+    },
+  ],
+  [
+    "owner",
+    m1,
+    ({ row }) => {
+      row(m1).full_acceptance_owner = "VCS-JOURNEYQA-001";
+    },
+  ],
+  [
+    "requirement_ids",
+    m1,
+    ({ row }) => {
+      row(m1).requirement_ids.pop();
+    },
+  ],
+  [
+    "required_evidence_levels",
+    g3,
+    ({ row }) => {
+      row(g3).required_evidence_levels.splice(1, 1);
+    },
+  ],
+  [
+    "candidate_sha",
+    m1,
+    ({ row }) => {
+      row(m1).candidate_sha = "b".repeat(40);
+    },
+  ],
+  [
+    "execution_scope",
+    g3,
+    ({ row }) => {
+      row(g3).scope.line_ref = null;
+    },
+  ],
+  [
+    "execution_scope",
+    m1,
+    ({ row }) => {
+      row(m1).scope.language_stratum = "nan_tw_taiwanese";
+    },
+  ],
+  [
+    "execution_scope",
+    m1,
+    ({ row }) => {
+      row(m1).scope.prompt_version = "previous";
+    },
+  ],
+  [
+    "execution_scope",
+    m1,
+    ({ row }) => {
+      row(m1).scope.provider_profile_version = "previous";
+    },
+  ],
+  [
+    "execution_scope",
+    m1,
+    ({ row }) => {
+      row(m1).scope.tool_schema_version = "previous";
+    },
+  ],
+  [
+    "evidence_class",
+    g3,
+    ({ row }) => {
+      row(g3).evidence_class = "contract_unit";
+    },
+  ],
+  [
+    "reviewer",
+    m6,
+    ({ row }) => {
+      row(m6).reviewer.review_role = "independent_agent_reviewer";
+    },
+  ],
+  [
+    "reviewer",
+    "VA-G08",
+    ({ row }) => {
+      row("VA-G08").reviewer.review_role = "release_operator";
+    },
+  ],
+  [
+    "observed_effects",
+    g3,
+    ({ row }) => {
+      row(g3).observed_effects.domain_receipts_verified = [];
+    },
+  ],
+  [
+    "observed_effects",
+    g3,
+    ({ row }) => {
+      row(g3).observed_effects.media_and_handoff_verified = null;
+    },
+  ],
+  [
+    "still_unverified",
+    g3,
+    ({ row }) => {
+      row(g3).full_service_still_unverified = true;
+    },
+  ],
+  [
+    "discrepancies",
+    g3,
+    ({ row }) => {
+      row(g3).observed_effects.discrepancies.push("wrong pickup");
+    },
+  ],
+  [
+    "status:not_run",
+    m1,
+    ({ row }) => {
+      row(m1).status = "not_run";
+    },
+  ],
+  [
+    "artifact:tool_execution_trace",
+    m1,
+    ({ row }) => {
+      row(m1).artifacts.push(row(m1).artifacts.find((r) => r.kind === trace)!);
+    },
+  ],
+  [
+    "artifact:controlled_audio_recording",
+    m1,
+    ({ row }) => {
+      row(m1).artifacts[0]!.storage_tier = "repo_redacted_summary";
+    },
+  ],
+  [
+    "artifact:controlled_audio_recording",
+    m1,
+    ({ row }) => {
+      row(m1).artifacts[0]!.sha256 = "0".repeat(64);
+    },
+  ],
+  [
+    "artifact:controlled_audio_recording",
+    m1,
+    ({ row }) => {
+      row(m1).artifacts[0] = row("VA-M02").artifacts[0]!;
+    },
+  ],
+  [
+    "artifact:controlled_audio_recording",
+    m1,
+    ({ row }) => {
+      row(m1).artifacts[0]!.immutable_ref = "urn:test:unknown";
+    },
+  ],
+  [
+    "artifact:human_rater_sheet",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, sheet).candidate_sha = "b".repeat(40);
+    },
+  ],
+  [
+    "critical:raw_audio_ref",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, trace).critical_evidence_keys = ["candidate_version"];
+    },
+  ],
+  [
+    "provenance",
+    m1,
+    ({ receipt }) => {
+      delete receipt(m1, trace).provenance;
+    },
+  ],
+  [
+    "provenance",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, trace).provenance!.partition = "dev_tuning";
+    },
+  ],
+  [
+    "provenance",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, trace).provenance!.annotation_status =
+        "annotated_single_rater";
+    },
+  ],
+  [
+    "provenance",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, trace).provenance!.real_human_audio_acquired = false;
+    },
+  ],
+  [
+    "provenance",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, trace).provenance!.consent_and_license_status = " ";
+    },
+  ],
+  [
+    "rated_audio",
+    m6,
+    ({ receipt }) => {
+      receipt(m6, sheet).audio_sha256 = receipt(
+        m6,
+        trace,
+      ).provenance!.audio_sha256!;
+    },
+  ],
+  [
+    "dual_raters",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, sheet).raters = receipt(m1, sheet).raters!.slice(0, 1);
+    },
+  ],
+  [
+    "dual_raters",
+    m1,
+    ({ receipt }) => {
+      receipt(m1, sheet).raters![1]!.reviewer_id = " r1 ";
+    },
+  ],
+  [
+    "dual_raters",
+    m6,
+    ({ receipt }) => {
+      receipt(m6, sheet).raters![0]!.qualification =
+        "required_taiwanese_bilingual_dual_rater";
+    },
+  ],
+  [
+    "dual_raters",
+    "VA-G01",
+    ({ receipt }) => {
+      receipt("VA-G01", sheet).raters![0]!.double_blind = false;
+    },
+  ],
+  [
+    "output_rubric",
+    m6,
+    ({ receipt }) => {
+      delete receipt(m6, sheet).raters![0]!.naturalness;
+    },
+  ],
+  [
+    "failed:output",
+    m6,
+    ({ receipt }) => {
+      receipt(m6, sheet).raters![0]!.critical_distortion = true;
+    },
+  ],
+];
+it.each(defects)(
+  "rejects %s on %s (#%#) without removing an assignment",
+  (gap, id, edit) => {
+    const test = control();
+    edit(test);
+    const result = test.report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 18,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(result.cases.find((item) => item.caseId === id)?.gaps).toContain(
+      gap,
+    );
+    for (const item of result.metrics)
+      expect(item.applicable).toBe(denominators[item.metric]);
+  },
+);
+
+it.each(["manifest", "sha", "unbound"])(
+  "rejects a %s mismatch even if every row claims a pass",
+  (fault) => {
+    const { frozen, ledger } = control();
+    if (fault === "manifest")
+      ledger.frozen_candidate_f_manifest_ref = "urn:test:other";
+    if (fault === "sha") ledger.frozen_candidate_f_sha = "b".repeat(40);
+    const result = reconcileLangGeoEvidence(
+      ledger,
+      fault === "unbound" ? null : frozen,
+    );
+    expect(result).toMatchObject({
+      ledgerGaps: ["frozen_candidate"],
+      passed: 0,
+      reported: { passed: 19 },
+      complete: false,
+    });
+    expect(result.metrics.every((m) => m.measured === 0)).toBe(true);
+  },
+);
+
+it.each([
+  { executed_at: "2026-02-30T12:00:00Z" },
+  { measurements: { output: true } },
+  { candidate_sha: "abc123" },
+  { reviewer: null },
+  { artifacts: [] },
+  { observed_effects: null },
+  { evidence_levels: ["D1_contract_unit", "D1_contract_unit"] },
+])("applies the official schema to %j", (invalid) => {
+  const { row, report } = control();
+  Object.assign(row(m1), invalid);
+  expect(report().cases.find((item) => item.caseId === m1)?.gaps[0]).toMatch(
+    /^schema:/,
+  );
+});
+
+it("keeps unexpected ownership and malformed records visible", () => {
+  const { ledger, frozen } = control();
+  const result = reconcileLangGeoEvidence(
+    {
+      ...ledger,
+      records: [
+        ...ledger.records,
+        null,
+        { case_id: "VA-C06", full_acceptance_owner: "VCS-LANGGEOQA-001" },
+      ],
+    },
+    frozen,
+  );
+  expect(result).toMatchObject({
+    denominator: 19,
+    complete: false,
+    ledgerGaps: ["invalid_record", "unexpected:VA-C06"],
+  });
+});
+
+it.each([
+  "D1_contract_unit",
+  "D1_real_db",
+  "D2_formal_composition_live_provider",
+  "D3_live_telephony_pstn",
+  "D3_human_audio_stratified",
+])("requires %s independently of evidence_class", (level) => {
+  const { row, report } = control();
+  const id = level === "D1_real_db" ? g3 : m1;
+  const record = row(id);
+  record.evidence_levels = record.evidence_levels.filter(
+    (value) => value !== level,
+  );
+  const result = report().cases.find((item) => item.caseId === id)!;
+  expect(result.missingLevels).toEqual([level]);
+  expect(result.gaps).toContain(`level:${level}`);
+  expect(result.passed).toBe(false);
+});
+
+it.each([
+  ["VA-G08", "db_receipt_snapshot"],
+  [m1, media],
+  [m1, sheet],
+  [m1, trace],
+  [m1, "controlled_audio_recording"],
+])("requires %s evidence of kind %s", (id, kind) => {
+  const { row, report } = control();
+  const record = row(id);
+  record.artifacts = record.artifacts.filter(
+    (artifact) => artifact.kind !== kind,
+  );
+  expect(report().passed).toBe(18);
+});
+
+it.each(["synthetic", "replay"])(
+  "reports %s separately even when the ledger claims human audio",
+  (source) => {
+    const { receipt, report } = control();
+    const input = receipt(m1, trace).provenance!;
+    if (source === "synthetic") input.modality_origin = "synthetic_tts_audio";
+    else input.replay = true;
+    const result = report();
+    expect(result.cases.find((item) => item.caseId === m1)).toMatchObject({
+      source,
+      passed: false,
+      measurements: {},
+    });
+    expect(
+      result.byLanguage
+        .find((g) => g.language === "code_switched_intra_sentential")
+        ?.bySource.find((g) => g.source === source)?.metrics[0],
+    ).toEqual({
+      metric: "understanding",
+      applicable: 1,
+      measured: 0,
+      passed: 0,
+      missing: 1,
+    });
+  },
+);
+
+it.each(["absent", "small", "one_speaker", "single_rater", "excluded"])(
+  "keeps M05 incomplete for %s holdout data",
+  (fault) => {
+    const { receipt, report } = control();
+    const cohort = receipt("VA-M05", sheet);
+    const stratum = cohort.strata![0]!;
+    if (fault === "absent") cohort.strata = cohort.strata!.slice(1);
+    if (fault === "small") stratum.human_samples--;
+    if (fault === "one_speaker") stratum.distinct_speakers = 1;
+    if (fault === "single_rater") stratum.minimum_raters_per_sample = 1;
+    if (fault === "excluded") stratum.excluded_samples_count = 1;
+    const result = report();
+    expect(result.passed).toBe(18);
+    expect(result.cases.find((r) => r.caseId === "VA-M05")?.gaps).toContain(
+      `insufficient:${stratum.stratum_id}`,
+    );
+  },
+);
+
+it("keeps measured failures, blocked reasons and excluded cases in the same denominator", () => {
+  const { row, receipt, report } = control();
+  const failed = row(g3);
+  failed.status = "failed";
+  failed.reviewer.verdict = "rejected";
+  failed.observed_effects.discrepancies.push("wrong side");
+  receipt(g3, trace).measurements!.pickup_qualification = false;
+  Object.assign(row(m1), {
+    status: "blocked",
+    full_service_still_unverified: true,
+    blocker: {
+      reason: "line unavailable",
+      unblock_condition: "obtain line",
+      missing_environment: ["PSTN"],
+    },
+  });
+  Object.assign(row(m6), {
+    status: "not_applicable",
+    full_service_still_unverified: true,
+    reviewer: null,
+    not_applicable_scope_justification: "pilot scope only",
+  });
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 16,
+    reported: { blocked: 1, failed: 1, not_applicable: 1 },
+    complete: false,
+  });
+  expect(result.cases.find((r) => r.caseId === m1)).toMatchObject({
+    blocker: "line unavailable",
+    measurements: {},
+  });
+  expect(result.cases.find((r) => r.caseId === m6)?.gaps).toContain(
+    "status:not_applicable",
+  );
+  expect(result.metrics).toContainEqual({
+    metric: "pickup_qualification",
+    applicable: 13,
+    measured: 12,
+    passed: 11,
+    missing: 1,
+  });
+  expect(result.metrics).toContainEqual({
+    metric: "location",
+    applicable: 18,
+    measured: 16,
+    passed: 16,
+    missing: 2,
+  });
+});
+
+it("never promotes a case verdict, another dimension or the wrong artifact to a missing measurement", () => {
+  const { receipt, report } = control();
+  delete receipt(m6, sheet).measurements!.output;
+  receipt(m6, trace).measurements!.output = true;
+  delete receipt(g3, media).measurements!.critical_readback;
+  delete receipt(g3, trace).measurements!.pickup_qualification;
+  receipt(g3, trace).measurements!.location = false;
+  const result = report();
+  expect(result).toMatchObject({
+    reported: { passed: 19 },
+    passed: 17,
+    complete: false,
+  });
+  expect(result.metrics).toEqual([
+    {
+      metric: "understanding",
+      applicable: 17,
+      measured: 17,
+      passed: 17,
+      missing: 0,
+    },
+    { metric: "output", applicable: 17, measured: 16, passed: 16, missing: 1 },
+    {
+      metric: "critical_readback",
+      applicable: 8,
+      measured: 7,
+      passed: 7,
+      missing: 1,
+    },
+    {
+      metric: "location",
+      applicable: 18,
+      measured: 18,
+      passed: 17,
+      missing: 0,
+    },
+    {
+      metric: "pickup_qualification",
+      applicable: 13,
+      measured: 12,
+      passed: 12,
+      missing: 1,
+    },
+  ]);
+  expect(result.cases.find((r) => r.caseId === g3)?.gaps).toEqual([
+    "missing:critical_readback",
+    "failed:location",
+    "missing:pickup_qualification",
+  ]);
+});
+
+it("rejects a DB layer claimed only on a tool trace", () => {
+  const { receipt, report } = control();
+  delete receipt(g3, "db_receipt_snapshot").evidence_levels;
+  const tool = receipt(g3, trace);
+  tool.evidence_levels = [...tool.evidence_levels!, "D1_real_db"];
+  expect(report().cases.find((r) => r.caseId === g3)?.gaps).toContain(
+    "level:D1_real_db",
+  );
+});
+
+it("does not accept the seed script's pending consent as a human license", () => {
+  const { receipt, report } = control();
+  receipt(m1, trace).provenance!.consent_and_license_status =
+    plan.seed_corpus_entries[0]!.provenance.consent_and_license_status;
+  expect(report().cases.find((r) => r.caseId === m1)?.gaps).toContain(
+    "provenance",
+  );
+});
+
+it("keeps independent location and readback measurements when native output scores are missing", () => {
+  const { receipt, report } = control();
+  delete receipt(m6, sheet).raters![0]!.intelligibility;
+  const item = report().cases.find((r) => r.caseId === m6)!;
+  expect(item.measurements).toMatchObject({
+    location: true,
+    critical_readback: true,
+  });
+  expect(item.gaps).toContain("missing:output");
 });
