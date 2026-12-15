@@ -2138,6 +2138,109 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return rows;
   }
 
+  // The active snapshot still points to the pre-wait proposal. Reuse
+  // exactly the same withdrawal proof as an edit, under the session lock.
+  // Never offer the invalidated base window as a fallback.
+  private async readCallbackPreparation(
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    intent: VoiceIntentRecord,
+    session: VoiceSessionRecord,
+    savedRef: string,
+  ) {
+    const repo = this.booking!.repository;
+    return repo.withTransaction(async (tx) => {
+      const sid = session.voiceSessionId;
+      const live = await repo.findSessionById(sid, tx, true);
+      if (
+        !live ||
+        live.voiceSessionId !== sid ||
+        live.callId !== session.callId ||
+        live.sessionVersion !== session.sessionVersion ||
+        live.leaseEpoch !== session.leaseEpoch ||
+        live.resourceScopeId !== session.resourceScopeId ||
+        live.routeProfileVersion !== session.routeProfileVersion ||
+        live.inputEpoch !== session.inputEpoch ||
+        live.dialogState === "closed" ||
+        live.controlOwner !== "ai" ||
+        resolveSessionConversationMode(live) !== "active" ||
+        live.commitStatus === "pending" ||
+        live.confirmationState === "accepted" ||
+        intent.action !== "schedule_callback" ||
+        !intent.operationRef ||
+        !isDraftIntent(intent)
+      )
+        return;
+      const active = await repo.findActiveSessionConfirmation(sid, tx);
+      if (
+        active?.state === "accepted" ||
+        (await repo.findOperationReceiptByExecutionRef(
+          sid,
+          intent.operationRef,
+          tx,
+        )) ||
+        (await repo.findReceiptByActionKey(
+          context.verifiedCallScope?.resourceScope.brandId ?? "default",
+          live.callId,
+          intent.intentId,
+          intent.action,
+          tx,
+        ))
+      )
+        return;
+      const [latest, ...older] = await this.proposalVersions(tx, intent);
+      if (
+        !latest ||
+        ![
+          "prepared",
+          "presenting",
+          "awaiting_confirmation",
+          "expired",
+        ].includes(latest.status) ||
+        older.some(
+          (p) =>
+            p.proposal_version >= latest.proposal_version ||
+            !["invalidated", "expired"].includes(p.status),
+        )
+      )
+        return;
+      const preview = await repo.findProposalByRef(latest.proposal_ref, tx);
+      if (
+        !preview ||
+        preview.proposalRef !== latest.proposal_ref ||
+        preview.proposalVersion !== latest.proposal_version ||
+        preview.status !== latest.status ||
+        preview.voiceSessionId !== sid ||
+        preview.intentId !== intent.intentId ||
+        preview.taskRef !== intent.taskRef ||
+        preview.operationRef !== intent.operationRef ||
+        preview.effect !== "schedule_callback" ||
+        preview.confirmationPurpose !== preview.effect ||
+        preview.payload.replaceHandoffRef !== null ||
+        preview.payload.rebook ||
+        computePayloadHash(preview.payload) !== preview.payloadHash ||
+        (active?.intentId === intent.intentId &&
+          active.proposalId !== preview.proposalId)
+      )
+        return;
+      if (preview.proposalRef !== savedRef) {
+        if (
+          !older.some(
+            (p) => p.proposal_ref === savedRef && p.status === "invalidated",
+          ) ||
+          !(await this.isCancelledWaitPreview(tx, live, preview, savedRef))
+        )
+          return;
+      } else if (preview.payload.waitingHandoffRef !== undefined) return;
+      return this.authorizedPreparation(
+        context,
+        intent,
+        preview,
+        undefined,
+        tx,
+      );
+    });
+  }
+
   private async isCancelledWaitPreview(
     tx: VoiceQueryExecutor,
     live: VoiceSessionRecord,
@@ -4865,6 +4968,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               !["prepared", "awaiting_confirmation"].includes(task.status)))))
     )
       return;
+    if (!interruptedRef && !receipt && intent.effect === "schedule_callback") {
+      if (task?.kind !== "callback") return;
+      return this.readCallbackPreparation(context, intent, live, proposalRef);
+    }
     const repo = this.booking!.repository;
     if (interruptedRef) {
       if (
