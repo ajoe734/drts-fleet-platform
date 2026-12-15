@@ -25,8 +25,11 @@ RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loa
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs
 
-FROM postgis/postgis:16-3.4
+# The 16-3.4 image uses the retired bullseye-pgdg repository. Keep PG 16
+# on Bookworm with the Node build and Python's audioop used by listen.py.
+FROM postgres:16-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
+      postgresql-16-postgis-3 postgresql-16-postgis-3-scripts \
       ca-certificates curl unzip python3-venv ffmpeg espeak-ng libatomic1 && \
     python3 -m venv /opt/asr && /opt/asr/bin/pip install --no-cache-dir vosk==0.3.45 && \
     curl --fail --location --proto-redir =https --retry 2 --max-time 120 -o /tmp/model.zip https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip && \
@@ -36,4 +39,9 @@ COPY --from=build /usr/local/bin/node /usr/local/bin/node
 WORKDIR /workspace
 COPY --from=build /workspace/ ./
 USER postgres
+# Check the actual runtime image before provisioning a job. No database or call.
+RUN test -s "/usr/share/postgresql/$PG_MAJOR/extension/postgis.control" && \
+    test -s "/usr/lib/postgresql/$PG_MAJOR/lib/postgis-3.so" && \
+    node --version && \
+    /opt/asr/bin/python tests/e2e/voice-audio/provider/full-booking/listen.py </dev/null >/dev/null
 ENTRYPOINT ["bash", "tests/e2e/voice-audio/provider/full-booking/entry.sh"]
