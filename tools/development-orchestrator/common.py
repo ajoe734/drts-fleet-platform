@@ -821,14 +821,24 @@ def _bind_claude_prompt(command: list[str], env: dict[str, str]) -> list[str]:
         "--permission-prompt-tool", "mcp__orchestrator_approval_broker__approval_prompt"
     ]:
         return command
-    if len(command) < 4 or command[-4] != "--mcp-config" or not Path(command[-3]).is_file():
-        raise ValueError("Native approval prompt requires a configured MCP file")
-    env["ORCH_MCP_APPROVAL"] = uuid.uuid4().hex
+    # A missing bridge must block prompts without crashing the supervisor tick.
+    env["ORCH_MCP_APPROVAL"] = "unavailable"
+    configured = len(command) >= 4 and command[-4] == "--mcp-config"
+    if configured:
+        try:
+            config = json.loads(Path(command[-3]).read_text(encoding="utf-8"))
+            server = config.get("mcpServers", {}).get("orchestrator_approval_broker", {})
+            if server.get("command") and any(
+                Path(str(arg)).name == "claude_permission_prompt_mcp.py" for arg in server.get("args", [])
+            ):
+                env["ORCH_MCP_APPROVAL"] = uuid.uuid4().hex
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass  # Invalid or missing config leaves the permission prompt disabled.
     if command[1] == "--resume":
         # A new process must not carry forward a blanket tool allow-list
         # derived from a previous live prompt, even if its run ID survives.
         command = list(command)
-        mode = len(command) - 6
+        mode = len(command) - (6 if configured else 4)
         if command[mode] != "--permission-mode":
             raise ValueError("Unexpected Claude resume permission flags")
         if command[mode + 1] == "bypassPermissions":

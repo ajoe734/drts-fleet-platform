@@ -2928,6 +2928,8 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
             active_override = None
             if history_match and history_match.get("decision") == "allow":
                 history_match = None
+            if prompt_owner == "unavailable" and decision["decision"] == "defer":
+                decision = {**decision, "decision": "deny", "reason": "Approval prompt unavailable."}
 
         if event_name == "PermissionRequest":
             if active_override:

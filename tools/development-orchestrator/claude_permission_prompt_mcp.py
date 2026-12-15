@@ -114,15 +114,17 @@ def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, 
     invocation = os.environ.get("ORCH_MCP_APPROVAL")
     context = approval_context()
     if not isinstance(args, dict) or (invocation and (
-        not context["worker_run_id"]
+        invocation == "unavailable" or not context["worker_run_id"]
         or not isinstance(args.get("input"), dict)
         or not isinstance(args.get("tool_name"), str) or not args["tool_name"].strip()
     )):
         return text_result({"behavior": "deny", "message": "Missing approval prompt context."})
     tool_name = args.get("tool_name") or args.get("toolName")
     tool_input = args["input"] if invocation else (args.get("input") or args.get("tool_input") or args.get("toolInput") or {})
-    tool_use_id = args.get("tool_use_id") or args.get("toolUseId")
-    if tool_use_id is not None and (not isinstance(tool_use_id, str) or not tool_use_id.strip()):
+    tool_use_id = args.get("tool_use_id", args.get("toolUseId"))
+    if (tool_use_id is not None and (not isinstance(tool_use_id, str) or not tool_use_id.strip())) or (
+        "toolUseId" in args and args["toolUseId"] != tool_use_id
+    ):
         return text_result({"behavior": "deny", "message": "Invalid tool use ID."})
     decision = evaluate_tool_request(str(tool_name or ""), tool_input, config)
 
