@@ -14,6 +14,7 @@ type RatingPost = {
 export function observeRatingClick(button: Element, orderId: string) {
   const visible = (el: HTMLElement) =>
     el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  const controls = button.closest("main")?.previousElementSibling;
   const sample = (phase: "click" | "confirmation") => {
     const ids = document.querySelectorAll<HTMLElement>(
       '[data-testid="review-order-id"]',
@@ -21,32 +22,23 @@ export function observeRatingClick(button: Element, orderId: string) {
     const id = ids[0];
     if (ids.length !== 1 || !id || !visible(id) || id.innerText !== orderId)
       return null;
-    const section = id.closest("section");
-    const ride = section?.nextElementSibling;
-    const messages = section?.querySelectorAll<HTMLElement>('p[role="status"]');
-    const status = messages?.[0];
+    if (!controls || id.closest("section") !== controls) return null;
+    const ride = controls.nextElementSibling;
     if (
       !ride?.matches("main") ||
       !ride.querySelector(
         `a[href="/rides/${encodeURIComponent(orderId)}/receipt"]`,
-      ) ||
-      messages?.length !== 1 ||
-      !status ||
-      !visible(status)
+      )
     )
       return null;
-    if (phase === "click") {
-      if (!ride.contains(button) || button.textContent !== "送出評分")
-        return null;
-    } else {
-      const submitted = [...ride.querySelectorAll<HTMLElement>("div")].some(
-        (el) =>
-          (el.textContent === "評分已送出" ||
-            el.textContent === "感謝您的評價") &&
-          visible(el),
-      );
-      if (!submitted) return null;
-    }
+    if (
+      phase === "click" &&
+      (!ride.contains(button) || button.textContent !== "送出評分")
+    )
+      return null;
+    const messages = controls.querySelectorAll<HTMLElement>('p[role="status"]');
+    const status = messages[0];
+    if (messages.length !== 1 || !status || !visible(status)) return null;
     const text = status.innerText.trim();
     // Never serialize unrelated DOM content, even on a failed assertion.
     return [
@@ -64,14 +56,50 @@ export function observeRatingClick(button: Element, orderId: string) {
       : null;
   };
   let click: Sample = null;
+  // A score GET can finish on either side of the first visible confirmation.
+  // Capture in the page, even while that GET is in flight. Undefined means no
+  // marker yet. Null is a final, invalid payment sample and must stay null.
+  let confirmation: Sample | undefined;
+  const readConfirmation = () => {
+    const ride = controls?.nextElementSibling;
+    if (!ride?.matches("main")) return;
+    const submitted = [...ride.querySelectorAll<HTMLElement>("div")].some(
+      (el) =>
+        (el.textContent === "評分已送出" ||
+          el.textContent === "感謝您的評價") &&
+        visible(el),
+    );
+    if (submitted) return sample("confirmation");
+  };
+  const captureConfirmation = () => {
+    if (confirmation !== undefined) return;
+    confirmation = readConfirmation();
+    if (confirmation !== undefined) changes.disconnect();
+  };
+  const changes = new document.defaultView!.MutationObserver(
+    captureConfirmation,
+  );
   const capture = () => {
     click = sample("click");
+    if (!controls?.parentElement) return;
+    changes.observe(controls.parentElement, {
+      childList: true,
+      characterData: true,
+      attributes: true,
+      subtree: true,
+    });
   };
   button.addEventListener("click", capture, { capture: true, once: true });
   return {
     atClick: () => click,
-    atConfirmation: () => sample("confirmation"),
-    dispose: () => button.removeEventListener("click", capture, true),
+    // Live comparison for the component tests. The journey consumes only
+    // the immutable sample, including on exceptional exits.
+    atConfirmation: () => readConfirmation() ?? null,
+    firstConfirmation: () => confirmation,
+    dispose: () => {
+      changes.disconnect();
+      button.removeEventListener("click", capture, true);
+    },
   };
 }
 
@@ -109,11 +137,12 @@ export function observeRatingPost(page: Page, orderId: string) {
   };
   page.on("request", request);
   page.on("response", response);
-  return (): RatingPost => {
+  const stop = (): RatingPost => {
     page.off("request", request);
     page.off("response", response);
     return { method: "POST", path, count, status, otherRidePost };
   };
+  return { stop, awaitingResponse: () => !!post && status === null };
 }
 
 // PG bigint amounts are decimal strings. The shared owned API returns numbers.

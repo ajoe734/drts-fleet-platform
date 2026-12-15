@@ -16,14 +16,14 @@ function observe() {
   const page = Object.assign(new EventEmitter(), {
     url: () => `${origin}/rides/${orderId}`,
   });
-  const stop = observeRatingPost(page as unknown as Page, orderId);
+  const observer = observeRatingPost(page as unknown as Page, orderId);
   function send(url = origin + path, method = "POST") {
     const request = { method: () => method, url: () => url };
     page.emit("request", request);
     return (status: number) =>
       page.emit("response", { request: () => request, status: () => status });
   }
-  return { page, send, stop };
+  return { page, send, ...observer };
 }
 
 describe("UC11 rating transport", () => {

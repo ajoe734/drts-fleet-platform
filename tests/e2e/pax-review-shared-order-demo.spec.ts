@@ -1834,14 +1834,29 @@ test(threeRoleJourney, async ({ browser }, info) => {
             body: await pax.screenshot({ fullPage: true }),
             contentType: "image/png",
           });
-          const stop = observeRatingPost(pax, retry);
+          const transport = observeRatingPost(pax, retry);
           try {
             await submit.click();
             click = await samples.evaluate((s) => s.atClick());
+            // One deadline for independent GET, POST and render orderings.
+            // A visible marker ends sampling even if payment failed.
+            let scored = false;
             await expect
-              .poll(async () => (await authority(pax, retry)).rating?.score)
-              .toBe(1);
-            confirmation = await samples.evaluate((s) => s.atConfirmation());
+              .poll(async () => {
+                if (!scored)
+                  scored = (await authority(pax, retry)).rating?.score === 1;
+                return (
+                  scored &&
+                  !transport.awaitingResponse() &&
+                  (await samples.evaluate(
+                    (s) => s.firstConfirmation() !== undefined,
+                  ))
+                );
+              })
+              .toBe(true);
+            confirmation = await samples.evaluate(
+              (s) => s.firstConfirmation() ?? null,
+            );
             retriedFacts = await recordOrderEvidence(
               retry,
               "B-captured-low-rating-case",
@@ -1849,10 +1864,13 @@ test(threeRoleJourney, async ({ browser }, info) => {
               info,
             );
           } finally {
-            post = stop();
-            // A click can throw after dispatch. Recover only its stored sample.
+            post = transport.stop();
+            // A click or GET can throw after dispatch. Recover stored samples only.
             click ??= await samples
               .evaluate((s) => s.atClick())
+              .catch(() => null);
+            confirmation ??= await samples
+              .evaluate((s) => s.firstConfirmation() ?? null)
               .catch(() => null);
             await info.attach("B-rating-submission", {
               body: JSON.stringify({
