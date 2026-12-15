@@ -104,6 +104,7 @@ describe("ReviewRideControls retry-payment feedback", () => {
 async function mountCompletedRide(immediate = false) {
   vi.useFakeTimers();
   const { order, assignment } = authority("completed");
+  const amountMinor = 8500;
   const owned = new OwnedMobilityService(
     {} as never,
     {} as never,
@@ -122,10 +123,16 @@ async function mountCompletedRide(immediate = false) {
   ).mockResolvedValue({
     ...assignment!,
     orderId,
+    routeFare: {
+      ...assignment!.routeFare,
+      orderId,
+      estimatedFareMinor: amountMinor,
+      payableFareMinor: amountMinor,
+    },
   });
   const payment = {
     status: "failed" as PassengerPaymentStatus,
-    amount: { amountMinor: 8500, currency: "TWD" },
+    amount: { amountMinor, currency: "TWD" },
   };
   const findPassengerRating = vi.fn(
     async (): Promise<PassengerTripRatingRecord | null> => null,
