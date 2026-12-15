@@ -797,7 +797,16 @@ test("[C,P,R,S] with no argument_delta at all for the call stays unverified, not
 });
 
 test("a delta for a DIFFERENT call followed by [C,P,R,S] for this call stays unverified, not passed (finding 1)", () => {
-  const otherCallDelta = delta({ callId: CALL_B, connectionId: CONN_B });
+  // A genuinely different connection can never share the SAME wire turn
+  // digest as CONN_A/TURN_A (native-provider-observation.ts's wire turn is
+  // hash(connection:response_id)) -- give this unrelated call its own
+  // connection's own turn so this test stays about the missing delta for
+  // THIS call, not a (correctly rejected) cross-connection turn collision.
+  const otherCallDelta = delta({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+  });
   const [, c, p, r, s] = fullCall();
   const result = run([otherCallDelta, c, p, r, s], {
     apiObservations: [apiObservationFor()],
@@ -3979,4 +3988,497 @@ test("the same API-side turn reused across two generations with no proven sessio
   ];
   const result = run(events, { apiObservations });
   assert.equal(result.status, "pass");
+});
+
+// --- Gemini same-version independent-review reopen (round 17), finding 1:
+// the round-16 fix only ever consulted the SINGLE response-level row
+// nearest (by `sequence`) before an arguments_complete -- but the real
+// adapter's active-response state is a running state machine across EVERY
+// response-level row on the connection, not just the one immediately
+// preceding completion, and a completion submitted before its own turn's
+// response_created ever arrived (not merely after a DIFFERENT response-
+// level row) is itself stale too. ---
+
+test("a completion for a turn that itself already closed stays stale even after an unrelated later turn also opened and closed in between (finding 1a, round 17)", () => {
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 1,
+  };
+  const D_A = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const E_A = {
+    ...T_A,
+    event_type: "response_done",
+    event_id_sha256: digest("ea"),
+    sequence: 3,
+  };
+  const T_B = {
+    ...T_A,
+    provider_turn_sha256: TURN_B,
+    event_id_sha256: digest("tb"),
+    sequence: 4,
+  };
+  const E_B = {
+    ...T_B,
+    event_type: "response_done",
+    event_id_sha256: digest("eb"),
+    sequence: 5,
+  };
+  const C_A = { ...complete({ sequence: 6 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 8 });
+  const result = run([T_A, D_A, E_A, T_B, E_B, C_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a completion for a turn that itself already closed stays stale even with an unrelated response_done for an unknown turn right before it (finding 1b, round 17 regression guard)", () => {
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 1,
+  };
+  const D_A = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const E_A = {
+    ...T_A,
+    event_type: "response_done",
+    event_id_sha256: digest("ea"),
+    sequence: 3,
+  };
+  const E_other = {
+    ...T_A,
+    event_type: "response_done",
+    provider_turn_sha256: digest("other-turn"),
+    event_id_sha256: digest("eo"),
+    sequence: 4,
+  };
+  const C_A = { ...complete({ sequence: 5 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 7 });
+  const result = run([T_A, D_A, E_A, E_other, C_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a completion is stale once a DIFFERENT turn has become the active one, even though that newer turn never closed (finding 1c, round 17 regression guard)", () => {
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 1,
+  };
+  const D_A = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const T_B = {
+    ...T_A,
+    provider_turn_sha256: TURN_B,
+    event_id_sha256: digest("tb"),
+    sequence: 3,
+  };
+  const E_B = {
+    ...T_B,
+    event_type: "response_done",
+    event_id_sha256: digest("eb"),
+    sequence: 4,
+  };
+  const C_A = { ...complete({ sequence: 5 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 7 });
+  const result = run([T_A, D_A, T_B, E_B, C_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a replayed response_created for an already-closed turn does not reactivate it, completion stays stale (finding 1d, round 17 regression guard, knownTurns replay)", () => {
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 1,
+  };
+  const D_A = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const E_A = {
+    ...T_A,
+    event_type: "response_done",
+    event_id_sha256: digest("ea"),
+    sequence: 3,
+  };
+  const T_A_replay = {
+    ...T_A,
+    event_id_sha256: digest("ta-replay"),
+    sequence: 4,
+  };
+  const C_A = { ...complete({ sequence: 5 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 7 });
+  const result = run([T_A, D_A, E_A, T_A_replay, C_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a completion submitted before its OWN turn's response_created has even arrived yet is stale (finding 1e, round 17 regression guard, premature completion)", () => {
+  const D_A = { ...delta({ sequence: 1 }), event_id_sha256: digest("d") };
+  const C_A = { ...complete({ sequence: 2 }), event_id_sha256: digest("c") };
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 3,
+  };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 5 });
+  const result = run([D_A, C_A, T_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a response_done for an entirely unrelated, never-created turn before completion is not staleness (finding 1, round 17 regression guard, unopened unrelated turn)", () => {
+  const E_other = {
+    case_id,
+    event_type: "response_done",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: digest("other-turn"),
+    event_id_sha256: digest("eo"),
+    sequence: 1,
+  };
+  const D_A = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const C_A = { ...complete({ sequence: 3 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 5 });
+  const result = run([E_other, D_A, C_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("a completion stays current when its own turn became active again after an unrelated earlier turn fully closed (finding 1, round 17 regression guard, prior turn then this turn)", () => {
+  const T_prev = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: digest("prev-turn"),
+    event_id_sha256: digest("tp"),
+    sequence: 1,
+  };
+  const E_prev = {
+    ...T_prev,
+    event_type: "response_done",
+    event_id_sha256: digest("ep"),
+    sequence: 2,
+  };
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 3,
+  };
+  const D_A = { ...delta({ sequence: 4 }), event_id_sha256: digest("d") };
+  const C_A = { ...complete({ sequence: 5 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 7 });
+  const result = run([T_prev, E_prev, T_A, D_A, C_A, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Gemini same-version independent-review reopen (round 17), finding 2a:
+// the round-16 per-call wire-turn<->connection check was gated on THIS
+// call's own apiObservations entry carrying a genuine provider_turn_sha256,
+// and only ever scanned callIds -- so the ORIGINAL half of a transplanted
+// wire turn escaped detection whenever that original call's apiObservations
+// entry omitted provider_turn_sha256, had no apiObservations entry at all,
+// or was never a call in the first place (a call-less response_created
+// row). ---
+
+test("a transplanted wire turn is caught even when the ORIGINAL call's apiObservations entry never proved a provider turn (finding 2a, round 17)", () => {
+  const A = fullCall();
+  const B = fullCall({ callId: CALL_B, connectionId: CONN_B, turn: TURN_A });
+  const events = [...A, ...B];
+  const apiObservations = [
+    omit(apiObservationFor(), "provider_turn_sha256"),
+    apiObservationFor({ callId: CALL_B, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a transplanted wire turn is caught even when the ORIGINAL call has no apiObservations entry at all (finding 2a, round 17 regression guard, no api observation)", () => {
+  const A = fullCall();
+  const B = fullCall({ callId: CALL_B, connectionId: CONN_B, turn: TURN_A });
+  const events = [...A, ...B];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_B, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a transplanted wire turn is caught even when the ORIGINAL turn only ever came from a call-less response_created row (finding 2a, round 17 regression guard, call-less origin)", () => {
+  const T_A = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("ta"),
+    sequence: 1,
+  };
+  const B = fullCall({ callId: CALL_B, connectionId: CONN_B, turn: TURN_A });
+  const events = [T_A, ...B];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_B, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+// --- Gemini same-version independent-review reopen (round 17), finding 2b:
+// the round-16 per-call session+generation+apiTurn check required a SINGLE
+// apiObservations row to carry its own genuine session, generation AND
+// turn together -- so split-field evidence (one call's entry proving the
+// session or generation for a shared connection, a DIFFERENT call's entry
+// on that SAME connection supplying the colliding apiTurn) escaped
+// detection. ---
+
+test("a session+apiTurn+generation conflict is caught even when the SESSION is proven only by a DIFFERENT call on the same connection (finding 2b, round 17)", () => {
+  const CALL_C = "3".repeat(64);
+  const A = fullCall({ generation: 1 });
+  const [db, cb, pb, rb, sb] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: 2,
+  });
+  const [dc, cc, pc, rc, sc] = fullCall({
+    callId: CALL_C,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: 2,
+  });
+  const events = [
+    ...A,
+    db,
+    cb,
+    pb,
+    rb,
+    sb,
+    { ...dc, sequence: 6 },
+    { ...cc, sequence: 7 },
+    pc,
+    rc,
+    { ...sc, sequence: 8 },
+  ];
+  const apiObservations = [
+    apiObservationFor({ generation: 1, sessionHash: SESSION_A }),
+    omit(
+      apiObservationFor({ callId: CALL_B, turn: API_TURN_A, generation: 2 }),
+      "session_sha256",
+    ),
+    apiObservationFor({
+      callId: CALL_C,
+      turn: API_TURN_B,
+      generation: 2,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a session+apiTurn+generation conflict is caught even when the GENERATION is proven only by a DIFFERENT call on the same connection (finding 2b, round 17 regression guard)", () => {
+  const CALL_C = "3".repeat(64);
+  const A = fullCall({ generation: 1 });
+  const [db, cb, pb, rb, sb] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+  });
+  const [dc, cc, pc, rc, sc] = fullCall({
+    callId: CALL_C,
+    connectionId: CONN_B,
+    turn: TURN_B,
+  });
+  const events = [
+    ...A,
+    db,
+    cb,
+    pb,
+    rb,
+    sb,
+    { ...dc, sequence: 6 },
+    { ...cc, sequence: 7 },
+    pc,
+    rc,
+    { ...sc, sequence: 8 },
+  ];
+  const apiObservations = [
+    apiObservationFor({ generation: 1, sessionHash: SESSION_A }),
+    omit(
+      apiObservationFor({
+        callId: CALL_B,
+        turn: API_TURN_A,
+        sessionHash: SESSION_A,
+      }),
+      "generation",
+    ),
+    apiObservationFor({
+      callId: CALL_C,
+      turn: API_TURN_B,
+      generation: 2,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+// --- Gemini same-version independent-review reopen (round 17), finding 3:
+// the open/close projection-window check only scanned PROVIDER_CALL_STAGES
+// and silently kept the FIRST provider_connected/provider_disconnected row
+// per connection, so a duplicate open/close, a close witnessed at or
+// before its own connection's open, and a non-call-stage row (response_create/
+// response_created/response_done) witnessed outside the window all escaped
+// detection. ---
+
+test("a response_create witnessed after its own connection's provider_disconnected fails instead of passing (finding 3, round 17)", () => {
+  const { K, D, C, P, R, S, X } = sequenceFinding2Base();
+  const closedEarly = { ...X, sequence: 5 };
+  const lateResponseCreate = responseCreate({ sequence: 6 });
+  const result = run([K, D, C, P, R, S, closedEarly, lateResponseCreate], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a response_created witnessed before its own connection's provider_connected fails instead of passing (finding 3, round 17 regression guard)", () => {
+  const { K, D, C, P, R, S } = sequenceFinding2Base();
+  const earlyResponseCreated = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("early"),
+    sequence: 1,
+  };
+  const openedLate = { ...K, sequence: 2 };
+  const dMoved = { ...D, sequence: 3 };
+  const cMoved = { ...C, sequence: 4 };
+  const sMoved = { ...S, sequence: 6 };
+  const result = run(
+    [earlyResponseCreated, openedLate, dMoved, cMoved, P, R, sMoved],
+    { apiObservations: [apiObservationFor({ sessionHash: SESSION_A })] },
+  );
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a second provider_connected on the same connection after it already closed fails instead of passing (finding 3, round 17 regression guard, duplicate open)", () => {
+  const { K, D, C, P, R, S, X } = sequenceFinding2Base();
+  const duplicateOpen = { ...K, sequence: 6 };
+  const result = run([K, D, C, P, R, S, X, duplicateOpen], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a second provider_disconnected on the same connection fails instead of passing (finding 3, round 17 regression guard, duplicate close)", () => {
+  const { K, D, C, P, R, S, X } = sequenceFinding2Base();
+  const duplicateClose = { ...X, sequence: 6 };
+  const result = run([K, D, C, P, R, S, X, duplicateClose], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a provider_disconnected witnessed at or before its own connection's provider_connected fails instead of passing (finding 3, round 17 regression guard, close before open)", () => {
+  const K = providerConnected({ sequence: 5 });
+  const X = providerDisconnected({ sequence: 1 });
+  const [d, c, p, r, s] = fullCall();
+  const result = run([K, X, d, c, p, r, s], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
 });
