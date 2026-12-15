@@ -2153,16 +2153,25 @@ export default function JobsScreen() {
       setSubmittingTaskId(task.taskId);
       setActiveNotice(null);
       const actionOfferEpoch = task.offerEpoch ?? null;
+      const offerEpochOption =
+        typeof actionOfferEpoch === "number"
+          ? { expectedOfferEpoch: actionOfferEpoch }
+          : undefined;
       const result =
         action === "accept"
-          ? await acceptForwardedDriverOffer(task.taskId, {
-              expectedOfferEpoch: actionOfferEpoch,
-            })
-          : await rejectForwardedDriverOffer(
-              task.taskId,
-              "driver_declined_forwarded_offer",
-              { expectedOfferEpoch: actionOfferEpoch },
-            );
+          ? offerEpochOption
+            ? await acceptForwardedDriverOffer(task.taskId, offerEpochOption)
+            : await acceptForwardedDriverOffer(task.taskId)
+          : offerEpochOption
+            ? await rejectForwardedDriverOffer(
+                task.taskId,
+                "driver_declined_forwarded_offer",
+                offerEpochOption,
+              )
+            : await rejectForwardedDriverOffer(
+                task.taskId,
+                "driver_declined_forwarded_offer",
+              );
       if (!isCurrentAction()) return;
       const resultOfferEpoch = result.taskView?.offerEpoch ?? actionOfferEpoch;
       if (result.actionReceipt) {

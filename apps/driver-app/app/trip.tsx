@@ -3620,9 +3620,12 @@ export default function TripScreen() {
       setSubmittingAction("forwarded_accept");
       const actionOfferEpoch =
         (taskViewDetailRef.current ?? taskViewDetail)?.offerEpoch ?? null;
-      const result = await acceptForwardedDriverOffer(actionTaskId, {
-        expectedOfferEpoch: actionOfferEpoch,
-      });
+      const result =
+        typeof actionOfferEpoch === "number"
+          ? await acceptForwardedDriverOffer(actionTaskId, {
+              expectedOfferEpoch: actionOfferEpoch,
+            })
+          : await acceptForwardedDriverOffer(actionTaskId);
       if (!isCurrentAction()) return;
       setForwardedActionResult(result);
       if (result.actionReceipt) {
@@ -3808,11 +3811,17 @@ export default function TripScreen() {
       forwardedRejectInFlightRef.current = true;
       setSubmittingAction("forwarded_reject");
       const actionOfferEpoch = actionTaskViewSnapshot?.offerEpoch ?? null;
-      const result = await rejectForwardedDriverOffer(
-        actionTaskId,
-        "driver_declined_forwarded_offer",
-        { expectedOfferEpoch: actionOfferEpoch },
-      );
+      const result =
+        typeof actionOfferEpoch === "number"
+          ? await rejectForwardedDriverOffer(
+              actionTaskId,
+              "driver_declined_forwarded_offer",
+              { expectedOfferEpoch: actionOfferEpoch },
+            )
+          : await rejectForwardedDriverOffer(
+              actionTaskId,
+              "driver_declined_forwarded_offer",
+            );
       if (!isCurrentAction()) return;
       setPendingForwardedReject(null);
       if (result.outcome === "rejected") {
