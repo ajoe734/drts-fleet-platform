@@ -6283,8 +6283,7 @@ it.each([
   "revoked",
   "different contact",
 ])("VA-R06 X refuses to replace a waiting callback with %s", async (reason) => {
-  const { f, d, wire, edit, original, cancel } =
-    await activeCallbackToWait(true);
+  const { d, wire, edit, original, cancel } = await activeCallbackToWait(true);
   wire.propose("handoff", "preview", "prepare_callback", edit);
   await tick();
   expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
