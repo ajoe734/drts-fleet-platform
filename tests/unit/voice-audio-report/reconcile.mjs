@@ -6,6 +6,7 @@ import {
   timestamp,
 } from "../../e2e/voice-audio/evidence/format.mjs";
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
+import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
 // (pass/fail/blocked/not_run) plus, for `fail`, the canonical
@@ -42,7 +43,6 @@ export const FORMAL_STATUSES = Object.freeze([
 const CASE_FORMAL_BUCKETS = Object.freeze([...FORMAL_STATUSES, "per_scope"]);
 
 const FORMAL_STATUS_BY_UNDERLYING = Object.freeze({
-  pass: "passed",
   fail: "failed",
   blocked: "blocked",
   not_run: "not_run",
@@ -86,6 +86,24 @@ export function deriveHarnessOutcome(record) {
     default:
       throw new EvidenceError("record.status", "unknown_status");
   }
+}
+
+// docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md §7:
+// `media_only_deterministic` never counts towards a real D2 provider pass.
+// A `pass` record whose evidence is not on the LIVE path can never become
+// the formal `passed` status for a case that owes this report a D2 run: the
+// case still reads `not_run` (it still owes a qualifying run), while the
+// attempt's own `underlyingStatus` keeps recording the technical pass. Cases
+// that do not carry the D2 obligation at all have nothing to gate on here;
+// their formal status is decided at the case level (`not_applicable`).
+export function deriveFormalStatus(record, requiresD2Report) {
+  if (record.status !== "pass") return FORMAL_STATUS_BY_UNDERLYING[record.status];
+  if (requiresD2Report && record.evidenceLabel !== LIVE) return "not_run";
+  return "passed";
+}
+
+function caseRequiresD2Report(caseEntry) {
+  return caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
 }
 
 function correlationGaps(record) {
@@ -149,6 +167,69 @@ function scopeIdentity(candidateSha, profile, scopeSha256) {
   return `${candidateSha}\u0000${profile}\u0000${scopeSha256}`;
 }
 
+function groupCounts(cases) {
+  const counts = {};
+  for (const { group } of cases) counts[group] = (counts[group] ?? 0) + 1;
+  return counts;
+}
+
+function evidenceLevelCounts(cases) {
+  const counts = {};
+  for (const { required_evidence_levels } of cases) {
+    for (const level of required_evidence_levels ?? []) {
+      counts[level] = (counts[level] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+function sameCounts(declared, actual) {
+  if (!plainObject(declared)) return false;
+  const keys = new Set([...Object.keys(declared), ...Object.keys(actual)]);
+  return [...keys].every((key) => (declared[key] ?? 0) === (actual[key] ?? 0));
+}
+
+// A caller must never be able to silently narrow the milestone's own
+// denominator, e.g. by passing `{...loadCaseMap(), cases: cases.slice(0, 1)}`
+// through unchecked. The case map's own declared `coverage` is cross-checked
+// against its actual `cases` array first (catching any caller that forgets
+// to recompute it), and when the case map claims to come from the canonical
+// 86-case fixture (it carries a `fixture.sha256`), it is additionally
+// cross-checked against the real `loadCaseMap()` output so a caller cannot
+// claim the canonical fixture while actually supplying fewer or different
+// cases.
+function validateCaseMapDenominator(caseMap) {
+  check(
+    plainObject(caseMap.coverage) &&
+      Number.isInteger(caseMap.coverage.total_cases) &&
+      caseMap.coverage.total_cases === caseMap.cases.length &&
+      sameCounts(caseMap.coverage.group_counts, groupCounts(caseMap.cases)) &&
+      sameCounts(
+        caseMap.coverage.evidence_level_counts,
+        evidenceLevelCounts(caseMap.cases),
+      ),
+    "caseMap.coverage",
+    "case_map_coverage_mismatch",
+  );
+  if (caseMap.fixture === undefined) return;
+  check(
+    plainObject(caseMap.fixture) &&
+      typeof caseMap.fixture.sha256 === "string",
+    "caseMap.fixture",
+    "invalid_case_map_fixture",
+  );
+  const canonical = loadCaseMap();
+  const canonicalIds = new Set(canonical.cases.map((entry) => entry.case_id));
+  const suppliedIds = new Set(caseMap.cases.map((entry) => entry.case_id));
+  check(
+    caseMap.fixture.sha256 === canonical.fixture.sha256 &&
+      suppliedIds.size === canonicalIds.size &&
+      [...canonicalIds].every((id) => suppliedIds.has(id)),
+    "caseMap.fixture",
+    "case_map_fixture_mismatch",
+  );
+}
+
 function recordAttempt(attempt, path, state) {
   check(plainObject(attempt), path, "invalid_attempt_shape");
   const {
@@ -158,7 +239,7 @@ function recordAttempt(attempt, path, state) {
     bundle,
     pins,
     remediation,
-    artifactsVerified,
+    artifactVerification,
   } = attempt;
   commitSha(candidateSha, `${path}.candidateSha`);
   check(
@@ -172,21 +253,33 @@ function recordAttempt(attempt, path, state) {
     `${path}.remediation`,
     "invalid_remediation",
   );
-  check(
-    artifactsVerified === undefined || typeof artifactsVerified === "boolean",
-    `${path}.artifactsVerified`,
-    "invalid_artifacts_verified",
-  );
   check(plainObject(bundle), `${path}.bundle`, "invalid_bundle");
   check(plainObject(pins), `${path}.pins`, "invalid_pins");
 
   // Directly use the existing validateBundle contract; it is the single
   // source of truth for schema, correlation and outcome checks against the
   // pinned scope/plan. It only checks structure/consistency, never artifact
-  // bytes; `artifactsVerified` above is how a caller that separately ran
-  // `evidence/store.mjs`'s `verifyBundleArtifacts` can say so, and its
-  // absence is treated as unverified rather than as a pass.
+  // bytes; `artifactVerification` below is how a caller that separately ran
+  // `evidence/store.mjs`'s `verifyBundleArtifacts` can hand over that real
+  // result. It is bound to this exact bundle's own `validateBundle` summary
+  // (same run/scope/plan hashes and live-pass count) instead of being an
+  // arbitrary caller-settable boolean; its absence is treated as unverified
+  // rather than as a pass.
   const summary = validateBundle(bundle, pins);
+  check(
+    artifactVerification === undefined ||
+      (plainObject(artifactVerification) &&
+        Number.isInteger(artifactVerification.verifiedArtifactCount) &&
+        artifactVerification.verifiedArtifactCount > 0 &&
+        artifactVerification.runSha256 === summary.runSha256 &&
+        artifactVerification.scopeSha256 === summary.scopeSha256 &&
+        artifactVerification.planSha256 === summary.planSha256 &&
+        artifactVerification.livePasses === summary.structuralLivePasses &&
+        artifactVerification.budgetVerified === summary.budgetVerified),
+    `${path}.artifactVerification`,
+    "invalid_artifact_verification",
+  );
+  const artifactsVerified = artifactVerification !== undefined;
 
   check(
     bundle.run.scope.candidateSha === candidateSha,
@@ -222,6 +315,8 @@ function recordAttempt(attempt, path, state) {
 
     const record = bundle.cases[caseIndex];
     const harnessOutcome = deriveHarnessOutcome(record);
+    const requiresD2Report = caseRequiresD2Report(caseEntry);
+    const formalStatus = deriveFormalStatus(record, requiresD2Report);
     const gaps = [];
     if (record.status === "fail" || record.status === "blocked") {
       if (correlationGaps(record).length > 0) {
@@ -239,14 +334,14 @@ function recordAttempt(attempt, path, state) {
         scopeSha256,
         attemptedAt,
         underlyingStatus: record.status,
-        formalStatus: FORMAL_STATUS_BY_UNDERLYING[record.status],
+        formalStatus,
         harnessOutcome,
         firstFailedStage: record.failure?.firstFailedStage ?? null,
         lastSuccessfulStage: record.failure?.lastSuccessfulStage ?? null,
         blockerReason: record.blocker?.reason ?? null,
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
-        artifactsVerified: artifactsVerified === true,
+        artifactsVerified,
         gaps: [...new Set(gaps)],
         bundleSummary: {
           evidenceClass: summary.evidenceClass,
@@ -272,9 +367,10 @@ function recordAttempt(attempt, path, state) {
 // is only a claim. It is never treated as verified fix evidence; the gap is
 // only cleared once some later attempt for the same case (any candidate SHA
 // or profile, since a fix normally lands as a new candidate and is retested)
-// actually reports a `passed` formal status. This keeps "no evidence yet" and
-// "retested and actually passed" distinguishable instead of collapsing both
-// into an empty gap list as soon as a remediation record is attached.
+// actually reports a `passed` formal status (never a media-only "pass" that
+// never reached `passed` in the first place). This keeps "no evidence yet"
+// and "retested and actually passed" distinguishable instead of collapsing
+// both into an empty gap list as soon as a remediation record is attached.
 function withRetestVerification(history) {
   return history.map((entry, index) => {
     if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
@@ -326,24 +422,28 @@ function byScope(caseEntry, history, requiresD2Report) {
     const group = groups.get(key);
     const last = group.attempts.at(-1);
     const needsRetest = last.formalStatus !== "passed";
-    const gaps = needsRetest ? [...new Set(last.gaps)] : [];
+    const gaps = new Set(needsRetest ? last.gaps : []);
+    // A technically-passing run against a case that owes this report a D2
+    // run still has to say what stands between it and full acceptance: a
+    // non-live evidence class, unverified artifact bytes, and any tier
+    // (D1/D2/D3/D4) whose approvals are still pending. This is independent
+    // of `needsRetest`/`last.gaps`, which only cover fail/blocked remediation.
+    if (requiresD2Report && last.underlyingStatus === "pass") {
+      if (last.evidenceLabel !== LIVE) {
+        gaps.add("media_only_pass_is_not_live_acceptance");
+      }
+      if (last.artifactsVerified !== true) {
+        gaps.add("missing_verified_artifacts");
+      }
+      for (const level of pendingApprovalLevels) {
+        gaps.add(`pending_${level}_approval`);
+      }
+    }
     const isFullyAcceptedPass =
       requiresD2Report &&
       last.formalStatus === "passed" &&
-      last.evidenceLabel === LIVE &&
       last.artifactsVerified === true &&
       pendingApprovalLevels.length === 0;
-    if (requiresD2Report && last.formalStatus === "passed") {
-      if (last.evidenceLabel !== LIVE) {
-        gaps.push("media_only_pass_is_not_live_acceptance");
-      }
-      if (last.artifactsVerified !== true) {
-        gaps.push("missing_verified_artifacts");
-      }
-      for (const level of pendingApprovalLevels) {
-        gaps.push(`pending_${level}_approval`);
-      }
-    }
     return {
       candidateSha: group.candidateSha,
       profile: group.profile,
@@ -353,7 +453,7 @@ function byScope(caseEntry, history, requiresD2Report) {
       latestHarnessOutcome: last.harnessOutcome,
       needsRetest,
       fullyAccepted: isFullyAcceptedPass,
-      gaps: [...new Set(gaps)],
+      gaps: [...gaps],
     };
   });
 }
@@ -369,6 +469,76 @@ function caseFormalStatus(requiresD2Report, scopes) {
   return "per_scope";
 }
 
+// Every candidate SHA/profile/pinned-scope that has ever been attempted gets
+// its own complete denominator across all of the case map's cases, not just
+// the subset it happened to touch: a case this scope never attempted reads
+// `not_run` *for that scope* (never borrowed from another scope's result),
+// and a case outside the D2 obligation always reads `not_applicable`. This is
+// the "執行及未執行分母" (executed/not-executed denominator) the execution
+// plan's REPORT milestone requires per candidate SHA/profile/attempt.
+function scopeReports(cases) {
+  const keys = new Map();
+  for (const caseResult of cases) {
+    for (const scope of caseResult.byScope) {
+      const key = scopeIdentity(
+        scope.candidateSha,
+        scope.profile,
+        scope.scopeSha256,
+      );
+      if (!keys.has(key)) {
+        keys.set(key, {
+          candidateSha: scope.candidateSha,
+          profile: scope.profile,
+          scopeSha256: scope.scopeSha256,
+        });
+      }
+    }
+  }
+
+  return [...keys.entries()].map(([key, identity]) => {
+    const perCase = cases.map((caseResult) => {
+      if (!caseResult.requiresD2Report) {
+        return {
+          caseId: caseResult.caseId,
+          formalStatus: "not_applicable",
+          needsRetest: false,
+          fullyAccepted: false,
+          gaps: [],
+        };
+      }
+      const match = caseResult.byScope.find(
+        (scope) =>
+          scopeIdentity(scope.candidateSha, scope.profile, scope.scopeSha256) ===
+          key,
+      );
+      if (!match) {
+        return {
+          caseId: caseResult.caseId,
+          formalStatus: "not_run",
+          needsRetest: true,
+          fullyAccepted: false,
+          gaps: [],
+        };
+      }
+      return {
+        caseId: caseResult.caseId,
+        formalStatus: match.latestFormalStatus,
+        needsRetest: match.needsRetest,
+        fullyAccepted: match.fullyAccepted,
+        gaps: match.gaps,
+      };
+    });
+    const counts = Object.fromEntries(FORMAL_STATUSES.map((s) => [s, 0]));
+    for (const entry of perCase) counts[entry.formalStatus] += 1;
+    return {
+      ...identity,
+      denominator: perCase.length,
+      counts,
+      cases: perCase,
+    };
+  });
+}
+
 /**
  * Pure reconciliation of per-attempt voice milestone results against the
  * existing `loadCaseMap()` denominator and the `validateBundle` evidence
@@ -376,8 +546,10 @@ function caseFormalStatus(requiresD2Report, scopes) {
  * result, including cases with zero attempts. Every attempt for a case is
  * retained in arrival order, grouped (never merged) by the exact candidate
  * SHA/profile/scope it ran under; a later attempt never replaces or removes
- * an earlier one, and the function performs no I/O, scheduling, self
- * assignment or self approval.
+ * an earlier one, and the function performs no I/O beyond reading the
+ * canonical case-map fixture (via `loadCaseMap()`, for denominator
+ * cross-checking), and performs no scheduling, self assignment or self
+ * approval.
  */
 export function reconcileMilestoneEvidence(caseMap, attempts) {
   check(
@@ -388,6 +560,7 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
     "invalid_case_map",
   );
   check(Array.isArray(attempts), "attempts", "invalid_attempts_list");
+  validateCaseMapDenominator(caseMap);
 
   const state = {
     caseEntries: new Map(caseMap.cases.map((entry) => [entry.case_id, entry])),
@@ -431,8 +604,7 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
             : 0,
       ),
     );
-    const requiresD2Report =
-      caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
+    const requiresD2Report = caseRequiresD2Report(caseEntry);
     const scopes = byScope(caseEntry, history, requiresD2Report);
     return {
       caseId,
@@ -454,6 +626,7 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
     denominator: cases.length,
     counts,
     cases,
+    scopeReports: scopeReports(cases),
     rejected,
   };
 }
