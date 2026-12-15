@@ -1033,13 +1033,35 @@ test("teardown is refused while a handoff is still waiting", () => {
   assert.equal(result.outcome.code, REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN);
 });
 
-test("CALL_STAGES is the fixed order the reducer enforces", () => {
-  assert.deepEqual(CALL_STAGES, [
-    "invited",
-    "answered",
-    "bridged",
-    "rtp_active",
-    "session_ready",
-    "ended",
-  ]);
+test("stage waits observe SIP, bridge, RTP, session, BYE and teardown in order", () => {
+  const callIdHash = "call-a";
+  const clock = createMonotonicClock();
+  const observations = [
+    { type: "sip_invite" },
+    { type: "sip_answer", status: 200 },
+    { type: "bridge_join", bridgeIdHash: "bridge-a" },
+    { type: "rtp_first_frame", direction: "caller" },
+    { type: "session_ready", sessionIdHash: "session-a" },
+    { type: "sip_bye" },
+    { type: "teardown_complete" },
+  ];
+  let state = createTimelineState();
+  const stages = [];
+  for (const observation of observations) {
+    const target = { callIdHash, type: observation.type };
+    const waiting = beginWait(state, target, 10);
+    state = ok(
+      applyEvent(waiting, {
+        ...observation,
+        callIdHash,
+        atMs: clock.advance(5),
+      }),
+    );
+    assert.equal(state.waits.at(-1).status, "observed");
+    assert.equal(state.waits.at(-1).endedAtMs, clock.now());
+    if (observation.type !== "teardown_complete")
+      stages.push(state.calls[callIdHash].stage);
+  }
+  assert.deepEqual(stages, CALL_STAGES);
+  assert.equal(state.calls[callIdHash].tornDownAtMs, clock.now());
 });
