@@ -2286,6 +2286,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           undefined,
           async (tx) => {
             const current = await repo.findSessionById(sid, tx);
+            // A grant can expire while another writer owns this order.
+            // Check its lifetime and the request only after the lock wait.
+            const locked =
+              await this.domain?.ownedMobilityRepository?.findOrderForUpdate(
+                tx,
+                args.booking_ref,
+              );
             const liveScope = await repo.findResourceScopeById(
               scope.scopeId,
               tx,
@@ -2333,11 +2340,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 403,
                 "RESOURCE_NOT_ACCESSIBLE",
                 "無法核對原單授權。",
-              );
-            const locked =
-              await this.domain?.ownedMobilityRepository?.findOrderForUpdate(
-                tx,
-                args.booking_ref,
               );
             if (
               !locked ||
@@ -4183,7 +4185,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               !canPrepareVoiceChange(current) ||
               isDispatched(current) !== dispatched ||
               (assigned &&
-                (!this.stillQualified(qualifyResult) ||
+                (!(Date.parse(proposal.expiresAt) > Date.now()) ||
+                  !this.stillQualified(qualifyResult) ||
                   assignedChangeHash(current, assigned, qualifyResult) !==
                     dispatchHash))
             ) {

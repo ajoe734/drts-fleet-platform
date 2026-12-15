@@ -195,6 +195,10 @@ function dispatchEvidence(
       (original.status === "assigned" ? "pending_acceptance" : "accepted") ||
     assignment.status !==
       (original.status === "assigned" ? "assigned" : "accepted") ||
+    // A pending offer may have timed out before the dispatch sweep runs.
+    // The deadline ceases to apply once the driver has accepted.
+    (assignment.status === "assigned" &&
+      !(Date.parse(assignment.acceptanceDeadline ?? "") > Date.now())) ||
     assignment.orderId !== original.orderId ||
     task.orderId !== original.orderId ||
     assignment.taskId !== task.taskId ||
@@ -207,6 +211,7 @@ function dispatchEvidence(
     !dispatchJobs.some(
       (job) =>
         job.dispatchJobId === assignment.dispatchJobId &&
+        job.status === "assigned" &&
         job.orderId === original.orderId,
     ) ||
     computePayloadHash(assignment.bookingQualification) !==
