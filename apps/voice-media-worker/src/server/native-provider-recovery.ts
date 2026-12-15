@@ -121,7 +121,15 @@ class NativeTasks {
   private readonly effects = new Map<string, string>();
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Set<Task>();
-  private readonly newlyReadReceipts = new Set<Task>();
+  private readonly deferredReceipts = new Set<Task>();
+  private readonly waitingCallbacks = new Map<
+    string,
+    {
+      replaces: string | undefined;
+      previous: Task | undefined;
+      previousTarget: string | undefined;
+    }
+  >();
   private requireFreshConfirmation = false;
 
   beginRecovery(tasks: Task[]) {
@@ -135,7 +143,7 @@ class NativeTasks {
         ),
       );
     }
-    this.newlyReadReceipts.clear();
+    this.deferredReceipts.clear();
     this.invalidateConfirmations();
   }
 
@@ -236,10 +244,42 @@ class NativeTasks {
     return { ...receipt, revalidation };
   }
 
+  replacementFor(task: Task) {
+    return this.waitingCallbacks.get(task.taskRef)?.replaces;
+  }
+
+  finishWait() {
+    this.invalidateConfirmations();
+    let receipt: Task | undefined;
+    for (const [ref, { previous, previousTarget }] of this.waitingCallbacks) {
+      const task = this.known.get(ref);
+      requireValid(task?.kind === "callback");
+      if (!canPrepare(task)) {
+        // Even a callback that did not replace the wait must survive a
+        // subsequent cancellation. Flush all of them in the same write.
+        this.deferredReceipts.add(task);
+        receipt = task;
+        continue;
+      }
+      // Only the unsubmitted preview belongs to the expired wait. Restore
+      // the original binding if the caller edited a pre-existing task.
+      if (previous) this.known.set(ref, previous);
+      else {
+        this.known.delete(ref);
+        this.effects.delete(ref);
+      }
+      if (previousTarget) this.targets.set(ref, previousTarget);
+      else this.targets.delete(ref);
+    }
+    this.waitingCallbacks.clear();
+    return receipt;
+  }
+
   record(
     call: VoiceAgentToolCall,
     callId: string,
     result: VoiceToolExecutionResult,
+    waiting: boolean,
   ): Task | undefined {
     const executionRef = `exec_${callId}`;
     const { operation_ref, task_ref, proposal_ref, effect } = result.data;
@@ -293,7 +333,7 @@ class NativeTasks {
         status: "collecting",
       };
       this.reconcile(task, executionRef, result);
-      if (!known && !canPrepare(task)) this.newlyReadReceipts.add(task);
+      if (!known && !canPrepare(task)) this.deferredReceipts.add(task);
       return;
     }
     const kind = prepareKinds[call.name];
@@ -312,6 +352,16 @@ class NativeTasks {
     );
     const previous = this.known.get(task_ref);
     requireValid(!previous || canPrepare(previous));
+    if (waiting && call.name === "prepare_callback") {
+      const original = this.waitingCallbacks.get(task_ref);
+      this.waitingCallbacks.set(task_ref, {
+        replaces: call.args.replace_handoff_ref,
+        previous: original ? original.previous : previous,
+        previousTarget: original
+          ? original.previousTarget
+          : this.targets.get(task_ref),
+      });
+    }
     if (previous?.activeProposalRef) this.retire(previous.activeProposalRef);
     const task: Task = {
       taskRef: task_ref,
@@ -347,13 +397,13 @@ class NativeTasks {
         : stored;
     });
     if (!tasks.some((t) => t.taskRef === changed.taskRef)) tasks.push(changed);
-    // A status read does not write a turn. Include receipts first learned
-    // by that read in the next mutation, without filling later snapshot gaps.
-    for (const receipt of this.newlyReadReceipts) {
+    // Neither a read nor an ongoing wait writes a turn. Include only their
+    // outstanding receipts, without filling later snapshot gaps.
+    for (const receipt of this.deferredReceipts) {
       if (!tasks.some((t) => t.taskRef === receipt.taskRef))
         tasks.push(receipt);
     }
-    this.newlyReadReceipts.clear();
+    this.deferredReceipts.clear();
     return voiceDialogueSnapshotContentSchema.parse({
       ...content,
       tasks,
@@ -444,7 +494,6 @@ export class NativeProviderRecovery {
   private readonly admittedLeg: boolean;
   private cancelledWaitVersion: number | undefined;
   private waitingRef: string | undefined;
-  private readonly replacements = new Map<Task, string>();
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
@@ -543,8 +592,7 @@ export class NativeProviderRecovery {
   private endWait() {
     this.cancelledWaitVersion = this.binding.sessionVersion;
     this.waitingRef = undefined;
-    this.replacements.clear();
-    this.tasks.invalidateConfirmations();
+    return this.tasks.finishWait();
   }
 
   // Return only work that can be persisted on the active leg. A confirmed
@@ -584,28 +632,27 @@ export class NativeProviderRecovery {
         );
         if (waiting && conversation_mode === "active") {
           requireValid(!this.waitingRef || this.waitingRef === handoff_ref);
-          this.endWait();
-          return;
+          return this.endWait();
         }
       }
       this.tasks.invalidateConfirmations();
     }
-    const changed = this.tasks.record(call, callId, result);
+    const changed = this.tasks.record(call, callId, result, waiting);
     if (!waiting) return changed;
-    if (changed?.kind !== "callback") return;
-    if (call.name === "prepare_callback") {
-      if (call.args.replace_handoff_ref)
-        this.replacements.set(changed, call.args.replace_handoff_ref);
-      return;
-    }
+    if (call.name !== "respond_to_confirmation") return;
+    if (result.data.replaced_handoff_ref != null)
+      requireValid(
+        changed?.kind === "callback" && changed.status === "succeeded",
+      );
+    if (changed?.kind !== "callback" || result.outcome !== "ok") return;
     // NativeTasks.record has already matched this exact fresh proposal,
     // execution, effect and operation. A non-replacing callback leaves the
     // queue intact, even with a successful receipt.
-    if (changed.status !== "succeeded") return;
-    const expected = this.replacements.get(changed);
+    const expected = this.tasks.replacementFor(changed);
     const { callback_ref, replaced_handoff_ref } = result.data;
     requireValid(
-      validRef(callback_ref) &&
+      changed.status === "succeeded" &&
+        validRef(callback_ref) &&
         changed.resourceRefs?.[0] === callback_ref &&
         (replaced_handoff_ref ?? undefined) === expected,
     );
