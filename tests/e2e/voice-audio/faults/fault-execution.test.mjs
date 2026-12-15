@@ -8,6 +8,7 @@ import {
   scheduleFaults,
 } from "./fault-policy.mjs";
 import {
+  assessExecutedRecovery,
   awaitFaultSettlement,
   cancelFault,
   createFaultExecutionLedger,
@@ -1125,7 +1126,8 @@ test("a single executed trigger still composes with the official recovery assess
   assert.equal(boundary.calls, 1);
   assert.equal(firstRecord.status, "succeeded");
 
-  const assessment = assessRecovery(
+  const assessment = assessExecutedRecovery(
+    firstRecord,
     first,
     hangupObservations(),
     assessmentNowMs,
@@ -1160,7 +1162,8 @@ test("README integration uses separate integer scheduling and assessment times",
         continue;
       }
       result.push(
-        assessRecovery(
+        assessExecutedRecovery(
+          record,
           schedule[index],
           hangupObservations(),
           assessmentMs,
@@ -1180,6 +1183,43 @@ test("README integration uses separate integer scheduling and assessment times",
   assert.equal(boundary.calls, 0);
   assert.equal((await run([hangupAccepted], 20, 20, 72)).ok, true);
   assert.equal(boundary.calls, 1);
+});
+
+test("official readback rejects fault evidence predating the first real boundary call, including replay", async () => {
+  for (const [registeredAt, calledAt, expectedOk] of [
+    [20, 22, false],
+    [20, 40, false],
+    [40, 40, false],
+    [20, 20, true],
+  ]) {
+    const ledger = createFaultExecutionLedger();
+    const gate = deferred();
+    const clock = mutableClock(registeredAt);
+    let calls = 0;
+    const trigger = scheduleFaults(hangupPlan, [hangupAccepted], registeredAt)[0];
+    const execution = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      { hangup: () => { calls++; return gate.promise; } },
+      clock,
+    );
+    clock.advanceTo(calledAt);
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    clock.advanceTo(72);
+    gate.resolve("injected");
+    await awaitFaultSettlement(execution, deferred().promise);
+    const observations = hangupObservations(); // BYE 21, closed 23, replay 25
+    assert.equal(execution.dispatchedAtMs, calledAt, "must retain the first real call time");
+    const evaluate = (atMs) =>
+      assessExecutedRecovery(execution, trigger, observations, atMs, readback);
+    assert.equal(evaluate(72).ok, expectedOk, `registered ${registeredAt}, called ${calledAt}`);
+    assert.equal(evaluate(85).ok, expectedOk, "reassessment cannot launder early evidence");
+    if (!expectedOk) assert.equal(evaluate(85).reason, "fault_before_dispatch");
+    assert.equal(executeFaultWithClock(ledger, runIdHash, trigger, { hangup: () => { calls++; } }, clock), execution);
+    assert.equal(calls, 1);
+  }
 });
 
 test("queued dispatch rechecks recovery deadline and respects pre-dispatch sweep", async () => {
