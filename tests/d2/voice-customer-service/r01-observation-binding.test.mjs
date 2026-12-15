@@ -1902,6 +1902,107 @@ test("the same generation number reused by a different session is not a binding 
   assert.equal(result.status, "pass");
 });
 
+// --- Codex round-8 reopen: two more known-identity contradictions that
+// still synthesized a pass. (1) Changing ONLY B's session_sha256 (same
+// connection as A) changed every key in connectionGenerationBySessionConnection
+// / connectionBySessionGeneration (both keyed on session+something), so the
+// one wire connection genuinely shared between two different API sessions
+// was invisible to either map. (2) Omitting apiObservations[1]'s
+// provider_turn_sha256 alone made B's obsIsGenuine false, which gated OFF
+// the session/generation cross-call checks entirely (they require
+// obsIsGenuine), erasing an already-proven connection/generation
+// contradiction that has nothing to do with the turn field. ---
+
+test("the same wire connection cannot genuinely be bound to two different API sessions (finding 1, round 8)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bSessionHash: SESSION_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same wire connection shared by two API sessions still fails even when B also reports a different generation number (finding 1, round 8 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bSessionHash: SESSION_B,
+    bGeneration: 2,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("different sessions each genuinely using their own different socket still pass even with the same generation number (finding 1, round 8 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+    bSessionHash: SESSION_B,
+    bGeneration: 1,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("a missing API turn on B must not erase an already-proven single-connection two-generations conflict (finding 2, round 8)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bGeneration: 2,
+  });
+  apiObservations[1] = omit(apiObservations[1], "provider_turn_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a missing API turn on B must not erase an already-proven single-generation two-connections conflict (finding 2, round 8 reverse)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+  });
+  apiObservations[1] = omit(apiObservations[1], "provider_turn_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a missing API turn on B must not erase the same-connection-shared-across-sessions conflict either (finding 2, round 8 reverse, session variant)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bSessionHash: SESSION_B,
+  });
+  apiObservations[1] = omit(apiObservations[1], "provider_turn_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("a missing API turn on B does not manufacture a conflict for an otherwise genuinely clean normal reconnect (finding 2, round 8 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bGeneration: 2,
+    bApiTurn: API_TURN_B,
+  });
+  apiObservations[1] = omit(apiObservations[1], "provider_turn_sha256");
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
 test("a binding conflict is never raised when neither apiObservations entry carries a session_sha256 at all (missing association stays unverified, not a violation)", () => {
   // With neither side proving a genuine session identity, the
   // connection<->generation cross-check has nothing to compare and must

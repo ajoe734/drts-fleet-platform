@@ -347,6 +347,18 @@ function evaluateArgumentDispatchBinding(
   // the same generation number reused by a different session never collides
   // with a prior entry -- only a genuine, already-proven contradiction on
   // the SAME key does.
+  //
+  // `sessionByConnection` is keyed on connection ALONE (no session or
+  // generation component): native-voice-route.ts opens exactly one duplex
+  // socket per sessionId (:2065-2118), so a single real wire connection can
+  // never genuinely belong to two different API sessions regardless of what
+  // generation number either side happens to report. This is a SEPARATE
+  // invariant from connectionGenerationBySessionConnection/
+  // connectionBySessionGeneration below (which key on session+connection or
+  // session+generation and so can never notice two call groups that each
+  // supply a DIFFERENT session for the SAME connection -- changing the
+  // session changes every key that includes it, hiding the contradiction).
+  const sessionByConnection = new Map();
   const connectionGenerationBySessionConnection = new Map();
   const connectionBySessionGeneration = new Map();
   const apiTurnByConnectionWireTurn = new Map();
@@ -537,6 +549,20 @@ function evaluateArgumentDispatchBinding(
     // failure the API already independently recorded for this call.
     const obsIsGenuine =
       obs !== undefined && hasValidGeneration(obs) && hasValidProviderTurn(obs);
+    // Decoupled per-field genuineness for the cross-call binding checks
+    // below: connection<->session and connection<->generation are facts the
+    // backend proves independently of whether THIS call's apiObservations
+    // entry happens to also carry a genuine provider_turn_sha256.
+    // api-observer-proxy.mjs's turn projection (:158-174) excludes the
+    // per-call `resp_${callId}` default -- a call whose real request simply
+    // never carried a distinguishable turn id still has a real session and a
+    // real connection generation, so gating those checks on `obsIsGenuine`
+    // (which also demands a genuine turn) let an already-proven session or
+    // generation contradiction disappear the moment the turn field alone
+    // was missing from one side.
+    const obsHasValidSession = obs !== undefined && hasValidSessionHash(obs);
+    const obsHasValidGenerationBinding =
+      obs !== undefined && hasValidGeneration(obs);
 
     // Cross-call binding checks: this call's own group already proved (via
     // the contamination check above) it has at most one genuine wire
@@ -551,7 +577,30 @@ function evaluateArgumentDispatchBinding(
     // the same key.
     const [connection] = connectionIds;
     const [wireTurn] = turnIds;
-    if (connection !== undefined && obsIsGenuine && hasValidSessionHash(obs)) {
+
+    // A single wire connection can never genuinely belong to two different
+    // API sessions (one socket, one sessionId -- native-voice-route.ts
+    // :2065-2118). Keyed on connection alone so a DIFFERENT session supplied
+    // for the SAME connection is caught even when every other dimension
+    // (generation, turn) is otherwise consistent or absent.
+    if (connection !== undefined && obsHasValidSession) {
+      const session = obs.session_sha256;
+      const priorSessionForConnection = sessionByConnection.get(connection);
+      if (
+        priorSessionForConnection !== undefined &&
+        priorSessionForConnection !== session
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        sessionByConnection.set(connection, session);
+      }
+    }
+
+    if (
+      connection !== undefined &&
+      obsHasValidGenerationBinding &&
+      obsHasValidSession
+    ) {
       const session = obs.session_sha256;
       const generation = obs.generation;
       const connectionKey = `${session}:${connection}`;
