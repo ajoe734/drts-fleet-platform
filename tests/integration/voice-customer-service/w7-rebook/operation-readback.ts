@@ -88,8 +88,7 @@ const readbackSql = `
     FROM voice.intent
     WHERE voice_session_id = $1 AND operation_ref = ANY($2::varchar[])
   ), orders AS (
-    SELECT order_id, call_id, voice_intent_id, status, aggregate_version,
-           record->>'serviceProductCode' AS service_product_code
+    SELECT order_id, call_id, voice_intent_id, status, aggregate_version, service_product_code
     FROM ops.phase1_owned_orders
     WHERE call_id = $4 OR voice_intent_id = ANY($3::uuid[]) OR order_id = $5
   ), receipts AS (
@@ -221,6 +220,9 @@ export function classifyRebookOperations(
   if (
     !distinctIds(ops.map((op) => op.operationRef)) ||
     !distinctIds(ops.map((op) => op.intentId)) ||
+    !sid?.trim() ||
+    !callId?.trim() ||
+    !brandId?.trim() ||
     !originalOrderId?.trim() ||
     rows.sessions.length !== 1 ||
     !rows.sessions.every(
@@ -320,6 +322,8 @@ export function classifyRebookOperations(
       !matchesCreation(rows, create, orderId, false) ||
       event?.event_type !== "create_booking_completed" ||
       projection?.booking_ref !== orderId ||
+      projection.status !== "created" ||
+      projection.error_code != null ||
       projection.receipt_status !== "succeeded"
     )
       return insufficient("incomplete replacement commit");
@@ -354,6 +358,7 @@ export function classifyRebookOperations(
     !receipt &&
     event?.event_type === "create_booking_failed" &&
     projection?.receipt_status === "failed" &&
+    (projection.status == null || projection.status === "failed") &&
     typeof projection.error_code === "string" &&
     projection.error_code.trim() &&
     projection.booking_ref == null

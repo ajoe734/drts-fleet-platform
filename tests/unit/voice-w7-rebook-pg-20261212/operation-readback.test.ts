@@ -258,3 +258,176 @@ describe("W7 cancellation and replacement identity", () => {
     },
   );
 });
+
+describe("W7 inconsistent evidence with unchanged row counts", () => {
+  it.each([
+    ["committed", { status: "cancelled" }],
+    ["committed", { error_code: "INVALID" }],
+    ["committed", { booking_ref: "old" }],
+    ["failed", { status: "created" }],
+  ] as const)(
+    "rejects a %s event contradicting the order with %j",
+    (status, patch) => {
+      const rows = snapshot(status);
+      Object.assign(rows.events[0]!.public_projection, patch);
+      expectInsufficient(rows);
+    },
+  );
+
+  it.each([
+    ["sessions", 0, { call_id: "other" }],
+    ["intents", 0, { voice_session_id: "other" }],
+    ["intents", 0, { status: "collecting" }],
+    ["intents", 0, { target_resource_ref: "new" }],
+    ["intents", 0, { bound_order_id: "new" }],
+    ["intents", 0, { effect: "change_booking" }],
+    ["intents", 2, { voice_session_id: "other" }],
+    ["intents", 2, { target_resource_ref: "old" }],
+    ["intents", 2, { bound_order_id: "old" }],
+    ["intents", 2, { action: "cancel_booking" }],
+    ["receipts", 0, { intent_id: "cancel" }],
+    ["receipts", 1, { brand_id: "other" }],
+    ["receipts", 1, { call_id: "other" }],
+    ["receipts", 1, { intent_id: "first" }],
+    ["receipts", 1, { action: "cancel_booking" }],
+    ["receipts", 1, { order_id: "old" }],
+    ["receipts", 1, { command_id: "command-first" }],
+    ["receipts", 1, { status: "pending" }],
+    [
+      "receipts",
+      1,
+      { status: "rejected", order_id: null, error_code: "INVALID" },
+    ],
+    ["orders", 0, { status: "created" }],
+    ["orders", 0, { aggregate_version: 1 }],
+    ["orders", 1, { status: "cancelled" }],
+    ["orders", 1, { voice_intent_id: "first" }],
+    ["orders", 1, { call_id: "other" }],
+    ["orders", 1, { order_id: "other" }],
+    ["links", 0, { intent_id: "cancel" }],
+    ["links", 1, { voice_session_id: "other" }],
+    ["links", 1, { call_id: "other" }],
+    ["links", 1, { intent_id: "cancel" }],
+    ["links", 1, { resource_ref: "old" }],
+    ["links", 1, { resource_type: "customer_case" }],
+    ["audits", 1, { operation_ref: "op-cancel" }],
+    ["audits", 1, { command_id: "command-first" }],
+    ["events", 0, { operation_ref: "op-cancel" }],
+    ["events", 0, { voice_session_id: "other" }],
+    ["events", 0, { event_type: "create_booking_failed" }],
+  ] as const)("rejects %s[%i] with %j", (table, index, patch) => {
+    const rows = snapshot("committed");
+    Object.assign(rows[table][index]!, patch);
+    expectInsufficient(rows);
+  });
+});
+
+describe("W7 partial success and replay", () => {
+  it("requires both the rejection and its matching durable command", () => {
+    const rows = snapshot("rejected");
+    assertRebookOperations(keys, rows, {
+      state: "failed",
+      source: "command_receipt",
+      errorCode: "INVALID",
+    });
+    const rejected = rows.receipts[1]!;
+    for (const patch of [
+      { call_id: "other" },
+      { intent_id: "cancel" },
+      { error_code: null },
+      { order_id: "old" },
+      { status: "pending" },
+    ]) {
+      expectInsufficient({
+        ...rows,
+        receipts: [rows.receipts[0]!, { ...rejected, ...patch }],
+      });
+    }
+    rows.receipts.pop();
+    expectInsufficient(rows);
+  });
+
+  it("requires matching durable failure evidence for a rejected confirmation without a physical receipt", () => {
+    const rows = snapshot("failed");
+    assertRebookOperations(keys, rows, {
+      state: "failed",
+      source: "application_event",
+      errorCode: "INVALID",
+    });
+    const event = rows.events[0]!;
+    for (const patch of [
+      { operation_ref: "op-cancel" },
+      { effect: "cancel_booking" },
+      { error_code: "" },
+      { receipt_status: "succeeded" },
+      { booking_ref: "old" },
+    ]) {
+      expectInsufficient({
+        ...rows,
+        events: [
+          {
+            ...event,
+            public_projection: { ...event.public_projection, ...patch },
+          },
+        ],
+      });
+    }
+    rows.events = [];
+    expectInsufficient(rows);
+  });
+
+  it("distinguishes the clean receipt-less draft from a failed or unknown result", () => {
+    const rows = snapshot("drafting");
+    assertRebookOperations(keys, rows, { state: "drafting" });
+    expect(() =>
+      assertRebookOperations(keys, rows, {
+        state: "failed",
+        source: "command_receipt",
+        errorCode: "INVALID",
+      }),
+    ).toThrow();
+    for (const status of [
+      "pending",
+      "collecting",
+      "abandoned",
+      "qualified",
+      "committed",
+    ]) {
+      rows.intents[2]!.status = status;
+      expectInsufficient(rows);
+    }
+  });
+
+  it.each(["receipts", "orders", "links", "audits", "events"] as const)(
+    "rejects residual %s after rollback even without other side effects",
+    (table) => {
+      const rows = snapshot("drafting");
+      const residue = snapshot("committed")[table].slice(-1);
+      expectInsufficient({ ...rows, [table]: [...rows[table], ...residue] });
+    },
+  );
+
+  it("rejects a bound draft or a failure event without a matching failed intent", () => {
+    const rows = snapshot("drafting");
+    expectInsufficient({ ...rows, events: snapshot("failed").events });
+    rows.intents[2]!.bound_order_id = "new";
+    expectInsufficient(rows);
+  });
+
+  it.each(["next", "fresh-retry-intent"])(
+    "detects a second order on retry with intent %s despite an intact first receipt",
+    (voice_intent_id) => {
+      const rows = snapshot("committed");
+      assertRebookOperations(keys, rows, {
+        state: "succeeded",
+        orderId: "new",
+      });
+      rows.orders.push({
+        ...rows.orders[1]!,
+        voice_intent_id,
+        order_id: "another",
+      });
+      expectInsufficient(rows);
+    },
+  );
+});
