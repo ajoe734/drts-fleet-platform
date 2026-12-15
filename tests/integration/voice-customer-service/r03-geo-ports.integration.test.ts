@@ -255,12 +255,18 @@ describe.skipIf(!connectionString)(
 
     async function addSession(callId: string, leaseEpoch = 1) {
       const voiceSessionId = randomUUID();
+      // provider_call_id identifies the provider connection leg, not the
+      // business-level call: a reconnect keeps callId but opens a new leg,
+      // so it must be distinct per session row (uq_voice_session_provider_call
+      // is unique on (provider_account_id, provider_call_id), see
+      // V0086__voice_persistence_domain_schema.sql:184).
+      const providerCallId = randomUUID();
       await pool.query(
         `INSERT INTO voice.session (voice_session_id,call_id,provider_account_id,provider_call_id,
          resource_scope_id,line_binding_id,route_profile_id,route_profile_version,
          dialog_state,media_state,control_owner,lease_epoch,input_epoch,last_applied_control_sequence)
-       VALUES ($1,$2,'test',$2,$3,$4,$5,1,'collecting','active','ai',$6,1,1)`,
-        [voiceSessionId, callId, scopeId, lineId, profileId, leaseEpoch],
+       VALUES ($1,$2,'test',$3,$4,$5,$6,1,'collecting','active','ai',$7,1,1)`,
+        [voiceSessionId, callId, providerCallId, scopeId, lineId, profileId, leaseEpoch],
       );
       return voiceSessionId;
     }
