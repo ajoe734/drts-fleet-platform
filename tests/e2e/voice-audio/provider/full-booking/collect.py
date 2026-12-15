@@ -1,6 +1,7 @@
 """Fetch only this unique job's structured report, never unfiltered output."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -31,6 +32,14 @@ if (report.get("candidate_sha") != env["CANDIDATE_SHA"]
         or report.get("run_id") != env["GITHUB_RUN_ID"]):
     sys.exit("Receipt identity mismatch")
 Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
+caller = report.get("caller", {})
+checks = caller.get("checks", {})
+branches = {"request", "pickup", "dropoff", "route", "party", "timing",
+            "contact", "repeat", "confirm", "reject"}
+if (caller.get("synthesizer") != "sherpa-onnx-melo-tts-zh_en"
+        or not re.fullmatch(r"[a-f0-9]{64}", caller.get("model_sha256", ""))
+        or set(checks) != branches or not all(value is True for value in checks.values())):
+    sys.exit("Caller verification failed. See sanitized receipt.")
 calls = report.get("calls", [])
 if (report.get("passed") is not True
         or [c.get("scenario") for c in calls] != ["B01", "B01-reject"]

@@ -1,5 +1,3 @@
-import { createRequire } from "node:module";
-import { observeHandoffFailures } from "./handoff-observation.mjs";
 import { geocode } from "./maps.mjs";
 
 // Installed before Nest loads the Google adapter. There are no Maps keys
@@ -18,11 +16,3 @@ globalThis.fetch = async (input, init) => {
     return upstream(input, { ...init, redirect: "error" });
   throw Error("unexpected_api_egress");
 };
-
-// Observe the original filter at the exception boundary before Nest binds it.
-const { SnakeCaseExceptionFilter } = createRequire(import.meta.url)(
-  "../../../../../apps/api/dist/common/snake-case.exception-filter.js",
-);
-observeHandoffFailures(SnakeCaseExceptionFilter.prototype, (failure) =>
-  process.send({ handoff_failure: failure }),
-);

@@ -25,8 +25,9 @@ RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loa
 # Verify both worker credential paths before provisioning a billable call.
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs \
-    tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs \
-    tests/e2e/voice-audio/provider/full-booking/handoff-probe.mjs
+    tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs
+# Only the built API child loads the Nest observer. No listener or database.
+RUN SYNTHETIC_STOPS='{}' node --import ./tests/e2e/voice-audio/provider/full-booking/api-preload.mjs -e ''
 
 # The 16-3.4 image uses the retired bullseye-pgdg repository. Keep PG 16
 # on Bookworm with the Node build and Python's audioop used by listen.py.

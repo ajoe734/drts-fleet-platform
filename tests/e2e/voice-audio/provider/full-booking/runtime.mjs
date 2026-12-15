@@ -280,7 +280,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     checkApiAuth(apiEnv, report.diagnostics);
     apiChild = launch(
       "apps/api/dist/main.js",
-      "api-boundary.mjs",
+      "api-preload.mjs",
       apiEnv,
       abort,
       report,
