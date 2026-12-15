@@ -1217,11 +1217,24 @@ test("an exit observed after a passing probe's value is already decided internal
     // matches the convention used throughout.
     stopGraceMs: 200,
   };
+  // `readyTimeoutMs` is a generous real-time margin, not the thing this
+  // test exercises — see the round-7 F3 fix: this test's own race is purely
+  // about microtask ordering (`tick(5)` landing before `boundedWait`'s
+  // internal "observed" decision ever propagates back to `startRuntime`'s
+  // own commit), independent of how large the deadline is. Before this fix,
+  // this test used a 15ms deadline with the *default* (real) clock, so the
+  // round-7 F3 fix's own new real-wall-clock backstop (needed to catch a
+  // genuinely slow/stuck driver — see runtime.mjs's `realDeadlineAtMs`)
+  // could, under a slow/loaded test run, race this test's own `tick(5)`
+  // and win, turning this into a flaky `ready_timeout` instead of the
+  // `process_exited_before_ready` this test means to exercise. A generous
+  // deadline keeps that real backstop out of this test's way without
+  // weakening what it actually asserts.
   const startPromise = startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
-    readyTimeoutMs: 15,
+    readyTimeoutMs: 2000,
     stopTimeoutMs: 1000,
   });
   await tick(5);
@@ -1250,11 +1263,17 @@ test("a cancellation landing after a passing probe's value is already decided in
     // flake on (it asserts exactly one SIGTERM, never an escalation).
     stopGraceMs: 200,
   };
+  // See the round-7 F3 fix comment on the sibling exit-race test above:
+  // this test's own race is purely about microtask ordering, not about the
+  // deadline's size — a generous `readyTimeoutMs` keeps the new real
+  // -wall-clock backstop (needed elsewhere to catch a genuinely slow/stuck
+  // driver) from racing `tick(5)` and turning this into a flaky
+  // `ready_timeout` under a slow/loaded test run.
   const startPromise = startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
-    readyTimeoutMs: 15,
+    readyTimeoutMs: 2000,
     stopTimeoutMs: 1000,
   });
   await tick(5);
@@ -2489,6 +2508,417 @@ test("a reentrant startRuntime call for the same namespace from inside checkBuil
       pollIntervalMs: 1,
       stopGraceMs: 40,
     },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  const innerResult = await innerResultPromise;
+  assert.equal(outerResult.status, "ready");
+  assert.equal(innerResult.status, "failed");
+  assert.equal(innerResult.reason, "namespace_already_used");
+  assert.deepEqual(innerProcess.calls, []);
+
+  const stopped = await stopRuntime(ns);
+  assert.equal(stopped.status, "stopped");
+  assert.deepEqual(outerProcess.calls, ["SIGTERM"]);
+});
+
+// --- round-7 regressions (Codex2 review on 9051314a780510c0f75de7ef841bd79fefe61f14) ---
+//
+// Each case below reproduces a finding the round-7 review demonstrated
+// still reaches against the round-6 fixes, using the exact shape of its
+// repro (restated against this file's own fixtures/doubles). See
+// runtime.md's evidence table for the SHA this was reopened against.
+
+// F1 (new trigger): the round-6 fix's own evidenceNamespace-mismatch check
+// ran only *after* the cancelRequested/terminalInfo/deadlinePassed branches
+// below it had already had a chance to release and signal this handle on
+// some other ground — so a deadline that (genuinely or via a reentrant
+// `now()`) reads as passed, a reentrant cancel, or a throwing `now()`, all
+// still sent SIGTERM to a handle this attempt's own observed evidence had
+// already proven belonged to a different execution. Checking and acting on
+// that evidence immediately, before any of those three branches ever runs,
+// closes the gap no matter which of them would otherwise have fired.
+for (const [label, driverOverrides] of [
+  [
+    "a driver clock whose final pre-commit call reads as past the deadline",
+    () => {
+      let reads = 0;
+      return { now: () => (++reads === 5 ? 501 : 0) };
+    },
+  ],
+  [
+    "a driver clock that reentrantly cancels this exact namespace on its final pre-commit call",
+    (ns) => {
+      let reads = 0;
+      return {
+        now: () => {
+          reads += 1;
+          if (reads === 5) cancelRuntime(ns);
+          return 0;
+        },
+      };
+    },
+  ],
+  [
+    "a driver clock that throws on its final pre-commit call",
+    () => {
+      let reads = 0;
+      return {
+        now: () => {
+          reads += 1;
+          if (reads === 5) throw new Error("now boom");
+          return 0;
+        },
+      };
+    },
+  ],
+]) {
+  test(`startRuntime never signals a never-before-seen handle whose evidence claims a different execution, even with ${label}`, async () => {
+    const ns = freshNamespace();
+    const foreign = freshNamespace();
+    const process_ = new FakeProcess();
+    const result = await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver: {
+        spawn: () => process_,
+        probePreStart: () => preStart(foreign),
+        pollIntervalMs: 1,
+        stopGraceMs: 40,
+        ...driverOverrides(ns),
+      },
+      readyTimeoutMs: 500,
+      stopTimeoutMs: 150,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "pre_start_rejected");
+    assert.equal(result.cleanupConfirmed, false);
+    assert.deepEqual(process_.calls, []);
+  });
+}
+
+// F1 resource (new trigger): before the round-7 fix, the quarantine branch
+// above never called `release()` at all (by design — see its own comment),
+// but also never detached its own exit/error tracking or dropped
+// `entry.process`/`entry.spawnOutcome` — so the registry's own
+// forever-retained entry kept this handle (and its listeners) reachable
+// for this module instance's entire remaining lifetime, unlike every other
+// terminal outcome this module reaches.
+test("startRuntime never signals a never-before-seen handle whose evidence claims a different execution lets that handle become collectible", async (t) => {
+  if (typeof global.gc !== "function") {
+    t.skip(
+      "requires node --expose-gc (see runtime.md's offline verification commands)",
+    );
+    return;
+  }
+  const ns = freshNamespace();
+  const foreign = freshNamespace();
+  let process_ = new FakeProcess();
+  const ref = new WeakRef(process_);
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(foreign),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+    },
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.reason, "pre_start_rejected");
+  process_ = null;
+  for (let i = 0; i < 6; i += 1) {
+    global.gc();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(
+    ref.deref(),
+    undefined,
+    "a quarantined handle this module never signals must still become collectible once this module's own references to it are dropped",
+  );
+});
+
+// F2/F4 (new trigger): `driver.spawn()` returning `null`/`undefined` (not a
+// malformed object, but no object at all) reached `guardAgainstUnlistenedError`
+// before the round-7 fix, whose `WeakSet.add` throws "Invalid value used in
+// weak set" for a non-object — uncaught, escaping before
+// `resolveSpawnOutcome` was ever called, hanging every later `release()`
+// (via `cancelRuntime`) awaiting it forever.
+for (const [label, spawnReturn] of [
+  ["null", () => null],
+  ["undefined", () => undefined],
+]) {
+  test(`startRuntime settles as a bounded process_identity_missing failure, never an unhandled weak-set throw, when spawn() returns ${label}`, async () => {
+    const ns = freshNamespace();
+    const result = await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver: {
+        spawn: spawnReturn,
+        probePreStart: () => preStart(ns),
+        pollIntervalMs: 1,
+        stopGraceMs: 40,
+      },
+      readyTimeoutMs: 500,
+      stopTimeoutMs: 150,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "process_identity_missing");
+    const cancelled = await Promise.race([
+      cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ settled: false }), 80),
+      ),
+    ]);
+    assert.equal(
+      cancelled.settled,
+      true,
+      "cancelRuntime must not hang waiting on a spawnOutcome that can now never resolve",
+    );
+  });
+}
+
+// F2/F4 (new trigger): a handle this module refuses to adopt is never
+// assumed to offer more than its documented minimal contract (`once`/
+// `removeListener`/`kill` — never `on`). Before the round-7 fix, the guard
+// listener attached via `.once`, so a *second* unsolicited "error" on the
+// same handle had no listener left and crashed the process.
+test("a rejected handle lacking a verifiable pid does not crash the process on a second unsolicited error", async () => {
+  const ns = freshNamespace();
+  const emitter = new EventEmitter();
+  const driver = driverFor(null, {
+    spawn: () => ({
+      once: (event, cb) => emitter.once(event, cb),
+      removeListener: (event, cb) => emitter.removeListener(event, cb),
+      kill: () => {},
+    }),
+    probePreStart: () => preStart(ns),
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.reason, "process_identity_missing");
+  emitter.emit("error", new Error("first unsolicited error"));
+  emitter.emit("error", new Error("second unsolicited error"));
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+// F2/F4 (new trigger): a throw escaping `checkBuild` itself (e.g. a
+// throwing getter on one of `build`'s fields, read *after* `checkBuild`'s
+// own shape validation already passed) must still settle this entry and
+// resolve `spawnOutcome` — before the round-7 fix this propagated out of
+// `startRuntime` entirely while `spawnOutcome` stayed forever pending,
+// hanging every later `release()` awaiting it.
+test("startRuntime settles as a bounded build_check_error, never an unhandled throw, when a build evidence getter throws", async () => {
+  const ns = freshNamespace();
+  const buildEvidence = build(ns);
+  Object.defineProperty(buildEvidence, "asteriskVersion", {
+    get() {
+      throw new Error("asteriskVersion boom");
+    },
+    enumerable: true,
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: buildEvidence,
+    driver: driverFor(new FakeProcess(), { probePreStart: () => preStart(ns) }),
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "build_check_error");
+  const cancelled = await Promise.race([
+    cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
+    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 80)),
+  ]);
+  assert.equal(cancelled.settled, true);
+});
+
+// F2/F4 (new trigger): a `build_rejected` outcome never attempted (and
+// never will attempt) to spawn for this namespace, but before the round-7
+// fix `spawnOutcome` was still left pending in that case — invisible for an
+// ordinary caller (nothing calls `release()` again once `entry.status` has
+// already settled), but a caller-supplied getter on `build` that
+// reentrantly calls `cancelRuntime` for this same namespace *before*
+// returning its own (rejected) value reaches `release()` while this
+// attempt's own `entry.status` is still "starting", and hung awaiting a
+// `spawnOutcome` nothing would ever resolve.
+test("a reentrant cancelRuntime call from inside a rejected build evidence read does not hang on an unresolved spawnOutcome", async () => {
+  const ns = freshNamespace();
+  const buildEvidence = build(ns, {});
+  let read = false;
+  Object.defineProperty(buildEvidence, "asteriskVersion", {
+    get() {
+      if (!read) {
+        read = true;
+        cancelRuntime(ns);
+      }
+      return "22.11.0";
+    },
+    enumerable: true,
+  });
+  const startPromise = startRuntime({
+    isolation: isolation(ns),
+    build: buildEvidence,
+    driver: driverFor(new FakeProcess(), { probePreStart: () => preStart(ns) }),
+    readyTimeoutMs: 500,
+    stopTimeoutMs: 150,
+  });
+  const raced = await Promise.race([
+    startPromise.then((r) => ({ settled: true, result: r })),
+    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 80)),
+  ]);
+  assert.equal(raced.settled, true);
+  assert.equal(raced.result.status, "failed");
+  assert.equal(raced.result.reason, "build_rejected");
+});
+
+// F3 (new trigger): `boundedWait`'s own real backstop timer is cleared the
+// moment it returns, but `startRuntime`'s own post-wait work
+// (`checkPreStart`, reading fields off a caller-supplied evidence object,
+// and the injected driver's own final `now()` call) can still burn a
+// genuine, synchronous chunk of wall-clock time with no timer left to catch
+// it — and an injected clock that never advances hides that overrun from
+// the `deadlineAtMs`-based check alone. Before the round-7 fix, this
+// committed a stale "ready" (with `waitedMs: 0`) despite tens of real
+// milliseconds having actually elapsed, well past `readyTimeoutMs`.
+test("a pre-start evidence getter that blocks synchronously for longer than readyTimeoutMs still times out, even with a stuck driver clock", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const observed = preStart(ns);
+  let firstRead = true;
+  Object.defineProperty(observed, "coreVersion", {
+    get() {
+      if (firstRead) {
+        firstRead = false;
+        const start = performance.now();
+        while (performance.now() - start < 35) {
+          // Deliberately burns real wall-clock time synchronously.
+        }
+      }
+      return PINS.asteriskVersion;
+    },
+    enumerable: true,
+  });
+  const startedAtMs = Date.now();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => observed,
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+      now: () => 0,
+    },
+    readyTimeoutMs: 15,
+    stopTimeoutMs: 150,
+  });
+  const elapsedMs = Date.now() - startedAtMs;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.ok(
+    elapsedMs >= 35,
+    `expected this attempt to have genuinely waited out the 35ms synchronous read, took ${elapsedMs}ms`,
+  );
+  assert.deepEqual(process_.calls, ["SIGTERM"]);
+});
+
+// F3 (new trigger): the same real-time overrun, but the slow synchronous
+// call is the injected driver's own final pre-commit `now()` call itself,
+// not a field on the observed evidence — confirming the fix bounds every
+// post-wait driver-adjacent call, not just `checkPreStart`'s own reads.
+test("a driver clock that blocks synchronously on its final pre-commit call still times out, even though it always reports the same logical time", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  let reads = 0;
+  const startedAtMs = Date.now();
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: {
+      spawn: () => process_,
+      probePreStart: () => preStart(ns),
+      pollIntervalMs: 1,
+      stopGraceMs: 40,
+      now: () => {
+        reads += 1;
+        if (reads === 5) {
+          const start = performance.now();
+          while (performance.now() - start < 35) {
+            // Deliberately burns real wall-clock time synchronously.
+          }
+        }
+        return 0;
+      },
+    },
+    readyTimeoutMs: 15,
+    stopTimeoutMs: 150,
+  });
+  const elapsedMs = Date.now() - startedAtMs;
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "ready_timeout");
+  assert.ok(
+    elapsedMs >= 35,
+    `expected this attempt to have genuinely waited out the 35ms synchronous now() call, took ${elapsedMs}ms`,
+  );
+});
+
+// F5 (new trigger): the round-6 fix claimed the namespace (`registry.set`)
+// before ever calling `checkBuild`, but `driver.now`/`driver.sleep`/
+// `driver.pollIntervalMs`/`driver.stopGraceMs` were still all read *before*
+// that claim, to populate the entry object literal in one step — the exact
+// same reentrancy gap the round-6 fix closed for `checkBuild`, left wide
+// open for a getter on any of these four instead. A reentrant
+// `startRuntime` call for this same namespace, triggered as a side effect
+// of reading `driver.now`, still saw the namespace as unclaimed before the
+// round-7 fix, spawned its own process, and registered its own entry,
+// which this (outer) call's own later `registry.set` then silently
+// overwrote — both reached "ready" independently, and the inner's own
+// later `stopRuntime` call actually operated on the *outer*'s entry,
+// leaving the inner process's own tracking never torn down.
+test("a reentrant startRuntime call for the same namespace from inside driver.now's own read is rejected before it can spawn anything", async () => {
+  const ns = freshNamespace();
+  const outerProcess = new FakeProcess();
+  const innerProcess = new FakeProcess();
+  let reads = 0;
+  let innerResultPromise;
+  const driverObj = {
+    spawn: () => outerProcess,
+    probePreStart: () => preStart(ns),
+    pollIntervalMs: 1,
+    stopGraceMs: 40,
+  };
+  Object.defineProperty(driverObj, "now", {
+    get() {
+      reads += 1;
+      if (reads === 2) {
+        innerResultPromise = startRuntime({
+          isolation: isolation(ns),
+          build: build(ns),
+          driver: {
+            spawn: () => innerProcess,
+            probePreStart: () => preStart(ns),
+            pollIntervalMs: 1,
+            stopGraceMs: 40,
+          },
+          readyTimeoutMs: 500,
+          stopTimeoutMs: 150,
+        });
+      }
+      return () => 0;
+    },
+    enumerable: true,
+  });
+  const outerResult = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver: driverObj,
     readyTimeoutMs: 500,
     stopTimeoutMs: 150,
   });

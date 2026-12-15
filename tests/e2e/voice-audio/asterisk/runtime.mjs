@@ -127,8 +127,20 @@ const registry = new Map();
 
 // Every process handle this module has ever taken ownership of from
 // `driver.spawn()` (by JS object identity), across every namespace this
-// module instance has ever registered.
-const claimedProcesses = new Set();
+// module instance has ever registered. A `WeakSet`, not a `Set` — see the
+// round-7 F1 resource fix: only `has`/`add`/`delete` are ever used here
+// (never iterated), and a quarantined handle (see `quarantineHandle`) is
+// never removed from this collection at all, by design, for as long as
+// this module instance runs. A strong-reference `Set` would keep every
+// such handle (and anything it closes over) reachable forever purely
+// because of this membership check; a `WeakSet` still rejects the exact
+// same object if a driver ever hands it back again (that can only happen
+// if the driver itself still holds its own strong reference, in which case
+// this module retaining one too adds nothing), while letting a handle
+// nothing else references become collectible once this module's own other
+// fields (`entry.process`, `entry.spawnOutcome`) have already dropped
+// theirs.
+const claimedProcesses = new WeakSet();
 
 // Every process handle this module has *ever* adopted, for the lifetime of
 // this module instance — unlike `claimedProcesses`/`claimedProcessIds`
@@ -268,9 +280,34 @@ const guardedProcesses = new WeakSet();
 // no matter how many times that same handle is later offered and rejected
 // again. See the round-4 F2/F4 fix and the round-6 F2 resource fix.
 function guardAgainstUnlistenedError(child) {
+  // A rejected handle is never assumed to be a real object at all — a
+  // driver that hands back `null`/`undefined` (or any other primitive) from
+  // `spawn()` has nothing to guard: `WeakSet.add` itself throws
+  // "Invalid value used in weak set" for a non-object, and letting that
+  // escape here (uncaught, before `resolveSpawnOutcome` is ever called)
+  // would hang every later `release()` awaiting this attempt's
+  // `spawnOutcome` forever — the exact `process_identity_missing`-adjacent
+  // regression the round-7 F2/F4 fix closes. See the `claimedProcessIdentity`
+  // null/undefined-child case above, which this call site must tolerate.
+  if (child === null || typeof child !== "object") return;
   if (guardedProcesses.has(child)) return;
   guardedProcesses.add(child);
-  safeAttach(child, "error", () => {}, true);
+  // Must survive more than one unsolicited "error" over this handle's
+  // lifetime — a single `.once` listener is consumed by the first and
+  // leaves the second with none, which Node's EventEmitter throws as an
+  // uncaught exception. See the round-7 F2/F4 fix. This module's only
+  // documented minimal handle contract (`claimedProcessIdentity`, above)
+  // requires `once`/`removeListener`/`kill`, never `on` — a handle this
+  // module refuses to adopt is never assumed to offer more than that
+  // minimum, so this re-attaches itself via `.once` again each time it
+  // fires, rather than relying on `.on`. The re-attach happens
+  // synchronously from inside the very listener Node is already invoking
+  // for this event, so there is never a gap where this handle has zero
+  // "error" listeners between one emission and the next.
+  const reattach = () => {
+    safeAttach(child, "error", reattach, true);
+  };
+  reattach();
 }
 
 function attachExitTracking(entry, child) {
@@ -557,8 +594,21 @@ async function boundedWait(entry, timeoutMs, pollIntervalMs, probe) {
     // async happens between that re-check and the commit); doing the same
     // re-check here instead would only read a snapshot that is itself
     // already one `await` stale by the time it reaches that commit.
+    //
+    // `realDeadlineAtMs` travels back alongside it — see the round-7 F3
+    // fix. This function's own real backstop timer (above) is cleared the
+    // moment this function returns, but `startRuntime`'s own last-point
+    // re-check still runs *after* that: `checkPreStart` (reading fields off
+    // a caller-supplied evidence object) and the injected driver's own
+    // `now()` can both burn an arbitrary amount of genuine wall-clock time
+    // synchronously without this function's real timer ever firing again to
+    // catch it, and a driver whose injected clock never advances (or is
+    // simply wrong) would hide that overrun from the `deadlineAtMs`-based
+    // check alone. Handing the real deadline back lets that final re-check
+    // bound itself against `Date.now()` too, not just the driver's own
+    // (untrusted) clock.
     const waitedMs = Math.min(now() - startedAtMs, timeoutMs);
-    return { ...result, waitedMs, deadlineAtMs };
+    return { ...result, waitedMs, deadlineAtMs, realDeadlineAtMs };
   } finally {
     clearTimeout(backstopTimer);
   }
@@ -633,6 +683,29 @@ async function terminate(entry) {
   }
 }
 
+// Marks this entry's handle as proven to belong to another execution (see
+// the round-7 F1 fix below) and immediately frees every reference this
+// module itself holds to it — *without* ever sending it a signal. Unlike a
+// confirmed `terminate()`, this never calls `releaseClaimedIdentity`: the
+// pid/object claim stays permanently blocked (exactly like a confirmed
+// reused handle), since this module can never prove the claim is safe to
+// release for reuse. Detaching tracking and dropping `entry.process`/
+// `entry.spawnOutcome` here (rather than leaving them set, as the pre-fix
+// code did) is what stops the registry's own forever-retained entry from
+// keeping this handle (and its listeners) reachable for this module
+// instance's entire remaining lifetime. `guardAgainstUnlistenedError` is
+// attached in its place so a later unsolicited "error" from a handle this
+// module is still not touching can never crash the process.
+function quarantineHandle(entry) {
+  entry.quarantined = true;
+  const child = entry.process;
+  entry.detachExitTracking?.();
+  entry.detachExitTracking = null;
+  entry.process = null;
+  entry.spawnOutcome = null;
+  if (child) guardAgainstUnlistenedError(child);
+}
+
 // Releases the one process resource this entry owns. The result promise
 // (and its resolver) is registered on `entry.releasePromise` synchronously,
 // *before* any code here calls anything that could reenter this module (in
@@ -679,6 +752,31 @@ function release(entry) {
       entry.spawnOutcome = null;
       if (!child) {
         resolveRelease({ confirmed: true });
+        return;
+      }
+      // This exact entry may have been quarantined (see `quarantineHandle`
+      // and the round-7 F1 fix) by the time this continuation resumes —
+      // including by a call reentrant with (and racing) this very one, e.g.
+      // a caller-supplied `now()`/evidence getter that synchronously called
+      // `cancelRuntime`/`stopRuntime` for this same namespace. Checking the
+      // flag here, immediately before ever calling `terminate()`, is what
+      // stops that already-in-flight `release()` from signalling a handle
+      // this module has since proven was never its own to touch — setting
+      // `entry.quarantined` is always synchronous and always happens before
+      // this function's own next `await`, so it is guaranteed to be visible
+      // here if it was ever going to happen at all for this attempt.
+      if (entry.quarantined) {
+        // Never read `entry.process` here to find the handle to guard — a
+        // concurrent direct call to `quarantineHandle` (the common case:
+        // the very call that set this flag) may have already nulled it.
+        // `child`, captured above from this function's own `spawnOutcome`
+        // read, is this call's own reliable reference regardless of how far
+        // that other cleanup has already progressed.
+        entry.detachExitTracking?.();
+        entry.detachExitTracking = null;
+        entry.process = null;
+        guardAgainstUnlistenedError(child);
+        resolveRelease({ confirmed: true, quarantined: true });
         return;
       }
       const result = await terminate(entry);
@@ -771,17 +869,13 @@ export async function startRuntime(request) {
     });
   }
 
-  const now = driver.now ?? defaultNow;
-  const sleep = driver.sleep ?? defaultSleep;
-  const pollIntervalMs = driver.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  const stopGraceMs = driver.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
-
   let resolveCancelSignal;
   let resolveSpawnOutcome;
   const entry = {
     status: "starting",
     process: null,
     cancelRequested: false,
+    quarantined: false,
     cancelSignal: new Promise((resolve) => {
       resolveCancelSignal = resolve;
     }),
@@ -804,31 +898,74 @@ export async function startRuntime(request) {
     detachExitTracking: null,
     releasePromise: null,
     stopPromise: null,
-    now,
-    sleep,
-    stopGraceMs,
+    // `now`/`sleep`/`stopGraceMs`/`stopTimeoutMs` are backfilled onto this
+    // same entry object immediately below, *after* it is registered — see
+    // the round-7 F5 fix and its own comment at the `registry.set` call
+    // just below for why this field population is split into two steps.
+    now: undefined,
+    sleep: undefined,
+    stopGraceMs: undefined,
     stopTimeoutMs,
     candidateSha,
     result: null,
   };
   entry.resolveCancelSignal = resolveCancelSignal;
-  // Claim the namespace before ever calling `checkBuild` — see the
-  // round-6 F5 fix. `checkBuild` reads the caller's `build` object, and a
-  // property getter on it could reentrantly call `startRuntime` for this
-  // exact namespace. The previous ordering (check namespace, call
-  // `checkBuild`, *then* claim it) left exactly that synchronous gap
-  // between the dedup check and the actual claim open for an external
-  // callback triggered from inside `checkBuild` to run inside — letting a
-  // reentrant call spawn and register its own, independent entry for the
-  // same namespace, which this (outer) call's own later `registry.set`
-  // would then silently overwrite, orphaning the reentrant attempt's
-  // process forever. Claiming here first means a reentrant call now sees
-  // this namespace already registered and is rejected by the
-  // `namespace_already_used` check above before it ever spawns anything.
+  // Claim the namespace before reading *any* further caller-controlled,
+  // potentially side-effecting value — not just `build` (the round-6 F5
+  // fix), but also `driver.now`/`driver.sleep`/`driver.pollIntervalMs`/
+  // `driver.stopGraceMs` just below. See the round-7 F5 fix: those four
+  // reads used to happen *before* this claim (to populate the entry object
+  // literal in one step), leaving the exact same reentrancy gap the round-6
+  // fix closed for `checkBuild` wide open for a getter on `driver.now` (or
+  // any of its siblings) instead — a reentrant `startRuntime` call for this
+  // same namespace, triggered as a side effect of merely *reading* one of
+  // these, would still see the namespace as unclaimed, spawn its own
+  // process, and register its own entry, which this (outer) call's own
+  // later `registry.set` would then silently overwrite. Registering this
+  // entry — still missing its clock/timing fields — first means any such
+  // reentrant call is rejected by the `namespace_already_used` check above
+  // before it ever spawns anything; the fields are backfilled onto this
+  // exact (already-registered) object immediately after, which every other
+  // reader of `entry.now`/`entry.sleep`/etc. only ever observes once this
+  // synchronous function body has moved past this point anyway.
   registry.set(runNamespaceHash, entry);
 
-  const buildResult = checkBuild(build, "request.build", runNamespaceHash);
+  entry.now = driver.now ?? defaultNow;
+  entry.sleep = driver.sleep ?? defaultSleep;
+  const pollIntervalMs = driver.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  entry.stopGraceMs = driver.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
+
+  let buildResult;
+  try {
+    buildResult = checkBuild(build, "request.build", runNamespaceHash);
+  } catch (error) {
+    // A throw escaping `checkBuild` itself (e.g. a throwing getter on one
+    // of `build`'s fields, read *after* `checkBuild`'s own shape validation
+    // already passed) must still settle this entry and resolve
+    // `spawnOutcome` — see the round-7 F2/F4 fix: left uncaught here, this
+    // would propagate out of `startRuntime` entirely while `spawnOutcome`
+    // stays forever pending, hanging every later `release()` (via
+    // `cancelRuntime`/`stopRuntime`) awaiting it.
+    resolveSpawnOutcome({ child: null });
+    return settleStarting(
+      entry,
+      outcome("failed", {
+        reason: "build_check_error",
+        detail: error instanceof Error ? error.message : String(error),
+        runNamespaceHash,
+        candidateSha,
+      }),
+    );
+  }
   if (buildResult.status !== "pass") {
+    // Never attempted (or will never attempt) to spawn for this namespace —
+    // see the round-7 F2/F4 fix: `spawnOutcome` must still resolve here,
+    // not stay pending forever. Without this, a caller-supplied getter on
+    // `build` that reentrantly calls `cancelRuntime`/`stopRuntime` for this
+    // same namespace *before* returning its (rejected) value would hang
+    // that reentrant call awaiting a `spawnOutcome` nothing would ever
+    // resolve.
+    resolveSpawnOutcome({ child: null });
     return settleStarting(
       entry,
       outcome("failed", {
@@ -1087,9 +1224,57 @@ export async function startRuntime(request) {
     );
   }
 
+  // F1 fix: evidence that this attempt's own observed handle proves it
+  // belongs to a different execution takes absolute priority over every
+  // other outcome below — acted on here, immediately after `checkPreStart`,
+  // before this function ever makes another driver call (`now()`, just
+  // below) or lets a cancel/exit/deadline branch call `release()` for some
+  // other reason. Before the round-7 fix, this exact same evidenceNamespace
+  // check ran only much further down, *after* the cancelRequested/
+  // terminalInfo/deadlinePassed branches below had already had a chance to
+  // release and signal this handle on one of those other grounds — so a
+  // cancellation, a real exit, or a deadline overrun landing (or even being
+  // manufactured, e.g. by a reentrant `now()`) before this point still sent
+  // a signal to a handle this attempt's own evidence had already proven was
+  // never its own. See `quarantineHandle`'s own comment for the other half
+  // of this fix (why a reentrant `release()` already in flight from before
+  // this point must independently respect the same quarantine).
+  if (preStartResult.status !== "pass") {
+    const evidenceNamespace =
+      wait.observed !== null &&
+      typeof wait.observed === "object" &&
+      "runNamespaceHash" in wait.observed
+        ? wait.observed.runNamespaceHash
+        : undefined;
+    if (
+      evidenceNamespace !== undefined &&
+      evidenceNamespace !== runNamespaceHash
+    ) {
+      quarantineHandle(entry);
+      return settleStarting(
+        entry,
+        outcome("failed", {
+          reason: "pre_start_rejected",
+          preStart: preStartResult,
+          runNamespaceHash,
+          candidateSha,
+          cleanupConfirmed: false,
+          cleanupSkipped: "observed_evidence_claims_different_execution",
+        }),
+      );
+    }
+  }
+
   let deadlinePassed;
   try {
-    deadlinePassed = now() > wait.deadlineAtMs;
+    // F3 fix: re-check against a genuine, driver-independent wall-clock
+    // deadline too, not only the injected `now()` — see `boundedWait`'s own
+    // comment on `realDeadlineAtMs` for why this function's post-wait work
+    // (`checkPreStart` above, and this very `now()` call) can still burn
+    // real time this module's own real backstop timer no longer bounds once
+    // `boundedWait` has already returned and cleared it.
+    deadlinePassed =
+      entry.now() > wait.deadlineAtMs || Date.now() > wait.realDeadlineAtMs;
   } catch (error) {
     const released = await release(entry);
     return settleStarting(
@@ -1145,44 +1330,12 @@ export async function startRuntime(request) {
   }
 
   if (preStartResult.status !== "pass") {
-    // The only evidence this attempt ever observed may itself be the proof
-    // that this handle was never this round's own process to begin with —
-    // see the round-6 F1 fix. `checkPreStart`'s own `runNamespaceHash`
-    // mismatch reason (readiness.mjs's sole cross-execution check) is
-    // derived directly from `wait.observed.runNamespaceHash`; read that
-    // same field here, directly, rather than string-matching
-    // `readiness.mjs`'s reason text. When it disagrees with this round's
-    // own `runNamespaceHash`, this module has affirmative evidence the
-    // observed process belongs to a different execution — not merely that
-    // its own spawn attempt failed pre-start checks — and must never send
-    // it a signal on that basis. The identity claim on this handle is
-    // never released either (`release()` is never called at all): a
-    // handle this module cannot prove is its own stays permanently
-    // quarantined against being adopted again, exactly like a confirmed
-    // reused handle, rather than risking a signal to a process that may
-    // still be very much alive and someone else's.
-    const evidenceNamespace =
-      wait.observed !== null &&
-      typeof wait.observed === "object" &&
-      "runNamespaceHash" in wait.observed
-        ? wait.observed.runNamespaceHash
-        : undefined;
-    if (
-      evidenceNamespace !== undefined &&
-      evidenceNamespace !== runNamespaceHash
-    ) {
-      return settleStarting(
-        entry,
-        outcome("failed", {
-          reason: "pre_start_rejected",
-          preStart: preStartResult,
-          runNamespaceHash,
-          candidateSha,
-          cleanupConfirmed: false,
-          cleanupSkipped: "observed_evidence_claims_different_execution",
-        }),
-      );
-    }
+    // The foreign-evidence (`evidenceNamespace` mismatch) case already
+    // returned above, before this function ever reached the cancel/exit/
+    // deadline checks — see the round-7 F1 fix. Reaching here means that
+    // case did not apply (the evidence is either absent or genuinely this
+    // round's own), so every ordinary rejection falls through to a normal
+    // bounded release/signal, exactly as before.
     const released = await release(entry);
     return settleStarting(
       entry,
