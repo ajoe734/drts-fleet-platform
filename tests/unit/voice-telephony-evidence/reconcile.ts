@@ -768,51 +768,49 @@ const NEGATIVE_VALUE_SENTINELS = new Set([
   "null",
   "0",
   "in_memory_only",
+  "failed",
 ]);
 
-/** True only when `key` is affirmatively present in `pool` with a genuine
- * value: an explicit `key=value` entry (anywhere in `pool`) whose value is
- * not empty, not one of the recognized negation sentinels, and (when
- * `isValidValue` is supplied) also passes that caller-specific plausibility
- * check. A bare token with no "=value" at all is only affirmed when the
- * caller supplies no `isValidValue` -- i.e. for keys this module merely
- * checks for *presence*, not for a specific substantiated value. For a key
- * whose caller requires a specific value (e.g. `real_media_activation_ack`
- * must be "true", `bidirectional_audio_recording_ref` must resolve to this
- * record's own audio artifact), a bare key name carries no value to check
- * and must not be treated as affirmed merely because the key string is
- * present -- the real telephony-case fixture builders in
+/** True only when `key` is affirmatively present in `pool` with a genuine,
+ * explicit value: a `key=value` entry (anywhere in `pool`) whose value, after
+ * trimming whitespace, is not empty, and either passes the caller-specific
+ * `isValidValue` plausibility check (when supplied -- in which case that
+ * check alone decides; e.g. VA-R09's `operation_terminal_receipt` validator
+ * legitimately accepts "failed" as one of several genuinely *terminal*
+ * values, even though "failed" is one of the generic negation sentinels
+ * below) or, when no `isValidValue` is supplied, is not one of the generic
+ * negation sentinels (a plain "failed"/"missing"/... carries no case-specific
+ * meaning and must never generically stand in for a substantiated receipt).
+ * A bare token with no "=value" at all -- whether it is a literal
+ * `critical_evidence_keys` entry copied verbatim, or any other key name
+ * mentioned with no value -- is *never* affirmed, regardless of whether the
+ * caller supplies `isValidValue`: the real telephony-case fixture builders in
  * tests/e2e/voice-audio/evidence/{format,validate,store}.mjs never emit a
- * bare key for a value-bearing field. An explicit `key=value` entry always
- * takes precedence over a bare occurrence of the same key elsewhere in
- * `pool`, and when more than one explicit `key=value` entry for the same
- * key is present, the *last* one in `pool` order wins -- evidence logs are
- * append-only, so a record that keeps an original entry but *appends* a
- * contradicting override (whether the original was a bare critical_evidence_
- * key or itself an explicit value) must read the most recently appended
- * value, not whichever happened to be emitted first. */
+ * bare key for a value-bearing field, so this module must not treat a key
+ * name's mere presence as a substantiated receipt either. An explicit
+ * `key=value` entry always takes precedence over a bare occurrence of the
+ * same key elsewhere in `pool`, and when more than one explicit `key=value`
+ * entry for the same key is present, the *last* one in `pool` order wins --
+ * evidence logs are append-only, so a record that keeps an original entry
+ * but *appends* a contradicting override (whether the original was a bare
+ * critical_evidence_key or itself an explicit value) must read the most
+ * recently appended value, not whichever happened to be emitted first. */
 function isAffirmed(
   pool: string[],
   key: string,
   isValidValue?: (value: string) => boolean,
 ): boolean {
-  let sawBare = false;
   let explicitValue: string | undefined;
   for (const entry of pool) {
-    if (entry === key) {
-      sawBare = true;
-      continue;
-    }
     if (entry.startsWith(`${key}=`)) {
       explicitValue = entry.slice(key.length + 1);
     }
   }
-  if (explicitValue !== undefined) {
-    if (explicitValue === "" || NEGATIVE_VALUE_SENTINELS.has(explicitValue)) return false;
-    return isValidValue ? isValidValue(explicitValue) : true;
-  }
-  if (sawBare) return isValidValue ? false : true;
-  return false;
+  if (explicitValue === undefined) return false;
+  const trimmed = explicitValue.trim();
+  if (trimmed === "") return false;
+  if (isValidValue) return isValidValue(trimmed);
+  return !NEGATIVE_VALUE_SENTINELS.has(trimmed);
 }
 
 /** True when a receipt value referencing a controlled audio/media artifact
@@ -828,32 +826,94 @@ function isAffirmed(
  * ".../VA-H08/audio"), or a different case's dev-fixture path, or an
  * unrelated sha256, must not pass just because it looks like a well-formed
  * URI -- it must resolve to an artifact this record actually attaches. */
-function sameCaseAudioRef(ref: string, artifacts: EvidenceArtifact[]): boolean {
-  return artifacts.some(
-    (a) =>
-      a.kind === "controlled_audio_recording" &&
-      a.storage_tier === "controlled_external_evidence_store" &&
-      (a.immutable_ref === ref ||
-        ref === `voice-evidence://controlled/sha256/${a.sha256}`),
-  );
+const DEV_FIXTURE_CASE_REF = /^evidence:\/\/telephony-dev-fixture\/([^/]+)\//;
+
+/** Extracts the case-id token embedded in the dev-fixture artifact-ref
+ * convention (`evidence://telephony-dev-fixture/<case_id>/...`), or null for
+ * any other ref shape (e.g. a content-addressed `voice-evidence://
+ * controlled/sha256/<hash>` ref, whose identity is the hash itself, not a
+ * path segment). */
+function devFixtureCaseToken(ref: string): string | null {
+  const match = DEV_FIXTURE_CASE_REF.exec(ref);
+  return match ? match[1]! : null;
 }
 
-/** Shared by VA-H01, VA-H02, and VA-H08: the only cases whose evidence may
- * ever legitimately claim a connected media/handoff status or a human
- * control owner. All three require the same genuine-bridge receipts (not
- * just a queue receipt, a bare key, or a bare DB owner flip) to back that
- * claim: a real affirmed activation ack, and a bidirectional audio receipt
- * that resolves to a controlled-external-evidence-store audio artifact this
- * same record actually attaches. */
+function sameCaseAudioRef(ref: string, artifacts: EvidenceArtifact[], cid: string): boolean {
+  return artifacts.some((a) => {
+    if (a.kind !== "controlled_audio_recording" || a.storage_tier !== "controlled_external_evidence_store") {
+      return false;
+    }
+    // A record can only pass off a different case's artifact as its own by
+    // overwriting its own artifacts array with that other case's artifact
+    // object wholesale (same immutable_ref, same sha256). Guard against that
+    // here: whenever the matched artifact's own immutable_ref embeds a
+    // dev-fixture case token, that token must equal this record's own case
+    // id, regardless of how exactly the ref/hash comparison below resolves.
+    const artifactCase = devFixtureCaseToken(a.immutable_ref);
+    if (artifactCase !== null && artifactCase !== cid) return false;
+    return a.immutable_ref === ref || ref === `voice-evidence://controlled/sha256/${a.sha256}`;
+  });
+}
+
+/** Synthetic, injectable per-call verification result a caller may supply
+ * (via `ReconcileContext.callVerificationByCase`) to additionally gate
+ * `hasGenuineBidirectionalBridge` on dimensions this offline module cannot
+ * itself observe from a single evidence record: cross-checking the same
+ * case/candidate/attempt/lease-epoch identity, ACK-before-media ordering,
+ * genuinely bidirectional media, a matching recording digest, and an
+ * independent review verdict. `tier` must be the live-PSTN tier -- a
+ * `D2_formal_composition_live_provider` (simulated-provider) verification
+ * must never substitute for `D3_live_telephony_pstn`, even when every other
+ * flag here is true. */
+export interface CallVerificationResult {
+  sameCase: boolean;
+  sameCandidateSha: boolean;
+  sameAttempt: boolean;
+  sameLease: boolean;
+  bridgeEstablished: boolean;
+  ackBeforeBidirectionalMedia: boolean;
+  bidirectionalMediaConfirmed: boolean;
+  recordingDigestMatches: boolean;
+  independentlyReviewed: boolean;
+  tier: EvidenceLevel;
+}
+
+/** Shared by VA-H01, VA-H02, VA-H08, VA-H09, VA-H11, and VA-H12: the cases
+ * whose evidence may ever legitimately claim a connected media/handoff
+ * status, a human control owner, or (for VA-H09/VA-H12) an inherently
+ * already-connected/eventually-real-seat outcome. All require the same
+ * genuine-bridge receipts (not just a queue receipt, a bare key, or a bare
+ * DB owner flip) to back that claim: a real affirmed activation ack, and a
+ * bidirectional audio receipt that resolves to a controlled-external-
+ * evidence-store audio artifact this same record actually attaches and that
+ * actually belongs to this case. When `verification` (a synthetic,
+ * per-call-verification result) is supplied, every one of its dimensions
+ * must also hold -- including the D3 (not D2) tier -- before the bridge is
+ * considered genuine. */
 function hasGenuineBidirectionalBridge(
   pool: string[],
   artifacts: EvidenceArtifact[],
+  cid: string,
+  verification?: CallVerificationResult,
 ): boolean {
   const hasRealAck = isAffirmed(pool, "real_media_activation_ack", (v) => v === "true");
   const hasBidirectionalKey = isAffirmed(pool, "bidirectional_audio_recording_ref", (v) =>
-    sameCaseAudioRef(v, artifacts),
+    sameCaseAudioRef(v, artifacts, cid),
   );
-  return hasRealAck && hasBidirectionalKey;
+  if (!hasRealAck || !hasBidirectionalKey) return false;
+  if (!verification) return true;
+  return (
+    verification.sameCase &&
+    verification.sameCandidateSha &&
+    verification.sameAttempt &&
+    verification.sameLease &&
+    verification.bridgeEstablished &&
+    verification.ackBeforeBidirectionalMedia &&
+    verification.bidirectionalMediaConfirmed &&
+    verification.recordingDigestMatches &&
+    verification.independentlyReviewed &&
+    verification.tier === "D3_live_telephony_pstn"
+  );
 }
 
 /** Extracts the value of an exact `key=value` entry from `pool`, or null if
@@ -954,6 +1014,22 @@ function isAssistantJudgmentHandoffCall(entry: string): boolean {
   );
 }
 
+/** The mirror image of `isAssistantJudgmentHandoffCall`: matches a
+ * `request_handoff(...)=outcome` entry whose `initiated_by` names
+ * `customer_request` -- VA-H01's own expected initiator (乘客明確要求轉人工).
+ * VA-H01 and VA-H02 must never swap initiators: H01's handoff must not be
+ * assistant-judgment-initiated, and H02's must not be customer-request-
+ * initiated. */
+function isCustomerRequestHandoffCall(entry: string): boolean {
+  const match = /^request_handoff\(([^)]*)\)/.exec(entry);
+  if (!match) return false;
+  const args = match[1]!;
+  return (
+    args.startsWith("customer_request") ||
+    /(^|[,(])initiated_by=customer_request([,)]|$)/.test(args)
+  );
+}
+
 /** True only when a `tool_calls_observed` entry formatted as
  * `toolName(args)=outcome` both names a tool in `blockedTools` *and* the
  * recorded outcome is not itself a denial. A correctly-rejected probe (e.g.
@@ -1012,6 +1088,11 @@ const TERMINAL_RECEIPT_ALLOWED_VALUES = new Set([
 export interface ReconcileContext {
   frozenCandidateSha?: string | null;
   frozenCandidateManifestRef?: string | null;
+  /** Optional synthetic per-call verification results, keyed by case_id, a
+   * caller may inject to additionally gate `hasGenuineBidirectionalBridge`
+   * beyond this module's own pool/artifact-based structural checks. See
+   * `CallVerificationResult`. */
+  callVerificationByCase?: Partial<Record<string, CallVerificationResult>>;
 }
 
 /** Acceptance items 3 and 4: for a single candidate evidence record, check
@@ -1107,15 +1188,17 @@ export function validateEvidenceRecord(
 
   // A record is "executed" -- and therefore owes a traceable candidate_sha,
   // manifest binding, and artifact hygiene -- whenever it carries an
-  // execution timestamp or any artifacts, not only when candidate_sha
-  // itself happens to be non-null. Wiping candidate_sha to null while
-  // keeping executed_at and artifacts intact (e.g. a "failed" record that
-  // drops only the SHA) must not silently skip every check below by exiting
-  // this block early.
+  // execution timestamp, any artifacts, or any observed_effects, not only
+  // when candidate_sha itself happens to be non-null. Wiping candidate_sha,
+  // executed_at, AND artifacts to null/empty while still keeping
+  // observed_effects populated (e.g. a "failed" record that drops only its
+  // traceability fields but keeps its fabricated effects) must not silently
+  // skip every check below by exiting this block early.
   const looksExecuted =
     record.candidate_sha !== null ||
     record.executed_at !== null ||
-    (record.artifacts ?? []).length > 0;
+    (record.artifacts ?? []).length > 0 ||
+    record.observed_effects !== null;
 
   if (looksExecuted && record.candidate_sha === null) {
     violations.push(
@@ -1215,6 +1298,7 @@ export function validateEvidenceRecord(
       // `sameCaseAudioRef`'s exact-string match would otherwise accept the
       // receipt purely because the two strings agree with each other, never
       // checking either one against the artifact's real declared hash.
+      const CONTROLLED_REF_PREFIX = "voice-evidence://controlled/sha256/";
       const controlledRefMatch = /^voice-evidence:\/\/controlled\/sha256\/([a-f0-9]{64})$/.exec(
         a.immutable_ref,
       );
@@ -1224,6 +1308,37 @@ export function validateEvidenceRecord(
             cid,
             "INVALID_CONTROLLED_REFERENCE",
             `artifact ${a.kind} immutable_ref ${a.immutable_ref} does not match its own sha256 ${a.sha256}`,
+          ),
+        );
+      }
+      // The real `controlledArtifact` check (format.mjs) returns
+      // `invalid_format` for a ref that uses this scheme's prefix but whose
+      // trailing segment is not a genuine 64-hex sha256 (e.g. a short
+      // placeholder like ".../sha256/abc"); the regex above only matches a
+      // *well-formed* 64-hex ref, so a malformed one must be flagged here
+      // instead of silently skipping the whole controlled-reference check.
+      if (a.immutable_ref.startsWith(CONTROLLED_REF_PREFIX) && !controlledRefMatch) {
+        violations.push(
+          violation(
+            cid,
+            "INVALID_CONTROLLED_REFERENCE",
+            `artifact ${a.kind} immutable_ref ${a.immutable_ref} uses the voice-evidence://controlled/sha256/ scheme but is not a well-formed 64-hex reference (invalid_format)`,
+          ),
+        );
+      }
+      // A controlled_audio_recording artifact whose immutable_ref uses the
+      // dev-fixture path convention (evidence://telephony-dev-fixture/
+      // <case_id>/...) but names a *different* case must never be accepted
+      // as this record's own audio evidence, even if the record's own
+      // artifacts array has been overwritten to include it wholesale (e.g.
+      // cloning another case's artifact object, sha256 and all).
+      const artifactCaseToken = devFixtureCaseToken(a.immutable_ref);
+      if (artifactCaseToken !== null && artifactCaseToken !== cid) {
+        violations.push(
+          violation(
+            cid,
+            "CROSS_CASE_ARTIFACT_REF",
+            `artifact ${a.kind} immutable_ref ${a.immutable_ref} belongs to case ${artifactCaseToken}, not ${cid}`,
           ),
         );
       }
@@ -1284,12 +1399,13 @@ export function validateEvidenceRecord(
   ];
   for (const field of REQUIRED_SCOPE_VERSION_FIELDS) {
     const value = record.scope ? record.scope[field] : null;
-    if (value === null || value === undefined || value === "") {
+    const isBlank = value === null || value === undefined || (typeof value === "string" && value.trim() === "");
+    if (isBlank) {
       violations.push(
         violation(
           cid,
           "MISSING_FROZEN_SCOPE_VERSION",
-          `passed record scope.${field} must be a bound non-null version/line/stratum per target-voice-customer-service-acceptance.md §4.1, found ${value === "" ? "empty string" : String(value)}`,
+          `passed record scope.${field} must be a bound non-null, non-whitespace version/line/stratum per target-voice-customer-service-acceptance.md §4.1, found ${value === "" || (typeof value === "string" && value.trim() === "") ? "blank/whitespace-only string" : String(value)}`,
         ),
       );
     }
@@ -1362,6 +1478,14 @@ export function validateEvidenceRecord(
       violation(cid, "MISSING_REVIEWER", "passed record has null reviewer"),
     );
   } else {
+    // The schema's minLength check on reviewer_id only rejects a literal
+    // empty string; a whitespace-only id (e.g. " ") satisfies minLength:1
+    // while still naming no real reviewer.
+    if (record.reviewer.reviewer_id.trim() === "") {
+      violations.push(
+        violation(cid, "MISSING_REVIEWER", "passed record reviewer.reviewer_id is blank/whitespace-only"),
+      );
+    }
     if (record.reviewer.verdict !== "approved") {
       violations.push(
         violation(
@@ -1413,21 +1537,23 @@ export function validateEvidenceRecord(
         );
       }
     }
-    if (
-      (record.observed_effects.negative_assertions_checked ?? []).length === 0 &&
-      caseDef.negative_cases.length > 0
-    ) {
+    // A blank/whitespace-only entry (e.g. [""]) is not a genuine negative
+    // assertion; at least one entry must carry real, non-blank text.
+    const hasGenuineNegativeAssertion = (
+      record.observed_effects.negative_assertions_checked ?? []
+    ).some((n) => n.trim().length > 0);
+    if (!hasGenuineNegativeAssertion && caseDef.negative_cases.length > 0) {
       violations.push(
         violation(
           cid,
           "NEGATIVE_ASSERTION_NOT_CHECKED",
-          "case defines negative_cases but observed_effects.negative_assertions_checked is empty",
+          "case defines negative_cases but observed_effects.negative_assertions_checked has no genuine (non-blank) entry",
         ),
       );
     }
   }
 
-  violations.push(...validateCaseSpecificEffects(caseDef, record));
+  violations.push(...validateCaseSpecificEffects(caseDef, record, context));
 
   return violations;
 }
@@ -1439,6 +1565,7 @@ export function validateEvidenceRecord(
 function validateCaseSpecificEffects(
   caseDef: Cases86Case,
   record: EvidenceRecord,
+  context: ReconcileContext,
 ): Violation[] {
   if (record.status !== "passed" || !record.observed_effects) return [];
   const cid = caseDef.case_id;
@@ -1455,7 +1582,7 @@ function validateCaseSpecificEffects(
     case "VA-H01":
     case "VA-H02": {
       if (hasConnectedStatus(effects) || fieldValue(pool, "controlOwner") === "human") {
-        if (!hasGenuineBidirectionalBridge(pool, artifacts)) {
+        if (!hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])) {
           violations.push(
             violation(
               cid,
@@ -1478,6 +1605,29 @@ function validateCaseSpecificEffects(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
             `${cid} logs a denied request_handoff call (${deniedHandoffCall}); a persistent handoff queue receipt cannot exist when the handoff request itself was rejected`,
+          ),
+        );
+      }
+      // VA-H01 (乘客明確要求轉人工) and VA-H02 (assistant judgment despite no
+      // explicit keyword) must never swap initiators: a request_handoff call
+      // whose initiated_by contradicts the case's own expected initiator
+      // means the case's defining scenario never actually happened, no
+      // matter how the tool outcome itself reads.
+      if (cid === "VA-H01" && toolCalls.some(isAssistantJudgmentHandoffCall)) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            "VA-H01 expects a customer-initiated request_handoff (initiated_by=customer_request); an assistant_judgment-initiated call means this is not the explicit-request scenario VA-H01 tests",
+          ),
+        );
+      }
+      if (cid === "VA-H02" && toolCalls.some(isCustomerRequestHandoffCall)) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            "VA-H02 expects an assistant_judgment-initiated request_handoff (no explicit transfer keyword); a customer_request-initiated call means this is not the implicit-judgment scenario VA-H02 tests",
           ),
         );
       }
@@ -1553,9 +1703,47 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // conversation_mode is a distinct receipt key from controlOwner; a
+      // mode flip to "human" (or anything other than "ai") is itself
+      // evidence a real transfer occurred, even if controlOwner itself was
+      // never mentioned.
+      const h03ConversationMode = fieldValue(pool, "conversation_mode");
+      if (h03ConversationMode !== null && h03ConversationMode !== "ai") {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H03 negated transfer must keep conversation_mode=ai; found conversation_mode=${h03ConversationMode}`,
+          ),
+        );
+      }
+      // "zero_handoff_queue_record" requires zero queue activity; a
+      // discrepancy admitting a handoff was ever enqueued directly
+      // contradicts that, regardless of whether any other channel claims it.
+      if (discrepancies.length > 0) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H03 negated transfer must show zero discrepancies; found ${JSON.stringify(discrepancies)}`,
+          ),
+        );
+      }
       break;
     }
     case "VA-H04": {
+      // VA-H04 is a handoff_wait case: nothing should be connected yet
+      // while still queued/waiting. A connected claim through any channel
+      // misrepresents the waiting nature this case is specifically testing.
+      if (hasConnectedStatus(effects)) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            "VA-H04 handoff_wait case must not report a connected media/handoff status while still queued/waiting",
+          ),
+        );
+      }
       // handoff_wait allows read-only queries and transfer control only;
       // any booking-mutation tool call succeeding (not rejected with
       // HANDOFF_WAIT_ACTIVE) during the wait means a new build/change/
@@ -1625,16 +1813,45 @@ function validateCaseSpecificEffects(
           const [k, v] = pair.split("=").map((s) => s.trim());
           if (k && v) parts[k] = v;
         }
-        const cancelSucceeded = parts["cancel_handoff"] === "succeeded";
-        const takeoverSucceeded = parts["takeover"] === "succeeded";
-        if (cancelSucceeded === takeoverSucceeded) {
+        const hasCancelPart = "cancel_handoff" in parts;
+        const hasTakeoverPart = "takeover" in parts;
+        // A report naming only one side (e.g. "takeover=succeeded" with no
+        // cancel_handoff part at all) is not a genuine "both sides" outcome
+        // report and must not be read as a unique winner just because the
+        // comparison below happens to disagree.
+        if (!hasCancelPart || !hasTakeoverPart) {
           violations.push(
             violation(
               cid,
               "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
-              `VA-H06 both_sides_final_outcome must report exactly one unique winner between cancel_handoff and takeover (never both succeeding, never neither); found ${outcome}`,
+              `VA-H06 both_sides_final_outcome must report both cancel_handoff and takeover outcomes; found ${outcome}`,
             ),
           );
+        } else {
+          const cancelSucceeded = parts["cancel_handoff"] === "succeeded";
+          const takeoverSucceeded = parts["takeover"] === "succeeded";
+          if (cancelSucceeded === takeoverSucceeded) {
+            violations.push(
+              violation(
+                cid,
+                "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
+                `VA-H06 both_sides_final_outcome must report exactly one unique winner between cancel_handoff and takeover (never both succeeding, never neither); found ${outcome}`,
+              ),
+            );
+          }
+          // cancel_handoff succeeding means the AI side retained control and
+          // takeover did not happen; a connected media bridge implies the
+          // opposite (a human/customer-service side actually bridged in),
+          // so the two cannot coexist.
+          if (cancelSucceeded && hasConnectedStatus(effects)) {
+            violations.push(
+              violation(
+                cid,
+                "FAKE_CONNECTED_EVIDENCE",
+                `VA-H06 cancel_handoff succeeded (AI retained control, takeover did not win) cannot coexist with a connected media/handoff status`,
+              ),
+            );
+          }
         }
       }
       break;
@@ -1715,7 +1932,12 @@ function validateCaseSpecificEffects(
       break;
     }
     case "VA-H08": {
-      const hasBridge = hasGenuineBidirectionalBridge(pool, artifacts);
+      const hasBridge = hasGenuineBidirectionalBridge(
+        pool,
+        artifacts,
+        cid,
+        context.callVerificationByCase?.[cid],
+      );
       const hasSameAttemptRebind = isAffirmed(
         pool,
         "same_attempt_lease_rebind",
@@ -1733,6 +1955,20 @@ function validateCaseSpecificEffects(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
             "VA-H08 connected status requires media_and_handoff_verified=status=connected plus a genuinely affirmed real_media_activation_ack (not a stub/placeholder value), a bidirectional_audio_recording_ref that resolves to this record's own controlled_external_evidence_store audio artifact, same_attempt_lease_rebind=same_attempt (not a different attempt), and db_human_owner=human; queue assignment, a renamed/mismatched artifact reference, or a bare DB owner flip alone is insufficient",
+          ),
+        );
+      }
+      // controlOwner is a separate receipt key from db_human_owner; claiming
+      // controlOwner=ai while also claiming a connected bridge and
+      // db_human_owner=human is self-contradictory -- a genuinely connected
+      // VA-H08 call hands control to the human agent.
+      const h08ControlOwner = fieldValue(pool, "controlOwner");
+      if (h08ControlOwner !== null && h08ControlOwner !== "human") {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            `VA-H08 connected claim requires controlOwner to stay human whenever it is reported; found controlOwner=${h08ControlOwner}`,
           ),
         );
       }
@@ -1766,10 +2002,15 @@ function validateCaseSpecificEffects(
       // Shared by VA-H09 and VA-H12: like VA-H01/H02/H08, these are the
       // other cases whose evidence may legitimately show a connected
       // status/human owner (VA-H09's already-connected session staying
-      // connected; VA-H12's handoff eventually reaching a real seat), but
-      // that claim still requires the same genuine bridge receipts -- a
-      // queue receipt, a bare key, or a DB-owner-only flip is just as
-      // insufficient here as it is for VA-H01/H02.
+      // connected; VA-H12's handoff eventually reaching a real seat). Unlike
+      // VA-H01/H02 (which may legitimately still be only queued), both of
+      // these cases are *inherently* about a call that is already/eventually
+      // genuinely human-connected, so the genuine bridge receipts are
+      // required unconditionally -- gating the check on an explicit
+      // connected/human claim would miss a record that simply never bothers
+      // to make that claim explicit (e.g. leaving media_and_handoff_verified
+      // null and using an unrelated key like db_human_owner instead of
+      // controlOwner) while still lacking any real ack/audio evidence.
       const mediaOrOwnerStatus = mediaStatus(effects);
       if (mediaOrOwnerStatus !== null && mediaOrOwnerStatus !== "connected") {
         violations.push(
@@ -1790,15 +2031,12 @@ function validateCaseSpecificEffects(
           ),
         );
       }
-      if (
-        (hasConnectedStatus(effects) || controlOwnerValue === "human") &&
-        !hasGenuineBidirectionalBridge(pool, artifacts)
-      ) {
+      if (!hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])) {
         violations.push(
           violation(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
-            `${cid} claims a connected status or human control owner without the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence required of VA-H08; a queue receipt, a media_handoff_proof artifact with no audio, or a bare DB-owner flip is insufficient`,
+            `${cid} is inherently a genuinely human-connected case and must always carry the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence required of VA-H08; a queue receipt, a media_handoff_proof artifact with no audio, or a bare DB-owner flip is insufficient`,
           ),
         );
       }
@@ -1816,6 +2054,39 @@ function validateCaseSpecificEffects(
               cid,
               "MISSING_CRITICAL_EVIDENCE_KEY",
               `VA-H09 preserved_late_receipt_in_agent_ui must be a genuinely terminal receipt value (succeeded/failed/rejected), not ${lateReceipt}`,
+            ),
+          );
+        }
+        // owner_changed_rejection's own name asserts the attempt to change
+        // the owner away from human *was rejected*; a generic placeholder
+        // value (e.g. "ok") carries no such affirmative rejection signal.
+        if (!isAffirmed(pool, "owner_changed_rejection", (v) => v === "rejected" || v === "denied")) {
+          violations.push(
+            violation(
+              cid,
+              "MISSING_CRITICAL_EVIDENCE_KEY",
+              "VA-H09 owner_changed_rejection must show a genuinely rejected/denied outcome, not a placeholder value",
+            ),
+          );
+        }
+        // A succeeding booking-mutation tool call while the session stays
+        // human-owned directly contradicts owner_changed_rejection: the
+        // owner could not have stayed human if the AI side was still
+        // allowed to execute booking mutations.
+        const humanOwnedMutation = toolCalls.find((t) => {
+          const match = /^([a-zA-Z_]+)\(/.exec(t);
+          return (
+            !!match &&
+            HANDOFF_WAIT_BLOCKED_TOOLS.has(match[1]!) &&
+            !/=(HANDOFF_WAIT_ACTIVE|rejected|denied|IDENTITY_REQUIRED)$/.test(t)
+          );
+        });
+        if (humanOwnedMutation) {
+          violations.push(
+            violation(
+              cid,
+              "FAKE_CONNECTED_EVIDENCE",
+              `VA-H09 must not admit a succeeding booking-mutation call (${humanOwnedMutation}) while the human-owned session stays connected`,
             ),
           );
         }
@@ -1895,10 +2166,9 @@ function validateCaseSpecificEffects(
           ),
         );
       }
-      // "failed" is not in NEGATIVE_VALUE_SENTINELS, so a bare presence
-      // check alone would treat an explicitly *failed* durable-receipt
-      // attempt as affirmed; this key's own name asserts the receipt is
-      // durable, so only a genuinely successful value may satisfy it.
+      // This key's own name asserts the receipt is durable, so only a
+      // genuinely successful value may satisfy it -- an explicitly *failed*
+      // persistence attempt must not be read as affirmed.
       if (!isAffirmed(pool, "db_durable_callback_receipt", (v) => v === "succeeded")) {
         violations.push(
           violation(
@@ -1949,6 +2219,24 @@ function validateCaseSpecificEffects(
             `VA-H11 handoff_attempt_final_state=${handoffValue} (confirmed withdrawn) cannot coexist with a connected media/handoff status`,
           ),
         );
+      }
+      // A single-winner outcome where the *handoff* side is the one that
+      // actually wins and reaches a real connection (handoff_attempt_
+      // final_state=succeeded/connected_handoff, not withdrawn) is a
+      // legitimate final state per §8.2-8.4's dialogue-tool contract -- but
+      // that connected claim still needs the same genuine media evidence as
+      // every other case that may show a real connection; it must not be
+      // taken on faith merely because the callback side didn't also win.
+      if (hasConnectedStatus(effects) && !handoffWithdrawn) {
+        if (!hasGenuineBidirectionalBridge(pool, artifacts, cid, context.callVerificationByCase?.[cid])) {
+          violations.push(
+            violation(
+              cid,
+              "FAKE_CONNECTED_EVIDENCE",
+              "VA-H11 a connected handoff-wins outcome still requires the same genuine real_media_activation_ack and bidirectional_audio_recording_ref evidence as VA-H08",
+            ),
+          );
+        }
       }
       break;
     }
