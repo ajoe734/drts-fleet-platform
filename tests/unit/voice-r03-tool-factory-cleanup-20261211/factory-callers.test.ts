@@ -2,17 +2,20 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
   analyzeFactoryCallers,
   analyzeIndexedFactories,
+  readSourceIndex,
 } from "./factory-callers";
 
 // R03 §8. Rerun this file on the integration SHA before the parent task
 // VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211 decides which factories
 // to retain and which test coverage to move to VoiceDomainToolPorts.executeToolCall.
 it("reports the current Git index and resolves the real DBQA invocation", () => {
-  const report = analyzeIndexedFactories();
+  const index = readSourceIndex();
+  const report = analyzeIndexedFactories(index);
   console.log(JSON.stringify(report));
   expect(report.sha).toMatch(/^[0-9a-f]{40}$/);
   expect(new Set(report.factories.map((row) => row.name)).size).toBe(14);
@@ -20,33 +23,86 @@ it("reports the current Git index and resolves the real DBQA invocation", () => 
     9,
   );
 
+  // Check the reported coordinates against the actual declarations. A later
+  // deletion must remain visible in the report without breaking this test.
+  for (const row of report.factories) {
+    const text = index.sources.get(row.definitionFile) ?? "";
+    const source = ts.createSourceFile(
+      row.definitionFile,
+      text,
+      ts.ScriptTarget.ES2022,
+    );
+    const declaration = source.statements.find(
+      (statement) =>
+        ts.isFunctionDeclaration(statement) &&
+        statement.name?.text === row.name &&
+        statement.modifiers?.some(
+          (m) => m.kind === ts.SyntaxKind.ExportKeyword,
+        ),
+    );
+    if (declaration) {
+      const line =
+        source.getLineAndCharacterOfPosition(declaration.getStart(source))
+          .line + 1;
+      expect(row.definitionLine, row.name).toBe(line);
+    }
+  }
+
   const dbqa =
     "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts";
   const state = report.factories.find(
     (row) => row.name === "createVoiceStatePersistencePort",
   );
   expect(state?.definitionLine).toBeGreaterThan(0);
-  expect(state?.testCallSites).toContainEqual({
-    file: dbqa,
-    line: expect.any(Number),
-  });
+  expect(state?.testCallSites.some(({ file }) => file === dbqa)).toBe(true);
 
-  // The same module exports both functions. A file-based matcher previously
-  // assigned every call in book.test.ts to both, including lines 604 and 613.
-  const book = "tests/unit/voice-customer-service/book.test.ts";
-  const bookCalls = report.factories.flatMap((row) =>
-    row.testCallSites
-      .filter((site) => site.file === book)
-      .map((site) => site.line),
-  );
-  expect(new Set(bookCalls).size).toBe(bookCalls.length);
+  // Independently check the direct named calls at both real entry points.
+  // book.test.ts previously assigned each call to both exports of the module.
+  // Read the syntax at this revision so lines and counts can change.
+  for (const file of [dbqa, "tests/unit/voice-customer-service/book.test.ts"]) {
+    const source = ts.createSourceFile(
+      file,
+      index.sources.get(file) ?? "",
+      ts.ScriptTarget.ES2022,
+    );
+    const calls = new Map<string, number[]>();
+    function visit(node: ts.Node) {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        const name = node.expression.text;
+        const line =
+          source.getLineAndCharacterOfPosition(node.expression.getStart(source))
+            .line + 1;
+        if (!calls.has(name)) calls.set(name, []);
+        calls.get(name)?.push(line);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    for (const row of report.factories) {
+      const direct = calls.get(row.name);
+      if (row.definitionLine === null || !direct) continue;
+      const reported = row.testCallSites
+        .filter((call) => call.file === file)
+        .map((call) => call.line);
+      expect(reported, row.name).toEqual(direct);
+    }
+  }
 }, 60_000);
 
 it("uses staged definitions and callers, excluding unstaged and untracked sources", () => {
   const root = mkdtempSync(path.join(tmpdir(), "voice-index-"));
   try {
     const git = (...args: string[]) =>
-      execFileSync("git", args, { cwd: root, timeout: 5000, encoding: "utf8" });
+      execFileSync("git", args, {
+        cwd: root,
+        timeout: 5000,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+      });
     function write(file: string, text: string) {
       mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       writeFileSync(path.join(root, file), text);
@@ -72,7 +128,7 @@ it("uses staged definitions and callers, excluding unstaged and untracked source
     write("entry.ts", "// unstaged");
     write("outside.ts", call);
 
-    const report = analyzeIndexedFactories(root);
+    const report = analyzeIndexedFactories(readSourceIndex(root));
     expect(report.sha).toBe(git("rev-parse", "HEAD").trim());
     expect(report.staged).toEqual([module + ".ts", "entry.ts"]);
     expect(
@@ -120,6 +176,9 @@ createBar();`,
 build();`,
     });
     expect(result.formalCallSites).toEqual([{ file: "tools/use.ts", line: 2 }]);
+    expect(result.formalIndirectReferences).toEqual([
+      { file: "src/index.ts", line: 1 },
+    ]);
   });
 
   it("respects shadowing and ignores comments, strings and unrelated properties", () => {
@@ -134,7 +193,7 @@ const label = "make()";
 make();`,
     });
     expect(result.formalCallSites).toEqual([{ file: "src/use.ts", line: 7 }]);
-    expect(result.indirectReferences).toEqual([]);
+    expect(result.formalIndirectReferences).toEqual([]);
   });
 
   it("detects calls in the defining module", () => {
@@ -199,7 +258,7 @@ type Result = ReturnType<typeof make>;`,
     });
     expect(row.formalCallSites).toEqual([]);
     expect(row.testCallSites).toEqual([]);
-    expect(row.indirectReferences).toEqual(
+    expect(row.formalIndirectReferences).toEqual(
       [2, 3, 5].map((line) => ({ file: "src/register.ts", line })),
     );
     expect(row.testIndirectReferences).toEqual([
@@ -207,9 +266,12 @@ type Result = ReturnType<typeof make>;`,
     ]);
   });
 
-  it("reports a removed or unexported definition even if a stale import remains", () => {
+  it.each([
+    "function createFoo() {} export const replacement = 42;",
+    "export const createFoo = 42;",
+  ])("reports a missing factory with a stale import after %s", (source) => {
     const row = analyze({
-      "src/def.ts": "function createFoo() {} export const replacement = 42;",
+      "src/def.ts": source,
       "src/stale.ts": 'import { createFoo } from "./def"; createFoo();',
     });
     expect(row.definitionLine).toBeNull();

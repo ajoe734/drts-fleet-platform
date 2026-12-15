@@ -53,7 +53,7 @@ export interface FactoryAnalysis extends FactoryTarget {
   definitionLine: number | null;
   formalCallSites: ReferenceSite[];
   testCallSites: ReferenceSite[];
-  indirectReferences: ReferenceSite[];
+  formalIndirectReferences: ReferenceSite[];
   testIndirectReferences: ReferenceSite[];
 }
 
@@ -191,7 +191,7 @@ export function analyzeFactoryCallers(
       definitionLine: null,
       formalCallSites: [],
       testCallSites: [],
-      indirectReferences: [],
+      formalIndirectReferences: [],
       testIndirectReferences: [],
     };
     const source = program.getSourceFile("/" + target.definitionFile);
@@ -207,7 +207,9 @@ export function analyzeFactoryCallers(
       declaration &&
       declaration.getSourceFile() === source &&
       (ts.isFunctionDeclaration(declaration) ||
-        ts.isVariableDeclaration(declaration))
+        ts.isVariableDeclaration(declaration)) &&
+      checker.getTypeOfSymbolAtLocation(symbol, declaration).getCallSignatures()
+        .length
     ) {
       row.definitionLine =
         source.getLineAndCharacterOfPosition(declaration.getStart()).line + 1;
@@ -242,8 +244,28 @@ export function analyzeFactoryCallers(
   for (const source of program.getSourceFiles()) {
     const file = source.fileName.slice(1);
     const test = isTestPath(file);
+    function record(node: ts.Node, binding: ts.Symbol | undefined) {
+      const symbol = binding && resolve(binding);
+      const row = symbol && bySymbol.get(symbol);
+      if (!row || symbol.valueDeclaration === node.parent) return;
+      const site = {
+        file,
+        line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+      };
+      if (isDirectCall(node)) {
+        (test ? row.testCallSites : row.formalCallSites).push(site);
+      } else {
+        (test ? row.testIndirectReferences : row.formalIndirectReferences).push(
+          site,
+        );
+      }
+    }
     function visit(node: ts.Node) {
-      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+      if (ts.isImportDeclaration(node)) return;
+      if (ts.isExportSpecifier(node)) {
+        record(node, checker.getExportSpecifierLocalTargetSymbol(node));
+        return;
+      }
       if (
         ts.isIdentifier(node) ||
         (ts.isStringLiteral(node) && ts.isElementAccessExpression(node.parent))
@@ -252,20 +274,7 @@ export function analyzeFactoryCallers(
         const binding = ts.isShorthandPropertyAssignment(node.parent)
           ? checker.getShorthandAssignmentValueSymbol(node.parent)
           : checker.getSymbolAtLocation(node);
-        const symbol = binding && resolve(binding);
-        const row = symbol && bySymbol.get(symbol);
-        if (!row || symbol.valueDeclaration === node.parent) return;
-        const site = {
-          file,
-          line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
-        };
-        if (isDirectCall(node)) {
-          (test ? row.testCallSites : row.formalCallSites).push(site);
-        } else {
-          (test ? row.testIndirectReferences : row.indirectReferences).push(
-            site,
-          );
-        }
+        record(node, binding);
         return;
       }
       ts.forEachChild(node, visit);
@@ -277,9 +286,7 @@ export function analyzeFactoryCallers(
 
 // Use the index even for a tracked file edited or removed in the worktree.
 // Report staged changes explicitly so HEAD alone never labels a different tree.
-export function analyzeIndexedFactories(
-  root = path.resolve(__dirname, "../../.."),
-) {
+export function readSourceIndex(root = path.resolve(__dirname, "../../..")) {
   function git(...args: string[]) {
     return execFileSync("git", args, {
       cwd: root,
@@ -306,11 +313,14 @@ export function analyzeIndexedFactories(
     throw new Error(
       ts.flattenDiagnosticMessageText(config.error.messageText, "\n"),
     );
-  const factories = analyzeFactoryCallers(
-    sources,
-    voiceFactories,
-    config.config.compilerOptions.paths,
-  );
+  const paths: ts.MapLike<string[]> =
+    config.config.compilerOptions?.paths ?? {};
+  return { sha, staged, sources, paths };
+}
+
+export function analyzeIndexedFactories(index = readSourceIndex()) {
+  const { sha, staged, sources, paths } = index;
+  const factories = analyzeFactoryCallers(sources, voiceFactories, paths);
   const missingDefinitions = factories
     .filter((row) => row.definitionLine === null)
     .map((row) => row.name);
