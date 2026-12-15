@@ -8,6 +8,7 @@ import {
   scheduleFaults,
 } from "./fault-policy.mjs";
 import {
+  awaitFaultSettlement,
   cancelFault,
   createFaultExecutionLedger,
   executeFault,
@@ -89,6 +90,19 @@ function countingBoundary(outcome = { injected: true }) {
   return boundary;
 }
 
+// A caller's own monotonic clock, advanced explicitly by the test to prove
+// executeFault re-reads it at settlement instead of freezing the dispatch-time
+// reading. A plain number passed to executeFault behaves like a clock that
+// never advances, so existing fixed-nowMs tests are unaffected.
+function mutableClock(initial) {
+  let current = initial;
+  const read = () => current;
+  read.advanceTo = (next) => {
+    current = next;
+  };
+  return read;
+}
+
 test("a normal trigger dispatches its boundary exactly once and settles", async () => {
   const ledger = createFaultExecutionLedger();
   const boundary = countingBoundary({ injected: "sip_bye" });
@@ -107,12 +121,17 @@ test("a normal trigger dispatches its boundary exactly once and settles", async 
     null,
     "dispatch is not success until the boundary settles",
   );
-  assert.equal(record.dispatched, true);
+  assert.equal(
+    record.dispatched,
+    false,
+    "the boundary call has not actually started yet -- only registration happened synchronously",
+  );
 
   const settled = await record.promise;
   assert.equal(settled, record);
   assert.equal(record.status, "succeeded");
   assert.equal(record.ok, true);
+  assert.equal(record.dispatched, true);
   assert.equal(record.lastSuccessfulStage, "settled");
   assert.deepEqual(record.outcome, { injected: "sip_bye" });
   assert.equal(boundary.calls, 1);
@@ -160,6 +179,52 @@ test("waiting and timeout triggers never reach the boundary", () => {
   assert.equal(timedOutRecord.reason, "timeout");
 
   assert.equal(boundary.calls, 0);
+});
+
+test("a new occurrence is refused once the recovery deadline has passed, but an on-time dispatch is not blocked", async () => {
+  // Shared scope: event at 20, triggerDeadlineMs 30, recoveryDeadlineMs 70,
+  // cleanupDeadlineMs 80 (triggerTimeoutMs 20, recoveryTimeoutMs 50,
+  // cleanupTimeoutMs 10). By the time nowMs reaches 70, no fault this call
+  // could still produce would ever be assessable as timely, so a brand-new
+  // dispatch must not fire the boundary -- only replay of an
+  // already-registered key may return past that point.
+  const onTime = triggeredFor("hangup", 20, 40);
+  assert.equal(onTime.recoveryDeadlineMs, 70);
+  assert.equal(onTime.cleanupDeadlineMs, 80);
+
+  const justBefore = createFaultExecutionLedger();
+  const boundaryOk = countingBoundary();
+  const okRecord = executeFault(
+    justBefore,
+    runIdHash,
+    onTime,
+    { hangup: boundaryOk },
+    69,
+  );
+  await okRecord.promise;
+  assert.equal(okRecord.status, "succeeded");
+  assert.equal(boundaryOk.calls, 1);
+
+  for (const lateNowMs of [70, 80, 85]) {
+    const ledger = createFaultExecutionLedger();
+    const boundary = countingBoundary();
+    const late = triggeredFor("hangup", 20, lateNowMs);
+    const record = executeFault(
+      ledger,
+      runIdHash,
+      late,
+      { hangup: boundary },
+      lateNowMs,
+    );
+    assert.equal(record.status, "ineligible");
+    assert.equal(record.reason, "recovery_timeout");
+    assert.equal(record.dispatched, false);
+    assert.equal(
+      boundary.calls,
+      0,
+      `a first dispatch at nowMs=${lateNowMs} (>= recoveryDeadlineMs 70) must never call the boundary`,
+    );
+  }
 });
 
 test("sequential replay of the same trigger after settlement returns the same record", async () => {
@@ -338,6 +403,7 @@ test("cancelling before any dispatch permanently blocks that occurrence", () => 
   assert.equal(cancelled.status, "cancelled");
   assert.equal(cancelled.dispatched, false);
   assert.equal(cancelled.reason, "operator_abort");
+  assert.equal(cancelled.cleanup, "clean");
 
   const replay = triggeredFor("api_timeout", 20, 40);
   const record = executeFault(
@@ -349,6 +415,106 @@ test("cancelling before any dispatch permanently blocks that occurrence", () => 
   );
   assert.equal(record, cancelled);
   assert.equal(boundary.calls, 0);
+});
+
+test("a tombstone created past the cleanup deadline is recorded as timed out, not clean", () => {
+  const ledger = createFaultExecutionLedger();
+  const trigger = triggeredFor("api_timeout", 20, 40);
+  assert.equal(trigger.cleanupDeadlineMs, 80);
+
+  const cancelled = cancelFault(ledger, runIdHash, trigger, 85, "too_late");
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(
+    cancelled.cleanup,
+    "timeout",
+    "a cancellation recorded after the cleanup deadline must not be reported clean",
+  );
+});
+
+test("cancelling in the gap between registration and dispatch leaves a tombstone and the boundary is never called", async () => {
+  const ledger = createFaultExecutionLedger();
+  const boundary = countingBoundary();
+  const trigger = triggeredFor("hangup", 20, 40);
+
+  const record = executeFault(
+    ledger,
+    runIdHash,
+    trigger,
+    { hangup: boundary },
+    40,
+  );
+  assert.equal(
+    record.dispatched,
+    false,
+    "the dispatch microtask has not run yet in this same synchronous tick",
+  );
+
+  // No await between registration and this call -- the exact window in
+  // which the boundary has not actually started yet.
+  const cancelled = cancelFault(
+    ledger,
+    runIdHash,
+    trigger,
+    41,
+    "call_ended_before_dispatch",
+  );
+  assert.equal(cancelled, record);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.reason, "call_ended_before_dispatch");
+
+  const settled = await record.promise;
+  assert.equal(settled, record);
+  assert.equal(record.status, "cancelled");
+  assert.equal(
+    boundary.calls,
+    0,
+    "cancelling before the boundary truly starts must prevent the call entirely",
+  );
+});
+
+test("cancelling after the boundary call has truly started cannot retract it", async () => {
+  const ledger = createFaultExecutionLedger();
+  const gate = deferred();
+  let calls = 0;
+  const boundary = () => {
+    calls += 1;
+    return gate.promise;
+  };
+  const trigger = triggeredFor("echo", 20, 40);
+
+  const record = executeFault(
+    ledger,
+    runIdHash,
+    trigger,
+    { echo: boundary },
+    40,
+  );
+  await Promise.resolve();
+  assert.equal(
+    record.dispatched,
+    true,
+    "the boundary call has genuinely started",
+  );
+  assert.equal(calls, 1);
+
+  const afterDispatchCancel = cancelFault(
+    ledger,
+    runIdHash,
+    trigger,
+    41,
+    "too_late",
+  );
+  assert.equal(afterDispatchCancel, record);
+  assert.equal(
+    afterDispatchCancel.status,
+    "pending",
+    "cancellation cannot retract a call already dispatched and in flight",
+  );
+
+  gate.resolve({ ready: true });
+  await record.promise;
+  assert.equal(record.status, "succeeded");
+  assert.equal(calls, 1);
 });
 
 test("cancelling after dispatch cannot retract an in-flight or settled call", async () => {
@@ -422,7 +588,7 @@ test("two different calls for the same fault kind never share state", async () =
   );
 });
 
-test("a sweep past the cleanup deadline marks a still-pending call unknown, not resendable", async () => {
+test("a sweep past the cleanup deadline marks a still-pending call unknown with a recorded first failure, not resendable", async () => {
   const ledger = createFaultExecutionLedger();
   const gate = deferred();
   let calls = 0;
@@ -447,6 +613,12 @@ test("a sweep past the cleanup deadline marks a still-pending call unknown, not 
   const sweep = sweepFaultLedger(ledger, 80);
   assert.equal(record.status, "unknown");
   assert.equal(record.cleanup, "timeout");
+  assert.equal(
+    record.firstFailedStage,
+    "boundary",
+    "a pending call that exceeds its cleanup deadline must record a first failure, not stay null",
+  );
+  assert.equal(record.reason, "cleanup_deadline_exceeded");
   assert.ok(sweep.unknown.includes(record.key));
 
   const replay = triggeredFor("api_timeout", 20, 40);
@@ -454,53 +626,281 @@ test("a sweep past the cleanup deadline marks a still-pending call unknown, not 
   assert.equal(calls, 1, "an unknown outcome must never be resent");
 
   // The boundary can still settle later; the same record object is updated,
-  // not discarded, so a caller that kept the reference sees the real outcome.
+  // not discarded, so a caller that kept the reference sees the real outcome
+  // without losing the earlier timeout signal.
   gate.resolve({ lookup: "get_operation_status" });
   await record.promise;
   assert.equal(record.status, "succeeded");
+  assert.equal(
+    record.firstFailedStage,
+    "boundary",
+    "a later success must not erase that this occurrence once timed out while pending",
+  );
 });
 
-test("cleanup distinguishes execution success from cleanup success", async () => {
+test("awaitFaultSettlement returns within the caller's own deadline when the boundary hangs, and a later real settlement still lands on the same record", async () => {
   const ledger = createFaultExecutionLedger();
-  const onTime = countingBoundary();
-  const trigger = triggeredFor("rtp_jitter", 20, 40);
+  const gate = deferred();
+  const boundary = () => gate.promise;
+  const trigger = triggeredFor("provider_disconnect", 20, 40);
+
   const record = executeFault(
     ledger,
     runIdHash,
     trigger,
-    { rtp_jitter: onTime },
+    { provider_disconnect: boundary },
     40,
   );
-  await record.promise;
+  await Promise.resolve();
 
-  const sweep = sweepFaultLedger(ledger, 60);
+  let resolveDeadline;
+  const deadlineSignal = new Promise((resolve) => {
+    resolveDeadline = resolve;
+  });
+  const bounded = awaitFaultSettlement(record, deadlineSignal);
+  // The caller's own monotonic clock is what reaches the deadline -- this
+  // module never starts a timer itself.
+  resolveDeadline(record.cleanupDeadlineMs);
+  const result = await bounded;
+
+  assert.equal(result, record);
+  assert.equal(record.status, "unknown");
+  assert.equal(record.cleanup, "timeout");
+  assert.equal(record.firstFailedStage, "boundary");
+  assert.equal(record.reason, "cleanup_deadline_exceeded");
+
+  gate.resolve({ lookup: "get_operation_status" });
+  await record.promise;
   assert.equal(record.status, "succeeded");
-  assert.equal(record.cleanup, "clean");
-  assert.ok(sweep.clean.includes(record.key));
+  assert.equal(
+    record.firstFailedStage,
+    "boundary",
+    "the earlier bounded timeout must still be visible after the later success",
+  );
 });
 
-test("cleanup can time out even when the boundary call itself succeeded", async () => {
-  const ledger = createFaultExecutionLedger();
+test("cleanup can time out even when the boundary call itself succeeded, based on the real settlement moment", async () => {
+  const clock = mutableClock(40);
   const late = countingBoundary();
   const trigger = triggeredFor("rtp_reorder", 20, 40);
   assert.equal(trigger.cleanupDeadlineMs, 80);
 
-  // The caller only got around to dispatching after the cleanup window for
-  // this occurrence had already elapsed.
   const record = executeFault(
-    ledger,
+    createFaultExecutionLedger(),
     runIdHash,
     trigger,
     { rtp_reorder: late },
-    85,
+    clock,
   );
+  // The caller's clock advances past the cleanup deadline while the
+  // boundary call is genuinely still in flight; settledAtMs must be read
+  // again at settlement, not frozen at the dispatch-time reading.
+  clock.advanceTo(85);
   await record.promise;
 
-  const sweep = sweepFaultLedger(ledger, 90);
+  assert.equal(record.settledAtMs, 85);
+  const sweep = sweepFaultLedger(createFaultExecutionLedgerWith(record), 90);
   assert.equal(record.status, "succeeded");
   assert.equal(record.cleanup, "timeout");
   assert.ok(sweep.timedOut.includes(record.key));
   assert.equal(late.calls, 1);
+});
+
+function createFaultExecutionLedgerWith(record) {
+  const ledger = createFaultExecutionLedger();
+  ledger.byKey.set(record.key, record);
+  return ledger;
+}
+
+test("settledAtMs reflects the caller's clock at the actual settlement moment, not the dispatch-time snapshot", async () => {
+  for (const variant of ["succeeded", "failed", "cancelled"]) {
+    const ledger = createFaultExecutionLedger();
+    const clock = mutableClock(40);
+    const gate = deferred();
+    const boundary = () => gate.promise;
+    const trigger = triggeredFor("api_timeout", 20, 40);
+    assert.equal(trigger.cleanupDeadlineMs, 80);
+
+    const first = executeFault(
+      ledger,
+      runIdHash,
+      trigger,
+      { api_timeout: boundary },
+      clock,
+    );
+    assert.equal(first.settledAtMs, null);
+
+    // A replay while still pending, read against the caller's clock after it
+    // has moved on from the dispatch-time reading -- must still attach to
+    // the same record instead of re-dispatching.
+    clock.advanceTo(81);
+    const replay = triggeredFor("api_timeout", 20, 40);
+    const second = executeFault(
+      ledger,
+      runIdHash,
+      replay,
+      { api_timeout: boundary },
+      clock,
+    );
+    assert.equal(second, first);
+    assert.equal(second.status, "pending");
+
+    clock.advanceTo(90);
+    if (variant === "succeeded")
+      gate.resolve({ lookup: "get_operation_status" });
+    else if (variant === "failed") gate.reject(new Error("boom"));
+    else gate.reject(new FaultExecutionCancelled("late_cancel"));
+
+    await first.promise;
+    assert.equal(
+      first.settledAtMs,
+      90,
+      `${variant}: settledAtMs must be the clock reading at actual settlement (90), not dispatch (40)`,
+    );
+
+    const sweep = sweepFaultLedger(ledger, 90);
+    assert.ok(
+      sweep.timedOut.includes(first.key),
+      `${variant}: a settlement at 90 (>= cleanupDeadlineMs 80) must be reported as a cleanup timeout`,
+    );
+  }
+});
+
+test("dispatch uses the trigger snapshot captured at registration, immune to later mutation of the same object", async () => {
+  const ledger = createFaultExecutionLedger();
+  const seenGenerations = [];
+  const boundary = (observedTrigger) => {
+    seenGenerations.push(observedTrigger.generation);
+    return Promise.resolve({ ok: true });
+  };
+  const trigger = triggeredFor("worker_restart", 20, 40);
+  assert.equal(trigger.generation, 3);
+
+  const record = executeFault(
+    ledger,
+    runIdHash,
+    trigger,
+    { worker_restart: boundary },
+    40,
+  );
+  assert.equal(record.generation, 3);
+
+  // A genuinely new generation-4 occurrence, scheduled independently.
+  const nextGenerationEvent = {
+    ...scope,
+    generation: 4,
+    eventId: "worker_restart-generation-4",
+    type: "operation_accepted",
+    operationRef: "operation",
+    atMs: 20,
+  };
+  const nextGenerationPlan = {
+    ...scope,
+    generation: 4,
+    seed: "exec",
+    operationRef: "operation",
+    startedAtMs: 10,
+    triggerTimeoutMs: 20,
+    recoveryTimeoutMs: 50,
+    cleanupTimeoutMs: 10,
+    handoff: null,
+    faults: ["worker_restart"],
+  };
+  const nextGeneration = scheduleFaults(
+    nextGenerationPlan,
+    [nextGenerationEvent],
+    40,
+  )[0];
+  assert.equal(nextGeneration.status, "triggered");
+
+  // A caller that reuses the same mutable object it already handed to
+  // executeFault (for example writing the next generation's schedule result
+  // into it) must not retroactively change what the already-registered,
+  // not-yet-dispatched occurrence sees once its microtask runs.
+  Object.assign(trigger, nextGeneration);
+
+  const second = executeFault(
+    ledger,
+    runIdHash,
+    nextGeneration,
+    { worker_restart: boundary },
+    40,
+  );
+
+  await Promise.all([record.promise, second.promise]);
+
+  assert.equal(record.generation, 3);
+  assert.equal(second.generation, 4);
+  assert.notEqual(record.key, second.key);
+  assert.deepEqual(
+    seenGenerations.sort(),
+    [3, 4],
+    "the boundary must see the context pinned at each call's own registration, never [4, 4]",
+  );
+});
+
+test("the dedupe key cannot collide when a field value embeds the key's own separator", async () => {
+  const ledger = createFaultExecutionLedger();
+  const boundary = countingBoundary();
+  const NUL = "\u0000";
+
+  const base = {
+    kind: "hangup",
+    on: "operation_accepted",
+    status: "triggered",
+    callIdHash,
+    sessionIdHash: "b".repeat(64),
+    generation: 3,
+    operationRef: "operation",
+    handoff: null,
+    priority: 0,
+    startedAtMs: 10,
+    triggerDeadlineMs: 30,
+    triggeredAtMs: 20,
+    recoveryDeadlineMs: 70,
+    cleanupDeadlineMs: 80,
+  };
+  // Two distinct (operationRef, triggerId) pairs that would join to the
+  // identical string under a plain separator-joined key, because the
+  // separator itself appears inside one field's value.
+  const triggerA = {
+    ...base,
+    operationRef: "operation",
+    triggerId: `A${NUL}hangup${NUL}B`,
+  };
+  const triggerB = {
+    ...base,
+    operationRef: `operation${NUL}hangup${NUL}A`,
+    triggerId: "B",
+  };
+
+  const recordA = executeFault(
+    ledger,
+    runIdHash,
+    triggerA,
+    { hangup: boundary },
+    40,
+  );
+  const recordB = executeFault(
+    ledger,
+    runIdHash,
+    triggerB,
+    { hangup: boundary },
+    40,
+  );
+
+  assert.notEqual(
+    recordA.key,
+    recordB.key,
+    "distinct tuples must never collapse onto the same dedupe key",
+  );
+
+  await Promise.all([recordA.promise, recordB.promise]);
+  assert.equal(
+    boundary.calls,
+    2,
+    "both distinct occurrences must be dispatched independently",
+  );
 });
 
 test("all nine fault kinds route to their own boundary exactly once", async () => {
@@ -519,9 +919,7 @@ test("all nine fault kinds route to their own boundary exactly once", async () =
 
   for (const kind of FAULT_KINDS) {
     const trigger = triggeredFor(kind, 20, 40);
-    // eslint-disable-next-line no-await-in-loop
     const record = executeFault(ledger, runIdHash, trigger, boundaries, 40);
-    // eslint-disable-next-line no-await-in-loop
     await record.promise;
     assert.equal(record.status, "succeeded");
   }
@@ -686,10 +1084,16 @@ function hangupObservations() {
 test("a single executed trigger still composes with the official recovery assessment", async () => {
   const ledger = createFaultExecutionLedger();
   const boundary = countingBoundary({ injected: "sip_bye" });
-  const nowMs = 72;
+  // Dispatch happens on time (well before recoveryDeadlineMs 70); the
+  // recovery assessment is only computed later (72), once enough
+  // observations have accumulated -- these are two independent clocks, and
+  // conflating them would let a too-late first dispatch masquerade as a
+  // recovered run.
+  const dispatchNowMs = 40;
+  const assessmentNowMs = 72;
 
-  const first = scheduleFaults(hangupPlan, [hangupAccepted], nowMs)[0];
-  const replay = scheduleFaults(hangupPlan, [hangupAccepted], nowMs)[0];
+  const first = scheduleFaults(hangupPlan, [hangupAccepted], dispatchNowMs)[0];
+  const replay = scheduleFaults(hangupPlan, [hangupAccepted], dispatchNowMs)[0];
   assert.equal(first.status, "triggered");
 
   const firstRecord = executeFault(
@@ -697,14 +1101,14 @@ test("a single executed trigger still composes with the official recovery assess
     runIdHash,
     first,
     { hangup: boundary },
-    nowMs,
+    dispatchNowMs,
   );
   const secondRecord = executeFault(
     ledger,
     runIdHash,
     replay,
     { hangup: boundary },
-    nowMs,
+    dispatchNowMs,
   );
   assert.equal(firstRecord, secondRecord);
 
@@ -715,7 +1119,7 @@ test("a single executed trigger still composes with the official recovery assess
   const assessment = assessRecovery(
     first,
     hangupObservations(),
-    nowMs,
+    assessmentNowMs,
     readback,
   );
   assert.equal(assessment.ok, true);
