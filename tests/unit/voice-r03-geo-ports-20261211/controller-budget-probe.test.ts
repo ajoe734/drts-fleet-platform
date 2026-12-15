@@ -60,18 +60,23 @@ describe("R03 resolve_location without budget storage", () => {
   });
 
   it.for(["sequential", "parallel", "reconnect"] as const)(
-    "retains the geocoded candidate on every %s controller search",
+    "binds the gateway-verified call to a budget and blocks SearchDestinations on every %s controller search",
     async (mode, { task }) => {
       const { observation, results } = await runControllerBudgetProbe(mode);
-      // VOICE-R03-GEO-PORTS-WIRING-20261211: after handleResolveLocation binds
-      // the budget, replace the JSON reporter diagnostic with the control's
-      // zero-POST and four-reservation assertions here.
       Object.assign(task.meta, { observation });
       expectCandidates(results);
-      expect(observation.searches).toBe(4);
-      expect(observation.requests).toBe(
-        observation.searches + observation.posts,
-      );
+      // handleResolveLocation now wraps every resolve_location call in
+      // withGeoCallScope bound to a VoiceGeoCallBudget built from the
+      // gateway-verified session; without a real sessionRepository/PG, each
+      // call attempts exactly one reservation and is denied, so geocoding
+      // still succeeds but SearchDestinations is never posted.
+      expect(observation).toMatchObject({
+        requests: 4,
+        searches: 4,
+        posts: 0,
+        withTransaction: 4,
+        limit: 3,
+      });
     },
   );
 });
