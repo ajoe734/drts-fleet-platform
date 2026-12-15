@@ -59,7 +59,7 @@ from control_plane.domain.worker_lifecycle import (
     consume_result as consume_worker_result,
     is_active_worker,
     is_terminal_worker,
-    redispatch_is_deferred,
+    redispatch_is_deferred as attempt_is_deferred,
 )
 from control_plane.domain.failure_policy import (
     classify_failure as classify_domain_failure,
@@ -5287,6 +5287,62 @@ def record_progress_streak(
     return count
 
 
+def unchanged_acceptance_wait(
+    worker: dict[str, Any], receipt: dict[str, Any], task: dict[str, Any], streak: int,
+) -> bool:
+    """Only slow repeated owner polls on the same, incomplete acceptance."""
+    review = task.get("acceptance_review_request")
+    if review and (not isinstance(review, dict) or review.get("state") != "declined"):
+        return False
+    if (streak < 2 or task.get("status") != "acceptance"
+            or receipt.get("command") != "progress" or receipt.get("role") != "owner"
+            or receipt.get("outcome") != "progress"
+            or not task.get("owner") or worker.get("task_id") != task.get("id")
+            or normalize_agent_id(worker.get("agent_id") or "") != normalize_agent_id(task["owner"])):
+        return False
+    required = task.get("required_acceptance")
+    evidence = task.get("acceptance_evidence") or {}
+    return (isinstance(required, list) and isinstance(evidence, dict)
+            and any(isinstance(key, str) and key.strip() and not evidence.get(key) for key in required))
+
+
+def redispatch_is_deferred(workers, task_id, agent_id, *, now=None, task=None, tasks_by_id=None):
+    """Recover a committed acceptance wait even after worker records are pruned."""
+    if (task and task.get("status") == "acceptance" and tasks_by_id is not None
+            and task.get("id") == task_id and task.get("owner")
+            and normalize_agent_id(task["owner"]) == normalize_agent_id(agent_id)):
+        receipts = task.get("worker_outcomes")
+        if isinstance(receipts, dict) and len(receipts) >= 2:
+            # The status transaction keeps the last 32 receipts in commit
+            # order. Neither a note nor a restart can refresh the deadline.
+            pair = list(receipts.values())[-2:]
+            fingerprint = material_task_fingerprint(task, tasks_by_id)
+            if all(isinstance(row, dict) and row.get("agent") == task["owner"]
+                   and row.get("progress_fingerprint") == fingerprint
+                   and row.get("candidate_sha") == task.get("candidate_sha")
+                   and row.get("candidate_generation") == task.get("candidate_generation")
+                   and unchanged_acceptance_wait({"task_id": task_id, "agent_id": agent_id}, row, task, 2)
+                   for row in pair):
+                latest = pair[-1]
+                observed = latest.get("observed_tooling_release")
+                if isinstance(observed, str) and re.fullmatch(r"orchestrator-[a-f0-9]{12}", observed):
+                    from control_plane.infra.reviewed_release import reviewed_release
+                    target = reviewed_release(task)
+                    if target and re.fullmatch(r"orchestrator-[a-f0-9]{12}", REPO_ROOT.name):
+                        if REPO_ROOT.name != observed:
+                            return False
+                        if observed != "orchestrator-" + target[:12]:
+                            return True
+                at = parse_runtime_timestamp(latest.get("at"))
+                current = parse_runtime_timestamp(now) if isinstance(now, str) else now
+                current = current or datetime.now(timezone.utc)
+                if at and at <= current < at + timedelta(hours=6):
+                    return True
+    return attempt_is_deferred(
+        workers, task_id, agent_id, now=now, task=task, tasks_by_id=tasks_by_id,
+    )
+
+
 def consume_progress_outcome(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -5302,7 +5358,9 @@ def consume_progress_outcome(
     Given the runtime state and the task as the attempt left it, the wait
     doubles for each consecutive attempt that changed nothing material, up to
     progress_retry_max_seconds. Any material change starts over at
-    progress_retry_seconds.
+    progress_retry_seconds. A repeated acceptance wait gets a separate
+    bounded poll for off-board evidence. Material changes bypass it in
+    redispatch_is_deferred, including a new request for independent review.
     """
     current = now or datetime.now(timezone.utc)
     completed_at = current.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -5320,6 +5378,10 @@ def consume_progress_outcome(
         worker["progress_fingerprint"] = fingerprint
         streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
+        if unchanged_acceptance_wait(worker, outcome, task, streak):
+            # A clock is still necessary for external receipts that have no
+            # native change event. Notes do not renew the deadline.
+            delay = max(delay, 6 * 3600)
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
         worker["redispatch_after"] = retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z")
