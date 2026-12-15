@@ -43,6 +43,43 @@ function makeJsonResponse(payload, status = 200) {
   };
 }
 
+// Drives the SAME formal entry points createApiObserverCore uses in
+// production (projectToolExecutionRequest -> onApiRequest, then
+// projectToolExecutionObservation -> onApiObservation) without opening a
+// listener, connecting to a provider, or touching any global WebSocket.
+function runFormalToolExecution(
+  bridge,
+  { caseId, sessionId, toolName, callId, generation, statusCode, responseData },
+) {
+  const requestBodyText = JSON.stringify({
+    toolCall: { name: toolName, args: {} },
+    trustedContext: {
+      providerCallId: callId,
+      providerResponseId: `resp_${callId}`,
+      providerConnectionGeneration: generation,
+    },
+  });
+  bridge.onApiRequest(
+    projectToolExecutionRequest({ requestBodyText, sessionId, caseId }),
+  );
+  const obs = projectToolExecutionObservation({
+    requestBodyText,
+    responseBodyText: JSON.stringify({ data: responseData }),
+    statusCode,
+    elapsedMs: 10,
+    sessionId,
+    caseId,
+  });
+  bridge.onApiObservation(obs);
+  return obs;
+}
+
+function caseHasEvent(timeline, caseId, eventType) {
+  return timeline.some(
+    (e) => e.case_id === caseId && e.event_type === eventType,
+  );
+}
+
 test("api-observer-proxy parses real VoiceApiClient wire format, apps/api data envelope, and case_id without forging provider_turn_sha256", () => {
   assert.equal(
     classifyVoiceApiEndpoint("GET", "/callcenter/voice/sessions/sess-42").kind,
@@ -536,4 +573,261 @@ test("fail-closed invariants hold when real evidence is missing and standalone V
   assert.equal(evaluated["VA-A02"].status, "not_run");
   assert.equal(evaluated["VA-A04"].status, "not_run");
   assert.equal(evaluated["VA-R05"].status, "fail");
+});
+
+// D2 R06 was crediting two kinds of unrelated observations as recovery
+// evidence: (1) ANY generation>=2 2xx tool_execution as `proposal_revalidated`
+// regardless of which proposal it concerned, and (2) ANY HTTP 409 (or a
+// generic error_code) as `stale_generation_rejected`, which also silently
+// conflated an expired-proposal rejection with a genuinely stale connection
+// generation. These tests reproduce both misjudgments through the same
+// formal entry points createApiObserverCore uses in production
+// (projectToolExecutionRequest/projectToolExecutionObservation feeding
+// bridge.onApiRequest/onApiObservation) and prove the fix no longer
+// fabricates evidence for them, while a genuinely correlated recovery still
+// produces both events.
+test("VA-R06 an unrelated generation>=2 get_operation_status success is NOT proposal_revalidated evidence", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-unrelated-success",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-unrelated",
+    generation: 2,
+    statusCode: 200,
+    responseData: {
+      tool: "get_operation_status",
+      outcome: "ok",
+      data: { operation_id: "op-r06-unrelated" },
+    },
+  });
+  bridge.endCase("VA-R06");
+
+  const { timeline, apiObservations } = bridge.getState();
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "proposal_revalidated"),
+    false,
+  );
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
+    false,
+  );
+  assert.equal(scanObjectForDeniedPatterns({ timeline, apiObservations }).ok, true);
+});
+
+test("VA-R06 a generic 409 with no stale-generation error_code is NOT stale_generation_rejected evidence", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-unrelated-conflict",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-conflict",
+    generation: 1,
+    statusCode: 409,
+    // No error_code at all: an ordinary conflict unrelated to generation fencing.
+    responseData: {
+      outcome: "rejected",
+      data: { operation_id: "op-r06-conflict" },
+    },
+  });
+  bridge.endCase("VA-R06");
+
+  const { timeline } = bridge.getState();
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
+    false,
+  );
+});
+
+test("VA-R06 PROPOSAL_EXPIRED is a distinct failure mode and is NOT conflated with stale_generation_rejected", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-proposal",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-expired",
+    generation: 1,
+    statusCode: 409,
+    responseData: {
+      error_code: "PROPOSAL_EXPIRED",
+      outcome: "rejected",
+      data: { operation_id: "op-r06-expired" },
+    },
+  });
+  bridge.endCase("VA-R06");
+
+  const { timeline } = bridge.getState();
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
+    false,
+  );
+});
+
+test("VA-R06 a genuine stale-generation rejection on proposal A does not let an unrelated proposal B success pass as its revalidation", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-cross-proposal",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-a-retry",
+    generation: 1,
+    statusCode: 409,
+    responseData: {
+      error_code: "STALE_GENERATION",
+      outcome: "rejected",
+      data: { operation_id: "op-r06-A" },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-cross-proposal",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-b-status",
+    generation: 2,
+    statusCode: 200,
+    responseData: {
+      tool: "get_operation_status",
+      outcome: "ok",
+      data: { operation_id: "op-r06-B" },
+    },
+  });
+  bridge.endCase("VA-R06");
+
+  const { timeline } = bridge.getState();
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
+    true,
+  );
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "proposal_revalidated"),
+    false,
+  );
+});
+
+test("VA-R06 a same-generation retry on the rejected proposal does not count as a post-reconnect revalidation", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-same-gen",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-same-gen-1",
+    generation: 1,
+    statusCode: 409,
+    responseData: {
+      error_code: "VOICE_GENERATION_STALE",
+      outcome: "rejected",
+      data: { operation_id: "op-r06-same-gen" },
+    },
+  });
+  // Retried on the SAME (still-stale) connection generation, matching proposal.
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-same-gen",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-same-gen-2",
+    generation: 1,
+    statusCode: 200,
+    responseData: {
+      tool: "get_operation_status",
+      outcome: "ok",
+      data: { operation_id: "op-r06-same-gen" },
+    },
+  });
+  bridge.endCase("VA-R06");
+
+  const { timeline } = bridge.getState();
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
+    true,
+  );
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "proposal_revalidated"),
+    false,
+  );
+});
+
+test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal is credited as proposal_revalidated exactly once under replay", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  const rejection = runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-genuine",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-genuine-retry",
+    generation: 1,
+    statusCode: 409,
+    responseData: {
+      error_code: "STALE_GENERATION",
+      outcome: "rejected",
+      data: { operation_id: "op-r06-genuine" },
+    },
+  });
+  // Replaying the exact same rejection observation must not duplicate evidence.
+  bridge.onApiObservation(rejection);
+
+  const revalidation = runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-genuine",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-genuine-status",
+    generation: 2,
+    statusCode: 200,
+    responseData: {
+      tool: "get_operation_status",
+      outcome: "ok",
+      data: { operation_id: "op-r06-genuine" },
+    },
+  });
+  // Replaying the exact same revalidation observation must not duplicate evidence either.
+  bridge.onApiObservation(revalidation);
+  bridge.endCase("VA-R06");
+
+  const { timeline, apiObservations } = bridge.getState();
+  assert.equal(
+    timeline.filter(
+      (e) => e.case_id === "VA-R06" && e.event_type === "stale_generation_rejected",
+    ).length,
+    1,
+  );
+  assert.equal(
+    timeline.filter(
+      (e) => e.case_id === "VA-R06" && e.event_type === "proposal_revalidated",
+    ).length,
+    1,
+  );
+  const revalidatedEvent = timeline.find(
+    (e) => e.case_id === "VA-R06" && e.event_type === "proposal_revalidated",
+  );
+  assert.equal(revalidatedEvent.generation, 2);
+  assert.equal(
+    revalidatedEvent.correlation_sha256,
+    revalidation.call_id_sha256 ??
+      revalidation.receipt_sha256 ??
+      revalidation.session_sha256,
+  );
+  assert.equal(scanObjectForDeniedPatterns({ timeline, apiObservations }).ok, true);
+  assert.equal(JSON.stringify(timeline).includes("op-r06-genuine"), false);
 });

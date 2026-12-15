@@ -4,6 +4,7 @@
 // ReviewRideControls kept showing the stale "等待行程付款狀態更新" queued
 // message because it never read the retry-payment response body.
 import {
+  act,
   render as renderComponent,
   screen,
   fireEvent,
@@ -11,7 +12,15 @@ import {
   cleanup,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  PassengerPaymentStatus,
+  PassengerTripRatingRecord,
+} from "@drts/contracts";
+import { MultiTaxiService } from "../../../apps/api/src/modules/multi-taxi/multi-taxi.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import RideDetailPage from "../../../apps/passenger-app-web/app/rides/[id]/page";
 import { ReviewRideControls } from "../../../apps/passenger-app-web/components/review-demo/ride-controls";
+import { authority } from "../pax-live-tracking-20261017/fixture";
 
 vi.mock(
   "../../../apps/passenger-app-web/components/review-demo/review-context",
@@ -30,7 +39,10 @@ function jsonResponse(data: unknown, ok = true) {
 // The order-id <output> also carries an implicit "status" role, so disambiguate
 // by tag rather than by role alone.
 function retryMessageText(): string {
-  const el = document.querySelector('p[role="status"]');
+  const el = screen
+    .getByTestId("review-order-id")
+    .closest("section")
+    ?.querySelector('p[role="status"]');
   if (!el) throw new Error("retry message element not found");
   return el.textContent ?? "";
 }
@@ -83,5 +95,273 @@ describe("ReviewRideControls retry-payment feedback", () => {
         "補繳未完成，請確認登入與付款配置後重試。",
       ),
     );
+  });
+});
+
+// UC11, #3946. Keep the real canRate decision, three-second event stream,
+// client, mapper and both siblings on the ride page. Only persistence, the
+// payment outcome, review mode and HTTP/EventSource transport are fixtures.
+async function mountCompletedRide(immediate = false) {
+  vi.useFakeTimers();
+  const { order, assignment } = authority("completed");
+  const amountMinor = 8500;
+  const owned = new OwnedMobilityService(
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+  );
+  vi.spyOn(owned, "resolvePersistedOrder").mockResolvedValue({
+    ...order,
+    orderId,
+    runtimeProfileCode: "multi_taxi_direct",
+    reservationWindowStart: order.requestedPickupAt,
+  } as never);
+  vi.spyOn(
+    owned,
+    "resolvePersistedPassengerAssignmentDisclosure",
+  ).mockResolvedValue({
+    ...assignment!,
+    orderId,
+    routeFare: {
+      ...assignment!.routeFare,
+      orderId,
+      estimatedFareMinor: amountMinor,
+      payableFareMinor: amountMinor,
+    },
+  });
+  const payment = {
+    status: "failed" as PassengerPaymentStatus,
+    amount: { amountMinor, currency: "TWD" },
+  };
+  const findPassengerRating = vi.fn(
+    async (): Promise<PassengerTripRatingRecord | null> => null,
+  );
+  const service = new MultiTaxiService(owned, {
+    isEnabled: () => true,
+    findPassengerRating,
+    findBookedPassengerQuote: async () => null,
+    findPassengerPayment: async () => ({ ...payment }),
+    findElectronicReceipt: async () => null,
+    findPassengerRatingWindow: async () => ({
+      withinWindow: true,
+      completedAt: order.completedAt,
+      taskId: "trip",
+      assignmentId: assignment!.assignmentId,
+      driverId: assignment!.driver.driverId,
+    }),
+  } as never);
+  const getRide = () => service.getPassengerRideById(orderId, "passenger");
+  const rideUrl = `/api/passenger-app/rides/${orderId}`;
+  const reviewUrl = `/api/passenger-app/review-demo/rides/${orderId}`;
+  const streams: string[] = [];
+  class RideEvents extends EventTarget {
+    private subscription = service
+      .streamTrustedPassengerEvents(orderId, "passenger")
+      .subscribe(({ type, data }) =>
+        this.dispatchEvent(
+          new MessageEvent(type!, { data: JSON.stringify(data) }),
+        ),
+      );
+    constructor(url: string) {
+      super();
+      streams.push(url);
+    }
+    close() {
+      this.subscription.unsubscribe();
+    }
+  }
+  vi.stubGlobal("EventSource", RideEvents);
+  const record = vi.fn(async () => jsonResponse({ ride: await getRide() }));
+  const ratings: unknown[] = [];
+  const fetchMock = vi
+    .spyOn(global, "fetch")
+    .mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === rideUrl) return jsonResponse({ ride: await getRide() });
+      if (url === reviewUrl + "/record") return record();
+      if (url === reviewUrl + "/retry-payment" && init?.method === "POST") {
+        if (immediate) payment.status = "captured";
+        return jsonResponse(await getRide());
+      }
+      if (url === rideUrl + "/ratings" && init?.method === "POST") {
+        ratings.push({
+          body: JSON.parse(String(init.body)),
+          outer: retryMessageText(),
+        });
+        return jsonResponse({ score: 1 });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+  const page = await RideDetailPage({
+    params: Promise.resolve({ id: orderId }),
+    searchParams: Promise.resolve({}),
+  });
+  const view = renderComponent(page);
+  await advance(0);
+  expect(retryMessageText()).toBe("扣款失敗");
+  expect(screen.getByText("目前無法評分")).toBeTruthy();
+  await act(async () => {
+    fireEvent.click(screen.getByText("依既有政策重試演練付款"));
+  });
+  expect(fetchMock).toHaveBeenCalledWith(
+    reviewUrl + "/retry-payment",
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(retryMessageText()).toBe(immediate ? "付款完成" : "扣款失敗");
+  expect(record).toHaveBeenCalledTimes(1);
+  payment.status = "captured";
+  return { payment, record, ratings, streams, view, findPassengerRating };
+}
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function submitOneStar() {
+  fireEvent.click(screen.getByLabelText("1 星"));
+  await act(async () => {
+    fireEvent.click(screen.getByText("送出評分"));
+  });
+  expect(screen.getByText("評分已送出")).toBeTruthy();
+  return retryMessageText();
+}
+
+function heldRecord() {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  return { pending, release };
+}
+
+describe("UC11 payment feedback before the first scheduled read", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each(["immediate", "delayed"])(
+    "shows %s capture when rating opens, at POST and at confirmation",
+    async (mode) => {
+      const { record, ratings, streams, payment } = await mountCompletedRide(
+        mode === "immediate",
+      );
+      await advance(3000);
+      expect(screen.getByText("送出評分")).toBeTruthy();
+      const available = retryMessageText();
+      const submitted = await submitOneStar();
+      expect({ available, ratings, submitted }).toEqual({
+        available: "付款完成",
+        ratings: [
+          {
+            body: {
+              rideId: orderId,
+              rating: 1,
+              tags: [],
+              comments: "",
+              contactRequested: true,
+            },
+            outer: "付款完成",
+          },
+        ],
+        submitted: "付款完成",
+      });
+      expect(streams).toEqual([`/api/passenger-app/rides/${orderId}/events`]);
+      const reads = mode === "immediate" ? 1 : 2;
+      expect(record).toHaveBeenCalledTimes(reads);
+      payment.status = "refunded";
+      await advance(6999);
+      expect(record).toHaveBeenCalledTimes(reads);
+      await advance(1);
+      expect(retryMessageText()).toBe("已退款");
+      await advance(20000);
+      expect(record).toHaveBeenCalledTimes(reads + 1);
+    },
+  );
+
+  it("rechecks on confirmation if the first read failed, without deriving payment from a rating", async () => {
+    const { record } = await mountCompletedRide();
+    record.mockResolvedValueOnce(jsonResponse(null, false));
+    await advance(3000);
+    expect(retryMessageText()).toBe("扣款失敗");
+    expect(record).toHaveBeenCalledTimes(2);
+    record.mockResolvedValueOnce(
+      jsonResponse({
+        ride: { order: { orderId }, payment: { status: "manual_recovery" } },
+      }),
+    );
+    expect(await submitOneStar()).toBe("款項待客服處理");
+    expect(record).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses the confirmation read before an older response arrives and rejects that late failure", async () => {
+    const { record, ratings } = await mountCompletedRide();
+    const { pending, release } = heldRecord();
+    record.mockReturnValueOnce(pending);
+    await advance(3000);
+    expect(await submitOneStar()).toBe("付款完成");
+    expect(ratings).toMatchObject([{ outer: "正在確認付款狀態" }]);
+    expect(record).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      release(
+        jsonResponse({
+          ride: { order: { orderId }, payment: { status: "failed" } },
+        }),
+      );
+    });
+    expect(retryMessageText()).toBe("付款完成");
+  });
+
+  it("rechecks if the stream goes directly to an already rated ride", async () => {
+    const { record, findPassengerRating } = await mountCompletedRide();
+    const now = new Date().toISOString();
+    findPassengerRating.mockResolvedValue({
+      ratingId: "rating",
+      orderId,
+      tripId: "trip",
+      driverId: "ETA-DRIVER",
+      passengerSubjectRef: "passenger",
+      score: 1,
+      tags: [],
+      comment: null,
+      status: "active",
+      submittedAt: now,
+      updatedAt: now,
+    });
+    await advance(3000);
+    expect(screen.getByText("感謝您的評價")).toBeTruthy();
+    expect(retryMessageText()).toBe("付款完成");
+    expect(record).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not claim success while the same-order read is pending or let it overwrite another order", async () => {
+    const { record, view } = await mountCompletedRide();
+    const { pending, release } = heldRecord();
+    record.mockReturnValue(pending);
+    await advance(3000);
+    expect(retryMessageText()).toBe("正在確認付款狀態");
+    expect(await submitOneStar()).toBe("正在確認付款狀態");
+    const other = "0b6f3c2e-6a51-4d0e-9b55-4a8f2f3c9d10";
+    vi.mocked(global.fetch).mockResolvedValueOnce(
+      jsonResponse({
+        ride: { order: { orderId: other }, payment: { status: "authorized" } },
+      }),
+    );
+    view.rerender(<ReviewRideControls orderId={other} />);
+    await advance(0);
+    expect(retryMessageText()).toBe("付款已授權，尚未扣款");
+    await act(async () => {
+      release(
+        jsonResponse({
+          ride: { order: { orderId }, payment: { status: "captured" } },
+        }),
+      );
+    });
+    expect(retryMessageText()).toBe("付款已授權，尚未扣款");
   });
 });

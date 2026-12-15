@@ -438,7 +438,9 @@ export class VoiceLocationService {
 
       const candidates = this.normalizeCandidates(
         searchResult.candidates,
-        deriveCluePickupHints(clues, params.pickupHints),
+        clues,
+        productKind,
+        params.pickupHints,
       );
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
       const resolutionState: VoiceLocationResolutionState =
@@ -608,7 +610,9 @@ export class VoiceLocationService {
       });
       const candidates = this.normalizeCandidates(
         filteredRaw,
-        deriveCluePickupHints(nextClues, params.pickupHints),
+        nextClues,
+        productKind,
+        params.pickupHints,
       );
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
       const resolutionState: VoiceLocationResolutionState =
@@ -829,17 +833,21 @@ export class VoiceLocationService {
     }
 
     // Product-differentiated operational pickup validation:
-    // - Ordinary taxi: serviceable when provider-resolved road/POI is valid,
-    //   curbside stopping is not prohibited, bare POI centroids are not treated
-    //   as pickup points, and any caller-stated relative position (including
-    //   at_entrance), entrance description, or mobility constraints are
-    //   verified (otherwise needs_input).
+    // - Ordinary taxi: the selected provider location anchors the rendezvous.
+    //   Passenger descriptions remain notes for readback and driver assessment;
+    //   missing provider entrance/curb/accessibility metadata alone cannot block
+    //   booking. Never turn those descriptions into provider entrance IDs or
+    //   invented coordinates. Explicit stopping prohibitions still fail closed.
     // - Autonomous: strictly requires an approved autonomous zone / pickup point.
     const clueByField = new Map(
       existing.currentClues.map((c) => [c.field, c.value]),
     );
     const relation = clueByField.get("relation");
     const entranceDescription = clueByField.get("entrance_description");
+    const trimmedEntranceDesc =
+      typeof entranceDescription === "string" ? entranceDescription.trim() : "";
+    const hasRelation =
+      typeof relation === "string" && VERIFIABLE_RELATIONS.has(relation);
     const mobilityConstraints = clueByField.get("mobility_constraints");
     const unresolvedConstraints: string[] = [];
 
@@ -870,19 +878,30 @@ export class VoiceLocationService {
       operationalStatus = "ineligible";
       resolutionState = "resolved";
       unresolvedConstraints.push("curbside_stopping_prohibited");
+    } else if (
+      productKind === "ordinary_taxi" &&
+      input.field === "pickup" &&
+      candidate.requiresEntranceSelection === true &&
+      !selectedPickupOption &&
+      !candidate.entranceId &&
+      !candidate.pickupZoneId &&
+      !trimmedEntranceDesc &&
+      !hasRelation
+    ) {
+      // The provider explicitly requires a meeting point at this place.
+      // A landmark or mobility need alone doesn't say where to meet.
+      operationalStatus = "needs_input";
+      resolutionState = "resolved";
+      unresolvedConstraints.push("entrance_selection_required");
     }
 
-    if (operationalStatus !== "ineligible") {
+    if (operationalStatus !== "ineligible" && productKind === "autonomous") {
       const verifiedRelations = Array.isArray(candidate.verifiedRelations)
         ? candidate.verifiedRelations.map((r) => String(r))
         : [];
       const verifiedFeatures = Array.isArray(candidate.verified_features)
         ? candidate.verified_features.map((f) => String(f))
         : [];
-      const trimmedEntranceDesc =
-        typeof entranceDescription === "string"
-          ? entranceDescription.trim()
-          : "";
       const selectedEntranceId =
         typeof selectedPickupOption?.entrance_id === "string" &&
         selectedPickupOption.entrance_id.trim().length > 0
@@ -905,7 +924,7 @@ export class VoiceLocationService {
             selectedPickupLabel.includes(trimmedEntranceDesc)) ||
           selectedEntranceId === trimmedEntranceDesc);
 
-      if (typeof relation === "string" && VERIFIABLE_RELATIONS.has(relation)) {
+      if (hasRelation) {
         const relationCue = RELATION_QUERY_CUES[relation];
         const featureConfirmsRelative =
           relation !== "at_entrance" &&
@@ -921,7 +940,9 @@ export class VoiceLocationService {
           (relation === "at_entrance" && selectedEntranceId !== null) ||
           featureConfirmsRelative;
         if (!relationConfirmed) {
-          unresolvedConstraints.push(`relative_position_${relation}_unverified`);
+          unresolvedConstraints.push(
+            `relative_position_${relation}_unverified`,
+          );
         }
       }
 
@@ -966,6 +987,47 @@ export class VoiceLocationService {
       }
     }
 
+    const landmark = clueByField.get("landmark");
+    const roadNames = clueByField.get("road_names");
+    const passengerDescription = [
+      hasRelation && !(relation === "at_entrance" && trimmedEntranceDesc)
+        ? RELATION_QUERY_CUES[relation]
+        : null,
+      trimmedEntranceDesc,
+      typeof landmark === "string" && landmark.trim()
+        ? `地標：${landmark.trim()}`
+        : null,
+      Array.isArray(roadNames) && roadNames.length > 0
+        ? `道路：${roadNames.map((road) => String(road).trim()).join("／")}`
+        : null,
+      ...(Array.isArray(mobilityConstraints)
+        ? mobilityConstraints.map((item) => String(item).trim())
+        : []),
+    ]
+      .filter(Boolean)
+      .join("、");
+    const address = { ...resolved.address };
+    if (productKind === "ordinary_taxi") {
+      const label = selectedPickupOption?.label;
+      const point =
+        input.pickup_point_ref &&
+        typeof label === "string" &&
+        label !== selectedPickupOption?.entrance_id &&
+        label !== trimmedEntranceDesc &&
+        !address.address.includes(label)
+          ? `（選定接送點：${label}）`
+          : "";
+      const note = passengerDescription
+        ? `（乘客描述：${passengerDescription}）`
+        : "";
+      // Driver trip/route views render address; ops also uses addressName.
+      // Keep normalizedAddress, coordinates and provider identity untouched.
+      if (point || note) {
+        address.addressName = `${address.addressName || candidate.label}${point}${note}`;
+        address.address += point + note;
+      }
+    }
+
     const locationRef = `locref_${randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + 120_000).toISOString();
     const resolvedLocationPayload: Record<string, unknown> = {
@@ -977,7 +1039,7 @@ export class VoiceLocationService {
         typeof selectedPickupOption?.entrance_id === "string"
           ? selectedPickupOption.entrance_id
           : (candidate.entranceId ?? null),
-      address: resolved.address,
+      address,
       resolutionVersion: `${resolved.provider}:${resolved.resolvedAt}`,
       validUntil: expiresAt,
     };
@@ -991,6 +1053,15 @@ export class VoiceLocationService {
       mobilityConstraints: Array.isArray(mobilityConstraints)
         ? mobilityConstraints
         : [],
+      ...(productKind === "ordinary_taxi"
+        ? {
+            descriptionSource: passengerDescription
+              ? "passenger_statement"
+              : null,
+            passengerDescription,
+            requiresDriverAssessment: true,
+          }
+        : {}),
       unresolvedConstraints,
       verifiedAt: new Date().toISOString(),
     };
@@ -1057,8 +1128,9 @@ export class VoiceLocationService {
           pickup_point_options: pickupOptions,
           operational_status: updated.operationalStatus,
           unresolved_constraints: unresolvedConstraints,
-          discriminating_questions:
-            buildUnresolvedConstraintQuestions(unresolvedConstraints),
+          discriminating_questions: buildUnresolvedConstraintQuestions(
+            unresolvedConstraints,
+          ),
           expires_at: updated.expiresAt,
         },
       };
@@ -1085,9 +1157,19 @@ export class VoiceLocationService {
 
   private normalizeCandidates(
     rawCandidates: readonly GeocodeCandidate[],
+    clues: ConversationalLocationTaskState["currentClues"],
+    productKind: "ordinary_taxi" | "autonomous",
     pickupHints?: readonly string[],
   ): Array<Record<string, unknown>> {
-    const hints = pickupHints ?? [];
+    const hints = deriveCluePickupHints(clues, pickupHints);
+    const preferAccessible =
+      productKind === "ordinary_taxi" &&
+      clues.some(
+        ({ field, value }) =>
+          field === "mobility_constraints" &&
+          Array.isArray(value) &&
+          value.length > 0,
+      );
     const sorted = [...rawCandidates].sort((a, b) => {
       const aHint = hints.some(
         (h) => a.address.includes(h) || a.displayName.includes(h),
@@ -1106,7 +1188,7 @@ export class VoiceLocationService {
       const pickupPointOptions = Array.isArray(
         candidate.metadata?.pickupPointOptions,
       )
-        ? candidate.metadata.pickupPointOptions
+        ? [...candidate.metadata.pickupPointOptions]
         : entranceId
           ? [
               {
@@ -1116,6 +1198,15 @@ export class VoiceLocationService {
               },
             ]
           : [];
+      if (preferAccessible) {
+        // Rank before publishing the search/refine choices. Preserve provider
+        // order among equal options and never promote a prohibited stop.
+        const preferred = (option: Record<string, unknown>) =>
+          option.accessible === true && option.curbside_stop_allowed !== false;
+        pickupPointOptions.sort(
+          (a, b) => Number(preferred(b)) - Number(preferred(a)),
+        );
+      }
       const verifiedFeatures = Array.isArray(
         candidate.metadata?.verifiedFeatures,
       )

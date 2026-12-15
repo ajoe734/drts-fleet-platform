@@ -269,6 +269,8 @@ class RenderWakeupMessageTests(unittest.TestCase):
         self.assertIn("Task-ID: BE-APR-NOTIFY-001", rendered)
         self.assertIn(str(watch_events.task_board_cli_path()), rendered)
         self.assertIn("tools/development-orchestrator/skills/worker-anchor-commit.md", rendered)
+        self.assertIn("審查退回後，每輪只 push 一次", rendered)
+        self.assertIn("即將 yield 或結束 session 時，先 push 保存進度", rendered)
         self.assertNotIn("{{branch_protocol}}", rendered)
 
     def test_owner_protocol_preserves_published_branch_and_pending_candidate(self) -> None:
