@@ -41,12 +41,11 @@ function assertTrigger(trigger) {
     throw new TypeError("invalid_trigger");
 }
 
-// `now` is either a plain ms value or a zero-arg reader of the caller's own
-// monotonic clock. executeFault calls it once at entry (eligibility) and
-// again at the boundary's actual settlement, so settledAtMs reflects when
-// the boundary really finished, not when it was first dispatched.
+// Asynchronous dispatch cannot use a captured number as settlement evidence.
+// The caller must supply a reader for the same monotonic clock throughout.
 function readClock(now) {
-  const value = typeof now === "function" ? now() : now;
+  if (!fn(now)) throw new TypeError("invalid_clock");
+  const value = now();
   if (!nat(value)) throw new TypeError("invalid_now");
   return value;
 }
@@ -105,6 +104,7 @@ function pendingRecord(key, trigger, nowMs) {
     cleanup: "pending",
     outcome: null,
     error: null,
+    lateResult: null,
     promise: null,
   };
 }
@@ -143,10 +143,48 @@ function markTimedOutIfPending(record, nowMs) {
   if (record.status !== "pending" || nowMs < record.cleanupDeadlineMs)
     return false;
   record.status = "unknown";
+  record.ok = false;
   record.cleanup = "timeout";
   record.firstFailedStage ??= "boundary";
   record.reason ??= "cleanup_deadline_exceeded";
   return true;
+}
+
+function settleBoundary(record, now, outcome, error) {
+  const settledAtMs = readClock(now);
+  // Classification is based on settlement time, not on which microtask won
+  // the race between the deadline signal and the boundary continuation.
+  markTimedOutIfPending(record, settledAtMs);
+  record.settledAtMs = settledAtMs;
+  if (record.status === "unknown") {
+    // Preserve the deadline verdict and the stage reached *at that time*.
+    // The actual late result remains inspectable without granting success.
+    record.lateResult = {
+      status: error
+        ? error instanceof FaultExecutionCancelled
+          ? "cancelled"
+          : "failed"
+        : "succeeded",
+      outcome,
+      error,
+      settledAtMs,
+    };
+    return record;
+  }
+  record.cleanup = "clean";
+  if (error) {
+    record.firstFailedStage ??= "boundary";
+    record.error = error;
+    record.status = error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
+    record.ok = false;
+    record.reason = error?.message ?? "boundary_rejected";
+  } else {
+    record.status = "succeeded";
+    record.ok = true;
+    record.lastSuccessfulStage = "settled";
+    record.outcome = outcome;
+  }
+  return record;
 }
 
 // Executes `trigger` against `boundaries[trigger.kind]` at most once for this
@@ -204,7 +242,10 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
   // must both stay pinned to what was true at registration, not to
   // whatever the live object looks like by the time the dispatch continuation
   // actually runs.
-  const snapshot = Object.freeze({ ...trigger });
+  const snapshot = Object.freeze({
+    ...trigger,
+    handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
+  });
   const key = executionKey(runIdHash, snapshot);
   // Registered (and possibly still in flight) keys are always replayed as-is
   // -- including re-evaluating a prefix whose observations already landed
@@ -231,33 +272,27 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     // A cancelFault call that landed in the gap between registration and
     // this microtask already turned the record into a tombstone; honor it
     // and never call the boundary.
-    if (record.status === "cancelled") return record;
+    if (record.status !== "pending") return record;
+    const dispatchAtMs = readClock(now);
+    if (dispatchAtMs >= snapshot.recoveryDeadlineMs) {
+      record.status = "ineligible";
+      record.reason = "recovery_timeout";
+      record.cleanup = dispatchAtMs < record.cleanupDeadlineMs ? "clean" : "timeout";
+      return record; // Keep the registered key; replay cannot retry it.
+    }
     record.dispatched = true;
     record.lastSuccessfulStage = "dispatched";
-    return boundary(snapshot).then(
-      (outcome) => {
-        record.status = "succeeded";
-        record.ok = true;
-        record.lastSuccessfulStage = "settled";
-        record.outcome = outcome;
-        record.settledAtMs = readClock(now);
-        return record;
-      },
-      (error) => {
-        record.firstFailedStage ??= "boundary";
-        record.settledAtMs = readClock(now);
-        record.error = error;
-        if (error instanceof FaultExecutionCancelled) {
-          record.status = "cancelled";
-          record.ok = false;
-          record.reason = error.message;
-        } else {
-          record.status = "failed";
-          record.ok = false;
-          record.reason = error?.message ?? "boundary_rejected";
-        }
-        return record;
-      },
+    // The call itself can throw synchronously; it must be recorded exactly
+    // like an asynchronous rejection, without rejecting record.promise.
+    let result;
+    try {
+      result = boundary(snapshot);
+    } catch (error) {
+      return settleBoundary(record, now, null, error);
+    }
+    return Promise.resolve(result).then(
+      (outcome) => settleBoundary(record, now, outcome, null),
+      (error) => settleBoundary(record, now, null, error),
     );
   });
 
@@ -327,6 +362,7 @@ export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
     cleanup: nowMs < trigger.cleanupDeadlineMs ? "clean" : "timeout",
     outcome: null,
     error: null,
+    lateResult: null,
     promise: null,
   };
   record.promise = Promise.resolve(record);
@@ -363,11 +399,9 @@ export function awaitFaultSettlement(record, deadlineSignal) {
 // `cleanupDeadlineMs`. For a record still `"pending"` once `nowMs` reaches
 // its `cleanupDeadlineMs`, the outcome is not known -- the boundary call may
 // still complete later and could still succeed or fail -- so the record
-// moves to `"unknown"` rather than being guessed at or discarded; if the
-// boundary later does settle, the promise handlers above still update
-// `status`/`ok`/`outcome` on the same record object (firstFailedStage stays
-// put once set, so a late success never erases that this occurrence timed
-// out while unresolved).
+// moves to `"unknown"` rather than being guessed at or discarded; a late
+// boundary result is retained separately as `lateResult` without overwriting
+// the timeout verdict or its last successful stage.
 //
 // No entry is ever removed from the ledger: forgetting a key would let a
 // later replay of the exact same trigger dispatch the boundary again, which
