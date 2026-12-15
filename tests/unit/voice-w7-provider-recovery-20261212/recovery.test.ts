@@ -1427,7 +1427,10 @@ it.each(["active", "connecting"])(
 
 // The API and worker see the same stored snapshot. Only storage, external
 // verifiers, pricing and order reads are supplied by the fixture.
-function domain(f: Awaited<ReturnType<typeof setup>>) {
+function domain(
+  f: Awaited<ReturnType<typeof setup>>,
+  options?: { restore?: boolean; latestSnapshot?: object | null },
+) {
   f.store.snapshot = null;
   const claims = {
     voiceSessionId: "voice",
@@ -1833,10 +1836,13 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       state.receipt ?? stored.findOperationReceiptByExecutionRef(sid, ref),
     findActiveSessionConfirmation: async () => state.confirmation,
   };
-  const sessions = {
-    getDialogueSnapshotRestoration: (sid: string) =>
-      f.api.getDialogueSnapshotRestoration(sid, "fixture"),
-  };
+  const sessions =
+    options?.restore === false
+      ? ({} as never)
+      : {
+          getDialogueSnapshotRestoration: (sid: string) =>
+            f.api.getDialogueSnapshotRestoration(sid, "fixture"),
+        };
   const executeRefund = vi.fn(async () => ({
     refundId: "refund-result",
     amountMinor: 100,
@@ -1856,7 +1862,10 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       ),
       contacts: { getCallbackContactVersion: async () => 1 },
       commands: { enqueue: vi.fn() },
-      sessionRepository: { findAssertedCallerPhone: async () => "0900000000" },
+      sessionRepository: {
+        findAssertedCallerPhone: async () => "0900000000",
+        findLatestDialogueSnapshot: async () => options?.latestSnapshot ?? null,
+      },
       drafts: {
         qualifyResolved: async (
           _sid: string,
@@ -1948,6 +1957,8 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     query,
     executeRefund,
     submitReview,
+    ports,
+    claims,
   };
 }
 
@@ -8489,5 +8500,732 @@ it.each(
     });
     await tick();
     expect(w.outputs().find((p) => p[0] === "book")).toEqual(["book", "ok"]);
+  },
+);
+
+it.each(
+  (
+    [
+      "prepare_booking",
+      "prepare_booking_cancellation",
+      "prepare_refund",
+    ] as const
+  ).flatMap((tool) =>
+    (
+      [
+        "ok-gen1-no-snap",
+        "reject-gen2-no-snap",
+        "reject-gen1-with-snap",
+      ] as const
+    ).map((mode) => ({ tool, mode })),
+  ),
+)(
+  "VA-R06 AL handles missing getDialogueSnapshotRestoration fail-closed ($tool, $mode)",
+  async ({ tool, mode }) => {
+    const f = await setup();
+    const d = domain(f, {
+      restore: false,
+      latestSnapshot:
+        mode === "reject-gen1-with-snap" ? { snapshotId: "snap-1" } : null,
+    });
+    const call = voiceToolExecutionRequestSchema.shape.toolCall.parse(
+      tool === "prepare_booking"
+        ? { name: "prepare_booking", args: booking("al-missing-restoration") }
+        : tool === "prepare_booking_cancellation"
+          ? {
+              name: "prepare_booking_cancellation",
+              args: {
+                booking_ref: "order",
+                reason: "cancel",
+                task_ref: "al-missing-restoration",
+              },
+            }
+          : {
+              name: "prepare_refund",
+              args: {
+                booking_ref: "order",
+                reason: "refund",
+                task_ref: "al-missing-restoration",
+              },
+            },
+    );
+    const generation = mode === "reject-gen2-no-snap" ? 2 : 1;
+    const res = await d.invoke(call, generation, "al-rest");
+    expect(res.outcome).toBe(mode === "ok-gen1-no-snap" ? "ok" : "rejected");
+  },
+);
+
+it.each([
+  "ok-gen1-no-snap",
+  "reject-gen1-regression",
+  "reject-gen2",
+  "reject-snapshot",
+] as const)(
+  "VA-R06 AL guards resolve_location sessionVersion across gen-1 no-snapshot vs gen-2/snapshot (%s)",
+  async (mode) => {
+    const f = await setup();
+    const d = domain(f);
+    if (mode === "reject-snapshot") {
+      f.store.snapshot = {
+        ...f.snapshot,
+        session_version: 4,
+      };
+    } else {
+      f.store.snapshot = null;
+    }
+    if (mode === "reject-gen1-regression") {
+      f.session.session_version = 1;
+    } else {
+      f.session.session_version = 6;
+    }
+    const call: VoiceAgentToolCall = {
+      name: "resolve_location",
+      args: { mode: "search", field: "pickup", description: "Start" },
+    };
+    const run = () =>
+      d.ports.executeToolCall(call, {
+        claims: { ...d.claims, scopes: f.scopes.at(-1) ?? [] } as never,
+        trustedContext: buildTrustedExecutionContext({
+          ...d.claims,
+          sessionVersion: mode === "reject-gen1-regression" ? 2 : 1,
+          inputEpoch: f.session.input_epoch,
+          providerConnectionGeneration: mode === "reject-gen2" ? 2 : 1,
+          providerCallId: "al-loc",
+        }),
+        authorizedOrderIds: d.state.authorizedOrders,
+        signal: f.access.signal,
+        verifiedCallScope: {
+          lineBindingId: "line",
+          resourceScope: {
+            brandId: "brand",
+            runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
+          },
+        },
+      });
+    if (mode === "ok-gen1-no-snap") {
+      const searchRes = await run();
+      expect(searchRes.outcome).toBe("needs_input");
+      const selRes = await d.ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "select",
+            field: "pickup",
+            location_task_ref: String(searchRes.data.location_task_ref),
+            expected_resolution_version: Number(
+              searchRes.data.resolution_version,
+            ),
+            candidate_ref: String(
+              (searchRes.data.candidates as { candidate_ref: string }[])[0]!
+                .candidate_ref,
+            ),
+          },
+        },
+        {
+          claims: { ...d.claims, scopes: f.scopes.at(-1) ?? [] } as never,
+          trustedContext: buildTrustedExecutionContext({
+            ...d.claims,
+            sessionVersion: 1,
+            inputEpoch: f.session.input_epoch,
+            providerConnectionGeneration: 1,
+            providerCallId: "al-loc-sel",
+          }),
+          authorizedOrderIds: d.state.authorizedOrders,
+          signal: f.access.signal,
+          verifiedCallScope: {
+            lineBindingId: "line",
+            resourceScope: {
+              brandId: "brand",
+              runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
+            },
+          },
+        },
+      );
+      expect(selRes.outcome).toBe("ok");
+    } else {
+      await expect(run()).rejects.toThrow("Location session changed");
+    }
+  },
+);
+
+it.each([
+  "ok-gen1-no-snap-change",
+  "ok-gen1-no-snap-callback-active",
+  "ok-gen1-no-snap-callback-wait",
+  "reject-gen1-regression",
+  "reject-gen2-no-snap",
+  "reject-gen1-with-snap",
+] as const)(
+  "VA-R06 AL guards savePreparedProposal stale sessionVersion (%s)",
+  async (mode) => {
+    const f = await setup("openai_realtime", admitted());
+    const d = domain(f);
+    f.store.snapshot = null;
+    vi.stubEnv(
+      "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+      randomBytes(32).toString("base64"),
+    );
+    vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const invokeWithSessionVersion = (
+      toolCall: VoiceAgentToolCall,
+      trustedVersion: number,
+      generation = 1,
+    ) =>
+      d.ports.executeToolCall(toolCall, {
+        claims: { ...d.claims, scopes: f.scopes.at(-1) ?? [] } as never,
+        trustedContext: buildTrustedExecutionContext({
+          ...d.claims,
+          sessionVersion: trustedVersion,
+          inputEpoch: f.session.input_epoch,
+          providerConnectionGeneration: generation,
+          providerCallId: "al-sv",
+          executionRef: `al-sv-${randomUUID()}`,
+        }),
+        authorizedOrderIds: d.state.authorizedOrders,
+        signal: f.access.signal,
+        verifiedCallScope: {
+          lineBindingId: "line",
+          resourceScope: {
+            brandId: "brand",
+            runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
+          },
+        },
+      });
+
+    if (mode === "ok-gen1-no-snap-callback-active") {
+      const contact_ref = await verifyCallbackContact((call) =>
+        d.invoke(call, 1, "verify"),
+      );
+      f.session.session_version = 3;
+      const firstCb = await invokeWithSessionVersion(
+        {
+          name: "prepare_callback",
+          args: {
+            contact_ref,
+            callback_window: "tomorrow",
+            pending_goal: "first",
+          },
+        },
+        1,
+      );
+      expect(firstCb.outcome).toBe("ok");
+      f.session.session_version = 5;
+      const secondCb = await invokeWithSessionVersion(
+        {
+          name: "prepare_callback",
+          args: {
+            contact_ref,
+            callback_window: "evening",
+            pending_goal: "second",
+          },
+        },
+        1,
+      );
+      expect(secondCb.outcome).toBe("ok");
+      return;
+    }
+
+    if (mode === "ok-gen1-no-snap-callback-wait") {
+      const contact_ref = await verifyCallbackContact((call) =>
+        d.invoke(call, 1, "verify"),
+      );
+      await f.queue.enqueue({
+        voiceSessionId: "voice",
+        callId: "call",
+        resourceScopeId: "scope",
+        reason: "wait",
+        summary: "support",
+      });
+      const active = await f.queue.findActiveForSession("voice");
+      expect(active).toBeTruthy();
+      d.state.session.conversationMode = "handoff_wait";
+      f.session.conversation_mode = "handoff_wait";
+      f.session.session_version = 4;
+      const withoutReplace = await invokeWithSessionVersion(
+        {
+          name: "prepare_callback",
+          args: {
+            contact_ref,
+            callback_window: "tomorrow",
+            pending_goal: "wait-no-replace",
+          },
+        },
+        1,
+      );
+      expect(withoutReplace.outcome).toBe("ok");
+      const withReplace = await invokeWithSessionVersion(
+        {
+          name: "prepare_callback",
+          args: {
+            contact_ref,
+            callback_window: "evening",
+            pending_goal: "wait-replace",
+            replace_handoff_ref: active!.handoffId,
+          },
+        },
+        1,
+      );
+      expect(withReplace.outcome).toBe("ok");
+      return;
+    }
+
+    if (mode === "reject-gen1-with-snap") {
+      f.store.snapshot = {
+        ...f.snapshot,
+        session_version: 4,
+        content: {
+          ...f.snapshot.content,
+          tasks: [],
+        },
+      };
+    }
+    f.session.session_version = mode === "reject-gen1-regression" ? 1 : 4;
+    const res = await invokeWithSessionVersion(
+      {
+        name: "prepare_booking_change",
+        args: { booking_ref: "order", changes: { passenger_count: 2 } },
+      },
+      mode === "reject-gen1-regression" ? 2 : 1,
+      mode === "reject-gen2-no-snap" ? 2 : 1,
+    );
+    expect(res.outcome).toBe(
+      mode === "ok-gen1-no-snap-change" ? "ok" : "rejected",
+    );
+  },
+);
+
+it.each([
+  "ok-gen1-no-snap",
+  "reject-gen2-no-snap",
+  "reject-gen1-with-snap",
+  "reject-claims-mismatch",
+] as const)(
+  "VA-R06 AL handles omitted trustedContext scope/routeProfileVersion safely (%s)",
+  async (mode) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.snapshot =
+      mode === "reject-gen1-with-snap"
+        ? {
+            ...f.snapshot,
+            session_version: f.session.session_version,
+            content: { ...f.snapshot.content, tasks: [] },
+          }
+        : null;
+    const res = await d.ports.executeToolCall(
+      {
+        name: "prepare_booking",
+        args: {
+          ...booking("al-omitted-ctx"),
+          timing: { mode: "on_demand" },
+        },
+      },
+      {
+        claims: {
+          ...d.claims,
+          resourceScopeId:
+            mode === "reject-claims-mismatch" ? "foreign-scope" : "scope",
+          scopes: f.scopes.at(-1) ?? [],
+        } as never,
+        trustedContext: {
+          voiceSessionId: "voice",
+          executionRef: "exec-al-omitted",
+          leaseEpoch: f.session.lease_epoch,
+          sourceUtteranceRefs: ["utt-1"],
+          inputEpoch: f.session.input_epoch,
+          lastProcessedInputSequence: 1,
+          sessionVersion: f.session.session_version,
+          providerConnectionGeneration: mode === "reject-gen2-no-snap" ? 2 : 1,
+        } as never,
+        authorizedOrderIds: d.state.authorizedOrders,
+        signal: f.access.signal,
+        verifiedCallScope: {
+          lineBindingId: "line",
+          resourceScope: {
+            brandId: "brand",
+            runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
+          },
+        },
+      },
+    );
+    expect(res.outcome).toBe(mode === "ok-gen1-no-snap" ? "ok" : "rejected");
+  },
+);
+
+it.each([1, 2] as const)(
+  "VA-R06 AL gen-%i in-place booking correction without snapshot (VA-L01 shape)",
+  async (generation) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.snapshot = null;
+    const taskRef = "corrected-time";
+    const pickup = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "search",
+          field: "pickup",
+          description: "Start",
+          task_ref: taskRef,
+        },
+      },
+      1,
+      "al-l01-p-search",
+    );
+    const pickupSel = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "select",
+          field: "pickup",
+          location_task_ref: String(pickup.data.location_task_ref),
+          expected_resolution_version: Number(pickup.data.resolution_version),
+          candidate_ref: String(
+            (pickup.data.candidates as { candidate_ref: string }[])[0]!
+              .candidate_ref,
+          ),
+        },
+      },
+      1,
+      "al-l01-p-sel",
+    );
+    const dropoff = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "search",
+          field: "dropoff",
+          description: "End",
+          task_ref: taskRef,
+        },
+      },
+      1,
+      "al-l01-d-search",
+    );
+    const dropoffSel = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "select",
+          field: "dropoff",
+          location_task_ref: String(dropoff.data.location_task_ref),
+          expected_resolution_version: Number(dropoff.data.resolution_version),
+          candidate_ref: String(
+            (dropoff.data.candidates as { candidate_ref: string }[])[0]!
+              .candidate_ref,
+          ),
+        },
+      },
+      1,
+      "al-l01-d-sel",
+    );
+    const first = await d.invoke(
+      {
+        name: "prepare_booking",
+        args: {
+          task_ref: taskRef,
+          pickup_location_ref: String(pickupSel.data.location_ref),
+          dropoff_location_ref: String(dropoffSel.data.location_ref),
+          timing: {
+            mode: "scheduled",
+            pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
+            time_zone: "Asia/Taipei",
+          },
+          passenger_count: 1,
+        },
+      },
+      1,
+      "al-l01-first",
+    );
+    expect(first.outcome).toBe("ok");
+    const firstProp = d.proposals.get(String(first.data.proposal_ref))!;
+    firstProp.status = "invalidated";
+
+    const second = await d.invoke(
+      {
+        name: "prepare_booking",
+        args: {
+          task_ref: taskRef,
+          pickup_location_ref: String(pickupSel.data.location_ref),
+          dropoff_location_ref: String(dropoffSel.data.location_ref),
+          timing: {
+            mode: "scheduled",
+            pickup_at: new Date(Date.now() + 7_200_000).toISOString(),
+            time_zone: "Asia/Taipei",
+          },
+          passenger_count: 1,
+        },
+      },
+      generation,
+      "al-l01-second",
+    );
+    expect(second.outcome).toBe(generation === 1 ? "ok" : "rejected");
+    if (generation === 1) {
+      expect(second.data.operation_ref).toBe(first.data.operation_ref);
+      expect(
+        d.proposals.get(String(second.data.proposal_ref))?.proposalVersion,
+      ).toBe(2);
+    }
+  },
+);
+
+it.each([
+  "ok-gen1-fresh",
+  "reject-gen1-reused-stops",
+  "reject-gen2-fresh",
+] as const)(
+  "VA-R06 AL gen-1 multi-booking with fresh stops and identical on-demand route without snapshot (%s)",
+  async (mode) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.snapshot = null;
+    const resolvePair = async (taskRef: string, tag: string) => {
+      const pSearch = await d.invoke(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "search",
+            field: "pickup",
+            description: "Start",
+            task_ref: taskRef,
+          },
+        },
+        1,
+        `${tag}-ps`,
+      );
+      const pSel = await d.invoke(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "select",
+            field: "pickup",
+            location_task_ref: String(pSearch.data.location_task_ref),
+            expected_resolution_version: Number(
+              pSearch.data.resolution_version,
+            ),
+            candidate_ref: String(
+              (pSearch.data.candidates as { candidate_ref: string }[])[0]!
+                .candidate_ref,
+            ),
+          },
+        },
+        1,
+        `${tag}-pl`,
+      );
+      const dSearch = await d.invoke(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "search",
+            field: "dropoff",
+            description: "End",
+            task_ref: taskRef,
+          },
+        },
+        1,
+        `${tag}-ds`,
+      );
+      const dSel = await d.invoke(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "select",
+            field: "dropoff",
+            location_task_ref: String(dSearch.data.location_task_ref),
+            expected_resolution_version: Number(
+              dSearch.data.resolution_version,
+            ),
+            candidate_ref: String(
+              (dSearch.data.candidates as { candidate_ref: string }[])[0]!
+                .candidate_ref,
+            ),
+          },
+        },
+        1,
+        `${tag}-dl`,
+      );
+      return {
+        pickupRef: String(pSel.data.location_ref),
+        dropoffRef: String(dSel.data.location_ref),
+      };
+    };
+
+    const stops1 = await resolvePair("original", "s1");
+    const first = await d.invoke(
+      {
+        name: "prepare_booking",
+        args: {
+          task_ref: "original",
+          pickup_location_ref: stops1.pickupRef,
+          dropoff_location_ref: stops1.dropoffRef,
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+      1,
+      "orig-prep",
+    );
+    expect(first.outcome).toBe("ok");
+    await confirmProposal(f, d, String(first.data.proposal_ref));
+
+    const stops2 = await resolvePair("replacement", "s2");
+    const useStops = mode === "reject-gen1-reused-stops" ? stops1 : stops2;
+    const second = await d.invoke(
+      {
+        name: "prepare_booking",
+        args: {
+          task_ref: "replacement",
+          pickup_location_ref: useStops.pickupRef,
+          dropoff_location_ref: useStops.dropoffRef,
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+      mode === "reject-gen2-fresh" ? 2 : 1,
+      "repl-prep",
+    );
+    expect(second.outcome).toBe(mode === "ok-gen1-fresh" ? "ok" : "rejected");
+    if (mode === "ok-gen1-fresh") {
+      expect(second.data.operation_ref).not.toBe(first.data.operation_ref);
+      expect(d.rows.size).toBe(2);
+    }
+  },
+);
+
+it.each([
+  "ok-gen1-orphan-booking",
+  "ok-gen1-orphan-change",
+  "reject-gen1-explicit-mismatch",
+  "reject-gen1-non-orphan",
+  "reject-gen1-with-snap",
+  "reject-gen2",
+] as const)(
+  "VA-R06 AL handles orphan seeded location_task without args.task_ref (%s)",
+  async (mode) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.snapshot =
+      mode === "reject-gen1-with-snap"
+        ? {
+            ...f.snapshot,
+            session_version: f.session.session_version,
+            content: { ...f.snapshot.content, tasks: [] },
+          }
+        : null;
+    const seedTask = "seed_task_ref";
+    const seedDropoffTask =
+      mode === "reject-gen1-non-orphan" ? seedTask : seedTask;
+    const pSearch = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "search",
+          field: "pickup",
+          description: "Start",
+          task_ref: seedTask,
+        },
+      },
+      1,
+      "seed-ps",
+    );
+    const pSel = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "select",
+          field: "pickup",
+          location_task_ref: String(pSearch.data.location_task_ref),
+          expected_resolution_version: Number(pSearch.data.resolution_version),
+          candidate_ref: String(
+            (pSearch.data.candidates as { candidate_ref: string }[])[0]!
+              .candidate_ref,
+          ),
+        },
+      },
+      1,
+      "seed-pl",
+    );
+    const dSearch = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "search",
+          field: "dropoff",
+          description: "End",
+          task_ref: seedDropoffTask,
+        },
+      },
+      1,
+      "seed-ds",
+    );
+    const dSel = await d.invoke(
+      {
+        name: "resolve_location",
+        args: {
+          mode: "select",
+          field: "dropoff",
+          location_task_ref: String(dSearch.data.location_task_ref),
+          expected_resolution_version: Number(dSearch.data.resolution_version),
+          candidate_ref: String(
+            (dSearch.data.candidates as { candidate_ref: string }[])[0]!
+              .candidate_ref,
+          ),
+        },
+      },
+      1,
+      "seed-dl",
+    );
+
+    if (mode === "reject-gen1-non-orphan") {
+      const ownerPrep = await d.invoke(
+        {
+          name: "prepare_booking",
+          args: {
+            task_ref: seedTask,
+            pickup_location_ref: String(pSel.data.location_ref),
+            dropoff_location_ref: String(dSel.data.location_ref),
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        1,
+        "owner-prep",
+      );
+      expect(ownerPrep.outcome).toBe("ok");
+    }
+
+    const generation = mode === "reject-gen2" ? 2 : 1;
+    const call: VoiceAgentToolCall =
+      mode === "ok-gen1-orphan-change"
+        ? {
+            name: "prepare_booking_change",
+            args: {
+              booking_ref: "order",
+              changes: {
+                pickup_location_ref: String(pSel.data.location_ref),
+              },
+            },
+          }
+        : {
+            name: "prepare_booking",
+            args: {
+              ...(mode === "reject-gen1-explicit-mismatch"
+                ? { task_ref: "different_task_ref" }
+                : {}),
+              pickup_location_ref: String(pSel.data.location_ref),
+              dropoff_location_ref: String(dSel.data.location_ref),
+              timing: { mode: "on_demand" },
+              passenger_count: 1,
+            },
+          };
+
+    const res = await d.invoke(call, generation, "orphan-attempt");
+    const expectedOk =
+      mode === "ok-gen1-orphan-booking" || mode === "ok-gen1-orphan-change";
+    expect(res.outcome).toBe(expectedOk ? "ok" : "rejected");
   },
 );

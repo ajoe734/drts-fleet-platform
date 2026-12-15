@@ -851,12 +851,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           const sid = row.voiceSessionId;
           if (tx) {
             const live = await repo.findSessionById(sid, tx, true);
+            const versionMismatch =
+              !!live &&
+              live.sessionVersion !== context.trustedContext.sessionVersion &&
+              (context.trustedContext.providerConnectionGeneration > 1 ||
+                live.sessionVersion < context.trustedContext.sessionVersion ||
+                (await this.hasDialogueSnapshot(sid)));
             if (
               !live ||
               live.controlOwner !== "ai" ||
               live.dialogState === "closed" ||
               live.voiceSessionId !== context.claims.voiceSessionId ||
-              live.sessionVersion !== context.trustedContext.sessionVersion ||
+              versionMismatch ||
               live.inputEpoch !== context.trustedContext.inputEpoch ||
               live.leaseEpoch !== context.claims.leaseEpoch ||
               live.resourceScopeId !== context.claims.resourceScopeId ||
@@ -1677,13 +1683,44 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
+  private async hasDialogueSnapshot(sid: string): Promise<boolean> {
+    try {
+      const restore = this.booking?.sessions?.getDialogueSnapshotRestoration;
+      if (typeof restore === "function") {
+        const { snapshot } = await restore.call(this.booking!.sessions, sid);
+        return snapshot !== null;
+      }
+      const findLatest =
+        this.booking?.sessionRepository?.findLatestDialogueSnapshot;
+      if (typeof findLatest === "function") {
+        return (
+          (await findLatest.call(this.booking!.sessionRepository, sid)) !== null
+        );
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   private async readSessionTasks(
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ) {
     const { claims, trustedContext: trusted } = context;
     const sid = claims.voiceSessionId;
-    const { session, snapshot } =
-      await this.booking!.sessions.getDialogueSnapshotRestoration(sid);
+    const restore = this.booking?.sessions?.getDialogueSnapshotRestoration;
+    if (typeof restore !== "function") {
+      if (trusted.providerConnectionGeneration > 1) return;
+      const latest =
+        await this.booking?.sessionRepository?.findLatestDialogueSnapshot?.(
+          sid,
+        );
+      return latest ? undefined : null;
+    }
+    const { session, snapshot } = await restore.call(
+      this.booking!.sessions,
+      sid,
+    );
     const tasks = snapshot?.content.tasks;
     if (snapshot === null) return null;
     if (
@@ -1922,10 +1959,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const restored = needsSnapshot
       ? await this.readSessionTasks(context)
       : undefined;
-    if (needsSnapshot && !restored && !(initialWrite && restored === null))
-      return conflict();
+    const directGen1NoSnapshot =
+      generation <= 1 &&
+      (needsSnapshot
+        ? restored === null
+        : !(await this.hasDialogueSnapshot(sid)));
+    if (needsSnapshot && !restored && !directGen1NoSnapshot) return conflict();
     const session = restored?.session ?? (await repo.findSessionById(sid));
-    if (!session || session.sessionVersion !== trusted.sessionVersion)
+    if (
+      !session ||
+      (directGen1NoSnapshot
+        ? session.sessionVersion < trusted.sessionVersion
+        : session.sessionVersion !== trusted.sessionVersion)
+    )
       return conflict();
     const tasks = restored?.tasks ?? [];
     const task = tasks.find((t) => t.taskRef === taskRef);
@@ -1973,8 +2019,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         live.routeProfileVersion !== claims.routeProfileVersion ||
         live.leaseEpoch !== claims.leaseEpoch ||
         live.leaseEpoch !== trusted.leaseEpoch ||
-        live.resourceScopeId !== trusted.resourceScopeId ||
-        live.routeProfileVersion !== trusted.routeProfileVersion ||
+        ((!directGen1NoSnapshot || trusted.resourceScopeId !== undefined) &&
+          live.resourceScopeId !== trusted.resourceScopeId) ||
+        ((!directGen1NoSnapshot || trusted.routeProfileVersion !== undefined) &&
+          live.routeProfileVersion !== trusted.routeProfileVersion) ||
         (restored &&
           !(Date.parse(restored.snapshot.retentionExpiresAt) > Date.now()))
       )
@@ -1997,7 +2045,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         matches.length > 0 &&
         mode === "handoff_wait" &&
         tool === "prepare_callback";
-      if (!restored && !initialWrite && !waitingEdit && !firstGenerationReplay)
+      if (
+        !restored &&
+        !initialWrite &&
+        !waitingEdit &&
+        !firstGenerationReplay &&
+        !directGen1NoSnapshot
+      )
         return conflict();
       const owners = stops ? await this.selectedStopOwners(tx, sid, stops) : [];
       if (
@@ -2017,8 +2071,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       )
         return conflict();
       const sameTask = owners.every((row) => row.taskRef === taskRef);
+      const orphanSeededStops =
+        directGen1NoSnapshot &&
+        !stops?.task_ref &&
+        owners.length > 0 &&
+        owners.every((row) => !intents.some((i) => i.taskRef === row.taskRef));
       if (
         !sameTask &&
+        !orphanSeededStops &&
         (tool !== "prepare_booking" ||
           (task
             ? !task.operationRef || !task.activeProposalRef
@@ -2044,8 +2104,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // for a snapshot written before task ownership was enforced.
         const separate = (prior: VoiceProposalRecord) =>
           (sameTask &&
-            task &&
-            !task.operationRef &&
+            (task
+              ? !task.operationRef
+              : directGen1NoSnapshot && matches.length === 0) &&
             prior.locationEvidenceRefs.length === 2 &&
             prior.locationEvidenceRefs.every(
               (ref, i) => ref !== details.locationEvidenceRefs[i],
@@ -2238,10 +2299,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         }
         // Only a proven different journey can reuse a stop from a
         // prior booking. Unrelated receipts cannot split collecting work.
-        if (!sameTask && !owners.some((row) => compared.has(row.taskRef)))
+        if (
+          !sameTask &&
+          !orphanSeededStops &&
+          !owners.some((row) => compared.has(row.taskRef))
+        )
           return conflict();
       }
-      if (!task?.operationRef && !waitingEdit && !firstGenerationReplay) {
+      const directGen1Edit = directGen1NoSnapshot && matches.length > 0;
+      if (
+        !task?.operationRef &&
+        !waitingEdit &&
+        !firstGenerationReplay &&
+        !directGen1Edit
+      ) {
         // A provider event that already belongs to another task must not
         // leave an orphan intent on a proposal_ref conflict.
         if (matches.length || (await repo.findProposalByRef(proposalRef, tx)))
@@ -2412,6 +2483,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           )
             return conflict();
           if (latest.proposal_ref === proposalRef) previousRef = proposalRef;
+          else if (directGen1Edit && !previousRef)
+            previousRef = latest.proposal_ref;
           if (previousRef !== latest.proposal_ref) {
             // Waiting edits do not advance the active snapshot. A withdrawn
             // wait may leave the original task pointing at its retired base.
