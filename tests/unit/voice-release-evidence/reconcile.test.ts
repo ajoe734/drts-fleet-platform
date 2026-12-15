@@ -263,3 +263,305 @@ describe("D1 synthetic reconciliation for VCS-RELEASE-001", () => {
     expect(check(input)[1]).toContain("evt_a08_audit.receipts.missing." + lost);
   });
 });
+
+describe("record and controlled provenance", () => {
+  it("keeps failures, blockers and untouched ledger entries distinct", () => {
+    const { pins, store } = capture();
+    const initial = ledger.records.filter(
+      (r) => r.full_acceptance_owner === "VCS-RELEASE-001",
+    );
+    expect(
+      reconcileReleaseEvidence(ledger.records, pins, store).map(
+        (r) => r.source_status,
+      ),
+    ).toEqual(["not_run", "not_run"]);
+    const result = reconcileReleaseEvidence(
+      [
+        { ...initial[0], status: "failed" },
+        {
+          ...initial[1],
+          status: "blocked",
+          blocker: {
+            reason: "missing line",
+            unblock_condition: "allocate seat",
+            missing_environment: ["PBX"],
+          },
+        },
+      ],
+      pins,
+      store,
+    );
+    expect(result.map((r) => [r.source_status, r.issues])).toEqual([
+      ["failed", ["status.failed"]],
+      ["blocked", ["status.blocked"]],
+    ]);
+  });
+  it("keeps both cases visible for missing or conflicting records", () => {
+    const { records, pins, store } = capture();
+    const result = reconcileReleaseEvidence(
+      [records[1], records[1]],
+      pins,
+      store,
+    );
+    expect(result.map((r) => r.issues)).toEqual([
+      ["missing_record"],
+      ["duplicate_record"],
+    ]);
+  });
+  it("enforces the original schema including conditional and nested fields", () => {
+    const { records, pins, store } = capture();
+    const result = reconcileReleaseEvidence(
+      [
+        { ...records[0], executed_at: "2026-02-30T00:00:00Z", extra: true },
+        {
+          ...records[1],
+          reviewer: { ...records[1]!.reviewer, verdict: "rejected" },
+        },
+      ],
+      pins,
+      store,
+    );
+    expect(result[0]!.issues).toContain("record/executed_at/format");
+    expect(result[0]!.issues).toContain("record/additionalProperties");
+    expect(result[1]!.issues).toContain("record/reviewer/verdict/const");
+  });
+  it.each([
+    ["full_acceptance_owner", "VCS-DBQA-001"],
+    ["requirement_ids", ["VC-01"]],
+    ["required_evidence_levels", ["D1_contract_unit"]],
+    ["evidence_class", "contract_unit"],
+    ["evidence_levels", ["D1_contract_unit"]],
+    ["candidate_sha", "c".repeat(40)],
+  ] as const)(
+    "checks schema-valid %s against the release case and pins",
+    (key, value) => {
+      const input = capture();
+      Object.assign(input.records[0]!, { [key]: value });
+      expect(recordErrors(input.records[0])).toEqual([]);
+      const [a07, a08] = check(input);
+      expect(a07).toHaveLength(1);
+      expect(a08).toEqual([]);
+    },
+  );
+  it.each([
+    "candidate_sha",
+    "deployed_sha",
+    "deployed_product_sha256",
+    "config_version",
+    "data_version",
+    "run_id",
+    "scope",
+  ] as const)("rejects a rehashed audit spliced from another %s", (key) => {
+    const input = capture(observations(), (ref, actual) => {
+      if (ref !== "evt_a08_audit") return;
+      if (key === "scope") actual.scope.provider_profile_version = "different";
+      else
+        actual[key] = key.endsWith("sha")
+          ? "c".repeat(40)
+          : key.endsWith("sha256")
+            ? hash("other product")
+            : "4567";
+    });
+    expect(check(input)).toEqual([[], ["evt_a08_audit.source." + key]]);
+  });
+  it("requires byte equality in the pinned deployment workflow even for a plausible SHA", () => {
+    const input = capture(observations(), (ref, actual) => {
+      if (ref === "workflow")
+        actual.deployed_product_sha256 = hash("other product");
+    });
+    for (const issues of check(input))
+      expect(issues).toContain("workflow.source.deployed_product_sha256");
+  });
+  it("rejects an unpinned workflow and incomplete scope", () => {
+    const input = capture();
+    input.pins.workflow_sha256 = hash("unrelated");
+    input.records[0]!.scope.provider_profile_version = " ";
+    const [a07, a08] = check(input);
+    expect(a07).toContain("scope.provider_profile_version");
+    expect(a08).toContain("hosted_workflow_run");
+  });
+  it.each(["missing", "changed", "uri", "tier", "redaction"] as const)(
+    "rejects %s evidence even with a valid record",
+    (fault) => {
+      const input = capture();
+      const item = input.records[0]!.artifacts[0]!;
+      switch (fault) {
+        case "missing":
+          input.store.delete(item.immutable_ref);
+          break;
+        case "changed":
+          input.store.set(item.immutable_ref, Buffer.from("{}"));
+          break;
+        case "uri":
+          item.immutable_ref = "https://example.invalid/latest";
+          break;
+        case "tier":
+          item.storage_tier = "repo_redacted_summary";
+          break;
+        case "redaction":
+          item.pii_redacted = false;
+      }
+      expect(recordErrors(input.records[0])).toEqual([]);
+      expect(check(input)[0]).toContain("evt_a07_drain.artifact");
+    },
+  );
+});
+
+type Sample = ReturnType<typeof observations>;
+function rejects(
+  index: number,
+  examples: [string, (sample: Sample) => void][],
+) {
+  it.each(examples)("detects %s", (issue, mutate) => {
+    const sample = observations();
+    mutate(sample);
+    const result = check(capture(sample));
+    expect(result[index]).toContainEqual(expect.stringContaining(issue));
+    expect(result[1 - index]).toEqual([]);
+  });
+}
+
+describe("evt_a07_drain → evt_a07_deploy", () => {
+  rejects(0, [
+    [
+      "stopped_at",
+      (s) => Reflect.deleteProperty(s.evt_a07_drain, "stopped_at"),
+    ],
+    [
+      "admitted_during_pause",
+      (s) =>
+        Object.assign(s.evt_a07_drain, {
+          admitted_during_pause: [hash("intruder")],
+        }),
+    ],
+    ["active.invalid_list", (s) => (s.evt_a07_drain.active = [])],
+    ["sessions.missing", (s) => s.evt_a07_drain.sessions.pop()],
+    ["sessions.at", (s) => (s.evt_a07_drain.sessions[0]!.at = at(0))],
+    ["outcome", (s) => (s.evt_a07_drain.sessions[1]!.outcome = "queued")],
+    ["accepted.invalid_list", (s) => (s.evt_a07_drain.accepted = [])],
+    ["unreconciled", (s) => s.evt_a07_drain.receipts.pop()],
+    [
+      "unreconciled",
+      (s) => (s.evt_a07_drain.receipts[0]!.receipt.taskRef = hash("another")),
+    ],
+    [
+      "unreconciled",
+      (s) => (s.evt_a07_drain.receipts[0]!.receipt.updatedAt = at(6)),
+    ],
+    [
+      "receipt.state",
+      (s) => (s.evt_a07_drain.receipts[0]!.receipt.state = "pending"),
+    ],
+    ["reconciled_at", (s) => (s.evt_a07_drain.reconciled_at = at(2))],
+    ["components.api", (s) => (s.evt_a07_deploy.components.api.at = at(4))],
+    [
+      "components.ui",
+      (s) => Reflect.deleteProperty(s.evt_a07_deploy.components, "ui"),
+    ],
+    [
+      "components.worker",
+      (s) =>
+        (s.evt_a07_deploy.components.worker.sha = deployment.candidate_sha),
+    ],
+    [
+      "components.contracts",
+      (s) => (s.evt_a07_deploy.components.contracts.schema = "old"),
+    ],
+    ["routes", (s) => s.evt_a07_deploy.routes.push("legacy")],
+    [
+      "active_session_versions",
+      (s) => s.evt_a07_deploy.active_session_versions.push("f".repeat(40)),
+    ],
+    ["resumed_at", (s) => (s.evt_a07_deploy.audited_at = at(8))],
+    [
+      "first_call",
+      (s) =>
+        (s.evt_a07_deploy.first_call.session_id = s.evt_a07_drain.active[0]!),
+    ],
+    ["first_call", (s) => (s.evt_a07_deploy.first_call.connected = false)],
+  ]);
+});
+
+describe("evt_a08_drill → evt_a08_audit", () => {
+  it("accepts a verified complete recovery with reordered rows", () => {
+    const sample = observations();
+    sample.evt_a08_drill.strategy = restore();
+    sample.evt_a08_audit.admissions_stopped = false;
+    sample.evt_a08_audit.orders.reverse();
+    sample.evt_a08_audit.receipts.reverse();
+    expect(check(capture(sample))).toEqual([[], []]);
+  });
+  rejects(1, [
+    ["strategy", (s) => Reflect.deleteProperty(s.evt_a08_drill, "strategy")],
+    ["drill.stop", (s) => (s.evt_a08_audit.admissions_stopped = false)],
+    ["audit.at", (s) => (s.evt_a08_audit.at = at(9))],
+    [
+      "readable_data_version",
+      (s) =>
+        (s.evt_a08_drill.strategy = {
+          ...restore(),
+          readable_data_version: "old",
+        }),
+    ],
+    [
+      "components.api",
+      (s) => {
+        const plan = restore();
+        plan.components.api.sha = deployment.deployed_sha;
+        s.evt_a08_drill.strategy = plan;
+      },
+    ],
+    [
+      "components.worker",
+      (s) => (s.evt_a08_drill.strategy = { ...restore(), verified_at: at(13) }),
+    ],
+    ["orders.invalid_list", (s) => (s.evt_a08_drill.orders = [])],
+    [
+      "multiple_orders_per_call",
+      (s) => (s.evt_a08_drill.orders[1]!.session_id = hash("other")),
+    ],
+    ["orders.missing", (s) => s.evt_a08_audit.orders.pop()],
+    [
+      "orders.changed",
+      (s) => (s.evt_a08_audit.orders[1]!.session_id = hash("other")),
+    ],
+    ["receipts.invalid_list", (s) => (s.evt_a08_drill.receipts = [])],
+    ["missing_receipt", (s) => s.evt_a08_drill.receipts.pop()],
+    ["receipts.missing", (s) => (s.evt_a08_audit.receipts = [])],
+    [
+      "receipts.duplicate",
+      (s) => (s.evt_a08_audit.receipts[1] = s.evt_a08_audit.receipts[0]!),
+    ],
+    [
+      "receipts.changed",
+      (s) => (s.evt_a08_audit.receipts[1]!.content_sha256 = hash("rewritten")),
+    ],
+    [
+      "receipts.changed",
+      (s) => (s.evt_a08_audit.receipts[1]!.operation_ref = hash("other")),
+    ],
+    ["unique_call_index", (s) => (s.evt_a08_audit.unique_call_index = true)],
+    [
+      "destructive_migration",
+      (s) => (s.evt_a08_audit.destructive_migration = true),
+    ],
+    ["legacy_classifier", (s) => (s.evt_a08_audit.legacy_classifier = true)],
+    ["routes", (s) => (s.evt_a08_audit.routes = ["legacy"])],
+    ["engine", (s) => (s.evt_a08_audit.sessions[0]!.engine = "old")],
+    [
+      "sessions.missing",
+      (s) => (s.evt_a08_audit.sessions[0]!.session_id = hash("other")),
+    ],
+    [
+      "open_media",
+      (s) => Object.assign(s.evt_a08_audit, { open_media: [hash("leak")] }),
+    ],
+    [
+      "pending_transactions",
+      (s) =>
+        Object.assign(s.evt_a08_audit, {
+          pending_transactions: [hash("pending")],
+        }),
+    ],
+  ]);
+});
