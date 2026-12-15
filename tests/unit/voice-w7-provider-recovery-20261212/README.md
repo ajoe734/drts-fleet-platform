@@ -119,7 +119,7 @@ timeout 280s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 \
 
 `StasisCallController.handleStasisEnd` 移除 carrier 後，`endCall` 等 ARI 清理才發出 `call.ended`。`PbxGateway` 要求 socket 關閉後即轉送此事件，對端回報 `media.closed` 可能更晚。`NativeVoiceCallBridgeSource` 接收兩個終止事件與 `call.rejected`。`attachNativeVoiceCallBridge.endSession` 只按非空 sessionId 清除 pending、音訊、綁定與 route，先解除登記再呼叫 `NativeVoiceCallRoute.close`，由既有 `NativeProviderRecovery.cancel` 清理計時器與未完成請求。沒有 sessionId 的拒絕訊號不會用 channelId 猜測通話。
 
-正式 gateway 只接受控制器對同一通話驗過的單次 MEDIA_START、media.ready 與 ARI 掛接。先關 socket 時保留阻擋，等控制器移除 carrier 即可釋放該 ID。僅提供事件、沒有即時索引的來源保留終止 ID 至 bridge 關閉。關閉 bridge 時只移除自己的事件監聽。告知與授權查詢晚到時須仍是同一個 pending，恢復沿用原 route、原世代與原重試預算。
+正式 gateway 只接受控制器對同一通話驗過的單次 MEDIA_START、media.ready 與 ARI 掛接。先關 socket 時保留阻擋，等控制器移除 carrier 即可釋放該 ID。僅提供事件、沒有即時索引的來源保留終止 ID 至 bridge 關閉。關閉 bridge 時只移除自己的事件監聽。告知與授權查詢晚到時須仍是同一個 pending，有效通話恢復時沿用同一 route 與原重試預算，替代連線升至新世代，拒絕舊世代回呼。
 
 ### 本輪可重跑命令
 
