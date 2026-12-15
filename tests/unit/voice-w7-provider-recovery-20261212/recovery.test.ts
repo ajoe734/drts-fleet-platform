@@ -1853,7 +1853,11 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     undefined,
     {
       otp: callbackOtpProvider(),
-      complaints: { createComplaintCase: submitReview },
+      complaints: {
+        createComplaintCase: submitReview,
+        addComplaintCaseNote: vi.fn((caseNo: string) => ({ caseNo })),
+        getComplaintCaseForOps: async () => null,
+      },
       ownedMobility: {
         createVoiceOrder: async (order: object) => order,
         getOrderForRead: async (orderId: string) => ({
@@ -6963,5 +6967,143 @@ it.each([
     expect((await f.queue.getHandoffItem(handoffRef))?.status).toBe(
       "cancelled",
     );
+  },
+);
+
+it.each(
+  ["snapshot", "direct", "route"].flatMap((source) =>
+    [
+      "retry",
+      "description",
+      "append",
+      "create",
+      "unauthorized",
+      "foreign case",
+      "append retry",
+      "after append",
+      "no booking",
+      "no booking retry",
+      "missing proposal",
+      "ambiguous",
+      "wrong action",
+      "foreign proposal",
+      "wrong target",
+      "revoked",
+    ].map((scenario) => ({ source, scenario })),
+  ),
+)(
+  "VA-R06 AC distinguishes case work from a completed receipt ($source, $scenario)",
+  async ({ source, scenario }) => {
+    const f = await setup();
+    const d = domain(f);
+    d.submitReview.mockReturnValue({ caseNo: "case" });
+    const appending = ["append retry", "after append"].includes(scenario);
+    const initial = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: "prepare_customer_case",
+      args: {
+        ...customerCase,
+        task_ref: undefined,
+        description: "private details from original case",
+        mode: appending ? "append" : "create",
+        ...(appending ? { case_ref: "case" } : {}),
+        ...(scenario.startsWith("no booking")
+          ? { booking_ref: undefined }
+          : {}),
+      },
+    });
+    const first = f.wires[0]!;
+    first.ready();
+    await tick();
+    if (source === "route") {
+      f.store.execute = d.throughGateway;
+      first.start("r");
+      first.propose("r", "one", initial.name, initial.args);
+      await tick();
+      expect(first.outputs()).toEqual([["one", "ok"]]);
+    } else expect((await d.invoke(initial, 1, "first")).outcome).toBe("ok");
+    const prior = [...d.proposals.values()][0]!;
+    const receipt = await confirmProposal(f, d, prior.proposalRef);
+    expect(receipt.data.case_ref).toBe("case");
+    if (source !== "route") {
+      const state = new VoiceDialogueState();
+      state.focusTask(prior.taskRef, "customer_case");
+      state.recordOperationReceipt(
+        prior.taskRef,
+        prior.operationRef,
+        String(receipt.data.case_ref),
+        "succeeded",
+      );
+      f.store.snapshot = { ...f.snapshot, content: state.toSnapshotContent() };
+    }
+    f.store.execute = d.throughGateway;
+    const wire = await replaceWire(f);
+    const projected = restoredProjection(wire).tasks[0]!;
+    expect(projected).toMatchObject({
+      task_ref: prior.taskRef,
+      status: "succeeded",
+      operation_ref: prior.operationRef,
+      resource_ref: "case",
+    });
+    expect(JSON.stringify(projected)).not.toMatch(
+      /private details|booking_ref|order|description|payload/,
+    );
+    if (scenario === "missing proposal") d.proposals.delete(prior.proposalRef);
+    if (scenario === "ambiguous")
+      d.proposals.set("another", { ...prior, proposalRef: "another" });
+    if (scenario === "wrong action")
+      d.rows.get(prior.operationRef)!.action = "append_customer_case";
+    if (scenario === "foreign proposal") prior.voiceSessionId = "elsewhere";
+    if (scenario === "wrong target") prior.payload.bookingRef = "wrong";
+    if (scenario === "revoked") d.state.authorizedOrders = ["other"];
+    const append = ["append", "append retry", "foreign case"].includes(
+      scenario,
+    );
+    const target = voiceToolExecutionRequestSchema.shape.toolCall.parse({
+      name: initial.name,
+      args: {
+        ...customerCase,
+        task_ref: undefined,
+        mode: append ? "append" : "create",
+        description:
+          scenario === "retry"
+            ? "private details from original case"
+            : "additional information",
+        booking_ref:
+          scenario === "unauthorized"
+            ? "unrelated"
+            : scenario === "no booking retry"
+              ? undefined
+              : ["retry", "description", "after append"].includes(scenario) ||
+                  append
+                ? "order"
+                : "other",
+        ...(append
+          ? { case_ref: scenario === "foreign case" ? "foreign" : "case" }
+          : {}),
+      },
+    });
+    const count = d.proposals.size;
+    const allowed = ["append", "create", "after append", "no booking"].includes(
+      scenario,
+    );
+    if (source === "direct") {
+      expect((await d.invoke(target, 2, "next")).outcome).toBe(
+        allowed ? "ok" : "rejected",
+      );
+    } else {
+      wire.propose("resumed", "next", target.name, target.args);
+      await tick();
+      expect(wire.outputs()).toEqual([["next", allowed ? "ok" : "rejected"]]);
+      if (allowed)
+        expect(f.store.writes.at(-1)!.content.tasks![0]).toMatchObject({
+          operationRef: prior.operationRef,
+          status: "succeeded",
+          resourceRefs: ["case"],
+        });
+    }
+    expect(d.rows.size).toBe(1 + Number(allowed));
+    expect(d.proposals.size).toBe(count + Number(allowed));
+    expect(d.submitReview).toHaveBeenCalledTimes(appending ? 0 : 1);
+    expect(d.rows.get(prior.operationRef)?.status).toBe("committed");
   },
 );
