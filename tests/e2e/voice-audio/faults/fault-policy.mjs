@@ -50,6 +50,11 @@ export const FAULT_KINDS = Object.freeze(Object.keys(rules));
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
+const handoffPin = (value) =>
+  value === null ||
+  (id(value?.handoffId) &&
+    positive(value.lease) &&
+    positive(value.mediaAckVersion));
 const inScope = (event, plan, generation = plan.generation) =>
   nat(generation) &&
   event?.callIdHash === plan.callIdHash &&
@@ -90,12 +95,7 @@ export function scheduleFaults(plan, events, nowMs) {
     !Array.isArray(faults) ||
     !faults.length ||
     new Set(faults).size !== faults.length ||
-    (handoff !== null &&
-      !(
-        id(handoff?.handoffId) &&
-        positive(handoff.lease) &&
-        positive(handoff.mediaAckVersion)
-      ))
+    !handoffPin(handoff)
   )
     throw new TypeError("invalid_fault_plan");
 
@@ -239,6 +239,7 @@ function sameReceipt(trigger, before, recovery) {
     positive(command.resultVersion) &&
     command.resultVersion === before.receiptVersion &&
     before.operationRef === trigger.operationRef &&
+    nat(before.draftVersion) &&
     id(before.dispatchWorkId) &&
     id(before.qualificationSha256) &&
     id(before.requirementsSha256) &&
@@ -255,6 +256,7 @@ function sameReceipt(trigger, before, recovery) {
       "operationRef",
       "confirmationId",
       "proposalVersion",
+      "draftVersion",
       "receiptId",
       "receiptVersion",
       "orderId",
@@ -262,6 +264,22 @@ function sameReceipt(trigger, before, recovery) {
       "qualificationSha256",
       "requirementsSha256",
     ].every((key) => before[key] === after[key])
+  );
+}
+
+// An equality assertion cannot detect fields omitted from both input copies.
+function hasClosure(booking) {
+  const close = booking?.hangup;
+  return (
+    booking?.callState === "closed" &&
+    positive(close?.sessionVersion) &&
+    ["finalizing", "finalized"].includes(close.recordingState) &&
+    id(close.eventId) &&
+    id(close.workId) &&
+    id(close.dedupeKey) &&
+    id(close.workPayloadSha256) &&
+    (close.closureSha256 === null || id(close.closureSha256)) &&
+    (close.completion === null || id(close.completion?.attemptId))
   );
 }
 
@@ -284,9 +302,8 @@ function verifiedReplay(trigger, observed, readback) {
     replay.atMs > recovery.atMs ||
     replay.operationRef !== trigger.operationRef ||
     replay.outcome !== "voice_session_not_owner" ||
-    !id(closed.booking?.hangup?.eventId) ||
-    !id(closed.booking.hangup.workId) ||
-    !id(closed.booking.hangup.workPayloadSha256) ||
+    !hasClosure(closed.booking) ||
+    !hasClosure(recovery.booking) ||
     typeof readback?.assertHangupReplay !== "function"
   )
     return false;
@@ -319,6 +336,7 @@ function acknowledged(expected, actual, byMs) {
     actual.mediaAckVersion === expected.mediaAckVersion &&
     id(actual.mediaAckAt) &&
     Number.isFinite(Date.parse(actual.mediaAckAt)) &&
+    new Date(actual.mediaAckAt).toISOString() === actual.mediaAckAt &&
     nat(actual.answeredMs) &&
     positive(actual.mediaAcknowledgedMs) &&
     actual.answeredMs < actual.mediaAcknowledgedMs &&
@@ -409,6 +427,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     !id(trigger.callIdHash) ||
     !id(trigger.sessionIdHash) ||
     !id(trigger.operationRef) ||
+    !handoffPin(trigger.handoff) ||
     !nat(trigger.startedAtMs) ||
     !nat(trigger.triggerDeadlineMs) ||
     !nat(trigger.recoveryDeadlineMs) ||
@@ -473,6 +492,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     return fail("recovery", expired ? "recovery_timeout" : "missing_recovery");
   if (
     !inScope(recovery, trigger, generation) ||
+    recovery.triggerId !== trigger.triggerId ||
     recovery.type !== target ||
     recovery.atMs <= fault.atMs ||
     recovery.atMs > nowMs
