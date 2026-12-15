@@ -13,7 +13,10 @@ import type {
   VoiceVerifiedExecutionContext,
 } from "./voice-customer-service-ports";
 import { VoiceBookingRepository } from "./voice-booking.repository";
-import { VoiceHandoffService } from "./voice-handoff.service";
+import {
+  VoiceHandoffService,
+  withWaitingHandoffSignal,
+} from "./voice-handoff.service";
 
 export interface HandoffExecutionContext {
   claims: VoiceCapabilityTokenClaims;
@@ -35,7 +38,6 @@ async function requestHandoff(
       initiatedBy: args.initiated_by,
       reasonSummary: args.reason_summary,
       customerGoal: args.customer_goal,
-      ...(signal ? { signal } : {}),
     });
     return {
       tool: "request_handoff",
@@ -55,40 +57,47 @@ async function requestHandoff(
     };
   } catch (error) {
     signal?.throwIfAborted();
-    if (error instanceof ApiRequestError && error.getStatus() < 500) {
-      return {
-        tool: "request_handoff",
-        outcome: "rejected",
-        error_code:
-          error.code === "VOICE_SESSION_NOT_OWNER"
-            ? "OWNER_CHANGED"
-            : "RESOURCE_NOT_ACCESSIBLE",
-        error_message: error.message,
-        data: {},
-        correlation_ref: executionRef,
-      };
-    }
+    return handoffFailure(error, executionRef);
+  }
+}
 
-    // Keep SQL details and caller content out of the model response. A lost
-    // commit acknowledgement also cannot be reported as a confirmed queue.
-    const code =
-      error && typeof error === "object" && "code" in error ? error.code : null;
-    const sqlState =
-      typeof code === "string" && /^[A-Z0-9]{5}$/.test(code) ? code : "unknown";
-    Logger.warn(
-      `request_handoff failed (SQLSTATE=${sqlState})`,
-      "VoiceHandoffToolPorts",
-    );
+function handoffFailure(
+  error: unknown,
+  executionRef: string,
+): VoiceToolExecutionResult {
+  if (error instanceof ApiRequestError && error.getStatus() < 500) {
     return {
       tool: "request_handoff",
-      outcome: "unavailable",
-      error_code: "CAPABILITY_UNAVAILABLE",
-      error_message: "目前無法確認轉接，請勿告知來電者已排隊或已接通。",
-      retryable: true,
-      data: { status: "unavailable" },
+      outcome: "rejected",
+      error_code:
+        error.code === "VOICE_SESSION_NOT_OWNER"
+          ? "OWNER_CHANGED"
+          : "RESOURCE_NOT_ACCESSIBLE",
+      error_message: error.message,
+      data: {},
       correlation_ref: executionRef,
     };
   }
+
+  // Keep SQL details and caller content out of the model response. A lost
+  // commit acknowledgement also cannot be reported as a confirmed queue.
+  const code =
+    error && typeof error === "object" && "code" in error ? error.code : null;
+  const sqlState =
+    typeof code === "string" && /^[A-Z0-9]{5}$/.test(code) ? code : "unknown";
+  Logger.warn(
+    `request_handoff failed (SQLSTATE=${sqlState})`,
+    "VoiceHandoffToolPorts",
+  );
+  return {
+    tool: "request_handoff",
+    outcome: "unavailable",
+    error_code: "CAPABILITY_UNAVAILABLE",
+    error_message: "目前無法確認轉接，請勿告知來電者已排隊或已接通。",
+    retryable: true,
+    data: { status: "unavailable" },
+    correlation_ref: executionRef,
+  };
 }
 
 /**
@@ -109,18 +118,16 @@ export class VoiceHandoffToolPorts {
     context: HandoffExecutionContext,
   ): Promise<VoiceToolExecutionResult> {
     context.signal.throwIfAborted();
-    if (toolCall.name === "request_handoff") {
-      return requestHandoff(
-        this.handoffService,
-        toolCall.args,
-        context.claims,
-        context.trustedContext.executionRef,
-        context.signal,
+    let session;
+    try {
+      session = await this.repository.findSessionById(
+        context.claims.voiceSessionId,
       );
+    } catch (error) {
+      context.signal.throwIfAborted();
+      if (toolCall.name !== "request_handoff") throw error;
+      return handoffFailure(error, context.trustedContext.executionRef);
     }
-    const session = await this.repository.findSessionById(
-      context.claims.voiceSessionId,
-    );
     if (!session) {
       throw new ApiRequestError(
         403,
@@ -129,6 +136,18 @@ export class VoiceHandoffToolPorts {
       );
     }
     context.signal.throwIfAborted();
+
+    if (toolCall.name === "request_handoff") {
+      return withWaitingHandoffSignal(context.signal, () =>
+        requestHandoff(
+          this.handoffService,
+          toolCall.args,
+          context.claims,
+          context.trustedContext.executionRef,
+          context.signal,
+        ),
+      );
+    }
 
     if (toolCall.name === "get_handoff_status") {
       const status = await this.handoffService.getHandoffStatus(

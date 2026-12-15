@@ -65,7 +65,7 @@ const args = voiceAgentToolArgsSchemas.request_handoff.parse({
 
 // Simulate only the driver boundary. Both repositories issue their own SQL,
 // including BEGIN/COMMIT/ROLLBACK. Real column capacity is tested on hosted PG.
-function setup() {
+function setup(onSessionRead?: (via: string) => void) {
   const events: string[] = [];
   const session = {
     voice_session_id: trusted.voiceSessionId,
@@ -79,7 +79,10 @@ function setup() {
     updated_at: new Date(),
   };
   const driver = (via: string) => async (sql: string, values?: unknown[]) => {
-    if (sql.includes("SELECT * FROM voice.session")) return { rows: [session] };
+    if (sql.includes("SELECT * FROM voice.session")) {
+      onSessionRead?.(via);
+      return { rows: [session] };
+    }
     if (sql.includes("UPDATE voice.session")) {
       events.push(via + ":CAS");
       return {
@@ -140,6 +143,36 @@ function setup() {
 }
 
 describe("voice handoff queue failures", () => {
+  it("reports a failed admission read without claiming a queue item", async () => {
+    const { tools, events } = setup(() => {
+      throw new Error("session storage unavailable");
+    });
+    const result = await tools.executeHandoffTool(
+      { name: "request_handoff", args },
+      context,
+    );
+    expect(result).toMatchObject({
+      outcome: "unavailable",
+      error_code: "CAPABILITY_UNAVAILABLE",
+    });
+    expect(result.data).toEqual({ status: "unavailable" });
+    expect(events).toEqual([]);
+  });
+
+  it("rolls back before CAS if the turn expires while locking the session", async () => {
+    const controller = new AbortController();
+    const { tools, events } = setup((via) => {
+      if (via === "tx") controller.abort();
+    });
+    await expect(
+      tools.executeHandoffTool(
+        { name: "request_handoff", args },
+        { ...context, signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(events).toEqual(["BEGIN", "ROLLBACK", "release"]);
+  });
+
   it("rolls back the coordinator transfer if pressing zero cannot enqueue", async () => {
     const { service, events } = setup();
     await expect(

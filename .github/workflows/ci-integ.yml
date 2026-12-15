@@ -1535,7 +1535,7 @@ jobs:
               raise SystemExit("Voice handoff run failed")
           print(f"Voice handoff head={os.environ['HEAD_SHA']} checkout={os.environ['GITHUB_SHA']}")
           expected = {
-              "apps/api/tests/unit/voice-handoff-enqueue-atomicity.test.ts": 14,
+              "apps/api/tests/unit/voice-handoff-enqueue-atomicity.test.ts": 16,
               "apps/api/tests/integration/voice-handoff-enqueue-atomicity.integration.test.ts": 16,
           }
           for path, minimum in expected.items():

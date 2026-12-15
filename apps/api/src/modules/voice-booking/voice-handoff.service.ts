@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Injectable, Logger, Optional } from "@nestjs/common";
@@ -95,6 +96,17 @@ export interface HandoffTurnAdmission {
   readonly inputEpoch: number;
   readonly resourceScopeId: string;
   readonly routeProfileVersion: number;
+}
+
+// Keep the gateway deadline scoped to the current turn, outside the enqueue
+// command. Concurrent calls share a service instance but never a signal.
+const waitingHandoffSignal = new AsyncLocalStorage<AbortSignal>();
+
+export function withWaitingHandoffSignal<T>(
+  signal: AbortSignal,
+  enqueue: () => T,
+): T {
+  return waitingHandoffSignal.run(signal, enqueue);
 }
 
 export interface InitiateHandoffResult {
@@ -879,7 +891,6 @@ export class VoiceHandoffService {
     reasonSummary: string;
     customerGoal: string;
     expectedLeaseEpoch: number;
-    signal?: AbortSignal;
   }): Promise<{
     handoffRef: string;
     handoffVersion: number;
@@ -938,7 +949,7 @@ export class VoiceHandoffService {
       }
 
       // Keep the original version so a competing edit still wins the CAS.
-      command.signal?.throwIfAborted();
+      waitingHandoffSignal.getStore()?.throwIfAborted();
       const updatedSession =
         await this.sessionRepository.casUpdateSessionControl(
           session.voiceSessionId,
