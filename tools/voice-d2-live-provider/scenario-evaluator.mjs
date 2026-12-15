@@ -148,16 +148,26 @@ const RESPONSE_LEVEL_EVENT_ID_TYPES = new Set([
   "response_done",
 ]);
 // native-provider-observation.ts's `sequence` (:68,77) is a single counter
-// shared by EVERY frame type emitted for a connection -- provider_connected,
-// response_created/response_done, and the three call-bearing stages alike --
-// never scoped to argument_delta/arguments_complete/tool_result_sent alone.
-// The per-connection strict-order check below must include response_created/
-// response_done rows too, or a response-level row's `sequence` colliding
-// with, or reordered against, a call-bearing row on the SAME connection is
-// invisible (neither side's own per-call group ever sees a call-less row).
+// shared by EVERY frame type emitted for a connection -- all 8 event_type
+// values the interface declares (:20-28): provider_connected,
+// provider_disconnected, response_created, response_done, response_create,
+// and the three call-bearing stages alike -- never scoped to
+// argument_delta/arguments_complete/tool_result_sent, nor to just those plus
+// response_created/response_done. The per-connection strict-order check
+// below must include provider_connected/provider_disconnected/
+// response_create rows too, or any of those three colliding with, or
+// reordered against, another row on the SAME connection is invisible
+// (neither side's own per-call group, nor the delta/complete-vs-response
+// scan alone, ever sees a connection-lifecycle row).
+const CONNECTION_LIFECYCLE_EVENT_TYPES = new Set([
+  "provider_connected",
+  "provider_disconnected",
+  "response_create",
+]);
 const SEQUENCE_ORDER_EVENT_TYPES = new Set([
   ...PROVIDER_CALL_STAGES,
   ...RESPONSE_LEVEL_EVENT_ID_TYPES,
+  ...CONNECTION_LIFECYCLE_EVENT_TYPES,
 ]);
 
 const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
@@ -477,26 +487,34 @@ function evaluateArgumentDispatchBinding(
   // frame it claims to be: one of the two is the duplicate the real
   // adapter would have discarded, and this evaluator cannot tell which, so
   // neither can be trusted as proof of its claimed call's own
-  // delta/complete. The same is true when a call-less response_created/
-  // response_done row (RESPONSE_LEVEL_EVENT_ID_TYPES -- see above) carries
-  // the SAME event_id as a delta/complete row: that row has no call of its
-  // own to collide with, but it still occupies the connection's single
-  // event_id namespace, so a later delta/complete reusing it would, on the
-  // real wire, have been the ignored duplicate rather than a genuinely
-  // dispatched frame. Each row's identity for this check is therefore its
-  // call_id_sha256 when the stage genuinely carries one, or a shared
-  // call-less marker when the row is response_created/response_done --
-  // never the event_type alone, so two DIFFERENT calls' delta/complete
-  // rows are still compared against each other exactly as before. This is
-  // checked by (connection, event_id) identity ALONE, across every call
-  // AND every response-level row in the case -- never scoped to one call's
-  // own group, which only ever compares a row against its OWN call's
-  // siblings and so can never see a DIFFERENT call (or a call-less
-  // response row) quietly reusing the same event id. tool_result_sent
-  // never projects a genuine event_id at all (see isVerifiedStageReplayGroup
-  // above) and is excluded here for the same reason. A missing/invalid
-  // connection or event_id on either side is excluded, never inferred as a
-  // conflict; the SAME call replaying its OWN event_id, multiple
+  // delta/complete. The SAME is true for the SAME call's own argument_delta
+  // and arguments_complete sharing one event_id: a genuine delta frame and
+  // a genuine done frame are two DIFFERENT wire messages and so can never
+  // legitimately share one event_id even for the same call -- one event_id
+  // corresponds to exactly one real frame, so a done row reusing a delta's
+  // id is the ignored duplicate (0 real dispatches), not a second genuine
+  // stage for the same call. The same is true when a call-less
+  // response_created/response_done row (RESPONSE_LEVEL_EVENT_ID_TYPES --
+  // see above) carries the SAME event_id as a delta/complete row: that row
+  // has no call of its own to collide with, but it still occupies the
+  // connection's single event_id namespace, so a later delta/complete
+  // reusing it would, on the real wire, have been the ignored duplicate
+  // rather than a genuinely dispatched frame. Each row's identity for this
+  // check is therefore its (call_id_sha256, event_type) pair when the stage
+  // genuinely carries a call id, or a shared call-less marker when the row
+  // is response_created/response_done -- so two DIFFERENT calls' rows, AND
+  // the SAME call's delta vs. complete, are both still compared against
+  // each other exactly as before, while multiple rows of the SAME stage for
+  // the SAME call (a genuine same-stage replay) remain unaffected. This is
+  // checked by (connection, event_id) identity ALONE, across every call AND
+  // every response-level row in the case -- never scoped to one call's own
+  // group, which only ever compares a row against its OWN call's siblings
+  // and so can never see a DIFFERENT call (or a call-less response row)
+  // quietly reusing the same event id. tool_result_sent never projects a
+  // genuine event_id at all (see isVerifiedStageReplayGroup above) and is
+  // excluded here for the same reason. A missing/invalid connection or
+  // event_id on either side is excluded, never inferred as a conflict; the
+  // SAME call replaying its OWN event_id for the SAME stage, multiple
   // response_created/response_done rows sharing an event_id with each
   // other, and the same event id coincidentally reused on a DIFFERENT
   // connection, are all unaffected.
@@ -507,7 +525,7 @@ function evaluateArgumentDispatchBinding(
     let identity;
     if (EVENT_ID_BEARING_STAGES.has(event.event_type)) {
       if (!isHexDigest(event.call_id_sha256)) return;
-      identity = event.call_id_sha256;
+      identity = `${event.call_id_sha256}:${event.event_type}`;
     } else if (RESPONSE_LEVEL_EVENT_ID_TYPES.has(event.event_type)) {
       identity = CALL_LESS_EVENT_IDENTITY;
     } else {

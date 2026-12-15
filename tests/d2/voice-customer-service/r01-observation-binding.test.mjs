@@ -130,6 +130,42 @@ function resultSent({
   };
 }
 
+// native-provider-observation.ts's connection-lifecycle rows
+// (provider_connected/provider_disconnected/response_create) never carry
+// call_id_sha256, tool_name or event_id_sha256 -- only connection_sha256 and
+// the same per-connection `sequence` counter every other row shares.
+function providerConnected({ connectionId = CONN_A, sequence = 1 } = {}) {
+  return {
+    case_id,
+    event_type: "provider_connected",
+    connection_sha256: connectionId,
+    sequence,
+  };
+}
+
+function responseCreate({ connectionId = CONN_A, sequence = 6 } = {}) {
+  return {
+    case_id,
+    event_type: "response_create",
+    connection_sha256: connectionId,
+    sequence,
+  };
+}
+
+function providerDisconnected({
+  connectionId = CONN_A,
+  sequence = 7,
+  termination = "close",
+} = {}) {
+  return {
+    case_id,
+    event_type: "provider_disconnected",
+    connection_sha256: connectionId,
+    sequence,
+    termination,
+  };
+}
+
 // The full, correctly-ordered real-shape timeline for one call:
 // argument_delta -> arguments_complete -> tool_dispatched ->
 // api_response_received -> tool_result_sent.
@@ -2694,7 +2730,18 @@ test("giving the delta its own genuinely distinct event_id resolves the response
   assert.equal(result.status, "pass");
 });
 
-test("a delta and complete sharing an event_id with each other (no response_created involved) is unaffected -- same-call replay stays legitimate (finding 1, round 12 regression guard)", () => {
+// --- Codex same-version independent-review reopen (round 13), finding 1:
+// the round-12 fix only ever compared a delta/complete row's identity by
+// call_id_sha256 across DIFFERENT calls (or against a call-less
+// response_created/response_done row), so the SAME call's own
+// argument_delta and arguments_complete sharing one event_id_sha256 stayed
+// completely invisible to the check -- a genuine delta frame and a genuine
+// done frame are two DIFFERENT real wire messages, so one event_id can
+// never legitimately belong to both even for the same call: a done row
+// reusing a delta's id is the real adapter's ignored duplicate (0 real
+// dispatches), not a second genuine stage. ---
+
+test("a delta and its own call's complete sharing one event_id is rejected, not used as proof of a bound dispatch (finding 1, round 13)", () => {
   const [D, C, P, R, S] = fullCall();
   const h = digest("begin");
   const Dmod = { ...D, sequence: 1, event_id_sha256: h };
@@ -2702,7 +2749,99 @@ test("a delta and complete sharing an event_id with each other (no response_crea
   const result = run([Dmod, Cmod, P, R, S], {
     apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
   });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("the same delta/complete event_id collision fails identically with no response_created present either (finding 1, round 13 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const h = digest("begin");
+  const Dmod = { ...D, sequence: 1, event_id_sha256: h };
+  const Cmod = { ...C, sequence: 2, event_id_sha256: h };
+  const result = run([Dmod, Cmod, P, R, S], { apiObservations: [] });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("giving the delta and complete their own genuinely distinct event_ids resolves the conflict and passes normally (finding 1, round 13 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const Dmod = { ...D, sequence: 1, event_id_sha256: digest("delta-id") };
+  const Cmod = { ...C, sequence: 2, event_id_sha256: digest("done-id") };
+  const result = run([Dmod, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
   assert.equal(result.status, "pass");
+});
+
+test("two argument_delta chunks for the SAME call replaying the SAME event_id (same stage) stay a legitimate replay, not a conflict (finding 1, round 13 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const h = digest("chunk");
+  const D1 = { ...D, sequence: 1, event_id_sha256: h };
+  const D2 = { ...D, sequence: 2, event_id_sha256: h };
+  const Cmod = { ...C, sequence: 3, event_id_sha256: digest("done-id") };
+  const result = run([D1, D2, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("a delta/complete event_id collision on call A does not fail a cleanly bound call B on a different socket in the same case (finding 1, round 13 regression guard)", () => {
+  const [deltaA, completeA, dispatchedA, responseA, resultA] = fullCall({
+    callId: CALL_A,
+    connectionId: CONN_A,
+  });
+  const h = digest("begin");
+  const deltaAmod = { ...deltaA, event_id_sha256: h };
+  const completeAmod = { ...completeA, event_id_sha256: h };
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+  });
+  const deltaBmod = { ...deltaB, event_id_sha256: digest("b-delta") };
+  const completeBmod = { ...completeB, event_id_sha256: digest("b-done") };
+  const events = [
+    deltaAmod,
+    completeAmod,
+    dispatchedA,
+    responseA,
+    resultA,
+    deltaBmod,
+    completeBmod,
+    dispatchedB,
+    responseB,
+    resultB,
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A }),
+    apiObservationFor({ callId: CALL_B, toolName: TOOL, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("an apiObservations entry tagged for a different case_id is excluded from this case's delta/complete event_id conflict and stays not_run (finding 1, round 13 regression guard)", () => {
+  const h = digest("begin");
+  const Dmod = { ...delta(), sequence: 1, event_id_sha256: h };
+  const Cmod = { ...complete(), sequence: 2, event_id_sha256: h };
+  const result = run([Dmod, Cmod], {
+    apiObservations: [apiObservationFor({ caseIdOverride: "VA-OTHER" })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
 });
 
 // --- Codex same-version independent-review reopen, finding 2: the
@@ -2852,6 +2991,163 @@ test("a response_created with no sequence/connection is excluded from the scan, 
   const Cmod = { ...C, sequence: 4, event_id_sha256: digest("end") };
   const result = run([Q, Dmod, Cmod, P, R, S], {
     apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex same-version independent-review reopen (round 13), finding 2:
+// the round-12 fix added response_created/response_done to the per-
+// connection sequence scan, but native-provider-observation.ts's `sequence`
+// counter (:68,77) is shared by ALL 8 event_type values the interface
+// declares (:20-28) -- provider_connected, provider_disconnected and
+// response_create (the outbound response.create frame) still shared the
+// same socket counter but were never added to SEQUENCE_ORDER_EVENT_TYPES,
+// so any of those three colliding with, or reordered against, another row
+// on the SAME connection stayed completely invisible. ---
+
+function sequenceFinding2Base() {
+  const K = providerConnected({ sequence: 1 });
+  const D = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const C = { ...complete({ sequence: 3 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 5 });
+  const N = responseCreate({ sequence: 6 });
+  const X = providerDisconnected({ sequence: 7, termination: "close" });
+  return { K, D, C, P, R, S, N, X };
+}
+
+test("the full connection-lifecycle timeline (provider_connected/response_create/provider_disconnected plus a bound call) is a legitimate positive case (finding 2, round 13 sanity)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const result = run([K, D, C, P, R, S, N, X], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "pass");
+  assert.deepEqual(
+    result.subchecks.map((check) => check.passed),
+    [true, true, true, true, true, true, true, true],
+  );
+});
+
+test("provider_connected colliding with the delta's sequence number on the same connection fails instead of passing (finding 2, round 13)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const collidedK = { ...K, sequence: 2 };
+  const result = run([collidedK, D, C, P, R, S, N, X], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("response_create colliding with the result's sequence number on the same connection fails instead of passing (finding 2, round 13 regression guard)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const collidedN = { ...N, sequence: 5 };
+  const result = run([K, D, C, P, R, S, collidedN, X], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("provider_disconnected colliding with the result's sequence number on the same connection fails instead of passing (finding 2, round 13 regression guard)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const collidedX = { ...X, sequence: 5 };
+  const result = run([K, D, C, P, R, S, N, collidedX], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("swapping only the array position of provider_connected and the delta it precedes (sequence left untouched) fails instead of passing (finding 2, round 13 regression guard)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const result = run([D, K, C, P, R, S, N, X], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("swapping only the array position of response_create and the result it follows (sequence left untouched) fails instead of passing (finding 2, round 13 regression guard)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const result = run([K, D, C, P, R, N, S, X], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("swapping only the array position of provider_disconnected and the result it follows (sequence left untouched) fails instead of passing (finding 2, round 13 regression guard)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const result = run([K, D, C, P, R, X, N, S], {
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a different connection is free to reuse the same provider_connected/response_create/provider_disconnected sequence numbers without being treated as a reversal (finding 2, round 13 regression guard)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+  });
+  const KB = providerConnected({ connectionId: CONN_B, sequence: 1 });
+  const DBmod = { ...deltaB, sequence: 2, event_id_sha256: digest("d-b") };
+  const CBmod = { ...completeB, sequence: 3, event_id_sha256: digest("c-b") };
+  const resultBmod = { ...resultB, sequence: 5 };
+  const NB = responseCreate({ connectionId: CONN_B, sequence: 6 });
+  const XB = providerDisconnected({ connectionId: CONN_B, sequence: 7 });
+  const events = [
+    K,
+    D,
+    C,
+    P,
+    R,
+    S,
+    N,
+    X,
+    KB,
+    DBmod,
+    CBmod,
+    dispatchedB,
+    responseB,
+    resultBmod,
+    NB,
+    XB,
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A }),
+    apiObservationFor({ callId: CALL_B, toolName: TOOL, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("a provider_connected row missing sequence/connection is excluded from the scan, never inferred as a reversal (finding 2, round 13 regression guard)", () => {
+  const { D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const KInvalid = { case_id, event_type: "provider_connected" };
+  const result = run([KInvalid, D, C, P, R, S, N, X], {
+    apiObservations: [apiObservationFor()],
   });
   assert.equal(result.status, "pass");
 });
