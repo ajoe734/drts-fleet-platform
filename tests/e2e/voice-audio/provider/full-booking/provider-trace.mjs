@@ -122,8 +122,11 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
                 wire: digest(call?.id),
                 // NativeVoiceCallRoute sees a generation-prefixed id. The
                 // isolated session instead uses a worker-generated request.
-                apiKey:
-                  socket === 1 && role === "dialogue" && digest(call?.id)
+                requestHash:
+                  socket === 1 &&
+                  role === "dialogue" &&
+                  typeof call?.id === "string" &&
+                  call.id
                     ? hashOpaqueId("1:" + call.id)
                     : undefined,
                 detail: projectCall(call, contracts),
@@ -159,10 +162,11 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
             const tool = contracts.VOICE_AGENT_TOOL_NAMES.find(
               (n) => n === item.name,
             );
-            if (tool && digest(item.id))
+            const wire = digest(item.id);
+            if (tool && wire)
               trace(seq, {
                 sent: {
-                  wire: digest(item.id),
+                  wire,
                   tool,
                   invalid:
                     item.response?.outcome === "invalid_input" &&
@@ -193,11 +197,15 @@ export function providerDiagnostics(events, api) {
   const sockets = new Map();
   for (const { socket, trace } of events) {
     if (!sockets.has(socket))
-      sockets.set(socket, { seen: new Map(), pending: [] });
+      sockets.set(socket, {
+        seen: new Set(),
+        accepted: new Map(),
+        pending: [],
+      });
     const state = sockets.get(socket);
     const { calls, sent, seq } = trace;
     if (calls || trace.model || trace.closed) {
-      for (const row of state.pending) {
+      for (const { row } of state.pending) {
         row.next = trace.closed
           ? "stopped"
           : trace.model
@@ -209,38 +217,58 @@ export function providerDiagnostics(events, api) {
       state.pending = [];
     }
     if (calls) {
-      for (const { wire, apiKey, role, detail } of calls) {
-        const repeated = !!wire && state.seen.has(wire);
+      for (const { wire, requestHash, role, detail } of calls) {
         const row = {
           socket,
           sequence: seq,
           role,
           ...detail,
-          repeated,
+          repeated: !!wire && state.seen.has(wire),
           response: "none",
           next: "unknown",
-          api: !apiKey
-            ? "unknown"
-            : repeated
-              ? "not_observed"
-              : api.some(
-                    (a) =>
-                      a.kind === "tool_execution" &&
-                      a.tool_name === detail.tool &&
-                      a.call_id_sha256 === apiKey,
-                  )
-                ? "observed"
-                : "not_observed",
+          api: requestHash ? "not_observed" : "unknown",
         };
         rows.push(row);
-        state.pending.push(row);
-        if (wire && !repeated) state.seen.set(wire, row);
+        state.pending.push({ wire, row });
+        if (!wire) continue;
+        state.seen.add(wire);
+        // An earlier malformed envelope may not have consumed this wire ID.
+        // Only the first accepted call can own an asynchronous HTTP result.
+        if (!row.accepted || state.accepted.has(wire)) continue;
+        state.accepted.set(wire, row);
+        if (
+          requestHash &&
+          api.some(
+            (a) =>
+              a.kind === "tool_execution" &&
+              a.tool_name === row.tool &&
+              a.call_id_sha256 === requestHash,
+          )
+        )
+          row.api = "observed";
       }
     }
     if (sent) {
-      const row = state.seen.get(sent.wire);
-      if (!row || row.tool !== sent.tool || row.response !== "none") continue;
-      row.response = sent.invalid ? "invalid_arguments" : "other";
+      // Local corrections are synchronous within receiveTools. Do not
+      // attribute a late API reply to a duplicate frame, even with the same ID.
+      if (sent.invalid) {
+        const matches = state.pending.filter(
+          ({ wire, row }) =>
+            wire === sent.wire &&
+            row.sequence === seq &&
+            row.tool === sent.tool &&
+            !row.accepted,
+        );
+        if (matches.length) {
+          for (const { row } of matches)
+            row.response =
+              matches.length === 1 ? "invalid_arguments" : "unknown";
+          continue;
+        }
+      }
+      const row = state.accepted.get(sent.wire);
+      if (row?.tool === sent.tool && row.response === "none")
+        row.response = "other";
     }
   }
   return rows;

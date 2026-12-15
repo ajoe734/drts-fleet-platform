@@ -1241,3 +1241,30 @@ test("Blob decoding orders observation only and never stalls another Vertex sock
   assert.equal(row.response, "invalid_arguments");
   assert.equal(row.next, "model_turn");
 });
+
+test("Gemini unconsumed malformed envelopes cannot take a later reply or API observation", async (t) => {
+  const trace = diagnostics();
+  const { normal, report } = localVertex(t, trace.wrap);
+  normal.calls(locationCall("reusable", []), locationCall("another", []));
+  normal.calls(
+    locationCall("reusable", complete),
+    locationCall("another", missing),
+  );
+  // Synchronous rejection of the second item precedes the first HTTP result.
+  assert.equal(normal.replies().length, 1);
+  normal.calls(locationCall("reusable", missing));
+  await drain();
+  assert.equal(report.api.length, 1);
+  assert.equal(normal.replies().length, 2);
+  const rows = trace.rows(report.api);
+  assert.deepEqual(
+    rows.map((r) => [r.sequence, r.response, r.api]),
+    [
+      [2, "none", "not_observed"],
+      [2, "none", "not_observed"],
+      [3, "other", "observed"],
+      [3, "invalid_arguments", "not_observed"],
+      [4, "none", "not_observed"],
+    ],
+  );
+});
