@@ -3,6 +3,164 @@ import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
 
+const CALL_DIGEST = /^[0-9a-f]{64}$/;
+const isCallDigest = (value) =>
+  typeof value === "string" && CALL_DIGEST.test(value);
+
+// VA-R01 (OpenAI) requires honest, single-call evidence: argument_delta ->
+// arguments_complete -> tool_dispatched -> tool_result_sent, all tied to the
+// SAME provider call (call_id_sha256), on the SAME connection+generation and
+// tool_name when those fields are present. A global findIndex across the
+// whole case lets four unrelated calls/connections splice into a fake
+// pass; this groups events by call identity first and only ever accepts a
+// pass from one internally-consistent, correctly-ordered call group. This is
+// a dedicated algorithm for VA-R01's single-call lifecycle and must not be
+// confused with evaluateSameTurnResults' VA-R03 cross-call same-turn match.
+const DEDUPE_SENSITIVE_STAGES = [
+  "arguments_complete",
+  "tool_dispatched",
+  "tool_result_sent",
+];
+
+function evaluateArgumentDispatchBinding(caseId, caseEvents) {
+  const evidenceRefs = [`timeline.json#${caseId}`];
+  function verdict(status, reason, subchecks) {
+    return {
+      status,
+      reason,
+      subchecks,
+      evidence_refs: status === "not_run" ? [] : evidenceRefs,
+      observed_events_count: caseEvents.length,
+    };
+  }
+
+  const byCall = new Map();
+  caseEvents.forEach((event, index) => {
+    if (
+      event.event_type !== "argument_delta" &&
+      event.event_type !== "arguments_complete" &&
+      event.event_type !== "tool_dispatched" &&
+      event.event_type !== "tool_result_sent"
+    ) {
+      return;
+    }
+    if (!isCallDigest(event.call_id_sha256)) return;
+    const bucket = byCall.get(event.call_id_sha256) ?? [];
+    bucket.push({ event, index });
+    byCall.set(event.call_id_sha256, bucket);
+  });
+
+  const anyCorrelatedEvidence = byCall.size > 0;
+  let sawOrderViolation = false;
+  let sawContamination = false;
+
+  for (const rows of byCall.values()) {
+    const stageCounts = new Map();
+    for (const { event } of rows) {
+      stageCounts.set(
+        event.event_type,
+        (stageCounts.get(event.event_type) ?? 0) + 1,
+      );
+    }
+    const hasDuplicateStage = DEDUPE_SENSITIVE_STAGES.some(
+      (stage) => (stageCounts.get(stage) ?? 0) > 1,
+    );
+
+    const connectionIds = new Set(
+      rows
+        .map(({ event }) => event.connection_sha256)
+        .filter((v) => v !== undefined),
+    );
+    const generations = new Set(
+      rows.map(({ event }) => event.generation).filter((v) => v !== undefined),
+    );
+    const toolNames = new Set(
+      rows.map(({ event }) => event.tool_name).filter((v) => v !== undefined),
+    );
+    const inconsistentContext =
+      connectionIds.size > 1 || generations.size > 1 || toolNames.size > 1;
+
+    if (hasDuplicateStage || inconsistentContext) {
+      sawContamination = true;
+      continue;
+    }
+
+    const deltaIndexes = rows
+      .filter(({ event }) => event.event_type === "argument_delta")
+      .map(({ index }) => index);
+    const completeRow = rows.find(
+      ({ event }) => event.event_type === "arguments_complete",
+    );
+    const dispatchRow = rows.find(
+      ({ event }) => event.event_type === "tool_dispatched",
+    );
+    const resultRow = rows.find(
+      ({ event }) => event.event_type === "tool_result_sent",
+    );
+
+    if (
+      deltaIndexes.length === 0 ||
+      !completeRow ||
+      !dispatchRow ||
+      !resultRow
+    ) {
+      continue;
+    }
+
+    const deltaIndex = Math.min(...deltaIndexes);
+    const orderedOk =
+      deltaIndex < completeRow.index &&
+      completeRow.index < dispatchRow.index &&
+      dispatchRow.index < resultRow.index;
+
+    if (!orderedOk) {
+      sawOrderViolation = true;
+      continue;
+    }
+
+    return verdict(
+      "pass",
+      "verified_single_call_argument_delta_gate_before_dispatch_and_result",
+      [
+        { name: "same_call_identity_across_stages", passed: true },
+        { name: "consistent_connection_generation_and_tool", passed: true },
+        { name: "argument_delta_precedes_complete", passed: true },
+        { name: "arguments_complete_precedes_dispatch", passed: true },
+        { name: "tool_dispatched_precedes_result", passed: true },
+      ],
+    );
+  }
+
+  if (sawContamination) {
+    return verdict(
+      "fail",
+      "cross_connection_generation_or_tool_call_identity_conflict",
+      [
+        { name: "same_call_identity_across_stages", passed: false },
+        { name: "correct_dispatch_order", passed: !sawOrderViolation },
+      ],
+    );
+  }
+  if (sawOrderViolation) {
+    return verdict(
+      "fail",
+      "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+      [
+        { name: "same_call_identity_across_stages", passed: true },
+        { name: "correct_dispatch_order", passed: false },
+      ],
+    );
+  }
+
+  return verdict("not_run", "no_hosted_evidence", [
+    {
+      name: "single_call_argument_delta_through_result_observed",
+      passed: false,
+    },
+    { name: "call_identity_correlation_present", passed: anyCorrelatedEvidence },
+  ]);
+}
+
 /**
  * Pure, deterministic evaluator for the 8 VCS-INTEGRATION-001 D2 cases.
  *
@@ -104,53 +262,7 @@ export function evaluateAllCases({
         continue;
       }
 
-      const deltaIdx = caseEvents.findIndex(
-        (e) => e.event_type === "argument_delta",
-      );
-      const completeIdx = caseEvents.findIndex(
-        (e) => e.event_type === "arguments_complete",
-      );
-      const dispatchIdx = caseEvents.findIndex(
-        (e) => e.event_type === "tool_dispatched",
-      );
-
-      if (deltaIdx < 0 || completeIdx < 0) {
-        results[caseId] = {
-          status: "not_run",
-          reason: "no_hosted_evidence",
-          subchecks: [
-            { name: "argument_delta_observed", passed: deltaIdx >= 0 },
-            { name: "arguments_complete_observed", passed: completeIdx >= 0 },
-          ],
-          evidence_refs: ["timeline.json#VA-R01"],
-          observed_events_count: caseEvents.length,
-        };
-        continue;
-      }
-
-      const zeroDispatchBeforeComplete =
-        dispatchIdx > completeIdx && deltaIdx < completeIdx;
-      const resultSent = hasEvent("tool_result_sent");
-      const ok = zeroDispatchBeforeComplete && resultSent;
-      results[caseId] = {
-        status: ok ? "pass" : "fail",
-        reason: ok
-          ? "verified_arguments_delta_gate_before_tool_dispatch"
-          : "tool_dispatched_before_arguments_complete_or_missing_result",
-        subchecks: [
-          {
-            name: "argument_delta_precedes_complete",
-            passed: deltaIdx < completeIdx,
-          },
-          {
-            name: "zero_tool_dispatch_before_complete",
-            passed: zeroDispatchBeforeComplete,
-          },
-          { name: "tool_result_sent", passed: resultSent },
-        ],
-        evidence_refs: ["timeline.json#VA-R01"],
-        observed_events_count: caseEvents.length,
-      };
+      results[caseId] = evaluateArgumentDispatchBinding(caseId, caseEvents);
       continue;
     }
 
