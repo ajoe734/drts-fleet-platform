@@ -401,33 +401,19 @@ export class ForwarderRepository {
    * Atomically claims the right to call the platform adapter's accept
    * endpoint for one (mirrorOrderId, offerEpoch, driverId) round, persisted
    * on the same canonical row `persistChanges` already writes (no new
-   * table/migration). A second service instance racing the same relay sees
-   * the first instance's claim and must wait for/adopt its result instead
-   * of calling the adapter a second time; a claim older than
-   * `ACCEPT_RELAY_CLAIM_STALE_AFTER_MS` is treated as abandoned (its owning
-   * instance crashed mid-flight) and may be reclaimed.
+   * table/migration). Every acquisition carries a unique `claimId` so
+   * neither same-process concurrent callers (`instanceId`) nor a delayed
+   * release from an expired prior acquisition can ever collide with a
+   * newer holder.
    *
    * The conditional UPDATE's WHERE clause requires the ORDER's own live
-   * round/status/candidate eligibility (not just the stored claim's own
-   * fields) to still hold, atomically, in the SAME statement as the claim
-   * write: a caller whose round has since been superseded by a real
-   * round-advance, candidate removal, or terminal-status transition can
-   * never win this CAS no matter what the previously-stored claim looked
-   * like (a stale claim for an old round is simply overwritable garbage
-   * once the order's own round has moved past it).
-   *
-   * A `rowCount` of 0 is ambiguous on its own: against real Postgres it
-   * means either the order itself is no longer eligible, or another live
-   * claim blocked us; a test double written before this method existed
-   * will *also* report 0 (or just ignore the statement) without ever
-   * persisting `acceptRelayClaim` at all. Disambiguate with one readback:
-   * the order-eligibility part of the readback is load-bearing (a
-   * round-changed/candidate-removed/terminal-state order is reported as
-   * such and MUST NOT be treated as available); only once the order
-   * itself is confirmed still eligible does a missing/own-instance/stale
-   * claim fail OPEN (so a backing store that predates this field keeps its
-   * original single-instance behavior) — never purely from the claim
-   * fields alone.
+   * status/round/candidate eligibility AND claim vacancy/staleness to hold
+   * atomically in one SQL statement. In persistence mode, `rowCount === 0`
+   * NEVER fails open to `"acquired"`: one authoritative readback classifies
+   * the row as `"held_by_other"` (active non-stale claim for this round+driver),
+   * `"already_completed"` (already moved past `broadcasted` with this driver
+   * accepted), or `"not_acquired"` (missing row, round/candidate mismatch,
+   * other non-broadcasted state, or unexpected zero-row CAS).
    */
   async claimAcceptRelay(input: {
     mirrorOrderId: string;
@@ -435,6 +421,7 @@ export class ForwarderRepository {
     driverId: string;
     requestId: string;
     instanceId: string;
+    claimId: string;
   }): Promise<
     "acquired" | "held_by_other" | "not_acquired" | "already_completed"
   > {
@@ -446,6 +433,7 @@ export class ForwarderRepository {
       driverId: input.driverId,
       requestId: input.requestId,
       instanceId: input.instanceId,
+      claimId: input.claimId,
       claimedAt: new Date().toISOString(),
     };
     const staleBefore = new Date(
@@ -457,13 +445,21 @@ export class ForwarderRepository {
         SET record = jsonb_set(record, '{acceptRelayClaim}', $2::jsonb, true)
         WHERE mirror_order_id = $1
           AND status = 'broadcasted'
+          AND jsonb_typeof(record->'offerEpoch') = 'number'
+          AND (record->>'offerEpoch') ~ '^[0-9]+$'
           AND (record->>'offerEpoch')::bigint = $3::bigint
           AND (record->'candidateDriverIds') ? $4
           AND (
             record->'acceptRelayClaim' IS NULL
-            OR (record->'acceptRelayClaim'->>'offerEpoch')::bigint IS DISTINCT FROM $3::bigint
+            OR jsonb_typeof(record->'acceptRelayClaim') <> 'object'
+            OR NOT COALESCE(
+              jsonb_typeof(record->'acceptRelayClaim'->'offerEpoch') = 'number'
+              AND (record->'acceptRelayClaim'->>'offerEpoch') ~ '^[0-9]+$'
+              AND (record->'acceptRelayClaim'->>'offerEpoch')::bigint = $3::bigint,
+              false
+            )
             OR (record->'acceptRelayClaim'->>'driverId') IS DISTINCT FROM $4
-            OR (record->'acceptRelayClaim'->>'instanceId') = $6
+            OR (record->'acceptRelayClaim'->>'claimedAt') IS NULL
             OR (record->'acceptRelayClaim'->>'claimedAt')::timestamptz < $5::timestamptz
           )
       `,
@@ -473,7 +469,6 @@ export class ForwarderRepository {
         input.offerEpoch,
         input.driverId,
         staleBefore,
-        input.instanceId,
       ],
     );
     if ((result.rowCount ?? 0) > 0) {
@@ -481,16 +476,7 @@ export class ForwarderRepository {
     }
     const current = await this.findOrderByMirrorId(input.mirrorOrderId);
     if (!current) {
-      // An order that was already broadcast (a precondition for ever
-      // calling claimAcceptRelay) cannot legitimately be missing from a
-      // readback against real Postgres -- this row never disappears. A
-      // readback returning nothing here means the backing store itself
-      // cannot answer this query (a test double written before this
-      // feature existed, same ambiguity the CAS's own rowCount of 0 has).
-      // Fail OPEN, not "not_acquired", so such a store keeps its original
-      // single-instance behavior instead of wrongly blocking every accept
-      // relay.
-      return "acquired";
+      return "not_acquired";
     }
     const orderRoundMatches = current.offerEpoch === input.offerEpoch;
     const candidateEligible = current.candidateDriverIds.includes(
@@ -506,32 +492,31 @@ export class ForwarderRepository {
     }
     const currentClaim = current.acceptRelayClaim;
     if (
-      !currentClaim ||
-      currentClaim.instanceId === input.instanceId ||
-      currentClaim.claimedAt < staleBefore
+      currentClaim &&
+      currentClaim.offerEpoch === input.offerEpoch &&
+      currentClaim.driverId === input.driverId &&
+      currentClaim.claimedAt >= staleBefore
     ) {
-      return "acquired";
+      return "held_by_other";
     }
-    return "held_by_other";
+    return "not_acquired";
   }
 
   /**
    * Best-effort release of OUR OWN accept-relay claim, used when a
-   * post-claim re-check invalidates an in-flight accept (round changed,
-   * candidate removed, terminal state reached, or a suppression activated
-   * before the adapter was ever called). The WHERE clause requires every
-   * field of the claim to still match exactly what we set (instanceId +
-   * offerEpoch + driverId) so this can never clear a DIFFERENT instance's
-   * claim — including one that already reclaimed this exact row after
-   * treating our claim as stale. A no-op (0 rows) here is safe: the claim
-   * either was never ours to begin with (nothing to clean up) or has
-   * already been superseded by a new, legitimate holder.
+   * post-claim re-check invalidates an in-flight accept before adapter
+   * dispatch. The WHERE clause requires every possession field of the claim
+   * to still match the exact acquisition (`instanceId` + `offerEpoch` +
+   * `driverId` + `claimId`) so a delayed release from an earlier expired
+   * acquisition can never clear a newer holder's claim — even on the same
+   * process instance.
    */
   async releaseAcceptRelayClaim(input: {
     mirrorOrderId: string;
     offerEpoch: number;
     driverId: string;
     instanceId: string;
+    claimId: string;
   }): Promise<void> {
     if (!this.isEnabled()) {
       return;
@@ -541,11 +526,21 @@ export class ForwarderRepository {
         UPDATE ops.phase1_forwarded_orders
         SET record = jsonb_set(record, '{acceptRelayClaim}', 'null'::jsonb, true)
         WHERE mirror_order_id = $1
+          AND jsonb_typeof(record->'acceptRelayClaim') = 'object'
           AND (record->'acceptRelayClaim'->>'instanceId') = $2
+          AND jsonb_typeof(record->'acceptRelayClaim'->'offerEpoch') = 'number'
+          AND (record->'acceptRelayClaim'->>'offerEpoch') ~ '^[0-9]+$'
           AND (record->'acceptRelayClaim'->>'offerEpoch')::bigint = $3::bigint
           AND (record->'acceptRelayClaim'->>'driverId') = $4
+          AND (record->'acceptRelayClaim'->>'claimId') = $5
       `,
-      [input.mirrorOrderId, input.instanceId, input.offerEpoch, input.driverId],
+      [
+        input.mirrorOrderId,
+        input.instanceId,
+        input.offerEpoch,
+        input.driverId,
+        input.claimId,
+      ],
     );
   }
 

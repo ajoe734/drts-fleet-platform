@@ -361,11 +361,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
         externalOrderId,
       );
       expect(persistedFinal?.offerEpoch).toBe(3);
-      expect(persistedFinal?.driverActionAudits?.map((a) => a.auditId)).toEqual([
-        "aud-pg-r1",
-        "aud-pg-r2",
-        "aud-pg-r3",
-      ]);
+      expect(persistedFinal?.driverActionAudits?.map((a) => a.auditId)).toEqual(
+        ["aud-pg-r1", "aud-pg-r2", "aud-pg-r3"],
+      );
 
       // 9) Implicit offerEpoch stored ONLY inside driverActionAudits (top-level offerEpoch omitted)
       //    still blocks an incoming lower explicit offerEpoch=1 with newer updatedAt
@@ -509,8 +507,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(durableAfterStaleSync?.offerEpoch).toBe(2);
       expect(
         durableAfterStaleSync?.driverActionAudits?.some(
-          (entry) =>
-            entry.auditId === round2AuditId && entry.offerEpoch === 2,
+          (entry) => entry.auditId === round2AuditId && entry.offerEpoch === 2,
         ),
       ).toBe(true);
 
@@ -654,6 +651,225 @@ describe.skipIf(!process.env.DATABASE_URL)(
             entry.auditId === coalR1.data.actionReceipt?.auditId,
         ),
       ).toBe(true);
+    });
+
+    it("enforces exclusive R12-E accept-relay claim ownership, unique claimId release, and no same-instance re-entry across two independent PG connections", async () => {
+      const { dbA, repoA, repoB } = createDualConnections();
+      const sharedAuditService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        new OpsDispatchEventsService(new EventEmitter() as never),
+        sharedAuditService,
+        new DriverProfileService(sharedAuditService),
+      );
+      const createInstance = async (repo: ForwarderRepository) => {
+        const sandboxAdapter = new SandboxAdapter();
+        const origAccept = sandboxAdapter.accept.bind(sandboxAdapter);
+        const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          sharedAuditService,
+          [sandboxAdapter],
+          repo,
+        );
+        await forwarderService.onModuleInit();
+        const controller = new ForwarderController(
+          forwarderService,
+          sharedAuditService,
+          regulatoryRegistryService,
+        );
+        return { forwarderService, controller, acceptSpy, origAccept };
+      };
+
+      const driverA = "drv-demo-001";
+      const extOrderId = `r12e-real-pg-race-${randomUUID()}`;
+      const instA = await createInstance(repoA);
+      const ingested = await instA.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: extOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-r12e-pg-ing",
+      );
+      createdMirrorOrderIds.push(ingested.mirrorOrderId);
+      await instA.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r12e-pg-bcast",
+      );
+
+      const instB = await createInstance(repoB);
+      let releaseAcceptGate!: () => void;
+      const acceptGate = new Promise<void>((resolve) => {
+        releaseAcceptGate = resolve;
+      });
+      let acceptEntered!: () => void;
+      const acceptEnteredPromise = new Promise<void>((resolve) => {
+        acceptEntered = resolve;
+      });
+      instA.acceptSpy.mockImplementationOnce(async (input) => {
+        acceptEntered();
+        await acceptGate;
+        return instA.origAccept(input);
+      });
+
+      const pA = instA.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "same-request",
+      );
+      await acceptEnteredPromise;
+      const pB = instB.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "same-request",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releaseAcceptGate();
+
+      const [resA, resB] = await Promise.all([pA, pB]);
+      expect(instA.acceptSpy).toHaveBeenCalledTimes(1);
+      expect(instB.acceptSpy).toHaveBeenCalledTimes(0);
+      expect(resA.data.outcome).toBe("accept_pending");
+      expect(resB.data.outcome).toBe("accept_pending");
+      expect(resA.data.actionReceipt?.auditId).toBeTruthy();
+      expect(resB.data.actionReceipt?.auditId).toBe(
+        resA.data.actionReceipt?.auditId,
+      );
+
+      // Direct real-PG SQL checks for claimId uniqueness & no instanceId re-entry
+      const directOrderId = trackOrderId("FWD-pg-r12e-claim");
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: directOrderId,
+            externalOrderId: `ext-${directOrderId}`,
+            status: "broadcasted",
+            offerEpoch: 1,
+            candidateDriverIds: [driverA],
+            updatedAt: "2026-12-15T00:00:01.000Z",
+          }),
+        ],
+      });
+
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: directOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-claim-1",
+          instanceId: "inst-same",
+          claimId: "claim-1",
+        }),
+      ).toBe("acquired");
+
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: directOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-claim-2",
+          instanceId: "inst-same",
+          claimId: "claim-2",
+        }),
+      ).toBe("held_by_other");
+
+      // Backdate Claim #1 so Claim #2 can legitimately reclaim on stale expiry
+      await dbA.query(
+        `
+          UPDATE ops.phase1_forwarded_orders
+          SET record = jsonb_set(
+            record,
+            '{acceptRelayClaim,claimedAt}',
+            to_jsonb($2::text),
+            true
+          )
+          WHERE mirror_order_id = $1
+        `,
+        [directOrderId, new Date(Date.now() - 60_000).toISOString()],
+      );
+
+      expect(
+        await repoB.claimAcceptRelay({
+          mirrorOrderId: directOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-claim-2",
+          instanceId: "inst-same",
+          claimId: "claim-2",
+        }),
+      ).toBe("acquired");
+
+      // Delayed release of Claim #1 (same instanceId, offerEpoch, driverId) must NOT clear Claim #2
+      await repoA.releaseAcceptRelayClaim({
+        mirrorOrderId: directOrderId,
+        offerEpoch: 1,
+        driverId: driverA,
+        instanceId: "inst-same",
+        claimId: "claim-1",
+      });
+
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: directOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-claim-3",
+          instanceId: "inst-other",
+          claimId: "claim-3",
+        }),
+      ).toBe("held_by_other");
+
+      // Valid release of Claim #2 sets 'null'::jsonb; fresh Claim #3 succeeds cleanly
+      await repoB.releaseAcceptRelayClaim({
+        mirrorOrderId: directOrderId,
+        offerEpoch: 1,
+        driverId: driverA,
+        instanceId: "inst-same",
+        claimId: "claim-2",
+      });
+
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: directOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-claim-3",
+          instanceId: "inst-other",
+          claimId: "claim-3",
+        }),
+      ).toBe("acquired");
+
+      // Advance offerEpoch to 2; stale offerEpoch 1 claim must return not_acquired
+      await repoB.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: directOrderId,
+            externalOrderId: `ext-${directOrderId}`,
+            status: "broadcasted",
+            offerEpoch: 2,
+            candidateDriverIds: [driverA],
+            acceptRelayClaim: null,
+            updatedAt: "2026-12-15T00:00:02.000Z",
+          }),
+        ],
+      });
+
+      expect(
+        await repoA.claimAcceptRelay({
+          mirrorOrderId: directOrderId,
+          offerEpoch: 1,
+          driverId: driverA,
+          requestId: "req-pg-stale-round",
+          instanceId: "inst-other",
+          claimId: "claim-4",
+        }),
+      ).toBe("not_acquired");
     });
   },
 );

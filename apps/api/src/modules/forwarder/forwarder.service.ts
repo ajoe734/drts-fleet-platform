@@ -1386,6 +1386,7 @@ export class ForwarderService implements OnModuleInit {
       draft.offerEpoch = nextOfferEpoch;
       draft.status = "broadcasted";
       draft.acceptedDriverId = null;
+      draft.acceptRelayClaim = null;
       draft.candidateDriverIds = [...candidateDriverIds];
       if (canonical.status === "sync_failed") {
         draft.lastSyncError = null;
@@ -1763,7 +1764,15 @@ export class ForwarderService implements OnModuleInit {
             (persisted.updatedAt >= local.updatedAt &&
               (persisted.status !== local.status ||
                 persisted.acceptedDriverId !== local.acceptedDriverId ||
-                persisted.lastNativeStatus !== local.lastNativeStatus)))));
+                persisted.lastNativeStatus !== local.lastNativeStatus ||
+                !this.areStringArraysEqual(
+                  persisted.candidateDriverIds,
+                  local.candidateDriverIds,
+                ) ||
+                !this.areAcceptRelayClaimsEqual(
+                  persisted.acceptRelayClaim,
+                  local.acceptRelayClaim,
+                ))))));
 
     if (shouldAdoptPersisted) {
       const adopted = this.cloneOrder({
@@ -1788,6 +1797,41 @@ export class ForwarderService implements OnModuleInit {
     }
 
     return local;
+  }
+
+  private areStringArraysEqual(
+    left: readonly string[],
+    right: readonly string[],
+  ): boolean {
+    if (left.length !== right.length) {
+      return false;
+    }
+    for (let index = 0; index < left.length; index += 1) {
+      if (left[index] !== right[index]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private areAcceptRelayClaimsEqual(
+    left: ForwardedOrderRecord["acceptRelayClaim"],
+    right: ForwardedOrderRecord["acceptRelayClaim"],
+  ): boolean {
+    if (!left && !right) {
+      return true;
+    }
+    if (!left || !right) {
+      return false;
+    }
+    return (
+      left.offerEpoch === right.offerEpoch &&
+      left.driverId === right.driverId &&
+      left.requestId === right.requestId &&
+      left.instanceId === right.instanceId &&
+      (left.claimId ?? null) === (right.claimId ?? null) &&
+      left.claimedAt === right.claimedAt
+    );
   }
 
   private hydrateOrderAuditState(order: ForwardedOrderRecord): void {
@@ -2304,26 +2348,19 @@ export class ForwarderService implements OnModuleInit {
 
       if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
         // `inFlightDriverAcceptRelays` above only dedupes concurrent calls
-        // within THIS process; a second service instance racing the same
-        // relay has no visibility into it and would independently call the
-        // adapter a second time for the same order+round+driver. Claim the
-        // right to call the adapter on the shared canonical row first: the
-        // loser must wait for/adopt the winner's commit instead of
-        // double-dispatching the accept to the platform.
+        // within THIS process; any competing caller (cross-instance or
+        // same-process) must acquire an exclusive persisted claim with a
+        // unique `claimId` before calling the platform adapter.
+        const claimId = randomUUID();
         const claimOutcome = await this.forwarderRepository.claimAcceptRelay({
           mirrorOrderId: orderId,
           offerEpoch: currentOfferEpoch,
           driverId: command.driverId,
           requestId: effectiveRequestId,
           instanceId: this.instanceId,
+          claimId,
         });
         if (claimOutcome !== "acquired") {
-          // `not_acquired`/`already_completed` mean the order itself has
-          // moved on (round advanced, candidate removed, or already
-          // terminal) rather than merely losing a live race to another
-          // instance — re-read and let the SAME early-return/throw path the
-          // rest of this method already uses report the authoritative
-          // outcome. Only `held_by_other` is worth polling for.
           await this.refreshOrderFromRepository(orderId);
           const { earlyReturn } = this.resolveStaleRelayState(
             orderId,
@@ -2342,6 +2379,14 @@ export class ForwarderService implements OnModuleInit {
             if (resolved) {
               return resolved;
             }
+            const postWaitState = this.resolveStaleRelayState(
+              orderId,
+              command.driverId,
+              currentOfferEpoch,
+            );
+            if (postWaitState.earlyReturn) {
+              return postWaitState.earlyReturn;
+            }
           }
           throw new ApiRequestError(
             HttpStatus.BAD_GATEWAY,
@@ -2351,16 +2396,26 @@ export class ForwarderService implements OnModuleInit {
             true,
           );
         }
-        // Claim acquired: close the window between "claim granted" and
-        // "adapter actually dispatched" by re-reading the order one more
-        // time before ever calling out. A round-advance, candidate
-        // removal, terminal-state transition, or newly activated matching
-        // suppression committed by another instance during the claim's own
-        // await must still block the dispatch — the claim row being ours
-        // does not make the underlying order state ours to act on. If this
-        // re-check invalidates the attempt, release OUR claim (by full
-        // possession identity, never clearing a different holder) and
-        // never call the adapter at all.
+
+        const releaseOwnClaim = () =>
+          this.forwarderRepository!.releaseAcceptRelayClaim({
+            mirrorOrderId: orderId,
+            offerEpoch: currentOfferEpoch,
+            driverId: command.driverId,
+            instanceId: this.instanceId,
+            claimId,
+          });
+        const ownsCurrentClaim = (order: ForwardedOrderRecord): boolean => {
+          const activeClaim = order.acceptRelayClaim;
+          return Boolean(
+            activeClaim &&
+            activeClaim.claimId === claimId &&
+            activeClaim.instanceId === this.instanceId &&
+            activeClaim.offerEpoch === currentOfferEpoch &&
+            activeClaim.driverId === command.driverId,
+          );
+        };
+
         try {
           await this.refreshOrderFromRepository(orderId);
           const postClaimCheck = this.resolveStaleRelayState(
@@ -2369,13 +2424,17 @@ export class ForwarderService implements OnModuleInit {
             currentOfferEpoch,
           );
           if (postClaimCheck.earlyReturn) {
-            await this.forwarderRepository.releaseAcceptRelayClaim({
-              mirrorOrderId: orderId,
-              offerEpoch: currentOfferEpoch,
-              driverId: command.driverId,
-              instanceId: this.instanceId,
-            });
+            await releaseOwnClaim();
             return postClaimCheck.earlyReturn;
+          }
+          if (!ownsCurrentClaim(postClaimCheck.fresh)) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_GATEWAY,
+              "FORWARDER_ACCEPT_RELAY_FAILED",
+              "Accept relay claim ownership could not be confirmed before dispatch; retry.",
+              { orderId, driverId: command.driverId },
+              true,
+            );
           }
           const suppressionCheck =
             this.assertDriverAcceptMatchingSuppressionClear(
@@ -2389,14 +2448,72 @@ export class ForwarderService implements OnModuleInit {
           ) {
             await suppressionCheck;
           }
-          finalOrderState = postClaimCheck.fresh;
+          // Authoritative re-verification after the final suppression wait:
+          // verify canonical round, status, candidate eligibility, claim
+          // ownership, and suppression state all still hold before calling
+          // adapter.accept.
+          const authoritativeAfterWait =
+            await this.forwarderRepository.findOrderByMirrorId(orderId);
+          if (!authoritativeAfterWait) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_GATEWAY,
+              "FORWARDER_ACCEPT_RELAY_FAILED",
+              "Authoritative forwarded order state could not be confirmed before dispatch; retry.",
+              { orderId, driverId: command.driverId },
+              true,
+            );
+          }
+          const mergedAfterWait = this.mergePersistedOrderState(
+            this.requireOrder(orderId),
+            authoritativeAfterWait,
+          );
+          const finalPostWaitCheck = this.resolveStaleRelayState(
+            orderId,
+            command.driverId,
+            currentOfferEpoch,
+          );
+          if (finalPostWaitCheck.earlyReturn) {
+            await releaseOwnClaim();
+            return finalPostWaitCheck.earlyReturn;
+          }
+          if (
+            this.resolveRestoredOfferEpoch(authoritativeAfterWait) !==
+              currentOfferEpoch ||
+            authoritativeAfterWait.status !== "broadcasted" ||
+            !authoritativeAfterWait.candidateDriverIds.includes(
+              command.driverId,
+            ) ||
+            !ownsCurrentClaim(authoritativeAfterWait)
+          ) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_GATEWAY,
+              "FORWARDER_ACCEPT_RELAY_FAILED",
+              "Forwarded order eligibility or accept relay claim changed before dispatch; retry.",
+              { orderId, driverId: command.driverId },
+              true,
+            );
+          }
+          if (
+            this.isDriverAcceptMatchingSuppressedNow(
+              mergedAfterWait,
+              command.driverId,
+            )
+          ) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "MATCHING_SUPPRESSED",
+              "Driver has an active matching suppression and cannot accept this order.",
+              {
+                driverId: command.driverId,
+                taskId: orderId,
+                orderId,
+                disabledReasonCode: "MATCHING_SUPPRESSED",
+              },
+            );
+          }
+          finalOrderState = finalPostWaitCheck.fresh;
         } catch (error) {
-          await this.forwarderRepository.releaseAcceptRelayClaim({
-            mirrorOrderId: orderId,
-            offerEpoch: currentOfferEpoch,
-            driverId: command.driverId,
-            instanceId: this.instanceId,
-          });
+          await releaseOwnClaim();
           throw error;
         }
       }
@@ -2551,6 +2668,7 @@ export class ForwarderService implements OnModuleInit {
         const draft = this.cloneOrder(fresh);
         draft.status = "accept_pending";
         draft.acceptedDriverId = command.driverId;
+        draft.acceptRelayClaim = null;
         draft.lastSyncError = null;
         if (!draft.manualFallback.required) {
           draft.manualFallback = {
@@ -3842,6 +3960,13 @@ export class ForwarderService implements OnModuleInit {
       reconciliationJob: normalized.reconciliationJob
         ? { ...normalized.reconciliationJob }
         : null,
+      ...(normalized.acceptRelayClaim !== undefined
+        ? {
+            acceptRelayClaim: normalized.acceptRelayClaim
+              ? { ...normalized.acceptRelayClaim }
+              : null,
+          }
+        : {}),
       ...(normalized.driverActionAudits !== undefined
         ? {
             driverActionAudits: normalized.driverActionAudits.map((entry) => ({

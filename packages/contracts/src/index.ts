@@ -7136,10 +7136,12 @@ export interface ForwardedOrderAcceptRelayClaim {
   requestId: string;
   // Identifies the SERVICE PROCESS INSTANCE holding this claim (distinct
   // from `requestId`, which a retried client request can legitimately reuse
-  // across two different instances, e.g. behind a load balancer). Lets a
-  // losing instance tell "this is my own earlier claim" apart from "another
-  // instance already holds this exact round+driver".
+  // across two different instances, e.g. behind a load balancer).
   instanceId: string;
+  // Uniquely identifies this specific claim acquisition so neither
+  // same-process concurrent callers nor a delayed release from an earlier
+  // expired acquisition can collide with a newer claim holder.
+  claimId?: string;
   claimedAt: string;
 }
 

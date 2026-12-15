@@ -64,6 +64,140 @@ function opsIdentity(): BootstrapRequestIdentity {
   };
 }
 
+function handleForwardedOrderClaimAndReadbackQuery(
+  sql: string,
+  params: readonly unknown[] | undefined,
+  store: {
+    get: (mirrorOrderId: string) => Record<string, unknown> | undefined;
+    set: (mirrorOrderId: string, record: Record<string, unknown>) => void;
+    values: () => Iterable<Record<string, unknown>>;
+  },
+): { rows: unknown[]; rowCount: number } | null {
+  if (
+    sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+    sql.includes("'null'::jsonb")
+  ) {
+    const mirrorOrderId = String(params?.[0]);
+    const instanceId = String(params?.[1]);
+    const offerEpoch = Number(params?.[2]);
+    const driverId = String(params?.[3]);
+    const claimId = String(params?.[4]);
+    const existing = store.get(mirrorOrderId);
+    const existingClaim = existing?.acceptRelayClaim as
+      | {
+          offerEpoch?: number;
+          driverId?: string;
+          instanceId?: string;
+          claimId?: string;
+        }
+      | null
+      | undefined;
+    if (
+      existing &&
+      existingClaim &&
+      typeof existingClaim === "object" &&
+      existingClaim.instanceId === instanceId &&
+      Number(existingClaim.offerEpoch) === offerEpoch &&
+      existingClaim.driverId === driverId &&
+      existingClaim.claimId === claimId
+    ) {
+      const updated = JSON.parse(JSON.stringify(existing)) as Record<
+        string,
+        unknown
+      >;
+      updated.acceptRelayClaim = null;
+      store.set(mirrorOrderId, updated);
+      return { rows: [], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  }
+  if (
+    sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+    sql.includes("acceptRelayClaim")
+  ) {
+    const mirrorOrderId = String(params?.[0]);
+    const claim = JSON.parse(String(params?.[1])) as Record<string, unknown>;
+    const offerEpoch = Number(params?.[2]);
+    const driverId = String(params?.[3]);
+    const staleBefore = String(params?.[4]);
+    const existing = store.get(mirrorOrderId);
+    if (!existing) {
+      return { rows: [], rowCount: 0 };
+    }
+    const orderEligible =
+      existing.status === "broadcasted" &&
+      typeof existing.offerEpoch === "number" &&
+      Number.isFinite(existing.offerEpoch) &&
+      existing.offerEpoch === offerEpoch &&
+      Array.isArray(existing.candidateDriverIds) &&
+      (existing.candidateDriverIds as string[]).includes(driverId);
+    if (!orderEligible) {
+      return { rows: [], rowCount: 0 };
+    }
+    const existingClaim = existing.acceptRelayClaim as
+      | {
+          offerEpoch?: number;
+          driverId?: string;
+          claimedAt?: string;
+        }
+      | null
+      | undefined;
+    const claimAvailable =
+      !existingClaim ||
+      typeof existingClaim !== "object" ||
+      Number(existingClaim.offerEpoch) !== offerEpoch ||
+      existingClaim.driverId !== driverId ||
+      !existingClaim.claimedAt ||
+      existingClaim.claimedAt < staleBefore;
+    if (!claimAvailable) {
+      return { rows: [], rowCount: 0 };
+    }
+    const updated = JSON.parse(JSON.stringify(existing)) as Record<
+      string,
+      unknown
+    >;
+    updated.acceptRelayClaim = claim;
+    store.set(mirrorOrderId, updated);
+    return { rows: [], rowCount: 1 };
+  }
+  if (
+    sql.includes("FROM ops.phase1_forwarded_orders") &&
+    sql.includes("WHERE mirror_order_id")
+  ) {
+    const found = store.get(String(params?.[0]));
+    return found
+      ? { rows: [{ record: JSON.parse(JSON.stringify(found)) }], rowCount: 1 }
+      : { rows: [], rowCount: 0 };
+  }
+  if (
+    sql.includes("FROM ops.phase1_forwarded_orders") &&
+    sql.includes("WHERE platform_code")
+  ) {
+    const platformCode = String(params?.[0]);
+    const externalOrderId = String(params?.[1]);
+    let found: Record<string, unknown> | undefined;
+    for (const rec of store.values()) {
+      if (
+        rec.platformCode === platformCode &&
+        rec.externalOrderId === externalOrderId
+      ) {
+        found = rec;
+        break;
+      }
+    }
+    return found
+      ? { rows: [{ record: JSON.parse(JSON.stringify(found)) }], rowCount: 1 }
+      : { rows: [], rowCount: 0 };
+  }
+  if (sql.includes("FROM ops.phase1_forwarded_orders")) {
+    const rows = [...store.values()].map((record) => ({
+      record: JSON.parse(JSON.stringify(record)),
+    }));
+    return { rows, rowCount: rows.length };
+  }
+  return null;
+}
+
 describe("ForwarderController", () => {
   it("wraps Grab Taiwan webhook ingestion in the standard success envelope", async () => {
     const forwarderService = {
@@ -3897,13 +4031,27 @@ describe("ForwarderController", () => {
           storedHealth.set(platformCode, jsonRecord);
           return { rows: [], rowCount: 1 };
         }
-        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
-          return {
-            rows: [...storedOrders.values()].map((raw) => ({
-              record: JSON.parse(raw),
-            })),
-            rowCount: storedOrders.size,
-          };
+        const handledOrderSql = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => {
+              const raw = storedOrders.get(id);
+              return raw
+                ? (JSON.parse(raw) as Record<string, unknown>)
+                : undefined;
+            },
+            set: (id, record) => {
+              storedOrders.set(id, JSON.stringify(record));
+            },
+            values: () =>
+              [...storedOrders.values()].map(
+                (raw) => JSON.parse(raw) as Record<string, unknown>,
+              ),
+          },
+        );
+        if (handledOrderSql) {
+          return handledOrderSql;
         }
         if (sql.includes("FROM ops.phase1_adapter_health")) {
           return {
@@ -5054,7 +5202,7 @@ describe("ForwarderController", () => {
   it("lets a list/detail read discover an order ingested after its own onModuleInit hydration and sync a terminal state another instance already committed (R12-D)", async () => {
     const driverA = "drv-demo-001";
     const driverB = "drv-demo-004";
-    const storedOrders = new Map<string, unknown>();
+    const storedOrders = new Map<string, Record<string, unknown>>();
 
     const dbStub = {
       isEnabled: () => true,
@@ -5062,43 +5210,28 @@ describe("ForwarderController", () => {
         if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
           const mirrorOrderId = String(params?.[0]);
           const jsonRecord = String(params?.[6]);
-          storedOrders.set(mirrorOrderId, JSON.parse(jsonRecord));
+          storedOrders.set(
+            mirrorOrderId,
+            JSON.parse(jsonRecord) as Record<string, unknown>,
+          );
           return { rows: [], rowCount: 1 };
         }
         if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
           return { rows: [], rowCount: 1 };
         }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE mirror_order_id")
-        ) {
-          const found = storedOrders.get(String(params?.[0]));
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE platform_code")
-        ) {
-          const platformCode = String(params?.[0]);
-          const externalOrderId = String(params?.[1]);
-          const found = [...storedOrders.values()].find(
-            (rec) =>
-              (rec as { platformCode?: string; externalOrderId?: string })
-                .platformCode === platformCode &&
-              (rec as { platformCode?: string; externalOrderId?: string })
-                .externalOrderId === externalOrderId,
-          );
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
-          return {
-            rows: [...storedOrders.values()].map((record) => ({ record })),
-            rowCount: storedOrders.size,
-          };
+        const handledOrderSql = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => storedOrders.get(id),
+            set: (id, record) => {
+              storedOrders.set(id, record);
+            },
+            values: () => storedOrders.values(),
+          },
+        );
+        if (handledOrderSql) {
+          return handledOrderSql;
         }
         return { rows: [], rowCount: 0 };
       }),
@@ -5242,66 +5375,19 @@ describe("ForwarderController", () => {
         if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
           return { rows: [], rowCount: 1 };
         }
-        if (
-          sql.includes("UPDATE ops.phase1_forwarded_orders") &&
-          sql.includes("acceptRelayClaim")
-        ) {
-          const mirrorOrderId = String(params?.[0]);
-          const claim = JSON.parse(String(params?.[1])) as {
-            offerEpoch: number;
-            driverId: string;
-            claimedAt: string;
-          };
-          const offerEpoch = Number(params?.[2]);
-          const driverId = String(params?.[3]);
-          const staleBefore = String(params?.[4]);
-          const existing = storedOrders.get(mirrorOrderId);
-          if (!existing) return { rows: [], rowCount: 0 };
-          const existingClaim = existing.acceptRelayClaim as
-            | { offerEpoch: number; driverId: string; claimedAt: string }
-            | null
-            | undefined;
-          const canClaim =
-            !existingClaim ||
-            existingClaim.offerEpoch !== offerEpoch ||
-            existingClaim.driverId !== driverId ||
-            existingClaim.claimedAt < staleBefore;
-          if (!canClaim) return { rows: [], rowCount: 0 };
-          existing.acceptRelayClaim = claim;
-          storedOrders.set(mirrorOrderId, existing);
-          return { rows: [], rowCount: 1 };
-        }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE mirror_order_id")
-        ) {
-          const found = storedOrders.get(String(params?.[0]));
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE platform_code")
-        ) {
-          const platformCode = String(params?.[0]);
-          const externalOrderId = String(params?.[1]);
-          const found = [...storedOrders.values()].find(
-            (rec) =>
-              (rec as { platformCode?: string; externalOrderId?: string })
-                .platformCode === platformCode &&
-              (rec as { platformCode?: string; externalOrderId?: string })
-                .externalOrderId === externalOrderId,
-          );
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
-          return {
-            rows: [...storedOrders.values()].map((record) => ({ record })),
-            rowCount: storedOrders.size,
-          };
+        const handledOrderSql = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => storedOrders.get(id),
+            set: (id, record) => {
+              storedOrders.set(id, record);
+            },
+            values: () => storedOrders.values(),
+          },
+        );
+        if (handledOrderSql) {
+          return handledOrderSql;
         }
         return { rows: [], rowCount: 0 };
       }),
@@ -5428,106 +5514,19 @@ describe("ForwarderController", () => {
         if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
           return { rows: [], rowCount: 1 };
         }
-        if (
-          sql.includes("UPDATE ops.phase1_forwarded_orders") &&
-          sql.includes("'null'::jsonb")
-        ) {
-          const mirrorOrderId = String(params?.[0]);
-          const instanceId = String(params?.[1]);
-          const offerEpoch = Number(params?.[2]);
-          const driverId = String(params?.[3]);
-          const existing = storedOrders.get(mirrorOrderId);
-          const existingClaim = existing?.acceptRelayClaim as
-            | { offerEpoch: number; driverId: string; instanceId: string }
-            | null
-            | undefined;
-          if (
-            existing &&
-            existingClaim &&
-            existingClaim.instanceId === instanceId &&
-            existingClaim.offerEpoch === offerEpoch &&
-            existingClaim.driverId === driverId
-          ) {
-            existing.acceptRelayClaim = null;
-            storedOrders.set(mirrorOrderId, existing);
-            return { rows: [], rowCount: 1 };
-          }
-          return { rows: [], rowCount: 0 };
-        }
-        if (
-          sql.includes("UPDATE ops.phase1_forwarded_orders") &&
-          sql.includes("acceptRelayClaim")
-        ) {
-          const mirrorOrderId = String(params?.[0]);
-          const claim = JSON.parse(String(params?.[1])) as {
-            offerEpoch: number;
-            driverId: string;
-            instanceId: string;
-            claimedAt: string;
-          };
-          const offerEpoch = Number(params?.[2]);
-          const driverId = String(params?.[3]);
-          const staleBefore = String(params?.[4]);
-          const instanceId = String(params?.[5]);
-          const existing = storedOrders.get(mirrorOrderId);
-          if (!existing) return { rows: [], rowCount: 0 };
-          const orderEligible =
-            existing.status === "broadcasted" &&
-            Number(existing.offerEpoch) === offerEpoch &&
-            Array.isArray(existing.candidateDriverIds) &&
-            (existing.candidateDriverIds as string[]).includes(driverId);
-          if (!orderEligible) return { rows: [], rowCount: 0 };
-          const existingClaim = existing.acceptRelayClaim as
-            | {
-                offerEpoch: number;
-                driverId: string;
-                instanceId: string;
-                claimedAt: string;
-              }
-            | null
-            | undefined;
-          const claimAvailable =
-            !existingClaim ||
-            existingClaim.offerEpoch !== offerEpoch ||
-            existingClaim.driverId !== driverId ||
-            existingClaim.instanceId === instanceId ||
-            existingClaim.claimedAt < staleBefore;
-          if (!claimAvailable) return { rows: [], rowCount: 0 };
-          existing.acceptRelayClaim = claim;
-          storedOrders.set(mirrorOrderId, existing);
-          return { rows: [], rowCount: 1 };
-        }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE mirror_order_id")
-        ) {
-          const found = storedOrders.get(String(params?.[0]));
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE platform_code")
-        ) {
-          const platformCode = String(params?.[0]);
-          const externalOrderId = String(params?.[1]);
-          const found = [...storedOrders.values()].find(
-            (rec) =>
-              (rec as { platformCode?: string; externalOrderId?: string })
-                .platformCode === platformCode &&
-              (rec as { platformCode?: string; externalOrderId?: string })
-                .externalOrderId === externalOrderId,
-          );
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
-          return {
-            rows: [...storedOrders.values()].map((record) => ({ record })),
-            rowCount: storedOrders.size,
-          };
+        const handledOrderSql = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => storedOrders.get(id),
+            set: (id, record) => {
+              storedOrders.set(id, record);
+            },
+            values: () => storedOrders.values(),
+          },
+        );
+        if (handledOrderSql) {
+          return handledOrderSql;
         }
         return { rows: [], rowCount: 0 };
       }),
@@ -5961,6 +5960,606 @@ describe("ForwarderController", () => {
     expect(relayResult.data.status).toBe("accept_pending");
   });
 
+  it("never fails open on zero-row CAS when readback finds no order, no claim, or an expired claim (R12-E fail-closed readback)", async () => {
+    const driverA = "drv-demo-001";
+    type ReadbackScenario = "missing_order" | "no_claim" | "expired_claim";
+
+    const runScenario = async (scenario: ReadbackScenario) => {
+      const storedOrders = new Map<string, Record<string, unknown>>();
+      let forceZeroCasUpdate = false;
+
+      const dbStub = {
+        isEnabled: () => true,
+        query: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+            const mirrorOrderId = String(params?.[0]);
+            const jsonRecord = String(params?.[6]);
+            storedOrders.set(
+              mirrorOrderId,
+              JSON.parse(jsonRecord) as Record<string, unknown>,
+            );
+            return { rows: [], rowCount: 1 };
+          }
+          if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+            return { rows: [], rowCount: 1 };
+          }
+          if (
+            sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+            sql.includes("acceptRelayClaim")
+          ) {
+            if (forceZeroCasUpdate) {
+              return { rows: [], rowCount: 0 };
+            }
+            return { rows: [], rowCount: 1 };
+          }
+          if (
+            sql.includes("FROM ops.phase1_forwarded_orders") &&
+            sql.includes("WHERE mirror_order_id")
+          ) {
+            if (scenario === "missing_order") {
+              return { rows: [], rowCount: 0 };
+            }
+            const found = storedOrders.get(String(params?.[0]));
+            if (!found) {
+              return { rows: [], rowCount: 0 };
+            }
+            const clone = JSON.parse(JSON.stringify(found)) as Record<
+              string,
+              unknown
+            >;
+            if (scenario === "no_claim") {
+              clone.acceptRelayClaim = null;
+            } else if (scenario === "expired_claim") {
+              clone.acceptRelayClaim = {
+                offerEpoch: Number(clone.offerEpoch ?? 1),
+                driverId: driverA,
+                requestId: "req-expired",
+                instanceId: "inst-expired",
+                claimId: "claim-expired",
+                claimedAt: new Date(Date.now() - 60_000).toISOString(),
+              };
+            }
+            return { rows: [{ record: clone }], rowCount: 1 };
+          }
+          if (
+            sql.includes("FROM ops.phase1_forwarded_orders") &&
+            sql.includes("WHERE platform_code")
+          ) {
+            const platformCode = String(params?.[0]);
+            const externalOrderId = String(params?.[1]);
+            const found = [...storedOrders.values()].find(
+              (rec) =>
+                (rec as { platformCode?: string; externalOrderId?: string })
+                  .platformCode === platformCode &&
+                (rec as { platformCode?: string; externalOrderId?: string })
+                  .externalOrderId === externalOrderId,
+            );
+            return found
+              ? {
+                  rows: [{ record: JSON.parse(JSON.stringify(found)) }],
+                  rowCount: 1,
+                }
+              : { rows: [], rowCount: 0 };
+          }
+          if (sql.includes("FROM ops.phase1_forwarded_orders")) {
+            return {
+              rows: [...storedOrders.values()].map((record) => ({
+                record: JSON.parse(JSON.stringify(record)),
+              })),
+              rowCount: storedOrders.size,
+            };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+      };
+
+      const forwarderRepository = new ForwarderRepository(dbStub as never);
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async () => [],
+        } as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+      );
+
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `r12e-fail-closed-${scenario}`,
+        },
+        `req-ing-${scenario}`,
+      );
+      await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-bcast-${scenario}`,
+      );
+
+      forceZeroCasUpdate = true;
+      const directClaimOutcome = await forwarderRepository.claimAcceptRelay({
+        mirrorOrderId: ingested.mirrorOrderId,
+        offerEpoch: 1,
+        driverId: driverA,
+        requestId: `req-direct-${scenario}`,
+        instanceId: "inst-direct",
+        claimId: `claim-direct-${scenario}`,
+      });
+      expect(directClaimOutcome).toBe("not_acquired");
+
+      await expect(
+        controller.acceptForwardedOrder(
+          ingested.mirrorOrderId,
+          driverIdentity(driverA),
+          {},
+          `req-ctrl-${scenario}`,
+        ),
+      ).rejects.toMatchObject({
+        status: 502,
+        code: "FORWARDER_ACCEPT_RELAY_FAILED",
+      });
+      expect(acceptSpy).toHaveBeenCalledTimes(0);
+    };
+
+    await runScenario("missing_order");
+    await runScenario("no_claim");
+    await runScenario("expired_claim");
+  });
+
+  it("blocks same-process (same instanceId) competing claim acquisition and prevents delayed old-holder release from clearing a newer claim (R12-E same-process & delayed-release)", async () => {
+    const driverA = "drv-demo-001";
+    const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+    const capturedClaimSqls: string[] = [];
+    const capturedReleaseSqls: string[] = [];
+    const dbService = (
+      forwarderRepository as unknown as {
+        databaseService: {
+          query: (sql: string, params?: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).databaseService;
+    const origQuery = dbService.query;
+    dbService.query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (
+        sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+        sql.includes("'null'::jsonb")
+      ) {
+        capturedReleaseSqls.push(sql);
+      } else if (
+        sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+        sql.includes("acceptRelayClaim")
+      ) {
+        capturedClaimSqls.push(sql);
+      }
+      return origQuery(sql, params);
+    });
+
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => [],
+      } as never,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+      forwarderRepository,
+    );
+    await forwarderService.onModuleInit();
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    const ingested = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r12e-same-proc-and-release",
+      },
+      "req-r12e-sp-ing",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r12e-sp-bcast",
+    );
+
+    const sameProcessInstanceId = (
+      forwarderService as unknown as { instanceId: string }
+    ).instanceId;
+
+    // 1) Two competing claim acquisitions with the SAME instanceId must not re-enter.
+    const claim1Input = {
+      mirrorOrderId: ingested.mirrorOrderId,
+      offerEpoch: 1,
+      driverId: driverA,
+      requestId: "req-same-proc-1",
+      instanceId: sameProcessInstanceId,
+      claimId: "claim-same-proc-1",
+    };
+    const claim2Input = {
+      mirrorOrderId: ingested.mirrorOrderId,
+      offerEpoch: 1,
+      driverId: driverA,
+      requestId: "req-same-proc-2",
+      instanceId: sameProcessInstanceId,
+      claimId: "claim-same-proc-2",
+    };
+
+    expect(await forwarderRepository.claimAcceptRelay(claim1Input)).toBe(
+      "acquired",
+    );
+    expect(await forwarderRepository.claimAcceptRelay(claim2Input)).toBe(
+      "held_by_other",
+    );
+    expect(capturedClaimSqls.length).toBeGreaterThanOrEqual(2);
+    expect(capturedClaimSqls[0]).not.toContain(
+      "(record->'acceptRelayClaim'->>'instanceId') =",
+    );
+    expect(
+      (
+        storedOrders.get(ingested.mirrorOrderId)?.acceptRelayClaim as {
+          claimId?: string;
+        }
+      )?.claimId,
+    ).toBe("claim-same-proc-1");
+
+    // 2) While Claim #1 (same instanceId) is active, an incoming controller.acceptForwardedOrder
+    //    from this same process must wait/adopt instead of re-entering and dispatching.
+    //    Simulate Claim #1 finishing cleanly after 30ms.
+    setTimeout(() => {
+      const current = storedOrders.get(ingested.mirrorOrderId)!;
+      current.status = "accept_pending";
+      current.acceptedDriverId = driverA;
+      current.updatedAt = new Date(Date.now() + 1000).toISOString();
+      current.driverActionAudits = [
+        {
+          auditId: "aud-prior-same-proc",
+          requestId: "req-same-proc-1",
+          actionName: "relay_driver_accept",
+          driverId: driverA,
+          offerEpoch: 1,
+          action: "accept",
+          actorType: "ops_user",
+          tenantId: null,
+          createdAt: current.updatedAt,
+        },
+      ];
+    }, 30);
+    const adoptedRes = await controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "req-same-proc-competing",
+    );
+    expect(adoptedRes.data.outcome).toBe("accept_pending");
+    expect(adoptedRes.data.actionReceipt?.auditId).toBe("aud-prior-same-proc");
+    expect(acceptSpy).toHaveBeenCalledTimes(0);
+
+    // 3) Delayed release from expired Claim #1 must NOT clear Claim #2 even when
+    //    instanceId, offerEpoch, and driverId are all identical.
+    const order2 = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r12e-delayed-release",
+      },
+      "req-r12e-dr-ing",
+    );
+    await forwarderService.broadcastOrder(
+      order2.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r12e-dr-bcast",
+    );
+    const oldClaim = {
+      mirrorOrderId: order2.mirrorOrderId,
+      offerEpoch: 1,
+      driverId: driverA,
+      requestId: "req-dr-shared",
+      instanceId: sameProcessInstanceId,
+      claimId: "claim-old-1",
+    };
+    const newClaim = {
+      mirrorOrderId: order2.mirrorOrderId,
+      offerEpoch: 1,
+      driverId: driverA,
+      requestId: "req-dr-shared",
+      instanceId: sameProcessInstanceId,
+      claimId: "claim-new-2",
+    };
+    expect(await forwarderRepository.claimAcceptRelay(oldClaim)).toBe(
+      "acquired",
+    );
+    // Expire Claim #1 on the stored row
+    const row2 = storedOrders.get(order2.mirrorOrderId)!;
+    (row2.acceptRelayClaim as { claimedAt: string }).claimedAt = new Date(
+      Date.now() - 60_000,
+    ).toISOString();
+
+    expect(await forwarderRepository.claimAcceptRelay(newClaim)).toBe(
+      "acquired",
+    );
+
+    // Delayed release from old holder
+    await forwarderRepository.releaseAcceptRelayClaim(oldClaim);
+    expect(capturedReleaseSqls[0]).toContain(
+      "(record->'acceptRelayClaim'->>'claimId') =",
+    );
+    expect(
+      (
+        storedOrders.get(order2.mirrorOrderId)?.acceptRelayClaim as {
+          claimId?: string;
+        }
+      )?.claimId,
+    ).toBe("claim-new-2");
+
+    // A 3rd competing caller still observes held_by_other (no double dispatch)
+    expect(
+      await forwarderRepository.claimAcceptRelay({
+        ...newClaim,
+        claimId: "claim-third-3",
+      }),
+    ).toBe("held_by_other");
+  });
+
+  it("re-verifies authoritative round, candidate eligibility, claim ownership, and suppression after the final suppression wait before adapter.accept (R12-E post-final-wait)", async () => {
+    const driverA = "drv-demo-001";
+
+    const setupPostFinalWaitHarness = async (externalOrderId: string) => {
+      const { storedOrders, forwarderRepository } =
+        createR12EClaimRaceHarness();
+      const auditNotificationService = new AuditNotificationService();
+      let suppressionActive = false;
+      let pauseNextSuppressionLoad = false;
+      let suppressionPausedResolve!: () => void;
+      const suppressionPausedPromise = new Promise<void>((resolve) => {
+        suppressionPausedResolve = resolve;
+      });
+      let releaseSuppressionGate!: () => void;
+      const suppressionGate = new Promise<void>((resolve) => {
+        releaseSuppressionGate = resolve;
+      });
+
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: vi.fn(async () => {
+          if (pauseNextSuppressionLoad) {
+            pauseNextSuppressionLoad = false;
+            suppressionPausedResolve();
+            await suppressionGate;
+          }
+          if (!suppressionActive) return [];
+          const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+          return [
+            {
+              source_incident_id: "inc-r12e-pfw-1",
+              driver_id: driverA,
+              active: true,
+              reason_code: "INCIDENT_SUPPRESSION",
+              expires_at: expiresAt,
+              lifted_at: null,
+              updated_at: new Date().toISOString(),
+              record: {
+                suppressionId: "incident:inc-r12e-pfw-1",
+                sourceIncidentId: "inc-r12e-pfw-1",
+                driverId: driverA,
+                reasonCode: "INCIDENT_SUPPRESSION",
+                active: true,
+                platformCode: null,
+                serviceBucket: null,
+                expiresAt,
+                liftedAt: null,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          ];
+        }),
+      };
+
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        registryRepoStub as never,
+      );
+
+      const createInstance = async () => {
+        const sandboxAdapter = new SandboxAdapter();
+        const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          auditNotificationService,
+          [sandboxAdapter],
+          forwarderRepository,
+        );
+        await forwarderService.onModuleInit();
+        const controller = new ForwarderController(
+          forwarderService,
+          auditNotificationService,
+          regulatoryRegistryService,
+        );
+        return { forwarderService, controller, acceptSpy };
+      };
+
+      const writer = await createInstance();
+      const ingested = await writer.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId,
+        },
+        `req-ing-${externalOrderId}`,
+      );
+      await writer.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, "drv-demo-002"] },
+        `req-bcast-${externalOrderId}`,
+      );
+
+      // Arm the post-claim suppression wait pause: only pause the suppression
+      // load that occurs AFTER `claimAcceptRelay` has returned "acquired".
+      const origClaim =
+        forwarderRepository.claimAcceptRelay.bind(forwarderRepository);
+      let armedOnce = false;
+      vi.spyOn(forwarderRepository, "claimAcceptRelay").mockImplementation(
+        async (input) => {
+          const outcome = await origClaim(input);
+          if (outcome === "acquired" && !armedOnce) {
+            armedOnce = true;
+            pauseNextSuppressionLoad = true;
+          }
+          return outcome;
+        },
+      );
+
+      return {
+        storedOrders,
+        writer,
+        createInstance,
+        ingested,
+        suppressionPausedPromise,
+        releaseSuppressionGate,
+        setSuppressionActive: (value: boolean) => {
+          suppressionActive = value;
+        },
+      };
+    };
+
+    // Case A: Round advances during the final suppression wait -> 409 FORWARDED_OFFER_SUPERSEDED, 0 adapter calls
+    {
+      const h = await setupPostFinalWaitHarness("r12e-pfw-round");
+      const peer = await h.createInstance();
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-pfw-round",
+      );
+      await h.suppressionPausedPromise;
+      await peer.forwarderService.broadcastOrder(
+        h.ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, "drv-demo-002"] },
+        "req-pfw-round-2",
+      );
+      h.releaseSuppressionGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 409,
+        code: "FORWARDED_OFFER_SUPERSEDED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // Case B: Driver removed from candidates during the final suppression wait -> 404 DRIVER_TASK_VIEW_NOT_FOUND, 0 adapter calls
+    {
+      const h = await setupPostFinalWaitHarness("r12e-pfw-candidate");
+      const peer = await h.createInstance();
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-pfw-candidate",
+      );
+      await h.suppressionPausedPromise;
+      await peer.controller.rejectForwardedOrder(
+        h.ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-pfw-candidate-reject",
+      );
+      h.releaseSuppressionGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // Case C: Another holder acquires the claim during the final suppression wait -> 502, 0 adapter calls, 0 false release of new holder's claim
+    {
+      const h = await setupPostFinalWaitHarness("r12e-pfw-claim-lost");
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-pfw-claim-lost",
+      );
+      await h.suppressionPausedPromise;
+      const stored = h.storedOrders.get(h.ingested.mirrorOrderId)!;
+      stored.acceptRelayClaim = {
+        offerEpoch: 1,
+        driverId: driverA,
+        requestId: "req-new-holder",
+        instanceId: "inst-new-holder",
+        claimId: "claim-new-holder",
+        claimedAt: new Date(Date.now() + 5000).toISOString(),
+      };
+      h.releaseSuppressionGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 502,
+        code: "FORWARDER_ACCEPT_RELAY_FAILED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        (
+          h.storedOrders.get(h.ingested.mirrorOrderId)?.acceptRelayClaim as {
+            claimId?: string;
+          }
+        )?.claimId,
+      ).toBe("claim-new-holder");
+    }
+
+    // Case D: Suppression activates during the final suppression wait -> 409 MATCHING_SUPPRESSED, 0 adapter calls, clean release so retry succeeds
+    {
+      const h = await setupPostFinalWaitHarness("r12e-pfw-suppression");
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-pfw-sup",
+      );
+      await h.suppressionPausedPromise;
+      h.setSuppressionActive(true);
+      h.releaseSuppressionGate();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(0);
+
+      h.setSuppressionActive(false);
+      const retry = await h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-pfw-sup-retry",
+      );
+      expect(retry.data.outcome).toBe("accept_pending");
+      expect(h.writer.acceptSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("re-checks full-scope matching suppressions after the final presence lookup in relayDriverAccept and broadcastOrder while keeping distinct serviceBucket orders eligible (R11-B)", async () => {
     const driverId = "drv-demo-001";
     const readWriteIdentity: BootstrapRequestIdentity = {
@@ -6383,30 +6982,34 @@ describe("ForwarderController", () => {
           storedHealth.set(platformCode, jsonRecord);
           return { rows: [], rowCount: 1 };
         }
-        if (
-          sql.includes("FROM ops.phase1_forwarded_orders") &&
-          sql.includes("WHERE platform_code")
-        ) {
-          const platformCode = String(params?.[0]);
-          const externalOrderId = String(params?.[1]);
-          const found = [...storedOrders.values()]
-            .map((entry) => JSON.parse(entry.raw))
-            .find(
-              (rec) =>
-                rec.platformCode === platformCode &&
-                rec.externalOrderId === externalOrderId,
-            );
-          return found
-            ? { rows: [{ record: found }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
-          return {
-            rows: [...storedOrders.values()].map((entry) => ({
-              record: JSON.parse(entry.raw),
-            })),
-            rowCount: storedOrders.size,
-          };
+        const handledOrderSql = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => {
+              const entry = storedOrders.get(id);
+              return entry
+                ? (JSON.parse(entry.raw) as Record<string, unknown>)
+                : undefined;
+            },
+            set: (id, record) => {
+              const existing = storedOrders.get(id);
+              storedOrders.set(id, {
+                updatedAt:
+                  typeof record.updatedAt === "string"
+                    ? record.updatedAt
+                    : (existing?.updatedAt ?? new Date().toISOString()),
+                raw: JSON.stringify(record),
+              });
+            },
+            values: () =>
+              [...storedOrders.values()].map(
+                (entry) => JSON.parse(entry.raw) as Record<string, unknown>,
+              ),
+          },
+        );
+        if (handledOrderSql) {
+          return handledOrderSql;
         }
         if (sql.includes("FROM ops.phase1_adapter_health")) {
           return {
@@ -6633,15 +7236,36 @@ describe("ForwarderController", () => {
   it("emits SQL monotonicity guards in ForwarderRepository and fails honestly on zero-row concurrent epoch races across sync, broadcast, reject, and accept (R11-C)", async () => {
     const capturedSqls: string[] = [];
     const zeroRowAfterFirst = { enabled: false };
+    const storedOrders = new Map<string, Record<string, unknown>>();
     const dbMock = {
       isEnabled: () => true,
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
         capturedSqls.push(sql);
-        if (
-          sql.includes("INSERT INTO ops.phase1_forwarded_orders") &&
-          zeroRowAfterFirst.enabled
-        ) {
-          return { rows: [], rowCount: 0 };
+        if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+          if (zeroRowAfterFirst.enabled) {
+            return { rows: [], rowCount: 0 };
+          }
+          const mirrorOrderId = String(params?.[0]);
+          const jsonRecord = String(params?.[6]);
+          storedOrders.set(
+            mirrorOrderId,
+            JSON.parse(jsonRecord) as Record<string, unknown>,
+          );
+          return { rows: [], rowCount: 1 };
+        }
+        const handledOrderSql = handleForwardedOrderClaimAndReadbackQuery(
+          sql,
+          params,
+          {
+            get: (id) => storedOrders.get(id),
+            set: (id, record) => {
+              storedOrders.set(id, record);
+            },
+            values: () => storedOrders.values(),
+          },
+        );
+        if (handledOrderSql) {
+          return handledOrderSql;
         }
         return { rows: [], rowCount: 1 };
       }),

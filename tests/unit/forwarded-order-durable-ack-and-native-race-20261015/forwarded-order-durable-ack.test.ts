@@ -31,6 +31,142 @@ function driverIdentity(driverId: string): BootstrapRequestIdentity {
 }
 
 /**
+ * Faithful in-memory SQL helper for `ops.phase1_forwarded_orders` conditional
+ * claim UPDATE (`claimAcceptRelay` / `releaseAcceptRelayClaim`) and readback
+ * SELECTs (`WHERE mirror_order_id`, `WHERE platform_code`, bulk `loadState()`).
+ */
+function handleForwardedOrderClaimAndReadbackSql(
+  text: string,
+  values: readonly unknown[] | undefined,
+  store: {
+    get: (mirrorOrderId: string) => Record<string, unknown> | undefined;
+    set: (mirrorOrderId: string, record: Record<string, unknown>) => void;
+    values: () => Iterable<Record<string, unknown>>;
+  },
+  options?: { rejectReadback?: boolean },
+): { rows: unknown[]; rowCount: number } | null {
+  if (!text.includes("ops.phase1_forwarded_orders")) {
+    return null;
+  }
+  if (text.includes("UPDATE") && text.includes("'null'::jsonb")) {
+    const mirrorOrderId = String(values?.[0]);
+    const instanceId = String(values?.[1]);
+    const offerEpoch = Number(values?.[2]);
+    const driverId = String(values?.[3]);
+    const claimId = String(values?.[4]);
+    const existing = store.get(mirrorOrderId);
+    const existingClaim = existing?.acceptRelayClaim as
+      | {
+          offerEpoch?: number;
+          driverId?: string;
+          instanceId?: string;
+          claimId?: string;
+        }
+      | null
+      | undefined;
+    if (
+      existing &&
+      existingClaim &&
+      typeof existingClaim === "object" &&
+      existingClaim.instanceId === instanceId &&
+      Number(existingClaim.offerEpoch) === offerEpoch &&
+      existingClaim.driverId === driverId &&
+      existingClaim.claimId === claimId
+    ) {
+      const updated = JSON.parse(JSON.stringify(existing)) as Record<
+        string,
+        unknown
+      >;
+      updated.acceptRelayClaim = null;
+      store.set(mirrorOrderId, updated);
+      return { rows: [], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  }
+  if (text.includes("UPDATE") && text.includes("acceptRelayClaim")) {
+    const mirrorOrderId = String(values?.[0]);
+    const claim = JSON.parse(String(values?.[1])) as Record<string, unknown>;
+    const offerEpoch = Number(values?.[2]);
+    const driverId = String(values?.[3]);
+    const staleBefore = String(values?.[4]);
+    const existing = store.get(mirrorOrderId);
+    if (!existing) {
+      return { rows: [], rowCount: 0 };
+    }
+    const orderEligible =
+      existing.status === "broadcasted" &&
+      typeof existing.offerEpoch === "number" &&
+      Number.isFinite(existing.offerEpoch) &&
+      existing.offerEpoch === offerEpoch &&
+      Array.isArray(existing.candidateDriverIds) &&
+      (existing.candidateDriverIds as string[]).includes(driverId);
+    if (!orderEligible) {
+      return { rows: [], rowCount: 0 };
+    }
+    const existingClaim = existing.acceptRelayClaim as
+      | {
+          offerEpoch?: number;
+          driverId?: string;
+          claimedAt?: string;
+        }
+      | null
+      | undefined;
+    const claimAvailable =
+      !existingClaim ||
+      typeof existingClaim !== "object" ||
+      Number(existingClaim.offerEpoch) !== offerEpoch ||
+      existingClaim.driverId !== driverId ||
+      !existingClaim.claimedAt ||
+      existingClaim.claimedAt < staleBefore;
+    if (!claimAvailable) {
+      return { rows: [], rowCount: 0 };
+    }
+    const updated = JSON.parse(JSON.stringify(existing)) as Record<
+      string,
+      unknown
+    >;
+    updated.acceptRelayClaim = claim;
+    store.set(mirrorOrderId, updated);
+    return { rows: [], rowCount: 1 };
+  }
+  if (text.includes("SELECT") && text.includes("WHERE mirror_order_id")) {
+    if (options?.rejectReadback) {
+      throw new Error("readback query timed out");
+    }
+    const found = store.get(String(values?.[0]));
+    return found
+      ? { rows: [{ record: JSON.parse(JSON.stringify(found)) }], rowCount: 1 }
+      : { rows: [], rowCount: 0 };
+  }
+  if (text.includes("SELECT") && text.includes("WHERE platform_code")) {
+    if (options?.rejectReadback) {
+      throw new Error("readback query timed out");
+    }
+    const [platformCode, externalOrderId] = values as [string, string];
+    let match: Record<string, unknown> | undefined;
+    for (const record of store.values()) {
+      if (
+        record.platformCode === platformCode &&
+        record.externalOrderId === externalOrderId
+      ) {
+        match = record;
+        break;
+      }
+    }
+    return match
+      ? { rows: [{ record: JSON.parse(JSON.stringify(match)) }], rowCount: 1 }
+      : { rows: [], rowCount: 0 };
+  }
+  if (text.includes("SELECT")) {
+    const rows = [...store.values()].map((record) => ({
+      record: JSON.parse(JSON.stringify(record)),
+    }));
+    return { rows, rowCount: rows.length };
+  }
+  return null;
+}
+
+/**
  * C033-F1 regression coverage: the forwarded mirror command lifecycle must
  * await the repository's durable ACK before publishing audit/HTTP success,
  * and an unconfirmed write must produce an honest degraded state (not a
@@ -162,7 +298,10 @@ function createGatedDatabaseService(gatedStatus: string) {
   let gateHit = false;
 
   const query = vi.fn(
-    async (text: string, values?: readonly unknown[]): Promise<{
+    async (
+      text: string,
+      values?: readonly unknown[],
+    ): Promise<{
       rows: unknown[];
       rowCount: number;
     }> => {
@@ -195,27 +334,26 @@ function createGatedDatabaseService(gatedStatus: string) {
         return { rows: [], rowCount: 1 };
       }
 
-      if (isForwardedOrdersTable && text.includes("SELECT")) {
-        if (text.includes("WHERE platform_code")) {
-          const [platformCode, externalOrderId] = values as [string, string];
-          const match = [...table.values()].find((row) => {
-            const record = row.record as {
-              platformCode: string;
-              externalOrderId: string;
-            };
-            return (
-              record.platformCode === platformCode &&
-              record.externalOrderId === externalOrderId
-            );
+      const handled = handleForwardedOrderClaimAndReadbackSql(text, values, {
+        get: (id) =>
+          table.get(id)?.record as Record<string, unknown> | undefined,
+        set: (id, record) => {
+          const existing = table.get(id);
+          table.set(id, {
+            updatedAt:
+              typeof record.updatedAt === "string"
+                ? record.updatedAt
+                : (existing?.updatedAt ?? new Date().toISOString()),
+            record,
           });
-          return match
-            ? { rows: [{ record: match.record }], rowCount: 1 }
-            : { rows: [], rowCount: 0 };
-        }
-        const rows = [...table.values()].map((row) => ({
-          record: row.record,
-        }));
-        return { rows, rowCount: rows.length };
+        },
+        values: () =>
+          [...table.values()].map(
+            (row) => row.record as Record<string, unknown>,
+          ),
+      });
+      if (handled) {
+        return handled;
       }
 
       return { rows: [], rowCount: 0 };
@@ -223,7 +361,10 @@ function createGatedDatabaseService(gatedStatus: string) {
   );
 
   return {
-    databaseService: { isEnabled: () => true, query } as unknown as DatabaseService,
+    databaseService: {
+      isEnabled: () => true,
+      query,
+    } as unknown as DatabaseService,
     query,
     waitForGateEntered: () => gateEntered,
     releaseGate: (rejectAfter: boolean) => {
@@ -272,29 +413,23 @@ function createRecordingDatabaseService() {
         return { rows: [], rowCount: 1 };
       }
 
-      if (isForwardedOrdersTable && text.includes("WHERE platform_code")) {
-        if (rejectReadback) {
-          throw new Error("readback query timed out");
-        }
-        const [platformCode, externalOrderId] = values as [string, string];
-        const match = [...table.values()].find((record) => {
-          const typed = record as {
-            platformCode: string;
-            externalOrderId: string;
-          };
-          return (
-            typed.platformCode === platformCode &&
-            typed.externalOrderId === externalOrderId
-          );
-        });
-        return match
-          ? { rows: [{ record: match }], rowCount: 1 }
-          : { rows: [], rowCount: 0 };
-      }
-
-      if (isForwardedOrdersTable) {
-        const rows = [...table.values()].map((record) => ({ record }));
-        return { rows, rowCount: rows.length };
+      const handled = handleForwardedOrderClaimAndReadbackSql(
+        text,
+        values,
+        {
+          get: (id) => table.get(id) as Record<string, unknown> | undefined,
+          set: (id, record) => {
+            table.set(id, record);
+          },
+          values: () =>
+            [...table.values()].map(
+              (record) => record as Record<string, unknown>,
+            ),
+        },
+        { rejectReadback },
+      );
+      if (handled) {
+        return handled;
       }
 
       if (text.includes("ops.phase1_adapter_health")) {
@@ -306,7 +441,10 @@ function createRecordingDatabaseService() {
   );
 
   return {
-    databaseService: { isEnabled: () => true, query } as unknown as DatabaseService,
+    databaseService: {
+      isEnabled: () => true,
+      query,
+    } as unknown as DatabaseService,
     setRejectOrderWrites: (value: boolean) => {
       rejectOrderWrites = value;
     },
@@ -322,7 +460,11 @@ function createRecordingDatabaseService() {
     },
     readDurableOrder: (mirrorOrderId: string) =>
       table.get(mirrorOrderId) as
-        | { status: string; acceptedDriverId: string | null; candidateDriverIds: string[] }
+        | {
+            status: string;
+            acceptedDriverId: string | null;
+            candidateDriverIds: string[];
+          }
         | undefined,
   };
 }
@@ -453,9 +595,7 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
     // The mirror identity is unchanged by the failed write.
     expect(persistedOrder.mirrorOrderId).toBe(order.mirrorOrderId);
     expect(persistedOrder.platformCode).toBe(GRAB_TAIWAN_PLATFORM_CODE);
-    expect(persistedOrder.externalOrderId).toBe(
-      "grab-order-ack-failure-001",
-    );
+    expect(persistedOrder.externalOrderId).toBe("grab-order-ack-failure-001");
   });
 
   it("preserves platformCode/externalOrderId/mirror identity when the same ingress is retried after an unconfirmed write", async () => {
@@ -603,13 +743,10 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
 
     // Dispatch can now resolve the previously-unconfirmed mirror through the
     // normal reconciliation command, preserving the same mirror identity.
-    const resolved = await service.completeReconciliation(
-      "FWD-readback-001",
-      {
-        nativeStatus: "confirmed_by_platform",
-        mismatchCount: 0,
-      },
-    );
+    const resolved = await service.completeReconciliation("FWD-readback-001", {
+      nativeStatus: "confirmed_by_platform",
+      mismatchCount: 0,
+    });
 
     expect(resolved.mirrorOrderId).toBe("FWD-readback-001");
     expect(resolved.status).toBe("confirmed_by_platform");
@@ -645,9 +782,9 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
     // newly become visible once candidateDriverIds includes this driver.
     expect(service.getOrder(order.mirrorOrderId).status).toBe("received");
     expect(service.listOrders()[0]!.status).toBe("received");
-    expect(
-      await service.listDriverTaskViewsForRead("driver-ack-001"),
-    ).toEqual([]);
+    expect(await service.listDriverTaskViewsForRead("driver-ack-001")).toEqual(
+      [],
+    );
 
     resolvePersist();
     await broadcastPromise;
@@ -887,8 +1024,12 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
     }
 
     it("preserves a native cancellation over a stale accept write even when the accept's own durable write ultimately fails (late rejection)", async () => {
-      const { databaseService, waitForGateEntered, releaseGate, readDurableOrder } =
-        createGatedDatabaseService("accept_pending");
+      const {
+        databaseService,
+        waitForGateEntered,
+        releaseGate,
+        readDurableOrder,
+      } = createGatedDatabaseService("accept_pending");
       const { service, controller, order } =
         await setupBroadcastedOrder(databaseService);
 
@@ -952,8 +1093,12 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
     });
 
     it("preserves a native cancellation over a stale accept write even when the accept's own durable write ultimately succeeds (late success)", async () => {
-      const { databaseService, waitForGateEntered, releaseGate, readDurableOrder } =
-        createGatedDatabaseService("accept_pending");
+      const {
+        databaseService,
+        waitForGateEntered,
+        releaseGate,
+        readDurableOrder,
+      } = createGatedDatabaseService("accept_pending");
       const { service, controller, order } =
         await setupBroadcastedOrder(databaseService);
 
@@ -1038,7 +1183,10 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
               // turn.
               await new Promise((resolve) => setTimeout(resolve, 10));
             }
-            table.set(mirrorOrderId as string, JSON.parse(recordJson as string));
+            table.set(
+              mirrorOrderId as string,
+              JSON.parse(recordJson as string),
+            );
             if (armed) {
               orderWriteSettledBeforeBatchReturns = !batchReturned;
             }
@@ -1049,6 +1197,23 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
               throw new Error("adapter health write rejected immediately");
             }
             return { rows: [], rowCount: 1 };
+          }
+          const handled = handleForwardedOrderClaimAndReadbackSql(
+            text,
+            values,
+            {
+              get: (id) => table.get(id) as Record<string, unknown> | undefined,
+              set: (id, record) => {
+                table.set(id, record);
+              },
+              values: () =>
+                [...table.values()].map(
+                  (record) => record as Record<string, unknown>,
+                ),
+            },
+          );
+          if (handled) {
+            return handled;
           }
           return { rows: [], rowCount: 0 };
         },
@@ -1119,9 +1284,7 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       // nothing is left to resurface later and clobber a future command.
       const durable = readDurableOrder(order.mirrorOrderId);
       expect(durable?.status).toBe("sync_failed");
-      expect(service.getOrder(order.mirrorOrderId).status).toBe(
-        "sync_failed",
-      );
+      expect(service.getOrder(order.mirrorOrderId).status).toBe("sync_failed");
     });
   });
 
@@ -1302,17 +1465,12 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       );
 
       expect(response.data.outcome).toBe("sync_failed");
-      expect(service.getOrder(order.mirrorOrderId).status).toBe(
-        "sync_failed",
-      );
+      expect(service.getOrder(order.mirrorOrderId).status).toBe("sync_failed");
     });
 
     it("still returns the sync_failed success envelope on a repeated mounted accept once that degraded state is durably ACKed, confirmed via the real repository and a cold restart", async () => {
-      const {
-        databaseService,
-        setRejectOrderWritesOnce,
-        readDurableOrder,
-      } = createRecordingDatabaseService();
+      const { databaseService, setRejectOrderWritesOnce, readDurableOrder } =
+        createRecordingDatabaseService();
       const repository = new ForwarderRepository(databaseService);
       const { service, controller } = createHarness({ repository });
 
@@ -1366,11 +1524,8 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
     });
 
     it("does not let a mounted reject on the same still-uncertain order report success off an unACKed cache (both the accept write and its own markSyncFailed fallback write were rejected)", async () => {
-      const {
-        databaseService,
-        setRejectOrderWrites,
-        readDurableOrder,
-      } = createRecordingDatabaseService();
+      const { databaseService, setRejectOrderWrites, readDurableOrder } =
+        createRecordingDatabaseService();
       const repository = new ForwarderRepository(databaseService);
       const { service, controller } = createHarness({ repository });
 
@@ -1433,11 +1588,8 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
 
   describe("R6: a later confirmed write must not durably re-assert a stale uncertain-ACK marker", () => {
     it("clears the stale mirrorWriteAckUncertain marker once engageManualFallback's own write is durably ACKed, so later accept/reject and a cold restart are honest again", async () => {
-      const {
-        databaseService,
-        setRejectOrderWrites,
-        readDurableOrder,
-      } = createRecordingDatabaseService();
+      const { databaseService, setRejectOrderWrites, readDurableOrder } =
+        createRecordingDatabaseService();
       const repository = new ForwarderRepository(databaseService);
       const { service, controller } = createHarness({ repository });
 
@@ -1789,9 +1941,7 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       expect(
         service.getOrder(order.mirrorOrderId).candidateDriverIds,
       ).not.toContain("driver-f3-001");
-      expect(service.getOrder(order.mirrorOrderId).status).toBe(
-        "broadcasted",
-      );
+      expect(service.getOrder(order.mirrorOrderId).status).toBe("broadcasted");
 
       resolveLate();
 
@@ -1891,9 +2041,9 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       await service.broadcastOrder(order.mirrorOrderId, {
         candidateDriverIds: ["driver-f3-004"],
       });
-      expect(
-        service.getOrder(order.mirrorOrderId).candidateDriverIds,
-      ).toEqual(["driver-f3-004"]);
+      expect(service.getOrder(order.mirrorOrderId).candidateDriverIds).toEqual([
+        "driver-f3-004",
+      ]);
 
       resolveLate();
 
@@ -1939,7 +2089,10 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       const databaseService = {
         isEnabled: () => true,
         query: vi.fn(async (text: string) => {
-          if (text.includes("ops.phase1_forwarded_orders") && text.includes("INSERT")) {
+          if (
+            text.includes("ops.phase1_forwarded_orders") &&
+            text.includes("INSERT")
+          ) {
             insertAttempted = true;
             // Simulates a real Postgres conditional UPSERT whose WHERE guard
             // rejected the update because an equal-or-newer canonical row
@@ -2034,9 +2187,7 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
       });
 
       // No success audit for the broadcast that never actually applied.
-      expect(
-        auditNotificationService.recordAuditLog,
-      ).not.toHaveBeenCalledWith(
+      expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalledWith(
         expect.objectContaining({ actionName: "broadcast_forwarded_order" }),
       );
       const cached = service.getOrder(order.mirrorOrderId);
@@ -2073,11 +2224,30 @@ describe("FORWARDED-ORDER-DURABLE-ACK-AND-NATIVE-RACE-FLOW-20261015: C033-F1 dur
               });
               return { rows: [], rowCount: 1 };
             }
-            if (text.includes("ops.phase1_forwarded_orders")) {
-              const rows = [...table.values()].map((row) => ({
-                record: row.record,
-              }));
-              return { rows, rowCount: rows.length };
+            const handled = handleForwardedOrderClaimAndReadbackSql(
+              text,
+              values,
+              {
+                get: (id) =>
+                  table.get(id)?.record as Record<string, unknown> | undefined,
+                set: (id, record) => {
+                  const existing = table.get(id);
+                  table.set(id, {
+                    updatedAt:
+                      typeof record.updatedAt === "string"
+                        ? record.updatedAt
+                        : (existing?.updatedAt ?? new Date().toISOString()),
+                    record,
+                  });
+                },
+                values: () =>
+                  [...table.values()].map(
+                    (row) => row.record as Record<string, unknown>,
+                  ),
+              },
+            );
+            if (handled) {
+              return handled;
             }
             return { rows: [], rowCount: 0 };
           },
