@@ -11,23 +11,39 @@ import {
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
 const root = new URL("../../../../", import.meta.url);
-const apiRequire = createRequire(new URL("apps/api/package.json", root));
-apiRequire("ts-node").register({
-  project: fileURLToPath(new URL("apps/api/tsconfig.json", root)),
-  transpileOnly: true,
-});
-const alias = registerHooks({
-  resolve(id, context, next) {
-    return next(
-      id === "@drts/contracts"
-        ? fileURLToPath(new URL("packages/contracts/src/index.ts", root))
-        : id,
-      context,
-    );
-  },
-});
-const readback = createRequire(import.meta.url)("../api-db/readback.ts");
-alias.deregister();
+function loadReadback() {
+  const apiRequire = createRequire(new URL("apps/api/package.json", root));
+  const hoisted = createRequire(
+    new URL("node_modules/.pnpm/package.json", root),
+  );
+  const alias = registerHooks({
+    resolve(id, context, next) {
+      if (id === "@drts/contracts")
+        return next(
+          fileURLToPath(new URL("packages/contracts/src/index.ts", root)),
+          context,
+        );
+      try {
+        return next(id, context);
+      } catch (error) {
+        // Isolated worktrees can have only pnpm's hoisted dependencies.
+        if (error.code !== "MODULE_NOT_FOUND" || !/^[@a-z]/u.test(id))
+          throw error;
+        return next(hoisted.resolve(id), context);
+      }
+    },
+  });
+  try {
+    apiRequire("ts-node").register({
+      project: fileURLToPath(new URL("apps/api/tsconfig.json", root)),
+      transpileOnly: true,
+    });
+    return createRequire(import.meta.url)("../api-db/readback.ts");
+  } finally {
+    alias.deregister();
+  }
+}
+const readback = loadReadback();
 
 const callIdHash = "a".repeat(64);
 const scope = { callIdHash, sessionIdHash: "b".repeat(64), generation: 3 };
@@ -105,6 +121,12 @@ function observations() {
     before: { ...scope, atMs: 20, playbackGeneration: 7, booking },
     fault: { ...scope, atMs: 21, triggerId: "accepted", type: "sip_bye" },
     closed: { ...scope, atMs: 23, booking: closed },
+    replay: {
+      ...scope,
+      atMs: 25,
+      operationRef: "operation",
+      outcome: "voice_session_not_owner",
+    },
     recovery: {
       ...scope,
       type: "receipt_reconciled",
@@ -285,4 +307,32 @@ test("rejects ambiguous schedules, invalid observations and unbounded timeouts",
     assert.throws(() => scheduleFaults({ ...plan, ...change }, [], 20));
   assert.throws(() => scheduleFaults(plan, [null], 20), /invalid_event/);
   assert.throws(() => scheduleFaults(plan, [], NaN), /invalid_fault_plan/);
+});
+
+test("a closed snapshot copied twice without the intervening retry is not replay evidence", () => {
+  const data = observations();
+  delete data.replay;
+  assert.equal(hangup(data).ok, false);
+});
+
+test("missing recovery and cleanup bounds cannot turn a late recovery into a pass", () => {
+  const [trigger] = scheduleFaults(plan, [accepted], 80);
+  for (const field of [
+    "recoveryDeadlineMs",
+    "cleanupDeadlineMs",
+    "triggerDeadlineMs",
+  ]) {
+    const incomplete = { ...trigger };
+    delete incomplete[field];
+    assert.equal(
+      assessRecovery(incomplete, observations(), 80, readback).ok,
+      false,
+    );
+  }
+});
+
+test("zero is not a valid API playback generation even if both observations agree", () => {
+  const data = observations();
+  data.before.playbackGeneration = data.confirmation.playbackGeneration = 0;
+  assert.equal(hangup(data).ok, false);
 });
