@@ -873,6 +873,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             status,
             "ajoe734/pantheon",
             task,
+            unverified_candidates=None,
         )
 
     def test_candidate_ci_status_requires_all_checks_to_complete(self) -> None:
@@ -3287,7 +3288,7 @@ class GitHubBusCommandTests(unittest.TestCase):
         ok = {"id": "OK-002", "status": "integrating", "candidate_sha": "b" * 40}
         status = {"tasks": [failing, ok], "blockers": []}
 
-        def upsert_side_effect(_config, _bus_state, _status, _repo, task):
+        def upsert_side_effect(_config, _bus_state, _status, _repo, task, *, unverified_candidates=None):
             if task["id"] == "FAIL-001":
                 raise github_bus.GitHubBusError("gh: Unprocessable Entity (HTTP 422)")
             return False
@@ -4217,6 +4218,216 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.queue_view(702, ok2, ok2)
         self.assertTrue(self.sync())
         self.assertEqual(self.read_task("ACTIONS-LOOKUP-FAILS")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge702, merge701])
+
+    def test_actions_run_lookup_fails_only_once_per_round_still_blocks_that_rounds_merge(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d regression: unlike the test above
+        (both reconciliation passes fail every round), here only the FIRST
+        reconciliation pass's Actions run-provenance fetch fails each round
+        (an ordinary single-candidate `GitHubBusError`, via
+        `workflowRunLookupFailed`); the SECOND pass's fetch succeeds and
+        writes a genuine CI success. A prior bug let that second, clean
+        write's success stand as this round's own green light: because the
+        first pass's failure never reached `unverified_candidates` through
+        anything the second pass's write itself checked, auto-merge saw
+        `ci_status == "success"` and requested a merge the very same round
+        one of its own two reads that round could not be trusted. Marking
+        the candidate unverified as soon as any read this round fails --
+        regardless of what a later read in the same round goes on to
+        confirm -- must still defer merging to a round that completes
+        without any read failure, even while the CI success itself is
+        correctly recorded as soon as a clean read reports it."""
+        pr701 = f"https://github.com/{self.REPO}/pull/701"
+        pr702 = f"https://github.com/{self.REPO}/pull/702"
+
+        def base_task(task_id: str, generation: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": generation,
+            }
+
+        t1 = {
+            **base_task("ACTIONS-LOOKUP-FAILS-ONCE", "gen-1"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/actions-fail-once",
+            "pr_url": pr701, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-NO-PR-URL-2", "gen-2"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-2",
+            "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        def actions_linked_observation() -> dict[str, Any]:
+            return {
+                "url": pr701, "state": "OPEN", "isDraft": False,
+                "headRefName": "codex/actions-fail-once", "headRefOid": self.SHA1,
+                "mergeStateStatus": "CLEAN", "mergeCommit": None,
+                "statusCheckRollup": [{
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                }],
+            }
+
+        run1_success = [{"workflow_runs": [{
+            "id": 1, "workflow_id": 7, "event": "pull_request",
+            "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
+            "pull_requests": [{"number": 701}],
+            "created_at": "2026-12-15T00:00:00Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+        }]}]
+        actions_404 = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 fake@example.invalid")
+
+        ok2 = self.observation(url=pr702, branch="codex/unrelated-2", head=self.SHA2, ci="success")
+        self.queue_list("codex/unrelated-2", [{
+            "number": 702, "url": pr702, "headRefName": "codex/unrelated-2",
+            "headRefOid": self.SHA2, "state": "OPEN",
+        }])
+        merge702 = ["pr", "merge", "702", "--repo", self.REPO, "--auto", "--squash"]
+        merge701 = ["pr", "merge", "701", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Rounds 1-3: the first reconciliation pass's Actions fetch fails;
+        # the second pass's Actions fetch succeeds and writes T1's genuine
+        # CI success. T1 must still never merge in any of these rounds --
+        # one bad read this round, even followed by a good one, must defer
+        # the whole round's merge decision -- while T2, wholly unrelated,
+        # still reconciles and merges in round 1.
+        for round_index in range(3):
+            self.queue_view(701, actions_linked_observation(), actions_linked_observation())
+            self.queue_actions_runs(self.SHA1, actions_404, run1_success)
+            if round_index == 0:
+                self.queue_view(702, ok2, ok2, ok2)
+            else:
+                self.queue_view(702, ok2, ok2)
+            self.assertEqual(self.sync(), round_index == 0)
+            task1 = self.read_task("ACTIONS-LOOKUP-FAILS-ONCE")
+            self.assertEqual(task1["ci_status"], "success")
+            self.assertEqual(task1["ci_sha"], self.SHA1)
+            self.assertEqual(self.merge_calls, [merge702])
+            lookup_failed_logs = [
+                row for row in self.read_logs()
+                if row["type"] == "github_candidate_workflow_run_lookup_failed"
+                and row["task_id"] == "ACTIONS-LOOKUP-FAILS-ONCE"
+            ]
+            self.assertEqual(len(lookup_failed_logs), round_index + 1)
+
+        # Round 4: both reconciliation passes succeed, and so does the
+        # auto-merge stage's own head re-check (3 calls total). Only now,
+        # a round with no read failure at all, does T1 merge.
+        self.queue_view(701, actions_linked_observation(), actions_linked_observation(), actions_linked_observation())
+        self.queue_actions_runs(self.SHA1, run1_success, run1_success, run1_success)
+        self.queue_view(702, ok2, ok2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("ACTIONS-LOOKUP-FAILS-ONCE")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge702, merge701])
+
+    def test_foreign_head_workflow_run_in_one_reconciliation_pass_isolates_the_round_from_merging(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d regression: the Actions run-list
+        fetch itself can succeed (so `candidate_pr_observation` never sets
+        `workflowRunLookupFailed`) while still returning a run whose own
+        `head_sha` is foreign to this observation's `headRefOid` --
+        `latest_workflow_checks` only discovers that by raising `ValueError`
+        deep inside `candidate_ci_status`. A prior bug let `candidate_ci_status`
+        swallow that `ValueError` into a plain "running" with no flag set at
+        all, so unlike an outright fetch failure, this unverifiable read
+        never reached `unverified_candidates`: the second reconciliation
+        pass's later clean read then wrote a genuine success, and
+        auto-merge requested a merge the same round one of its own reads
+        could not be trusted. This must isolate exactly like any other
+        single-candidate read failure -- blocking this round's merge even
+        though the round's other read genuinely succeeded -- while an
+        unrelated candidate still merges in the same round."""
+        pr701 = f"https://github.com/{self.REPO}/pull/701"
+        pr702 = f"https://github.com/{self.REPO}/pull/702"
+
+        def base_task(task_id: str, generation: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": generation,
+            }
+
+        t1 = {
+            **base_task("FOREIGN-HEAD-RUN-ONCE", "gen-1"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/foreign-head-once",
+            "pr_url": pr701, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-NO-PR-URL-3", "gen-2"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated-3",
+            "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        def actions_linked_observation() -> dict[str, Any]:
+            return {
+                "url": pr701, "state": "OPEN", "isDraft": False,
+                "headRefName": "codex/foreign-head-once", "headRefOid": self.SHA1,
+                "mergeStateStatus": "CLEAN", "mergeCommit": None,
+                "statusCheckRollup": [{
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                }],
+            }
+
+        def run1(head_sha: str) -> list[dict[str, Any]]:
+            return [{"workflow_runs": [{
+                "id": 1, "workflow_id": 7, "event": "pull_request",
+                "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+            }]}]
+        foreign_run = run1(self.DRIFT_SHA)
+        genuine_run = run1(self.SHA1)
+
+        ok2 = self.observation(url=pr702, branch="codex/unrelated-3", head=self.SHA2, ci="success")
+        self.queue_list("codex/unrelated-3", [{
+            "number": 702, "url": pr702, "headRefName": "codex/unrelated-3",
+            "headRefOid": self.SHA2, "state": "OPEN",
+        }])
+        merge702 = ["pr", "merge", "702", "--repo", self.REPO, "--auto", "--squash"]
+        merge701 = ["pr", "merge", "701", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Rounds 1-3: the first reconciliation pass's Actions fetch succeeds
+        # but returns a run reporting a foreign head; the second pass's
+        # fetch returns the genuine, matching run and writes T1's real CI
+        # success. T1 must still never merge in any of these rounds, while
+        # T2, wholly unrelated, still merges in round 1.
+        for round_index in range(3):
+            self.queue_view(701, actions_linked_observation(), actions_linked_observation())
+            self.queue_actions_runs(self.SHA1, foreign_run, genuine_run)
+            if round_index == 0:
+                self.queue_view(702, ok2, ok2, ok2)
+            else:
+                self.queue_view(702, ok2, ok2)
+            self.assertEqual(self.sync(), round_index == 0)
+            task1 = self.read_task("FOREIGN-HEAD-RUN-ONCE")
+            self.assertEqual(task1["ci_status"], "success")
+            self.assertEqual(task1["ci_sha"], self.SHA1)
+            self.assertEqual(self.merge_calls, [merge702])
+            lookup_failed_logs = [
+                row for row in self.read_logs()
+                if row["type"] == "github_candidate_workflow_run_lookup_failed"
+                and row["task_id"] == "FOREIGN-HEAD-RUN-ONCE"
+            ]
+            self.assertEqual(len(lookup_failed_logs), round_index + 1)
+
+        # Round 4: both reconciliation passes report the genuine run, and so
+        # does the auto-merge stage's own head re-check (3 calls total).
+        # Only now does T1 merge.
+        self.queue_view(701, actions_linked_observation(), actions_linked_observation(), actions_linked_observation())
+        self.queue_actions_runs(self.SHA1, genuine_run, genuine_run, genuine_run)
+        self.queue_view(702, ok2, ok2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("FOREIGN-HEAD-RUN-ONCE")["ci_status"], "success")
         self.assertEqual(self.merge_calls, [merge702, merge701])
 
     def test_review_fetch_failure_isolates_the_candidate_from_merge_and_recovers_next_round(self) -> None:

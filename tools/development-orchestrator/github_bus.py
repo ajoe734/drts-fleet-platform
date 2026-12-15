@@ -134,6 +134,40 @@ def classify_candidate_read_error(exc: Exception) -> str:
     return "github_read_error"
 
 
+def note_workflow_run_lookup_failure(
+    config: dict[str, Any],
+    unverified_candidates: set[str] | None,
+    task_id: Any,
+    pr_number: int,
+) -> None:
+    """Record a single candidate's unverifiable Actions run-provenance read
+    (DEV-FIX-1992273A4B060926 F1d).
+
+    `candidate_pr_observation`/`candidate_ci_status` set
+    `workflowRunLookupFailed` on the observation for two different reasons
+    (the Actions fetch itself failing, or a fetch that succeeded but
+    returned data foreign to this head) -- every call site that reads that
+    flag isolates it the same de-identified way: mark the task unverified
+    for the rest of this sync cycle (so a later, unrelated stage never
+    treats a stale board field as freshly reconfirmed) and log only the PR
+    number and task id, never raw GitHub response text.
+    """
+    if unverified_candidates is not None:
+        unverified_candidates.add(str(task_id))
+    write_activity_log(
+        config,
+        {
+            "type": "github_candidate_workflow_run_lookup_failed",
+            "task_id": task_id,
+            "message": (
+                f"PR #{pr_number} Actions run provenance unavailable this round; "
+                "not trusting CI evidence."
+            ),
+            "github_pr": pr_number,
+        },
+    )
+
+
 def infer_repo_slug(config: dict[str, Any], bus_state: dict[str, Any]) -> str | None:
     configured = (config.get("github_bus", {}) or {}).get("repo")
     if configured:
@@ -769,7 +803,10 @@ def close_ops_issue(config: dict[str, Any], entry: dict[str, Any], task_id: str,
     return True
 
 
-def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+def upsert_review_pr(
+    config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, task: dict[str, Any],
+    *, unverified_candidates: set[str] | None = None,
+) -> bool:
     entry = task_bus_entry(bus_state, task["id"])
     pr_ref = entry.get("review_pr")
     candidate_sha = str(task.get("candidate_sha") or "").strip()
@@ -787,6 +824,19 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         ):
             return False
         observation = candidate_pr_observation(repo, int(task_pr["number"]))
+        if observation.get("workflowRunLookupFailed"):
+            # This read's PR identity/readiness fields (state, head,
+            # branch, draft) below come from the same `gh pr view` call and
+            # are independent of the Actions run-provenance lookup that
+            # failed -- they stay trustworthy, so this is not reason to
+            # abandon the PR-metadata sync. But this candidate's CI
+            # evidence this round is unverifiable the same way any other
+            # Actions lookup failure is, and this read happens before
+            # `reconcile_candidate_lifecycle` ever runs this cycle -- not
+            # recording that here left the auto-merge gate with nothing to
+            # block on if a later, unrelated read this same round happened
+            # to report success (DEV-FIX-1992273A4B060926 F1d).
+            note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(task_pr["number"]))
         if (
             observation.get("state") != "OPEN"
             or observation.get("headRefOid") != candidate_sha
@@ -869,6 +919,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         # (DEV-FIX-1992273A4B060926 F1/F3). A confirmed mismatch is treated
         # exactly like any other cache miss, below.
         live = candidate_pr_observation(repo, int(pr_ref["number"]))
+        if live.get("workflowRunLookupFailed"):
+            note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(pr_ref["number"]))
         if (
             live.get("headRefOid") != candidate_sha
             or live.get("headRefName") != branch
@@ -949,6 +1001,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
                 # re-confirm identity, open state, and a real draft boolean
                 # with a fresh `pr view` first (DEV-FIX-1992273A4B060926 F1).
                 live = candidate_pr_observation(repo, number)
+                if live.get("workflowRunLookupFailed"):
+                    note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], number)
                 if (
                     live.get("headRefOid") != candidate_sha
                     or live.get("headRefName") != branch
@@ -971,6 +1025,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if pr.get("number"):
         sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
+        if observation.get("workflowRunLookupFailed"):
+            note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(pr["number"]))
         # The edit/create above, and any live check before it, read the PR
         # at an earlier moment -- a push (or a stale earlier read) can still
         # move it before this observation. Trusting a drifted PR here would
@@ -1646,6 +1702,19 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
+        # Not just an ordinary still-running workflow: the Actions
+        # provenance for this read is missing, conflicting, or foreign to
+        # this observation's own head (e.g. a run whose `head_sha` does not
+        # match `headRefOid`) -- `latest_workflow_checks` only ever raises
+        # for exactly those cases, never for genuinely incomplete CI (that
+        # reads through to the `pending`/`failures` evaluation below
+        # instead). Setting the same flag `candidate_pr_observation` uses
+        # for its own fetch failures lets every caller that already checks
+        # `observation.get("workflowRunLookupFailed")` isolate this read
+        # the same way, instead of this "running" value being written
+        # through as if it were ordinary CI progress
+        # (DEV-FIX-1992273A4B060926 F1d).
+        observation["workflowRunLookupFailed"] = True
         return "running", ""
     # Recompute the draft-vs-full-CI name set from what actually survived
     # supersession, not the raw pre-supersession rollup: a genuine failing
@@ -2189,44 +2258,36 @@ def reconcile_candidate_lifecycle(
         # passing check now sorts ahead of the one this task's board
         # record already settled on -- pass that recorded URL through so
         # still-valid evidence stays stable (DEV-FIX-1992273A4B060926 F1c).
-        if observation.get("workflowRunLookupFailed"):
-            # `candidate_pr_observation` already isolated this one
-            # candidate's Actions run-provenance lookup to its own
-            # `GitHubBusError` -- rather than raising and losing every
-            # other already-confirmed field this round (the read that
-            # reaches here is otherwise a genuine, matching PR) -- so
-            # `candidate_ci_status` can keep returning a plain "running"
-            # instead of raising itself (see
-            # `test_metadata_lookup_failure_stays_pending`). But written
-            # straight through the native transaction below, that
-            # degraded-to-"running" value is indistinguishable from CI
-            # genuinely still in progress: it could silently overwrite a
-            # previously recorded success/failure, and because it never
-            # raised `GitHubBusError` up to this function's own caller,
-            # `unverified_candidates` stayed empty -- leaving
-            # `request_candidate_auto_merge`'s gate with nothing to block
-            # a same-round merge on. Isolate it exactly like any other
-            # single-candidate read failure instead: leave the board's
-            # existing CI/merge fields untouched and let the next round's
-            # fresh read confirm or refute them (DEV-FIX-1992273A4B060926
-            # F1d).
-            if unverified_candidates is not None:
-                unverified_candidates.add(str(task.get("id")))
-            write_activity_log(
-                config,
-                {
-                    "type": "github_candidate_workflow_run_lookup_failed",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"PR #{number} Actions run provenance unavailable this round; "
-                        "not trusting CI evidence."
-                    ),
-                    "github_pr": number,
-                },
-            )
-            continue
+        #
+        # `workflowRunLookupFailed` is checked *after* calling
+        # `candidate_ci_status` below, not before, because the flag can be
+        # set two different ways: `candidate_pr_observation` sets it itself
+        # when the Actions run-list fetch fails outright, but a fetch that
+        # succeeds can still return a run whose own `head_sha` is foreign to
+        # this observation's `headRefOid` -- `latest_workflow_checks` only
+        # discovers that mismatch by raising `ValueError`, deep inside this
+        # same `candidate_ci_status` call. Checking the flag only
+        # beforehand caught the first case but not the second: an
+        # unverifiable-but-not-yet-fetch-failed read fell through to the
+        # plain "running" `except` branch below with no flag set, so this
+        # round's write proceeded and `unverified_candidates` stayed empty,
+        # leaving `request_candidate_auto_merge`'s gate nothing to block a
+        # same-round merge on once some other read this round happened to
+        # report success (DEV-FIX-1992273A4B060926 F1d). Calling
+        # `candidate_ci_status` unconditionally first is safe even when the
+        # flag was already set by the fetch itself: `latest_workflow_checks`
+        # re-raises on the already-true flag and `candidate_ci_status`
+        # re-sets it to the same value, so this costs one redundant
+        # evaluation and changes nothing else.
         ci_status, ci_run_url = candidate_ci_status(
             observation, preferred_url=str(task.get("ci_run_url") or ""))
+        if observation.get("workflowRunLookupFailed"):
+            # Isolate it exactly like any other single-candidate read
+            # failure: leave the board's existing CI/merge fields untouched
+            # and let the next round's fresh read confirm or refute them
+            # (DEV-FIX-1992273A4B060926 F1d).
+            note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
+            continue
         merge = observation.get("mergeCommit") or {}
         merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         # Only an actually-MERGED PR with a well-formed commit oid is merge
@@ -3197,7 +3258,9 @@ def sync_outbound(
 
     for task in candidate_tasks:
         try:
-            changed = upsert_review_pr(config, bus_state, status, repo, task) or changed
+            changed = upsert_review_pr(
+                config, bus_state, status, repo, task, unverified_candidates=unverified_candidates,
+            ) or changed
         except GitHubBusOffline:
             # A global outage surfaced while reading/writing this candidate's
             # PR is not this candidate's problem to isolate; let the caller
