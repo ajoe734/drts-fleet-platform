@@ -301,7 +301,11 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     let result;
     try {
       result = boundary(snapshot);
-      if (result !== null && result !== undefined && typeof result.then === "function")
+      if (
+        result !== null &&
+        result !== undefined &&
+        typeof result.then === "function"
+      )
         return Promise.resolve(result).then(
           (outcome) => settleBoundary(record, now, outcome, false, null),
           (error) => settleBoundary(record, now, null, true, error),
@@ -320,15 +324,28 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
 // settling (or replaying) are not evidence that a fault was injected then.
 // A failed execution is returned as-is; only a succeeded execution is eligible
 // for assessment, and the official evaluator still checks all other proofs.
-export function assessExecutedRecovery(record, trigger, observed, nowMs, readback) {
+export function assessExecutedRecovery(
+  record,
+  trigger,
+  observed,
+  nowMs,
+  readback,
+) {
   if (record.status !== "succeeded" || record.firstFailedStage) return record;
   const assessment = assessRecovery(trigger, observed, nowMs, readback);
-  if (!nat(record.dispatchedAtMs) || observed?.fault?.atMs < record.dispatchedAtMs)
+  if (
+    assessment.ok &&
+    (!nat(record.dispatchedAtMs) ||
+      observed?.fault?.atMs < record.dispatchedAtMs)
+  )
     return {
       ...assessment,
       ok: false,
+      lastSuccessfulStage: "confirmation",
       firstFailedStage: "fault",
+      failureCategory: "FAULT_TIMING",
       reason: "fault_before_dispatch",
+      recoveryMs: null,
     };
   return assessment;
 }
@@ -450,7 +467,9 @@ export function sweepFaultLedger(ledger, nowMs) {
   for (const record of ledger.byKey.values()) {
     if (record.status === "pending") {
       if (markTimedOutIfPending(record, nowMs)) {
-        (record.status === "unknown" ? report.unknown : report.timedOut).push(record.key);
+        (record.status === "unknown" ? report.unknown : report.timedOut).push(
+          record.key,
+        );
       } else {
         report.pending.push(record.key);
       }

@@ -1196,12 +1196,21 @@ test("official readback rejects fault evidence predating the first real boundary
     const gate = deferred();
     const clock = mutableClock(registeredAt);
     let calls = 0;
-    const trigger = scheduleFaults(hangupPlan, [hangupAccepted], registeredAt)[0];
+    const trigger = scheduleFaults(
+      hangupPlan,
+      [hangupAccepted],
+      registeredAt,
+    )[0];
     const execution = executeFaultWithClock(
       ledger,
       runIdHash,
       trigger,
-      { hangup: () => { calls++; return gate.promise; } },
+      {
+        hangup: () => {
+          calls++;
+          return gate.promise;
+        },
+      },
       clock,
     );
     clock.advanceTo(calledAt);
@@ -1211,13 +1220,60 @@ test("official readback rejects fault evidence predating the first real boundary
     gate.resolve("injected");
     await awaitFaultSettlement(execution, deferred().promise);
     const observations = hangupObservations(); // BYE 21, closed 23, replay 25
-    assert.equal(execution.dispatchedAtMs, calledAt, "must retain the first real call time");
+    assert.equal(
+      execution.dispatchedAtMs,
+      calledAt,
+      "must retain the first real call time",
+    );
     const evaluate = (atMs) =>
       assessExecutedRecovery(execution, trigger, observations, atMs, readback);
-    assert.equal(evaluate(72).ok, expectedOk, `registered ${registeredAt}, called ${calledAt}`);
-    assert.equal(evaluate(85).ok, expectedOk, "reassessment cannot launder early evidence");
-    if (!expectedOk) assert.equal(evaluate(85).reason, "fault_before_dispatch");
-    assert.equal(executeFaultWithClock(ledger, runIdHash, trigger, { hangup: () => { calls++; } }, clock), execution);
+    assert.equal(
+      assessRecovery(trigger, observations, 72, readback).ok,
+      true,
+      "policy alone has no actual boundary-call time",
+    );
+    assert.equal(
+      evaluate(72).ok,
+      expectedOk,
+      `registered ${registeredAt}, called ${calledAt}`,
+    );
+    assert.equal(
+      evaluate(85).ok,
+      expectedOk,
+      "reassessment cannot launder early evidence",
+    );
+    if (!expectedOk) {
+      assert.equal(evaluate(85).reason, "fault_before_dispatch");
+      assert.equal(evaluate(85).firstFailedStage, "fault");
+      assert.equal(evaluate(85).lastSuccessfulStage, "confirmation");
+      assert.equal(evaluate(85).failureCategory, "FAULT_TIMING");
+      assert.equal(evaluate(85).recoveryMs, null);
+      const invalid = {
+        ...observations,
+        before: { ...observations.before, booking: null },
+      };
+      assert.equal(evaluate(85).cleanup, "clean");
+      assert.equal(
+        assessExecutedRecovery(execution, trigger, invalid, 85, readback)
+          .firstFailedStage,
+        "baseline",
+        "early evidence must not overwrite an earlier policy failure",
+      );
+    }
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        {
+          hangup: () => {
+            calls++;
+          },
+        },
+        clock,
+      ),
+      execution,
+    );
     assert.equal(calls, 1);
   }
 });
@@ -1253,6 +1309,73 @@ test("queued dispatch rechecks recovery deadline and respects pre-dispatch sweep
   }
 });
 
+test("registered but never dispatched expiry is dispatch failure, not an unknown boundary", async () => {
+  for (const atMs of [70, 80, 85]) {
+    for (const sweep of [false, true]) {
+      const clock = mutableClock(69);
+      const ledger = createFaultExecutionLedger();
+      const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 69)[0];
+      let calls = 0;
+      const record = executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        {
+          hangup: () => {
+            calls++;
+            return "ok";
+          },
+        },
+        clock,
+      );
+      clock.advanceTo(atMs);
+      if (sweep) sweepFaultLedger(ledger, atMs);
+      await record.promise;
+      assert.equal(calls, 0);
+      assert.equal(record.status, "ineligible");
+      assert.equal(record.reason, "recovery_timeout");
+      assert.equal(record.firstFailedStage, "dispatch");
+      assert.equal(record.lastSuccessfulStage, "registered");
+      assert.equal(record.dispatchedAtMs, null);
+      assert.equal(record.cleanup, atMs < 80 ? "clean" : "timeout");
+      assert.equal(
+        executeFaultWithClock(
+          ledger,
+          runIdHash,
+          trigger,
+          {
+            hangup: () => {
+              calls++;
+            },
+          },
+          clock,
+        ),
+        record,
+      );
+      assert.equal(calls, 0);
+    }
+  }
+  const clock = mutableClock(69);
+  const ledger = createFaultExecutionLedger();
+  const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 69)[0];
+  const gate = deferred();
+  const record = executeFaultWithClock(
+    ledger,
+    runIdHash,
+    trigger,
+    { hangup: () => gate.promise },
+    clock,
+  );
+  await Promise.resolve();
+  clock.advanceTo(80);
+  sweepFaultLedger(ledger, 80);
+  assert.equal(record.status, "unknown");
+  assert.equal(record.firstFailedStage, "boundary");
+  assert.equal(record.lastSuccessfulStage, "dispatched");
+  gate.resolve();
+  await record.promise;
+});
+
 test("numeric clocks cannot claim asynchronous settlement timestamps", () => {
   const trigger = triggeredFor("hangup", 20, 40);
   assert.throws(
@@ -1266,6 +1389,154 @@ test("numeric clocks cannot claim asynchronous settlement timestamps", () => {
       ),
     { message: "invalid_clock" },
   );
+});
+
+test("falsy rejection reasons never become successful settlements", async () => {
+  for (const [label, boundary] of [
+    ["promise_undefined", () => Promise.reject()],
+    ["promise_null", () => Promise.reject(null)],
+    ["promise_zero", () => Promise.reject(0)],
+    [
+      "throw_false",
+      () => {
+        throw false;
+      },
+    ],
+    [
+      "throw_null",
+      () => {
+        throw null;
+      },
+    ],
+  ]) {
+    const ledger = createFaultExecutionLedger();
+    const clock = mutableClock(40);
+    const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 40)[0];
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      {
+        hangup: () => {
+          calls++;
+          return boundary();
+        },
+      },
+      clock,
+    );
+    await awaitFaultSettlement(record, deferred().promise);
+    assert.equal(record.status, "failed", label);
+    assert.equal(record.ok, false, label);
+    assert.equal(record.lastSuccessfulStage, "dispatched");
+    assert.equal(record.firstFailedStage, "boundary");
+    assert.equal(record.reason, "boundary_rejected");
+    assert.equal(record.cleanup, "clean");
+    assert.equal(
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        {
+          hangup: () => {
+            calls++;
+          },
+        },
+        clock,
+      ),
+      record,
+    );
+    assert.equal(calls, 1);
+  }
+  for (const boundary of [() => Promise.resolve(undefined), () => null]) {
+    const record = executeFaultWithClock(
+      createFaultExecutionLedger(),
+      runIdHash,
+      scheduleFaults(hangupPlan, [hangupAccepted], 40)[0],
+      { hangup: boundary },
+      () => 40,
+    );
+    await record.promise;
+    assert.equal(record.status, "succeeded");
+  }
+  for (const path of ["sweep", "single", "settlement"]) {
+    const ledger = createFaultExecutionLedger();
+    const clock = mutableClock(40);
+    const gate = deferred();
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      scheduleFaults(hangupPlan, [hangupAccepted], 40)[0],
+      { hangup: () => gate.promise },
+      clock,
+    );
+    await Promise.resolve();
+    clock.advanceTo(80);
+    if (path === "sweep") sweepFaultLedger(ledger, 80);
+    if (path === "single")
+      await awaitFaultSettlement(record, Promise.resolve(80));
+    clock.advanceTo(90);
+    gate.reject();
+    await record.promise;
+    assert.equal(record.status, "unknown", path);
+    assert.equal(record.reason, "cleanup_deadline_exceeded");
+    assert.equal(record.lateResult.status, "failed", path);
+    assert.equal(record.lastSuccessfulStage, "dispatched");
+  }
+});
+
+test("synchronous return records the time of return before another boundary moves the clock", async () => {
+  for (const [variant, boundaryFactory, expected] of [
+    ["return", () => () => "ok", "succeeded"],
+    [
+      "throw",
+      () => () => {
+        throw new Error("broken");
+      },
+      "failed",
+    ],
+    ["pending", (gate) => () => gate.promise, "unknown"],
+  ]) {
+    const plan = { ...hangupPlan, faults: ["hangup", "worker_restart"] };
+    const scheduled = scheduleFaults(plan, [hangupAccepted], 40);
+    assert.deepEqual(
+      scheduled.map(({ kind }) => kind),
+      ["worker_restart", "hangup"],
+    );
+    const gate = deferred();
+    const clock = mutableClock(40);
+    const ledger = createFaultExecutionLedger();
+    const records = scheduled.map((trigger) =>
+      executeFaultWithClock(
+        ledger,
+        runIdHash,
+        trigger,
+        {
+          worker_restart: boundaryFactory(gate),
+          hangup: () => {
+            clock.advanceTo(80);
+            return "other";
+          },
+        },
+        clock,
+      ),
+    );
+    if (variant === "pending") {
+      await records[1].promise;
+      sweepFaultLedger(ledger, 80);
+      assert.equal(records[0].status, "unknown");
+      assert.equal(records[0].settledAtMs, null);
+      gate.resolve();
+      await records[0].promise;
+      assert.equal(records[0].lateResult.status, "succeeded");
+    } else {
+      await Promise.all(records.map((record) => record.promise));
+      assert.equal(records[0].status, expected, variant);
+      assert.equal(records[0].settledAtMs, 40);
+      assert.equal(records[0].cleanup, "clean");
+      assert.equal(records[0].lateResult, null);
+    }
+  }
 });
 
 test("late outcomes preserve the deadline failure and stage across both deadline paths", async () => {
