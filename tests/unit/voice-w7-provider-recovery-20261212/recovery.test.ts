@@ -1554,6 +1554,26 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
           ],
         };
     }
+    if (sql.includes("FROM voice.handoff") && sql.includes("FOR SHARE")) {
+      const item = await f.queue.getHandoffItem(String(args[1]));
+      return {
+        rows:
+          item && item.voiceSessionId === args[0]
+            ? [
+                {
+                  handoff_id: item.handoffId,
+                  call_id: item.callId,
+                  resource_scope_id: item.resourceScopeId,
+                  queue_status: item.status,
+                  handoff_status: item.handoffStatus,
+                  cancelled_at: item.cancelledAt,
+                  media_ack_at: item.mediaAckAt,
+                  replaced_by_callback_id: item.replacedByCallbackId,
+                },
+              ]
+            : [],
+      };
+    }
     if (sql.includes("JOIN voice.handoff")) {
       const active = await f.queue.findActiveForSession(String(args[0]));
       if (!active) return { rows: [] };
@@ -6249,3 +6269,51 @@ it.each(
       expect([...d.confirmations.values()][0]?.state).toBe("invalidated");
   },
 );
+
+it.each([
+  "pending",
+  "command",
+  "consumed",
+  "active queue",
+  "accepted",
+  "tampered preview",
+  "wrong lease",
+  "missing base",
+  "ambiguous",
+  "revoked",
+  "different contact",
+])("VA-R06 X refuses to replace a waiting callback with %s", async (reason) => {
+  const { f, d, wire, edit, original, cancel } =
+    await activeCallbackToWait(true);
+  wire.propose("handoff", "preview", "prepare_callback", edit);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+  const preview = [...d.proposals.values()].at(-1)!;
+  if (reason !== "active queue") await cancel();
+  d.state.session.conversationMode = "active";
+  if (reason === "pending") d.state.receipt = { state: "pending" };
+  if (reason === "command") d.state.command = { status: "succeeded" };
+  if (reason === "consumed") preview.status = "consumed";
+  if (reason === "accepted")
+    d.state.confirmation = { state: "accepted", intentId: original.intentId };
+  if (reason === "tampered preview") preview.payload.pendingGoal = "other";
+  if (reason === "wrong lease") preview.payload.waitingLeaseEpoch = 8;
+  if (reason === "missing base") d.proposals.delete(original.proposalRef);
+  if (reason === "ambiguous")
+    d.proposals.set("other", { ...preview, proposalRef: "other" });
+  if (reason === "revoked") d.grants.length = 0;
+  if (reason === "different contact")
+    edit.contact_ref = await verifyCallbackContact(
+      (call) => d.invoke(call, 2, "other"),
+      "0923456789",
+    );
+  const count = d.proposals.size;
+  const result = await d.invoke(
+    { name: "prepare_callback", args: { ...edit, callback_window: "morning" } },
+    2,
+    "again",
+  );
+  expect(result.outcome).toBe("rejected");
+  expect(d.proposals.size).toBe(count);
+  expect(d.rows.size).toBe(1);
+});
