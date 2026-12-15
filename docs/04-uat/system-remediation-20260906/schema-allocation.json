@@ -257,8 +257,8 @@
     {
       "amended_by_task_id": "ADMIN-SUBSIDY-RULES-20261211",
       "amended_at": "2026-12-15",
-      "scope": "Reserve V0149__subsidy_rules.sql under public_fare_management_allocations for platform pricing administration.",
-      "reason": "V0148 was the highest migration on dev at 610d5af78. Open PRs had no V0149 reservation."
+      "scope": "Reserve V0150__subsidy_rules.sql under public_fare_management_allocations for platform pricing administration.",
+      "reason": "V0148 was the highest migration on dev at 421322ca8. PR #4034 uses V0149 for voice handoff. V0150 was the next free version across dev and open PRs."
     }
   ],
   "voice_application_allocations": [
@@ -943,8 +943,8 @@
     },
     {
       "task_id": "ADMIN-SUBSIDY-RULES-20261211",
-      "version": "V0149",
-      "migration_filename": "V0149__subsidy_rules.sql",
+      "version": "V0150",
+      "migration_filename": "V0150__subsidy_rules.sql",
       "domain": "platform_discount_reimbursement",
       "target_schema": "billing",
       "primary_tables": ["billing.subsidy_rules"],
