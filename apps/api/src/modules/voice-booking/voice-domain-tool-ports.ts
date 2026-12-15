@@ -122,25 +122,50 @@ function caseIntent(intent: VoiceIntentRecord) {
   );
 }
 
-function validSelection(row: VoiceLocationTaskRecord) {
-  return (
-    Number.isSafeInteger(row.resolutionVersion) &&
-    row.resolutionVersion > 0 &&
-    row.operationalStatus === "eligible" &&
-    !!row.locationRef &&
-    row.locationRef === row.resolvedLocation?.locationRef &&
-    row.resolutionState === "operationally_validated" &&
-    !!row.selectedCandidateRef &&
-    !row.rejectedCandidateRefs.includes(row.selectedCandidateRef) &&
-    !!row.expiresAt &&
-    Date.parse(row.expiresAt) > Date.now() &&
-    Date.parse(String(row.resolvedLocation.validUntil)) > Date.now() &&
-    row.candidates.some(
+function validSelection(
+  row: VoiceLocationTaskRecord,
+  allowDirectSeeded = false,
+) {
+  const resolved = row.resolvedLocation;
+  if (
+    !Number.isSafeInteger(row.resolutionVersion) ||
+    row.resolutionVersion <= 0 ||
+    row.operationalStatus !== "eligible" ||
+    !row.locationRef ||
+    !resolved ||
+    row.resolutionState !== "operationally_validated" ||
+    !row.expiresAt ||
+    !(Date.parse(row.expiresAt) > Date.now()) ||
+    !(Date.parse(String(resolved.validUntil)) > Date.now())
+  )
+    return false;
+  if (row.selectedCandidateRef) {
+    if (row.rejectedCandidateRefs.includes(row.selectedCandidateRef))
+      return false;
+  } else if (!allowDirectSeeded || row.candidates.length > 0) {
+    return false;
+  }
+  const hasLocationRef = resolved.locationRef !== undefined;
+  if (
+    hasLocationRef
+      ? row.locationRef !== resolved.locationRef
+      : !allowDirectSeeded || row.candidates.length > 0
+  )
+    return false;
+  if (row.candidates.length > 0) {
+    return row.candidates.some(
       (c) =>
         c.candidate_ref === row.selectedCandidateRef &&
         typeof c.candidateId === "string" &&
-        c.candidateId === row.resolvedLocation?.selectedCandidateId,
-    )
+        c.candidateId === resolved.selectedCandidateId,
+    );
+  }
+  if (!allowDirectSeeded) return false;
+  return (
+    typeof resolved.selectedCandidateId === "string" &&
+    resolved.selectedCandidateId.length > 0 &&
+    (!row.selectedCandidateRef ||
+      resolved.selectedCandidateId === row.selectedCandidateRef)
   );
 }
 
@@ -1754,6 +1779,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     tx: VoiceQueryExecutor,
     sid: string,
     stops: SelectedStops,
+    allowDirectSeeded = false,
   ) {
     const owners = [];
     for (const field of ["pickup", "dropoff"] as const) {
@@ -1773,7 +1799,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         row.locationTaskRef !== key ||
         row.field !== field ||
         row.locationRef !== ref ||
-        !validSelection(row) ||
+        !validSelection(row, allowDirectSeeded) ||
         (field === "pickup" &&
           stops.pickup_point_ref &&
           row.pickupPlan?.pickupPointRef !== stops.pickup_point_ref)
@@ -2053,7 +2079,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         !directGen1NoSnapshot
       )
         return conflict();
-      const owners = stops ? await this.selectedStopOwners(tx, sid, stops) : [];
+      const owners = stops
+        ? await this.selectedStopOwners(tx, sid, stops, directGen1NoSnapshot)
+        : [];
       if (
         !owners ||
         (stops &&

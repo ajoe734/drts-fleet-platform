@@ -9229,3 +9229,207 @@ it.each([
     expect(res.outcome).toBe(expectedOk ? "ok" : "rejected");
   },
 );
+
+it.each([
+  "ok-caller-admission-shape",
+  "ok-r03-qualification-booking-shape",
+  "ok-r03-qualification-change-shape",
+  "reject-gen2-direct-seeded",
+  "reject-gen1-with-snapshot",
+  "reject-mismatched-resolved-location-ref",
+  "reject-rejected-candidate-ref",
+  "reject-selected-candidate-mismatch",
+  "reject-missing-selected-candidate-id",
+  "reject-empty-selected-candidate-id",
+  "reject-nonempty-candidates-null-selected",
+  "reject-nonempty-candidates-missing-location-ref",
+  "reject-nonempty-candidates-mismatch",
+  "reject-not-operationally-validated",
+  "reject-nonpositive-resolution-version",
+  "reject-expired-valid-until",
+  "reject-reconcile-location-gen2",
+] as const)(
+  "VA-R06 AM handles direct-seeded voice.location_task rows safely (%s)",
+  async (mode) => {
+    const f = await setup();
+    const useNoRestore =
+      mode === "ok-r03-qualification-booking-shape" ||
+      mode === "ok-r03-qualification-change-shape";
+    const d = domain(f, useNoRestore ? { restore: false } : undefined);
+    f.store.snapshot =
+      mode === "reject-gen1-with-snapshot"
+        ? {
+            ...f.snapshot,
+            session_version: f.session.session_version,
+            content: { ...f.snapshot.content, tasks: [] },
+          }
+        : null;
+
+    const taskRef = "seed_task_am";
+    const pickupRef = "locref_am_pickup";
+    const dropoffRef = "locref_am_dropoff";
+    const future = new Date(Date.now() + 120_000).toISOString();
+    const past = new Date(0).toISOString();
+
+    const makeSeededRow = (
+      field: "pickup" | "dropoff",
+      locationRef: string,
+    ) => {
+      const callerShape = mode === "ok-caller-admission-shape";
+      const selectedId = callerShape ? `sel_${field}` : `cand_${field}`;
+      const baseResolved: Record<string, unknown> = {
+        rawText: `Synthetic ${field}`,
+        selectedCandidateId:
+          mode === "reject-missing-selected-candidate-id"
+            ? undefined
+            : mode === "reject-empty-selected-candidate-id"
+              ? ""
+              : selectedId,
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: mode === "reject-expired-valid-until" ? past : future,
+        address: {
+          address: `Synthetic ${field}`,
+          normalizedAddress: `Synthetic ${field}`,
+          lat: field === "pickup" ? 25.055 : 25.0375,
+          lng: field === "pickup" ? 121.525 : 121.5637,
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+          resolvedAt: new Date().toISOString(),
+        },
+        ...(mode === "reject-mismatched-resolved-location-ref"
+          ? { locationRef: "locref_other" }
+          : {}),
+      };
+
+      const nonEmptyCandidates =
+        mode === "reject-nonempty-candidates-null-selected" ||
+        mode === "reject-nonempty-candidates-missing-location-ref" ||
+        mode === "reject-nonempty-candidates-mismatch";
+
+      const selectedCandidateRef =
+        mode === "reject-nonempty-candidates-null-selected"
+          ? null
+          : mode === "reject-selected-candidate-mismatch"
+            ? "wrong_selected_ref"
+            : callerShape ||
+                mode === "reject-rejected-candidate-ref" ||
+                mode === "reject-nonempty-candidates-missing-location-ref" ||
+                mode === "reject-nonempty-candidates-mismatch"
+              ? selectedId
+              : null;
+
+      return {
+        locationTaskRef: `loctask_am_${field}`,
+        voiceSessionId: "voice",
+        taskRef,
+        field,
+        resolutionVersion:
+          mode === "reject-nonpositive-resolution-version" ? 0 : 1,
+        resolutionState:
+          mode === "reject-not-operationally-validated"
+            ? "ambiguous"
+            : "operationally_validated",
+        currentClues: [],
+        rejectedCandidateRefs:
+          mode === "reject-rejected-candidate-ref" && selectedCandidateRef
+            ? [selectedCandidateRef]
+            : [],
+        candidates: nonEmptyCandidates
+          ? [
+              {
+                candidate_ref: selectedCandidateRef ?? "cand_ref_1",
+                candidateId:
+                  mode === "reject-nonempty-candidates-mismatch"
+                    ? "different_candidate_id"
+                    : selectedId,
+              },
+            ]
+          : [],
+        selectedCandidateRef,
+        locationRef,
+        locationKind: "street_address",
+        operationalStatus: "eligible",
+        pickupPlan: null,
+        expiresAt: future,
+        resolvedLocation: baseResolved,
+      };
+    };
+
+    d.locations.set("loctask_am_pickup", makeSeededRow("pickup", pickupRef));
+    d.locations.set("loctask_am_dropoff", makeSeededRow("dropoff", dropoffRef));
+
+    if (mode === "reject-reconcile-location-gen2") {
+      const state = new VoiceDialogueState();
+      state.focusTask(taskRef, "booking");
+      f.store.snapshot = {
+        ...f.snapshot,
+        session_version: f.session.session_version,
+        content: {
+          ...state.toSnapshotContent(),
+          locationTaskRefs: ["loctask_am_pickup"],
+        },
+      };
+      const reconcileRes = await f.store.execute!({
+        toolCall: {
+          name: "get_operation_status",
+          args: { operation_ref: "loctask_am_pickup" },
+        },
+        trustedContext: buildTrustedExecutionContext({
+          voiceSessionId: "voice",
+          resourceScopeId: "scope",
+          routeProfileVersion: 2,
+          leaseEpoch: f.session.lease_epoch,
+          sessionVersion: f.session.session_version,
+          inputEpoch: f.session.input_epoch,
+          providerConnectionGeneration: 2,
+          providerCallId: "another",
+          executionRef: "reconcile_location_" + randomUUID(),
+        }),
+      });
+      expect(reconcileRes.outcome).toBe("rejected");
+      expect(reconcileRes.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      return;
+    }
+
+    const generation = mode === "reject-gen2-direct-seeded" ? 2 : 1;
+    const call: VoiceAgentToolCall =
+      mode === "ok-r03-qualification-change-shape"
+        ? {
+            name: "prepare_booking_change",
+            args: {
+              booking_ref: "order",
+              changes: {
+                pickup_location_ref: pickupRef,
+                timing: {
+                  mode: "scheduled",
+                  pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
+                  time_zone: "Asia/Taipei",
+                },
+              },
+            },
+          }
+        : {
+            name: "prepare_booking",
+            args: {
+              ...(mode === "ok-caller-admission-shape"
+                ? { task_ref: taskRef }
+                : {}),
+              pickup_location_ref: pickupRef,
+              dropoff_location_ref: dropoffRef,
+              timing: { mode: "on_demand" },
+              passenger_count: 1,
+            },
+          };
+
+    const res = await d.invoke(call, generation, "am-attempt");
+    const expectedOk =
+      mode === "ok-caller-admission-shape" ||
+      mode === "ok-r03-qualification-booking-shape" ||
+      mode === "ok-r03-qualification-change-shape";
+    expect(res.outcome).toBe(expectedOk ? "ok" : "rejected");
+    if (!expectedOk) {
+      expect(res.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+    }
+  },
+);
