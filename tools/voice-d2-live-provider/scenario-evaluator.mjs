@@ -129,6 +129,36 @@ const EVENT_ID_BEARING_STAGES = new Set([
   "argument_delta",
   "arguments_complete",
 ]);
+// native-provider-observation.ts:131-144 also projects a genuine
+// event_id_sha256 for response_created/response_done -- a response-level
+// frame that never carries (and must never be compared by) call_id_sha256.
+// openai-realtime-duplex-session.ts's markSeen (:922-930) dedupes incoming
+// wire frames by raw event_id across the WHOLE connection, regardless of
+// frame type: a response.created that already consumed an event_id makes
+// any LATER frame (of any type, any call) reusing that same id a no-op the
+// real adapter silently drops via `duplicate_event_ignored`. Such a frame's
+// own event_id is therefore not provably genuine evidence for the call it
+// claims, exactly like two different calls colliding on the same id (see
+// callIdsByConnectionEventId below) -- it just has no call identity to
+// collide with on its own side, so it must still be recognised as the
+// OTHER kind of identity that the real wire's single id namespace can
+// conflict with.
+const RESPONSE_LEVEL_EVENT_ID_TYPES = new Set([
+  "response_created",
+  "response_done",
+]);
+// native-provider-observation.ts's `sequence` (:68,77) is a single counter
+// shared by EVERY frame type emitted for a connection -- provider_connected,
+// response_created/response_done, and the three call-bearing stages alike --
+// never scoped to argument_delta/arguments_complete/tool_result_sent alone.
+// The per-connection strict-order check below must include response_created/
+// response_done rows too, or a response-level row's `sequence` colliding
+// with, or reordered against, a call-bearing row on the SAME connection is
+// invisible (neither side's own per-call group ever sees a call-less row).
+const SEQUENCE_ORDER_EVENT_TYPES = new Set([
+  ...PROVIDER_CALL_STAGES,
+  ...RESPONSE_LEVEL_EVENT_ID_TYPES,
+]);
 
 const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
   "ok",
@@ -392,7 +422,10 @@ function evaluateArgumentDispatchBinding(
 
   // The real transport's per-connection `sequence` counter is a single,
   // ever-increasing count across EVERY wire frame on that socket -- not
-  // scoped to any one call. A call-grouped check can only ever compare a
+  // scoped to any one call, and not scoped to the three call-bearing
+  // stages either: native-provider-observation.ts's `emit()` (:72-81)
+  // increments and stamps this same counter on response_created/
+  // response_done rows too. A call-grouped check can only ever compare a
   // call's own rows against each other, so two different calls splicing
   // their own, individually-consistent rows into a single socket's
   // timeline out of their real relative order (e.g. swapping which call's
@@ -401,18 +434,22 @@ function evaluateArgumentDispatchBinding(
   // call's own group -- and a byte-identical replay (still a legitimate
   // same-call, same-stage replay on its own terms) engineered to collide
   // with a DIFFERENT call's later row is likewise invisible to a per-call
-  // check. This groups every D/C/S row that genuinely carries BOTH a
-  // valid connection_sha256 and a valid sequence by connection ALONE
-  // (never by call, and BEFORE any per-call grouping, replay exemption, or
-  // duplicate-stage dedup runs), sorted by the order the caller listed
-  // them in, and requires sequence to strictly increase. A missing/invalid
-  // connection or sequence on either side is simply excluded, never
-  // inferred as a reversal; a different socket reusing the same sequence
-  // number, and ordinary gaps between sequence numbers, are both
-  // unaffected.
+  // check. Likewise, a response_created/response_done row's own sequence
+  // colliding with, or reordered against, a call-bearing row on the SAME
+  // connection would be invisible too if only D/C/S rows were scanned,
+  // since neither a call-less row nor a call's own group ever sees the
+  // other. This groups every D/C/S AND response_created/response_done row
+  // that genuinely carries BOTH a valid connection_sha256 and a valid
+  // sequence by connection ALONE (never by call, and BEFORE any per-call
+  // grouping, replay exemption, or duplicate-stage dedup runs), sorted by
+  // the order the caller listed them in, and requires sequence to strictly
+  // increase. A missing/invalid connection or sequence on either side is
+  // simply excluded, never inferred as a reversal; a different socket
+  // reusing the same sequence number, and ordinary gaps between sequence
+  // numbers, are both unaffected.
   const sequencedRowsByConnection = new Map();
   indexedEvents.forEach(({ event, index }) => {
-    if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
+    if (!SEQUENCE_ORDER_EVENT_TYPES.has(event.event_type)) return;
     if (!hasValidConnection(event) || !hasValidSequence(event)) return;
     const bucket = sequencedRowsByConnection.get(event.connection_sha256) ?? [];
     bucket.push({ event, index });
@@ -432,32 +469,53 @@ function evaluateArgumentDispatchBinding(
 
   // openai-realtime-duplex-session.ts:922-930,982-990 dedupes incoming wire
   // frames STRICTLY by `event_id`, on the connection as a whole, regardless
-  // of which call or stage a later frame reusing that id claims to belong
-  // to -- the real adapter emits `duplicate_event_ignored` and never acts on
-  // it a second time. A delta/complete row whose event_id_sha256 is ALSO
-  // carried by a DIFFERENT call's delta/complete row on the SAME connection
-  // is therefore never provably the genuine frame it claims to be: one of
-  // the two is the duplicate the real adapter would have discarded, and
-  // this evaluator cannot tell which, so neither can be trusted as proof of
-  // its claimed call's own delta/complete. This is checked by
-  // (connection, event_id) identity ALONE, across every call in the case --
-  // never scoped to one call's own group, which only ever compares a row
-  // against its OWN call's siblings and so can never see a DIFFERENT call
-  // quietly reusing the same event id. tool_result_sent never projects a
-  // genuine event_id at all (see isVerifiedStageReplayGroup above) and is
-  // excluded here for the same reason. A missing/invalid connection,
-  // event_id, or call id on either side is excluded, never inferred as a
-  // conflict; the SAME call replaying its OWN event_id, and the same event
-  // id coincidentally reused on a DIFFERENT connection, are both
-  // unaffected.
+  // of which call, stage, OR FRAME TYPE a later frame reusing that id
+  // claims to belong to -- the real adapter emits `duplicate_event_ignored`
+  // and never acts on it a second time. A delta/complete row whose
+  // event_id_sha256 is ALSO carried by a DIFFERENT call's delta/complete
+  // row on the SAME connection is therefore never provably the genuine
+  // frame it claims to be: one of the two is the duplicate the real
+  // adapter would have discarded, and this evaluator cannot tell which, so
+  // neither can be trusted as proof of its claimed call's own
+  // delta/complete. The same is true when a call-less response_created/
+  // response_done row (RESPONSE_LEVEL_EVENT_ID_TYPES -- see above) carries
+  // the SAME event_id as a delta/complete row: that row has no call of its
+  // own to collide with, but it still occupies the connection's single
+  // event_id namespace, so a later delta/complete reusing it would, on the
+  // real wire, have been the ignored duplicate rather than a genuinely
+  // dispatched frame. Each row's identity for this check is therefore its
+  // call_id_sha256 when the stage genuinely carries one, or a shared
+  // call-less marker when the row is response_created/response_done --
+  // never the event_type alone, so two DIFFERENT calls' delta/complete
+  // rows are still compared against each other exactly as before. This is
+  // checked by (connection, event_id) identity ALONE, across every call
+  // AND every response-level row in the case -- never scoped to one call's
+  // own group, which only ever compares a row against its OWN call's
+  // siblings and so can never see a DIFFERENT call (or a call-less
+  // response row) quietly reusing the same event id. tool_result_sent
+  // never projects a genuine event_id at all (see isVerifiedStageReplayGroup
+  // above) and is excluded here for the same reason. A missing/invalid
+  // connection or event_id on either side is excluded, never inferred as a
+  // conflict; the SAME call replaying its OWN event_id, multiple
+  // response_created/response_done rows sharing an event_id with each
+  // other, and the same event id coincidentally reused on a DIFFERENT
+  // connection, are all unaffected.
+  const CALL_LESS_EVENT_IDENTITY = Symbol("call_less_event_identity");
   const callIdsByConnectionEventId = new Map();
   indexedEvents.forEach(({ event }) => {
-    if (!EVENT_ID_BEARING_STAGES.has(event.event_type)) return;
     if (!hasValidConnection(event) || !hasValidEventId(event)) return;
-    if (!isHexDigest(event.call_id_sha256)) return;
+    let identity;
+    if (EVENT_ID_BEARING_STAGES.has(event.event_type)) {
+      if (!isHexDigest(event.call_id_sha256)) return;
+      identity = event.call_id_sha256;
+    } else if (RESPONSE_LEVEL_EVENT_ID_TYPES.has(event.event_type)) {
+      identity = CALL_LESS_EVENT_IDENTITY;
+    } else {
+      return;
+    }
     const key = `${event.connection_sha256}:${event.event_id_sha256}`;
     const bucket = callIdsByConnectionEventId.get(key) ?? new Set();
-    bucket.add(event.call_id_sha256);
+    bucket.add(identity);
     callIdsByConnectionEventId.set(key, bucket);
   });
   let sawConflictedEventIdentity = false;

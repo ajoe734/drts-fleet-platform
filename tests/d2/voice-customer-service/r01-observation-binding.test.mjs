@@ -2597,3 +2597,261 @@ test("Gemini Live stays not_run with the original protocol-boundary reason regar
   assert.equal(result.status, "not_run");
   assert.equal(result.reason, "provider_protocol_has_no_arguments_delta");
 });
+
+// --- Codex same-version independent-review reopen, finding 1: a
+// response_created/response_done row (native-provider-observation.ts:
+// 131-144) carries its own genuine event_id_sha256 but never a call_id_sha256,
+// so the round-11 cross-call event_id conflict check -- which only ever
+// looked at delta/complete rows that ALSO carried a valid call_id_sha256 --
+// silently excluded it entirely. openai-realtime-duplex-session.ts's
+// markSeen (:922-930,982-990) dedupes every incoming frame by raw event_id
+// across the WHOLE connection regardless of type: a response.created that
+// already consumed an event_id makes a LATER delta reusing that same id a
+// no-op the real adapter discards as `duplicate_event_ignored`, so that
+// delta is never provably genuine evidence even though it has no OTHER
+// call to collide with. ---
+
+test("a response_created occupying an event_id that a later delta on the same connection reuses is rejected, not used as proof of success (finding 1, round 12)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const h = digest("begin");
+  const Q = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: h,
+    sequence: 2,
+  };
+  const Dmod = { ...D, sequence: 3, event_id_sha256: h };
+  const Cmod = { ...C, sequence: 4, event_id_sha256: digest("end") };
+  const result = run([Q, Dmod, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("a prior round's response_done occupying an event_id a later delta reuses is rejected the same way (finding 1, round 12 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const h = digest("begin");
+  const Q = {
+    case_id,
+    event_type: "response_done",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: h,
+    sequence: 2,
+  };
+  const Dmod = { ...D, sequence: 3, event_id_sha256: h };
+  const Cmod = { ...C, sequence: 4, event_id_sha256: digest("end") };
+  const result = run([Q, Dmod, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_connection_or_tool_call_identity_conflict",
+  );
+});
+
+test("removing the conflicting delta leaves the call's group without any delta and stays not_run (finding 1, round 12 regression guard)", () => {
+  const [, C, P, R, S] = fullCall();
+  const h = digest("begin");
+  const Q = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: h,
+    sequence: 2,
+  };
+  const Cmod = { ...C, sequence: 4, event_id_sha256: digest("end") };
+  const result = run([Q, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "not_run");
+});
+
+test("giving the delta its own genuinely distinct event_id resolves the response_created conflict and passes normally (finding 1, round 12 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const h = digest("begin");
+  const Q = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: h,
+    sequence: 2,
+  };
+  const Dmod = { ...D, sequence: 3, event_id_sha256: digest("fresh") };
+  const Cmod = { ...C, sequence: 4, event_id_sha256: digest("end") };
+  const result = run([Q, Dmod, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("a delta and complete sharing an event_id with each other (no response_created involved) is unaffected -- same-call replay stays legitimate (finding 1, round 12 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const h = digest("begin");
+  const Dmod = { ...D, sequence: 1, event_id_sha256: h };
+  const Cmod = { ...C, sequence: 2, event_id_sha256: h };
+  const result = run([Dmod, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex same-version independent-review reopen, finding 2: the
+// round-11 cross-call `sequence` scan only ever grouped argument_delta/
+// arguments_complete/tool_result_sent rows by connection
+// (PROVIDER_CALL_STAGES) before checking strict increase, but
+// native-provider-observation.ts's `sequence` counter (:68,77) is
+// incremented and stamped on EVERY emitted frame for that connection,
+// including response_created/response_done -- so a response_created row
+// colliding with, or reordered against, a delta/complete row's `sequence`
+// on the SAME connection was invisible to that scan. ---
+
+test("a response_created colliding with a later delta's sequence number on the same connection fails instead of passing (finding 2, round 12)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const Qbase = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 2,
+  };
+  const Dbase = { ...D, sequence: 3, event_id_sha256: digest("fresh") };
+  const Cbase = { ...C, sequence: 4, event_id_sha256: digest("end") };
+  // Sanity: this base shape (distinct event ids, strictly increasing
+  // sequence including Q) is the legitimate positive example.
+  const basePass = run([Qbase, Dbase, Cbase, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(basePass.status, "pass");
+
+  const collided = { ...Qbase, sequence: 3 };
+  const result = run([collided, Dbase, Cbase, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a response_created reordered after the delta it precedes on the same connection fails instead of passing (finding 2, round 12 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const Qbase = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 2,
+  };
+  const Dbase = { ...D, sequence: 3, event_id_sha256: digest("fresh") };
+  const Cbase = { ...C, sequence: 4, event_id_sha256: digest("end") };
+
+  const reversed = { ...Qbase, sequence: 4 };
+  const result = run([reversed, Dbase, Cbase, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("swapping only the array position of a response_created and the delta it precedes (sequence left untouched) fails instead of passing (finding 2, round 12 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const Qbase = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 2,
+  };
+  const Dbase = { ...D, sequence: 3, event_id_sha256: digest("fresh") };
+  const Cbase = { ...C, sequence: 4, event_id_sha256: digest("end") };
+
+  const result = run([Dbase, Qbase, Cbase, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a different connection is free to reuse the same response_created sequence number without being treated as a reversal (finding 2, round 12 regression guard)", () => {
+  const [deltaA, completeA, dispatchedA, responseA, resultA] = fullCall({
+    callId: CALL_A,
+    connectionId: CONN_A,
+    sequence: 2,
+  });
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    sequence: 2,
+  });
+  const Q = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin-a"),
+    sequence: 1,
+  };
+  const QB = {
+    ...Q,
+    connection_sha256: CONN_B,
+    provider_turn_sha256: TURN_B,
+    event_id_sha256: digest("begin-b"),
+  };
+  const events = [
+    Q,
+    deltaA,
+    { ...completeA, sequence: 3 },
+    QB,
+    deltaB,
+    { ...completeB, sequence: 3 },
+    dispatchedA,
+    responseA,
+    { ...resultA, sequence: 5 },
+    dispatchedB,
+    responseB,
+    { ...resultB, sequence: 5 },
+  ];
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_A }),
+    apiObservationFor({ callId: CALL_B, toolName: TOOL, turn: API_TURN_B }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("a response_created with no sequence/connection is excluded from the scan, never inferred as a reversal (finding 2, round 12 regression guard)", () => {
+  const [D, C, P, R, S] = fullCall();
+  const Q = {
+    case_id,
+    event_type: "response_created",
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+  };
+  const Dmod = { ...D, sequence: 3, event_id_sha256: digest("fresh") };
+  const Cmod = { ...C, sequence: 4, event_id_sha256: digest("end") };
+  const result = run([Q, Dmod, Cmod, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
