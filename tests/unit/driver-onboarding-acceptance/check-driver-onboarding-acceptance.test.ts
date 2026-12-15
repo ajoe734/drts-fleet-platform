@@ -2726,6 +2726,164 @@ describe("DRV-ONB-012-DEV: a drill-number case cannot silently reuse a real sibl
   });
 });
 
+// Codex re-review, 2026-12-15 (DRV-ONB-012-DEV finding #11): finding #10's
+// fix only ever compared receipt_ref/provider_status *values* across a
+// same-invitation+channel group, so it never fires when a fabricated
+// drill-labeled sibling leaves every one of those four fields null for
+// both channels - it simply never enters either comparison group. The
+// underlying conflict (one invitation fixed to a single phone number,
+// therefore a single test_type, for its entire lifetime) is provable from
+// invitation_ref and test_type alone, independent of whether either side's
+// receipt_ref/provider_status fields are even populated.
+describe("DRV-ONB-012-DEV: a same-invitation drill/real test_type conflict cannot be masked by leaving receipt_ref and provider_status null (finding #11)", () => {
+  function nullReceiptAndProviderStatus(c: any) {
+    for (const name of ["sms", "email"]) {
+      c.channels[name].receipt_ref = null;
+      c.channels[name].provider_status = null;
+    }
+  }
+
+  function buildReplayVariantBundle(order: "append" | "prepend") {
+    const bundle = buildValidBundle();
+    const drillCase = replayRejection("inv-001", {
+      case_id: "extra",
+      test_type: "drill",
+    });
+    nullReceiptAndProviderStatus(drillCase);
+    if (order === "append") {
+      bundle.cases.push(drillCase as any);
+    } else {
+      bundle.cases.unshift(drillCase as any);
+    }
+    return bundle;
+  }
+
+  function buildExistingSessionVariantBundle(order: "append" | "prepend") {
+    const bundle = buildValidBundle();
+    const drillCase = existingSessionNotReplaced("inv-001", {
+      case_id: "extra",
+      test_type: "drill",
+      channel_used: "email",
+    });
+    nullReceiptAndProviderStatus(drillCase);
+    if (order === "append") {
+      bundle.cases.push(drillCase as any);
+    } else {
+      bundle.cases.unshift(drillCase as any);
+    }
+    return bundle;
+  }
+
+  function assertInvitationConflictDetected(
+    bundle: ReturnType<typeof buildValidBundle>,
+  ) {
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    for (const caseId of ["android-inv-001", "replay-inv-001", "extra"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(caseReport?.contradictions).toContain(
+        "DRILL_NUMBER_INVITATION_TEST_TYPE_CONFLICT",
+      );
+      expect(caseReport?.status).toBe("contradictory");
+    }
+    expect(result.ok).toBe(false);
+  }
+
+  it("flags the conflict when the drill duplicate is a replay_rejection copy with every receipt/provider-status field null (append order)", () => {
+    assertInvitationConflictDetected(buildReplayVariantBundle("append"));
+  });
+
+  it("flags the conflict when the drill duplicate is a replay_rejection copy with every receipt/provider-status field null (prepend order)", () => {
+    assertInvitationConflictDetected(buildReplayVariantBundle("prepend"));
+  });
+
+  it("flags the conflict when the drill duplicate is an existing_session_not_replaced copy with every receipt/provider-status field null (append order)", () => {
+    assertInvitationConflictDetected(
+      buildExistingSessionVariantBundle("append"),
+    );
+  });
+
+  it("flags the conflict when the drill duplicate is an existing_session_not_replaced copy with every receipt/provider-status field null (prepend order)", () => {
+    assertInvitationConflictDetected(
+      buildExistingSessionVariantBundle("prepend"),
+    );
+  });
+
+  it("does not flag a legitimate same-invitation real replay that is not a drill number", () => {
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.includes("DRILL_NUMBER_INVITATION_TEST_TYPE_CONFLICT"),
+      ),
+    ).toBe(false);
+    expect(result.ok).toBe(true);
+  });
+
+  it("still only excludes an independent drill invitation (inv-005) that shares no invitation_ref with any real case", () => {
+    const bundle = buildValidBundle();
+    const drillCase = androidSmsColdStart("inv-005");
+    (drillCase as any).test_type = "drill";
+    bundle.cases.push(drillCase as any);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-005",
+    );
+    expect(caseReport?.status).toBe("excluded");
+    expect(caseReport?.contradictions).not.toContain(
+      "DRILL_NUMBER_INVITATION_TEST_TYPE_CONFLICT",
+    );
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.status).toBe("verified");
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects end-to-end through the CLI without echoing synthetic evidence values", () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-finding-11-cli-"),
+    );
+    try {
+      const bundle = buildReplayVariantBundle("append");
+      const evidencePath = path.join(tempDir, "evidence.json");
+      fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+      const directResult = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        expectedRepo: REAL_REPO,
+      });
+      expect(directResult.ok).toBe(false);
+
+      let threw = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            SCRIPT_PATH,
+            "--evidence",
+            evidencePath,
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--expected-repo",
+            REAL_REPO,
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      } catch (err: any) {
+        threw = true;
+        expect(err.status).toBe(1);
+      }
+      expect(threw).toBe(true);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("DRV-ONB-012-DEV: real-device scenario fields cannot be swapped or dropped", () => {
   it("flags a background-return case whose channel_used does not match the scenario's channel", () => {
     const bundle = buildValidBundle();

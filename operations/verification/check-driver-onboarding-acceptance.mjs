@@ -1005,8 +1005,9 @@ function deriveStatus({ exclusions, contradictions, missing }) {
  * sibling case's own bound/verified status (duplicate first-use
  * consumption, same-invitation-channel receipt divergence, a complete
  * receipt_ref/binding_ref value claimed under more than one invitation,
- * duplicate-receipt taint, and a same-invitation-channel provider-status
- * final-outcome conflict) runs *before* the replay-rejection cross-check,
+ * duplicate-receipt taint, a same-invitation-channel provider-status
+ * final-outcome conflict, and a same-invitation drill-number/real
+ * test_type conflict) runs *before* the replay-rejection cross-check,
  * so a replay can never be pointed at an "original" bind that one of those
  * earlier passes is about to invalidate. Running the replay check earlier
  * let it read a sibling as still "verified" the instant before a later pass
@@ -1219,9 +1220,9 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     }
   }
 
-  // Cross-case pass 5 (must run before pass 6's replay cross-check below,
+  // Cross-case pass 5 (must run before pass 7's replay cross-check below,
   // for the same reason as passes 1-4 above: a sibling this pass invalidates
-  // must never still read back as "verified" by the time pass 6 looks for
+  // must never still read back as "verified" by the time pass 7 looks for
   // an "original" bind): the same invitation+channel's provider-read
   // outcome is a single outbox row (driver-onboarding-outbox.repository.ts's
   // fleet.driver_onboarding_deliveries, one row per (submission, channel));
@@ -1275,7 +1276,40 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
     }
   }
 
-  // Cross-case pass 6 (must run after passes 1-5 above): replay_rejection
+  // Cross-case pass 6: the same invitation can never simultaneously be a
+  // drill-number flow and a real controlled-recipient flow -
+  // driver-onboarding-delivery.service.ts fixes one phone number (and
+  // therefore one test_type) per invitation for its entire lifetime, and
+  // driver-onboarding-transport.ts's development-only drill-number SMS
+  // skip keys off that same fixed number, independent of what any
+  // individual case's own channel evidence happens to claim. Passes 2 and
+  // 5 above only ever catch this divergence when a reused receipt_ref or
+  // provider_status *value* is itself present on both sides; a fabricated
+  // drill-labeled sibling that leaves its own receipt_ref/provider_status
+  // fields null for every channel escaped both checks entirely, even
+  // though the underlying invitation-level conflict is already provable
+  // from invitation_ref and test_type alone (DRV-ONB-012-DEV finding #11).
+  // This must run before pass 7's replay cross-check below, for the same
+  // reason as passes 1-5 above: a sibling this pass invalidates must never
+  // still read back as a trustworthy "original" bind for pass 7.
+  const invitationTestTypes = new Map();
+  for (const item of evaluated) {
+    if (!item.invitation_ref) continue;
+    if (!invitationTestTypes.has(item.invitation_ref)) {
+      invitationTestTypes.set(item.invitation_ref, []);
+    }
+    invitationTestTypes.get(item.invitation_ref).push(item);
+  }
+  for (const group of invitationTestTypes.values()) {
+    const distinctTestTypes = new Set(group.map((item) => item.testType));
+    if (distinctTestTypes.size > 1) {
+      for (const item of group) {
+        item.contradictions.push("DRILL_NUMBER_INVITATION_TEST_TYPE_CONFLICT");
+      }
+    }
+  }
+
+  // Cross-case pass 7 (must run after passes 1-6 above): replay_rejection
   // must reference a sibling case (same invitation_ref, different case_id)
   // that itself bound. The consistency of a non-null replay_of_binding_ref
   // against that sibling's own binding_ref is checked independently of
@@ -1283,7 +1317,7 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
   // one invitation can only ever have one binding_ref
   // (.d.mts's BindingOutcome, apps/api/src/modules/auth/driver-device-
   // session.service.ts), so a non-null binding_ref on a bound sibling that
-  // pass 1-5 above has not already disproven (e.g. duplicate consumption,
+  // passes 1-6 above has not already disproven (e.g. duplicate consumption,
   // cross-invitation reuse) is a reliable structural fact about which
   // invitation it belongs to - regardless of that same sibling separately
   // carrying unrelated *missing* evidence (e.g. a null provider_status on a
