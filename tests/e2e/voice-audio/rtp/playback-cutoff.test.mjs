@@ -1,7 +1,76 @@
 import assert from "node:assert/strict";
+import { register } from "node:module";
 import { test } from "node:test";
 import { PCMU_SILENCE_BYTE } from "./track-analysis.mjs";
 import { CUTOFF_REASONS, measurePlaybackCutoff } from "./playback-cutoff.mjs";
+
+// `confirmation-echo-reference.ts` imports `"./audio-codec"` without an
+// extension -- valid under `tsc`'s module resolution (which the project's
+// own build uses), but not under Node's own ESM resolver. This patches only
+// that one specifier so the two production modules can be imported and run
+// directly, in-memory, with no build step, service, UA or network: the
+// caller-leg speech/echo fixtures below are real `VoiceVadEchoGate`/
+// `ConfirmationEchoReference` output, not a second, test-only VAD.
+register(
+  `data:text/javascript,${encodeURIComponent(
+    `export async function resolve(specifier, context, nextResolve) {
+      if (specifier === "./audio-codec") return nextResolve(specifier + ".ts", context);
+      return nextResolve(specifier, context);
+    }`,
+  )}`,
+  import.meta.url,
+);
+const { VoiceVadEchoGate, muLawToPcm16 } = await import(
+  new URL(
+    "../../../../apps/voice-media-worker/src/media/audio-codec.ts",
+    import.meta.url,
+  )
+);
+const { ConfirmationEchoReference } = await import(
+  new URL(
+    "../../../../apps/voice-media-worker/src/media/confirmation-echo-reference.ts",
+    import.meta.url,
+  )
+);
+
+// Mirrors `native-voice-route.ts`'s own `DEFAULT_VAD_RMS_THRESHOLD` exactly,
+// so a fixture built with this threshold has the same speechCandidate
+// outcome the production route would compute for the same bytes.
+const VAD_RMS_THRESHOLD = 400;
+
+// Computes one caller frame's speech/echo evidence exactly as the
+// production route does: `VoiceVadEchoGate.assessPcm16` over
+// `muLawToPcm16`, optionally against a `ConfirmationEchoReference` already
+// fed with the "sent" (callee) audio this frame might be an echo of.
+function callerSpeechEvidence(payload, { echoReference } = {}) {
+  const gate = new VoiceVadEchoGate({
+    speechRmsThreshold: VAD_RMS_THRESHOLD,
+    isLikelyEcho: echoReference
+      ? (samples) => echoReference.isLikelyEcho(samples)
+      : undefined,
+  });
+  const assessment = gate.assessPcm16(muLawToPcm16(payload));
+  return {
+    speechCandidate: assessment.speechCandidate,
+    likelyEcho: assessment.likelyEcho,
+    echoChecked: assessment.echoChecked,
+  };
+}
+
+// Feeds `sentFrames` into a fresh reference in transmission order, exactly
+// as the production route's own `RecentCarrierAudio`/`ConfirmationEchoReference`
+// wiring records what it actually sent (see `recordSent`'s own doc comment).
+function buildEchoReference(sentFrames) {
+  const reference = new ConfirmationEchoReference();
+  for (const frame of sentFrames) reference.recordSent(frame);
+  return reference;
+}
+
+function alternatingPayload(a, b) {
+  const payload = new Uint8Array(160);
+  for (let i = 0; i < 160; i += 1) payload[i] = i % 2 === 0 ? a : b;
+  return payload;
+}
 
 const SEQ_MOD = 0x10000;
 const TS_MOD = 0x100000000;
@@ -12,9 +81,10 @@ function attribution(generation, playbackIdHash = `pb-${generation}`) {
 }
 
 // `positions` is the true generation/sequence order (its value); the array
-// index is this track's own arrival order. `attributionFor` maps a position
-// to its explicit playback attribution and is only ever consulted for the
-// "callee" direction -- the caller leg never carries playback attribution.
+// index is this track's own arrival order. `attributionFor` is only ever
+// consulted for the "callee" direction -- the caller leg never carries
+// playback attribution, and instead gets real `speech` evidence computed
+// from its own payload (see `callerSpeechEvidence` above).
 function buildTrack({
   direction,
   ssrc,
@@ -22,20 +92,30 @@ function buildTrack({
   baseTs,
   baseArrivalMs = 0,
   spacingMs = 20,
+  arrivals,
   positions,
   payloadByte = () => 0x3c,
+  payloadBytes,
   attributionFor = () => null,
+  callIdHash = CALL_ID,
 }) {
-  return positions.map((pos, arrivalIndex) => ({
-    direction,
-    ssrc,
-    payloadType: 0,
-    sequenceNumber: (baseSeq + pos) % SEQ_MOD,
-    timestamp: (baseTs + pos * 160) % TS_MOD,
-    arrivalMs: baseArrivalMs + arrivalIndex * spacingMs,
-    payload: new Uint8Array(160).fill(payloadByte(pos)),
-    attribution: direction === "callee" ? attributionFor(pos, arrivalIndex) : null,
-  }));
+  return positions.map((pos, arrivalIndex) => {
+    const payload = payloadBytes
+      ? payloadBytes(pos, arrivalIndex)
+      : new Uint8Array(160).fill(payloadByte(pos, arrivalIndex));
+    return {
+      direction,
+      ssrc,
+      callIdHash,
+      payloadType: 0,
+      sequenceNumber: (baseSeq + pos) % SEQ_MOD,
+      timestamp: (baseTs + pos * 160) % TS_MOD,
+      arrivalMs: arrivals ? arrivals[arrivalIndex] : baseArrivalMs + arrivalIndex * spacingMs,
+      payload,
+      attribution: direction === "callee" ? attributionFor(pos, arrivalIndex) : null,
+      ...(direction === "caller" ? { speech: callerSpeechEvidence(payload) } : {}),
+    };
+  });
 }
 
 function buildCallerTrack(opts) {
@@ -46,8 +126,8 @@ function buildCalleeTrack(opts) {
   return buildTrack({ direction: "callee", ssrc: 2222, baseSeq: 1000, baseTs: 500000, ...opts });
 }
 
-// A single audible caller frame at the given arrival time -- the minimal
-// evidence needed for `bargeInStartMs` to resolve to that instant.
+// A single non-echo speech caller frame at the given arrival time -- the
+// minimal evidence needed for `bargeInStartMs` to resolve to that instant.
 function callerBargeInAt(arrivalMs) {
   return buildCallerTrack({ baseArrivalMs: arrivalMs, positions: [0] });
 }
@@ -66,9 +146,9 @@ const selector = Object.freeze({
 
 test("minimal counterexample: barge-in start comes from the caller's own speech onset, not the callee's new-generation frame", () => {
   // Callee: 4 old-generation frames then 1 new-generation frame, all
-  // audible. Caller: silent, then 3 audible frames -- the first audible
-  // caller frame (at 20ms) is the real barge-in onset, well before the
-  // callee's new generation is even observed (at 80ms).
+  // audible. Caller: silent, then 3 audible frames -- the first non-echo
+  // speech caller frame (at 20ms) is the real barge-in onset, well before
+  // the callee's new generation is even observed (at 80ms).
   const callee = buildCalleeTrack({
     positions: [0, 1, 2, 3, 4],
     attributionFor: (pos) => attribution(pos < 4 ? 1 : 2),
@@ -109,7 +189,7 @@ test("clean cutoff: old generation's last arrival is strictly before the caller'
   assert.equal(result.bargeInCutoffMs, 0);
 });
 
-test("cutoffDelayMs can be negative (old generation already stopped before the barge-in); bargeInCutoffMs clamps to the non-negative value the evidence contract's `nat` field requires", () => {
+test("cutoffDelayMs can be negative (old generation already stopped before the barge-in), but zero subsequent callee observation withholds determinable", () => {
   const callee = buildCalleeTrack({
     positions: [0, 1],
     attributionFor: (pos) => attribution(pos < 1 ? 1 : 2),
@@ -118,7 +198,11 @@ test("cutoffDelayMs can be negative (old generation already stopped before the b
   const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
   assert.equal(result.cutoffDelayMs, -80); // 0 + 20 - 100
   assert.equal(result.bargeInCutoffMs, 0);
-  assert.equal(result.determinable, true);
+  // The capture's last callee observation (20ms) is strictly before the
+  // caller's barge-in (100ms) -- there is no evidence at all about what the
+  // callee stream did once the caller actually interrupted.
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN]);
 });
 
 test("minimal counterexample: residual old-generation frames are silence-only, so no audible leak can be claimed", () => {
@@ -170,7 +254,13 @@ test("no evidence: zero new-generation frames still reports residual against obs
   const caller = callerBargeInAt(1000);
   const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
   assert.equal(result.determinable, false);
-  assert.deepEqual(result.reasons, [CUTOFF_REASONS.NO_NEW_GENERATION_FRAMES]);
+  // No new-generation frame was ever observed, *and* the capture's last
+  // callee observation (40ms) is long before the caller's barge-in
+  // (1000ms) -- both gaps are reported.
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_NEW_GENERATION_FRAMES,
+    CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN,
+  ]);
   assert.equal(result.firstNewFrame, null);
   // bargeInStartMs is caller-derived, independent of whether any new
   // generation frame was ever observed on the callee leg.
@@ -410,6 +500,168 @@ test("16-bit sequence wraparound on the caller leg does not introduce spurious l
   assert.equal(result.residualFrameCount, 0);
 });
 
+test("barge-in speech observed only before the selected old generation's own first frame does not count as a reaction to it", () => {
+  // The caller's only non-echo speech frame (0x31 @ 0ms) arrives before the
+  // selected old generation's own first observed frame (@40ms) -- it
+  // cannot be a reaction to a playback that had not yet been observed, so
+  // it must not resolve `bargeInStartMs` to 0ms.
+  const callee = buildCalleeTrack({
+    baseArrivalMs: 40,
+    positions: [0, 1, 2, 3],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3, 4, 5],
+    payloadByte: (pos) => (pos === 0 ? 0x31 : 0xff),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED]);
+  assert.equal(result.bargeInStartMs, null);
+  assert.equal(result.residualFrameCount, null);
+});
+
+test("a later barge-in, once the old generation has actually started, resolves to that later onset -- not the earlier pre-playback speech", () => {
+  // Same capture as above, but the caller speaks again at 60ms, after the
+  // old generation's own first frame (@40ms) -- that second utterance is
+  // the real barge-in; the pre-playback blip at 0ms must not win by being
+  // earlier in arrival order.
+  const callee = buildCalleeTrack({
+    baseArrivalMs: 40,
+    positions: [0, 1, 2, 3],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: [0, 1, 2, 3],
+    payloadByte: (pos) => (pos === 0 || pos === 3 ? 0x31 : 0xff),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, []);
+  assert.equal(result.bargeInStartMs, 60);
+  assert.equal(result.lastOldFrame.arrivalMs, 80);
+  assert.equal(result.residualFrameCount, 2); // old frames @60, @80
+  assert.equal(result.cutoffDelayMs, 40); // 80 + 20 - 60
+  assert.equal(result.bargeInCutoffMs, 40);
+});
+
+test("a caller frame whose RMS stays under the production VAD's speech threshold cannot support a barge-in claim", () => {
+  // 0xfe is mu-law's other near-zero code (RMS 8, same as `VoiceVadEchoGate`
+  // would compute for the production route's own default 400 threshold) --
+  // audible enough to not be literal PCMU silence, but not a genuine speech
+  // candidate either.
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({ baseArrivalMs: 40, positions: [0], payloadByte: () => 0xfe });
+  assert.equal(caller[0].speech.speechCandidate, false);
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED]);
+  assert.equal(result.bargeInStartMs, null);
+});
+
+test("a caller frame that matches recently-sent old-generation audio is flagged as echo and cannot support a barge-in claim", () => {
+  // The old generation's first frame and the caller's one candidate frame
+  // carry the identical alternating waveform; `ConfirmationEchoReference`
+  // (fed with both sent old-generation frames, in transmission order) must
+  // flag the caller frame as echo, the same way the production route's own
+  // wiring would (native-voice-route.ts:417-419).
+  const alternating = alternatingPayload(0x31, 0xb1);
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+    payloadBytes: (pos) => (pos === 0 ? alternating : new Uint8Array(160).fill(0x3c)),
+  });
+  const echoReference = buildEchoReference([callee[0].payload, callee[1].payload]);
+  const caller = buildCallerTrack({ baseArrivalMs: 40, positions: [0], payloadBytes: () => alternating });
+  caller[0] = {
+    ...caller[0],
+    speech: callerSpeechEvidence(caller[0].payload, { echoReference }),
+  };
+  assert.equal(caller[0].speech.speechCandidate, true);
+  assert.equal(caller[0].speech.likelyEcho, true);
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED]);
+  assert.equal(result.bargeInStartMs, null);
+});
+
+test("rejects a duplicate caller arrival whose speech evidence contradicts the first arrival of the same sequence", () => {
+  const callee = buildCalleeTrack({
+    positions: [0, 1],
+    attributionFor: (pos) => attribution(pos < 1 ? 1 : 2),
+  });
+  // Same position (so same unwrapped sequence) arriving twice, once
+  // silent, once as real speech -- an irreconcilable contradiction about
+  // the same physical frame, not resolvable by picking either arrival.
+  const caller = buildCallerTrack({
+    baseArrivalMs: 20,
+    positions: [0, 0],
+    payloadByte: (pos, arrivalIndex) => (arrivalIndex === 0 ? PCMU_SILENCE_BYTE : 0x31),
+  });
+  assert.throws(
+    () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    /conflicting_caller_speech_for_duplicate_sequence/,
+  );
+});
+
+test("a duplicate caller arrival with consistent speech evidence is counted once, not twice", () => {
+  const callee = buildCalleeTrack({
+    positions: [0, 1],
+    attributionFor: (pos) => attribution(pos < 1 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    baseArrivalMs: 20,
+    positions: [0, 0], // same sequence, retransmitted
+    payloadByte: () => 0x3c,
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.determinable, true);
+  assert.equal(result.bargeInStartMs, 20);
+  // Two raw arrivals of the same physical frame must be received as one.
+  assert.equal(result.counts.callerAudibleFrameCount, 1);
+});
+
+test("rejects a caller packet whose top-level callIdHash names a different call, even though it carries no playback attribution", () => {
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = callerBargeInAt(40).map((packet) => ({ ...packet, callIdHash: "other-call" }));
+  assert.throws(
+    () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    /cross_call_packet/,
+  );
+});
+
+test("rejects a non-integer (fractional millisecond) arrivalMs", () => {
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const caller = callerBargeInAt(20.5);
+  assert.throws(
+    () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    /invalid_arrival_time/,
+  );
+});
+
+test("rejects an arrivalMs so close to Number.MAX_SAFE_INTEGER that cutoff arithmetic could lose integer precision", () => {
+  const M = Number.MAX_SAFE_INTEGER;
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, M - 1, M],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({ positions: [0], arrivals: [1] });
+  assert.throws(
+    () => measurePlaybackCutoff(mergeCall(caller, callee), selector),
+    /invalid_arrival_time/,
+  );
+});
+
 test("rejects a callee packet whose attribution names a different call", () => {
   const callee = buildCalleeTrack({
     positions: [0, 1, 2],
@@ -474,12 +726,14 @@ test("rejects a caller packet that carries playback attribution -- the caller le
     {
       direction: "caller",
       ssrc: 1111,
+      callIdHash: CALL_ID,
       payloadType: 0,
       sequenceNumber: 2000,
       timestamp: 900000,
       arrivalMs: 0,
       payload: new Uint8Array(160).fill(0x3c),
       attribution: attribution(1),
+      speech: { speechCandidate: false, likelyEcho: false, echoChecked: false },
     },
   ];
   assert.throws(

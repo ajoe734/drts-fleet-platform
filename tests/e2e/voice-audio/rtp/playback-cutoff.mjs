@@ -7,6 +7,7 @@ import {
   unwrapSequenceNumbers,
   validateTrackProfile,
 } from "./track-analysis.mjs";
+import { nat } from "../evidence/format.mjs";
 
 export const CUTOFF_REASONS = Object.freeze({
   NO_CALLER_BARGE_IN_OBSERVED: "no_caller_barge_in_observed",
@@ -18,9 +19,17 @@ export const CUTOFF_REASONS = Object.freeze({
   OLD_GENERATION_SILENT_ONLY: "old_generation_silent_only",
   NEW_GENERATION_SILENT_ONLY: "new_generation_silent_only",
   PACKET_LOSS_PRESENT: "packet_loss_present",
+  NO_OBSERVATION_AFTER_BARGE_IN: "no_callee_observation_after_barge_in",
 });
 
 const ROLES = Object.freeze(["caller", "callee"]);
+
+// Headroom so that `lastOldFrame.arrivalMs + packetizationMs - bargeInStartMs`
+// (and the symmetric subtraction the other direction) can never itself
+// exceed `Number.MAX_SAFE_INTEGER` and silently lose integer precision --
+// every accepted `arrivalMs` leaves enough margin for that one small (20ms)
+// addition and for a full-range subtraction against another accepted value.
+const MAX_SAFE_ARRIVAL_MS = Number.MAX_SAFE_INTEGER - 1_000_000;
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -86,17 +95,34 @@ function validateSelector(selector) {
   return selector;
 }
 
-// `arrivalMs` must be an actual finite, non-negative number -- not `null`
-// (which would otherwise sail through `>=` comparisons as `0`) and not a
-// numeric string (which would otherwise sail through `+`/`-` arithmetic via
-// implicit coercion, corrupting every downstream millisecond computation).
-function requireValidArrivalTimes(packets) {
+// Every record -- either direction -- must carry its own call identity,
+// independent of (and validated before) anything direction- or
+// attribution-specific below. This is what actually rejects a capture that
+// mixes in another call's traffic: the caller leg carries no `attribution`
+// at all, so without this check a cross-call caller packet would sail
+// through and could set a wrong `bargeInStartMs` from a different call
+// entirely. `attribution.callIdHash` (checked separately, per callee frame)
+// is a second, independent copy of the same fact and is not a substitute for
+// this one, since the caller leg never carries it.
+//
+// `arrivalMs` must be an actual finite, non-negative *integer* millisecond
+// value -- not `null` (which would otherwise sail through `>=` comparisons
+// as `0`), not a numeric string (which would otherwise sail through
+// `+`/`-` arithmetic via implicit coercion), and not a fractional value
+// (this module's precision contract is whole milliseconds; a fractional
+// value could silently survive into `bargeInCutoffMs`, which the evidence
+// contract's `nat` requires to be a safe integer). It is also capped well
+// below `Number.MAX_SAFE_INTEGER` so this module's own ms arithmetic below
+// can never silently lose precision.
+function requireValidPacketEnvelope(packets, selector) {
   for (let index = 0; index < packets.length; index += 1) {
-    const arrivalMs = packets[index].arrivalMs;
+    const packet = packets[index];
+    const arrivalMs = packet.arrivalMs;
     requireValue(
       typeof arrivalMs === "number" &&
-        Number.isFinite(arrivalMs) &&
-        arrivalMs >= 0,
+        Number.isInteger(arrivalMs) &&
+        arrivalMs >= 0 &&
+        arrivalMs <= MAX_SAFE_ARRIVAL_MS,
       "invalid_arrival_time",
     );
     if (index > 0) {
@@ -105,6 +131,8 @@ function requireValidArrivalTimes(packets) {
         "arrival_times_must_be_non_decreasing",
       );
     }
+    requireValue(isNonEmptyString(packet.callIdHash), "invalid_packet_call_id");
+    requireValue(packet.callIdHash === selector.callIdHash, "cross_call_packet");
   }
 }
 
@@ -136,13 +164,57 @@ function sameAttribution(a, b) {
   );
 }
 
-// Decodes exactly one captured frame through the same mu-law -> PCM16 -> WAV
-// pipeline `track-analysis.mjs` already uses for its own aggregate silence
-// counts, so "audible" here always agrees with what `describeTrackWav` would
-// report for the same bytes -- never a raw byte-equality guess against a
-// single literal silence code (which misses near-silent codes such as
-// `0x7f`, and would call an all-`0xff` generation "audible" if any other
-// byte happened to appear).
+// The caller leg carries no playback attribution and is never, itself, a
+// playback -- so it cannot be assessed by decoding and counting silent
+// frames the way a callee playback generation can (that would misclassify
+// `native-voice-route.ts`'s own near-threshold and echo-rejected frames as
+// a genuine barge-in; see `VoiceVadEchoGate`/`ConfirmationEchoReference`).
+// Instead each caller record must carry the *same evidence the production
+// route itself already computed for that exact frame*:
+// `{ speechCandidate, likelyEcho, echoChecked }`, straight from
+// `VoiceVadEchoGate.assessPcm16()` (see `handleBargeIn()`'s call site at
+// `native-voice-route.ts:491,504`). This module never re-derives that
+// evidence from the raw payload -- it only validates the shape of what the
+// capture already supplied, exactly as it does for `attribution`.
+function validateCallerSpeech(speech) {
+  requireValue(
+    speech && typeof speech === "object",
+    "invalid_caller_speech_evidence",
+  );
+  requireValue(
+    typeof speech.speechCandidate === "boolean" &&
+      typeof speech.likelyEcho === "boolean" &&
+      typeof speech.echoChecked === "boolean",
+    "invalid_caller_speech_evidence",
+  );
+  return speech;
+}
+
+function sameCallerSpeech(a, b) {
+  return (
+    a.speechCandidate === b.speechCandidate &&
+    a.likelyEcho === b.likelyEcho &&
+    a.echoChecked === b.echoChecked
+  );
+}
+
+// Mirrors `native-voice-route.ts:504`'s own barge-in gate exactly
+// (`assessment.speechCandidate && !assessment.likelyEcho`) -- `echoChecked`
+// is deliberately not part of this condition there, so it is not part of it
+// here either.
+function isNonEchoSpeechFrame(speech) {
+  return speech.speechCandidate === true && speech.likelyEcho === false;
+}
+
+// Decodes exactly one captured callee frame through the same mu-law ->
+// PCM16 -> WAV pipeline `track-analysis.mjs` already uses for its own
+// aggregate silence counts, so "audible" here always agrees with what
+// `describeTrackWav` would report for the same bytes -- never a raw
+// byte-equality guess against a single literal silence code (which misses
+// near-silent codes such as `0x7f`, and would call an all-`0xff` generation
+// "audible" if any other byte happened to appear). This is only ever used
+// for the callee (playback) leg; the caller leg's own speech/echo evidence
+// is supplied externally (see `validateCallerSpeech` above).
 function isAudibleFrame(packet, profile) {
   const reconstruction = reconstructTrackPcm([packet], { profile });
   const wav = buildTrackWav(reconstruction, { profile });
@@ -172,6 +244,27 @@ function splitByDirection(packets) {
   return byRole;
 }
 
+// Builds a first-arrival index for one single-SSRC track's unwrapped
+// sequence numbers, in the same spirit as `track-analysis.mjs`'s own
+// internal duplicate handling: a sequence seen more than once is resolved
+// by its *first* arrival, and every later arrival of that sequence must be
+// reconciled against the first via `onDuplicate` (either confirmed
+// consistent, or rejected as a contradiction) rather than silently
+// overwriting or being double-counted.
+function buildFirstArrivalIndexBySeq(packets, unwrappedSeq, onDuplicate) {
+  const firstArrivalIndexBySeq = new Map();
+  for (let index = 0; index < packets.length; index += 1) {
+    const seq = unwrappedSeq[index];
+    const existingIndex = firstArrivalIndexBySeq.get(seq);
+    if (existingIndex === undefined) {
+      firstArrivalIndexBySeq.set(seq, index);
+      continue;
+    }
+    onDuplicate(existingIndex, index);
+  }
+  return firstArrivalIndexBySeq;
+}
+
 /**
  * Measures how much of a previous playback generation's audio was still
  * being emitted after the caller's own barge-in speech was actually
@@ -183,20 +276,33 @@ function splitByDirection(packets) {
  * `packets` is a single merged, arrival-ordered capture of both directions
  * of one call, in the same per-record shape `analyzeBidirectionalCall`
  * accepts (`direction`, `ssrc`, `payloadType`, `sequenceNumber`,
- * `timestamp`, `arrivalMs`, `payload`), with one addition: every "callee"
- * record carries `attribution`, either `null` (observed, but no playback
- * identity could be attached to that frame) or
- * `{ callIdHash, playbackIdHash, playbackGeneration }`. "caller" records
- * must carry no `attribution` at all -- the caller leg is never itself a
- * playback.
+ * `timestamp`, `arrivalMs`, `payload`), plus a required top-level
+ * `callIdHash` on every record (both directions), and two more additions
+ * specific to this module:
  *
- * The caller's own first audible frame, not the callee's first new-
- * generation frame, is what actually defines "the barge-in happened" (the
- * production route only clears its output fence and starts a new
- * generation in reaction to a detected, non-echo caller speech onset -- see
- * `apps/voice-media-worker/src/server/native-voice-route.ts`'s
- * `handleBargeIn()` call site). A capture with no audible caller frame at
- * all cannot support a cutoff claim, no matter what the callee track shows.
+ * - every "callee" record carries `attribution`, either `null` (observed,
+ *   but no playback identity could be attached to that frame) or
+ *   `{ callIdHash, playbackIdHash, playbackGeneration }`.
+ * - every "caller" record carries `speech`:
+ *   `{ speechCandidate, likelyEcho, echoChecked }`, the same
+ *   `VoiceVadEchoGate` evidence the production route itself computed for
+ *   that exact frame. "caller" records must carry no `attribution` at all
+ *   -- the caller leg is never itself a playback.
+ *
+ * The caller's own first *non-echo speech* frame -- not the callee's first
+ * new-generation frame, and not merely the first frame that happens to
+ * decode as audible -- is what actually defines "the barge-in happened"
+ * (the production route only clears its output fence and starts a new
+ * generation in reaction to `assessment.speechCandidate && !assessment.
+ * likelyEcho`; see `apps/voice-media-worker/src/server/native-voice-route.ts`'s
+ * `handleBargeIn()` call site). That frame must also arrive no earlier than
+ * the selected old generation's own first observed frame: caller speech
+ * that precedes the old playback's first arrival cannot be a reaction to
+ * it, so it cannot establish *this* cutoff's barge-in (when no old frame
+ * was observed at all there is nothing to bound against, and
+ * `NO_OLD_GENERATION_FRAMES` already flags that gap on its own). A capture
+ * with no qualifying caller frame at all cannot support a cutoff claim, no
+ * matter what the callee track shows.
  *
  * `selector` declares which call and which two specific playback attempts
  * (not just generations -- a generation may be re-presented under more
@@ -208,15 +314,15 @@ function splitByDirection(packets) {
  * Returns computed arrival-clock and media-clock evidence plus an explicit
  * list of reasons that bound confidence or block a field entirely. A field
  * is only ever `null` when there is no observed evidence to compute it from
- * -- this function never fabricates a "clean cutoff" result for silence-only
- * or unattributed evidence, and never claims a cutoff without an actual
- * observed caller barge-in.
+ * -- this function never fabricates a "clean cutoff" result for silence-only,
+ * echo-only, unattributed, or unobserved-aftermath evidence, and never
+ * claims a cutoff without an actual observed caller barge-in.
  */
 export function measurePlaybackCutoff(packets, selector, options = {}) {
   const profile = mergeProfile(options);
   validateSelector(selector);
   requireValue(Array.isArray(packets), "invalid_packets");
-  requireValidArrivalTimes(packets);
+  requireValidPacketEnvelope(packets, selector);
 
   const byRole = splitByDirection(packets);
   const callerPackets = byRole.get("caller");
@@ -244,36 +350,36 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     "cross_direction_ssrc_reuse",
   );
 
-  const unwrappedSeq = unwrapSequenceNumbers(calleePackets);
-  const baseSeq = unwrappedSeq[0];
-  const baseTimestamp = calleePackets[0].timestamp;
+  // --- callee ("playback") frames: dedup by unwrapped sequence, resolved
+  // by first arrival, with attribution consistency enforced across any
+  // later duplicate arrival of the same sequence. ---
+  const calleeUnwrappedSeq = unwrapSequenceNumbers(calleePackets);
+  const calleeBaseSeq = calleeUnwrappedSeq[0];
+  const calleeBaseTimestamp = calleePackets[0].timestamp;
 
-  const firstArrivalIndexBySeq = new Map();
-  for (let index = 0; index < calleePackets.length; index += 1) {
-    const seq = unwrappedSeq[index];
-    const existingIndex = firstArrivalIndexBySeq.get(seq);
-    if (existingIndex === undefined) {
-      firstArrivalIndexBySeq.set(seq, index);
-      continue;
-    }
-    requireValue(
-      sameAttribution(
-        validateCalleeAttribution(
-          calleePackets[existingIndex].attribution,
-          selector,
+  const calleeFirstArrivalIndexBySeq = buildFirstArrivalIndexBySeq(
+    calleePackets,
+    calleeUnwrappedSeq,
+    (existingIndex, index) => {
+      requireValue(
+        sameAttribution(
+          validateCalleeAttribution(
+            calleePackets[existingIndex].attribution,
+            selector,
+          ),
+          validateCalleeAttribution(calleePackets[index].attribution, selector),
         ),
-        validateCalleeAttribution(calleePackets[index].attribution, selector),
-      ),
-      "conflicting_attribution_for_duplicate_sequence",
-    );
-  }
+        "conflicting_attribution_for_duplicate_sequence",
+      );
+    },
+  );
 
   // A `playbackIdHash`, once observed, must always report the same
   // generation -- but the reverse is not required: one generation may be
   // re-presented under more than one `playbackIdHash` (a retried readback),
   // so that is not treated as a contradiction.
   const generationByPlaybackId = new Map();
-  const frames = [...firstArrivalIndexBySeq.entries()]
+  const frames = [...calleeFirstArrivalIndexBySeq.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([seq, index]) => {
       const packet = calleePackets[index];
@@ -291,7 +397,7 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
         generationByPlaybackId.set(playbackIdHash, playbackGeneration);
       }
       const mediaTimestampTicks =
-        baseTimestamp + (seq - baseSeq) * profile.samplesPerPacket;
+        calleeBaseTimestamp + (seq - calleeBaseSeq) * profile.samplesPerPacket;
       return {
         sequence: seq,
         arrivalMs: packet.arrivalMs,
@@ -359,14 +465,44 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     reasons.push(CUTOFF_REASONS.NEW_GENERATION_SILENT_ONLY);
   }
 
-  const callerAudibleFlags = callerPackets.map((packet) =>
-    isAudibleFrame(packet, profile),
+  // --- caller ("speech") frames: dedup the same way, but by consistent
+  // speech/echo evidence instead of attribution. ---
+  const callerUnwrappedSeq = unwrapSequenceNumbers(callerPackets);
+  const callerFirstArrivalIndexBySeq = buildFirstArrivalIndexBySeq(
+    callerPackets,
+    callerUnwrappedSeq,
+    (existingIndex, index) => {
+      requireValue(
+        sameCallerSpeech(
+          validateCallerSpeech(callerPackets[existingIndex].speech),
+          validateCallerSpeech(callerPackets[index].speech),
+        ),
+        "conflicting_caller_speech_for_duplicate_sequence",
+      );
+    },
   );
-  const firstCallerAudibleIndex = callerAudibleFlags.findIndex(Boolean);
-  const bargeInStartMs =
-    firstCallerAudibleIndex === -1
+  const callerFrames = [...callerFirstArrivalIndexBySeq.values()].map((index) => {
+    const packet = callerPackets[index];
+    return {
+      arrivalMs: packet.arrivalMs,
+      speech: validateCallerSpeech(packet.speech),
+    };
+  });
+
+  const firstOldFrameArrivalMs =
+    oldFrames.length === 0 ? null : Math.min(...oldFrames.map((frame) => frame.arrivalMs));
+  const bargeInCandidates = callerFrames.filter(
+    (frame) =>
+      isNonEchoSpeechFrame(frame.speech) &&
+      (firstOldFrameArrivalMs === null || frame.arrivalMs >= firstOldFrameArrivalMs),
+  );
+  const bargeInFrame =
+    bargeInCandidates.length === 0
       ? null
-      : callerPackets[firstCallerAudibleIndex].arrivalMs;
+      : bargeInCandidates.reduce((earliest, frame) =>
+          frame.arrivalMs < earliest.arrivalMs ? frame : earliest,
+        );
+  const bargeInStartMs = bargeInFrame === null ? null : bargeInFrame.arrivalMs;
   if (bargeInStartMs === null) {
     reasons.push(CUTOFF_REASONS.NO_CALLER_BARGE_IN_OBSERVED);
   }
@@ -406,6 +542,17 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       reasons.push(CUTOFF_REASONS.UNATTRIBUTED_IN_WINDOW);
     }
 
+    // A capture with zero callee observations at or after the barge-in
+    // cannot support any claim about what actually happened to the callee
+    // stream once the caller actually interrupted -- the diagnostic
+    // `cutoffDelayMs` arithmetic below is still computed and reported (it
+    // only depends on the two anchors, both already observed), but this
+    // withholds it from `determinable`.
+    const windowEndAfterBargeIn = Math.max(...frames.map((frame) => frame.arrivalMs));
+    if (windowEndAfterBargeIn < bargeInStartMs) {
+      reasons.push(CUTOFF_REASONS.NO_OBSERVATION_AFTER_BARGE_IN);
+    }
+
     // Signed: negative means the old generation had already stopped
     // arriving before the caller's barge-in was even observed. Kept
     // alongside the non-negative `bargeInCutoffMs` (the shape the evidence
@@ -414,6 +561,10 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     cutoffDelayMs =
       lastOldFrame.arrivalMs + profile.packetizationMs - bargeInStartMs;
     bargeInCutoffMs = Math.max(0, cutoffDelayMs);
+    // Every value this module hands back for `media.bargeInCutoffMs` must
+    // actually satisfy that field's own formal validator, not just this
+    // module's own guess at what "non-negative safe integer" means.
+    nat(bargeInCutoffMs, "media.bargeInCutoffMs");
   }
 
   return {
@@ -438,7 +589,12 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       newFrameCount: newFrames.length,
       otherPlaybackFrameCount,
       unattributedFrameCount,
-      callerAudibleFrameCount: callerAudibleFlags.filter(Boolean).length,
+      callerAudibleFrameCount: callerFrames.filter(
+        (frame) => frame.speech.speechCandidate,
+      ).length,
+      callerLikelyEchoFrameCount: callerFrames.filter(
+        (frame) => frame.speech.likelyEcho,
+      ).length,
       lostPacketCount: trackStats.callee.lostPacketCount,
       duplicatePacketCount: trackStats.callee.duplicatePacketCount,
       reorderedPacketCount: trackStats.callee.reorderedPacketCount,
