@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { PassThrough } from "node:stream";
+import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
   profile,
   authorizeBudget,
@@ -26,7 +29,12 @@ import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-se
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
 import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
-import { apiEnvironment, checkApiAuth } from "./runtime.mjs";
+import {
+  apiEnvironment,
+  checkApiAuth,
+  ingressOptions,
+  observeChild,
+} from "./runtime.mjs";
 
 const apiArgs = {
   run: { runId: "unit", connectionString: "isolated" },
@@ -99,11 +107,109 @@ test("API boot errors expose only issue codes and controls, even when messages c
     );
     assert.deepEqual(JSON.parse(formatSafeStructuredLog({ diagnostics })), {
       diagnostics: {
-        codes: ["AuthConfigurationError"],
+        codes: ["AUTH_CONFIGURATION_ERROR"],
         issues: [{ code, control: "AUTH_MODE" }],
       },
     });
   }
+});
+
+test("child diagnostics keep complete reason codes without log context", async () => {
+  const diagnostics = { codes: [] };
+  const stream = new PassThrough();
+  const done = once(observeChild(stream, diagnostics), "close");
+  stream.write("[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] rea");
+  stream.write("son=UNKNOWN_ERR");
+  stream.write("OR route=POST /private/unit?reason=PATH_VALUE\r\n");
+  stream.write("reason=UNKNOWN_ERROR email=private@example.invalid\n");
+  stream.write("reason=WORKLOAD_ISSUER_MISMATCH route=GET /private\n");
+  stream.write("reason=PRIVATE");
+  stream.write(
+    "@example.invalid\nreason=PRIVATE/path\nreason=PRIVATE.data.signature\n",
+  );
+  stream.write(
+    "reason=Mixed_Case\nreason=OTP123456\nreason=" + "X".repeat(65) + "\n",
+  );
+  stream.end("reason=WORKLOAD_ASSERTION_MISSING");
+  await done;
+  assert.deepEqual(JSON.parse(formatSafeStructuredLog(diagnostics)), {
+    codes: [
+      "UNKNOWN_ERROR",
+      "WORKLOAD_ISSUER_MISMATCH",
+      "WORKLOAD_ASSERTION_MISSING",
+    ],
+  });
+});
+
+test("D2 keeps API error codes on their own failures without changing response bytes", async () => {
+  const report = {
+    ...apiArgs.report,
+    failures: [],
+    api: [],
+    diagnostics: { codes: [] },
+  };
+  const responses = new Map();
+  const core = createApiObserverCore(
+    ingressOptions({}, report, async (url) => {
+      return new Response(responses.get(new URL(url).pathname), {
+        status: 401,
+        headers: { "x-drts-candidate-sha": report.candidate_sha },
+      });
+    }),
+  );
+  const routes = [
+    ["pbx/admissions", "pbx_admission", "JWT_INVALID"],
+    ["pbx-carrier-recovery", "recovery", "INTERNAL_KEY_REQUIRED"],
+    ["capabilities", "capability", "AUTH_REQUIRED"],
+    ["sessions/private/tool-executions", "tool_execution", "JWT_INVALID"],
+  ];
+  const submit = async (path, body) => {
+    const url = "/callcenter/voice/" + path;
+    responses.set("/api" + url, body);
+    const result = await core.handleRequest({
+      url,
+      method: "POST",
+      body: "{}",
+    });
+    assert.equal(result.statusCode, 401);
+    assert.ok(result.body.toString() === body);
+  };
+  const envelope = (code) =>
+    JSON.stringify({
+      error: {
+        code,
+        message: "PRIVATE_MESSAGE",
+        details: { route: "/private", reason: "PRIVATE_DETAIL" },
+      },
+    });
+  for (const [path, , code] of routes) await submit(path, envelope(code));
+  const safe = JSON.parse(formatSafeStructuredLog(report));
+  assert.deepEqual(
+    safe.failures,
+    routes.map(([, route, error_code]) => ({ route, status: 401, error_code })),
+  );
+  assert.deepEqual(safe.diagnostics.codes, [
+    "JWT_INVALID",
+    "INTERNAL_KEY_REQUIRED",
+    "AUTH_REQUIRED",
+  ]);
+  assert.equal(safe.api.at(-1).error_code, "JWT_INVALID");
+  for (const value of [
+    "PRIVATE/path",
+    "PRIVATE@unit.invalid",
+    "PRIVATE.data.signature",
+    "PRIVATE message",
+    "PRIVATE1234",
+    "Private",
+    ["PRIVATE"],
+    null,
+  ])
+    await submit("sessions/private/tool-executions", envelope(value));
+  await submit("pbx/admissions", "PRIVATE non-JSON response");
+  const log = formatSafeStructuredLog(report);
+  assert.doesNotMatch(log, /private/i);
+  assert.deepEqual(JSON.parse(log).diagnostics, safe.diagnostics);
+  assert.ok(report.failures.slice(routes.length).every((f) => !f.error_code));
 });
 
 const pending = {

@@ -3,11 +3,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { startSipAriBridge } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
-import { startApiObserverProxy } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import {
+  classifyVoiceApiEndpoint,
+  startApiObserverProxy,
+} from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
-import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
@@ -78,9 +81,44 @@ export function apiEnvironment({ run, fixture, report, principal, audience }) {
 export function checkApiAuth(env, diagnostics) {
   const { valid, issues } = auth.buildAuthStartupConfigReport(env);
   if (valid) return;
-  diagnostics.codes.push("AuthConfigurationError");
+  diagnostics.codes.push("AUTH_CONFIGURATION_ERROR");
   diagnostics.issues = issues.map(({ code, control }) => ({ code, control }));
   throw Error("AuthConfigurationError");
+}
+
+function errorCode(value) {
+  return typeof value === "string" && /^[A-Z][A-Z_]{1,63}$/.test(value)
+    ? value
+    : undefined;
+}
+
+function recordCode({ codes }, code) {
+  if (code && !codes.includes(code)) codes.push(code);
+}
+
+// Parse complete lines, never a possibly truncated token from a stream chunk.
+// Only the reason field is variable. Ignore subsequent route and log text.
+export function observeChild(stream, diagnostics) {
+  return createInterface({ input: stream, crlfDelay: Infinity }).on(
+    "line",
+    (line) => {
+      const reason = /(?:^|\s)reason=(\S+)/.exec(line)?.[1];
+      recordCode(diagnostics, errorCode(reason));
+      for (const name of [
+        "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED",
+        "VOICE_PBX_ADMISSION_DENIED",
+        "VOICE_PBX_INVALID_ACTOR",
+        "MODULE_NOT_FOUND",
+        "EADDRINUSE",
+      ]) {
+        if (line.includes(name)) recordCode(diagnostics, name);
+      }
+      if (line.includes("UnknownDependenciesException"))
+        recordCode(diagnostics, "UNKNOWN_DEPENDENCIES_EXCEPTION");
+      if (line.includes("AuthConfigurationError"))
+        recordCode(diagnostics, "AUTH_CONFIGURATION_ERROR");
+    },
+  );
 }
 
 function launch(main, preload, env, abort, report) {
@@ -92,33 +130,8 @@ function launch(main, preload, env, abort, report) {
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     },
   );
-  // Neither child stream is public. Only classify fixed diagnostic codes.
   for (const stream of [proc.stdout, proc.stderr])
-    stream.on("data", (chunk) => {
-      for (const reason of [
-        "WORKLOAD_ASSERTION_REPLAYED",
-        "WORKLOAD_ASSERTION_INVALID",
-        "WORKLOAD_IDENTITY_GOOGLE_NOT_CONFIGURED",
-        "WORKLOAD_ROUTE_SCOPE_DENIED",
-        "WORKLOAD_AUDIENCE_MISMATCH",
-        "WORKLOAD_PRINCIPAL_NOT_REGISTERED",
-        "WORKLOAD_IDENTITY_GOOGLE_JWKS_UNAVAILABLE",
-        "JWT_INVALID",
-        "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED",
-        "VOICE_PBX_ADMISSION_DENIED",
-        "VOICE_PBX_INVALID_ACTOR",
-        "UnknownDependenciesException",
-        "AuthConfigurationError",
-        "MODULE_NOT_FOUND",
-        "EADDRINUSE",
-      ]) {
-        if (
-          chunk.includes(reason) &&
-          !report.diagnostics.codes.includes(reason)
-        )
-          report.diagnostics.codes.push(reason);
-      }
-    });
+    observeChild(stream, report.diagnostics);
   proc.once("error", () => abort.abort());
   proc.once("exit", () => abort.abort());
   return proc;
@@ -158,8 +171,8 @@ async function healthy(url, signal, sha) {
 
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
-async function ingress(live, report) {
-  return startApiObserverProxy({
+export function ingressOptions(live, report, upstream = fetch) {
+  return {
     upstreamBaseUrl: api,
     expectedCandidateSha: report.candidate_sha,
     async fetchImpl(url, init) {
@@ -169,10 +182,13 @@ async function ingress(live, report) {
         /^\/callcenter\/voice\/sessions\/([^/]+)\/confirmations\/([^/]+)\/readback-completed$/.exec(
           url.pathname,
         );
-      const response = await fetch(api + "/api" + url.pathname + url.search, {
-        ...init,
-        signal: AbortSignal.timeout(12000),
-      });
+      const response = await upstream(
+        api + "/api" + url.pathname + url.search,
+        {
+          ...init,
+          signal: AbortSignal.timeout(12000),
+        },
+      );
       if (match && response.ok) {
         const ack = (await response.clone().json()).data;
         if (
@@ -194,8 +210,16 @@ async function ingress(live, report) {
             ? "recovery"
             : url.pathname.endsWith("/capabilities")
               ? "capability"
-              : "other";
-        report.failures.push({ route, status: response.status });
+              : classifyVoiceApiEndpoint(init.method, url.pathname).kind;
+        // D2 only projects error codes for tool calls. Keep each failure
+        // attached to its own response, even for concurrent recovery calls.
+        const body = await response
+          .clone()
+          .json()
+          .catch(() => null);
+        const error_code = errorCode(body?.error?.code);
+        recordCode(report.diagnostics, error_code);
+        report.failures.push({ route, status: response.status, error_code });
       }
       return response;
     },
@@ -215,11 +239,10 @@ async function ingress(live, report) {
         tool_name,
         outcome,
         call_id_sha256: obs.call_id_sha256,
-        error_code:
-          contracts.voiceToolErrorCodeSchema.safeParse(error_code).data,
+        error_code: errorCode(error_code),
       });
     },
-  });
+  };
 }
 
 export async function exercise({ run, fixture, clips, report, principal }) {
@@ -258,7 +281,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     if (Object.values(await effects(run)).some((n) => n !== 0))
       throw Error("dirty_fixture");
     report.stage = "bridge";
-    proxy = await ingress(live, report);
+    proxy = await startApiObserverProxy(ingressOptions(live, report));
     bridge = await startSipAriBridge(config);
     bridge.ariServer.core.on("observation", (obs) => {
       if (obs.kind === "carrier_stasis_start") {
