@@ -3671,3 +3671,312 @@ test("an apiObservations entry tagged for a different case_id is excluded from t
   const result = run(events, { apiObservations: reversed });
   assert.equal(result.status, "pass");
 });
+
+// --- Codex same-version independent-review reopen (round 16), finding 1:
+// native-provider-observation.ts:197-217 never projects a provider-call-
+// stage frame before its own connection's provider_connected row, and a
+// provider_disconnected row (regardless of `termination`) clears the
+// binding and stops projecting immediately -- but the per-connection
+// strict-sequence-increase scan only ever catches a REVERSAL, so a result
+// witnessed at a sequence past an already-monotonic disconnect, or a delta
+// witnessed at a sequence before an already-monotonic connect, slipped
+// through untouched. ---
+
+test("a tool_result_sent witnessed at or after its own connection's provider_disconnected fails instead of passing (finding 1, round 16)", () => {
+  const { K, D, C, P, R, S, X } = sequenceFinding2Base();
+  const closedEarly = { ...X, sequence: 4 };
+  const result = run([K, D, C, P, R, closedEarly, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("the same closed-socket result-after-disconnect failure holds for an error termination too (finding 1, round 16 regression guard)", () => {
+  const { K, D, C, P, R, S, X } = sequenceFinding2Base();
+  const closedEarly = { ...X, sequence: 4, termination: "error" };
+  const result = run([K, D, C, P, R, closedEarly, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("an argument_delta witnessed before its own connection's provider_connected fails instead of passing (finding 1, round 16)", () => {
+  const { K, D, C, P, R, S } = sequenceFinding2Base();
+  const deltaBeforeOpen = { ...D, sequence: 1 };
+  const openedLate = { ...K, sequence: 2 };
+  const result = run([deltaBeforeOpen, openedLate, C, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a result after a DIFFERENT connection's disconnect is unaffected -- the open/close window is scoped per connection (finding 1, round 16 regression guard, cross-socket)", () => {
+  const { K, D, C, P, R, S, N, X } = sequenceFinding2Base();
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+  });
+  const KB = providerConnected({ connectionId: CONN_B, sequence: 1 });
+  const deltaBMod = { ...deltaB, sequence: 2 };
+  const completeBMod = { ...completeB, sequence: 3 };
+  const resultBMod = { ...resultB, sequence: 5 };
+  const XB = providerDisconnected({ connectionId: CONN_B, sequence: 6 });
+  const events = [
+    KB,
+    deltaBMod,
+    completeBMod,
+    dispatchedB,
+    responseB,
+    resultBMod,
+    XB,
+    K,
+    D,
+    C,
+    P,
+    R,
+    S,
+    N,
+    X,
+  ];
+  // B's own api_response_received is witnessed first in array position, so
+  // its apiObservations entry must be listed first too, per the existing
+  // round-15 cross-call api-response-order invariant -- unrelated to this
+  // test's own open/close-window focus.
+  const apiObservations = [
+    apiObservationFor({ callId: CALL_B, toolName: TOOL, turn: API_TURN_B }),
+    apiObservationFor({ sessionHash: SESSION_A }),
+  ];
+  // CONN_A disconnects (X) well before CONN_B's own call even starts in
+  // array position, but the open/close window is keyed on connection_sha256
+  // ALONE -- this only confirms CONN_B's own fully-valid, later timeline on
+  // a completely different, already-closed connection is untouched.
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex same-version independent-review reopen (round 16), finding 2:
+// openai-realtime-duplex-session.ts:999-1013,1037-1066,1092-1094,1155-1169
+// and native-voice-route.ts:1224-1265 both discard an arguments_complete
+// submitted for a turn whose response has already finished (response_done
+// for the SAME turn) or been superseded (a response_created for a
+// DIFFERENT turn) as stale_response_ignored, with 0 real API dispatches --
+// but the evaluator only ever used response_created/response_done rows for
+// ID/sequence collision checks, never to validate that the proposal was
+// still current when arguments_complete was actually submitted. ---
+
+test("an arguments_complete submitted after its own turn's response_done already fired fails instead of passing (finding 2, round 16)", () => {
+  const T = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 1,
+  };
+  const D = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const E = {
+    ...T,
+    event_type: "response_done",
+    event_id_sha256: digest("end"),
+    sequence: 3,
+  };
+  const Cstale = { ...complete({ sequence: 4 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 6 });
+  const result = run([T, D, E, Cstale, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("an arguments_complete submitted after a DIFFERENT, newer turn's response_created already fired fails the same way (finding 2, round 16 regression guard, superseded turn)", () => {
+  const T = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 1,
+  };
+  const D = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const ENewTurn = {
+    ...T,
+    provider_turn_sha256: digest("other"),
+    event_id_sha256: digest("new-turn"),
+    sequence: 3,
+  };
+  const Cstale = { ...complete({ sequence: 4 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 6 });
+  const result = run([T, D, ENewTurn, Cstale, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a response_done for a DIFFERENT turn witnessed before arguments_complete does not count as staleness (finding 2, round 16 regression guard, unrelated turn)", () => {
+  const T = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 1,
+  };
+  const D = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const EOtherTurn = {
+    ...T,
+    event_type: "response_done",
+    provider_turn_sha256: digest("other"),
+    event_id_sha256: digest("end-other"),
+    sequence: 3,
+  };
+  const Cok = { ...complete({ sequence: 4 }), event_id_sha256: digest("c") };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 6 });
+  const result = run([T, D, EOtherTurn, Cok, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+test("arguments_complete submitted BEFORE its own turn's response_done (scheduler dispatches and returns the result afterward) still passes (finding 2, round 16 regression guard, normal order)", () => {
+  const T = {
+    case_id,
+    event_type: "response_created",
+    connection_sha256: CONN_A,
+    provider_turn_sha256: TURN_A,
+    event_id_sha256: digest("begin"),
+    sequence: 1,
+  };
+  const D = { ...delta({ sequence: 2 }), event_id_sha256: digest("d") };
+  const Cok = { ...complete({ sequence: 3 }), event_id_sha256: digest("c") };
+  const EAfter = {
+    ...T,
+    event_type: "response_done",
+    event_id_sha256: digest("end"),
+    sequence: 4,
+  };
+  const P = dispatched();
+  const R = apiResponseReceived();
+  const S = resultSent({ sequence: 6 });
+  const result = run([T, D, Cok, EAfter, P, R, S], {
+    apiObservations: [apiObservationFor({ sessionHash: SESSION_A })],
+  });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex same-version independent-review reopen (round 16), finding 3:
+// native-provider-observation.ts's wire turn is hash(connection:response_id)
+// and api-observer-proxy.mjs's API-side turn is hash(response_id) alone --
+// the existing cross-call checks only ever compared these two scoped BY
+// CONNECTION, so (a) the same API-side turn value reused across two
+// DIFFERENT generations of the same proven session, and (b) a wire turn
+// digest transplanted onto a completely different connection, both escaped
+// detection. ---
+
+test("reusing the same API-side provider_turn_sha256 across two different generations of the same proven session fails instead of passing (finding 3a, round 16)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 1,
+    bGeneration: 2,
+  });
+  const baseline = run(events, { apiObservations });
+  assert.equal(baseline.status, "pass");
+
+  const [a, b] = apiObservations;
+  const collidedApiTurn = [a, { ...b, provider_turn_sha256: API_TURN_A }];
+  const result = run(events, { apiObservations: collidedApiTurn });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("transplanting one connection's wire provider_turn_sha256 onto a different connection's call fails instead of passing (finding 3b, round 16)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 1,
+    bGeneration: 2,
+  });
+  const baseline = run(events, { apiObservations });
+  assert.equal(baseline.status, "pass");
+
+  const transplanted = events.map((event) =>
+    event.connection_sha256 === CONN_B &&
+    event.provider_turn_sha256 !== undefined
+      ? { ...event, provider_turn_sha256: TURN_A }
+      : event,
+  );
+  const result = run(transplanted, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("two different calls sharing the same generation and the same API-side turn within one proven session is not a conflict (finding 3a, round 16 regression guard, same-turn multiple calls)", () => {
+  const CALL_C = "3".repeat(64);
+  const [deltaC, completeC, dispatchedC, responseC, resultC] = fullCall({
+    callId: CALL_C,
+  });
+  // Same connection and turn as call A (both really are the same live
+  // turn), but given its own later `sequence` values so the two calls'
+  // rows on the shared socket stay strictly increasing overall.
+  const events = [
+    ...fullCall(),
+    { ...deltaC, sequence: 6 },
+    { ...completeC, sequence: 7 },
+    dispatchedC,
+    responseC,
+    { ...resultC, sequence: 9 },
+  ];
+  const apiObservations = [
+    apiObservationFor({ sessionHash: SESSION_A }),
+    apiObservationFor({ callId: CALL_C, sessionHash: SESSION_A }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("the same API-side turn reused across two generations with no proven session on either side never triggers the cross-generation reuse check (finding 3a, round 16 regression guard, unknown session)", () => {
+  const { events } = reconnectGenerationFixture({
+    aGeneration: 1,
+    bGeneration: 2,
+  });
+  const apiObservations = [
+    apiObservationFor({ generation: 1 }),
+    apiObservationFor({
+      callId: CALL_B,
+      toolName: TOOL,
+      turn: API_TURN_A,
+      generation: 2,
+    }),
+  ];
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});

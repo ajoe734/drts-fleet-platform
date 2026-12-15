@@ -477,6 +477,67 @@ function evaluateArgumentDispatchBinding(
     if (sawCrossCallSequenceViolation) break;
   }
 
+  // Codex round-16 finding 1: native-provider-observation.ts:197-217 never
+  // projects a provider-call-stage frame (argument_delta/arguments_complete/
+  // tool_result_sent) before its OWN connection's provider_connected row,
+  // and a provider_disconnected row -- regardless of `termination` ("close"
+  // OR "error") -- clears the binding and stops projecting immediately, so
+  // no such frame can genuinely arrive at or after it either. The strict-
+  // increase scan above only catches a REVERSAL in `sequence` order; a
+  // result arriving at a HIGHER sequence than a disconnect that itself sits
+  // at a lower, still-increasing sequence (or a delta at a lower sequence
+  // than the connect that still precedes it in array position) is
+  // monotonically "in order" by that scan alone and so was invisible to it.
+  // This is checked by `sequence` ALONE against the connection's own
+  // open/close rows -- never inferred from array position, and never
+  // requiring either boundary row to be present at all (a call group with
+  // no known open/close boundary for its connection is unaffected, as is a
+  // genuinely different connection, or evidence that is purely post-
+  // disconnect API-side only).
+  const connectionOpenSequence = new Map();
+  const connectionCloseSequence = new Map();
+  indexedEvents.forEach(({ event }) => {
+    if (!hasValidConnection(event) || !hasValidSequence(event)) return;
+    if (event.event_type === "provider_connected") {
+      if (!connectionOpenSequence.has(event.connection_sha256)) {
+        connectionOpenSequence.set(event.connection_sha256, event.sequence);
+      }
+    } else if (event.event_type === "provider_disconnected") {
+      if (!connectionCloseSequence.has(event.connection_sha256)) {
+        connectionCloseSequence.set(event.connection_sha256, event.sequence);
+      }
+    }
+  });
+  let sawProjectionWindowViolation = false;
+  indexedEvents.forEach(({ event }) => {
+    if (!PROVIDER_CALL_STAGES.has(event.event_type)) return;
+    if (!hasValidConnection(event) || !hasValidSequence(event)) return;
+    const openSeq = connectionOpenSequence.get(event.connection_sha256);
+    if (openSeq !== undefined && !(event.sequence > openSeq)) {
+      sawProjectionWindowViolation = true;
+    }
+    const closeSeq = connectionCloseSequence.get(event.connection_sha256);
+    if (closeSeq !== undefined && !(event.sequence < closeSeq)) {
+      sawProjectionWindowViolation = true;
+    }
+  });
+
+  // Codex round-16 finding 2 support: response_created/response_done rows
+  // (RESPONSE_LEVEL_EVENT_ID_TYPES), grouped by connection, for the stale-
+  // completion check further below. Only rows carrying a genuine connection,
+  // sequence AND provider_turn_sha256 participate -- a row missing any of
+  // those is simply excluded, never inferred as a boundary.
+  const responseLevelRowsByConnection = new Map();
+  indexedEvents.forEach(({ event, index }) => {
+    if (!RESPONSE_LEVEL_EVENT_ID_TYPES.has(event.event_type)) return;
+    if (!hasValidConnection(event) || !hasValidSequence(event)) return;
+    if (!isHexDigest(event.provider_turn_sha256)) return;
+    const bucket =
+      responseLevelRowsByConnection.get(event.connection_sha256) ?? [];
+    bucket.push({ event, index });
+    responseLevelRowsByConnection.set(event.connection_sha256, bucket);
+  });
+
   // openai-realtime-duplex-session.ts:922-930,982-990 dedupes incoming wire
   // frames STRICTLY by `event_id`, on the connection as a whole, regardless
   // of which call, stage, OR FRAME TYPE a later frame reusing that id
@@ -556,7 +617,8 @@ function evaluateArgumentDispatchBinding(
     }
   }
 
-  let sawOrderViolation = sawCrossCallSequenceViolation;
+  let sawOrderViolation =
+    sawCrossCallSequenceViolation || sawProjectionWindowViolation;
   let sawContamination = sawConflictedEventIdentity;
   let sawApiDispatchViolation = false;
   let sawBindingIdentityConflict = false;
@@ -611,6 +673,13 @@ function evaluateArgumentDispatchBinding(
   const connectionBySessionGeneration = new Map();
   const apiTurnByConnectionWireTurn = new Map();
   const wireTurnByConnectionApiTurn = new Map();
+  // Codex round-16 finding 3 support -- see the two checks that populate
+  // these further below (after the connection-generation/turn block): a
+  // genuine wire turn can never belong to two different connections, and a
+  // genuine API-side turn can never belong to two different generations of
+  // the SAME proven session.
+  const connectionByWireTurn = new Map();
+  const generationBySessionApiTurn = new Map();
 
   // Cross-call API-response-vs-apiObservations ordering evidence: one entry
   // per call whose apiObservations record AND api_response_received bridge
@@ -821,7 +890,57 @@ function evaluateArgumentDispatchBinding(
         }
       }
     }
-    if (orderViolationHere) {
+    // Codex round-16 finding 2: a response_done for THIS call's own turn, or
+    // a response_created for a DIFFERENT turn, witnessed (by `sequence`, on
+    // the SAME connection) BEFORE this arguments_complete, proves the real
+    // adapter's active-response window for this turn had already closed or
+    // been superseded by the time this completion was submitted --
+    // openai-realtime-duplex-session.ts:999-1013,1037-1066,1092-1094,1155-
+    // 1169 and native-voice-route.ts:1224-1265 both require the proposal to
+    // still be the CURRENT turn when submitted, or the real adapter
+    // discards it as stale_response_ignored with 0 real API dispatches. This
+    // never requires a response-level row to exist at all (a completion with
+    // no preceding response-level row on its connection is unaffected), and
+    // only the NEAREST preceding row (by `sequence`) is consulted: a
+    // response_done for a DIFFERENT turn, or a response_created for THIS
+    // SAME turn, witnessed most recently before completion is not
+    // staleness, nor is any response-level row witnessed AFTER this
+    // completion (the real scheduler can still dispatch and return a result
+    // after the turn later finishes normally).
+    let completionIsStale = false;
+    if (
+      completeRow !== undefined &&
+      hasValidConnection(completeRow.event) &&
+      hasValidSequence(completeRow.event) &&
+      isHexDigest(completeRow.event.provider_turn_sha256)
+    ) {
+      const candidates =
+        responseLevelRowsByConnection.get(
+          completeRow.event.connection_sha256,
+        ) ?? [];
+      let nearestPrior;
+      for (const candidate of candidates) {
+        if (!(candidate.event.sequence < completeRow.event.sequence)) {
+          continue;
+        }
+        if (
+          nearestPrior === undefined ||
+          candidate.event.sequence > nearestPrior.event.sequence
+        ) {
+          nearestPrior = candidate;
+        }
+      }
+      if (nearestPrior !== undefined) {
+        const sameTurn =
+          nearestPrior.event.provider_turn_sha256 ===
+          completeRow.event.provider_turn_sha256;
+        completionIsStale =
+          (nearestPrior.event.event_type === "response_done" && sameTurn) ||
+          (nearestPrior.event.event_type === "response_created" && !sameTurn);
+      }
+    }
+
+    if (orderViolationHere || completionIsStale) {
       sawOrderViolation = true;
       continue;
     }
@@ -957,6 +1076,61 @@ function evaluateArgumentDispatchBinding(
         sawBindingIdentityConflict = true;
       } else {
         wireTurnByConnectionApiTurn.set(apiTurnKey, wireTurn);
+      }
+    }
+
+    // Codex round-16 finding 3a: native-provider-observation.ts's wire turn
+    // is hash(connection:response_id) -- the connection is part of the hash
+    // input itself, so a genuine wire turn digest can never legitimately
+    // repeat on a DIFFERENT connection_sha256. Keyed on the wire turn value
+    // ALONE (never on connection+turn together, which -- like
+    // apiTurnByConnectionWireTurn above -- could never notice this, since
+    // each connection gets its own key). Gated on `obsHasValidProviderTurn`
+    // like the API-turn checks above, so an otherwise-incomplete call group
+    // (no proven apiObservations evidence at all) can never participate --
+    // only calls each independently backed by a genuine API-side dispatch
+    // record are compared here.
+    if (
+      connection !== undefined &&
+      wireTurn !== undefined &&
+      obsHasValidProviderTurn
+    ) {
+      const priorConnectionForWireTurn = connectionByWireTurn.get(wireTurn);
+      if (
+        priorConnectionForWireTurn !== undefined &&
+        priorConnectionForWireTurn !== connection
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        connectionByWireTurn.set(wireTurn, connection);
+      }
+    }
+
+    // Codex round-16 finding 3b: api-observer-proxy.mjs's API-side turn is
+    // hash(response_id) ALONE (never connection-scoped) --
+    // openai-realtime-duplex-session.ts's knownResponseIds persist across
+    // reconnect(), so a genuine OpenAI response id (and hence this hash) can
+    // never legitimately be witnessed under two DIFFERENT connection
+    // generations of the SAME proven live session. Checked API-side only --
+    // never compared against the wire's own, differently-hashed turn -- and
+    // only once this entry's own session, generation AND turn are each
+    // independently genuine; a call with any of the three merely missing
+    // never participates, never itself a violation.
+    if (
+      obsHasValidSession &&
+      obsHasValidGenerationBinding &&
+      obsHasValidProviderTurn
+    ) {
+      const sessionApiTurnKey = `${obs.session_sha256}:${obs.provider_turn_sha256}`;
+      const priorGenerationForSessionApiTurn =
+        generationBySessionApiTurn.get(sessionApiTurnKey);
+      if (
+        priorGenerationForSessionApiTurn !== undefined &&
+        priorGenerationForSessionApiTurn !== obs.generation
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        generationBySessionApiTurn.set(sessionApiTurnKey, obs.generation);
       }
     }
 
