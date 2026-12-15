@@ -9,6 +9,13 @@ const owner = "VCS-JOURNEYQA-001";
 const assigned = catalog.cases.filter(
   (spec) => spec.full_acceptance_owner === owner,
 );
+const assignedIds = new Set(assigned.map((spec) => spec.case_id));
+if (
+  assignedIds.size !== assigned.length ||
+  assigned.length !== catalog.summary.full_acceptance_owner_counts[owner]
+) {
+  throw new Error("Inconsistent VCS-JOURNEYQA-001 assignments in cases-86");
+}
 type Journey = (typeof assigned)[number];
 
 // The locked pnpm tree includes both Ajv 6 and 8. Use ajv-formats' own
@@ -20,7 +27,10 @@ const formats = requireModule.resolve("ajv-formats", {
 const Ajv2020 = createRequire(formats)("ajv/dist/2020");
 const ajv = new Ajv2020({ strictTypes: false });
 requireModule(formats)(ajv);
-const validateRecord = ajv.compile(schema);
+const validateRecord: {
+  (value: unknown): value is EvidenceRecord;
+  errors: unknown;
+} = ajv.compile(schema);
 
 interface Ledger {
   readonly frozen_candidate_f_sha: string | null;
@@ -49,7 +59,7 @@ function dbObligation(spec: Journey) {
   const required = spec.required_evidence_levels.includes("D1_real_db");
   const rows = w7.cases.filter((row) => row.case_id === spec.case_id);
   if (
-    rows.length !== Number(required) ||
+    rows.length !== (required ? 1 : 0) ||
     (required &&
       rows[0]?.db_obligation !== spec.expected_effects.domain_and_db_receipt)
   ) {
@@ -73,7 +83,8 @@ function matchesFreeze(
     nonblank(frozen.manifestRef) &&
     frozen.manifestRef === ledger.frozen_candidate_f_manifest_ref &&
     nonblank(frozen.providerProfileVersion) &&
-    nonblank(frozen.promptVersion)
+    nonblank(frozen.promptVersion) &&
+    typeof frozen.artifactSha256 === "function"
   );
 }
 
@@ -84,8 +95,22 @@ function sameSet(actual: string[], expected: string[]) {
   );
 }
 
-// Only accessed after the schema has validated the passed branch.
+// Only project fields consumed after schema validation.
+type EvidenceRecord = Record<string, unknown> & {
+  full_acceptance_owner: string;
+  candidate_sha: string | null;
+  requirement_ids: string[];
+  required_evidence_levels: string[];
+} & (
+    | PassedEvidence
+    | {
+        status: "blocked" | "failed" | "not_run" | "not_applicable";
+        reviewer: { verdict: string } | null;
+      }
+  );
+
 interface PassedEvidence {
+  status: "passed";
   scope: {
     product_ref: string;
     line_ref: string | null;
@@ -209,7 +234,7 @@ export function reconcileJourneyEvidence(
       ledgerGaps.push("invalid_record");
       continue;
     }
-    if (!assigned.some((spec) => spec.case_id === row.case_id)) {
+    if (!assignedIds.has(row.case_id)) {
       if (row.full_acceptance_owner === owner)
         ledgerGaps.push(`unexpected:${row.case_id}`);
       continue;
@@ -243,32 +268,38 @@ export function reconcileJourneyEvidence(
       gaps.push(`schema:${ajv.errorsText(validateRecord.errors)}`);
     } else {
       if (row.full_acceptance_owner !== owner) gaps.push("owner");
-      if (!sameSet(row.requirement_ids as string[], spec.requirement_ids))
+      if (!sameSet(row.requirement_ids, spec.requirement_ids))
         gaps.push("requirement_ids");
-      if (!sameSet(row.required_evidence_levels as string[], requiredLevels))
+      if (!sameSet(row.required_evidence_levels, requiredLevels))
         gaps.push("required_evidence_levels");
       if (!candidate || row.candidate_sha !== candidate.sha)
         gaps.push("candidate_sha");
-      if (status !== "passed") {
-        gaps.push(`status:${status}`);
-      } else if (candidate) {
-        gaps.push(
-          ...passedGaps(spec, row as unknown as PassedEvidence, candidate),
-        );
+      if (row.status !== "passed") {
+        gaps.push(`status:${row.status}`);
+        if (
+          row.status === "not_applicable" &&
+          row.reviewer?.verdict !== "approved"
+        )
+          gaps.push("unapproved_exclusion");
+      } else {
+        if (missingLevels.length) gaps.push("evidence_levels");
+        if (candidate) gaps.push(...passedGaps(spec, row, candidate));
       }
     }
     return {
       caseId: spec.case_id,
+      candidateSha: nonblank(row?.candidate_sha) ? row.candidate_sha : null,
       dbObligation: dbObligation(spec),
       requiredLevels,
       status,
       missingLevels,
       gaps,
-      passed: gaps.length === 0 && missingLevels.length === 0,
+      passed: gaps.length === 0,
     };
   });
   const passed = cases.filter((item) => item.passed).length;
   return {
+    frozenCandidateSha: candidate?.sha ?? null,
     denominator: cases.length,
     reported,
     passed,
