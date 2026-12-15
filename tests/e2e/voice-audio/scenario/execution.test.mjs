@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { loadCaseMap } from "../case-map/case-map.mjs";
+import { fixtureFor } from "../evidence/format.mjs";
 import { executeCase } from "./execution.mjs";
 import {
   compileCase,
@@ -241,4 +245,312 @@ test("ACK exactly at the lease deadline times out even before the alarm callback
   assert.equal(wait.endedAtMs, 100);
   assert.equal(d.sent.length, 1);
   d.closed();
+});
+
+test("an answered leg still needs the bound ACK, which cannot attest to two-way speech", async () => {
+  const d = takeover();
+  d.event("handoff_media_ack", 10, ack);
+  d.event("handoff_connected", 12, leg);
+  d.event("handoff_media_ack", 13, { ...ack, callIdHash: "other" });
+  for (const key of ["leaseIdHash", "ownerIdHash", "agentChannelIdHash"])
+    d.event("handoff_media_ack", 14, { ...ack, [key]: "other" });
+  d.event("handoff_media_ack", 99, ack);
+  const result = await d.done;
+  assert.equal(result.state.handoffs.attempt.mediaAckAtMs, 99);
+  assert.equal(result.state.waits.at(-1).status, "observed");
+  assert.deepEqual(
+    result.rejections.map((r) => r.code),
+    ["handoff_not_connected", ...Array(3).fill("handoff_binding_mismatch")],
+  );
+  assert.deepEqual(result.gaps, [
+    { reason: "unsupported_event_ref", step: 3, event_ref: "evt_h08_two_way" },
+  ]);
+  d.closed();
+});
+
+test("withdrawal or BYE between answer and ACK stops the case", async () => {
+  for (const type of ["handoff_withdrawn", "sip_bye"]) {
+    const d = takeover();
+    d.event("handoff_connected", 50, leg);
+    d.event(type, 60, lease);
+    d.event("handoff_media_ack", 70, ack);
+    const result = await d.done;
+    assert.equal(result.reason, type === "sip_bye" ? "call_ended" : type);
+    assert.equal(result.state.handoffs.attempt.mediaAckAtMs, null);
+    d.closed();
+  }
+});
+
+test("no answer expires on the lease even if the source goes silent", async () => {
+  const d = takeover();
+  d.expire();
+  d.event("handoff_connected", 101, leg);
+  const result = await d.done;
+  assert.equal(result.reason, "no_answer");
+  assert.equal(result.state.handoffs.attempt.expiredAtMs, 100);
+  assert.equal(result.state.handoffs.attempt.answeredAtMs, null);
+  d.closed();
+});
+
+test("an old, already decided or unversioned playback cannot release a reply", async () => {
+  for (const invalidation of [
+    ["proposal_presented", { ...first, proposalVersion: 2 }],
+    [
+      "proposal_presented",
+      { ...first, proposalIdHash: "new", playbackGeneration: 2 },
+    ],
+    ["confirmation_decided", { ...first, decision: "correct" }],
+    ["sip_bye", {}],
+  ]) {
+    const d = driver();
+    d.ready();
+    d.event("proposal_presented", 6, first);
+    d.event(invalidation[0], 7, invalidation[1]);
+    d.audio(8, "utt_c03_01", first);
+    assert.equal(
+      (await d.done).reason,
+      invalidation[0] === "sip_bye" ? "call_ended" : "stale_generation",
+    );
+    assert.deepEqual(d.sent, []);
+    d.closed();
+  }
+  const d = driver();
+  d.ready();
+  d.event("proposal_presented", 6, { ...first, playbackGeneration: undefined });
+  d.audio(8, "utt_c03_01", first);
+  assert.equal((await d.done).reason, "missing_playback_generation");
+  assert.deepEqual(d.sent, []);
+});
+
+test("proposal TTL fences the media choice, including expiry inside the source read", async () => {
+  for (const mode of ["alarm", "late", "during_read"]) {
+    const d = driver("VA-C03", {
+      onRead(time) {
+        if (mode === "during_read") time.advance(1);
+      },
+    });
+    d.ready();
+    d.event("proposal_presented", 6, first);
+    if (mode === "alarm") d.expire();
+    d.audio(mode === "during_read" ? 99 : 100, "utt_c03_01", first);
+    const result = await d.done;
+    assert.equal(result.reason, "expired_proposal");
+    assert.equal(result.state.calls[callIdHash].proposals.p.expiredAtMs, 100);
+    assert.deepEqual(d.sent, []);
+    d.closed();
+  }
+});
+
+test("media wait is bounded from entry, even after irrelevant or repeated callbacks", async () => {
+  const d = driver("VA-C03", { timeoutMs: 10 });
+  d.ready();
+  d.event("proposal_presented", 6, first);
+  d.audio(12, "utt_c03_01", { ...first, phase: "playing" });
+  d.event("proposal_presented", 15, first);
+  d.expire();
+  d.audio(17, "utt_c03_01", first);
+  const result = await d.done;
+  assert.equal(result.reason, "event_timeout");
+  assert.equal(result.mediaWaits[0].endedAtMs, 16);
+  assert.equal(result.mediaWaits[0].lastObserved.atMs, 12);
+  assert.deepEqual(d.sent, []);
+  d.closed();
+});
+
+test("silence, a delayed readiness event, and a premature session event never open playback", async () => {
+  for (const mode of ["silent", "late", "premature"]) {
+    const d = driver("VA-L07", { timeoutMs: 10 });
+    if (mode === "late") {
+      d.to(10);
+      d.observer.event({
+        type: "session_ready",
+        atMs: 9,
+        callIdHash,
+        sessionIdHash: "s",
+      });
+    } else {
+      if (mode === "premature")
+        d.event("session_ready", 1, { sessionIdHash: "s" });
+      d.expire();
+    }
+    d.audio(11, "utt_l07_01");
+    const result = await d.done;
+    assert.equal(result.reason, "event_timeout");
+    assert.equal(result.state.waits[0].endedAtMs, 10);
+    assert.deepEqual(d.sent, []);
+    d.closed();
+  }
+});
+
+test("abort before subscribing, while waiting or inside send is terminal", async () => {
+  assert.equal(
+    (
+      await executeCase({
+        caseId: "VA-C03",
+        playbackIndex: testIndex("VA-C03"),
+        signal: AbortSignal.abort(),
+      })
+    ).reason,
+    "cancelled",
+  );
+  for (const when of ["waiting", "sending"]) {
+    const d = driver("VA-C03", {
+      onSend(obs, controller) {
+        controller.abort();
+        obs.playback();
+      },
+    });
+    d.ready();
+    d.event("proposal_presented", 6, first);
+    const queued = d.alarm.wake;
+    if (when === "waiting") d.controller.abort();
+    d.audio(7, "utt_c03_01", first);
+    d.observer.playback();
+    queued();
+    assert.equal((await d.done).reason, "cancelled");
+    assert.equal(d.sent.length, when === "waiting" ? 0 : 1);
+    d.closed();
+  }
+});
+
+test("source completion during subscribe and receiver exceptions both detach", async () => {
+  const ended = driver("VA-C03", {
+    replay(obs) {
+      obs.end();
+    },
+  });
+  assert.equal((await ended.done).reason, "missing_event");
+  ended.closed();
+  const d = driver("VA-L07", {
+    onSend() {
+      throw new Error("receiver failed");
+    },
+  });
+  d.ready();
+  d.audio(8, "utt_l07_01");
+  await assert.rejects(d.done, /receiver failed/);
+  d.observer.playback();
+  assert.equal(d.sent.length, 1);
+  d.closed();
+});
+
+test("a clarification requires its observed reference and a matching branch", async () => {
+  const d = driver("VA-L06");
+  d.ready();
+  d.audio(6, "utt_l06_01");
+  d.observer.playback();
+  d.audio(7, "utt_l06_02", { eventRef: "unrelated" });
+  d.audio(8, "unsupported", { eventRef: "evt_l06_clarify" });
+  assert.equal((await d.done).reason, "unavailable_branch");
+  assert.equal(d.sent.length, 1);
+});
+
+const playing = {
+  phase: "playing",
+  eventRef: "evt_c04_rb_start",
+  startedAtMs: 10,
+};
+
+test("C04 interrupts only at the specified observed position of active readback audio", async () => {
+  const d = driver("VA-C04");
+  d.ready();
+  d.audio(1159, "utt_c04_01", playing);
+  d.audio(1160, "utt_c04_01", { ...playing, eventRef: "other" });
+  assert.equal(d.sent.length, 0);
+  d.audio(1160, "utt_c04_01", playing);
+  const result = await d.done;
+  assert.equal(result.reason, "steps_complete");
+  assert.equal(d.sent[0].media.barge_in_offset_ms, 1150);
+  assert.deepEqual(result.state.calls[callIdHash].proposals, {});
+  d.closed();
+});
+
+test("finished or superseded assistant playback cannot be interrupted by a stale snapshot", async () => {
+  for (const stale of [
+    { phase: "completed" },
+    { playbackGeneration: 2, playbackIdHash: "new", phase: "playing" },
+  ]) {
+    const d = driver("VA-C04");
+    d.ready();
+    d.audio(1159, "utt_c04_01", { ...playing, ...stale });
+    d.audio(1160, "utt_c04_01", playing);
+    d.observer.end();
+    assert.equal((await d.done).reason, "missing_event");
+    assert.equal(d.sent.length, 0);
+    d.closed();
+  }
+});
+
+const assetRoot = new URL(
+  "../../../fixtures/voice-audio-e2e/",
+  import.meta.url,
+);
+const manifest = JSON.parse(
+  readFileSync(new URL("manifest.json", assetRoot), "utf8"),
+);
+const { playbackAssets } = await validateCorpus(manifest, { assetRoot });
+const realIndex = indexPlaybackAssets(playbackAssets);
+
+test("R05 uses actual indexed speech only after the tool observation, with no invented receipt", async () => {
+  const d = driver("VA-R05", { index: realIndex });
+  d.ready();
+  const tool = {
+    toolCallIdHash: "t",
+    operationIdHash: "op",
+    eventRef: "evt_r05_accepted",
+  };
+  d.event("tool_call_completed", 6, tool);
+  d.audio(7, "utt_r05_01", { phase: "playing", startedAtMs: 6 });
+  assert.deepEqual(d.sent, []);
+  d.event("tool_call_started", 8, { toolCallIdHash: "t" });
+  d.event("tool_call_completed", 9, tool);
+  d.audio(11, "utt_r05_01", { phase: "playing", startedAtMs: 10 });
+  d.observer.playback();
+  d.observer.end();
+  const result = await d.done;
+  assert.equal(d.sent.length, 1);
+  assert.deepEqual(
+    d.sent[0].media,
+    compileCase("VA-R05", realIndex).media_plan[0],
+  );
+  assert.equal(result.reason, "missing_event");
+  assert.deepEqual(result.gaps[0].target, {
+    type: "receipt_committed",
+    eventRef: "evt_r05_final",
+    operationIdHash: "op",
+    callIdHash,
+  });
+  assert.deepEqual(result.state.calls[callIdHash].receipts, {});
+  d.closed();
+});
+
+test("all 86 genuine inputs retain material gaps and stop without observations", async () => {
+  const ids = loadCaseMap().cases.map((c) => c.case_id);
+  assert.equal(ids.length, 86);
+  let missing = 0;
+  let blocked = 0;
+  for (const id of ids) {
+    const row = fixtureFor(id);
+    const before = structuredClone(row);
+    const plan = compileCase(id, realIndex);
+    const d = driver(id, { index: realIndex });
+    if (d.observer) d.observer.end();
+    const result = await d.done;
+    assert.equal(result.case_id, id);
+    assert.deepEqual(d.sent, [], id);
+    assert.deepEqual(row, before, id);
+    if (plan.gaps.length) {
+      assert.equal(result.reason, "missing_material", id);
+      assert.equal(d.observer, undefined, id);
+      assert.deepEqual(result.gaps, plan.gaps, id);
+      missing += result.gaps.length;
+      blocked++;
+    } else {
+      assert.equal(result.reason, "missing_event", id);
+      assert.equal(result.gaps[0].target.type, "session_ready", id);
+      d.closed();
+    }
+  }
+  assert.equal(blocked, 60);
+  assert.equal(missing, 107);
 });

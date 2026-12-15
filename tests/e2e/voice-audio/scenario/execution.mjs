@@ -74,23 +74,17 @@ function* instructions(steps) {
   }
 }
 
-function matchesAudio(audio, pending, call, used) {
+function matchesAudio(audio, pending, call) {
   const { step, eventRef, readback } = pending;
   const { playbackGeneration, playbackIdHash, atMs } = audio;
-  if (
-    typeof playbackIdHash !== "string" ||
-    !playbackIdHash ||
-    used.has(playbackIdHash) ||
-    !Number.isSafeInteger(playbackGeneration) ||
-    playbackGeneration < 1 ||
-    playbackGeneration < (call.playbackGeneration ?? 1) ||
-    (eventRef && audio.eventRef !== eventRef)
-  )
-    return false;
+  if (eventRef && audio.eventRef !== eventRef) return false;
 
   if (step.modality === "audio_speech_barge_in") {
     return (
       audio.phase === "playing" &&
+      !Object.values(call.proposals).some(
+        (p) => p.playbackIdHash === playbackIdHash,
+      ) &&
       Number.isSafeInteger(audio.startedAtMs) &&
       audio.startedAtMs >= pending.startedAtMs &&
       atMs > audio.startedAtMs &&
@@ -143,7 +137,8 @@ export async function executeCase({
     throw new TypeError("A positive bounded timeoutMs is required");
 
   const cursor = instructions(plan.steps);
-  const used = new Set();
+  const retired = new Set();
+  let latestGeneration = 1;
   const done = Promise.withResolvers();
   let stopped = false;
   let pending;
@@ -240,16 +235,13 @@ export async function executeCase({
     tick(now);
     if (event.type === "sip_bye") return finish("call_ended");
     if (event.type === "handoff_withdrawn") return finish("handoff_withdrawn");
-    if (pending.readback) {
-      const call = state.calls[callIdHash];
-      const proposal = call.proposals[pending.readback.proposalIdHash];
-      if (
-        proposal.decided ||
-        proposal.lastVersion !== pending.readback.proposalVersion ||
-        call.playbackGeneration !== pending.readback.playbackGeneration
-      )
-        return finish("stale_generation");
-    }
+    const { readback } = pending;
+    if (
+      readback &&
+      (event.type === "proposal_presented" ||
+        state.calls[callIdHash].proposals[readback.proposalIdHash].decided)
+    )
+      return finish("stale_generation");
     const wait = state.waits.at(-1);
     if (pending.target && wait.status === "observed")
       advance(wait.lastObserved);
@@ -266,17 +258,32 @@ export async function executeCase({
     const { atMs, playbackGeneration, playbackIdHash, turnId } = audio;
     if (
       !Number.isSafeInteger(atMs) ||
-      atMs < pending.startedAtMs ||
-      atMs > state.atMs
+      atMs < (mediaWait.lastObserved?.atMs ?? pending.startedAtMs) ||
+      atMs > state.atMs ||
+      typeof playbackIdHash !== "string" ||
+      !playbackIdHash ||
+      retired.has(playbackIdHash) ||
+      !Number.isSafeInteger(playbackGeneration) ||
+      playbackGeneration < latestGeneration ||
+      playbackGeneration < (call.playbackGeneration ?? 1)
     )
       return;
+    latestGeneration = playbackGeneration;
     mediaWait.lastObserved = {
       atMs,
       playbackGeneration,
       playbackIdHash,
       turnId,
+      phase: audio.phase,
     };
-    if (!matchesAudio(audio, pending, call, used)) return;
+    if (
+      audio.phase === "cancelled" ||
+      (step.modality === "audio_speech_barge_in" && audio.phase === "completed")
+    ) {
+      retired.add(playbackIdHash);
+      return;
+    }
+    if (!matchesAudio(audio, pending, call)) return;
     if (turnId !== step.turn_id)
       return finish("unavailable_branch", [
         { step: step.step, reason: "unavailable_branch" },
@@ -295,7 +302,7 @@ export async function executeCase({
       media: step.media,
     };
     // Consume before invoking user code, including a re-entrant callback.
-    used.add(playbackIdHash);
+    retired.add(playbackIdHash);
     mediaWait.endedAtMs = state.atMs;
     commands.push(command);
     sending = true;
