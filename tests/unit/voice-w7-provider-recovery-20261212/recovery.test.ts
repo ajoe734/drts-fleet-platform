@@ -1964,6 +1964,113 @@ it("VA-R06 B keeps same-event replay idempotent but scopes reused call IDs by ge
   expect(proposals.size).toBe(2);
 });
 
+it.each(["one", "two"])(
+  "VA-R06 H revalidates a server-issued task on a new response with call ID %s exactly once",
+  async (id) => {
+    const f = await setup();
+    const d = domain(f);
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    const args = { ...booking(""), task_ref: undefined };
+    first.propose("initial", "one", "prepare_booking", args);
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    const original = [...d.proposals.values()][0]!;
+    original.expiresAt = new Date(Date.now() - 60_000).toISOString();
+    const second = await replaceWire(f);
+    const call = restoredPreparation(second);
+    expect(call.args).toMatchObject({ task_ref: original.taskRef });
+    first.propose("initial", "late", call.name, call.args);
+    second.propose("initial", "one", call.name, call.args);
+    second.propose("resumed", "one", call.name, args);
+    second.propose("resumed", "one", call.name, {
+      ...call.args,
+      task_ref: "unknown",
+    });
+    await tick();
+    expect(second.outputs()).toEqual([]);
+    expect(f.calls).toHaveLength(2);
+    second.propose("resumed", id, call.name, call.args);
+    second.propose("resumed", id, call.name, call.args);
+    await tick();
+    expect(second.outputs()).toEqual([[id, "ok"]]);
+    expect(f.calls).toHaveLength(3);
+    expect(f.calls[2]?.trustedContext).toMatchObject({
+      providerCallId: id,
+      providerResponseId: "resumed",
+      providerConnectionGeneration: 2,
+    });
+    expect(d.rows.size).toBe(1);
+    expect(d.proposals.size).toBe(2);
+    const renewed = [...d.proposals.values()][1]!;
+    expect(renewed).toMatchObject({
+      intentId: original.intentId,
+      operationRef: original.operationRef,
+      taskRef: original.taskRef,
+      proposalVersion: 2,
+    });
+    expect(original.status).toBe("invalidated");
+    second.propose("resumed", "old", "present_confirmation", {
+      proposal_ref: original.proposalRef,
+    });
+    second.propose("resumed", "new", "present_confirmation", {
+      proposal_ref: renewed.proposalRef,
+    });
+    await tick();
+    expect(second.outputs().slice(1)).toEqual([
+      ["old", "rejected"],
+      ["new", "ok"],
+    ]);
+    expect(f.playReadback).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["missing proof", "wrong target", "accepted", "in flight"])(
+  "VA-R06 H fences reused call IDs for %s",
+  async (reason) => {
+    const { f, state, proposal, proposals } = await preparedDomain();
+    const gate = deferred();
+    if (reason === "in flight") {
+      const execute = f.store.execute!;
+      f.store.execute = async (req) => {
+        if (req.trustedContext.providerCallId === "pending") await gate.ready;
+        return execute(req);
+      };
+      f.wires[0]!.propose(
+        "initial",
+        "pending",
+        "prepare_booking",
+        booking("next"),
+      );
+      await tick();
+      expect(f.calls).toHaveLength(2);
+    }
+    if (reason === "missing proof") proposal.status = "consumed";
+    const wire = await replaceWire(f);
+    if (reason === "accepted") {
+      state.receipt = { state: "accepted" };
+      wire.propose("resumed", "check", "get_operation_status", {
+        operation_ref: proposal.operationRef,
+      });
+      await tick();
+      expect(wire.outputs()).toEqual([["check", "ok"]]);
+    }
+    const before = f.calls.length;
+    const id = reason === "in flight" ? "pending" : "one";
+    wire.propose("resumed", id, "prepare_booking", {
+      ...booking("next"),
+      ...(reason === "wrong target" ? { dropoff_location_ref: "other" } : {}),
+    });
+    await tick();
+    expect(f.calls).toHaveLength(before);
+    expect(proposals.size).toBe(1);
+    gate.release();
+    await tick();
+    expect(wire.outputs().some(([ref]) => ref === id)).toBe(false);
+  },
+);
+
 it("VA-R06 B restores a legacy operation instead of recomputing a key from the new event or task", async () => {
   const { f, rows, row, proposal, invoke } = await preparedDomain();
   // Storage boundary only. Existing sessions may still hold pre-migration keys.
