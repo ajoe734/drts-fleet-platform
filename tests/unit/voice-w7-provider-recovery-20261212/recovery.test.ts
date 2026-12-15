@@ -7188,7 +7188,7 @@ it.each([
         (s) => !s.startsWith(reason.split(" ")[0]!),
       ),
     );
-    const result = await f.store.execute!({
+    const read = f.store.execute!({
       toolCall: {
         name: "get_operation_status",
         args: { operation_ref: start.location_task_ref },
@@ -7207,6 +7207,13 @@ it.each([
           : { executionRef: "reconcile_location_" + randomUUID() }),
       }),
     });
+    if (reason === "order scope") {
+      await expect(read).rejects.toMatchObject({
+        code: "VOICE_UNAUTHORIZED_SCOPE",
+      });
+      return;
+    }
+    const result = await read;
     expect(result.outcome).toBe("rejected");
     expect(JSON.stringify(result)).not.toContain(
       start.candidates[0]!.candidate_ref,

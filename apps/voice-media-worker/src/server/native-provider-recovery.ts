@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { VoiceDialogueState } from "../dialogue/dialogue-state";
 import {
   voiceAgentToolCallSchema,
+  voiceLocationCluesSchema,
   voiceDialogueSnapshotContentSchema,
   voiceToolExecutionResultSchema,
   type VoiceAgentToolCall,
@@ -475,6 +476,15 @@ class NativeTasks {
     )
       return;
     this.locations.set(ref, binding);
+    const clues = Array.isArray(data.current_clues)
+      ? data.current_clues.flatMap((c) =>
+          validRef(c?.clue_ref) &&
+          typeof c.field === "string" &&
+          Object.hasOwn(voiceLocationCluesSchema.shape, c.field)
+            ? [{ clue_ref: c.clue_ref, field: c.field }]
+            : [],
+        )
+      : [];
     const candidates = Array.isArray(data.candidates)
       ? data.candidates.flatMap((c) => {
           if (!validRef(c?.candidate_ref)) return [];
@@ -505,6 +515,7 @@ class NativeTasks {
       location_task_ref: ref,
       resolution_version: binding.version,
       expires_at: String(data.expires_at),
+      ...(clues.length ? { current_clues: clues } : {}),
       ...(binding.locationRef && data.operational_status === "eligible"
         ? { location_ref: binding.locationRef }
         : { candidates }),

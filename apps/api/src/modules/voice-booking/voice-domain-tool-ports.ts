@@ -5376,8 +5376,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           row.locationRef !== row.resolvedLocation?.locationRef ||
           row.resolutionState !== "operationally_validated" ||
           !row.selectedCandidateRef ||
+          row.rejectedCandidateRefs.includes(row.selectedCandidateRef) ||
+          !(Date.parse(String(row.resolvedLocation.validUntil)) > Date.now()) ||
           !row.candidates.some(
-            (c) => c.candidate_ref === row.selectedCandidateRef,
+            (c) =>
+              c.candidate_ref === row.selectedCandidateRef &&
+              typeof c.candidateId === "string" &&
+              c.candidateId === row.resolvedLocation?.selectedCandidateId,
           )))
     )
       return denied();
@@ -5391,6 +5396,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         expires_at: row.expiresAt,
         operational_status: row.operationalStatus,
         location_ref: row.locationRef,
+        current_clues: row.currentClues.map(({ clue_ref, field }) => ({
+          clue_ref,
+          field,
+        })),
         candidates: row.candidates
           .filter(
             (c) => !row.rejectedCandidateRefs.includes(String(c.candidate_ref)),
