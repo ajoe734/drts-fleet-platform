@@ -283,3 +283,13 @@ Codex 審查 `1a34d986cd14f04be8a07c33290b2b7339d7c697`，代次 `84951815de404e
 | `same_sha_independent_review_ci_dev_merge`    | finalTypes 使用 `timeout 240s pnpm exec tsc --project $d/tsconfig.json --incremental false --noEmit`，在根設定納入 PR 所有 25 個 TS 檔。finalLint 使用 `timeout 240s pnpm exec eslint` 檢查此輪 9 個 TS 檔並指定 `--max-warnings=0`。兩者退出 0。最後提交只補本文件，對照程式版逐檔核實。                          | 格式、diff、範圍、trailers 和發布的本機、遠端、PR head 比對見 `finalFormat.log`、`finalGit.log` 與 `published.log`。候選 SHA 由 handoff 鎖定。待同 SHA 的 Codex 獨審、CI、受保護 dev 合併及驗收。舊版 run 49522820730、49522820727 不沿用。 |
 
 `$d` 為工作樹的 `.local/voice-w7-rebook-preflight-20261212/repair-10829b270`。本輪新增的檢查紀錄在原根目錄同一相對路徑留存，重跑時以工作樹為 cwd。版本見 `versions.log`，完整命令與結果見 `commands.txt` 及 `results.txt`，提交檔案雜湊見 `SHA256SUMS`。
+
+### Codex 獨審 29162cf4c 退修
+
+相鄰候選 `10829b270dbcc38ffc0f3d858822683b085d3b4b` 的五項原觸發在 Codex 獨審 `29162cf4ccdacd2a9d7115ebc4f025e187b1eaae`（PR #3887，generation `737690e3c99b4d3b9ebb314ec5d3674d`）已過。以下為三個新觸發。依據 VA-B11、對話工具契約 §§3.3、4、5.2–5.3、6.1–6.2 和客服架構第 148 行，先在未改產品碼的 `c518f9aac` 重現。下文 `$d` 代表 `/home/lupin/workspace/drts-fleet-platform/.local/voice-w7-rebook-preflight-20261212/repair-29162cf4c`。
+
+`timeout 120s pnpm exec vitest run --no-cache --maxWorkers=2 tests/unit/voice-w7-rebook-preflight-20261212/review.test.ts -t 'Codex review of 29162cf4c' --reporter=verbose` 退出 1，15 敗、15 過、158 名稱排除，見 `before.log`。用同通建單和正式派單投影，gateway 送出改單及確認。語音來源、車籍輸入、儲存、等鎖時序、外部派送與提交後投影為替身。以下路徑相對於 `apps/api/src/modules/`。
+
+1. `voice-booking/voice-domain-tool-ports.ts` 的 `qualifyReplacement` 在派單與容量鎖前完成資格判斷。即時單一件改預約三件，確認取消時分別在第一次和最後一次 `loadOrderCancellationForUpdate` 回傳前把 +301 秒推進至 +299 秒、停用預約政策或跨過 +1 秒的政策期限。六案都寫入取消並釋放一次，新單才失敗。應在同一交易穩定商品與政策後重驗，寫入前仍須有效。回答前失效、真正取消後漂移及未變三組對照通過。
+2. `voice-booking/voice-rebook-capacity.ts` 的 `hasBookingCapacity` 允許不同牌照代替實派車。兩產品都容許三件的多元車，實派一般車僅兩件。只改行李、兼改時間、覆誦後降容均寫入不合格的三件單，正式 `bookingRequirementCandidateAllowed` 拒絕。派單版本或矩陣改變、車籍不明、等鎖降容也未獲保護。應核對實派車並綁定版本。兩件、實派三件車、未派車、只改時間維持可改單。
+3. `voice-booking/voice-booking.repository.ts` 的 `appendApplicationEvent` 尚未鎖通話時，先讓原取消完成，再繼續同原單四件更正。有無 task_ref 皆多寫一筆事件，第二步拒播，121 秒後無收據且仍 drafting。應於通話鎖內核對最新狀態與取消收據。更正先完成與取消後才發起更正兩個對照通過。
