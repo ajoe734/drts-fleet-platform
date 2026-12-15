@@ -1346,15 +1346,15 @@ export class NativeVoiceCallRoute {
       responseId.length > 0 &&
       responseId.length <= 160 &&
       responseId.trim() === responseId;
-    // A wire id can restart on a replacement socket. Require a completed,
-    // persisted prepare for a different target before accepting that id
-    // again. Pending calls, decisions and same-generation replays stay fenced.
+    // A replacement socket can reuse a persisted prepare's ID for an
+    // explicitly restored draft or a distinct new target. Pending calls,
+    // decisions and same-generation replays stay fenced.
     const prior = this.submittedToolCallIds.get(callId);
     if (
       prior &&
       (!prior.preparedTask ||
         prior.generation >= providerConnectionGeneration ||
-        !this.recovery?.tasks.isDistinctNewTask(
+        !this.recovery?.tasks.canReusePrepareId(
           event.proposal,
           prior.preparedTask,
         ))

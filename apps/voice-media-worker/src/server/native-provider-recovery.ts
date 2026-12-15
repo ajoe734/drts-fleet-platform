@@ -120,6 +120,7 @@ class NativeTasks {
   private readonly known = new Map<string, Task>();
   private readonly effects = new Map<string, string>();
   private readonly targets = new Map<string, string>();
+  private readonly restoredDrafts = new Set<Task>();
   private requireFreshConfirmation = false;
 
   beginRecovery(tasks: Task[]) {
@@ -138,6 +139,7 @@ class NativeTasks {
 
   invalidateConfirmations() {
     this.requireFreshConfirmation = true;
+    this.restoredDrafts.clear();
     for (const ref of this.fresh.keys()) this.retire(ref);
   }
 
@@ -212,6 +214,7 @@ class NativeTasks {
       result.data.revalidation != null
         ? voiceAgentToolCallSchema.parse(result.data.revalidation)
         : undefined;
+    this.restoredDrafts.delete(task);
     if (revalidation) {
       const goal = preparationTarget(revalidation);
       const known = this.targets.get(task.taskRef);
@@ -223,6 +226,10 @@ class NativeTasks {
           (!known || goal === known),
       );
       this.targets.set(task.taskRef, goal);
+      // A later prepare replaces this task object. Its new proposal
+      // cannot inherit permission to reuse an older connection's ID.
+      if (task.activeProposalRef && this.retired.has(task.activeProposalRef))
+        this.restoredDrafts.add(task);
     }
     return { ...receipt, revalidation };
   }
@@ -345,18 +352,20 @@ class NativeTasks {
     });
   }
 
-  isDistinctNewTask(call: VoiceAgentToolCall, priorTaskRef: string) {
-    if ("task_ref" in call.args && call.args.task_ref) return false;
+  canReusePrepareId(call: VoiceAgentToolCall, priorTaskRef: string) {
     const prior = this.known.get(priorTaskRef);
+    if (!prior || prior.kind !== prepareKinds[call.name]) return false;
     const target = preparationTarget(call);
     const previousTarget = this.targets.get(priorTaskRef);
-    return (
-      prior &&
-      prior.kind === prepareKinds[call.name] &&
-      !!target &&
-      !!previousTarget &&
-      target !== previousTarget
-    );
+    if (!target || !previousTarget) return false;
+    if ("task_ref" in call.args && call.args.task_ref)
+      return (
+        call.args.task_ref === priorTaskRef &&
+        target === previousTarget &&
+        canPrepare(prior) &&
+        this.restoredDrafts.has(prior)
+      );
+    return target !== previousTarget;
   }
 
   rejection(
