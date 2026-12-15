@@ -64,7 +64,14 @@
 
 發佈與 [AuditLogRepository.append](../../apps/api/src/modules/audit-notification/audit-log.repository.ts) 在同一個 DatabaseService 交易中提交或回滾。保留 audit_id 和完整發佈快照，依 [V0080](../../infra/migrations/V0080__audit_log_immutability.sql) 維持既有稽核封存邊界，不加阻擋封存的跨表外鍵。無持久化儲存時回傳 503，畫面停用操作且不代入示範列。
 
+依[正式 API 範例 §3.2.6](../../phase1_llm_dev_pack_extracted/phase1_llm_dev_pack/03_api_examples_and_error_contracts.md)與[共用冪等規範 §2](phase1-idempotency-foundation.md)，建立、修改及發佈都支援重送。本版採用 [IdempotencyService](../../apps/api/src/common/idempotency/idempotency.service.ts) 的預設必填模式。管理後台為每次操作產生 `Idempotency-Key`，同一表單重試相同內容時沿用。改變送出的內容或重新開啟表單會產生新 key。
+
+- `SubsidyRuleRepository.executeCommand` 依平台管理員、HTTP 方法和含版本的實際路徑隔離 key。相同 key 和相同指令會取回原始資料與狀態碼（POST 201、PATCH 200），並帶 `X-Idempotent-Replay: true`。同一範圍改用不同內容會得到 409 `IDEMPOTENCY_KEY_REUSED`。缺少 key 或留白會得到 400 `IDEMPOTENCY_KEY_REQUIRED`。
+- [V0079](../../infra/migrations/V0079__shared_idempotency_records.sql) 的重送紀錄與規則、發佈稽核共用資料庫交易，任一寫入失敗時一起回滾。刪除仍由版本和修訂號保護。
+
 ## 5. 逐項驗證
+
+最新檢查和重送修正見 §5.3。下表及 §5.1–5.2 保留初版與改號時的驗證結果。
 
 前次為規格阻礙，無退修候選。產品碼為 `2ec4bacbfa226e2c195eacdd35ea3a0dcc304981`，`4be676f9d24e91af717e1e68992ce3e4597861d8` 只將介面測試改成等待 React 完成初始載入。初版 `95bcdce1183652a8cf32772625a57dcb30d7ae1f` 在交審前發現跨 PR 的 migration 版號衝突。改號後的完整候選 SHA 以 PR #3758 及任務狀態為準。
 
@@ -104,3 +111,20 @@ awk -F '\t' 'seen[$1]++ {exit 1}' "$MIGRATION_METADATA_FILE"
 - `timeout 210s node_modules/.bin/vitest run --no-file-parallelism tests/unit/pricing-draft-and-publish-reason-20261015 tests/unit/system-remediation/sr-qa-governance-001/c103-partner-schemes-pricing.test.ts tests/unit/system-remediation/sr-recovery-contracts-20260911 tests/unit/system-remediation/sr-partner-notify-con-20260917 tests/unit/push-channel-sd-20261006`，86 通過，既有乘客定價 3 項超過 5 秒，exit 1。以 `timeout 300s node_modules/.bin/vitest run tests/unit/pricing-draft-and-publish-reason-20261015 --testTimeout=30000 --no-file-parallelism` 重跑完整失敗檔，4 項全通過，exit 0。五檔去重共 89 項通過。
 - `timeout 200s pnpm --filter @drts/contracts build`、`timeout 100s pnpm --filter @drts/control-plane-auth build` 及 `timeout 300s node_modules/.bin/tsc -p <config> --noEmit --incremental false`（apps/api/tsconfig.json、packages/api-client/tsconfig.typecheck.json、apps/platform-admin-web/tsconfig.json）均 exit 0。
 - 變更的 TS／TSX 以 `timeout 180s node_modules/.bin/eslint <files> --max-warnings=0` 檢查，`timeout 180s node tools/ci/i18n-guard.mjs` 掃描 809 個檔案，均 exit 0。格式、文件連結、提交 trailer 與差異檢查另於交付時核對。
+
+### 5.3 建立、修改與發佈重送（2026-12-15）
+
+`a5023acfe86a2dbd4e7c5e1a69fadef835bfbfd7` 在交審前的 [CI 49544783256](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49544783256) 出現建立草稿未防重複的問題。兩個 API shard 的 migration 與測試均通過，報告 16895868679 的補貼 17 項含 PG 發佈案例（44 ms）全部通過。後台報告 16897500144 的補貼 4 項通過。這些結果只適用於修正前的版本。
+
+| 觸發情境                               | 舊版重現                                                                                                                                                                                                                                                                                                                                                                                                                        | 修正位置與結果                                                                                                                                                                                            | 待驗項                                |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| 重送建立指令可能新增第二份草稿         | [root shard 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49544783256/job/152599847503) 報告 16898804417 只有 [guard L497](../../tests/security/idempotency-regression-guard.test.ts#L497) 失敗。對 `a5023acfe` 跑 `timeout 120s node_modules/.bin/vitest run tests/security/idempotency-regression-guard.test.ts --no-file-parallelism --reporter=verbose`，exit 1，唯一命中 `SubsidyRuleController#create` | `030d1469f` 接上正式 IdempotencyModule、管理員驗證與交易，原 guard 5 項通過，exit 0。未調整測試清單                                                                                                       | 新 SHA 的 root shard 和 API PG 測試   |
+| 管理端收不到回應後重試                 | 依 §5.2 的後台指令只跑補貼檔。`ef9793678` 加 `-t 'reuses a lost\|preserves the draft'`，兩個 POST 沒帶 key。`2d3d054d4` 加 `-t 'creates, edits'`，PATCH 沒帶 key。兩次均 exit 1                                                                                                                                                                                                                                                 | `431c4a304` 及 `1b38cd8d8` 在 SubsidyPanel 和 ApiClient 傳遞 key。jsdom 透過實際表單及 HTTP 請求驗證重試、變更內容及重開表單，補貼 5 項通過                                                               | 未執行瀏覽器測試                      |
+| 操作者、路徑或內容不同，或發佈稽核失敗 | 舊版沒有重送紀錄，無法重播原始結果                                                                                                                                                                                                                                                                                                                                                                                              | `855fd7b72` 及 `1b38cd8d8` 使用正式 controller、repository 與 V0079/V0150，僅以 spy 接收 HTTP 狀態和標頭。新增跨實例草稿重送、管理員隔離與衝突測試，擴充發佈案例檢查同 key 重試、修改後修訂號、稽核及版本 | 本機缺少 DATABASE_URL，兩項 PG 均跳過 |
+
+`1b38cd8d82a5e97bbb33b558b5daef82d0727bfd` 是本輪程式與測試的最終版本。沿用 §5.2 的工具版本與指令，以下各組均 exit 0，共 **175 通過、2 跳過**。
+
+- API 指令加 `--reporter=verbose`，17 通過、2 跳過。後台兩檔加 `--reporter=verbose`，timeout 300s，12 通過。
+- 根目錄使用 `timeout 360s node_modules/.bin/vitest run --no-file-parallelism --testTimeout=30000`，在 §5.1 六檔上加入 `tests/security/idempotency-regression-guard.test.ts`、`tests/unit/idempotency-foundation.test.ts`、`tests/unit/client-idempotency.test.ts`、`tests/unit/system-remediation/sr-qa-ux-001/c117-idempotency-deduplication.test.ts`，共 146 通過。
+- 本輪首次 API 型別檢查時工作樹缺少兩個共用套件的 dist 宣告檔，exit 2。建置 contracts 和 control-plane-auth 後，三套型別檢查、ESLint、i18n 及 Prettier 均通過。重查 dev `e2dd20654` 與 248 個開放 PR，只有 #3758 使用 V0150。
+- `admin_subsidy_rules_20261211_merged_with_ci_and_review` 仍待修正後的候選 CI、Claude2 核准、合併及驗收。須從同 SHA 的 API shard JSON 確認 `deduplicates draft creation by administrator, path and key across repository instances` 和 `publishes disjoint immutable versions and the matching audit atomically` 都實跑通過。
