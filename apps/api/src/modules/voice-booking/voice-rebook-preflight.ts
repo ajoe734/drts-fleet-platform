@@ -158,6 +158,27 @@ export function originalLuggageCount(order: OwnedOrderRecord) {
   return count ?? order.luggageCount ?? null;
 }
 
+// Geo keeps the passenger's directions in the display text even when its
+// normalized provider address is identical. Compare stable stop evidence,
+// excluding resolution timestamps and transient candidate references.
+function stopEvidence(location?: VoiceResolvedLocation) {
+  const resolved = location as
+    | (VoiceResolvedLocation & {
+        placeId?: string | null;
+        pickupPlan?: {
+          pickupPointRef?: string | null;
+          passengerDescription?: string | null;
+        } | null;
+      })
+    | undefined;
+  return {
+    entrance: resolved?.entranceId ?? null,
+    place: resolved?.placeId ?? resolved?.address.placeId ?? null,
+    point: resolved?.pickupPlan?.pickupPointRef ?? null,
+    description: resolved?.pickupPlan?.passengerDescription ?? null,
+  };
+}
+
 export function matchesOriginalRoute(
   request: RebookRequest,
   order: OwnedOrderRecord,
@@ -173,14 +194,22 @@ export function matchesOriginalRoute(
       return true;
     const from = order[key];
     const to = qualification[key].address;
-    const entrance = order.bookingQualification?.[key]?.entranceId;
+    const previous = order.bookingQualification?.[key];
+    const original = stopEvidence(previous);
+    original.place ??= from?.placeId ?? null;
     return (
       !!from?.address &&
+      from.address === to.address &&
+      (from.addressName ?? null) === (to.addressName ?? null) &&
+      (from.addressId ?? null) === (to.addressId ?? null) &&
+      (from.placeId ?? null) === (to.placeId ?? null) &&
+      (from.geocodeProvider ?? null) === (to.geocodeProvider ?? null) &&
       from.lat === to.lat &&
       from.lng === to.lng &&
       (from.normalizedAddress ?? from.address) ===
         (to.normalizedAddress ?? to.address) &&
-      (entrance == null || entrance === qualification[key].entranceId)
+      computePayloadHash(original) ===
+        computePayloadHash(stopEvidence(qualification[key]))
     );
   });
 }
