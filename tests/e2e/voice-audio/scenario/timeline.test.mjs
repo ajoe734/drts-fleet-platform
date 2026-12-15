@@ -298,6 +298,7 @@ test("a full call lifecycle produces no rejections and a clean teardown", () => 
       operationIdHash: "operation-1",
       receiptIdHash: "receipt-1",
       proposalIdHash: "proposal-1",
+      proposalVersion: 1,
     }),
   );
   clock.advance(10);
@@ -338,6 +339,32 @@ test("out-of-order stage transitions are rejected and leave state untouched", ()
   assert.equal(result.outcome.code, REJECTIONS.OUT_OF_ORDER_STAGE);
   assert.equal(result.state, afterInvite);
   assert.equal(result.state.calls["call-a"].stage, "invited");
+});
+
+test("an unanswered call or incomplete observation cannot advance a stage", () => {
+  const callIdHash = "call-a";
+  const invited = ok(
+    applyEvent(createTimelineState(), {
+      type: "sip_invite",
+      atMs: 0,
+      callIdHash,
+    }),
+  );
+  const answerEvent = { type: "sip_answer", atMs: 1, callIdHash };
+  for (const status of [180, 408, 486]) {
+    assert.equal(
+      applyEvent(invited, { ...answerEvent, status }).outcome.code,
+      REJECTIONS.SIP_NOT_ANSWERED,
+    );
+  }
+  const answered = ok(applyEvent(invited, { ...answerEvent, status: 200 }));
+  const missing = applyEvent(answered, {
+    type: "bridge_join",
+    callIdHash,
+    atMs: 2,
+  });
+  assert.equal(missing.outcome.code, REJECTIONS.MISSING_CORRELATION);
+  assert.equal(missing.state, answered);
 });
 
 test("a duplicate SIP invite for the same call is rejected", () => {
@@ -630,6 +657,99 @@ test("a tick past the proposal's bound expiry marks it expired for later events"
     decision: "confirm",
   });
   assert.equal(result.outcome.code, REJECTIONS.EXPIRED_PROPOSAL);
+});
+
+test("a playback generation, correction, or hangup fences stale confirmation and receipts", () => {
+  const binding = {
+    callIdHash: "call-a",
+    proposalIdHash: "proposal-1",
+    proposalVersion: 2,
+    playbackIdHash: "playback-2",
+    playbackGeneration: 3,
+  };
+  const presented = ok(
+    applyEvent(readyCallState(), {
+      ...binding,
+      type: "proposal_presented",
+      atMs: 50,
+      expiresMs: 100,
+    }),
+  );
+  const confirm = {
+    ...binding,
+    type: "confirmation_decided",
+    atMs: 60,
+    decision: "confirm",
+  };
+  for (const mismatch of [
+    { playbackGeneration: 2 },
+    { playbackGeneration: undefined },
+    { playbackIdHash: "playback-1" },
+  ]) {
+    const stale = applyEvent(presented, { ...confirm, ...mismatch });
+    assert.equal(stale.outcome.code, REJECTIONS.STALE_GENERATION);
+    assert.equal(stale.state, presented);
+  }
+  const corrected = ok(
+    applyEvent(presented, { ...confirm, decision: "correct" }),
+  );
+  assert.equal(applyEvent(corrected, confirm).outcome.accepted, false);
+  const bye = { type: "sip_bye", callIdHash: binding.callIdHash, atMs: 60 };
+  const ended = ok(applyEvent(presented, bye));
+  assert.equal(
+    applyEvent(ended, confirm).outcome.code,
+    REJECTIONS.CALL_ALREADY_ENDED,
+  );
+
+  const confirmed = ok(applyEvent(presented, confirm));
+  const receipt = {
+    type: "receipt_committed",
+    atMs: 70,
+    callIdHash: binding.callIdHash,
+    operationIdHash: "operation-1",
+    receiptIdHash: "receipt-1",
+    proposalIdHash: binding.proposalIdHash,
+    proposalVersion: binding.proposalVersion,
+  };
+  assert.equal(
+    applyEvent(confirmed, { ...receipt, proposalVersion: 1 }).outcome.code,
+    REJECTIONS.STALE_GENERATION,
+  );
+  // Already accepted work can finish after hangup, before teardown.
+  ok(applyEvent(ok(applyEvent(confirmed, bye)), receipt));
+});
+
+test("a receipt cannot precede session readiness or arrive after teardown", () => {
+  const callIdHash = "call-a";
+  const invited = ok(
+    applyEvent(createTimelineState(), {
+      type: "sip_invite",
+      callIdHash,
+      atMs: 0,
+    }),
+  );
+  const receipt = {
+    type: "receipt_committed",
+    atMs: 80,
+    callIdHash,
+    operationIdHash: "operation-1",
+    receiptIdHash: "receipt-1",
+  };
+  assert.equal(
+    applyEvent(invited, receipt).outcome.code,
+    REJECTIONS.OUT_OF_ORDER_STAGE,
+  );
+  const { state } = runTimeline(
+    [
+      { type: "sip_bye", callIdHash, atMs: 50 },
+      { type: "teardown_complete", callIdHash, atMs: 60 },
+    ],
+    readyCallState(),
+  );
+  assert.equal(
+    applyEvent(state, receipt).outcome.code,
+    REJECTIONS.CALL_ALREADY_ENDED,
+  );
 });
 
 test("a durable receipt requires its proposal to already be confirmed", () => {

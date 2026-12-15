@@ -19,7 +19,9 @@ export const CALL_STAGES = Object.freeze([
 
 export const REJECTIONS = Object.freeze({
   NON_MONOTONIC_CLOCK: "non_monotonic_clock",
+  MISSING_CORRELATION: "missing_correlation",
   DUPLICATE_CALL: "duplicate_call",
+  SIP_NOT_ANSWERED: "sip_not_answered",
   UNKNOWN_CALL: "unknown_call",
   OUT_OF_ORDER_STAGE: "out_of_order_stage",
   CALL_ALREADY_ENDED: "call_already_ended",
@@ -273,11 +275,7 @@ function getCall(state, callIdHash) {
 }
 
 function callActive(call) {
-  return (
-    call !== null &&
-    call.stage !== "ended" &&
-    CALL_STAGES.indexOf(call.stage) >= CALL_STAGES.indexOf("session_ready")
-  );
+  return call?.stage === "session_ready";
 }
 
 function expirePending(state, atMs) {
@@ -324,6 +322,14 @@ function applySipAnswer(state, event) {
   if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
   if (call.stage !== "invited") {
     return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
+  }
+  if (
+    event.status !== undefined &&
+    (!Number.isInteger(event.status) ||
+      event.status < 200 ||
+      event.status >= 300)
+  ) {
+    return reject(state, REJECTIONS.SIP_NOT_ANSWERED, event);
   }
   const next = structuredClone(state);
   const nextCall = next.calls[event.callIdHash];
@@ -410,16 +416,28 @@ function applyProposalPresented(state, event) {
   if (!callActive(call))
     return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
   const existing = call.proposals[event.proposalIdHash];
-  if (existing && event.proposalVersion <= existing.lastVersion) {
+  if (
+    !Number.isSafeInteger(event.proposalVersion) ||
+    event.proposalVersion <= 0 ||
+    (existing && event.proposalVersion <= existing.lastVersion) ||
+    (event.playbackGeneration !== undefined &&
+      (!Number.isSafeInteger(event.playbackGeneration) ||
+        event.playbackGeneration <= 0)) ||
+    (call.playbackGeneration !== undefined &&
+      (event.playbackGeneration === undefined ||
+        event.playbackGeneration < call.playbackGeneration))
+  ) {
     return reject(state, REJECTIONS.STALE_GENERATION, event);
   }
   if (!Number.isSafeInteger(event.expiresMs) || event.expiresMs <= event.atMs) {
     return reject(state, REJECTIONS.INVALID_DEADLINE, event);
   }
   const next = structuredClone(state);
+  next.calls[event.callIdHash].playbackGeneration = event.playbackGeneration;
   next.calls[event.callIdHash].proposals[event.proposalIdHash] = {
     lastVersion: event.proposalVersion,
     playbackIdHash: event.playbackIdHash,
+    playbackGeneration: event.playbackGeneration,
     expiresMs: event.expiresMs,
     presentedAtMs: event.atMs,
     decided: false,
@@ -432,9 +450,19 @@ function applyProposalPresented(state, event) {
 function applyConfirmationDecided(state, event) {
   const call = getCall(state, event.callIdHash);
   if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
+  if (call.stage === "ended")
+    return reject(state, REJECTIONS.CALL_ALREADY_ENDED, event);
   const proposal = call.proposals[event.proposalIdHash];
   if (!proposal) return reject(state, REJECTIONS.UNKNOWN_PROPOSAL, event);
-  if (event.proposalVersion !== proposal.lastVersion) {
+  if (
+    proposal.decided ||
+    event.proposalVersion !== proposal.lastVersion ||
+    event.playbackGeneration !== proposal.playbackGeneration ||
+    proposal.playbackGeneration !== call.playbackGeneration ||
+    ((proposal.playbackGeneration !== undefined ||
+      event.playbackIdHash !== undefined) &&
+      event.playbackIdHash !== proposal.playbackIdHash)
+  ) {
     return reject(state, REJECTIONS.STALE_GENERATION, event);
   }
   if (proposal.expired || event.atMs >= proposal.expiresMs) {
@@ -452,10 +480,17 @@ function applyConfirmationDecided(state, event) {
 function applyReceiptCommitted(state, event) {
   const call = getCall(state, event.callIdHash);
   if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
+  if (!call.sessionIdHash)
+    return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
+  if (call.tornDownAtMs !== undefined)
+    return reject(state, REJECTIONS.CALL_ALREADY_ENDED, event);
   if (event.proposalIdHash) {
     const proposal = call.proposals[event.proposalIdHash];
     if (!proposal || !proposal.decided || proposal.decision !== "confirm") {
       return reject(state, REJECTIONS.RECEIPT_WITHOUT_CONFIRMATION, event);
+    }
+    if (event.proposalVersion !== proposal.lastVersion) {
+      return reject(state, REJECTIONS.STALE_GENERATION, event);
     }
   }
   if (call.receipts[event.operationIdHash]) {
@@ -464,6 +499,8 @@ function applyReceiptCommitted(state, event) {
   const next = structuredClone(state);
   next.calls[event.callIdHash].receipts[event.operationIdHash] = {
     receiptIdHash: event.receiptIdHash,
+    proposalIdHash: event.proposalIdHash,
+    proposalVersion: event.proposalVersion,
     committedAtMs: event.atMs,
   };
   return accept(next, event);
@@ -615,6 +652,21 @@ function applyTeardownComplete(state, event) {
   return accept(next, event);
 }
 
+const correlationFields = {
+  bridge_join: ["bridgeIdHash"],
+  rtp_first_frame: ["direction"],
+  session_ready: ["sessionIdHash"],
+  tool_call_started: ["toolCallIdHash"],
+  tool_call_completed: ["toolCallIdHash"],
+  proposal_presented: ["proposalIdHash", "playbackIdHash"],
+  confirmation_decided: ["proposalIdHash"],
+  receipt_committed: ["operationIdHash", "receiptIdHash"],
+  handoff_requested: ["attemptIdHash", "queueIdHash"],
+  handoff_connected: ["attemptIdHash"],
+  handoff_media_ack: ["attemptIdHash"],
+  handoff_withdrawn: ["attemptIdHash"],
+};
+
 export function applyEvent(state, event) {
   if (!event || typeof event.type !== "string") {
     throw new TypeError("applyEvent requires an event with a string type");
@@ -624,6 +676,19 @@ export function applyEvent(state, event) {
   }
   if (event.atMs < state.atMs) {
     return reject(state, REJECTIONS.NON_MONOTONIC_CLOCK, event);
+  }
+  if (event.type !== "tick") {
+    const keys = ["callIdHash", ...(correlationFields[event.type] ?? [])];
+    if (
+      keys.some(
+        (key) =>
+          typeof event[key] !== "string" ||
+          !event[key] ||
+          Object.hasOwn(Object.prototype, event[key]),
+      )
+    ) {
+      return reject(state, REJECTIONS.MISSING_CORRELATION, event);
+    }
   }
   switch (event.type) {
     case "tick":
