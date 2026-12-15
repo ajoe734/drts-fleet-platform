@@ -26,7 +26,7 @@ type Changes = Extract<
 type Booking = Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"];
 
 export const rebookEvent = "booking_replacement_requested";
-export const rebookReadbackVersion = "rebook-v1";
+export const rebookReadbackVersion = "rebook-v2";
 
 // The existing task_ref is the only workflow handle exposed to the model.
 // The server derives it from the authorized order, never from caller text.
@@ -453,6 +453,7 @@ export function isRebook(p: VoiceProposalRecord) {
     ((p.effect === "create_booking" || p.effect === "cancel_booking") &&
       isReplacementTask(p.taskRef)) ||
     p.payload?.rebook !== undefined ||
+    p.readbackVersion === "rebook-v1" ||
     p.readbackVersion === rebookReadbackVersion ||
     p.proposalRef.startsWith("prop_new_rebook_") ||
     p.proposalRef.startsWith("prop_cancel_rebook_")

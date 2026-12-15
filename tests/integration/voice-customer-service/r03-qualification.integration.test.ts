@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { recordRebookFailure } from "../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
@@ -21,6 +22,7 @@ import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-bo
 import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
@@ -200,7 +202,15 @@ describe.skipIf(!connectionString)(
         },
         undefined,
         undefined,
-        { ownedMobility: owned },
+        {
+          ownedMobility: owned,
+          vehicleEligibility: new VehicleEligibilityService(
+            {} as never,
+            audit,
+            undefined,
+            products,
+          ),
+        },
       );
       return { ports, products };
     }
@@ -344,8 +354,7 @@ describe.skipIf(!connectionString)(
           lastProcessedInputSequence: session.lastAppliedControlSequence,
           sessionVersion: session.sessionVersion,
           leaseEpoch: session.leaseEpoch,
-          providerConnectionGeneration:
-            answer?.confirmationUtterance?.playbackGeneration ?? 1,
+          providerConnectionGeneration: 1,
         }),
         authorizedOrderIds: await authorization.listAuthorizedOrderIds(
           voiceSessionId,
@@ -647,6 +656,68 @@ describe.skipIf(!connectionString)(
       const immediate = await owned.getOrderForRead(id);
       expect(immediate.bookingQualification?.timingMode).toBe("on_demand");
       expect(immediate.reservationWindowStart).toBeNull();
+    });
+    // Storage boundary only. Use the same create intent shape as a new
+    // proposal, without simulating a cancellation or a second caller answer.
+    it("commits a failed rebooking intent and event together and never overwrites a committed order", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const load = async () => {
+        const ref = await prepare(ports, session);
+        const proposal = await repository.findProposalByRef(ref);
+        if (!proposal) throw new Error("Missing prepared create operation");
+        return proposal;
+      };
+      const committed = await load();
+      expect(
+        (await confirm(ports, session, committed.proposalRef)).data
+          .receipt_status,
+      ).toBe("succeeded");
+      const draft = await load();
+      const record = (proposal: typeof draft, abort = false) =>
+        repository.withTransaction(async (tx) => {
+          await repository.findSessionById(session.voiceSessionId, tx, true);
+          await recordRebookFailure(
+            repository,
+            tx,
+            proposal,
+            randomUUID(),
+            "IDENTITY_REQUIRED",
+            { operation_ref: proposal.operationRef },
+          );
+          if (abort) throw new Error("injected failure before commit");
+        });
+      const receipt = (operationRef: string) =>
+        repository.findOperationReceiptByExecutionRef(
+          session.voiceSessionId,
+          operationRef,
+        );
+      const failures = async () =>
+        (
+          await repository.listApplicationEvents(session.voiceSessionId, 0)
+        ).filter(
+          (event) =>
+            event.operationRef === draft.operationRef &&
+            event.eventType === "create_booking_failed",
+        );
+      await expect(record(draft, true)).rejects.toThrow(
+        "injected failure before commit",
+      );
+      expect(await receipt(draft.operationRef)).toBeNull();
+      expect(await failures()).toHaveLength(0);
+      await record(draft);
+      expect(await receipt(draft.operationRef)).toMatchObject({
+        state: "failed",
+        resourceRef: null,
+      });
+      expect(await failures()).toHaveLength(1);
+      await expect(record(committed)).rejects.toThrow(
+        "Voice intent no longer unbound",
+      );
+      expect((await receipt(committed.operationRef))?.state).toBe("succeeded");
+      expect(
+        (await repository.findIntentById(committed.intentId))?.status,
+      ).toBe("committed");
     });
     it("requires a replacement for a wheelchair and preserves the original booking when preflight fails", async () => {
       const session = await normalSession();

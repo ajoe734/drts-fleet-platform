@@ -284,6 +284,7 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     "readback",
     "snapshot",
     "stale readback",
+    "legacy readback version",
     "missing cancellation payload",
     "missing replacement payload",
     "proposal version",
@@ -306,6 +307,9 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     switch (mode) {
       case "readback":
         slot.evidence = {};
+        break;
+      case "legacy readback version":
+        next.readbackVersion = "rebook-v1";
         break;
       case "stale readback":
         h.proposals.get(oldRef)!.authoritativeReadback = "取消這張訂單嗎？";

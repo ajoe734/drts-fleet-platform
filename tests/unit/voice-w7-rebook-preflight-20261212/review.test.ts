@@ -717,7 +717,8 @@ describe("Codex review of 5995e5d9d", () => {
       const request = await h.change({ timing: { mode: "on_demand" } });
       const preview = await h.preview(request.data.task_ref);
       const removal = await h.cancellation(request.data.task_ref);
-      if (mode === "passenger only" && preview.outcome !== "ok") {
+      if (mode === "passenger only") {
+        expect(preview.outcome).toBe("unavailable");
         expect(removal.data.proposal_ref).toBeUndefined();
         expect(h.order.status).toBe("created");
         return;
@@ -774,10 +775,17 @@ describe("Codex review of 5995e5d9d", () => {
         expect(statuses).toEqual(["succeeded", "drafting"]);
         expect(result.error_code).toBe("OPERATION_PENDING");
         expect(result.data.receipt_status).toBe("unknown");
+        expect(result.outcome).toBe("pending");
+        expect(replay.data.receipt_status).toBe("succeeded");
+        expect(h.commands).toHaveLength(1);
       } else {
         expect(result.data.receipt_status).toBe("failed");
         expect(newReceipt?.state).toBe("failed");
         expect(statuses).toEqual(["succeeded", "failed"]);
+        expect(await status(creation)).toBe("failed");
+        expect(
+          h.events.filter((e) => e.eventType === "create_booking_failed"),
+        ).toHaveLength(1);
       }
     },
   );
@@ -1089,3 +1097,22 @@ describe("reconciliation of cancelled and replacement operations", () => {
     expect(h.cancel).toHaveBeenCalledOnce();
   });
 });
+
+it.each([
+  { brandId: "another-brand" },
+  { resourceScopeId: "another-scope" },
+  { tenantId: "another-tenant" },
+])(
+  "does not carry contacts from a foreign order %j even with an old grant",
+  async (fields) => {
+    const h = fixture();
+    Object.assign(h.order, fields);
+    const change = await h.change({ timing: { mode: "on_demand" } });
+    const preview = await h.preview(change.data.task_ref);
+    expect(preview.outcome).toBe("rejected");
+    expect(
+      (await h.cancellation(change.data.task_ref)).data.proposal_ref,
+    ).toBeUndefined();
+    expect(h.order.status).toBe("created");
+  },
+);
