@@ -4467,6 +4467,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? await this.readDraftPreparation(context, intent, session)
         : undefined;
 
+    // Receipt resources can change as an operation progresses. Preserve
+    // the original target only while this session may still read the order.
+    const targetBooking =
+      intent.voiceSessionId === context.claims.voiceSessionId &&
+      intent.operationRef === operationRef &&
+      [
+        "change_booking",
+        "cancel_booking",
+        "execute_policy_refund",
+        "submit_refund_review",
+      ].includes(intent.effect ?? "") &&
+      intent.targetResourceRef &&
+      context.authorizedOrderIds.includes(intent.targetResourceRef)
+        ? intent.targetResourceRef
+        : undefined;
     return this.ok(
       "get_operation_status",
       {
@@ -4475,6 +4490,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         effect: intent.effect ?? intent.action,
         status: executionReceipt?.state ?? receipt?.status ?? intent.status,
         ...(revalidation ? { revalidation } : {}),
+        ...(targetBooking ? { target_booking_ref: targetBooking } : {}),
         resource_ref:
           executionReceipt?.resourceRef ??
           intent.targetResourceRef ??

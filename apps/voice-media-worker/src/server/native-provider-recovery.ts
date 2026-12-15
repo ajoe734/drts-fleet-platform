@@ -79,6 +79,33 @@ const prepareKinds: Partial<Record<VoiceAgentToolCall["name"], Task["kind"]>> =
     prepare_callback: "callback",
   };
 
+// Compare the goal of a server-allocated task, never the eventual receipt
+// resource (a refund id, for example, is not the original order).
+function preparationTarget(call: VoiceAgentToolCall) {
+  switch (call.name) {
+    case "prepare_booking_change":
+    case "prepare_booking_cancellation":
+    case "prepare_refund":
+      return call.args.booking_ref;
+    case "prepare_customer_case":
+      return call.args.mode === "append"
+        ? "case:" + call.args.case_ref
+        : "create:" + (call.args.booking_ref ?? "");
+    case "prepare_callback":
+      return call.args.contact_ref;
+    case "prepare_booking": {
+      const { pickup_location_ref, dropoff_location_ref, timing } = call.args;
+      return JSON.stringify([
+        pickup_location_ref,
+        dropoff_location_ref,
+        timing.mode === "scheduled"
+          ? Date.parse(timing.pickup_at)
+          : timing.mode,
+      ]);
+    }
+  }
+}
+
 function canPrepare(task: Task) {
   return ["collecting", "prepared", "awaiting_confirmation"].includes(
     task.status,
@@ -92,6 +119,7 @@ class NativeTasks {
   private readonly retired = new Set<string>();
   private readonly known = new Map<string, Task>();
   private readonly effects = new Map<string, string>();
+  private readonly targets = new Map<string, string>();
   private requireFreshConfirmation = false;
 
   beginRecovery(tasks: Task[]) {
@@ -147,6 +175,16 @@ class NativeTasks {
     if (previous && previous !== task)
       checkOperation(previous, executionRef, result);
     this.bind(task, result.data.effect);
+    const target = result.data.target_booking_ref;
+    if (target != null) {
+      const previousTarget = this.targets.get(task.taskRef);
+      requireValid(
+        validRef(target) &&
+          ["booking_change", "booking_cancel", "refund"].includes(task.kind) &&
+          (!previousTarget || previousTarget === target),
+      );
+      this.targets.set(task.taskRef, target);
+    }
     if (!receipt.draft) {
       const { status, resource_ref } = receipt;
       switch (status) {
@@ -166,7 +204,27 @@ class NativeTasks {
       if (task.activeProposalRef) this.retire(task.activeProposalRef);
       task.activeProposalRef = null;
     }
-    return receipt;
+    // Only a strict public prepare call may be projected for a draft.
+    // Do not forward other fields from the status envelope.
+    const revalidation =
+      receipt.draft &&
+      task.activeProposalRef &&
+      result.data.revalidation != null
+        ? voiceAgentToolCallSchema.parse(result.data.revalidation)
+        : undefined;
+    if (revalidation) {
+      const goal = preparationTarget(revalidation);
+      const known = this.targets.get(task.taskRef);
+      requireValid(
+        prepareKinds[revalidation.name] === task.kind &&
+          "task_ref" in revalidation.args &&
+          revalidation.args.task_ref === task.taskRef &&
+          goal &&
+          (!known || goal === known),
+      );
+      this.targets.set(task.taskRef, goal);
+    }
+    return { ...receipt, revalidation };
   }
 
   record(
@@ -252,6 +310,8 @@ class NativeTasks {
       activeProposalRef: proposal_ref,
     };
     this.bind(task, effect);
+    const target = preparationTarget(call);
+    if (target) this.targets.set(task.taskRef, target);
     this.fresh.set(proposal_ref, task);
     return task;
   }
@@ -309,16 +369,22 @@ class NativeTasks {
     const kind = prepareKinds[call.name];
     if (!kind) return;
     const ref = "task_ref" in call.args ? call.args.task_ref : undefined;
+    const target = preparationTarget(call);
     const task = ref
       ? this.known.get(ref)
-      : [...this.known.values()].find((t) => t.kind === kind);
+      : [...this.known.values()].find((t) => {
+          if (t.kind !== kind) return false;
+          const existing = this.targets.get(t.taskRef);
+          // Missing target evidence cannot establish distinct new work.
+          return !target || !existing || target === existing;
+        });
     if (task && (!ref || task.kind !== kind || !canPrepare(task)))
       return {
         tool: call.name,
         outcome: "rejected",
         error_code: "RESOURCE_NOT_ACCESSIBLE",
         error_message:
-          "Reconcile the existing operation. Use a distinct task reference for new work.",
+          "Check the existing operation and reuse its task reference for the same work.",
         suggested_next_actions: ["get_operation_status"],
         data: { operation_ref: task.operationRef },
         correlation_ref: callId,
@@ -816,23 +882,8 @@ export class NativeProviderRecovery {
         ),
       );
       check();
-      const { status, resource_ref, draft } = this.tasks.reconcile(
-        task,
-        trustedContext.executionRef,
-        result,
-      );
-      // Parse a new public call with the strict tool registry. Raw tool
-      // result data and old confirmation identifiers never cross this boundary.
-      const revalidation =
-        draft && task.activeProposalRef && result.data.revalidation != null
-          ? voiceAgentToolCallSchema.parse(result.data.revalidation)
-          : undefined;
-      if (revalidation)
-        requireValid(
-          prepareKinds[revalidation.name] === kind &&
-            "task_ref" in revalidation.args &&
-            revalidation.args.task_ref === taskRef,
-        );
+      const { status, resource_ref, draft, revalidation } =
+        this.tasks.reconcile(task, trustedContext.executionRef, result);
       projection.push({
         ...details,
         ...(revalidation ? { revalidation } : {}),
