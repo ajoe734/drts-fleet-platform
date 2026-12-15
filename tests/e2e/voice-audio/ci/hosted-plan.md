@@ -73,3 +73,29 @@ if (!result.ok) throw new Error(result.reason);
 2. 先保全受控的失敗階段、雙向 WAV、收據、用量與讀回，關閉 API 和 DB 連線。依 [API-DB](../api-db/README.md) 的 `withVoiceAudioDatabase` 核對名稱與 OID 後回收本次隔離 DB（含 offers、outbox、seeds），清理暫存錄音並撤銷臨時權限。核對殘留、對帳、釋放未用預留，保存清理收據。無法確認清理或費用時封鎖後續執行並交 owner，不能覆蓋原始錯誤或報成功。
 3. 按原 pins 執行 `validateBundle` 和 `verifyBundleArtifacts(bundle, pins, resolveArtifact)`，逐一驗證受控物件、WAV、獨審回執及摘要。先在私有暫存檢查，再按保留規則發布受控物件和 manifest，讀回重驗。所有失敗、blocked、not_run 都留在原分母。結構通過不給 live 信用，還需授權 collector、業務語意及同版獨審。驗證失敗僅留受控診斷。
 4. 預先遮蔽敏感值，禁止 shell tracing 和原始錯誤回顯。識別碼用 `createCorrelationHasher` 的每 run 私密 HMAC。對實際輸出執行欄位白名單及 `scanObjectForDeniedPatterns`，失敗禁止上傳。GitHub 僅允許去識別摘要、hash 與受控引用，按 SHA/run/attempt 分隔，最多留 7 天。禁止金鑰、OTP、個資、地址、逐字稿、原音、原始封包及未過濾日誌。
+
+## 驗證與交接
+
+在 repo 根目錄用 Bash 重跑。Node v22.23.2、Python 3.12.3。控制端回執、時間、費率有效期及受控存放區用合成輸入，測試覆蓋真正的預檢、計費、證據驗證與 smoke 投影。測試中的 fetch 與 Socket.connect 攔截計數均為 0。
+
+```bash
+voice=tests/e2e/voice-audio
+timeout 30s node --test "$voice/ci/hosted-plan.test.mjs"
+timeout 30s node --test "$voice/ci/discovery.test.mjs"
+timeout 90s node --test "$voice"/{case-map/case-map,compose/smoke-plan,provider/preflight,evidence/evidence}.test.mjs tests/d2/voice-customer-service/budget-and-privacy.test.mjs
+timeout 60s python3 -B -m unittest tools/ci/test_voice_audio_pr_checks.py
+timeout 15s node --check "$voice/ci/hosted-plan.mjs"
+timeout 15s node --check "$voice/ci/hosted-plan.test.mjs"
+timeout 45s node_modules/.bin/eslint --max-warnings=0 "$voice"/ci/hosted*.mjs
+timeout 40s node_modules/.bin/prettier --check "$voice"/ci/hosted-plan.{mjs,test.mjs,md}
+timeout 25s node_modules/.bin/prettier --parser yaml --check "$voice/ci/hosted-workflow.yml.example"
+```
+
+程式及測試版 `6b5ec2f606a1ab9c74f00c9f29e4aebfab58e9eb`，含範例版 `b160c1128c2e71810b6d8a1289e34e8279854f2c`。以下證據相對於工作樹的 `.local/VOICE-E2E-CI-001-DEV-2/`。交審 SHA 及同版複驗目錄另見本卡 handoff。
+
+| 觸發情境／驗收          | 依據與修改位置                                             | 基線 → 本版                                                                                                                  | 限時命令結果與證據                                                                                                                                                                   | 未驗範圍                                                                                |
+| ----------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| 四類驗證、候選與事件    | 範例 `select`、`preflightHostedPlan`                       | 基線無此入口。獨立 pin、checkout、run 或回執任一漂移都拒絕。PR 不接受 live，手動排除 D3/D4                                   | `timeout 15s python3 -` 用 PyYAML 6.0.1 解析範例，只取 `jobs.select.steps[0].run` 在空白環境注入事件以 Bash 執行。4 正例退出 0、12 負例退出 1，探針退出 0。見 `b160c1128/checks.log` | 未 dispatch，未建立環境                                                                 |
+| 核准、期間與費用        | `preflightProvider`、`pricingWindow`、`EXECUTION_ENVELOPE` | 維持缺批准、錯 scope、超額及未計價拒絕。補拒過期費率及兩窗口少 1 ms。兩模型與等額邊界通過                                    | `baseline.log` → 上述 hosted 測試退出 0，10 過、0 敗、0 略過，見 `6b5ec2f60/hosted.tap`                                                                                              | 未查即時牌價或預留真額度                                                                |
+| 遮蔽、artifact 與清理   | `verifyInputs`、`verifyArtifactBytes`、範例 `always()`     | 從單一 bytes 比對接到核准、PBX 與 trace 全集合。錯內容、錯 URI、漏件、多件、敏感或跨案例輸出都拒絕。清理順序核對 API-DB 契約 | 同上 hosted 正反例及相關五套 Node 回歸退出 0，後者 190 過、0 敗、0 略過，見 `6b5ec2f60/related.tap`                                                                                  | 未上傳或執行 runtime 清理                                                               |
+| discovery 與同 SHA 審查 | #4002 `verifyOfflineReport`、既有 PR gates                 | 新檔可由既有 discovery 收集。此輪驗證限定模組，沒有新增 live 信用                                                            | discovery 17 過、CI 守門單元 4 過，各 0 敗、0 略過、退出 0。見 `6b5ec2f60/summary.log`。語法、lint、格式、相對連結與 diff 檢查退出 0，見 `b160c1128/checks.log`                      | Claude2 同 SHA 獨審、CI 與 dev 合併待既有流程。未做全量 SCENARIO、真 DB、SIP 或付費驗收 |
