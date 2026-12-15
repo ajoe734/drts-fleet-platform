@@ -15,6 +15,7 @@ import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
+import { providerDiagnostics } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { converse, until, verdict } from "./conversation.mjs";
 import { dial, readbackSpeech } from "./media.mjs";
@@ -266,6 +267,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
   const audience = workloadAudience(run);
   const live = { completed: 0 };
   const collector = createNativeToolEvidenceCollector();
+  const trace = [];
   let apiChild, media, bridge, proxy, tts, clock;
   let completed = false;
   try {
@@ -353,6 +355,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     );
     const started = Date.now();
     media.on("message", (msg) => {
+      if (msg.trace) trace.push(msg);
       if (msg.socket)
         report.connections = Math.max(report.connections, msg.socket);
       if (msg.event)
@@ -413,6 +416,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       }
     }
     report.tools = collector.events;
+    report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
     report.collector_errors = collector.failures.length;
     report.api_sha_match =
       proxy?.getShaStatus().last_observed_api_sha === report.candidate_sha &&
