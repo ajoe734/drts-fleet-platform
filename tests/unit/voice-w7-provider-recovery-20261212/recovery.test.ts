@@ -5253,7 +5253,10 @@ async function editTrip(generation: number, field: string, hold = true) {
   let saved: VoiceToolExecutionResult | undefined;
   f.store.execute = async (req) => {
     const result = await d.throughGateway(req);
-    if (req.trustedContext.providerCallId === "update") {
+    if (
+      req.trustedContext.providerCallId === "update" &&
+      req.trustedContext.providerConnectionGeneration === generation
+    ) {
       saved = result;
       if (hold) await gate.ready;
     }
