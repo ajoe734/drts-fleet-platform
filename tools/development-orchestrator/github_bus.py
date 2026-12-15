@@ -903,7 +903,14 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         if pr_ref and pr_ref.get("number"):
             number = int(pr_ref["number"])
             run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
-            pr = dict(pr_ref)
+            # `pr_ref`'s own `url` is an unbound cache field, never
+            # independently validated against repo/number the way
+            # `find_existing_pr` validates a freshly-listed PR's `url` --
+            # reusing it verbatim here let a stale or fabricated cached url
+            # reach `review_pr`/the `github_review_pr_synced` activity log
+            # as if it were this PR's real, canonical address
+            # (DEV-FIX-1992273A4B060926 F1/F3).
+            pr = {"number": number, "url": f"https://github.com/{repo}/pull/{number}"}
         else:
             found = find_existing_pr(repo, branch, base)
             if found:
@@ -925,6 +932,21 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if pr.get("number"):
         sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
+        # The edit/create above, and any live check before it, read the PR
+        # at an earlier moment -- a push (or a stale earlier read) can still
+        # move it before this observation. Trusting a drifted PR here would
+        # either start full CI on a commit/branch this task never handed
+        # off (if marked ready) or cache this task's own branch/sha as a
+        # self-consistent hit for a PR that is not actually confirmed to be
+        # it (the `review_pr` write below) (DEV-FIX-1992273A4B060926 F1/F3).
+        if (
+            observation.get("headRefOid") != candidate_sha
+            or observation.get("headRefName") != branch
+            or str(observation.get("state") or "").upper() != "OPEN"
+        ):
+            raise GitHubBusError(
+                f"PR #{pr['number']} head/branch/state no longer matches the handed-off candidate"
+            )
         if observation.get("isDraft"):
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
@@ -1512,6 +1534,19 @@ def reconcile_candidate_lifecycle(
             # abort reconciliation for every other candidate in this round.
             if unverified_candidates is not None:
                 unverified_candidates.add(str(task.get("id")))
+            if not str(task.get("pr_url") or "").strip():
+                # `candidate_pr_for_task` already wrote this number into the
+                # cache (from a branch search or a prior round) before this
+                # observation could confirm it -- for an unbound candidate
+                # that cache has no standing of its own once GitHub's `pr
+                # view` of exactly that number fails. Keeping it would make
+                # `cached_pr_matches_candidate` treat it as a self-consistent
+                # hit forever (it only compares this task's own branch/sha,
+                # never GitHub's), repeating the same unverifiable number
+                # every future round instead of falling back to a fresh
+                # branch search once this round's failure clears
+                # (DEV-FIX-1992273A4B060926 F1).
+                task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
             write_activity_log(
                 config,
                 {
@@ -1563,6 +1598,19 @@ def reconcile_candidate_lifecycle(
             # lineage changes only through a fresh handoff transaction.
             # Otherwise a WIP anchor can silently replace a reviewed SHA and
             # cause CI or auto-merge to describe the wrong commit.
+            #
+            # This observation itself is also not yet reconfirmed identity
+            # for review/merge purposes this round -- a null/garbled
+            # `headRefOid` lands here exactly like a legitimate drift ahead,
+            # and previously let `poll_pr_reviews`/`request_candidate_auto_merge`
+            # keep acting on a bound PR's cached number as if this round had
+            # just reconfirmed it. Mark it unverified like any other bad
+            # read so this round's review/dedup/merge stages leave it alone;
+            # the formal `pr_url` binding (if any) is still preserved below,
+            # and normal processing resumes once a round reconfirms the head
+            # (DEV-FIX-1992273A4B060926 F1).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             entry = task_bus_entry(bus_state, str(task["id"]))
             if not str(task.get("pr_url") or "").strip():
                 # This candidate's PR identity came from the mutable
