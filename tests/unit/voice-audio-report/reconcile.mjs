@@ -118,19 +118,26 @@ function correlationGaps(record) {
 
 // Remediation claims are only accepted when they are actually scoped to the
 // failing case (not an arbitrary non-empty array), reference a known case in
-// this milestone's denominator, and name an owner in the same canonical
-// `VCS-<TEAM>-001` identity space as the case's own accountable owner. This
-// still does not make the claim verified fix evidence; `withRetestVerification`
-// below is what actually clears a fail/blocked attempt's gaps, once a later
-// attempt for the same case actually passes.
+// this milestone's denominator, and name the exact same owner as the case's
+// own accountable `full_acceptance_owner` from the (cross-checked, see
+// `validateCaseMapDenominator`) case map entry -- not merely a string that
+// happens to match the canonical `VCS-<TEAM>-001` identity shape. A
+// syntactically valid but wrong owner is still a false remediation claim.
+// This still does not make the claim verified fix evidence;
+// `withRetestVerification` below is what actually clears a fail/blocked
+// attempt's gaps, once a later attempt for the same case, profile and
+// (when this case owes the report a D2 run) verified-artifact state
+// actually passes.
 function remediationGaps(remediation, caseId, state) {
   if (!plainObject(remediation)) {
     return ["missing_owner", "missing_fix_task", "missing_retest_scope"];
   }
   const gaps = [];
+  const caseEntry = state.caseEntries.get(caseId);
   if (
     typeof remediation.owner !== "string" ||
-    !OWNER_PATTERN.test(remediation.owner)
+    !OWNER_PATTERN.test(remediation.owner) ||
+    remediation.owner !== caseEntry?.full_acceptance_owner
   ) {
     gaps.push("missing_owner");
   }
@@ -167,6 +174,30 @@ function scopeIdentity(candidateSha, profile, scopeSha256) {
   return `${candidateSha}\u0000${profile}\u0000${scopeSha256}`;
 }
 
+// Mirrors the artifact-reference walk `evidence/store.mjs`'s own
+// `verifyBundleArtifacts` uses to size its `verifiedArtifactCount` (every
+// distinct `{ uri, sha256 }` controlled-artifact reference reachable from
+// `run`/`cases`). This performs no I/O and checks no bytes -- it is not a
+// second verifier, only a structural recount -- but it closes the specific
+// gap where a caller could attach any self-declared positive integer as
+// `verifiedArtifactCount` with no tie at all to the bundle it claims to
+// describe. A caller that never actually resolved and hashed the referenced
+// bytes still cannot be told apart from one that did; this only rejects a
+// claim that is not even internally consistent with its own bundle.
+function countArtifactReferences(bundle) {
+  const seen = new Set();
+  function collect(value) {
+    if (value === null || typeof value !== "object") return;
+    if (Object.hasOwn(value, "uri")) {
+      seen.add(value.sha256);
+      return;
+    }
+    for (const child of Object.values(value)) collect(child);
+  }
+  collect({ run: bundle.run, cases: bundle.cases });
+  return seen.size;
+}
+
 function groupCounts(cases) {
   const counts = {};
   for (const { group } of cases) counts[group] = (counts[group] ?? 0) + 1;
@@ -187,6 +218,31 @@ function sameCounts(declared, actual) {
   if (!plainObject(declared)) return false;
   const keys = new Set([...Object.keys(declared), ...Object.keys(actual)]);
   return [...keys].every((key) => (declared[key] ?? 0) === (actual[key] ?? 0));
+}
+
+// Exact-set equality (no duplicates on either side, same members), used to
+// compare a declared case's `required_evidence_levels` or one
+// `unverified_approvals` tier against the matching canonical case so a
+// caller cannot drop or add an individual obligation while keeping the
+// milestone's own aggregate `coverage` counters internally consistent.
+function sameSet(declared, canonical) {
+  if (!Array.isArray(declared)) return false;
+  const declaredSet = new Set(declared);
+  const canonicalSet = new Set(canonical);
+  return (
+    declaredSet.size === declared.length &&
+    declaredSet.size === canonicalSet.size &&
+    [...canonicalSet].every((item) => declaredSet.has(item))
+  );
+}
+
+function sameApprovalTiers(declared, canonical) {
+  return (
+    plainObject(declared) &&
+    ["d1", "d2", "d3", "d4"].every((tier) =>
+      sameSet(declared[tier], canonical[tier] ?? []),
+    )
+  );
 }
 
 // A caller must never be able to silently narrow the milestone's own
@@ -219,12 +275,40 @@ function validateCaseMapDenominator(caseMap) {
     "invalid_case_map_fixture",
   );
   const canonical = loadCaseMap();
-  const canonicalIds = new Set(canonical.cases.map((entry) => entry.case_id));
-  const suppliedIds = new Set(caseMap.cases.map((entry) => entry.case_id));
+  const canonicalById = new Map(
+    canonical.cases.map((entry) => [entry.case_id, entry]),
+  );
+  const suppliedById = new Map(
+    caseMap.cases.map((entry) => [entry.case_id, entry]),
+  );
+  // The aggregate `coverage` check above only catches a caller that forgets
+  // to recompute its totals; it cannot catch a caller that narrows or
+  // rewrites one case's own authoritative fields (its obligation, owner, or
+  // pending-approval tiers) while compensating the aggregate counters to
+  // stay internally consistent. Once the case map claims to be the
+  // canonical 86-case fixture, every one of its cases must match that same
+  // canonical case's own `group`/`full_acceptance_owner`/
+  // `required_evidence_levels`/`unverified_approvals`, not just its ID.
   check(
     caseMap.fixture.sha256 === canonical.fixture.sha256 &&
-      suppliedIds.size === canonicalIds.size &&
-      [...canonicalIds].every((id) => suppliedIds.has(id)),
+      suppliedById.size === canonicalById.size &&
+      [...canonicalById.entries()].every(([id, canonicalEntry]) => {
+        const suppliedEntry = suppliedById.get(id);
+        return (
+          suppliedEntry !== undefined &&
+          suppliedEntry.group === canonicalEntry.group &&
+          suppliedEntry.full_acceptance_owner ===
+            canonicalEntry.full_acceptance_owner &&
+          sameSet(
+            suppliedEntry.required_evidence_levels,
+            canonicalEntry.required_evidence_levels,
+          ) &&
+          sameApprovalTiers(
+            suppliedEntry.unverified_approvals,
+            canonicalEntry.unverified_approvals,
+          )
+        );
+      }),
     "caseMap.fixture",
     "case_map_fixture_mismatch",
   );
@@ -270,7 +354,8 @@ function recordAttempt(attempt, path, state) {
     artifactVerification === undefined ||
       (plainObject(artifactVerification) &&
         Number.isInteger(artifactVerification.verifiedArtifactCount) &&
-        artifactVerification.verifiedArtifactCount > 0 &&
+        artifactVerification.verifiedArtifactCount ===
+          countArtifactReferences(bundle) &&
         artifactVerification.runSha256 === summary.runSha256 &&
         artifactVerification.scopeSha256 === summary.scopeSha256 &&
         artifactVerification.planSha256 === summary.planSha256 &&
@@ -365,20 +450,29 @@ function recordAttempt(attempt, path, state) {
 
 // A fail/blocked attempt's remediation metadata (owner/fix-task/retest-scope)
 // is only a claim. It is never treated as verified fix evidence; the gap is
-// only cleared once some later attempt for the same case (any candidate SHA
-// or profile, since a fix normally lands as a new candidate and is retested)
+// only cleared once some later attempt for the same case and the same
+// `profile` (a fix normally lands as a new candidate SHA retested under the
+// same methodology; a retest that instead switches to a different, possibly
+// weaker, profile is not evidence that the original failure was fixed)
 // actually reports a `passed` formal status (never a media-only "pass" that
-// never reached `passed` in the first place). This keeps "no evidence yet"
-// and "retested and actually passed" distinguishable instead of collapsing
-// both into an empty gap list as soon as a remediation record is attached.
-function withRetestVerification(history) {
+// never reached `passed` in the first place) and, for a case that owes this
+// report a D2 run, also carries its own verified artifact bytes
+// (`artifactsVerified === true`) -- a live-but-unverified pass is no more a
+// credible retest of a D2 obligation than an unverified one is a credible
+// first pass. This keeps "no evidence yet" and "retested and actually
+// passed" distinguishable instead of collapsing both into an empty gap list
+// as soon as a remediation record, or any unrelated later pass, is attached.
+function withRetestVerification(history, requiresD2Report) {
   return history.map((entry, index) => {
     if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
       return entry;
     }
-    const laterPass = history
-      .slice(index + 1)
-      .some((later) => later.formalStatus === "passed");
+    const laterPass = history.slice(index + 1).some(
+      (later) =>
+        later.formalStatus === "passed" &&
+        later.profile === entry.profile &&
+        (!requiresD2Report || later.artifactsVerified === true),
+    );
     if (laterPass) return entry;
     return {
       ...entry,
@@ -595,6 +689,7 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
   });
 
   const cases = [...state.caseEntries.entries()].map(([caseId, caseEntry]) => {
+    const requiresD2Report = caseRequiresD2Report(caseEntry);
     const history = withRetestVerification(
       [...state.caseHistories.get(caseId)].sort((a, b) =>
         a.attemptedAt < b.attemptedAt
@@ -603,8 +698,8 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
             ? 1
             : 0,
       ),
+      requiresD2Report,
     );
-    const requiresD2Report = caseRequiresD2Report(caseEntry);
     const scopes = byScope(caseEntry, history, requiresD2Report);
     return {
       caseId,

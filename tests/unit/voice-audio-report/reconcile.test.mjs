@@ -4,6 +4,7 @@ import {
   artifactRef,
   DETERMINISTIC,
   digestBytes,
+  fixtureFor,
   fixtureSha256,
   LIVE,
   manifestBytes,
@@ -455,6 +456,66 @@ function passRecord({ runKey }) {
   };
 }
 
+// A genuine formal LIVE pass: the real transport/correlation evidence from
+// `passRecord`, plus the additional obligations `validateBundle` only
+// requires once `scope.evidenceClass === LIVE` (empty-but-present API/DB/
+// confirmation evidence, and case assertions/independent-reviewer sign-off
+// covering this exact case's own real fixture keys). `evidenceLabel: LIVE`
+// is never just a label swap on an otherwise media-only bundle; a reviewer
+// re-deriving `reconcile.mjs`'s behavior from this fixture should see every
+// field `deriveFormalStatus`/`withRetestVerification` actually depend on.
+function livePassRecord({ runKey, caseId, candidateSha, profile }) {
+  const base = passRecord({ runKey });
+  const fixture = fixtureFor(caseId);
+  const assertionKeyList = [
+    ...fixture.critical_evidence_keys,
+    ...fixture.negative_cases.map((_, index) => `negative_${index + 1}`),
+  ];
+  const assistantWavSha256 =
+    base.execution.observed.media.assistant.wav.sha256;
+  const workerSessionIdHash = base.execution.observed.worker.sessionIdHash;
+  return {
+    ...base,
+    evidenceLabel: LIVE,
+    execution: {
+      ...base.execution,
+      observed: {
+        ...base.execution.observed,
+        provider: {
+          ...base.execution.observed.provider,
+          mode: "native_live",
+          provider: "openai_realtime",
+        },
+        tools: [],
+        confirmations: [],
+        db: {
+          namespaceHash: hash(`${candidateSha}-${profile}-namespace`),
+          workerSessionIdHash,
+          source: "formal_postgres_postgis",
+          migrationSha256: hash(`${candidateSha}-${profile}-migration`),
+          receipts: [],
+          unexpectedWrites: 0,
+          readback: trace(`${runKey}-db-readback`),
+        },
+      },
+    },
+    assertions: assertionKeyList.map((key) => ({
+      key,
+      result: "pass",
+      trace: trace(`${runKey}-assertion-${key}`),
+    })),
+    semanticReviews: [
+      {
+        raterIdHash: hash(`${runKey}-rater`),
+        method: "independent_human",
+        verdict: "pass",
+        assistantWavSha256,
+        assessment: trace(`${runKey}-assessment`),
+      },
+    ],
+  };
+}
+
 function attempt({
   candidateSha,
   profile,
@@ -470,10 +531,31 @@ function attempt({
   return { candidateSha, profile, attemptedAt, bundle, pins, remediation };
 }
 
+// Mirrors `reconcile.mjs`'s own internal `countArtifactReferences` (itself a
+// mirror of `evidence/store.mjs`'s artifact-reference walk): every distinct
+// `{ uri, sha256 }` controlled-artifact reference reachable from `run`/
+// `cases`. Used so fixtures can hand over a `verifiedArtifactCount` that is
+// actually tied to the bundle it describes, instead of an arbitrary number.
+function countArtifactReferences(bundle) {
+  const seen = new Set();
+  function collect(value) {
+    if (value === null || typeof value !== "object") return;
+    if (Object.hasOwn(value, "uri")) {
+      seen.add(value.sha256);
+      return;
+    }
+    for (const child of Object.values(value)) collect(child);
+  }
+  collect({ run: bundle.run, cases: bundle.cases });
+  return seen.size;
+}
+
 // Returns a correctly-shaped `artifactVerification` result bound to this
 // exact attempt's own bundle, the same way a caller that actually ran
-// `evidence/store.mjs`'s `verifyBundleArtifacts` would hand it over.
-function artifactVerificationFor(attemptValue, verifiedArtifactCount = 7) {
+// `evidence/store.mjs`'s `verifyBundleArtifacts` would hand it over: its
+// `verifiedArtifactCount` defaults to this bundle's own real reference
+// count rather than an arbitrary number unrelated to the bundle.
+function artifactVerificationFor(attemptValue, verifiedArtifactCount) {
   const summary = validateBundle(attemptValue.bundle, attemptValue.pins);
   return {
     runSha256: summary.runSha256,
@@ -481,7 +563,8 @@ function artifactVerificationFor(attemptValue, verifiedArtifactCount = 7) {
     planSha256: summary.planSha256,
     livePasses: summary.structuralLivePasses,
     budgetVerified: summary.budgetVerified,
-    verifiedArtifactCount,
+    verifiedArtifactCount:
+      verifiedArtifactCount ?? countArtifactReferences(attemptValue.bundle),
   };
 }
 
@@ -1392,4 +1475,323 @@ test("a media-only deterministic pass is never reported as full D2 acceptance, e
   assert.deepEqual(scope.gaps, ["media_only_pass_is_not_live_acceptance"]);
   assert.equal(result.counts.passed, 0);
   assert.equal(result.counts.not_run, 1);
+});
+
+test("rejects a case map that claims the canonical 86-case fixture but rewrites one case's own obligation while compensating the aggregate coverage counters", () => {
+  // The minimal reproduction from the prior review round: drop VA-L01's D2
+  // obligation from its own `required_evidence_levels` while decrementing
+  // the aggregate `coverage.evidence_level_counts` for that level by the
+  // same one, so the aggregate cross-check against the actual `cases` array
+  // still balances. Only a per-case cross-check against the real
+  // `loadCaseMap()` output can catch this; the aggregate check alone cannot.
+  const canonical = loadCaseMap();
+  const tampered = structuredClone(canonical);
+  const target = tampered.cases.find((entry) => entry.case_id === "VA-L01");
+  target.required_evidence_levels = target.required_evidence_levels.filter(
+    (level) => level !== "D2_formal_composition_live_provider",
+  );
+  tampered.coverage.evidence_level_counts.D2_formal_composition_live_provider -= 1;
+  assert.throws(
+    () => reconcileMilestoneEvidence(tampered, []),
+    /case_map_fixture_mismatch/,
+  );
+});
+
+test("rejects a canonical-fixture-claiming case map that rewrites one case's owner or clears one case's pending approvals, even with a balanced aggregate coverage", () => {
+  const canonicalOwner = loadCaseMap();
+  const tamperedOwner = structuredClone(canonicalOwner);
+  tamperedOwner.cases.find(
+    (entry) => entry.case_id === "VA-L01",
+  ).full_acceptance_owner = "VCS-OTHERTEAM-001";
+  assert.throws(
+    () => reconcileMilestoneEvidence(tamperedOwner, []),
+    /case_map_fixture_mismatch/,
+  );
+
+  const canonicalApprovals = loadCaseMap();
+  const tamperedApprovals = structuredClone(canonicalApprovals);
+  tamperedApprovals.cases.find(
+    (entry) => entry.case_id === "VA-L01",
+  ).unverified_approvals.d2 = [];
+  assert.throws(
+    () => reconcileMilestoneEvidence(tamperedApprovals, []),
+    /case_map_fixture_mismatch/,
+  );
+});
+
+test("rejects an artifact-verification claim whose verifiedArtifactCount does not match this exact bundle's own real reference count", () => {
+  const mediaPass = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-artifact-count-mismatch",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: passRecord({ runKey: "va-l03-artifact-count-mismatch" }),
+  });
+  const realCount = countArtifactReferences(mediaPass.bundle);
+  // Every other field is correctly bound to this exact attempt's own
+  // `validateBundle` summary; only the artifact count itself is an
+  // arbitrary number unrelated to the bundle it claims to describe (the
+  // exact shape of the prior round's `artifactVerificationFor` default of a
+  // bare `7`, with no tie to the bundle at all).
+  mediaPass.artifactVerification = artifactVerificationFor(
+    mediaPass,
+    realCount + 1,
+  );
+  const result = reconcileMilestoneEvidence(CASE_MAP, [mediaPass]);
+  assert.equal(result.rejected.length, 1);
+  assert.equal(result.rejected[0].code, "invalid_artifact_verification");
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.deepEqual(reconciled.attempts, []);
+});
+
+test("a genuine live pass with a correctly-bound, correctly-counted artifact verification and no pending approvals reaches full D2 acceptance", () => {
+  const clearedApprovalsCaseMap = caseMap([
+    {
+      case_id: "VA-L03",
+      group: "VA-L",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+      ],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const livePass = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-full-acceptance",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-full-acceptance",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  livePass.artifactVerification = artifactVerificationFor(livePass);
+
+  const result = reconcileMilestoneEvidence(clearedApprovalsCaseMap, [
+    livePass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  const scope = reconciled.byScope[0];
+  assert.equal(scope.latestFormalStatus, "passed");
+  assert.deepEqual(scope.gaps, []);
+  assert.equal(
+    scope.fullyAccepted,
+    true,
+    "a real live pass with verified artifacts and no pending approvals must reach full acceptance",
+  );
+  assert.equal(result.counts.passed, 1);
+});
+
+test("rejects a remediation claim whose owner is a syntactically valid VCS-<TEAM>-001 identity but not this case's own accountable owner", () => {
+  const wrongTeam = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-wrong-team-owner",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-wrong-team-owner",
+      stage: "TOOL_EXECUTION",
+    }),
+    remediation: {
+      "VA-L03": {
+        // Same canonical shape as the case's real owner
+        // (`VCS-JOURNEYQA-001`), but a different team -- a believable but
+        // false accountability claim, not a malformed one.
+        owner: "VCS-OTHERTEAM-001",
+        fixTaskId: "VOICE-E2E-FAULT-001",
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  const result = reconcileMilestoneEvidence(CASE_MAP, [wrongTeam]);
+  const l03 = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.ok(l03.attempts[0].gaps.includes("missing_owner"));
+});
+
+test("a later formal pass under a different profile never clears a prior failure's pending remediation verification", () => {
+  const failing = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-profile-swap-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-a03-profile-swap-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-A03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-001",
+        retestScope: ["VA-A03"],
+      },
+    },
+  });
+  // Outside the D2 obligation (so a `pass` genuinely reaches `passed`), but
+  // under a different `profile` than the one that failed: a profile switch
+  // is not evidence this specific failure was retested and fixed.
+  const differentProfilePass = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: "unrelated-exploration-profile",
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-A03",
+    runKey: "va-a03-profile-swap-retest",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-a03-profile-swap-retest" }),
+  });
+  const d1OnlyCaseMap = caseMap([
+    {
+      case_id: "VA-A03",
+      group: "VA-A",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: ["D1_contract_unit"],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const result = reconcileMilestoneEvidence(d1OnlyCaseMap, [
+    failing,
+    differentProfilePass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "a differently-profiled later pass must not clear the original failure's gap",
+  );
+});
+
+test("a later live pass without its own verified artifacts never clears a prior failure's pending remediation verification for a D2-obligated case", () => {
+  const d2CaseMap = caseMap([
+    {
+      case_id: "VA-L03",
+      group: "VA-L",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+      ],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const failing = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-unverified-retest-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-unverified-retest-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-001",
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  // A genuine, same-profile, formally-passed LIVE retest -- but its caller
+  // never attached the bound `artifactVerification` a real
+  // `verifyBundleArtifacts()` run would have produced. A live-but-
+  // unverified pass is no more a credible retest of a D2 obligation than an
+  // unverified pass is a credible first one.
+  const unverifiedLiveRetest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-unverified-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-unverified-retest-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  const result = reconcileMilestoneEvidence(d2CaseMap, [
+    failing,
+    unverifiedLiveRetest,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
+  assert.equal(reconciled.attempts[1].artifactsVerified, false);
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+    "an unverified-artifact retest must not clear the original failure's gap",
+  );
+});
+
+test("a later live pass with its own verified artifacts, under the same profile, clears a prior failure's pending remediation verification for a D2-obligated case", () => {
+  const d2CaseMap = caseMap([
+    {
+      case_id: "VA-L03",
+      group: "VA-L",
+      full_acceptance_owner: "VCS-JOURNEYQA-001",
+      required_evidence_levels: [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+      ],
+      unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+    },
+  ]);
+  const failing = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-verified-retest-fail",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-verified-retest-fail",
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-001",
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  const verifiedLiveRetest = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId: "VA-L03",
+    runKey: "va-l03-verified-retest-pass",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: livePassRecord({
+      runKey: "va-l03-verified-retest-pass",
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+    }),
+  });
+  verifiedLiveRetest.artifactVerification =
+    artifactVerificationFor(verifiedLiveRetest);
+  const result = reconcileMilestoneEvidence(d2CaseMap, [
+    failing,
+    verifiedLiveRetest,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
+  assert.equal(reconciled.attempts[1].artifactsVerified, true);
+  assert.deepEqual(reconciled.attempts[0].gaps, []);
 });
