@@ -1134,8 +1134,31 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
         # committed link's genuine wording consistent (DEV-FIX-1992273A4B060926
         # F1/F1c).
         for check in checks:
-            if isinstance(check, dict) and isinstance(check.get("detailsUrl"), str):
-                check["detailsUrl"] = check["detailsUrl"].strip()
+            if not isinstance(check, dict):
+                continue
+            details_url = check.get("detailsUrl")
+            if details_url is None:
+                # A legitimate external check reports no Actions link at
+                # all; that is ordinary, already-handled evidence, not a
+                # malformed field.
+                continue
+            if not isinstance(details_url, str):
+                # `detailsUrl` is some other JSON type (e.g. GitHub ever
+                # wrapping it in an array). `action_run_id`'s `isinstance`
+                # guard silently treats that exactly like a legitimate
+                # external check with no Actions link at all, so this
+                # check's own status/conclusion gets trusted at face value
+                # with zero Actions queries -- and a later
+                # `str(check.get("detailsUrl") or "")` stringifies the
+                # malformed value into a URL-shaped string that gets
+                # written straight into `ci_run_url` as if it were a real
+                # link. Rejecting it here, at the read boundary and before
+                # any parsing or comparison, isolates only this one
+                # candidate's read this round instead of mistaking
+                # malformed data for a passing, unlinked check
+                # (DEV-FIX-1992273A4B060926 F1).
+                raise GitHubBusError(f"GitHub returned PR #{number} with a malformed check detailsUrl")
+            check["detailsUrl"] = details_url.strip()
     observed_run_ids = {
         run_id for check in checks
         if isinstance(check, dict) and (run_id := action_run_id(check)) is not None
@@ -1293,6 +1316,43 @@ def _check_run_job_id(check: dict[str, Any]) -> int:
     return int(match[1]) if match else -1
 
 
+def _check_run_completed_ok(check: dict[str, Any]) -> bool:
+    """Only a row GitHub itself reports COMPLETED is resolved, trustworthy
+    evidence. A row that already carries a successful `conclusion` while
+    `status` is something else (e.g. still in flight, or simply null) is
+    not actually resolved -- conclusion alone previously let such a row
+    count as "ok" in the tie below, so a genuine tie between it and an
+    actually-COMPLETED row flip-flopped between "running" and "success"
+    purely by processing order instead of always surfacing the unresolved
+    state (DEV-FIX-1992273A4B060926 F1 round 21).
+    """
+    return (
+        str(check.get("status") or "").upper() == "COMPLETED"
+        and str(check.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+    )
+
+
+def _check_tie_rank(check: dict[str, Any]) -> tuple[int, str]:
+    """A deterministic, order-independent rank for two rows that already
+    agree on outcome and whose `startedAt` cannot be used to order them.
+
+    Job id is a property of the data (GitHub assigns it as a strictly
+    increasing sequence), so it ranks first and reproduces the existing
+    round-19/20 behavior. It is not enough on its own: two rows can share
+    no parseable job id at all (e.g. two plain external checks, or the
+    same `.../job/10` link reported twice with only a differing query
+    string) and still disagree only in `detailsUrl`. Falling through to
+    rollup order for that remaining tie let the exact same two rows pick a
+    different URL every round depending on which happened to be read
+    first, writing a redundant `candidate_reconciled` transaction each
+    time even though nothing had actually changed. Ranking by the URL
+    string itself instead is, like job id, a property of the data, so the
+    same pair always resolves to the same winner regardless of input
+    order (DEV-FIX-1992273A4B060926 F1c round 21).
+    """
+    return (_check_run_job_id(check), str(check.get("detailsUrl") or ""))
+
+
 def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list[dict[str, Any]]:
     """Collapse GitHub's check rollup to one entry per (workflow, job) name.
 
@@ -1304,49 +1364,72 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
     started entry per name so a superseded run cannot outvote its
     replacement.
 
-    Breaking a `startedAt` tie by raw rollup order let the exact same two
-    rows resolve to opposite winners depending only on which happened to
-    come first in GitHub's own JSON -- including silently discarding a
-    genuine failure, or flapping the selected URL between otherwise
-    identical observations of unchanged data. Breaking the tie by job id
-    instead is a property of the data, not of rollup order, so the same
-    two rows always resolve the same way regardless of input order when
-    both tied rows agree on the outcome (DEV-FIX-1992273A4B060926 F1).
+    `startedAt` is compared as parsed time, not raw text: GitHub can
+    report the exact same instant in more than one valid ISO-8601 spelling
+    (a `Z`/`+00:00` suffix, with or without fractional seconds), and a
+    plain string comparison disagrees with real time whenever the two
+    rows' spellings differ in length before they diverge -- it can even
+    rank a genuinely *later*, millisecond-precision timestamp as earlier
+    than an earlier, second-precision one. That let a genuinely later
+    rerun's result get silently dropped (or a stale result win) depending
+    only on incidental formatting, not on which row was actually newer
+    (DEV-FIX-1992273A4B060926 F1 round 21).
 
-    A job id is still only a tiebreaker, not proof of temporal order: two
-    rows that tie on `startedAt` *and* disagree on conclusion (one
-    successful, one not) cannot be ordered by anything this function is
-    given -- a higher job id, an identical job id (the exact same
-    `detailsUrl`), or no parseable job id at all are all equally
-    unprovable here. Letting job id (or rollup order) pick a winner for
-    that disagreement let the exact same contradictory pair resolve to a
-    trusted, mergeable "success" in one permutation and a safe "failure"
-    in the other. Such a tie must resolve to the non-successful row
-    regardless of which one is processed first, so an unresolvable
-    conflict never gets trusted or merged no matter how the rows happen
-    to be ordered (DEV-FIX-1992273A4B060926 F1 round 20).
+    Breaking a tie between rows whose real time cannot be strictly ordered
+    (an exact same instant, or either side missing/unparseable) by raw
+    rollup order let the exact same two rows resolve to opposite winners
+    depending only on which happened to come first in GitHub's own JSON --
+    including silently discarding a genuine failure, or flapping the
+    selected URL between otherwise identical observations of unchanged
+    data. `_check_tie_rank` instead is a property of the data, not of
+    rollup order, so the same two rows always resolve the same way
+    regardless of input order when both tied rows agree on the outcome
+    (DEV-FIX-1992273A4B060926 F1).
+
+    A tie-rank is still only a tiebreaker, not proof of temporal order: two
+    rows that cannot be strictly time-ordered *and* disagree on whether
+    they are resolved, successful evidence (`_check_run_completed_ok`)
+    cannot be ordered by anything this function is given -- ranking them
+    against each other is equally unprovable here. Letting rank (or
+    rollup order) pick a winner for that disagreement let the exact same
+    contradictory pair resolve to a trusted, mergeable "success" in one
+    permutation and a safe "running"/"failure" in the other. Such a tie
+    must resolve to the non-ok row regardless of which one is processed
+    first, so an unresolvable conflict never gets trusted or merged no
+    matter how the rows happen to be ordered (DEV-FIX-1992273A4B060926 F1
+    round 20, extended round 21 to cover status as well as conclusion).
     """
     latest: dict[tuple[str, str, int | None], dict[str, Any]] = {}
     for check in checks:
         if not isinstance(check, dict):
             continue
         key = (str(check.get("workflowName") or ""), str(check.get("name") or ""), action_run_id(check) if separate_runs else None)
-        started = str(check.get("startedAt") or "")
+        started = _parse_iso(check.get("startedAt"))
         existing = latest.get(key)
         if existing is None:
             latest[key] = check
             continue
-        existing_started = str(existing.get("startedAt") or "")
-        if started > existing_started:
-            latest[key] = check
-        elif started == existing_started:
-            check_ok = str(check.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
-            existing_ok = str(existing.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
-            if check_ok != existing_ok:
-                if not check_ok:
-                    latest[key] = check
-            elif _check_run_job_id(check) >= _check_run_job_id(existing):
+        existing_started = _parse_iso(existing.get("startedAt"))
+        # A real order is only provable when *both* sides parsed to an
+        # actual, unequal instant. A missing or unparseable `startedAt` on
+        # either side cannot be proven earlier or later than anything --
+        # defaulting it to "earliest" (as the prior raw-string comparison
+        # effectively did, since "" sorts before any ISO text) would still
+        # be picking a winner by an unproven assumption of order, exactly
+        # what must not happen here; it falls through to the same
+        # outcome-aware tie-break as a genuine tie (DEV-FIX-1992273A4B060926
+        # F1 round 21).
+        if started is not None and existing_started is not None and started != existing_started:
+            if started > existing_started:
                 latest[key] = check
+            continue
+        check_ok = _check_run_completed_ok(check)
+        existing_ok = _check_run_completed_ok(existing)
+        if check_ok != existing_ok:
+            if not check_ok:
+                latest[key] = check
+        elif _check_tie_rank(check) >= _check_tie_rank(existing):
+            latest[key] = check
     return list(latest.values())
 
 
@@ -1470,6 +1553,7 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         or (check.get("name") is not None and not isinstance(check.get("name"), str))
         or not isinstance(check.get("status") or "", str)
         or not isinstance(check.get("conclusion") or "", str)
+        or (check.get("detailsUrl") is not None and not isinstance(check.get("detailsUrl"), str))
         for check in checks
     ):
         # A malformed rollup entry is not "no check for that job" -- the
@@ -1486,6 +1570,12 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # function, reaching only the top-level bus handler, which treated
         # one candidate's malformed field as a global outage and backed off
         # every other candidate this cycle (DEV-FIX-1992273A4B060926 F1).
+        # `detailsUrl` being some other JSON type (e.g. an array) is this
+        # same shape of bug: `candidate_pr_observation` already rejects it
+        # at the read boundary, but this function is also exercised with
+        # hand-built observations that skip that boundary entirely, so it
+        # must not trust a malformed `detailsUrl` either (DEV-FIX-1992273A4B060926
+        # F1).
         return "running", ""
     details_url = ""
     preferred_match = ""

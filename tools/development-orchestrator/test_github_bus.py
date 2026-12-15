@@ -5583,6 +5583,28 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(github_bus.candidate_ci_status(result)[0], "failure")
 
+    def test_malformed_details_url_type_is_rejected_at_the_read_boundary(self):
+        """DEV-FIX-1992273A4B060926 F1: a check's `detailsUrl` reported as
+        some other JSON type (e.g. GitHub wrapping it in a single-element
+        array) is not "no link" -- `action_run_id`'s `isinstance` guard
+        silently treats that exactly like a legitimate external check with
+        no Actions provenance at all, skipping the Actions-run lookup
+        entirely and letting this check's own FAILURE conclusion get
+        stringified into a URL-shaped `ci_run_url` downstream. Rejecting it
+        at the read boundary isolates only this one candidate's read, with
+        zero Actions queries -- not a false success."""
+        observation = {
+            "state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(1, "ci-integ", conclusion="FAILURE",
+                           detailsUrl=["https://github.com/example/repo/actions/runs/1/job/10"]),
+            ],
+        }
+        with mock.patch.object(github_bus, "gh_json", side_effect=[observation]) as gh:
+            with self.assertRaises(github_bus.GitHubBusError):
+                github_bus.candidate_pr_observation("example/repo", 1916)
+        gh.assert_called_once()
+
     def test_incidental_whitespace_on_the_prs_own_url_does_not_defeat_identity_or_caching(self):
         """DEV-FIX-1992273A4B060926 F1/F1c: only a stripped copy of `url` was
         ever validated against the requested PR number; the raw, unstripped
@@ -6182,6 +6204,99 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
                     "workflowRuns": [self.run_record(1)],
                 }
                 self.assertEqual(github_bus.candidate_ci_status(observation), ("success", second["detailsUrl"]))
+
+    def test_equivalent_timestamp_spellings_and_a_genuinely_later_retry_resolve_by_real_time_not_text(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 21): GitHub can report the
+        exact same instant in more than one valid ISO-8601 spelling (a
+        `+00:00` offset instead of `Z`, or with fractional seconds). A
+        plain string comparison of `startedAt` disagrees with real time
+        whenever the two spellings differ in length before they diverge --
+        it can even rank a genuinely *later*, millisecond-precision
+        timestamp as earlier than a second-precision one. Comparing parsed
+        time keeps the winner a property of the data, not of incidental
+        formatting or input order: a same-instant-but-differently-spelled
+        pair is an unresolvable tie (must resolve to the non-successful
+        row), while a genuinely later row -- whichever conclusion it
+        carries -- wins outright."""
+        failing = self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)")
+        succeeding = self.check(1, "ci-integ", workflowName="CI (integration trunk)")
+        for started, expected in (
+            ("2026-09-10T14:01:01+00:00", "failure"),
+            ("2026-09-10T14:01:01.500Z", "failure"),
+        ):
+            with self.subTest(started=started):
+                dated_failing = dict(failing, startedAt=started)
+                for order in ((dated_failing, succeeding), (succeeding, dated_failing)):
+                    observation = {
+                        "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                        "statusCheckRollup": list(order),
+                        "workflowRuns": [self.run_record(1)],
+                    }
+                    self.assertEqual(github_bus.candidate_ci_status(observation)[0], expected)
+
+    def test_missing_or_unparseable_started_at_cannot_resolve_an_outcome_disagreement_by_order(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 21): a check with no
+        `startedAt` at all cannot be proven earlier or later than any
+        other row. Defaulting it to "earliest" (as a raw string comparison
+        effectively did, since "" sorts before any ISO text) would still
+        pick a winner by an unproven assumption of order; this
+        unresolvable comparison must fall through to the same
+        non-successful-wins rule as a genuine tie, regardless of input
+        order."""
+        failing = self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)")
+        del failing["startedAt"]
+        succeeding = self.check(1, "ci-integ", workflowName="CI (integration trunk)")
+        for order in ((failing, succeeding), (succeeding, failing)):
+            with self.subTest(order=[c.get("startedAt") for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1)],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_an_in_flight_rows_stale_success_conclusion_cannot_outvote_a_tied_completed_row(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 21): a row that already
+        carries a successful `conclusion` while `status` is not COMPLETED
+        (e.g. still in flight) is not resolved evidence. Conclusion alone
+        previously counted as "ok" in the tie-break, so tied against an
+        actually COMPLETED/SUCCESS row at the identical `startedAt`, this
+        unresolved row flip-flopped between winning and losing purely by
+        processing order instead of always surfacing as unresolved."""
+        completed = self.check(1, "ci-integ", workflowName="CI (integration trunk)")
+        in_flight = dict(completed, status=None)
+        for order in ((completed, in_flight), (in_flight, completed)):
+            with self.subTest(order=[c["status"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1)],
+                }
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_equivalent_success_evidence_differing_only_by_url_resolves_the_same_way_regardless_of_order(self):
+        """DEV-FIX-1992273A4B060926 F1c (round 21): two rows that agree on
+        name, workflow, `startedAt` and outcome, and differ only in
+        `detailsUrl` (e.g. two plain external checks, or the same Actions
+        job linked twice under different query strings), must resolve to
+        the same URL regardless of the order they are read in -- otherwise
+        an unrelated retry or an ordinary sync of identical data would
+        flip `ci_run_url` and write a redundant `candidate_reconciled`
+        transaction every round even though nothing had actually
+        changed."""
+        first = self.check(1, "ci-integ", workflowName="CI (integration trunk)",
+                            detailsUrl="https://ci.example.invalid/1")
+        second = dict(first, detailsUrl="https://ci.example.invalid/2")
+        for order in ((first, second), (second, first)):
+            with self.subTest(order=[c["detailsUrl"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                }
+                self.assertEqual(
+                    github_bus.candidate_ci_status(observation),
+                    ("success", "https://ci.example.invalid/2"),
+                )
 
     def test_preferred_evidence_url_is_not_displaced_by_a_skipped_sibling_job(self):
         """DEV-FIX-1992273A4B060926 F1c (round 19): the still-recovered
