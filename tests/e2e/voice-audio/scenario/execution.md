@@ -1,6 +1,6 @@
 # 案例步驟的事件驅動播放
 
-`VOICE-E2E-SCENARIO-001-DEV-2` 以 `origin/dev` 的 `610d5af78d638c78b8a8c5f5c56624a199d32911` 為基準。[時間線](./timeline.mjs) 和 `35df13f3c9291f1d93fbaf20f91bf37b23a61768` 相同。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、受控 hosted 通話與交接驗收。本卡只處理行程內的案例步驟。
+`VOICE-E2E-SCENARIO-001-DEV-2` 的初版基準為 `610d5af78d638c78b8a8c5f5c56624a199d32911`，重新交審時合入 `origin/dev` 的 `05fc69bf8541c03ffaa13dc705013565b9c9e3a7`。[時間線](./timeline.mjs) 和 `35df13f3c9291f1d93fbaf20f91bf37b23a61768` 相同。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、受控 hosted 通話與交接驗收。本卡只處理行程內的案例步驟。
 
 ## 原卡接回位置
 
@@ -79,17 +79,27 @@ JS
 | 延遲掛斷與靜默取消       | `9c5d4a8ee` 在時間倒序的 BYE 後仍播放一次，45 ms 取消卻記為 6 ms。  | `74323f71b` 的 delayed BYE、actual stop time 檢查拒絕後停播及取消時刻。另測訂閱前、等候中及接收端內取消、同步關閉、例外與遲到回呼。                        |
 | 逐案結果、獨審與 CI      | 86 案真實輸入見下表。                                               | 本機僅計 D1 元件。Claude 獨審、GitHub bus 的同 SHA CI 和合併證據待流程收錄。未執行 UA、PBX、provider、DB、瀏覽器或 hosted 通話，未新增 D2 或真人驗收結果。 |
 
-從儲存庫根目錄用 Bash、Node.js 22.23.2 重跑。執行介面 22/22，含相依模組 274/274，失敗、取消、略過與 todo 均為 0。以下檢查退出 0。
+### PR #4030 重新交審
+
+Claude 已核准初版 `d709d83e5b28aa4ec63ac8c2348bb9040b3cc06c`。[一般 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530326193) 通過。[整合 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530326825) 第一次執行失敗，未重試。舊分類器對本卡三檔輸出 `e2e=true`。[機場共乘作業](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530326825/job/152543650850) 安裝 Chromium 相依套件時，Microsoft APT 索引回傳 HTTP 403。瀏覽器測試未啟動，連帶造成空產物上傳、`e2e` 和 `ci-integ` 彙總失敗。
+
+合入 [#4020](https://github.com/ajoe734/drts-fleet-platform/pull/4020) 後，正式分類器對完整 PR 差異輸出 `product=true`、`e2e=false`。播放程式和測試與初版相同。新候選須重新取得 Claude 獨審及同 SHA 的 CI 結果。
+
+### 離線回歸
+
+從儲存庫根目錄用 Bash、Node.js 22.23.2 重跑。執行介面 22/22，含原相依模組 274/274。目錄選案另納入 `ci/hosted-plan.test.mjs` 與 `compose/lifecycle.test.mjs`，共 302/302。三組有重疊，失敗、取消、略過與 todo 均為 0。以下檢查退出 0。
 
 ```sh
 timeout 15s node --check tests/e2e/voice-audio/scenario/execution.mjs
 timeout 15s node --check tests/e2e/voice-audio/scenario/execution.test.mjs
 timeout 30s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/execution.test.mjs
+timeout 90s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario/execution,scenario/timeline,case-map/case-map,ci/discovery,compose/smoke-plan,evidence/evidence}.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs
 timeout 90s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs
 timeout 60s node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0
 timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario
 git diff --check origin/dev...HEAD
 timeout 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+timeout 15s python3 tools/ci/classify_change_scope.py --event-name pull_request --base-ref dev --base-sha 05fc69bf8541c03ffaa13dc705013565b9c9e3a7 --head-sha "$(git rev-parse HEAD)" --github-output /dev/stdout
 ```
 
 以下只在該 Node 行程用 `git show` 載入舊錨點的執行模組，沿用本版的測試和不曾更改的 timeline。三次各跑 4 項，分別失敗 4、3、2 項，各退出 1。本版同四項皆通過。
