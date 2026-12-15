@@ -1111,8 +1111,31 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     # cache has no other way to notice the switch (DEV-FIX-1992273A4B060926).
     if url and url != f"https://github.com/{repo}/pull/{number}":
         raise GitHubBusError(f"GitHub returned PR #{number} metadata with a mismatched url")
+    # Only the stripped `url` above was ever validated -- returning the raw,
+    # un-normalized field left incidental whitespace (observed from GitHub on
+    # a noisy read) flowing straight into `PR_URL`/`pr_url` comparisons. The
+    # board always stores the stripped value (bin/ai_status.py's own
+    # `.strip()` on `PR_URL`), so an unstripped observation never matched the
+    # value already on the task and kept re-triggering a redundant
+    # `candidate_reconciled` transaction every single round even though
+    # nothing had actually changed (DEV-FIX-1992273A4B060926 F1/F1c).
+    data["url"] = url
     data["number"] = number
     checks = data.get("statusCheckRollup") or []
+    if isinstance(checks, list):
+        # A check's own `detailsUrl` feeds `action_run_id`/`github_actions_run_id`
+        # (chair_policy.py), which requires an exact `re.fullmatch` and therefore
+        # silently fails to parse a run id out of an otherwise-valid link that
+        # merely carries incidental whitespace. That parse failure suppressed
+        # `observed_run_ids` below, which skipped the Actions-run lookup
+        # entirely and let a genuinely failed run's check row be trusted at
+        # face value as a completed success. Normalizing once here, before any
+        # parsing or comparison, keeps every downstream read and the raw
+        # committed link's genuine wording consistent (DEV-FIX-1992273A4B060926
+        # F1/F1c).
+        for check in checks:
+            if isinstance(check, dict) and isinstance(check.get("detailsUrl"), str):
+                check["detailsUrl"] = check["detailsUrl"].strip()
     observed_run_ids = {
         run_id for check in checks
         if isinstance(check, dict) and (run_id := action_run_id(check)) is not None
@@ -1287,18 +1310,43 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
     genuine failure, or flapping the selected URL between otherwise
     identical observations of unchanged data. Breaking the tie by job id
     instead is a property of the data, not of rollup order, so the same
-    two rows always resolve the same way regardless of input order
-    (DEV-FIX-1992273A4B060926 F1).
+    two rows always resolve the same way regardless of input order when
+    both tied rows agree on the outcome (DEV-FIX-1992273A4B060926 F1).
+
+    A job id is still only a tiebreaker, not proof of temporal order: two
+    rows that tie on `startedAt` *and* disagree on conclusion (one
+    successful, one not) cannot be ordered by anything this function is
+    given -- a higher job id, an identical job id (the exact same
+    `detailsUrl`), or no parseable job id at all are all equally
+    unprovable here. Letting job id (or rollup order) pick a winner for
+    that disagreement let the exact same contradictory pair resolve to a
+    trusted, mergeable "success" in one permutation and a safe "failure"
+    in the other. Such a tie must resolve to the non-successful row
+    regardless of which one is processed first, so an unresolvable
+    conflict never gets trusted or merged no matter how the rows happen
+    to be ordered (DEV-FIX-1992273A4B060926 F1 round 20).
     """
     latest: dict[tuple[str, str, int | None], dict[str, Any]] = {}
     for check in checks:
         if not isinstance(check, dict):
             continue
         key = (str(check.get("workflowName") or ""), str(check.get("name") or ""), action_run_id(check) if separate_runs else None)
-        rank = (str(check.get("startedAt") or ""), _check_run_job_id(check))
+        started = str(check.get("startedAt") or "")
         existing = latest.get(key)
-        if existing is None or rank >= (str(existing.get("startedAt") or ""), _check_run_job_id(existing)):
+        if existing is None:
             latest[key] = check
+            continue
+        existing_started = str(existing.get("startedAt") or "")
+        if started > existing_started:
+            latest[key] = check
+        elif started == existing_started:
+            check_ok = str(check.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+            existing_ok = str(existing.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+            if check_ok != existing_ok:
+                if not check_ok:
+                    latest[key] = check
+            elif _check_run_job_id(check) >= _check_run_job_id(existing):
+                latest[key] = check
     return list(latest.values())
 
 

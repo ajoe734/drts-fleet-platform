@@ -5556,6 +5556,50 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
             github_bus.candidate_pr_observation("example/repo", 1916)
         self.assertEqual(gh.call_count, 1)
 
+    def test_incidental_whitespace_on_a_checks_details_url_does_not_suppress_the_actions_lookup(self):
+        """DEV-FIX-1992273A4B060926 F1/F1c: a check's `detailsUrl` carrying
+        incidental trailing whitespace (observed verbatim from GitHub on a
+        noisy read) still fails `github_actions_run_id`'s exact
+        `re.fullmatch` (chair_policy.py). Unnormalized, that suppressed
+        `observed_run_ids`, which skipped the Actions-run lookup entirely
+        and let a run that genuinely completed with conclusion FAILURE be
+        trusted at face value as the check row's own reported COMPLETED/
+        SUCCESS. Normalizing the url on read keeps the lookup -- and the
+        real failure it surfaces -- intact."""
+        observation = {
+            "state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [
+                self.check(1, "Smoke acceptance",
+                           detailsUrl="https://github.com/example/repo/actions/runs/1/job/10 "),
+            ],
+        }
+        runs = [self.run_record(1, conclusion="failure")]
+        with mock.patch.object(github_bus, "gh_json", side_effect=[observation, [{"workflow_runs": runs}]]) as gh:
+            result = github_bus.candidate_pr_observation("example/repo", 1916)
+        self.assertEqual(gh.call_count, 2)
+        self.assertEqual(
+            result["statusCheckRollup"][0]["detailsUrl"],
+            "https://github.com/example/repo/actions/runs/1/job/10",
+        )
+        self.assertEqual(github_bus.candidate_ci_status(result)[0], "failure")
+
+    def test_incidental_whitespace_on_the_prs_own_url_does_not_defeat_identity_or_caching(self):
+        """DEV-FIX-1992273A4B060926 F1/F1c: only a stripped copy of `url` was
+        ever validated against the requested PR number; the raw, unstripped
+        field was returned as-is. `bin/ai_status.py` always stores `pr_url`
+        stripped, so an unstripped observation never matched the value
+        already on the task and kept re-triggering a redundant
+        `candidate_reconciled` transaction every round even though nothing
+        had actually changed."""
+        observation = {
+            "url": "https://github.com/example/repo/pull/1916 ",
+            "state": "OPEN", "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+            "statusCheckRollup": [],
+        }
+        with mock.patch.object(github_bus, "gh_json", return_value=observation):
+            result = github_bus.candidate_pr_observation("example/repo", 1916)
+        self.assertEqual(result["url"], "https://github.com/example/repo/pull/1916")
+
     def test_unobserved_new_run_still_blocks_old_success(self):
         observation = self.observation()
         observation["statusCheckRollup"] = [self.check(1, "unit")]
@@ -6078,22 +6122,54 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         come first in GitHub's own JSON -- including silently discarding
         a genuine failure -- and, when both rows are instead SUCCESS,
         flapping the selected URL across otherwise-identical observations
-        and writing a duplicate transaction for nothing. A job's own id
-        is strictly increasing and therefore a property of the data, not
-        of rollup order, so breaking the tie by job id instead makes both
-        cases resolve the same way regardless of input order."""
+        and writing a duplicate transaction for nothing.
+
+        A job's own id is only usable to pick a *stable* winner among rows
+        that already agree on the outcome (round 19's "both-success" case
+        below): it is strictly increasing, so it is a property of the
+        data, not of rollup order. It is not proof of which of two
+        *disagreeing* rows is genuinely later -- a same-run, same-attempt
+        pair that disagrees on conclusion has no legitimate "later rerun"
+        story at all, whatever job id each one happens to carry. Letting
+        job id pick a winner there (round 19) let the exact same
+        contradictory pair resolve to a trusted "success" in one
+        permutation and a safe "failure" in the other, depending only on
+        which row's job id happened to be larger. Such a tie must resolve
+        to the non-successful row regardless of input order instead
+        (DEV-FIX-1992273A4B060926 F1 round 20)."""
         failing = self.check(1, "ci-integ", conclusion="FAILURE", workflowName="CI (integration trunk)")
         succeeding = self.check(1, "ci-integ", workflowName="CI (integration trunk)",
                                  detailsUrl="https://github.com/example/repo/actions/runs/1/job/11")
         for order in ((failing, succeeding), (succeeding, failing)):
-            with self.subTest(case="failure-then-success", order=[c["detailsUrl"] for c in order]):
+            with self.subTest(case="failure-then-success-distinct-job-ids",
+                               order=[c["detailsUrl"] for c in order]):
                 observation = {
                     "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
                     "statusCheckRollup": list(order),
                     "workflowRuns": [self.run_record(1)],
                 }
                 self.assertEqual(
-                    github_bus.candidate_ci_status(observation), ("success", succeeding["detailsUrl"]))
+                    github_bus.candidate_ci_status(observation), ("failure", failing["detailsUrl"]))
+
+        # Even the literal same `detailsUrl` (the same job, reported twice
+        # with contradictory conclusions) must resolve the same way -- a
+        # tied job id does not make the conflict any more resolvable than a
+        # distinct one did above.
+        same_url = "https://github.com/example/repo/actions/runs/1/job/10"
+        failing_same_job = self.check(1, "ci-integ", conclusion="FAILURE",
+                                       workflowName="CI (integration trunk)", detailsUrl=same_url)
+        succeeding_same_job = self.check(1, "ci-integ", workflowName="CI (integration trunk)",
+                                          detailsUrl=same_url)
+        for order in ((failing_same_job, succeeding_same_job), (succeeding_same_job, failing_same_job)):
+            with self.subTest(case="failure-then-success-identical-job-id",
+                               order=[c["conclusion"] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1)],
+                }
+                self.assertEqual(
+                    github_bus.candidate_ci_status(observation), ("failure", same_url))
 
         first = self.check(1, "ci-integ", workflowName="CI (integration trunk)")
         second = self.check(1, "ci-integ", workflowName="CI (integration trunk)",
