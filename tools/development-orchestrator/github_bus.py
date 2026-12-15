@@ -540,6 +540,20 @@ def find_existing_pr(repo: str, branch: str, base: str) -> dict[str, Any] | None
         # fresh branch search even once the real PR became findable
         # (DEV-FIX-1992273A4B060926).
         raise GitHubBusError("GitHub returned a PR list entry for a different head branch")
+    if str(row.get("state") or "").upper() != "OPEN":
+        # `--state open` asked GitHub to filter to only OPEN PRs; a row that
+        # still comes back MERGED/CLOSED despite that filter is not "no PR"
+        # (which would send the caller to `pr create`, risking a duplicate)
+        # and it is not a usable match either -- it is a malformed/stale
+        # read. Returning it let the caller adopt a historical PR on this
+        # branch/sha as if it were this candidate's own live PR, driving an
+        # unbound candidate straight to a fabricated `done`/`closed`
+        # transition from a MERGED/CLOSED row the "open" filter was supposed
+        # to exclude (DEV-FIX-1992273A4B060926 F1). An already formally
+        # bound `pr_url` never reaches this function at all (`bound_task_pr`
+        # short-circuits it above its callers), so its own legitimate
+        # MERGED/CLOSED transitions are unaffected.
+        raise GitHubBusError("GitHub returned a pr list entry that violates the requested open-state filter")
     number = _coerce_pr_number(row.get("number"))
     if str(row.get("url") or "") != f"https://github.com/{repo}/pull/{number}":
         # A `url` that does not name the exact repo/number just matched is a
@@ -855,7 +869,18 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         # (DEV-FIX-1992273A4B060926 F1/F3). A confirmed mismatch is treated
         # exactly like any other cache miss, below.
         live = candidate_pr_observation(repo, int(pr_ref["number"]))
-        if live.get("headRefOid") != candidate_sha or live.get("headRefName") != branch:
+        if (
+            live.get("headRefOid") != candidate_sha
+            or live.get("headRefName") != branch
+            or str(live.get("state") or "").upper() != "OPEN"
+            or not isinstance(live.get("isDraft"), bool)
+        ):
+            # A warm cache can be self-consistent on branch/sha alone while
+            # GitHub's own read shows the PR already CLOSED, or reports a
+            # draft flag this function cannot trust the type of -- sending
+            # `pr edit`/`--add-reviewer` to it anyway mutated a dead or
+            # unverifiable PR before any mismatch was ever noticed
+            # (DEV-FIX-1992273A4B060926 F1).
             pr_ref = None
             entry["review_pr"] = None
     variables = {
@@ -915,7 +940,21 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
             found = find_existing_pr(repo, branch, base)
             if found:
                 number = int(found["number"])
-                if str(found.get("headRefOid") or "") != candidate_sha:
+                # `found` is a `pr list` row, read at an earlier moment and
+                # missing `isDraft` entirely. Editing on its word alone let a
+                # PR that had since moved (wrong branch/sha, no longer OPEN)
+                # or whose draft status this function could not even
+                # determine the type of take a mutating `pr edit` +
+                # `--add-reviewer` write before any mismatch was noticed --
+                # re-confirm identity, open state, and a real draft boolean
+                # with a fresh `pr view` first (DEV-FIX-1992273A4B060926 F1).
+                live = candidate_pr_observation(repo, number)
+                if (
+                    live.get("headRefOid") != candidate_sha
+                    or live.get("headRefName") != branch
+                    or str(live.get("state") or "").upper() != "OPEN"
+                    or not isinstance(live.get("isDraft"), bool)
+                ):
                     return False
                 run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
                 pr = {"number": number, "url": found.get("url"), "title": title, "headRefName": branch}
@@ -943,11 +982,18 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
             observation.get("headRefOid") != candidate_sha
             or observation.get("headRefName") != branch
             or str(observation.get("state") or "").upper() != "OPEN"
+            or not isinstance(observation.get("isDraft"), bool)
         ):
+            # A non-boolean `isDraft` (missing, null, or a truthy-but-wrong
+            # type like the string "false") is as unusable as a head/branch/
+            # state mismatch: a plain truthiness check below would otherwise
+            # call `pr ready` on an unverified draft flag and this function
+            # would still record the sync as successful
+            # (DEV-FIX-1992273A4B060926 F1).
             raise GitHubBusError(
-                f"PR #{pr['number']} head/branch/state no longer matches the handed-off candidate"
+                f"PR #{pr['number']} head/branch/state/draft no longer matches the handed-off candidate"
             )
-        if observation.get("isDraft"):
+        if observation["isDraft"]:
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
     entry["review_pr"] = {
@@ -1861,6 +1907,24 @@ def request_candidate_auto_merge(
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
                     "message": f"PR #{number} is no longer open; not requesting another merge.",
+                    "github_pr": number,
+                },
+            )
+            continue
+        if observation.get("isDraft") is not False:
+            # A merge must only be requested once the PR's draft flag is
+            # verified exactly boolean False. A still-True draft (even after
+            # a failed `pr ready` elsewhere this cycle), a missing key, or a
+            # non-boolean value is not evidence it is ready -- requesting
+            # `--auto --squash` anyway and recording `auto_merge_candidate_sha`
+            # would still claim merge-readiness evidence this function never
+            # actually confirmed (DEV-FIX-1992273A4B060926 F1).
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": f"PR #{number} draft status is not confirmed false; not requesting another merge.",
                     "github_pr": number,
                 },
             )

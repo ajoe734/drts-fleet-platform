@@ -17,18 +17,21 @@ from github_command_parser import GitHubCommand
 
 
 def _merge_ready_observation(head_sha: str, branch: str = "") -> dict[str, Any]:
-    """An OPEN PR observation whose CI is green and branch matches, for
-    fixtures that only need the auto-merge head/branch/CI live re-check
-    (DEV-FIX-1992273A4B060926 F1) to pass so an unrelated behaviour under
-    test can be exercised. `headRefName` must be included -- a real
-    `candidate_pr_observation` read always reports it, and the production
-    branch check no longer exempts a response missing that key (round 6
-    treated an absent key as "no opinion", which let a malformed read skip
-    the check entirely)."""
+    """An OPEN, non-draft PR observation whose CI is green and branch
+    matches, for fixtures that only need the auto-merge head/branch/CI/
+    draft live re-check (DEV-FIX-1992273A4B060926 F1) to pass so an
+    unrelated behaviour under test can be exercised. `headRefName` must be
+    included -- a real `candidate_pr_observation` read always reports it,
+    and the production branch check no longer exempts a response missing
+    that key (round 6 treated an absent key as "no opinion", which let a
+    malformed read skip the check entirely). `isDraft` must be the real
+    boolean `False` for the same reason -- a missing/non-bool value no
+    longer passes the merge-eligibility check."""
     return {
         "headRefOid": head_sha,
         "headRefName": branch,
         "state": "OPEN",
+        "isDraft": False,
         "mergeStateStatus": "CLEAN",
         "mergeCommit": None,
         "statusCheckRollup": [
@@ -682,6 +685,65 @@ class GitHubBusCommandTests(unittest.TestCase):
         )
         self.assertEqual(bus_state["tasks"]["LIN-001"]["review_pr"]["number"], 1393)
         self.assertEqual(run_gh.call_count, 1)
+
+    def test_upsert_review_pr_refuses_to_edit_a_freshly_found_pr_that_fails_its_pre_edit_check(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 10): `find_existing_pr`'s `pr
+        list` read is taken at an earlier moment than any mutating write
+        this function makes. Previously the only check before the first
+        `pr edit`/`--add-reviewer` write to a freshly-found (cold search,
+        not yet cached) PR was `headRefOid == candidate_sha` -- a PR that
+        had since moved to a different branch, closed, or whose draft
+        status this function could not even determine the type of still
+        got edited before any mismatch was noticed. A fresh `pr view` must
+        confirm identity, OPEN state, and a real draft boolean BEFORE the
+        first write, not after."""
+        config = {
+            "github_bus": {
+                "default_branch": "dev",
+                "auto_request_reviewers": False,
+                "templates": {
+                    "review_pr": "tools/development-orchestrator/templates/github_review_pr.md"
+                },
+            }
+        }
+        task = {
+            "id": "LIN-001",
+            "title": "Lineage task",
+            "status": "integrating",
+            "owner": "Codex",
+            "reviewer": "Claude",
+            "candidate_sha": "abc123",
+            "candidate_branch": "feature/lin-001",
+        }
+        found = {
+            "number": 1393,
+            "url": "https://github.com/ajoe734/pantheon/pull/1393",
+            "title": "Release candidate",
+            "headRefOid": "abc123",
+        }
+        for bad_live in (
+            {"headRefOid": "abc123", "headRefName": "feature/lin-001", "state": "CLOSED", "isDraft": False},
+            {"headRefOid": "abc123", "headRefName": "someone-elses-branch", "state": "OPEN", "isDraft": False},
+            {"headRefOid": "9" * 6, "headRefName": "feature/lin-001", "state": "OPEN", "isDraft": False},
+            {"headRefOid": "abc123", "headRefName": "feature/lin-001", "state": "OPEN", "isDraft": "false"},
+        ):
+            with self.subTest(bad_live=bad_live):
+                bus_state = {"tasks": {}}
+                with (
+                    mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                    mock.patch.object(github_bus, "build_template_body", return_value="body\n"),
+                    mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                    mock.patch.object(github_bus, "run_gh") as run_gh,
+                    mock.patch.object(github_bus, "candidate_pr_observation", return_value=bad_live),
+                    mock.patch.object(github_bus, "write_activity_log"),
+                ):
+                    changed = github_bus.upsert_review_pr(
+                        config, bus_state, {"tasks": [task]}, "ajoe734/pantheon", task
+                    )
+
+                self.assertFalse(changed)
+                run_gh.assert_not_called()
+                self.assertIsNone(bus_state["tasks"].get("LIN-001", {}).get("review_pr"))
 
     def test_optional_pr_metadata_failure_does_not_fail_lifecycle(self) -> None:
         config = {
@@ -1979,6 +2041,46 @@ class GitHubBusCommandTests(unittest.TestCase):
         ]
         self.assertEqual(len(deferred_logs), 1)
         self.assertEqual(deferred_logs[0].args[1]["task_id"], "OK-002")
+
+    def test_auto_merge_refuses_to_request_a_merge_unless_draft_status_is_confirmed_false(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 10): this function never
+        checked `isDraft` at all before requesting `pr merge --auto
+        --squash` -- a bound PR observed as still a draft (even after a
+        failed `pr ready` elsewhere this cycle), or whose draft status
+        this function could not determine the type of, still got a merge
+        request and had `auto_merge_candidate_sha` recorded as if
+        merge-readiness had actually been confirmed."""
+        task = {
+            "id": "OK-002", "status": "integrating",
+            "candidate_sha": "b" * 40, "candidate_branch": "codex/ok-002",
+            "reviewed_sha": "b" * 40, "ci_sha": "b" * 40, "ci_status": "success",
+        }
+        config = {"github_bus": {"auto_merge": {"enabled": True}}}
+        for bad_draft in (True, "false", None):
+            with self.subTest(bad_draft=bad_draft):
+                bus_state = {"tasks": {"OK-002": {"review_pr": {"number": 12, "branch": "codex/ok-002", "head_sha": "b" * 40}}}}
+                observation = {
+                    **_merge_ready_observation("b" * 40, "codex/ok-002"),
+                    "isDraft": bad_draft,
+                }
+                with (
+                    mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
+                    mock.patch.object(github_bus, "integrates_cleanly_with_dev") as integrates,
+                    mock.patch.object(github_bus, "run_gh") as run_gh,
+                    mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
+                ):
+                    changed = github_bus.request_candidate_auto_merge(
+                        config, bus_state, {"tasks": [task]}, "ajoe734/pantheon",
+                    )
+                self.assertFalse(changed)
+                integrates.assert_not_called()
+                run_gh.assert_not_called()
+                self.assertNotIn("auto_merge_candidate_sha", bus_state["tasks"]["OK-002"])
+                deferred_logs = [
+                    call for call in write_activity_log.call_args_list
+                    if call.args[1]["type"] == "candidate_auto_merge_deferred"
+                ]
+                self.assertEqual(len(deferred_logs), 1)
 
     def test_sync_github_bus_carries_isolated_failures_from_reconcile_into_auto_merge(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 end-to-end: the real `sync_github_bus`
@@ -3431,6 +3533,9 @@ class GitHubBusCommandTests(unittest.TestCase):
                         side_effect=[bad_observation, {
                             "isDraft": False, "state": "OPEN",
                             "headRefOid": "new-sha", "headRefName": "claude/t1",
+                        }, {
+                            "isDraft": False, "state": "OPEN",
+                            "headRefOid": "new-sha", "headRefName": "claude/t1",
                         }],
                     ) as observation,
                     mock.patch.object(github_bus, "write_activity_log"),
@@ -3446,6 +3551,10 @@ class GitHubBusCommandTests(unittest.TestCase):
                 self.assertTrue(all("77" not in call.args[0] for call in run_gh.call_args_list))
                 find_existing.assert_called_once()
                 self.assertEqual(observation.call_args_list[0].args, ("ajoe734/pantheon", 77))
+                # #1 is re-observed once before the first mutating `pr edit`
+                # (DEV-FIX-1992273A4B060926 F1) and again before `pr ready`.
+                self.assertEqual(observation.call_args_list[1].args, ("ajoe734/pantheon", 1))
+                self.assertEqual(observation.call_args_list[2].args, ("ajoe734/pantheon", 1))
                 self.assertEqual(bus_state["tasks"]["LIN-001"]["review_pr"]["number"], 1)
 
     def test_upsert_review_pr_refuses_to_ready_a_pr_that_drifted_between_edit_and_the_ready_check(self) -> None:
@@ -3489,7 +3598,10 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(github_bus, "run_gh") as run_gh,
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
-                side_effect=[{"headRefOid": "new-sha", "headRefName": "claude/t1"}, drifted],
+                side_effect=[
+                    {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": False},
+                    drifted,
+                ],
             ) as observation,
             mock.patch.object(github_bus, "write_activity_log"),
         ):
@@ -4192,6 +4304,76 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.queue_view(1, resolved, resolved, resolved)
         self.assertTrue(self.sync())
         self.assertEqual(self.merge_calls, [merge1])
+
+    def test_unbound_candidate_rejects_a_pr_list_row_that_violates_the_open_state_filter(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1 (round 10): `pr list --state open
+        --head <branch>` can still come back with a row whose own `state`
+        is MERGED/CLOSED (a stale/eventually-consistent read), even though
+        branch, head sha and url all match this unbound candidate. That is
+        not "no PR" (which would risk a duplicate `pr create`) and it is not
+        a usable match either -- a historical PR that happens to share this
+        branch/sha is not this candidate's own live PR. Adopting it
+        previously drove `reconcile_candidate_lifecycle` to a fabricated
+        `done` (a well-formed MERGED `mergeCommit.oid`) or `closed`
+        transition for a candidate that was never actually bound to that
+        PR. It must instead be isolated like any other malformed read, on
+        every reconciliation pass, until a later round's `pr list` returns
+        a genuinely OPEN row for the real PR."""
+        pr77 = f"https://github.com/{self.REPO}/pull/77"
+        pr1 = f"https://github.com/{self.REPO}/pull/1"
+
+        def base_task(task_id: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+            }
+
+        t1 = {
+            **base_task("UNBOUND-REJECTS-NON-OPEN-LIST-ROW"),
+            "candidate_sha": self.SHA1, "candidate_branch": "claude/t1",
+        }
+        self.write_tasks([t1])
+
+        merged_row = {
+            "number": 77, "title": "t", "url": pr77, "headRefName": "claude/t1",
+            "headRefOid": self.SHA1, "state": "MERGED",
+        }
+
+        # Round 1: both reconciliation passes independently see the same
+        # invalid row and must isolate it -- never adopt #77, never record
+        # `done`/`closed`/CI/merge evidence, never cache a number for an
+        # unbound candidate that was never actually confirmed.
+        self.queue_list("claude/t1", [merged_row], [merged_row])
+        self.assertFalse(self.sync())
+        after_round1 = self.read_task("UNBOUND-REJECTS-NON-OPEN-LIST-ROW")
+        self.assertEqual(after_round1["status"], "integrating")
+        self.assertNotIn("ci_status", after_round1)
+        self.assertEqual(self.merge_calls, [])
+        deferred = [
+            row for row in self.read_logs()
+            if row["type"] == "github_candidate_sync_deferred"
+            and row["task_id"] == "UNBOUND-REJECTS-NON-OPEN-LIST-ROW"
+        ]
+        self.assertEqual(len(deferred), 2, "both reconciliation passes this round must isolate the bad row")
+
+        # Round 2: the real PR is now genuinely OPEN on this branch/sha.
+        # Nothing from round 1's rejected row (not even its number) carries
+        # forward; a fresh branch search resolves the real PR #1 and records
+        # real CI evidence.
+        resolved_row = {
+            "number": 1, "title": "t", "url": pr1, "headRefName": "claude/t1",
+            "headRefOid": self.SHA1, "state": "OPEN",
+        }
+        resolved = self.observation(url=pr1, branch="claude/t1", head=self.SHA1, ci="success")
+        self.queue_list("claude/t1", [resolved_row])
+        self.queue_view(1, resolved, resolved)
+        self.assertTrue(self.sync())
+        after_round2 = self.read_task("UNBOUND-REJECTS-NON-OPEN-LIST-ROW")
+        self.assertEqual((after_round2["ci_sha"], after_round2["ci_status"]), (self.SHA1, "success"))
+        self.assertEqual(self.merge_calls, [], "no reviewed_sha was ever recorded; this task was never merge-eligible")
 
     def test_a_pr_resolved_only_in_the_second_reconciliation_pass_is_not_merged_before_its_reviews_are_checked(
         self,
