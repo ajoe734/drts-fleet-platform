@@ -210,7 +210,10 @@ function replayRejection(
   });
 }
 
-function existingSessionNotReplaced(invitationRef: string) {
+function existingSessionNotReplaced(
+  invitationRef: string,
+  overrides: Record<string, unknown> = {},
+) {
   return baseCase({
     case_id: `existing-${invitationRef}`,
     invitation_ref: invitationRef,
@@ -230,6 +233,7 @@ function existingSessionNotReplaced(invitationRef: string) {
       binding_ref: null,
       replay_of_binding_ref: null,
     },
+    ...overrides,
   });
 }
 
@@ -643,11 +647,17 @@ describe("DRV-ONB-012-DEV: an attempted channel's provider read-back status cann
 describe("DRV-ONB-012-DEV: cases that must not be counted as complete", () => {
   it("excludes a drill (rehearsal) number and leaves its scenario uncovered", () => {
     const bundle = buildValidBundle();
-    bundle.cases[0] = androidSmsColdStart("inv-001");
+    // inv-005 is used nowhere else in the fixture, so this drill case shares
+    // no receipt_ref/binding_ref with any real sibling - isolating the
+    // exclusion itself from the drill/real receipt-conflict cross-check
+    // below (DRV-ONB-012-DEV finding #10), which a same-invitation drill
+    // replacement of cases[0] would otherwise also trip via replay-inv-001's
+    // shared inv-001 receipt.
+    bundle.cases[0] = androidSmsColdStart("inv-005");
     (bundle.cases[0] as any).test_type = "drill";
     const result = evaluateBundle(bundle);
     const caseReport = result.report?.cases.find(
-      (c: any) => c.case_id === "android-inv-001",
+      (c: any) => c.case_id === "android-inv-005",
     );
     expect(caseReport?.status).toBe("excluded");
     expect(caseReport?.exclusions).toContain("DRILL_NUMBER_EXCLUDED");
@@ -2353,6 +2363,333 @@ describe("DRV-ONB-012-DEV: an unattempted channel's settled provider_status stil
     );
     try {
       const bundle = buildBundleWithUnattemptedSkipConflict("email", false);
+      const evidencePath = path.join(tempDir, "evidence.json");
+      fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+      const directResult = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        expectedRepo: REAL_REPO,
+      });
+      expect(directResult.ok).toBe(false);
+
+      let threw = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            SCRIPT_PATH,
+            "--evidence",
+            evidencePath,
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--expected-repo",
+            REAL_REPO,
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      } catch (err: any) {
+        threw = true;
+        expect(err.status).toBe(1);
+      }
+      expect(threw).toBe(true);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Codex re-review, 2026-12-15 (DRV-ONB-012-DEV finding #9): the replay
+// cross-check only ever treated a sibling bind as a trustworthy "original"
+// when it was fully deriveStatus === "verified" - which also requires zero
+// *missing* evidence, not just zero contradictions. An unrelated missing
+// field on the sibling (e.g. a null provider_status on the channel the
+// replay itself never even touches) therefore silently downgraded a real,
+// provably-wrong replay_of_binding_ref from a REPLAY_ORIGINAL_BINDING_REF_
+// MISMATCH contradiction to a mere MISSING_ORIGINAL_BINDING_FOR_REPLAY -
+// which does not fail the bundle once every required scenario is otherwise
+// already covered by the base fixture.
+describe("DRV-ONB-012-DEV: a replay's binding_ref mismatch cannot be masked by an unrelated missing channel on its original bind (finding #9)", () => {
+  function buildMismatchBundle(corruptOriginal: (original: any) => void) {
+    const bundle = buildValidBundle();
+    const original = androidSmsColdStart("inv-004");
+    corruptOriginal(original as any);
+    const replay = replayRejection("inv-004", {
+      case_id: "replay-inv-004-mismatch",
+    });
+    (replay as any).binding_outcome.replay_of_binding_ref =
+      bindingRef("inv-004") + "-other";
+    bundle.cases.push(original as any, replay as any);
+    return bundle;
+  }
+
+  function assertMismatchDetected(
+    corruptOriginal: (original: any) => void,
+    order: "append" | "prepend",
+  ) {
+    const bundle = buildMismatchBundle(corruptOriginal);
+    if (order === "prepend") {
+      const replay = bundle.cases.pop();
+      const original = bundle.cases.pop();
+      bundle.cases.unshift(replay as any, original as any);
+    }
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const replayReport = result.report?.cases.find(
+      (c: any) => c.case_id === "replay-inv-004-mismatch",
+    );
+    expect(replayReport?.contradictions).toContain(
+      "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
+    );
+    expect(replayReport?.missing).not.toContain(
+      "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
+    );
+    expect(result.ok).toBe(false);
+  }
+
+  it("flags the mismatch when the original bind is fully attested (append order)", () => {
+    assertMismatchDetected(() => {}, "append");
+  });
+
+  it("flags the mismatch when the original bind is fully attested (prepend order)", () => {
+    assertMismatchDetected(() => {}, "prepend");
+  });
+
+  it("still flags the mismatch when the original bind's email provider_status is missing (append order)", () => {
+    assertMismatchDetected((original) => {
+      original.channels.email.provider_status = null;
+    }, "append");
+  });
+
+  it("still flags the mismatch when the original bind's email provider_status is missing (prepend order)", () => {
+    assertMismatchDetected((original) => {
+      original.channels.email.provider_status = null;
+    }, "prepend");
+  });
+
+  it("still flags the mismatch when the original bind's email receipt_ref is missing (append order)", () => {
+    assertMismatchDetected((original) => {
+      original.channels.email.receipt_ref = null;
+    }, "append");
+  });
+
+  it("still flags the mismatch when the original bind's email receipt_ref is missing (prepend order)", () => {
+    assertMismatchDetected((original) => {
+      original.channels.email.receipt_ref = null;
+    }, "prepend");
+  });
+
+  it("flags both replay cases when no original bind exists at all and they name two different binding refs", () => {
+    const bundle = buildValidBundle();
+    const replayA = replayRejection("inv-004", {
+      case_id: "replay-inv-004-a",
+    });
+    (replayA as any).binding_outcome.replay_of_binding_ref =
+      bindingRef("inv-004");
+    const replayB = replayRejection("inv-004", {
+      case_id: "replay-inv-004-b",
+    });
+    (replayB as any).binding_outcome.replay_of_binding_ref =
+      bindingRef("inv-004") + "-other";
+    bundle.cases.push(replayA as any, replayB as any);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    for (const caseId of ["replay-inv-004-a", "replay-inv-004-b"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(caseReport?.contradictions).toContain(
+        "REPLAY_ORIGINAL_BINDING_REF_MISMATCH",
+      );
+      expect(caseReport?.missing).not.toContain(
+        "MISSING_ORIGINAL_BINDING_FOR_REPLAY",
+      );
+    }
+    expect(result.ok).toBe(false);
+  });
+
+  it("accepts the unmodified baseline bundle", () => {
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects end-to-end through the CLI without echoing the synthetic replay_of_binding_ref value", () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-finding-9-cli-"),
+    );
+    try {
+      const bundle = buildMismatchBundle((original) => {
+        original.channels.email.provider_status = null;
+      });
+      const evidencePath = path.join(tempDir, "evidence.json");
+      fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
+
+      const directResult = runDriverOnboardingAcceptanceGate({
+        evidencePath,
+        expectedSha: CANDIDATE_SHA,
+        expectedRepo: REAL_REPO,
+      });
+      expect(directResult.ok).toBe(false);
+
+      let threw = false;
+      let output = "";
+      try {
+        output = execFileSync(
+          process.execPath,
+          [
+            SCRIPT_PATH,
+            "--evidence",
+            evidencePath,
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--expected-repo",
+            REAL_REPO,
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      } catch (err: any) {
+        threw = true;
+        expect(err.status).toBe(1);
+        output = `${err.stdout ?? ""}${err.stderr ?? ""}`;
+      }
+      expect(threw).toBe(true);
+      expect(output).not.toContain(`${bindingRef("inv-004")}-other`);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Codex re-review, 2026-12-15 (DRV-ONB-012-DEV finding #10): a single
+// outbox row (driver-onboarding-outbox.repository.ts's
+// fleet.driver_onboarding_deliveries, V0142) cannot simultaneously belong to
+// a drill-number flow (.github/workflows/deploy-dev.yml's development drill
+// number, for which driver-onboarding-transport.ts skips the SMS send
+// entirely) and a real controlled-recipient delivery for the same
+// invitation+channel. Pass 2 (receipt_ref) and pass 5 (provider_status) only
+// ever compared *values* for divergence; when a fabricated drill-labeled
+// case reused a real sibling's identical receipt_ref/provider_status
+// verbatim, neither check fired, so the drill exclusion only ever removed
+// the one newly-added case while the real first bind and its replay stayed
+// "verified".
+describe("DRV-ONB-012-DEV: a drill-number case cannot silently reuse a real sibling's receipt or provider outcome for the same invitation+channel (finding #10)", () => {
+  function buildReceiptConflictBundle(order: "append" | "prepend") {
+    const bundle = buildValidBundle();
+    // Duplicate of bundle.cases[3] (replayRejection("inv-001")): same
+    // invitation, same sms/email receipt_ref by construction, only case_id
+    // and test_type differ.
+    const drillCase = replayRejection("inv-001", {
+      case_id: "extra",
+      test_type: "drill",
+    });
+    if (order === "append") {
+      bundle.cases.push(drillCase as any);
+    } else {
+      bundle.cases.unshift(drillCase as any);
+    }
+    return bundle;
+  }
+
+  function assertReceiptConflictDetected(order: "append" | "prepend") {
+    const bundle = buildReceiptConflictBundle(order);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    for (const caseId of ["android-inv-001", "replay-inv-001", "extra"]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(
+        caseReport?.contradictions.some((reason: string) =>
+          reason.startsWith("DRILL_NUMBER_RECEIPT_CONFLICT"),
+        ),
+      ).toBe(true);
+      expect(caseReport?.status).toBe("contradictory");
+    }
+    expect(result.ok).toBe(false);
+  }
+
+  it("flags the real first bind and its replay when a drill-labeled duplicate reuses their exact inv-001 receipt (append order)", () => {
+    assertReceiptConflictDetected("append");
+  });
+
+  it("flags the real first bind and its replay when a drill-labeled duplicate reuses their exact inv-001 receipt (prepend order)", () => {
+    assertReceiptConflictDetected("prepend");
+  });
+
+  it("flags the conflict via the settled provider_status check even when it is only existing_session_not_replaced reusing the email receipt", () => {
+    const bundle = buildValidBundle();
+    const drillCase = existingSessionNotReplaced("inv-001", {
+      case_id: "existing-inv-001-drill-email",
+      channel_used: "email",
+      test_type: "drill",
+    });
+    bundle.cases.push(drillCase as any);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    for (const caseId of [
+      "android-inv-001",
+      "replay-inv-001",
+      "existing-inv-001-drill-email",
+    ]) {
+      const caseReport = result.report?.cases.find(
+        (c: any) => c.case_id === caseId,
+      );
+      expect(
+        caseReport?.contradictions.some(
+          (reason: string) =>
+            reason.startsWith("DRILL_NUMBER_RECEIPT_CONFLICT") ||
+            reason.startsWith("DRILL_NUMBER_PROVIDER_STATUS_CONFLICT"),
+        ),
+      ).toBe(true);
+    }
+    expect(result.ok).toBe(false);
+  });
+
+  it("does not flag a legitimate same-invitation real replay that is not a drill number", () => {
+    const result = evaluateBundle(buildValidBundle(), {
+      expectedRepo: REAL_REPO,
+    });
+    expect(
+      result.report?.cases.some((c: any) =>
+        c.contradictions.some(
+          (reason: string) =>
+            reason.startsWith("DRILL_NUMBER_RECEIPT_CONFLICT") ||
+            reason.startsWith("DRILL_NUMBER_PROVIDER_STATUS_CONFLICT"),
+        ),
+      ),
+    ).toBe(false);
+    expect(result.ok).toBe(true);
+  });
+
+  it("still only excludes an independent drill invitation (inv-005) that shares no receipt with any real case", () => {
+    const bundle = buildValidBundle();
+    const drillCase = androidSmsColdStart("inv-005");
+    (drillCase as any).test_type = "drill";
+    bundle.cases.push(drillCase as any);
+    const result = evaluateBundle(bundle, { expectedRepo: REAL_REPO });
+    const caseReport = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-005",
+    );
+    expect(caseReport?.status).toBe("excluded");
+    expect(caseReport?.exclusions).toContain("DRILL_NUMBER_EXCLUDED");
+    expect(
+      caseReport?.contradictions.some(
+        (reason: string) =>
+          reason.startsWith("DRILL_NUMBER_RECEIPT_CONFLICT") ||
+          reason.startsWith("DRILL_NUMBER_PROVIDER_STATUS_CONFLICT"),
+      ),
+    ).toBe(false);
+    const originalBind = result.report?.cases.find(
+      (c: any) => c.case_id === "android-inv-001",
+    );
+    expect(originalBind?.status).toBe("verified");
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects end-to-end through the CLI", () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "drv-onb-012-dev-finding-10-cli-"),
+    );
+    try {
+      const bundle = buildReceiptConflictBundle("append");
       const evidencePath = path.join(tempDir, "evidence.json");
       fs.writeFileSync(evidencePath, JSON.stringify(bundle), "utf-8");
 

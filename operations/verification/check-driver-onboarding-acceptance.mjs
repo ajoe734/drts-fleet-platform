@@ -1042,6 +1042,7 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       case_id: entry.case_id,
       invitation_ref: entry.invitation_ref,
       scenario: entry.scenario,
+      testType: entry.test_type,
       channel_used: entry.channel_used,
       bound: entry.binding_outcome.bound,
       bindingRef: entry.binding_outcome.binding_ref,
@@ -1123,14 +1124,31 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
       if (ref === null) continue;
       const key = `${item.invitation_ref}::${name}`;
       if (!receiptKeys.has(key)) receiptKeys.set(key, []);
-      receiptKeys.get(key).push({ item, ref });
+      receiptKeys.get(key).push({ item, ref, name });
     }
   }
   for (const group of receiptKeys.values()) {
     const distinctRefs = new Set(group.map((entry) => entry.ref));
-    if (distinctRefs.size <= 1) continue;
-    for (const { item } of group) {
-      item.contradictions.push("DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL");
+    if (distinctRefs.size > 1) {
+      for (const { item } of group) {
+        item.contradictions.push("DUPLICATE_RECEIPT_FOR_INVITATION_CHANNEL");
+      }
+    }
+    // Same invitation+channel, same actual receipt_ref value: still a single
+    // outbox row, so it cannot simultaneously be a drill-number flow (for
+    // which .github/workflows/deploy-dev.yml's development drill number
+    // skips the SMS send entirely, driver-onboarding-transport.ts) and a
+    // real controlled-recipient delivery. Pass 2's own ref-divergence check
+    // above never fires here precisely because the ref is identical, not
+    // merely similarly-shaped - that identical reuse is itself the conflict
+    // (DRV-ONB-012-DEV finding #10).
+    const distinctTestTypes = new Set(
+      group.map((entry) => entry.item.testType),
+    );
+    if (distinctTestTypes.size > 1) {
+      for (const { item, name } of group) {
+        item.contradictions.push(`DRILL_NUMBER_RECEIPT_CONFLICT:${name}`);
+      }
     }
   }
 
@@ -1233,69 +1251,92 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
   }
   for (const group of settledProviderStatusKeys.values()) {
     const distinctStatuses = new Set(group.map((entry) => entry.status));
-    if (distinctStatuses.size <= 1) continue;
-    for (const { item, name } of group) {
-      item.contradictions.push(
-        `PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL:${name}`,
-      );
+    if (distinctStatuses.size > 1) {
+      for (const { item, name } of group) {
+        item.contradictions.push(
+          `PROVIDER_STATUS_MUTUALLY_EXCLUSIVE_FOR_INVITATION_CHANNEL:${name}`,
+        );
+      }
+    }
+    // Same invitation+channel, same settled provider outcome: identical
+    // outcomes agree on *value*, so the check above never fires, but the
+    // single outbox row behind that settled status still cannot belong to
+    // both a drill-number flow and a real one at once (same reasoning as
+    // pass 2's receipt-ref version above; DRV-ONB-012-DEV finding #10).
+    const distinctTestTypes = new Set(
+      group.map((entry) => entry.item.testType),
+    );
+    if (distinctTestTypes.size > 1) {
+      for (const { item, name } of group) {
+        item.contradictions.push(
+          `DRILL_NUMBER_PROVIDER_STATUS_CONFLICT:${name}`,
+        );
+      }
     }
   }
 
   // Cross-case pass 6 (must run after passes 1-5 above): replay_rejection
   // must reference a sibling case (same invitation_ref, different case_id)
-  // that itself verified a completed bind - checked only after every
-  // contradiction that could invalidate that sibling's own bound/verified
-  // status is already attached (duplicate consumption, cross-invitation
-  // receipt/binding reuse, duplicate-receipt taint, provider-status
-  // conflict), so a sibling that any of those passes just invalidated can
-  // never still read back as "verified" here (DRV-ONB-012-DEV finding #3).
+  // that itself bound. The consistency of a non-null replay_of_binding_ref
+  // against that sibling's own binding_ref is checked independently of
+  // whether the sibling is fully *verified* (deriveStatus === "verified"):
+  // one invitation can only ever have one binding_ref
+  // (.d.mts's BindingOutcome, apps/api/src/modules/auth/driver-device-
+  // session.service.ts), so a non-null binding_ref on a bound sibling that
+  // pass 1-5 above has not already disproven (e.g. duplicate consumption,
+  // cross-invitation reuse) is a reliable structural fact about which
+  // invitation it belongs to - regardless of that same sibling separately
+  // carrying unrelated *missing* evidence (e.g. a null provider_status on a
+  // channel that has nothing to do with the bind itself). Gating this solely
+  // on "verified" let an explicit, structurally-provable mismatch get
+  // silently downgraded to a "missing" finding the instant the sibling
+  // happened to also be incomplete for any unrelated reason
+  // (DRV-ONB-012-DEV finding #9).
   for (const item of evaluated) {
     if (item.scenario !== "replay_rejection") continue;
-    const original = evaluated.find(
-      (other) =>
-        other.case_id !== item.case_id &&
-        other.invitation_ref === item.invitation_ref &&
-        other.bound === true &&
-        deriveStatus(other) === "verified",
-    );
-    if (!original) {
-      // Even with no verified sibling bind for this invitation, a non-null
-      // replay_of_binding_ref is still independently checkable against this
-      // case's OWN invitation_ref/"bind" shape via matchesCaseRef - the same
-      // structural check receipt_ref gets per-channel regardless of whether
-      // a sibling exists. A ref naming a different invitation entirely (e.g.
-      // one copied verbatim from a sibling case for another invitation), or
-      // one that merely satisfies isCompositeRefShape without actually
-      // matching this invitation's own prefix/suffix shape, is proven wrong
-      // without ever needing to find the sibling - it must never be
-      // silently downgraded to just "missing" (DRV-ONB-012-DEV finding #6).
-      // Only a null or structurally-correct-but-unprovable ref is genuinely
-      // missing evidence.
-      if (
-        item.replayOfBindingRef !== null &&
-        !matchesCaseRef(item.replayOfBindingRef, item.invitation_ref, "bind")
-      ) {
-        item.contradictions.push(
-          "REPLAY_ORIGINAL_BINDING_REF_INVITATION_MISMATCH",
-        );
-      } else {
-        item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
-      }
-    } else if (item.replayOfBindingRef === null) {
+    if (item.replayOfBindingRef === null) {
       // Already flagged as missing by evaluateCaseOwnFields
       // (REPLAY_ORIGINAL_BINDING_REF_MISSING) - a missing reference is not,
       // by itself, evidence that it points at the *wrong* binding
       // (DRV-ONB-012-DEV finding #5).
-    } else if (item.replayOfBindingRef !== original.bindingRef) {
-      // The replay must reference the *specific* evidence of the original
-      // bind it is replaying, not merely any verified sibling that happens
-      // to share the same invitation_ref.
-      item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
-    } else {
-      item.originalChannelUsed = original.channel_used;
+      continue;
+    }
+
+    const originalCandidates = evaluated.filter(
+      (other) =>
+        other.case_id !== item.case_id &&
+        other.invitation_ref === item.invitation_ref &&
+        other.bound === true &&
+        other.bindingRef !== null &&
+        other.contradictions.length === 0,
+    );
+
+    if (originalCandidates.length > 0) {
+      const distinctRefs = new Set(
+        originalCandidates.map((candidate) => candidate.bindingRef),
+      );
+      if (!distinctRefs.has(item.replayOfBindingRef)) {
+        // The replay must reference the *specific* evidence of an actual
+        // bind for this invitation, not merely any ref that happens to be
+        // shaped like one.
+        item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
+        continue;
+      }
+      const verifiedOriginal = originalCandidates.find(
+        (candidate) => deriveStatus(candidate) === "verified",
+      );
+      if (!verifiedOriginal) {
+        // The ref correctly names a real bind for this invitation, but that
+        // bind's own evidence is not yet fully verified (e.g. a missing
+        // read-back elsewhere) - not itself a contradiction, but too
+        // incomplete to credit the direction/same-channel checks below.
+        item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
+        continue;
+      }
+      item.originalChannelUsed = verifiedOriginal.channel_used;
       if (
-        original.channel_used &&
-        item.channel_used === original.channel_used
+        verifiedOriginal.channel_used &&
+        item.channel_used === verifiedOriginal.channel_used
       ) {
         // docs/04-uat/driver-onboarding-dual-channel-acceptance.md's replay
         // row specifically requires a *cross-channel* replay (e.g. Android
@@ -1304,6 +1345,44 @@ export function evaluateCases(cases, candidateSha, signingArtifacts) {
         // though it correctly references the right original binding_ref.
         item.missing.push("REPLAY_SAME_CHANNEL_AS_ORIGINAL");
       }
+      continue;
+    }
+
+    // No candidate original bind exists anywhere in the bundle for this
+    // invitation. A non-null replay_of_binding_ref is still independently
+    // checkable two ways: against this case's OWN invitation_ref/"bind"
+    // shape via matchesCaseRef (DRV-ONB-012-DEV finding #6), and against any
+    // sibling replay_rejection case for the SAME invitation that claims a
+    // *different* non-null original - two replays for one invitation can
+    // never legitimately disagree about which bind they are replaying, even
+    // when neither can yet be confirmed against an actual bind record
+    // (DRV-ONB-012-DEV finding #9).
+    const conflictingReplaySibling = evaluated.find(
+      (other) =>
+        other.case_id !== item.case_id &&
+        other.invitation_ref === item.invitation_ref &&
+        other.scenario === "replay_rejection" &&
+        other.replayOfBindingRef !== null &&
+        other.replayOfBindingRef !== item.replayOfBindingRef,
+    );
+    if (conflictingReplaySibling) {
+      item.contradictions.push("REPLAY_ORIGINAL_BINDING_REF_MISMATCH");
+    } else if (
+      !matchesCaseRef(item.replayOfBindingRef, item.invitation_ref, "bind")
+    ) {
+      // A ref naming a different invitation entirely (e.g. one copied
+      // verbatim from a sibling case for another invitation), or one that
+      // merely satisfies isCompositeRefShape without actually matching this
+      // invitation's own prefix/suffix shape, is proven wrong without ever
+      // needing to find the sibling - it must never be silently downgraded
+      // to just "missing" (DRV-ONB-012-DEV finding #6). Only a null or
+      // structurally-correct-but-unprovable ref is genuinely missing
+      // evidence.
+      item.contradictions.push(
+        "REPLAY_ORIGINAL_BINDING_REF_INVITATION_MISMATCH",
+      );
+    } else {
+      item.missing.push("MISSING_ORIGINAL_BINDING_FOR_REPLAY");
     }
   }
 
