@@ -1336,6 +1336,90 @@ test("V2: an isolated old-generation frame that only arrives after the onset can
   ]);
 });
 
+test("W1: a single old-generation frame arriving close to the onset, reached via an arrival gap far larger than its own media-time advance, does not certify the gap before it was observed", () => {
+  // Old generation observed at 0ms, then not again until 160ms -- a 160ms
+  // arrival gap for a frame whose media time only advanced by one 20ms
+  // packetization interval since the previous observation. Landing within
+  // one ordinary jitter interval of the onset (200ms) is not, by itself,
+  // evidence that the preceding ~180ms was actually observed; picking the
+  // single latest-arriving old frame at or before the onset (the previous
+  // approach) would have missed this entirely.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, 160, 220],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, -20);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("W2: the same isolated old frame, delayed until it coincides exactly with the onset, still cannot certify continuity -- only that a residual frame was received", () => {
+  // Same shape as W1, except the lone old frame now arrives at the exact
+  // same instant as the onset (200ms) instead of 160ms -- it is still
+  // reached via the same anomalous 200ms arrival gap for a 20ms media
+  // advance, so it is confirmed residual (it did arrive at/after the
+  // onset) without being usable to certify the old generation was still
+  // playing continuously right up to that instant.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [0, 200, 220],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 1);
+  assert.equal(result.cutoffDelayMs, 20);
+  assert.equal(result.bargeInCutoffMs, 20);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
+test("W3: an isolated, reordered, silent old frame landing just before the onset cannot bridge the gap left by the last audible old frame's own much earlier arrival", () => {
+  // The old generation's last genuinely audible frame arrived at 40ms; a
+  // lower-sequence, silent (0x7f) straggler then arrives at 180ms, just
+  // inside the jitter window before the onset (200ms) -- but reaching it
+  // from the last trustworthy (audible, in-order) observation at 40ms is
+  // itself a 140ms arrival gap for a *negative* (reordered) media-time
+  // step, so it cannot certify the old generation was still observed
+  // continuously through to the onset.
+  const caller = buildCallerTrack({
+    positions: Array.from({ length: 11 }, (_, i) => i),
+    payloadByte: (pos) => (pos < 10 ? 0xff : 0x31),
+  });
+  const callee = buildCalleeTrack({
+    positions: [0, 2, 1, 3],
+    arrivals: [0, 40, 180, 220],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+    payloadByte: (pos) => (pos === 1 ? 0x7f : 0x3c),
+  });
+  const result = measurePlaybackCutoff(mergeCall(caller, callee), selector);
+  assert.equal(result.bargeInStartMs, 200);
+  assert.equal(result.residualAudibleFrameCount, 0);
+  assert.equal(result.cutoffDelayMs, 0);
+  assert.equal(result.bargeInCutoffMs, 0);
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    CUTOFF_REASONS.NO_OBSERVATION_BEFORE_BARGE_IN,
+  ]);
+});
+
 test("source identity: callIdHash and both playbackIdHash selector fields must be real 64-character hex digests, the same format every other *Hash field in this evidence contract already requires", () => {
   // `h`/`o`/`n` are each a valid 64-char lowercase-hex digest (made of
   // repeated hex digits, but still structurally valid) -- a legitimate

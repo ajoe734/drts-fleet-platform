@@ -714,15 +714,40 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       // that precedes the onset). Only the old generation's own frames that
       // actually arrived at or before the onset count toward establishing
       // this continuity.
-      const lastOldFrameAtOrBeforeBargeIn = oldFrames
+      // A frame only certifies that the old generation was still being
+      // observed right up to it when *reaching* it is itself consistent
+      // with real-time delivery -- not merely because it happens to land
+      // close to the onset. Picking the single latest-arriving old frame
+      // at or before the onset (the previous approach) lets one isolated,
+      // delayed frame -- whose own arrival lagged far behind how little
+      // its media time actually advanced since the last trustworthy
+      // observation, or whose media time actually regressed (a reordered
+      // straggler) -- stand in for a span that was never really observed
+      // at all. Walking these frames in arrival order, a frame only
+      // extends the trustworthy anchor when its arrival gap from the
+      // current anchor tracks its own media-time advance within ordinary
+      // jitter; otherwise the anchor stays where it was and later frames
+      // are still checked against it.
+      const oldFramesAtOrBeforeBargeIn = oldFrames
         .filter((frame) => frame.arrivalMs <= bargeInStartMs)
-        .reduce(
-          (latest, frame) =>
-            latest === null || frame.arrivalMs > latest.arrivalMs
-              ? frame
-              : latest,
-          null,
-        );
+        .sort((a, b) => a.arrivalMs - b.arrivalMs);
+      let lastOldFrameAtOrBeforeBargeIn = null;
+      for (const frame of oldFramesAtOrBeforeBargeIn) {
+        if (lastOldFrameAtOrBeforeBargeIn === null) {
+          lastOldFrameAtOrBeforeBargeIn = frame;
+          continue;
+        }
+        const arrivalDeltaMs =
+          frame.arrivalMs - lastOldFrameAtOrBeforeBargeIn.arrivalMs;
+        const mediaDeltaMs =
+          frame.mediaTimeMs - lastOldFrameAtOrBeforeBargeIn.mediaTimeMs;
+        if (
+          mediaDeltaMs >= 0 &&
+          arrivalDeltaMs - mediaDeltaMs <= profile.packetizationMs * 2
+        ) {
+          lastOldFrameAtOrBeforeBargeIn = frame;
+        }
+      }
       // A gap of up to one full packetization interval beyond the ordinary
       // next-expected-frame slot is treated as ordinary jitter (a single
       // delayed or lost packet) -- not an unobserved span this module
