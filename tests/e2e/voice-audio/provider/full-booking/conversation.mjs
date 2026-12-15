@@ -18,6 +18,21 @@ export async function until(signal, check) {
   }
 }
 
+// Use observable conditions only. A completed provider turn without RTP
+// is distinct from receiving audio that the caller could not transcribe.
+export function stallCode({ error, session, completed, packets }) {
+  if (session?.dialog === "handoff_wait") return "handoff_wait";
+  if (error.message === "recognition") return "recognizer_error";
+  if (error.message === "turn_limit" || error.message === "needs_input_loop")
+    return "branch_limit";
+  if (error.message === "asr_empty") return "asr_empty";
+  if (error.message === "no_branch") return "no_branch";
+  if (error.name !== "TimeoutError" && error.name !== "AbortError")
+    return "turn_error";
+  if (!completed) return packets ? "model_incomplete" : "model_no_response";
+  return packets ? "media_or_session_pending" : "model_no_audio";
+}
+
 export async function converse({
   run,
   fixture,
@@ -92,7 +107,7 @@ export async function converse({
           received_frames: rx.count,
         };
       }
-      return nextTurn({
+      const next = nextTurn({
         scenario: report.scenario,
         history,
         session: s,
@@ -101,6 +116,22 @@ export async function converse({
         armed: live.armed,
         drained: rx.drained,
       });
+      if (question != null && !next)
+        throw Error(question.trim() ? "no_branch" : "asr_empty");
+      return next;
+    }).catch((error) => {
+      if (
+        history.length &&
+        report.stage === "model_response" &&
+        !report.budget_stop
+      )
+        report.stall_code = stallCode({
+          error,
+          session: report.session,
+          completed: live.completed - completed,
+          packets: rx.count - baseline,
+        });
+      throw error;
     });
     if (branch === "confirm" || branch === "reject")
       presented = live.armed.confirmation;

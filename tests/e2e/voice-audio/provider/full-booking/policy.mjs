@@ -111,17 +111,22 @@ export const phrases = Object.freeze({
 // A conversational question can never authorize the final decision.
 export function answerQuestion(text, previous) {
   const q = text.replace(/\s+/gu, "");
-  const pickup = /上[車车]|出[發发]地|接您|接你|目前位置|中山路/.test(q);
-  const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路/.test(q);
+  const pickup =
+    /上[車车]|出[發发]地|[從从]哪|哪.{0,3}出[發发]|接您|接你|目前位置|中山路|起[點点]/.test(
+      q,
+    );
+  const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路|[終终][點点]/.test(q);
   if (pickup && dropoff) return previous.includes("route") ? "repeat" : "route";
   if (pickup) return "pickup";
   if (dropoff) return "dropoff";
-  if (/幾位|几位|人数|人數|行李|乘客|車型|车型/.test(q)) return "party";
+  if (/[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q))
+    return "party";
   if (/時間|时间|几点|幾點|現在|现在|預約|预约/.test(q)) return "timing";
-  if (/電話|电话|聯絡|联系|本人/.test(q)) return "contact";
+  if (/電話|电话|聯絡|联络|联系|本人/.test(q)) return "contact";
   if (/確認|确认|正確|正确|核對|核对|對嗎|对吗/.test(q)) return "repeat";
-  if (!previous.includes("route")) return "route";
-  return "repeat";
+  if (/[幫帮]您叫[車车]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(q))
+    return "request";
+  return null;
 }
 
 export function nextTurn({
