@@ -844,6 +844,10 @@ export class VoiceLocationService {
     );
     const relation = clueByField.get("relation");
     const entranceDescription = clueByField.get("entrance_description");
+    const trimmedEntranceDesc =
+      typeof entranceDescription === "string" ? entranceDescription.trim() : "";
+    const hasRelation =
+      typeof relation === "string" && VERIFIABLE_RELATIONS.has(relation);
     const mobilityConstraints = clueByField.get("mobility_constraints");
     const unresolvedConstraints: string[] = [];
 
@@ -874,6 +878,21 @@ export class VoiceLocationService {
       operationalStatus = "ineligible";
       resolutionState = "resolved";
       unresolvedConstraints.push("curbside_stopping_prohibited");
+    } else if (
+      productKind === "ordinary_taxi" &&
+      input.field === "pickup" &&
+      candidate.requiresEntranceSelection === true &&
+      !selectedPickupOption &&
+      !candidate.entranceId &&
+      !candidate.pickupZoneId &&
+      !trimmedEntranceDesc &&
+      !hasRelation
+    ) {
+      // The provider explicitly requires a meeting point at this place.
+      // A landmark or mobility need alone doesn't say where to meet.
+      operationalStatus = "needs_input";
+      resolutionState = "resolved";
+      unresolvedConstraints.push("entrance_selection_required");
     }
 
     if (operationalStatus !== "ineligible" && productKind === "autonomous") {
@@ -883,10 +902,6 @@ export class VoiceLocationService {
       const verifiedFeatures = Array.isArray(candidate.verified_features)
         ? candidate.verified_features.map((f) => String(f))
         : [];
-      const trimmedEntranceDesc =
-        typeof entranceDescription === "string"
-          ? entranceDescription.trim()
-          : "";
       const selectedEntranceId =
         typeof selectedPickupOption?.entrance_id === "string" &&
         selectedPickupOption.entrance_id.trim().length > 0
@@ -909,7 +924,7 @@ export class VoiceLocationService {
             selectedPickupLabel.includes(trimmedEntranceDesc)) ||
           selectedEntranceId === trimmedEntranceDesc);
 
-      if (typeof relation === "string" && VERIFIABLE_RELATIONS.has(relation)) {
+      if (hasRelation) {
         const relationCue = RELATION_QUERY_CUES[relation];
         const featureConfirmsRelative =
           relation !== "at_entrance" &&
@@ -974,13 +989,11 @@ export class VoiceLocationService {
 
     const landmark = clueByField.get("landmark");
     const roadNames = clueByField.get("road_names");
-    const entrance =
-      typeof entranceDescription === "string" ? entranceDescription.trim() : "";
     const passengerDescription = [
-      typeof relation === "string" && !(relation === "at_entrance" && entrance)
+      hasRelation && !(relation === "at_entrance" && trimmedEntranceDesc)
         ? RELATION_QUERY_CUES[relation]
         : null,
-      entrance,
+      trimmedEntranceDesc,
       typeof landmark === "string" && landmark.trim()
         ? `地標：${landmark.trim()}`
         : null,
@@ -1000,7 +1013,7 @@ export class VoiceLocationService {
         input.pickup_point_ref &&
         typeof label === "string" &&
         label !== selectedPickupOption?.entrance_id &&
-        label !== entrance &&
+        label !== trimmedEntranceDesc &&
         !address.address.includes(label)
           ? `（選定接送點：${label}）`
           : "";

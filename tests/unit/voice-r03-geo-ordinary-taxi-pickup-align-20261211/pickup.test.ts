@@ -205,12 +205,83 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
     },
   );
 
-  it("does not require pre-approved curb metadata for a selected ordinary POI", async () => {
-    const f = fixture([{ ...hospital, metadata: { types: ["restaurant"] } }]);
-    expect((await f.select(await f.search())).data.operational_status).toBe(
-      "eligible",
-    );
-  });
+  it.each(["restaurant", "hospital"])(
+    "does not require pre-approved curb metadata for a selected %s",
+    async (type) => {
+      const f = fixture([{ ...hospital, metadata: { types: [type] } }]);
+      expect((await f.select(await f.search())).data.operational_status).toBe(
+        "eligible",
+      );
+    },
+  );
+
+  it.each([
+    [
+      "東側大門",
+      { op: "set", field: "entrance_description", value: "東側大門" },
+    ],
+    ["後面", { op: "set", field: "relation", value: "behind" }],
+  ] as const)(
+    "asks where to meet at an entrance-required centroid until the passenger says %s",
+    async (cue, update) => {
+      const mall = {
+        ...hospital,
+        displayName: "示例大型購物中心",
+        metadata: {
+          types: ["shopping_mall", "point_of_interest"],
+          requiresEntranceSelection: true,
+        },
+      };
+      const f = fixture([mall]);
+      const selected = await f.select(
+        await f.search({
+          landmark: mall.displayName,
+          mobility_constraints: ["不能過馬路"],
+        }),
+      );
+      expect(selected).toMatchObject({
+        outcome: "needs_input",
+        data: {
+          resolution_state: "resolved",
+          operational_status: "needs_input",
+          unresolved_constraints: ["entrance_selection_required"],
+          pickup_point_options: [],
+          discriminating_questions: [expect.stringContaining("入口")],
+        },
+      });
+      const taskRef = String(selected.data.location_task_ref);
+      const refined = await f.port.resolveLocation(
+        {
+          mode: "refine",
+          field: "pickup",
+          location_task_ref: taskRef,
+          expected_resolution_version: Number(selected.data.resolution_version),
+          description: cue,
+          clue_updates: [update],
+        },
+        f.ctx,
+      );
+      const reselected = await f.select(refined);
+      expect(reselected).toMatchObject({
+        outcome: "ok",
+        data: { operational_status: "eligible", unresolved_constraints: [] },
+      });
+      const saved = await f.store.findLocationTaskByRef(taskRef);
+      expect(saved?.resolvedLocation).toMatchObject({
+        entranceId: null,
+        address: {
+          ...mall.location,
+          address: expect.stringContaining(`乘客描述：${cue}`),
+          normalizedAddress: mall.address,
+        },
+      });
+      expect(saved?.pickupPlan).toMatchObject({
+        pickupPointRef: null,
+        descriptionSource: "passenger_statement",
+        passengerDescription: expect.stringContaining("不能過馬路"),
+      });
+    },
+  );
 
   it("keeps an autonomous product without approved pickup zones ineligible", async () => {
     const f = fixture([hospital], "autonomous");
@@ -260,7 +331,10 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
     const f = fixture([
       {
         ...hospital,
-        metadata: { ...hospital.metadata, curbsideStopAllowed: false },
+        metadata: {
+          requiresEntranceSelection: true,
+          curbsideStopAllowed: false,
+        },
       },
     ]);
     const selected = await f.select(
@@ -307,6 +381,7 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
         ...hospital,
         metadata: {
           ...hospital.metadata,
+          requiresEntranceSelection: true,
           pickupPointOptions: [
             { pickup_point_ref: "steps", entrance_id: "main", label: "正門" },
             {
