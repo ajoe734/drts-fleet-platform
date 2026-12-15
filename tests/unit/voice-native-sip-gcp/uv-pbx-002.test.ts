@@ -1681,7 +1681,9 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       inboundStasisStart("chan-1", "0288001000", "0912345678"),
     );
 
-    expect(admission.admitCall).toHaveBeenCalledWith({
+    const { assertedCallerPhone, ...route } = admission.admitCall.mock.calls[0]![0];
+    expect(assertedCallerPhone === "0912345678").toBe(true);
+    expect(route).toEqual({
       providerAccountId: "carrier-trunk",
       dnis: "0288001000",
       providerCallId: "chan-1",

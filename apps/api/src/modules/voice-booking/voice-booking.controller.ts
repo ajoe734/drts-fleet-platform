@@ -60,6 +60,7 @@ import { VoiceBookingRepository } from "./voice-booking.repository";
 import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import {
   VoicePbxAdmissionService,
+  type PbxTrustedCallAdmission,
   type VoicePbxCallAuthorityOperation,
 } from "./voice-pbx-admission.service";
 import {
@@ -775,7 +776,7 @@ export class VoiceBookingController {
   async admitPbxCall(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Body()
-    body: { providerAccountId: string; dnis: string; providerCallId: string },
+    body: PbxTrustedCallAdmission,
     @Headers("x-request-id") requestId?: string,
     @Headers("idempotency-key") idempotencyKey?: string,
   ) {
@@ -789,6 +790,9 @@ export class VoiceBookingController {
         providerAccountId: body.providerAccountId,
         dnis: body.dnis,
         providerCallId: body.providerCallId,
+        ...(typeof body.assertedCallerPhone === "string"
+          ? { assertedCallerPhone: body.assertedCallerPhone }
+          : {}),
       },
       idempotencyKey,
     );

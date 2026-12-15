@@ -47,12 +47,12 @@ import {
 
 /** The trusted admission facts this controller derives from Asterisk's own
  * verified channel identity (the matched PJSIP endpoint and the Stasis
- * `EXTEN` dialplan argument) -- structurally identical to apps/api's
- * `TrustedCallAdmission` (voice-line-scope.service.ts), duplicated locally
- * so this package has no compile-time dependency on apps/api. */
+ * `EXTEN` dialplan argument). Only those facts determine line scope. */
 export interface PbxTrustedCallAdmission {
   providerAccountId: string;
   dnis: string;
+  /** Stasis CALLERID(num) is an unverified contact hint (SD §4.1). */
+  assertedCallerPhone?: string;
   /** The stable identity of this call attempt itself -- the inbound ARI
    * channel's own id. Distinct from `providerAccountId`/`dnis`, which
    * only identify the trunk/line reached, not which specific call this
@@ -228,7 +228,6 @@ interface CallState {
   carrierChannel: CarrierChannelIdentity;
   asteriskId?: string;
   dnis: string;
-  ani: string | undefined;
   phase: CallPhase;
   sessionId?: string;
   carrierLegId?: string;
@@ -649,7 +648,6 @@ export class StasisCallController extends EventEmitter {
           : {}),
       },
       dnis,
-      ani,
       phase: "admitting",
     };
     this.calls.set(channelId, call);
@@ -660,13 +658,14 @@ export class StasisCallController extends EventEmitter {
         providerAccountId: this.options.carrierEndpointName,
         dnis,
         providerCallId: channelId,
+        // Omit hidden/malformed ANI, including oversized dialplan input.
+        ...(typeof ani === "string" && /^\+?\d{8,15}$/.test(ani)
+          ? { assertedCallerPhone: ani }
+          : {}),
       });
-    } catch (err) {
-      await this.rejectAdmissionAttempt(
-        channelId,
-        call,
-        err instanceof Error ? err.message : String(err),
-      );
+    } catch {
+      // An upstream error may echo the request body into a public event.
+      await this.rejectAdmissionAttempt(channelId, call, "PBX admission failed");
       return;
     }
 
