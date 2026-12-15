@@ -1497,6 +1497,20 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
           .slice(0, 1),
       };
     }
+    if (
+      sql.includes("UPDATE voice.confirmation") &&
+      sql.includes("proposal_id = $3")
+    ) {
+      for (const c of confirmations.values()) {
+        if (
+          c.voice_session_id === args[0] &&
+          c.intent_id === args[1] &&
+          c.proposal_id === args[2] &&
+          ["readback_playing", "awaiting_answer"].includes(String(c.state))
+        )
+          c.state = "invalidated";
+      }
+    }
     if (sql.includes("UPDATE voice.intent")) {
       const row = [...rows.values()].find((r) => r.intentId === args[0])!;
       Object.assign(row, {
@@ -5495,7 +5509,10 @@ it.each([
   expect(f.store.writes).toHaveLength(reason === "ordinary read" ? 2 : 1);
 });
 
-async function activeCallbackToWait(recovered: boolean) {
+async function activeCallbackToWait(
+  recovered: boolean,
+  editBeforeWait = false,
+) {
   const f = await setup("openai_realtime", admitted());
   const d = domain(f);
   f.store.execute = d.throughGateway;
@@ -5521,7 +5538,22 @@ async function activeCallbackToWait(recovered: boolean) {
   wire.propose("initial", "first", "prepare_callback", args);
   await tick();
   expect(wire.outputs()).toEqual([["first", "ok"]]);
-  const original = [...d.proposals.values()][0]!;
+  let original = [...d.proposals.values()][0]!;
+  if (editBeforeWait) {
+    args.callback_window = "afternoon";
+    wire.propose("initial", "update", "prepare_callback", {
+      ...args,
+      task_ref: original.taskRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["update", "ok"]);
+    const updated = [...d.proposals.values()].at(-1)!;
+    expect(updated.operationRef).toBe(original.operationRef);
+    expect(f.store.writes.at(-1)?.content.tasks?.[0]?.activeProposalRef).toBe(
+      updated.proposalRef,
+    );
+    original = updated;
+  }
   if (recovered) {
     wire.close();
     await tick(250);
@@ -5534,15 +5566,19 @@ async function activeCallbackToWait(recovered: boolean) {
       type: "response.done",
       response: { id: "initial", status: "completed", output: [] },
     });
-  const { handoffRef } = await requestOnAdmittedLeg(f, wire);
-  f.store.execute = d.throughGateway;
+  const { handoffRef, cancel } = await requestOnAdmittedLeg(f, wire);
+  const handoff = f.store.execute;
+  f.store.execute = (req) =>
+    req.toolCall.name === "cancel_handoff"
+      ? handoff(req)
+      : d.throughGateway(req);
   d.state.session.conversationMode = "handoff_wait";
   const edit = {
     ...args,
     task_ref: original.taskRef,
     callback_window: "evening",
   };
-  return { f, d, wire, handoffRef, original, edit };
+  return { f, d, wire, handoffRef, original, edit, cancel };
 }
 
 it.each(
@@ -5917,3 +5953,299 @@ it.each([
   expect(next.sent.join("")).not.toContain("dialogue_restored");
   expect(f.store.writes).toHaveLength(1);
 });
+
+const revisions = [
+  ["prepare_booking", booking(""), { passenger_count: 2 }],
+  ["prepare_booking_change", changes, { changes: { passenger_count: 3 } }],
+  [
+    "prepare_booking_cancellation",
+    { booking_ref: "order", reason: "first" },
+    { reason: "second" },
+  ],
+  ["prepare_refund", refund, { reason: "other" }],
+  [
+    "prepare_customer_case",
+    { ...customerCase, mode: "create" },
+    { description: "more detail" },
+  ],
+  [
+    "prepare_customer_case",
+    { ...customerCase, mode: "append", case_ref: "case" },
+    { description: "more detail" },
+  ],
+  [
+    "prepare_callback",
+    { callback_window: "tomorrow", pending_goal: "support" },
+    { callback_window: "afternoon" },
+  ],
+] as const;
+
+it.each(
+  [1, 2].flatMap((generation) =>
+    revisions.map((revision) => [generation, ...revision] as const),
+  ),
+)(
+  "VA-R06 W revises in generation %i then renews %s %j",
+  async (generation, name, source, patch) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.execute = d.throughGateway;
+    const args = { ...source, task_ref: undefined };
+    if (name === "prepare_callback") {
+      vi.stubEnv(
+        "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+        randomBytes(32).toString("base64"),
+      );
+      vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      Object.assign(args, {
+        contact_ref: await verifyCallbackContact((call) =>
+          d.invoke(call, 1, "verify"),
+        ),
+      });
+    }
+    let wire = f.wires[0]!;
+    wire.ready();
+    wire.start("initial");
+    wire.propose("initial", "one", name, args);
+    await tick();
+    expect(wire.outputs()).toEqual([["one", "ok"]]);
+    const first = [...d.proposals.values()][0]!;
+    if (generation === 2) wire = await replaceWire(f);
+    const edit = { ...args, ...patch, task_ref: first.taskRef };
+    wire.propose(generation === 1 ? "initial" : "resumed", "two", name, edit);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["two", "ok"]);
+    expect(d.proposals.size).toBe(2);
+    wire.close();
+    await tick(generation === 1 ? 250 : 500);
+    const next = f.wires[generation]!;
+    next.ready();
+    await tick();
+    const renewal = restoredPreparation(next);
+    expect(renewal).toMatchObject({ name, args: edit });
+    next.start("renew");
+    next.propose("renew", "three", renewal.name, renewal.args);
+    await tick();
+    const old = {
+      name: "present_confirmation",
+      args: { proposal_ref: first.proposalRef },
+    } as const;
+    next.propose("renew", "old", old.name, old.args);
+    await tick();
+    expect(next.outputs()).toEqual([
+      ["three", "ok"],
+      ["old", "rejected"],
+    ]);
+    expect((await d.invoke(old, generation + 1, "stale")).error_code).toBe(
+      "PROPOSAL_EXPIRED",
+    );
+    expect(d.rows.size).toBe(1);
+    expect(
+      [...d.proposals.values()].map((p) => [
+        p.operationRef,
+        p.status,
+        p.proposalVersion,
+      ]),
+    ).toEqual([
+      [first.operationRef, "invalidated", 1],
+      [first.operationRef, "invalidated", 2],
+      [first.operationRef, "prepared", 3],
+    ]);
+  },
+);
+
+it.each(
+  [true, false].flatMap((recovered) =>
+    [true, false].map((edited) => [recovered, edited] as const),
+  ),
+)(
+  "VA-R06 W enters the wait after active callback revision (recovered=%s, edited=%s)",
+  async (recovered, edited) => {
+    const { f, d, wire, edit, original, handoffRef } =
+      await activeCallbackToWait(recovered, edited);
+    wire.propose("handoff", "preview", "prepare_callback", edit);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+    expect(original.status).toBe("invalidated");
+    const proposals = [...d.proposals.values()];
+    expect(proposals.at(-1)).toMatchObject({
+      proposalVersion: edited ? 3 : 2,
+      status: "prepared",
+      operationRef: original.operationRef,
+    });
+    const stale = await d.invoke(
+      {
+        name: "present_confirmation",
+        args: { proposal_ref: proposals[0]!.proposalRef },
+      },
+      recovered ? 2 : 1,
+      "old",
+    );
+    expect(stale.error_code).toBe("PROPOSAL_EXPIRED");
+    expect((await f.queue.findActiveForSession("voice"))?.handoffId).toBe(
+      handoffRef,
+    );
+  },
+);
+
+it.each([
+  "same event",
+  "playing",
+  "pending",
+  "command",
+  "accepted",
+  "conflicting intent",
+  "other task",
+  "wrong grant",
+  "lost access",
+  "duplicate",
+  "foreign slot",
+  "other order",
+])(
+  "VA-R06 W validates an active first-generation refund edit with %s",
+  async (reason) => {
+    const f = await setup();
+    const d = domain(f);
+    f.store.execute = d.throughGateway;
+    const wire = f.wires[0]!;
+    wire.ready();
+    wire.start("initial");
+    wire.propose("initial", "one", "prepare_refund", refund);
+    await tick();
+    const original = [...d.proposals.values()][0]!;
+    const row = d.rows.get(original.operationRef)!;
+    if (reason === "playing") {
+      const presented = await d.invoke(
+        {
+          name: "present_confirmation",
+          args: { proposal_ref: original.proposalRef },
+        },
+        1,
+        "present",
+      );
+      expect(presented.outcome).toBe("ok");
+      d.state.confirmation = {
+        intentId: row.intentId,
+        proposalId: original.proposalId,
+        state: "readback_playing",
+      };
+    }
+    if (reason === "pending") d.state.receipt = { state: "pending" };
+    if (reason === "command") d.state.command = { status: "pending" };
+    if (reason === "accepted")
+      d.state.confirmation = { intentId: row.intentId, state: "accepted" };
+    if (reason === "conflicting intent")
+      d.rows.set("other", { ...row, operationRef: "other", intentId: "other" });
+    if (reason === "other task") original.taskRef = "elsewhere";
+    if (reason === "wrong grant") original.identityGrantRef = "elsewhere";
+    if (reason === "lost access") d.state.refundAccess = [];
+    if (reason === "duplicate")
+      d.proposals.set("other", { ...original, proposalRef: "other" });
+    if (reason === "foreign slot")
+      d.state.confirmation = {
+        intentId: row.intentId,
+        proposalId: "other",
+        state: "awaiting_answer",
+      };
+    const count = d.proposals.size;
+    const result = await d.invoke(
+      {
+        name: "prepare_refund",
+        args: {
+          ...refund,
+          reason: reason === "same event" ? refund.reason : "another",
+          booking_ref: reason === "other order" ? "other" : "order",
+        },
+      },
+      1,
+      reason === "same event" ? "one" : "edit",
+    );
+    expect(result.outcome).toBe(
+      ["same event", "playing"].includes(reason) ? "ok" : "rejected",
+    );
+    expect(d.proposals.size).toBe(count + Number(reason === "playing"));
+    if (reason === "playing") {
+      expect([...d.confirmations.values()][0]?.state).toBe("invalidated");
+      expect(original.status).toBe("invalidated");
+    } else expect(original.status).toBe("prepared");
+    if (reason === "same event")
+      expect(result.data).toMatchObject({
+        proposal_ref: original.proposalRef,
+        expires_at: original.expiresAt,
+      });
+  },
+);
+
+it.each(
+  [false, true].flatMap((drop) =>
+    ["unchanged", "edited", "playing"].map(
+      (scenario) => [drop, scenario] as const,
+    ),
+  ),
+)(
+  "VA-R06 X edits an active callback after cancellation (drop=%s, %s)",
+  async (drop, scenario) => {
+    const { f, d, wire, edit, original, handoffRef, cancel } =
+      await activeCallbackToWait(true);
+    const edited = scenario !== "unchanged";
+    if (edited) {
+      wire.propose("handoff", "preview", "prepare_callback", edit);
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+    }
+    const prior = [...d.proposals.values()].at(-1)!;
+    const old = {
+      name: "present_confirmation",
+      args: { proposal_ref: prior.proposalRef },
+    } as const;
+    if (scenario === "playing") {
+      expect((await d.invoke(old, 2, "present")).outcome).toBe("ok");
+      d.state.confirmation = {
+        state: "readback_playing",
+        intentId: prior.intentId,
+        proposalId: prior.proposalId,
+      };
+    }
+    await cancel();
+    d.state.session.conversationMode = "active";
+    f.store.execute = d.throughGateway;
+    let w = wire;
+    if (drop) {
+      wire.close();
+      await tick(500);
+      w = f.wires[2]!;
+      w.ready();
+      await tick();
+      expect(f.route.isConnected()).toBe(true);
+      w.start("resume");
+    }
+    w.propose(drop ? "resume" : "handoff", "activeAgain", "prepare_callback", {
+      ...edit,
+      callback_window: "morning",
+    });
+    await tick();
+    expect(w.outputs().at(-1)).toEqual(["activeAgain", "ok"]);
+    expect((await d.invoke(old, drop ? 3 : 2, "old")).error_code).toBe(
+      "PROPOSAL_EXPIRED",
+    );
+    expect(d.rows.size).toBe(1);
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      taskRef: original.taskRef,
+      proposalVersion: edited ? 3 : 2,
+      status: "prepared",
+      payload: { callbackWindow: "morning", replaceHandoffRef: null },
+    });
+    expect([...d.proposals.values()].at(-1)?.payload).not.toHaveProperty(
+      "waitingHandoffRef",
+    );
+    expect((await f.queue.getHandoffItem(handoffRef))?.status).toBe(
+      "cancelled",
+    );
+    if (scenario === "playing")
+      expect([...d.confirmations.values()][0]?.state).toBe("invalidated");
+  },
+);
