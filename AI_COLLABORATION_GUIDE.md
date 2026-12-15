@@ -79,6 +79,9 @@ reviewer 唯讀核對候選。這些要求是既有流程的工作規則，不�
   修改可成組處理。每項完成窄範圍檢查後再進下一項，最後跑受影響的整體回歸。
 - 小單元是實作順序，不另開一套任務或每修一項就交審。保留全部未解 finding，
   不用新的「全部修好」摘要覆蓋它們；checkpoint commit 仍不是 review candidate。
+- 審查退回後，每輪只 push 一次：讀完全部審查意見，在本機改完所有項目並跑過相關測試，
+  再 push 並交審。逐項修復的 commit 先留在本機。提前 push 的例外見
+  [worker-anchor-commit](tools/development-orchestrator/skills/worker-anchor-commit.md) 第 6 步。
 - 安全邊界須同時保留合法正向與拒絕情境；例如同一 handoff 的所有消耗入口、
   logout／帳戶切換、跨 tenant／partner／entry／subject，及歷史資料歸屬。
 

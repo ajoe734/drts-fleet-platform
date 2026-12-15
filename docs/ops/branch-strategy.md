@@ -423,8 +423,13 @@ The task state machine has one completion path:
 
 `backlog/todo -> in_progress -> review -> integrating -> acceptance -> done`
 
-The owner may push anchor commits while working. Once implementation verification
-is complete, the owner records the pushed `CANDIDATE_SHA` and
+The owner may push anchor commits while working. After a reviewer `reopen`, the
+PR is already ready and every push starts the full CI, so the owner keeps that
+round's anchors local and pushes once, when all findings are fixed and the
+related local tests pass. The exceptions are in
+`tools/development-orchestrator/skills/worker-anchor-commit.md`, step 6.
+
+Once implementation verification is complete, the owner records the pushed `CANDIDATE_SHA` and
 `CANDIDATE_BRANCH` with `ai-status.sh handoff`. The reviewer checks that exact
 SHA and records the same value as `REVIEWED_SHA`; reviewers never modify the
 candidate branch.
