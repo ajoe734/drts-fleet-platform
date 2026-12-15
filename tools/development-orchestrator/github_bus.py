@@ -1353,6 +1353,61 @@ def _check_tie_rank(check: dict[str, Any]) -> tuple[int, str]:
     return (_check_run_job_id(check), str(check.get("detailsUrl") or ""))
 
 
+def _check_outcome_bucket(check: dict[str, Any]) -> int:
+    """Priority rank for which row represents a (workflow, job, run) group:
+    failure (2) outranks incomplete/in-flight (1), which outranks a
+    resolved success (0).
+
+    A resolved GitHub failure is itself trustworthy, completed evidence --
+    the same standard `_check_run_completed_ok` already applies to success
+    -- so it must win a group's representative slot over a success it
+    cannot be proven to supersede, and an incomplete/in-flight row (no
+    resolved outcome at all) must likewise not be silently out-ranked by a
+    success it cannot be proven to supersede either. Picking the
+    representative by job id alone let a later-created, still-unresolved
+    or still-failing job (e.g. a rerun whose real start time is unknown)
+    lose to an earlier, already-known-time success purely because an
+    intervening row with a provable later time had meanwhile displaced it
+    as "the" non-ok row to compare against that success -- resolving the
+    exact same three rows to "success" in some orderings and not others
+    (DEV-FIX-1992273A4B060926 F1 round 22).
+    """
+    if _check_run_completed_ok(check):
+        return 0
+    if str(check.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS:
+        return 2
+    return 1
+
+
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _check_selection_key(check: dict[str, Any]) -> tuple[Any, ...]:
+    """Full, data-only ranking key for picking one representative row out of
+    a group of rows that all survived `latest_check_runs`' dominance filter
+    (see there). Every field here is a property of the row's own data, not
+    of rollup or processing order, so the same set of rows always resolves
+    to the same representative regardless of the order they are read in.
+
+    After `_check_outcome_bucket`, a row with a provable `startedAt` is
+    preferred over one with none: among rows that cannot be proven to
+    supersede each other by time, a known, later timestamp is still better
+    evidence of which successful rerun actually recovered than a row this
+    function has no time for at all (DEV-FIX-1992273A4B060926 F1c round
+    22). `_check_tie_rank` and the raw conclusion/status strings settle any
+    remaining tie.
+    """
+    started = _parse_iso(check.get("startedAt"))
+    return (
+        _check_outcome_bucket(check),
+        started is not None,
+        started or _EPOCH,
+        _check_tie_rank(check),
+        str(check.get("conclusion") or ""),
+        str(check.get("status") or ""),
+    )
+
+
 def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list[dict[str, Any]]:
     """Collapse GitHub's check rollup to one entry per (workflow, job) name.
 
@@ -1375,62 +1430,56 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
     only on incidental formatting, not on which row was actually newer
     (DEV-FIX-1992273A4B060926 F1 round 21).
 
-    Breaking a tie between rows whose real time cannot be strictly ordered
-    (an exact same instant, or either side missing/unparseable) by raw
-    rollup order let the exact same two rows resolve to opposite winners
-    depending only on which happened to come first in GitHub's own JSON --
-    including silently discarding a genuine failure, or flapping the
-    selected URL between otherwise identical observations of unchanged
-    data. `_check_tie_rank` instead is a property of the data, not of
-    rollup order, so the same two rows always resolve the same way
-    regardless of input order when both tied rows agree on the outcome
-    (DEV-FIX-1992273A4B060926 F1).
+    A row is only ever dropped from a group when some *other* row in that
+    same group has a strictly later, provably-parsed `startedAt` -- i.e. it
+    is provably superseded. A row with a missing or unparseable
+    `startedAt` can never be proven earlier than anything, so it is never
+    dropped by this step, and rows tied for the latest known time are all
+    kept too. This is a whole-group, order-independent computation (every
+    row is compared against every other row in its group at once), not a
+    left-to-right fold: folding one incoming row at a time against only
+    the single survivor-so-far let an earlier non-ok row with an unknown
+    time lose a tie-break to an intervening row that merely happened to
+    have a *provable* (if earlier) time, after which that intervening
+    row's provable time let a later success legitimately outvote it --
+    silently discarding the original unknown-time row's veto on an
+    unrelated technicality of fold order, and resolving the exact same
+    three rows to "success" in some processing orders and "running"/
+    "failure" in others (DEV-FIX-1992273A4B060926 F1 round 22).
 
-    A tie-rank is still only a tiebreaker, not proof of temporal order: two
-    rows that cannot be strictly time-ordered *and* disagree on whether
-    they are resolved, successful evidence (`_check_run_completed_ok`)
-    cannot be ordered by anything this function is given -- ranking them
-    against each other is equally unprovable here. Letting rank (or
-    rollup order) pick a winner for that disagreement let the exact same
-    contradictory pair resolve to a trusted, mergeable "success" in one
-    permutation and a safe "running"/"failure" in the other. Such a tie
-    must resolve to the non-ok row regardless of which one is processed
-    first, so an unresolvable conflict never gets trusted or merged no
-    matter how the rows happen to be ordered (DEV-FIX-1992273A4B060926 F1
-    round 20, extended round 21 to cover status as well as conclusion).
+    Once a group's survivors are known, `_check_selection_key` -- itself
+    built entirely from each row's own data, never from rollup or fold
+    order -- picks exactly one of them to represent the group, favoring an
+    unresolved or failing survivor over a success it was never proven to
+    supersede (DEV-FIX-1992273A4B060926 F1 round 20, extended round 21 to
+    cover status as well as conclusion, and round 22 to make that
+    preference whole-group rather than pairwise-fold-order-dependent), and
+    otherwise favoring a provable, later `startedAt` and then stable
+    evidence so the same group always resolves to the same URL
+    (DEV-FIX-1992273A4B060926 F1c round 21, round 22).
     """
-    latest: dict[tuple[str, str, int | None], dict[str, Any]] = {}
+    groups: dict[tuple[str, str, int | None], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str, int | None]] = []
     for check in checks:
         if not isinstance(check, dict):
             continue
         key = (str(check.get("workflowName") or ""), str(check.get("name") or ""), action_run_id(check) if separate_runs else None)
-        started = _parse_iso(check.get("startedAt"))
-        existing = latest.get(key)
-        if existing is None:
-            latest[key] = check
-            continue
-        existing_started = _parse_iso(existing.get("startedAt"))
-        # A real order is only provable when *both* sides parsed to an
-        # actual, unequal instant. A missing or unparseable `startedAt` on
-        # either side cannot be proven earlier or later than anything --
-        # defaulting it to "earliest" (as the prior raw-string comparison
-        # effectively did, since "" sorts before any ISO text) would still
-        # be picking a winner by an unproven assumption of order, exactly
-        # what must not happen here; it falls through to the same
-        # outcome-aware tie-break as a genuine tie (DEV-FIX-1992273A4B060926
-        # F1 round 21).
-        if started is not None and existing_started is not None and started != existing_started:
-            if started > existing_started:
-                latest[key] = check
-            continue
-        check_ok = _check_run_completed_ok(check)
-        existing_ok = _check_run_completed_ok(existing)
-        if check_ok != existing_ok:
-            if not check_ok:
-                latest[key] = check
-        elif _check_tie_rank(check) >= _check_tie_rank(existing):
-            latest[key] = check
-    return list(latest.values())
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(check)
+
+    representatives = []
+    for key in order:
+        rows = groups[key]
+        started_at = [_parse_iso(row.get("startedAt")) for row in rows]
+        survivors = [
+            row for row, own_started in zip(rows, started_at)
+            if own_started is None
+            or not any(other is not None and other > own_started for other in started_at)
+        ]
+        representatives.append(max(survivors, key=_check_selection_key))
+    return representatives
 
 
 IN_FLIGHT_WORKFLOW_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})

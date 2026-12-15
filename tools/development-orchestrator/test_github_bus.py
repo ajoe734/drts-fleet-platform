@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import itertools
 import json
 import os
 import subprocess
@@ -6369,6 +6370,92 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
                 {}, {}, {"tasks": [task]}, "example/repo")
         self.assertFalse(changed, "still-valid recovery evidence was rewritten by an ordinary sync")
         write.assert_not_called()
+
+    def test_an_unordered_non_ok_row_is_not_displaced_by_an_intervening_time_based_tie_break(self):
+        """DEV-FIX-1992273A4B060926 F1 (round 22): three rows share a
+        workflow, name and run. One (job 10) has no `startedAt` at all and
+        is FAILURE; one (job 20) has an earlier, known `startedAt` and is
+        also FAILURE; one (job 30) has a later, known `startedAt` and is
+        SUCCESS. Job 10 and job 30 can never be proven ordered against each
+        other -- no permutation of these three rows may resolve to
+        "success".
+
+        The prior left-to-right fold instead let job 20's *provable* (if
+        earlier) time stand in for job 10's veto once job 20 had won a
+        same-outcome tie-break against job 10 by job id alone: job 20 then
+        legitimately lost to job 30 on real time, silently carrying away
+        job 10's unprovable-order veto with it. That made the exact same
+        three rows resolve to "success" for two of the six orderings and
+        "failure" for the other four, depending only on fold order."""
+        base = self.check(1, "ci-integ", workflowName="CI (integration trunk)")
+
+        def row(job_id, started, conclusion, **updates):
+            check = dict(base, conclusion=conclusion,
+                         detailsUrl=f"https://github.com/example/repo/actions/runs/1/job/{job_id}")
+            if started is None:
+                del check["startedAt"]
+            else:
+                check["startedAt"] = started
+            check.update(updates)
+            return check
+
+        unordered_failure = row(10, None, "FAILURE")
+        earlier_failure = row(20, "2026-09-10T14:01:00Z", "FAILURE")
+        later_success = row(30, base["startedAt"], "SUCCESS")
+        for order in itertools.permutations([unordered_failure, earlier_failure, later_success]):
+            with self.subTest(order=[c["detailsUrl"].rsplit("/", 1)[-1] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1)],
+                }
+                self.assertNotEqual(github_bus.candidate_ci_status(observation)[0], "success")
+
+        unordered_queued = row(10, None, None, status="QUEUED")
+        for order in itertools.permutations([unordered_queued, earlier_failure, later_success]):
+            with self.subTest(order=[c["detailsUrl"].rsplit("/", 1)[-1] for c in order], queued=True):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1)],
+                }
+                self.assertNotEqual(github_bus.candidate_ci_status(observation)[0], "success")
+
+    def test_reordering_three_tied_successful_reruns_always_selects_the_same_url(self):
+        """DEV-FIX-1992273A4B060926 F1c (round 22): three successful rows
+        share a workflow, name and run; one (job 20) has no `startedAt`,
+        one (job 30) has an earlier known `startedAt`, and one (job 10)
+        has the latest, known `startedAt`. Only job 10 is provably the
+        latest rerun -- job 20's unknown time can never be proven earlier
+        -- so job 10 must be selected regardless of input order.
+
+        The prior left-to-right fold instead re-selected a different one
+        of the three on every reordering (whichever the fold happened to
+        end on), writing a distinct `candidate_reconciled` transaction for
+        the exact same underlying CI state on every ordinary sync."""
+        base = self.check(1, "ci-integ", workflowName="CI (integration trunk)")
+
+        def row(job_id, started):
+            check = dict(base, conclusion="SUCCESS",
+                         detailsUrl=f"https://github.com/example/repo/actions/runs/1/job/{job_id}")
+            if started is None:
+                del check["startedAt"]
+            else:
+                check["startedAt"] = started
+            return check
+
+        unordered = row(20, None)
+        earlier = row(30, "2026-09-10T14:01:00Z")
+        latest = row(10, "2026-09-10T14:01:01Z")
+        for order in itertools.permutations([unordered, earlier, latest]):
+            with self.subTest(order=[c["detailsUrl"].rsplit("/", 1)[-1] for c in order]):
+                observation = {
+                    "state": "OPEN", "number": 1916, "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                    "statusCheckRollup": list(order),
+                    "workflowRuns": [self.run_record(1)],
+                }
+                self.assertEqual(
+                    github_bus.candidate_ci_status(observation), ("success", latest["detailsUrl"]))
 
 if __name__ == "__main__":
     unittest.main()
