@@ -6342,9 +6342,10 @@ it.each([
   async (scenario) => {
     const f = await setup();
     const d = domain(f);
+    const pickup = Date.now() + 24 * 60 * 60_000;
     const scheduled = {
       mode: "scheduled",
-      pickup_at: "2030-12-20T08:30:00+08:00",
+      pickup_at: new Date(pickup).toISOString(),
       time_zone: "Asia/Taipei",
     } as const;
     const timed = ["same instant", "later"].includes(scenario);
@@ -6432,8 +6433,8 @@ it.each([
                 ...scheduled,
                 pickup_at:
                   scenario === "later"
-                    ? "2030-12-20T01:30:00Z"
-                    : "2030-12-20T00:30:00Z",
+                    ? new Date(pickup + 3600_000).toISOString()
+                    : scheduled.pickup_at.replace("Z", "+00:00"),
               },
             }
           : {}),
