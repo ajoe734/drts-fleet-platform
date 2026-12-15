@@ -2,16 +2,17 @@ import {
   check,
   commitSha,
   EvidenceError,
-  STATUSES,
+  LIVE,
   timestamp,
 } from "../../e2e/voice-audio/evidence/format.mjs";
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
-// (STATUSES) plus, for `fail`, the canonical `failure.firstFailedStage` (one
-// of the existing 17 stages). This is the explicit underlying-status ->
-// formal-report-status mapping required by the REPORT milestone; it adds no
-// new failure taxonomy beyond what format.mjs already defines.
+// (pass/fail/blocked/not_run) plus, for `fail`, the canonical
+// `failure.firstFailedStage` (one of the existing 17 stages). This is the
+// explicit underlying-status -> formal-report-status mapping required by the
+// REPORT milestone; it adds no new failure taxonomy beyond what format.mjs
+// already defines.
 export const HARNESS_OUTCOMES = Object.freeze([
   "success",
   "no_answer",
@@ -22,7 +23,42 @@ export const HARNESS_OUTCOMES = Object.freeze([
   "not_executed",
 ]);
 
+// Canonical formal report vocabulary (UAT §7 / execution plan §6). This is
+// distinct from the underlying bundle's `pass`/`fail`/`blocked`/`not_run`
+// status: the mapping between the two is recorded explicitly on every
+// attempt entry (`underlyingStatus` -> `formalStatus`) instead of reusing one
+// vocabulary for both. `not_applicable` is reserved for cases whose
+// `required_evidence_levels` never include the D2 live-composition
+// obligation this report covers; `per_scope` is reserved for the case-level
+// rollup when more than one candidate/profile/scope has attempts, so that a
+// case is never silently reported as a single pass or fail across versions.
+export const FORMAL_STATUSES = Object.freeze([
+  "passed",
+  "failed",
+  "blocked",
+  "not_run",
+  "not_applicable",
+]);
+const CASE_FORMAL_BUCKETS = Object.freeze([...FORMAL_STATUSES, "per_scope"]);
+
+const FORMAL_STATUS_BY_UNDERLYING = Object.freeze({
+  pass: "passed",
+  fail: "failed",
+  blocked: "blocked",
+  not_run: "not_run",
+});
+
+// This is the identifier the 86-case manifest and `tests/e2e/voice-audio/
+// case-map/case-map.mjs` use for the canonical D2 live-composition
+// obligation (see docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212
+// .md §3). Only cases carrying this obligation are in scope for this D2
+// audio-simulation report at all; the other cases are D1/D3/D4-only and are
+// reported `not_applicable` here regardless of any attempt submitted against
+// them.
+const D2_FORMAL_LEVEL = "D2_formal_composition_live_provider";
+
 const TASK_ID_PATTERN = /^[A-Z][A-Z0-9]*(-[A-Z0-9]+)+$/u;
+const OWNER_PATTERN = /^VCS-[A-Z]+-001$/u;
 
 function plainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -62,12 +98,22 @@ function correlationGaps(record) {
   return missing;
 }
 
-function remediationGaps(remediation) {
+// Remediation claims are only accepted when they are actually scoped to the
+// failing case (not an arbitrary non-empty array), reference a known case in
+// this milestone's denominator, and name an owner in the same canonical
+// `VCS-<TEAM>-001` identity space as the case's own accountable owner. This
+// still does not make the claim verified fix evidence; `withRetestVerification`
+// below is what actually clears a fail/blocked attempt's gaps, once a later
+// attempt for the same case actually passes.
+function remediationGaps(remediation, caseId, state) {
   if (!plainObject(remediation)) {
     return ["missing_owner", "missing_fix_task", "missing_retest_scope"];
   }
   const gaps = [];
-  if (typeof remediation.owner !== "string" || remediation.owner === "") {
+  if (
+    typeof remediation.owner !== "string" ||
+    !OWNER_PATTERN.test(remediation.owner)
+  ) {
     gaps.push("missing_owner");
   }
   if (
@@ -76,9 +122,14 @@ function remediationGaps(remediation) {
   ) {
     gaps.push("missing_fix_task");
   }
+  const { retestScope } = remediation;
   if (
-    !Array.isArray(remediation.retestScope) ||
-    remediation.retestScope.length === 0
+    !Array.isArray(retestScope) ||
+    retestScope.length === 0 ||
+    !retestScope.every(
+      (id) => typeof id === "string" && state.caseEntries.has(id),
+    ) ||
+    !retestScope.includes(caseId)
   ) {
     gaps.push("missing_retest_scope");
   }
@@ -87,15 +138,28 @@ function remediationGaps(remediation) {
 
 function pendingApprovals(caseEntry) {
   return {
+    d1: [...(caseEntry.unverified_approvals?.d1 ?? [])],
+    d2: [...(caseEntry.unverified_approvals?.d2 ?? [])],
     d3: [...(caseEntry.unverified_approvals?.d3 ?? [])],
     d4: [...(caseEntry.unverified_approvals?.d4 ?? [])],
   };
 }
 
+function scopeIdentity(candidateSha, profile, scopeSha256) {
+  return `${candidateSha}\u0000${profile}\u0000${scopeSha256}`;
+}
+
 function recordAttempt(attempt, path, state) {
   check(plainObject(attempt), path, "invalid_attempt_shape");
-  const { candidateSha, profile, attemptedAt, bundle, pins, remediation } =
-    attempt;
+  const {
+    candidateSha,
+    profile,
+    attemptedAt,
+    bundle,
+    pins,
+    remediation,
+    artifactsVerified,
+  } = attempt;
   commitSha(candidateSha, `${path}.candidateSha`);
   check(
     typeof profile === "string" && profile.length > 0,
@@ -108,12 +172,20 @@ function recordAttempt(attempt, path, state) {
     `${path}.remediation`,
     "invalid_remediation",
   );
+  check(
+    artifactsVerified === undefined || typeof artifactsVerified === "boolean",
+    `${path}.artifactsVerified`,
+    "invalid_artifacts_verified",
+  );
   check(plainObject(bundle), `${path}.bundle`, "invalid_bundle");
   check(plainObject(pins), `${path}.pins`, "invalid_pins");
 
   // Directly use the existing validateBundle contract; it is the single
   // source of truth for schema, correlation and outcome checks against the
-  // pinned scope/plan.
+  // pinned scope/plan. It only checks structure/consistency, never artifact
+  // bytes; `artifactsVerified` above is how a caller that separately ran
+  // `evidence/store.mjs`'s `verifyBundleArtifacts` can say so, and its
+  // absence is treated as unverified rather than as a pass.
   const summary = validateBundle(bundle, pins);
 
   check(
@@ -139,7 +211,8 @@ function recordAttempt(attempt, path, state) {
     const caseEntry = state.caseEntries.get(caseId);
     check(Boolean(caseEntry), casePath, "case_outside_milestone_denominator");
 
-    const attemptKey = `${candidateSha}\u0000${profile}\u0000${pins.scopeSha256}\u0000${caseId}`;
+    const scopeSha256 = pins.scopeSha256;
+    const attemptKey = `${candidateSha}\u0000${profile}\u0000${scopeSha256}\u0000${caseId}`;
     const previousAt = state.latestAttemptAt.get(attemptKey);
     check(
       previousAt === undefined || attemptedAt > previousAt,
@@ -154,7 +227,7 @@ function recordAttempt(attempt, path, state) {
       if (correlationGaps(record).length > 0) {
         gaps.push("missing_deidentified_correlation");
       }
-      gaps.push(...remediationGaps(remediation?.[caseId]));
+      gaps.push(...remediationGaps(remediation?.[caseId], caseId, state));
     }
 
     pendingEntries.push({
@@ -163,15 +236,17 @@ function recordAttempt(attempt, path, state) {
       entry: {
         candidateSha,
         profile,
-        scopeSha256: pins.scopeSha256,
+        scopeSha256,
         attemptedAt,
-        formalStatus: record.status,
+        underlyingStatus: record.status,
+        formalStatus: FORMAL_STATUS_BY_UNDERLYING[record.status],
         harnessOutcome,
         firstFailedStage: record.failure?.firstFailedStage ?? null,
         lastSuccessfulStage: record.failure?.lastSuccessfulStage ?? null,
         blockerReason: record.blocker?.reason ?? null,
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
+        artifactsVerified: artifactsVerified === true,
         gaps: [...new Set(gaps)],
         bundleSummary: {
           evidenceClass: summary.evidenceClass,
@@ -193,13 +268,115 @@ function recordAttempt(attempt, path, state) {
   }
 }
 
+// A fail/blocked attempt's remediation metadata (owner/fix-task/retest-scope)
+// is only a claim. It is never treated as verified fix evidence; the gap is
+// only cleared once some later attempt for the same case (any candidate SHA
+// or profile, since a fix normally lands as a new candidate and is retested)
+// actually reports a `passed` formal status. This keeps "no evidence yet" and
+// "retested and actually passed" distinguishable instead of collapsing both
+// into an empty gap list as soon as a remediation record is attached.
+function withRetestVerification(history) {
+  return history.map((entry, index) => {
+    if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
+      return entry;
+    }
+    const laterPass = history
+      .slice(index + 1)
+      .some((later) => later.formalStatus === "passed");
+    if (laterPass) return entry;
+    return {
+      ...entry,
+      gaps: [...new Set([...entry.gaps, "pending_remediation_verification"])],
+    };
+  });
+}
+
+// Groups one case's full chronological attempt history by the exact
+// candidate SHA + profile + pinned scope it ran under. A later or earlier
+// scope's result never overwrites or lends its status to another scope; each
+// scope reports its own 86-case-denominator-relative status and acceptance
+// gaps from only its own attempts.
+function byScope(caseEntry, history, requiresD2Report) {
+  const groups = new Map();
+  const order = [];
+  for (const entry of history) {
+    const key = scopeIdentity(
+      entry.candidateSha,
+      entry.profile,
+      entry.scopeSha256,
+    );
+    if (!groups.has(key)) {
+      groups.set(key, {
+        candidateSha: entry.candidateSha,
+        profile: entry.profile,
+        scopeSha256: entry.scopeSha256,
+        attempts: [],
+      });
+      order.push(key);
+    }
+    groups.get(key).attempts.push(entry);
+  }
+
+  const approvals = pendingApprovals(caseEntry);
+  const pendingApprovalLevels = ["d1", "d2", "d3", "d4"].filter(
+    (level) => approvals[level].length > 0,
+  );
+
+  return order.map((key) => {
+    const group = groups.get(key);
+    const last = group.attempts.at(-1);
+    const needsRetest = last.formalStatus !== "passed";
+    const gaps = needsRetest ? [...new Set(last.gaps)] : [];
+    const isFullyAcceptedPass =
+      requiresD2Report &&
+      last.formalStatus === "passed" &&
+      last.evidenceLabel === LIVE &&
+      last.artifactsVerified === true &&
+      pendingApprovalLevels.length === 0;
+    if (requiresD2Report && last.formalStatus === "passed") {
+      if (last.evidenceLabel !== LIVE) {
+        gaps.push("media_only_pass_is_not_live_acceptance");
+      }
+      if (last.artifactsVerified !== true) {
+        gaps.push("missing_verified_artifacts");
+      }
+      for (const level of pendingApprovalLevels) {
+        gaps.push(`pending_${level}_approval`);
+      }
+    }
+    return {
+      candidateSha: group.candidateSha,
+      profile: group.profile,
+      scopeSha256: group.scopeSha256,
+      attempts: group.attempts,
+      latestFormalStatus: last.formalStatus,
+      latestHarnessOutcome: last.harnessOutcome,
+      needsRetest,
+      fullyAccepted: isFullyAcceptedPass,
+      gaps: [...new Set(gaps)],
+    };
+  });
+}
+
+function caseFormalStatus(requiresD2Report, scopes) {
+  if (!requiresD2Report) return "not_applicable";
+  if (scopes.length === 0) return "not_run";
+  if (scopes.length === 1) return scopes[0].latestFormalStatus;
+  // More than one candidate/profile/scope has attempted this case. Reporting
+  // any single one of them as "the" case status would let a later SHA's
+  // fail erase an earlier SHA's pass, or let one SHA borrow another SHA's
+  // pass. Surface the ambiguity instead; callers must read `byScope`.
+  return "per_scope";
+}
+
 /**
  * Pure reconciliation of per-attempt voice milestone results against the
  * existing `loadCaseMap()` denominator and the `validateBundle` evidence
  * contract. Every one of the case map's cases is always present in the
  * result, including cases with zero attempts. Every attempt for a case is
- * retained in arrival order; a later attempt never replaces or removes an
- * earlier one, and the function performs no I/O, scheduling, self
+ * retained in arrival order, grouped (never merged) by the exact candidate
+ * SHA/profile/scope it ran under; a later attempt never replaces or removes
+ * an earlier one, and the function performs no I/O, scheduling, self
  * assignment or self approval.
  */
 export function reconcileMilestoneEvidence(caseMap, attempts) {
@@ -245,36 +422,33 @@ export function reconcileMilestoneEvidence(caseMap, attempts) {
   });
 
   const cases = [...state.caseEntries.entries()].map(([caseId, caseEntry]) => {
-    const history = [...state.caseHistories.get(caseId)].sort((a, b) =>
-      a.attemptedAt < b.attemptedAt
-        ? -1
-        : a.attemptedAt > b.attemptedAt
-          ? 1
-          : 0,
+    const history = withRetestVerification(
+      [...state.caseHistories.get(caseId)].sort((a, b) =>
+        a.attemptedAt < b.attemptedAt
+          ? -1
+          : a.attemptedAt > b.attemptedAt
+            ? 1
+            : 0,
+      ),
     );
-    const everPassed = history.some((entry) => entry.formalStatus === "pass");
-    const last = history.at(-1) ?? null;
-    const approvals = pendingApprovals(caseEntry);
-    const needsRetest = (last?.formalStatus ?? "not_run") !== "pass";
+    const requiresD2Report =
+      caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
+    const scopes = byScope(caseEntry, history, requiresD2Report);
     return {
       caseId,
       group: caseEntry.group,
       owner: caseEntry.full_acceptance_owner,
       requiredEvidenceLevels: [...caseEntry.required_evidence_levels],
+      requiresD2Report,
       attempts: history,
-      everPassed,
-      latestFormalStatus: last?.formalStatus ?? "not_run",
-      latestHarnessOutcome: last?.harnessOutcome ?? "not_executed",
-      needsRetest,
-      pendingApprovals: approvals,
-      fullyAccepted:
-        everPassed && approvals.d3.length === 0 && approvals.d4.length === 0,
-      gaps: needsRetest ? [...(last?.gaps ?? [])] : [],
+      byScope: scopes,
+      formalStatus: caseFormalStatus(requiresD2Report, scopes),
+      pendingApprovals: pendingApprovals(caseEntry),
     };
   });
 
-  const counts = Object.fromEntries(STATUSES.map((status) => [status, 0]));
-  for (const entry of cases) counts[entry.latestFormalStatus] += 1;
+  const counts = Object.fromEntries(CASE_FORMAL_BUCKETS.map((s) => [s, 0]));
+  for (const entry of cases) counts[entry.formalStatus] += 1;
 
   return {
     denominator: cases.length,

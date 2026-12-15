@@ -12,8 +12,10 @@ import {
   providerInputDeliveryProjection,
   VERSION,
 } from "../../e2e/voice-audio/evidence/format.mjs";
+import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import {
   deriveHarnessOutcome,
+  FORMAL_STATUSES,
   HARNESS_OUTCOMES,
   reconcileMilestoneEvidence,
 } from "./reconcile.mjs";
@@ -498,7 +500,7 @@ test("deriveHarnessOutcome maps canonical status/stage onto the harness vocabula
   }
 });
 
-test("retains a first timeout and a later success for the same case without erasing or overwriting history", () => {
+test("retains a first timeout and a later success for the same candidate/profile/scope without erasing or overwriting history", () => {
   const first = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -525,28 +527,101 @@ test("retains a first timeout and a later success for the same case without eras
 
   const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
   assert.equal(reconciled.attempts.length, 2, "both attempts must be retained");
-  assert.equal(reconciled.attempts[0].formalStatus, "fail");
+  assert.equal(reconciled.attempts[0].underlyingStatus, "fail");
+  assert.equal(reconciled.attempts[0].formalStatus, "failed");
   assert.equal(reconciled.attempts[0].harnessOutcome, "timeout");
-  assert.equal(reconciled.attempts[1].formalStatus, "pass");
+  assert.equal(reconciled.attempts[1].underlyingStatus, "pass");
+  assert.equal(reconciled.attempts[1].formalStatus, "passed");
   assert.equal(reconciled.attempts[1].harnessOutcome, "success");
   // The second pass must not overwrite or delete the first failure's record.
-  assert.equal(reconciled.attempts[0].formalStatus, "fail");
+  assert.equal(reconciled.attempts[0].formalStatus, "failed");
+  // A single candidate/profile/scope ran both attempts, so the case-level
+  // formal status unambiguously mirrors that one scope's latest result.
+  assert.equal(reconciled.byScope.length, 1);
+  assert.equal(reconciled.formalStatus, "passed");
 
-  assert.equal(reconciled.everPassed, true);
-  assert.equal(reconciled.latestFormalStatus, "pass");
-  assert.equal(reconciled.needsRetest, false);
-  // D3 telephony is still outstanding even though D2 passed: a D2 pass must
-  // not be reported as the case's full acceptance.
-  assert.equal(reconciled.fullyAccepted, false);
+  const scope = reconciled.byScope[0];
+  assert.equal(scope.latestFormalStatus, "passed");
+  assert.equal(scope.needsRetest, false);
+  // D3 telephony is still outstanding, and the pass itself was on the
+  // deterministic media-only path (never a real live provider call): neither
+  // on its own may be reported as the case's full acceptance.
+  assert.equal(scope.fullyAccepted, false);
+  assert.ok(scope.gaps.includes("media_only_pass_is_not_live_acceptance"));
+  assert.ok(scope.gaps.includes("pending_d2_approval"));
+  assert.ok(scope.gaps.includes("pending_d3_approval"));
   assert.deepEqual(reconciled.pendingApprovals.d3, [
     "carrier_pstn",
     "independent_evaluators",
   ]);
 
-  // The denominator-wide count reflects the latest status only; it must not
-  // double count the same case as both a fail and a pass.
-  assert.equal(result.counts.pass, 1);
-  assert.equal(result.counts.fail, 0);
+  // The denominator-wide count reflects this one scope's latest status; it
+  // must not double count the same case as both a failed and a passed.
+  assert.equal(result.counts.passed, 1);
+  assert.equal(result.counts.failed, 0);
+});
+
+test("keeps each candidate SHA's own passed/failed status separate instead of letting a later or earlier SHA's result bleed across versions", () => {
+  const passedOnA = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-sha-a-pass",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: passRecord({ runKey: "va-l03-sha-a-pass" }),
+  });
+  const failedOnB = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-sha-b-fail",
+    attemptedAt: "2026-12-14T01:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-sha-b-fail",
+      stage: "TOOL_EXECUTION",
+    }),
+  });
+
+  // SHA A passed, then the later SHA B failed. B's fail must not overwrite
+  // or hide A's own passed scope.
+  const forward = reconcileMilestoneEvidence(CASE_MAP, [passedOnA, failedOnB]);
+  const forwardCase = forward.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(forwardCase.byScope.length, 2);
+  assert.equal(
+    forwardCase.formalStatus,
+    "per_scope",
+    "a case attempted under two distinct candidate SHAs must not collapse to one status",
+  );
+  const forwardByCandidate = Object.fromEntries(
+    forwardCase.byScope.map((scope) => [scope.candidateSha, scope]),
+  );
+  assert.equal(forwardByCandidate[CANDIDATE_A].latestFormalStatus, "passed");
+  assert.equal(forwardByCandidate[CANDIDATE_B].latestFormalStatus, "failed");
+
+  // Same two attempts, reversed arrival order: SHA B's earlier fail must not
+  // let the later SHA A lend it a passed status, and SHA A's pass must not
+  // be reported as if it resolved SHA B's own fail.
+  const reversed = reconcileMilestoneEvidence(CASE_MAP, [failedOnB, passedOnA]);
+  const reversedCase = reversed.cases.find(
+    (entry) => entry.caseId === "VA-L03",
+  );
+  const reversedByCandidate = Object.fromEntries(
+    reversedCase.byScope.map((scope) => [scope.candidateSha, scope]),
+  );
+  assert.equal(reversedByCandidate[CANDIDATE_A].latestFormalStatus, "passed");
+  assert.equal(reversedByCandidate[CANDIDATE_B].latestFormalStatus, "failed");
+  assert.equal(reversedCase.formalStatus, "per_scope");
+
+  // The denominator-wide counts must not silently resolve the ambiguity
+  // either, in any arrival order.
+  assert.equal(forward.counts.per_scope, 1);
+  assert.equal(forward.counts.passed, 0);
+  assert.equal(forward.counts.failed, 0);
+  assert.equal(reversed.counts.per_scope, 1);
+  assert.equal(reversed.counts.passed, 0);
+  assert.equal(reversed.counts.failed, 0);
 });
 
 test("preserves the full denominator for cases that have never been attempted", () => {
@@ -563,13 +638,12 @@ test("preserves the full denominator for cases that have never been attempted", 
   assert.equal(result.denominator, 3);
   const untouched = result.cases.find((entry) => entry.caseId === "VA-B04");
   assert.deepEqual(untouched.attempts, []);
-  assert.equal(untouched.latestFormalStatus, "not_run");
-  assert.equal(untouched.latestHarnessOutcome, "not_executed");
-  assert.equal(untouched.needsRetest, true);
+  assert.deepEqual(untouched.byScope, []);
+  assert.equal(untouched.formalStatus, "not_run");
   assert.equal(result.counts.not_run, 2);
 });
 
-test("flags missing owner, fix task, retest scope and correlation for an unremediated failure", () => {
+test("flags missing owner, fix task, retest scope, correlation and pending remediation verification for an unremediated failure", () => {
   const first = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -589,16 +663,18 @@ test("flags missing owner, fix task, retest scope and correlation for an unremed
       "missing_fix_task",
       "missing_owner",
       "missing_retest_scope",
+      "pending_remediation_verification",
     ].sort(),
   );
+  assert.equal(reconciled.byScope.length, 1);
   assert.deepEqual(
-    [...reconciled.gaps].sort(),
+    [...reconciled.byScope[0].gaps].sort(),
     reconciled.attempts[0].gaps.slice().sort(),
   );
 });
 
-test("clears correlation and remediation gaps when both are actually supplied", () => {
-  const first = attempt({
+test("a remediation claim alone never clears a failure's gaps; only a later actually-passing attempt for the same case does", () => {
+  const failing = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
     evidenceClass: DETERMINISTIC,
@@ -618,9 +694,85 @@ test("clears correlation and remediation gaps when both are actually supplied", 
       },
     },
   });
-  const result = reconcileMilestoneEvidence(CASE_MAP, [first]);
-  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
-  assert.deepEqual(reconciled.attempts[0].gaps, []);
+
+  // The claim is complete-shaped (real owner identity, a real task id, a
+  // retest scope that actually names this case), but it is still only a
+  // claim: no retest has actually happened yet, so the fail's gaps must say
+  // so instead of reporting a clean [] just because the metadata is present.
+  const withoutRetest = reconcileMilestoneEvidence(CASE_MAP, [failing]);
+  const pending = withoutRetest.cases.find(
+    (entry) => entry.caseId === "VA-L03",
+  );
+  assert.deepEqual(pending.attempts[0].gaps, [
+    "pending_remediation_verification",
+  ]);
+
+  const retestedAndPassed = attempt({
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-remediated-retest",
+    attemptedAt: "2026-12-14T02:00:00.000Z",
+    record: passRecord({ runKey: "va-l03-remediated-retest" }),
+  });
+  const withRetest = reconcileMilestoneEvidence(CASE_MAP, [
+    failing,
+    retestedAndPassed,
+  ]);
+  const resolved = withRetest.cases.find((entry) => entry.caseId === "VA-L03");
+  // Once the fix task's own candidate SHA actually retested and passed, the
+  // original failure's gap clears; the failure itself is still retained.
+  assert.deepEqual(resolved.attempts[0].gaps, []);
+  assert.equal(resolved.attempts[0].formalStatus, "failed");
+  assert.equal(resolved.attempts.length, 2);
+});
+
+test("rejects a remediation claim that names an owner outside the canonical VCS-<TEAM>-001 identity or a retest scope that omits the failing case", () => {
+  const wrongOwner = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-wrong-owner",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-l03-wrong-owner",
+      stage: "TOOL_EXECUTION",
+    }),
+    remediation: {
+      "VA-L03": {
+        owner: "not-a-vcs-owner",
+        fixTaskId: "VOICE-E2E-FAULT-001",
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  const wrongScope = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-B04",
+    runKey: "va-b04-wrong-scope",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey: "va-b04-wrong-scope",
+      stage: "TOOL_EXECUTION",
+    }),
+    remediation: {
+      "VA-B04": {
+        owner: "VCS-JOURNEYQA-001",
+        fixTaskId: "VOICE-E2E-FAULT-002",
+        // Retest scope names a different case than the one that failed.
+        retestScope: ["VA-L03"],
+      },
+    },
+  });
+  const result = reconcileMilestoneEvidence(CASE_MAP, [wrongOwner, wrongScope]);
+  const l03 = result.cases.find((entry) => entry.caseId === "VA-L03");
+  const b04 = result.cases.find((entry) => entry.caseId === "VA-B04");
+  assert.ok(l03.attempts[0].gaps.includes("missing_owner"));
+  assert.ok(b04.attempts[0].gaps.includes("missing_retest_scope"));
 });
 
 test("blocked results without remediation still report missing accountability", () => {
@@ -636,13 +788,19 @@ test("blocked results without remediation still report missing accountability", 
   const result = reconcileMilestoneEvidence(CASE_MAP, [blocked]);
   const reconciled = result.cases.find((entry) => entry.caseId === "VA-S03");
   assert.equal(reconciled.attempts.length, 1);
+  assert.equal(reconciled.attempts[0].underlyingStatus, "blocked");
   assert.equal(reconciled.attempts[0].formalStatus, "blocked");
   assert.equal(reconciled.attempts[0].harnessOutcome, "blocked");
   assert.equal(reconciled.attempts[0].blockerReason, "missing_runner");
   assert.ok(reconciled.attempts[0].gaps.includes("missing_owner"));
   assert.ok(reconciled.attempts[0].gaps.includes("missing_fix_task"));
   assert.ok(reconciled.attempts[0].gaps.includes("missing_retest_scope"));
-  assert.equal(reconciled.needsRetest, true);
+  assert.ok(
+    reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
+  );
+  assert.equal(reconciled.byScope.length, 1);
+  assert.equal(reconciled.byScope[0].needsRetest, true);
+  assert.equal(reconciled.formalStatus, "blocked");
 });
 
 test("lists different candidates and profiles separately instead of merging them", () => {
@@ -679,6 +837,8 @@ test("lists different candidates and profiles separately instead of merging them
     byCandidate[CANDIDATE_A].scopeSha256,
     byCandidate[CANDIDATE_B].scopeSha256,
   );
+  assert.equal(reconciled.byScope.length, 2);
+  assert.equal(reconciled.formalStatus, "per_scope");
 });
 
 test("rejects a case id outside the declared milestone denominator instead of silently absorbing it", () => {
@@ -812,4 +972,117 @@ test("rejects malformed top-level inputs instead of running with a wrong contrac
       ),
     { code: "duplicate_case_id" },
   );
+});
+
+test("reconciles against the real 86-case milestone denominator from loadCaseMap(), preserving the documented 77 D2 / 9 non-D2 split", () => {
+  const caseMap = loadCaseMap();
+  const result = reconcileMilestoneEvidence(caseMap, []);
+
+  // The denominator is the real 86-case manifest, not a synthetic subset; an
+  // implementation that only ever exercised a hand-built 3-case fixture
+  // could silently narrow this without any test here catching it.
+  assert.equal(result.denominator, 86);
+  assert.equal(caseMap.cases.length, 86);
+
+  const d2Required = result.cases.filter((entry) => entry.requiresD2Report);
+  const notApplicable = result.cases.filter(
+    (entry) => entry.formalStatus === "not_applicable",
+  );
+  // docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md §4:
+  // 77 + 6 + 1 + 2 = 86. The 9 non-D2 cases are out of scope for this D2
+  // audio-simulation report and must read `not_applicable`, never `not_run`
+  // (which would wrongly imply this harness still owes them an attempt).
+  assert.equal(d2Required.length, 77);
+  assert.equal(notApplicable.length, 9);
+  for (const entry of notApplicable) {
+    assert.equal(entry.requiresD2Report, false);
+    assert.equal(entry.byScope.length, 0);
+    assert.deepEqual(entry.attempts, []);
+  }
+  const d1OnlyIds = notApplicable
+    .filter((entry) =>
+      entry.requiredEvidenceLevels.every(
+        (level) => level === "D1_contract_unit" || level === "D1_real_db",
+      ),
+    )
+    .map((entry) => entry.caseId)
+    .sort();
+  assert.deepEqual(d1OnlyIds, [
+    "VA-A03",
+    "VA-A06",
+    "VA-R02",
+    "VA-R04",
+    "VA-R07",
+    "VA-R08",
+  ]);
+  const d3OnlyIds = notApplicable
+    .filter((entry) =>
+      entry.requiredEvidenceLevels.includes("D3_live_telephony_pstn"),
+    )
+    .map((entry) => entry.caseId);
+  assert.deepEqual(d3OnlyIds, ["VA-M05"]);
+  const d4OnlyIds = notApplicable
+    .filter((entry) =>
+      entry.requiredEvidenceLevels.includes("D4_pilot_cutover"),
+    )
+    .map((entry) => entry.caseId)
+    .sort();
+  assert.deepEqual(d4OnlyIds, ["VA-A07", "VA-A08"]);
+
+  // With zero attempts submitted, every in-scope D2 case is `not_run` (owed
+  // an attempt) and every out-of-scope case is `not_applicable`; neither
+  // bucket is silently collapsed into the other or into a false pass.
+  assert.equal(result.counts.not_run, 77);
+  assert.equal(result.counts.not_applicable, 9);
+  assert.equal(result.counts.passed, 0);
+  assert.equal(result.counts.failed, 0);
+  assert.equal(result.counts.blocked, 0);
+  assert.equal(result.counts.per_scope, 0);
+  assert.deepEqual(
+    [...FORMAL_STATUSES].sort(),
+    ["blocked", "failed", "not_applicable", "not_run", "passed"].sort(),
+  );
+});
+
+test("a media-only deterministic pass is never reported as full D2 acceptance, even once every unverified approval is already cleared", () => {
+  const clearedApprovalsCaseMap = {
+    cases: [
+      {
+        case_id: "VA-L03",
+        group: "VA-L",
+        full_acceptance_owner: "VCS-JOURNEYQA-001",
+        required_evidence_levels: [
+          "D1_contract_unit",
+          "D2_formal_composition_live_provider",
+        ],
+        unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
+      },
+    ],
+  };
+  const mediaPass = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "va-l03-cleared-approvals-media-pass",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: passRecord({ runKey: "va-l03-cleared-approvals-media-pass" }),
+  });
+  // Claiming artifact verification must not matter either: it is the
+  // deterministic/media-only evidence class itself that can never stand in
+  // for a real live-provider D2 call, regardless of what else is claimed.
+  mediaPass.artifactsVerified = true;
+
+  const result = reconcileMilestoneEvidence(clearedApprovalsCaseMap, [
+    mediaPass,
+  ]);
+  const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  const scope = reconciled.byScope[0];
+  assert.equal(scope.latestFormalStatus, "passed");
+  assert.equal(
+    scope.fullyAccepted,
+    false,
+    "a media-only pass must never be laundered into full D2 acceptance",
+  );
+  assert.deepEqual(scope.gaps, ["media_only_pass_is_not_live_acceptance"]);
 });
