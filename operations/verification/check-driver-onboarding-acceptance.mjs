@@ -257,6 +257,206 @@ function scanRawText(text) {
   return [...found];
 }
 
+// A same-named key appearing twice inside one JSON object is only visible in
+// the *raw* text: JSON.parse keeps only the last occurrence's value for that
+// key and silently drops the rest before scanParsedTree/exactFields/
+// evaluateBundle ever see the bundle, so a duplicate key can hide a raw
+// sensitive value, a skipped/failed provider status, or a replaced session
+// flag behind whichever occurrence happens to parse last (DRV-ONB-012-DEV
+// 2026-12-15 P1 finding). This has to be a real JSON tokenizer, not a regex
+// or whole-file string comparison: object key/value boundaries can only be
+// found correctly by respecting JSON string-escaping rules (a `"`, `{`, `}`,
+// `,` or `:` inside a string literal must not be mistaken for structure),
+// and a duplicate must only be flagged *within the same object* - two
+// different objects (sibling array elements, nested sub-objects, or
+// unrelated SHA/run-URL fields) legitimately reuse the same key name all the
+// time. Key names are decoded (including Unicode escapes) before comparing,
+// so e.g. a literal case_id key and one written with its first letter as a
+// Unicode escape sequence instead - a different raw byte sequence naming the
+// exact same decoded key - are correctly treated as the same duplicate.
+// Returns the first duplicate decoded key name found (always a known schema
+// field name, never raw bundle content - safe to surface in a failure code),
+// or null if there is no same-object duplicate key, including when the text
+// cannot be tokenized as JSON at all - JSON.parse is the authority on
+// well-formedness and independently rejects that case right afterward.
+function findDuplicateObjectKey(text) {
+  const n = text.length;
+  let i = 0;
+  let duplicateKey = null;
+
+  function fail() {
+    throw new Error("DUPLICATE_KEY_SCAN_ABORT");
+  }
+
+  function skipWs() {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i++;
+      else break;
+    }
+  }
+
+  function parseString() {
+    i++; // opening quote
+    let out = "";
+    while (true) {
+      if (i >= n) fail();
+      const c = text[i];
+      if (c === '"') {
+        i++;
+        return out;
+      }
+      if (c === "\\") {
+        i++;
+        if (i >= n) fail();
+        const e = text[i];
+        if (e === '"' || e === "\\" || e === "/") {
+          out += e;
+          i++;
+        } else if (e === "b") {
+          out += "\b";
+          i++;
+        } else if (e === "f") {
+          out += "\f";
+          i++;
+        } else if (e === "n") {
+          out += "\n";
+          i++;
+        } else if (e === "r") {
+          out += "\r";
+          i++;
+        } else if (e === "t") {
+          out += "\t";
+          i++;
+        } else if (e === "u") {
+          const hex = text.slice(i + 1, i + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail();
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 5;
+        } else {
+          fail();
+        }
+        continue;
+      }
+      if (c.charCodeAt(0) < 0x20) fail();
+      out += c;
+      i++;
+    }
+  }
+
+  function parseNumber() {
+    if (text[i] === "-") i++;
+    if (text[i] === "0") {
+      i++;
+    } else if (text[i] >= "1" && text[i] <= "9") {
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    } else {
+      fail();
+    }
+    if (text[i] === ".") {
+      i++;
+      if (!(text[i] >= "0" && text[i] <= "9")) fail();
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      i++;
+      if (text[i] === "+" || text[i] === "-") i++;
+      if (!(text[i] >= "0" && text[i] <= "9")) fail();
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    }
+  }
+
+  function parseObject() {
+    i++; // {
+    skipWs();
+    const seen = new Set();
+    if (text[i] === "}") {
+      i++;
+      return;
+    }
+    while (true) {
+      skipWs();
+      if (text[i] !== '"') fail();
+      const key = parseString();
+      if (duplicateKey === null) {
+        if (seen.has(key)) duplicateKey = key;
+        else seen.add(key);
+      }
+      skipWs();
+      if (text[i] !== ":") fail();
+      i++;
+      parseValue();
+      skipWs();
+      if (text[i] === ",") {
+        i++;
+        continue;
+      }
+      if (text[i] === "}") {
+        i++;
+        return;
+      }
+      fail();
+    }
+  }
+
+  function parseArray() {
+    i++; // [
+    skipWs();
+    if (text[i] === "]") {
+      i++;
+      return;
+    }
+    while (true) {
+      parseValue();
+      skipWs();
+      if (text[i] === ",") {
+        i++;
+        skipWs();
+        continue;
+      }
+      if (text[i] === "]") {
+        i++;
+        return;
+      }
+      fail();
+    }
+  }
+
+  function parseValue() {
+    skipWs();
+    if (i >= n) fail();
+    const c = text[i];
+    if (c === '"') {
+      parseString();
+    } else if (c === "{") {
+      parseObject();
+    } else if (c === "[") {
+      parseArray();
+    } else if (text.startsWith("true", i)) {
+      i += 4;
+    } else if (text.startsWith("false", i)) {
+      i += 5;
+    } else if (text.startsWith("null", i)) {
+      i += 4;
+    } else if (c === "-" || (c >= "0" && c <= "9")) {
+      parseNumber();
+    } else {
+      fail();
+    }
+  }
+
+  try {
+    skipWs();
+    parseValue();
+    skipWs();
+    if (i !== n) fail();
+  } catch {
+    return null;
+  }
+
+  return duplicateKey;
+}
+
 function walkStrings(value, visit, path) {
   if (typeof value === "string") {
     visit(value, path);
@@ -314,9 +514,13 @@ function readBundleFile(filePath) {
   try {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch (err) {
+    // Only the error *code* (e.g. "ENOENT"), never err.message - Node's fs
+    // error messages embed the offending path itself, and that path is
+    // attacker/operator-supplied and may itself carry sensitive content
+    // (DRV-ONB-012-DEV 2026-12-15 P2 finding).
     return {
       text: null,
-      error: `EVIDENCE_NOT_FOUND:${err.code ?? err.message}`,
+      error: `EVIDENCE_NOT_FOUND:${err.code ?? "UNKNOWN_ERROR"}`,
     };
   }
   try {
@@ -1594,6 +1798,17 @@ export function runDriverOnboardingAcceptanceGate(options = {}) {
     };
   }
 
+  // Must run on the raw text, before JSON.parse ever collapses a same-object
+  // duplicate key down to its last occurrence's value - see
+  // findDuplicateObjectKey's own comment for why.
+  if (findDuplicateObjectKey(text) !== null) {
+    return {
+      ok: false,
+      failures: ["EVIDENCE_DUPLICATE_OBJECT_KEY"],
+      report: null,
+    };
+  }
+
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -1696,7 +1911,10 @@ async function main() {
   console.log(
     "======================================================================",
   );
-  console.log(`Evidence: ${options.evidencePath}`);
+  // Never echo the caller-supplied --evidence path itself: it is
+  // operator/attacker-controlled and its filename may itself carry
+  // sensitive content (DRV-ONB-012-DEV 2026-12-15 P2 finding).
+  console.log("Evidence: (path given via --evidence, not echoed)");
   console.log(
     "----------------------------------------------------------------------",
   );
@@ -1737,12 +1955,16 @@ async function main() {
         JSON.stringify({ ok, failures, report }, null, 2),
         { encoding: "utf-8", flag: "wx" },
       );
-      console.log(`\nSaved aggregate report to ${options.output}`);
+      // Never echo the caller-supplied --output path (DRV-ONB-012-DEV
+      // 2026-12-15 P2 finding) - same reasoning as the --evidence path above.
+      console.log(
+        "\nSaved aggregate report. (path given via --output, not echoed)",
+      );
     } catch (err) {
       if (err && err.code === "EEXIST") {
         outputWriteFailed = true;
         console.error(
-          `\n[FAIL] --output refuses to overwrite an existing file: ${options.output}`,
+          "\n[FAIL] --output refuses to overwrite an existing file (OUTPUT_ALREADY_EXISTS).",
         );
       } else {
         throw err;
@@ -1772,7 +1994,12 @@ const invokedDirectly =
   process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (invokedDirectly) {
   main().catch((err) => {
-    console.error("[ERROR] Driver onboarding acceptance gate crashed:", err);
+    // Only the error code/name, never the raw exception: Node error
+    // messages (and some stack traces) can embed the caller-supplied
+    // --evidence/--output path, which may itself carry sensitive content
+    // (DRV-ONB-012-DEV 2026-12-15 P2 finding).
+    const code = (err && (err.code || err.name)) || "UNKNOWN_ERROR";
+    console.error(`[ERROR] Driver onboarding acceptance gate crashed: ${code}`);
     process.exit(1);
   });
 }

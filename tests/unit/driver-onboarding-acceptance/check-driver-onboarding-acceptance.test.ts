@@ -3325,6 +3325,235 @@ describe("DRV-ONB-012-DEV: runDriverOnboardingAcceptanceGate - file loading and 
   });
 });
 
+describe("DRV-ONB-012-DEV: a same-object duplicate JSON key must be rejected, not silently resolved by JSON.parse's own last-value-wins behavior (2026-12-15 P1 finding)", () => {
+  const tempDir = path.join(os.tmpdir(), "drv-onb-012-dev-duplicate-key-tests");
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeEvidence(text: string) {
+    const evidencePath = path.join(
+      tempDir,
+      `evidence-${Date.now()}-${Math.random()}.json`,
+    );
+    fs.writeFileSync(evidencePath, text, "utf-8");
+    return evidencePath;
+  }
+
+  function rawValidBundle() {
+    return JSON.stringify(buildValidBundle());
+  }
+
+  it("sanity: the baseline bundle serializes with the exact literal keys/values these tests tamper with", () => {
+    const raw = rawValidBundle();
+    expect(raw).toContain(`"case_id":"android-inv-001"`);
+    expect(raw).toContain(`"existing_session_preserved":true`);
+    expect(raw).toContain(`"provider_status":"delivered"`);
+  });
+
+  it("rejects a duplicate case_id where a synthetic six-digit-code-shaped occurrence would otherwise be discarded by JSON.parse in favor of the legitimate one", () => {
+    const raw = rawValidBundle();
+    const tampered = raw.replace(
+      `"case_id":"android-inv-001"`,
+      `"case_id":"000000","case_id":"android-inv-001"`,
+    );
+    // Confirms this really does exercise the "earlier value overwritten
+    // before anything downstream can see it" gap, not some other failure:
+    // JSON.parse alone keeps only the second occurrence here.
+    expect(JSON.parse(tampered).cases[0].case_id).toBe("android-inv-001");
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(["EVIDENCE_DUPLICATE_OBJECT_KEY"]);
+    expect(result.report).toBeNull();
+  });
+
+  it("rejects a duplicate existing_session_preserved where an explicit false (session replaced) occurrence would otherwise be discarded in favor of a passing true", () => {
+    const raw = rawValidBundle();
+    const tampered = raw.replace(
+      `"existing_session_preserved":true`,
+      `"existing_session_preserved":false,"existing_session_preserved":true`,
+    );
+    expect(
+      JSON.parse(tampered).cases.find(
+        (c: any) => c.scenario === "existing_session_not_replaced",
+      ).binding_outcome.existing_session_preserved,
+    ).toBe(true);
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(["EVIDENCE_DUPLICATE_OBJECT_KEY"]);
+    expect(result.report).toBeNull();
+  });
+
+  it("rejects a duplicate channel provider_status where a skipped (not-delivered) occurrence would otherwise be discarded in favor of a passing delivered", () => {
+    const raw = rawValidBundle();
+    const tampered = raw.replace(
+      `"provider_status":"delivered"`,
+      `"provider_status":"skipped","provider_status":"delivered"`,
+    );
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(["EVIDENCE_DUPLICATE_OBJECT_KEY"]);
+    expect(result.report).toBeNull();
+  });
+
+  it("rejects the same case_id duplicate even when the discarded occurrence's key is written with an equivalent Unicode escape", () => {
+    const raw = rawValidBundle();
+    // "case_id" decodes to the same key as the literal "case_id" - the
+    // duplicate must be caught by decoded key identity, not raw text form.
+    const tampered = raw.replace(
+      `"case_id":"android-inv-001"`,
+      `"\\u0063ase_id":"000000","case_id":"android-inv-001"`,
+    );
+    expect(JSON.parse(tampered).cases[0].case_id).toBe("android-inv-001");
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(["EVIDENCE_DUPLICATE_OBJECT_KEY"]);
+  });
+
+  it("rejects a duplicate key regardless of order - including when the problem value is the one JSON.parse actually keeps", () => {
+    // Same ambiguity, reversed: once any key was duplicated inside one
+    // object, the bundle cannot be trusted no matter which value "wins".
+    const raw = rawValidBundle();
+    const tampered = raw.replace(
+      `"provider_status":"delivered"`,
+      `"provider_status":"delivered","provider_status":"skipped"`,
+    );
+    expect(JSON.parse(tampered).cases[0].channels.sms.provider_status).toBe(
+      "skipped",
+    );
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(["EVIDENCE_DUPLICATE_OBJECT_KEY"]);
+  });
+
+  it("rejects a duplicate key nested two levels deep (cases[*].channels.email) the same way as a top-level duplicate", () => {
+    const raw = rawValidBundle();
+    const emailStatusNeedle = `"email":{"attempted":true,"masked_status":"masked","provider_status":"delivered"`;
+    expect(raw).toContain(emailStatusNeedle);
+    const tampered = raw.replace(
+      emailStatusNeedle,
+      `"email":{"attempted":true,"masked_status":"masked","provider_status":"skipped","provider_status":"delivered"`,
+    );
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(["EVIDENCE_DUPLICATE_OBJECT_KEY"]);
+  });
+
+  it("does not reject the same key name legitimately reused across different sibling/nested objects", () => {
+    // Every one of the 6 case objects has its own "case_id" key, both
+    // channels of every case have their own "provider_status" key, and both
+    // signing_artifacts.android/ios have their own "build_ref" key - none of
+    // that is a same-object duplicate and must still pass untouched.
+    const evidencePath = writeEvidence(rawValidBundle());
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.failures).not.toContain("EVIDENCE_DUPLICATE_OBJECT_KEY");
+    expect(result.ok).toBe(true);
+  });
+
+  it("still rejects a non-duplicated, unambiguous bad value for its usual, unrelated reason (no duplicate-key regression)", () => {
+    const bundle = buildValidBundle();
+    (bundle.cases[0] as any).channels.sms.provider_status = "skipped";
+    const evidencePath = writeEvidence(JSON.stringify(bundle));
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).not.toContain("EVIDENCE_DUPLICATE_OBJECT_KEY");
+  });
+
+  it("still rejects the same single (non-duplicated) bad value when it is instead the sole survivor at the duplicated field's last position", () => {
+    // Control: moving the bad value to the position JSON.parse would have
+    // kept anyway (no duplicate at all) must still be rejected - by the
+    // gate's existing checks, not by EVIDENCE_DUPLICATE_OBJECT_KEY.
+    const raw = rawValidBundle();
+    const tampered = raw.replace(
+      `"provider_status":"delivered"`,
+      `"provider_status":"skipped"`,
+    );
+    const evidencePath = writeEvidence(tampered);
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).not.toContain("EVIDENCE_DUPLICATE_OBJECT_KEY");
+  });
+
+  it("rejects the duplicate case_id end-to-end through the CLI, without echoing the discarded value", () => {
+    const raw = rawValidBundle();
+    const tampered = raw.replace(
+      `"case_id":"android-inv-001"`,
+      `"case_id":"000000","case_id":"android-inv-001"`,
+    );
+    const evidencePath = writeEvidence(tampered);
+    let threw = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--evidence",
+          evidencePath,
+          "--expected-sha",
+          CANDIDATE_SHA,
+        ],
+        { encoding: "utf-8" },
+      );
+    } catch (err: any) {
+      threw = true;
+      expect(err.status).toBe(1);
+      expect(err.stderr).toContain("EVIDENCE_DUPLICATE_OBJECT_KEY");
+      expect(err.stdout).not.toContain("000000");
+      expect(err.stderr).not.toContain("000000");
+    }
+    expect(threw).toBe(true);
+  });
+
+  it("fails closed (no false 'no duplicate' result) on malformed JSON the scanner's own tokenizer cannot parse, deferring to JSON.parse's EVIDENCE_INVALID_JSON", () => {
+    const evidencePath = writeEvidence("{ not valid json");
+    const result = runDriverOnboardingAcceptanceGate({
+      evidencePath,
+      expectedSha: CANDIDATE_SHA,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toContain("EVIDENCE_INVALID_JSON");
+    expect(result.failures).not.toContain("EVIDENCE_DUPLICATE_OBJECT_KEY");
+  });
+});
+
 describe("DRV-ONB-012-DEV: build artifact references cannot embed a disguised token/session shape either", () => {
   it("rejects a signing artifact build_ref built from an innocuous prefix plus a full 43-character activation-token-shaped run", () => {
     const bundle = buildValidBundle();
@@ -3605,7 +3834,7 @@ describe("DRV-ONB-012-DEV: CLI entry point", () => {
     expect(threw).toBe(true);
   });
 
-  it("writes the aggregate report to a brand-new --output path", () => {
+  it("writes the aggregate report to a brand-new --output path without echoing the path", () => {
     const evidencePath = writeEvidence(buildValidBundle());
     const outputPath = path.join(tempDir, "report.json");
     const output = execFileSync(
@@ -3621,12 +3850,14 @@ describe("DRV-ONB-012-DEV: CLI entry point", () => {
       ],
       { encoding: "utf-8" },
     );
-    expect(output).toContain(`Saved aggregate report to ${outputPath}`);
+    expect(output).toContain("Saved aggregate report.");
+    expect(output).not.toContain(outputPath);
+    expect(output).not.toContain(evidencePath);
     const saved = JSON.parse(fs.readFileSync(outputPath, "utf-8"));
     expect(saved.ok).toBe(true);
   });
 
-  it("refuses to overwrite an existing file via --output, even the evidence file itself", () => {
+  it("refuses to overwrite an existing file via --output, even the evidence file itself, without echoing the path", () => {
     const evidencePath = writeEvidence(buildValidBundle());
     const originalBytes = fs.readFileSync(evidencePath, "utf-8");
     let threw = false;
@@ -3650,6 +3881,8 @@ describe("DRV-ONB-012-DEV: CLI entry point", () => {
       expect(err.stderr).toContain(
         "--output refuses to overwrite an existing file",
       );
+      expect(err.stdout).not.toContain(evidencePath);
+      expect(err.stderr).not.toContain(evidencePath);
     }
     expect(threw).toBe(true);
     // The evidence file itself must be byte-for-byte untouched.
@@ -3681,5 +3914,35 @@ describe("DRV-ONB-012-DEV: CLI entry point", () => {
     }
     expect(threw).toBe(true);
     expect(fs.readFileSync(outputPath, "utf-8")).toBe("not a report");
+  });
+
+  it("does not echo the --evidence path (including an address-shaped filename segment) in stdout or stderr on ENOENT", () => {
+    // Synthetic, non-existent path whose filename itself looks like it
+    // carries a recipient address - the kind of content this gate must
+    // never echo back, even when the path doesn't resolve to a real file
+    // (DRV-ONB-012-DEV 2026-12-15 P2 finding).
+    const sensitiveEvidencePath =
+      "/no-such-offline-evidence-directory/controlled-test@example.invalid.json";
+    let threw = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--evidence",
+          sensitiveEvidencePath,
+          "--expected-sha",
+          CANDIDATE_SHA,
+        ],
+        { encoding: "utf-8" },
+      );
+    } catch (err: any) {
+      threw = true;
+      expect(err.status).toBe(1);
+      expect(err.stderr).toContain("EVIDENCE_NOT_FOUND:ENOENT");
+      expect(err.stdout).not.toContain("controlled-test@example.invalid");
+      expect(err.stderr).not.toContain("controlled-test@example.invalid");
+    }
+    expect(threw).toBe(true);
   });
 });
