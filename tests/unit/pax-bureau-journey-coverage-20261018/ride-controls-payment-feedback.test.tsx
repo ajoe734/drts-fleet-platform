@@ -11,7 +11,7 @@ import {
   waitFor,
   cleanup,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   PassengerPaymentStatus,
   PassengerTripRatingRecord,
@@ -20,6 +20,7 @@ import { MultiTaxiService } from "../../../apps/api/src/modules/multi-taxi/multi
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import RideDetailPage from "../../../apps/passenger-app-web/app/rides/[id]/page";
 import { ReviewRideControls } from "../../../apps/passenger-app-web/components/review-demo/ride-controls";
+import { observeRatingClick } from "../../e2e/pax-bureau-acceptance/uc11-rating-evidence";
 import { authority } from "../pax-live-tracking-20261017/fixture";
 
 vi.mock(
@@ -238,6 +239,29 @@ function heldRecord() {
 }
 
 describe("UC11 payment feedback before the first scheduled read", () => {
+  // jsdom has no layout engine. Supply only the two missing browser primitives
+  // for the capture listener. Visibility in Chromium still needs hosted proof.
+  beforeEach(() => {
+    Object.defineProperties(HTMLElement.prototype, {
+      innerText: {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.textContent;
+        },
+      },
+      checkVisibility: {
+        configurable: true,
+        value(this: HTMLElement) {
+          return this.isConnected && !this.closest("[hidden]");
+        },
+      },
+    });
+    return () => {
+      Reflect.deleteProperty(HTMLElement.prototype, "innerText");
+      Reflect.deleteProperty(HTMLElement.prototype, "checkVisibility");
+    };
+  });
+
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
@@ -254,7 +278,15 @@ describe("UC11 payment feedback before the first scheduled read", () => {
       await advance(3000);
       expect(screen.getByText("送出評分")).toBeTruthy();
       const available = retryMessageText();
+      const observer = observeRatingClick(
+        screen.getByText("送出評分"),
+        orderId,
+      );
+      expect(observer.atClick()).toBeNull();
+      expect(observer.atConfirmation()).toBeNull();
       const submitted = await submitOneStar();
+      expect(observer.atClick()).toEqual({ orderId, text: "付款完成" });
+      expect(observer.atConfirmation()).toEqual(observer.atClick());
       expect({ available, ratings, submitted }).toEqual({
         available: "付款完成",
         ratings: [
@@ -304,7 +336,10 @@ describe("UC11 payment feedback before the first scheduled read", () => {
     const { pending, release } = heldRecord();
     record.mockReturnValueOnce(pending);
     await advance(3000);
+    const observer = observeRatingClick(screen.getByText("送出評分"), orderId);
     expect(await submitOneStar()).toBe("付款完成");
+    expect(observer.atClick()).toEqual({ orderId, text: "正在確認付款狀態" });
+    expect(observer.atConfirmation()).toEqual({ orderId, text: "付款完成" });
     expect(ratings).toMatchObject([{ outer: "正在確認付款狀態" }]);
     expect(record).toHaveBeenCalledTimes(3);
     await act(async () => {
@@ -315,6 +350,44 @@ describe("UC11 payment feedback before the first scheduled read", () => {
       );
     });
     expect(retryMessageText()).toBe("付款完成");
+  });
+
+  it("preserves a failed click even when confirmation immediately recovers", async () => {
+    const { record, ratings } = await mountCompletedRide();
+    record.mockResolvedValueOnce(jsonResponse(null, false));
+    await advance(3000);
+    const button = screen.getByText("送出評分");
+    const observer = observeRatingClick(button, orderId);
+    const other = observeRatingClick(
+      button,
+      "0b6f3c2e-6a51-4d0e-9b55-4a8f2f3c9d10",
+    );
+    expect(await submitOneStar()).toBe("付款完成");
+    expect(ratings).toMatchObject([{ outer: "扣款失敗" }]);
+    expect(observer.atClick()).toEqual({ orderId, text: "扣款失敗" });
+    expect(observer.atConfirmation()).toEqual({ orderId, text: "付款完成" });
+    expect(other.atClick()).toBeNull();
+    expect(other.atConfirmation()).toBeNull();
+  });
+
+  it("does not substitute the ride status or hidden text for a missing visible payment", async () => {
+    const { ratings } = await mountCompletedRide(true);
+    await advance(3000);
+    const status = screen
+      .getByTestId("review-order-id")
+      .closest("section")!
+      .querySelector<HTMLElement>('p[role="status"]')!;
+    const observer = observeRatingClick(screen.getByText("送出評分"), orderId);
+    status.hidden = true;
+    await submitOneStar();
+    expect(ratings).toHaveLength(1);
+    expect(observer.atClick()).toBeNull();
+    status.hidden = false;
+    expect(observer.atConfirmation()).toEqual({ orderId, text: "付款完成" });
+    status.textContent = "unexpected private value";
+    expect(observer.atConfirmation()).toBeNull();
+    status.remove();
+    expect(observer.atConfirmation()).toBeNull();
   });
 
   it("rechecks if the stream goes directly to an already rated ride", async () => {
