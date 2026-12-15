@@ -2756,3 +2756,73 @@ it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
     expect(d.rows.size).toBe(2);
   },
 );
+
+it.each(["prepare_booking", "prepare_customer_case"] as const)(
+  "distinct targets allocate independent %s tasks and return each draft to the right trip",
+  async (name) => {
+    const f = await setup();
+    const d = domain(f);
+    const args = (order: string) =>
+      name === "prepare_booking"
+        ? {
+            pickup_location_ref: "pickup",
+            dropoff_location_ref: "drop-" + order,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          }
+        : {
+            mode: "create",
+            booking_ref: order,
+            description: "late pickup",
+            category: "complaint",
+          };
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, args("order"));
+    first.propose("initial", "repeat", name, args("order"));
+    first.propose("initial", "two", name, args("other"));
+    await tick();
+    expect(first.outputs()).toEqual([
+      ["one", "ok"],
+      ["repeat", "rejected"],
+      ["two", "ok"],
+    ]);
+    expect(d.rows.size).toBe(2);
+    first.close();
+    await tick(250);
+    const second = f.wires[1]!;
+    second.ready();
+    await tick();
+    for (const [index, order] of ["order", "other"].entries()) {
+      const restored = restoredPreparation(second, index);
+      expect(restored).toMatchObject({
+        name,
+        args: { ...args(order), task_ref: d.intents[index]!.taskRef },
+      });
+    }
+  },
+);
+
+it("distinct targets never take a refund receipt id as a booking or bypass order authorization", async () => {
+  const f = await setup();
+  const d = domain(f);
+  const first = f.wires[0]!;
+  first.ready();
+  first.start("initial");
+  first.propose("initial", "one", "prepare_refund", {
+    booking_ref: "order",
+    reason: "duplicate",
+  });
+  first.propose("initial", "unknown", "prepare_refund", {
+    booking_ref: "foreign",
+    reason: "duplicate",
+  });
+  await tick();
+  expect(first.outputs()).toEqual([
+    ["one", "ok"],
+    ["unknown", "rejected"],
+  ]);
+  expect(f.calls).toHaveLength(2);
+  expect(d.rows.size).toBe(1);
+});

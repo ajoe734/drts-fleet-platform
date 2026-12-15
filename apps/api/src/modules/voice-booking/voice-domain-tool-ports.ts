@@ -93,6 +93,15 @@ type PrepareInput = Omit<
     "action" | "targetResourceType" | "targetResourceRef"
   >;
 
+// A replacement provider may restart its call-id sequence. Only allocate
+// from this event key when the provider omitted an existing task reference.
+function newTaskSeed(context: TrustedExecutionContext) {
+  const { providerConnectionGeneration, executionRef } = context;
+  return providerConnectionGeneration > 1
+    ? JSON.stringify([providerConnectionGeneration, executionRef])
+    : executionRef;
+}
+
 function isDraftIntent(intent: VoiceIntentRecord) {
   return ["drafting", "collecting", "qualified"].includes(intent.status);
 }
@@ -1838,7 +1847,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "task",
         context.claims.voiceSessionId,
         "prepare_booking",
-        corr,
+        newTaskSeed(context.trustedContext),
       );
     const operationRef = this.deterministicRef(
       "op_book",
@@ -2002,7 +2011,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "task_chg",
         context.claims.voiceSessionId,
         "prepare_booking_change",
-        corr,
+        newTaskSeed(context.trustedContext),
       );
     const operationRef = this.deterministicRef(
       "op_chg",
@@ -2177,7 +2186,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "task_cancel",
         context.claims.voiceSessionId,
         "prepare_booking_cancellation",
-        corr,
+        newTaskSeed(context.trustedContext),
       );
     const operationRef = this.deterministicRef(
       "op_cancel",
@@ -2298,7 +2307,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "task_case",
         context.claims.voiceSessionId,
         "prepare_customer_case",
-        corr,
+        newTaskSeed(context.trustedContext),
       );
     const operationRef = this.deterministicRef(
       "op_case",
@@ -2501,7 +2510,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "task_refund",
         context.claims.voiceSessionId,
         "prepare_refund",
-        corr,
+        newTaskSeed(context.trustedContext),
       );
     const operationRef = this.deterministicRef(
       "op_refund",
@@ -2649,7 +2658,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "task_cb",
         context.claims.voiceSessionId,
         "prepare_callback",
-        corr,
+        newTaskSeed(context.trustedContext),
       );
     const operationRef = this.deterministicRef(
       "op_cb",
