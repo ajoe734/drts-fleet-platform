@@ -37,6 +37,16 @@ import { VoiceUsageService } from "../../../apps/api/src/modules/voice-booking/v
 import { VoiceBookingMetricsService } from "../../../apps/api/src/observability/voice-booking-metrics.service";
 
 const address = "測試大樓";
+// All calls in one test file share an issuer, even when a test opens two sessions.
+const testKeyRing = JSON.stringify([
+  {
+    kid: randomUUID(),
+    status: "active",
+    algorithm: "HS256",
+    privateKey: randomBytes(32).toString("hex"),
+  },
+]);
+
 type Sequence =
   | "sequential"
   | "parallel"
@@ -141,7 +151,7 @@ function offlineGeo() {
   };
 }
 
-export function createControllerBudgetProbe() {
+function createCall() {
   const voiceSessionId = randomUUID();
   const resourceScopeId = randomUUID();
   const booking = bookingRepository(voiceSessionId, resourceScopeId);
@@ -151,17 +161,7 @@ export function createControllerBudgetProbe() {
     transactions.mockRestore();
     vi.unstubAllEnvs();
   });
-  vi.stubEnv(
-    "JWT_KEY_RING_JSON",
-    JSON.stringify([
-      {
-        kid: randomUUID(),
-        status: "active",
-        algorithm: "HS256",
-        privateKey: randomBytes(32).toString("hex"),
-      },
-    ]),
-  );
+  vi.stubEnv("JWT_KEY_RING_JSON", testKeyRing);
   const capability = new VoiceCapabilityService();
   const guard = new VoiceCapabilityGuard(capability, booking);
   const { token } = capability.issue(
@@ -229,8 +229,37 @@ export function createControllerBudgetProbe() {
     locations,
   );
 
+  function observe() {
+    return {
+      ...counts,
+      withTransaction: transactions.mock.calls.length,
+      limit,
+    };
+  }
+  return {
+    controller,
+    voiceSessionId,
+    resourceScopeId,
+    headers,
+    guard,
+    booking,
+    sessions,
+    observe,
+  };
+}
+
+export function createControllerBudgetProbe() {
+  const call = createCall();
+  const { voiceSessionId, resourceScopeId, headers } = call;
   const generations: number[] = [];
-  async function search(n: number, generation = 1, sessionId = voiceSessionId) {
+  async function search(
+    n: number,
+    options: {
+      routeSessionId?: string;
+      trustedSessionId?: string;
+      generation?: number;
+    } = {},
+  ) {
     const body: VoiceToolExecutionRequest = {
       toolCall: {
         name: "resolve_location",
@@ -242,13 +271,13 @@ export function createControllerBudgetProbe() {
         },
       },
       trustedContext: {
-        voiceSessionId: sessionId,
+        voiceSessionId: options.trustedSessionId ?? voiceSessionId,
         resourceScopeId,
         routeProfileVersion: 1,
         controlOwner: "ai",
         leaseEpoch: 1,
         sessionVersion: 1,
-        providerConnectionGeneration: generation,
+        providerConnectionGeneration: options.generation ?? 1,
         providerResponseId: `resp_${n}`,
         providerCallId: `call_${n}`,
         executionRef: `execution_${n}`,
@@ -258,27 +287,23 @@ export function createControllerBudgetProbe() {
       },
     };
     generations.push(body.trustedContext.providerConnectionGeneration);
-    return (await controller.executeToolCall(voiceSessionId, headers, body))
-      .data;
-  }
-
-  function observe() {
-    return {
-      ...counts,
-      generations: [...generations],
-      withTransaction: transactions.mock.calls.length,
-      limit,
-    };
+    return (
+      await call.controller.executeToolCall(
+        options.routeSessionId ?? voiceSessionId,
+        headers,
+        body,
+      )
+    ).data;
   }
 
   async function explicitBudgetControl() {
-    const claims = await guard.authenticate(headers);
-    const session = await booking.findSessionById(claims.voiceSessionId);
-    const resourceScope = await booking.findResourceScopeById(
+    const claims = await call.guard.authenticate(headers);
+    const session = await call.booking.findSessionById(claims.voiceSessionId);
+    const resourceScope = await call.booking.findResourceScopeById(
       claims.resourceScopeId,
     );
     if (!session || !resourceScope) throw new Error("Missing control fixture");
-    const budget = new VoiceGeoCallBudget(sessions, {
+    const budget = new VoiceGeoCallBudget(call.sessions, {
       claims,
       verifiedCallScope: {
         lineBindingId: session.lineBindingId,
@@ -296,16 +321,21 @@ export function createControllerBudgetProbe() {
     if (mode === "explicit-budget-control") return explicitBudgetControl();
     if (mode === "parallel") return parallel();
     // Reconnect only advances the provider generation on the same voice session.
-    const next = mode === "reconnect" ? 2 : 1;
+    const generation = mode === "reconnect" ? 2 : 1;
     return [
       await search(1),
       await search(2),
-      await search(3, next),
-      await search(4, next),
+      await search(3, { generation }),
+      await search(4, { generation }),
     ];
   }
 
-  return { search, observe, sequence };
+  return {
+    voiceSessionId,
+    search,
+    observe: () => ({ ...call.observe(), generations: [...generations] }),
+    sequence,
+  };
 }
 
 /** One independent call per run. Leave the three production sequences unwrapped. */

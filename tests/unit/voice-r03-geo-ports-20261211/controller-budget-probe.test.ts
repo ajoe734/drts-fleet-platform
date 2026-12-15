@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
 import {
@@ -22,17 +21,25 @@ function expectCandidates(results: VoiceToolExecutionResult[]) {
 }
 
 describe("R03 resolve_location without budget storage", () => {
-  it("rejects a different trusted session before any geo request", async () => {
-    const probe = createControllerBudgetProbe();
-    await expect(probe.search(0, 1, randomUUID())).rejects.toThrow(
-      /^voice_session_mismatch$/,
-    );
-    expect(probe.observe()).toMatchObject({
-      requests: 0,
-      searches: 0,
-      posts: 0,
-      withTransaction: 0,
+  it("rejects another call's route or trusted session before any geo request", async () => {
+    const first = createControllerBudgetProbe();
+    const second = createControllerBudgetProbe();
+    await expect(
+      first.search(0, { routeSessionId: second.voiceSessionId }),
+    ).rejects.toMatchObject({
+      code: "VOICE_SESSION_NOT_OWNER",
     });
+    await expect(
+      second.search(0, { trustedSessionId: first.voiceSessionId }),
+    ).rejects.toThrow(/^voice_session_mismatch$/);
+    for (const probe of [first, second]) {
+      expect(probe.observe()).toMatchObject({
+        requests: 0,
+        searches: 0,
+        posts: 0,
+        withTransaction: 0,
+      });
+    }
   });
 
   it("keeps all candidates and blocks SearchDestinations with an explicit call budget", async ({
