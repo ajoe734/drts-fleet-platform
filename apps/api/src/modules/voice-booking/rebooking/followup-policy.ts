@@ -29,7 +29,7 @@ function validRef(value: string) {
   );
 }
 
-function verifiedAttempt(attempt: RebookAttempt) {
+function hasAttemptIdentity(attempt: RebookAttempt) {
   const { replacementOrderId } = attempt;
   return (
     [
@@ -49,6 +49,16 @@ function verifiedAttempt(attempt: RebookAttempt) {
   );
 }
 
+function matchesOrder(
+  receipt: VoiceOperationReceiptView,
+  orderId: string | null,
+) {
+  if (receipt.resourceType !== null && receipt.resourceType !== "order")
+    return false;
+  if (receipt.resourceRef === null) return receipt.state !== "succeeded";
+  return receipt.resourceType === "order" && receipt.resourceRef === orderId;
+}
+
 function latestReceipt(
   attempt: RebookAttempt,
   effect: "cancel_booking" | "create_booking",
@@ -64,6 +74,8 @@ function latestReceipt(
   const action = cancelling ? "cancel_booking" : "create_owned_order";
   const intentId = cancelling ? attempt.cancelIntentId : attempt.createIntentId;
   const actionKey = `${attempt.brandId}:${attempt.callId}:${intentId}:${action}`;
+  // findOperationReceiptByActionKey requires four unambiguous components.
+  const commandKey = actionKey.split(":").length === 4 ? actionKey : null;
   const orderId = cancelling ? attempt.bookingRef : attempt.replacementOrderId;
   for (const receipt of [current, previous]) {
     if (receipt === null) continue;
@@ -72,11 +84,9 @@ function latestReceipt(
       receipt.taskRef !== attempt.taskRef ||
       receipt.operationRef !== operationRef ||
       receipt.effect !== effect ||
-      (receipt.actionKey !== operationRef && receipt.actionKey !== actionKey) ||
-      (receipt.resourceType !== "order" && receipt.resourceType !== null) ||
-      (receipt.resourceRef === null
-        ? receipt.state === "succeeded"
-        : receipt.resourceType !== "order" || receipt.resourceRef !== orderId)
+      (receipt.actionKey !== operationRef &&
+        receipt.actionKey !== commandKey) ||
+      !matchesOrder(receipt, orderId)
     )
       return "mismatch";
   }
@@ -89,7 +99,7 @@ function latestReceipt(
   // mapOperationReceiptRow projects an intent without a command at version 1
   // with actionKey = operationRef. The first durable command also starts at 1.
   if (current.actionKey !== previous.actionKey && current.receiptVersion === 1)
-    return current.actionKey === actionKey ? current : previous;
+    return current.actionKey === commandKey ? current : previous;
   if (
     current.state !== previous.state ||
     current.resourceRef !== previous.resourceRef ||
@@ -115,15 +125,17 @@ function undetermined(
 }
 
 /**
- * Supply the last verified pair on replay. An undetermined result must not
- * replace it or close a follow-up. The key identifies a need, never a receipt.
+ * Pass session-scoped repository views and the last verified pair on replay.
+ * An undetermined result must not replace that pair or close a follow-up.
+ * Follow-up means reconcile the same operations, including a missing creation.
+ * The key is not a receipt or permission to submit another booking.
  */
 export function assessRebookFollowup(
   attempt: RebookAttempt | null,
   current: RebookReceipts,
   previous?: RebookReceipts,
 ) {
-  if (!attempt || !verifiedAttempt(attempt))
+  if (!attempt || !hasAttemptIdentity(attempt))
     return undetermined("unverified_attempt");
   const cancellation = latestReceipt(
     attempt,
