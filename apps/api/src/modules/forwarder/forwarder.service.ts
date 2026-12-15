@@ -2157,26 +2157,106 @@ export class ForwarderService implements OnModuleInit {
     );
   }
 
+  private getDispatchedAcceptRelayClaimsForEpoch(
+    order: ForwardedOrderRecord,
+    offerEpoch: number,
+  ): ForwardedOrderAcceptRelayClaim[] {
+    const byDriver = new Map<string, ForwardedOrderAcceptRelayClaim>();
+    for (const [driverId, claim] of Object.entries(
+      order.acceptRelayClaims ?? {},
+    )) {
+      if (
+        claim &&
+        claim.driverId === driverId &&
+        claim.offerEpoch === offerEpoch &&
+        claim.state === "dispatched" &&
+        order.candidateDriverIds.includes(driverId)
+      ) {
+        byDriver.set(driverId, claim);
+      }
+    }
+    if (
+      order.acceptRelayClaim &&
+      order.acceptRelayClaim.offerEpoch === offerEpoch &&
+      order.acceptRelayClaim.state === "dispatched" &&
+      order.candidateDriverIds.includes(order.acceptRelayClaim.driverId) &&
+      !byDriver.has(order.acceptRelayClaim.driverId)
+    ) {
+      byDriver.set(order.acceptRelayClaim.driverId, order.acceptRelayClaim);
+    }
+    return [...byDriver.values()];
+  }
+
+  private resolveDispatchedAcceptClaimForConfirmation(
+    order: ForwardedOrderRecord,
+    offerEpoch: number,
+    payload?: Record<string, unknown>,
+  ): ForwardedOrderAcceptRelayClaim | null {
+    if (order.acceptedDriverId !== null) {
+      return null;
+    }
+    const dispatched = this.getDispatchedAcceptRelayClaimsForEpoch(
+      order,
+      offerEpoch,
+    );
+    const payloadDriverId =
+      typeof payload?.acceptedDriverId === "string"
+        ? payload.acceptedDriverId.trim()
+        : typeof payload?.driverId === "string"
+          ? payload.driverId.trim()
+          : "";
+    if (payloadDriverId) {
+      return (
+        dispatched.find((claim) => claim.driverId === payloadDriverId) ?? null
+      );
+    }
+    return dispatched.length === 1 ? dispatched[0]! : null;
+  }
+
   private isRepositoryReadbackEnabled(): boolean {
     return Boolean(
       typeof this.forwarderRepository?.isEnabled === "function" &&
       this.forwarderRepository.isEnabled() &&
-      typeof this.forwarderRepository.findOrderByIdentity === "function",
+      (typeof this.forwarderRepository.findOrderByIdentity === "function" ||
+        typeof this.forwarderRepository.findOrderByMirrorId === "function"),
     );
   }
 
   private async refreshOrderFromRepository(
     orderId: string,
   ): Promise<ForwardedOrderRecord> {
-    const local = this.requireOrder(orderId);
+    const local = this.forwardedOrders.find(
+      (order) => order.mirrorOrderId === orderId,
+    );
     const repository = this.forwarderRepository;
+    if (!local) {
+      if (
+        repository &&
+        this.isRepositoryReadbackEnabled() &&
+        typeof repository.findOrderByMirrorId === "function"
+      ) {
+        const discovered = await repository.findOrderByMirrorId(orderId);
+        if (discovered) {
+          const cloned = this.cloneOrder(discovered);
+          this.commitOrder(cloned);
+          this.hydrateOrderAuditState(cloned);
+          return cloned;
+        }
+      }
+      return this.requireOrder(orderId);
+    }
     if (!repository || !this.isRepositoryReadbackEnabled()) {
       return local;
     }
-    const persisted = await repository.findOrderByIdentity(
-      local.platformCode,
-      local.externalOrderId,
-    );
+    const persisted =
+      typeof repository.findOrderByIdentity === "function"
+        ? await repository.findOrderByIdentity(
+            local.platformCode,
+            local.externalOrderId,
+          )
+        : typeof repository.findOrderByMirrorId === "function"
+          ? await repository.findOrderByMirrorId(orderId)
+          : null;
     if (!persisted || persisted.mirrorOrderId !== local.mirrorOrderId) {
       return local;
     }
@@ -3579,6 +3659,46 @@ export class ForwarderService implements OnModuleInit {
         draft.offerEpoch = restoredEpoch;
       }
       draft.status = nextStatus;
+      let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
+      let attributedAcceptAuditId: string | null = null;
+      if (
+        (nextStatus === "confirmed_by_platform" ||
+          nextStatus === "completed_synced") &&
+        draft.acceptedDriverId === null
+      ) {
+        attributedClaim = this.resolveDispatchedAcceptClaimForConfirmation(
+          canonical,
+          restoredEpoch,
+          command.payload,
+        );
+        if (attributedClaim) {
+          draft.acceptedDriverId = attributedClaim.driverId;
+          const acceptAuditId = this.buildForwardedDriverAuditId({
+            actionName: "relay_driver_accept",
+            resourceId: draft.mirrorOrderId,
+            driverId: attributedClaim.driverId,
+            offerEpoch: restoredEpoch,
+            requestId: attributedClaim.requestId,
+          });
+          attributedAcceptAuditId = acceptAuditId;
+          draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
+            draft.driverActionAudits,
+            {
+              auditId: acceptAuditId,
+              requestId: attributedClaim.requestId,
+              actionName: "relay_driver_accept",
+              driverId: attributedClaim.driverId,
+              offerEpoch: restoredEpoch,
+              action: "accept",
+              actorType: "ops_user",
+              tenantId: null,
+              createdAt:
+                attributedClaim.dispatchedAt ??
+                this.nextMonotonicUpdatedAt(canonical),
+            },
+          );
+        }
+      }
       if (nextStatus !== "broadcasted") {
         draft.acceptRelayClaim = null;
         draft.acceptRelayClaims = null;
@@ -3616,6 +3736,45 @@ export class ForwarderService implements OnModuleInit {
         "sync_forwarded_order_status",
         requestId,
       );
+      if (attributedClaim && attributedAcceptAuditId) {
+        this.recordAcceptRequestId(
+          committed.mirrorOrderId,
+          restoredEpoch,
+          attributedClaim.driverId,
+          attributedClaim.requestId,
+        );
+        const acceptAuditLog = this.recordAudit(
+          {
+            actorId: attributedClaim.driverId,
+            actorType: "ops_user",
+            tenantId: null,
+            moduleName: "forwarder",
+            actionName: "relay_driver_accept",
+            resourceType: "forwarded_order",
+            resourceId: committed.mirrorOrderId,
+            auditId: attributedAcceptAuditId,
+            newValuesSummary: {
+              status: committed.status,
+              acceptedDriverId: committed.acceptedDriverId,
+            },
+          },
+          attributedClaim.requestId,
+        );
+        this.recordDriverActionAudit(
+          committed.mirrorOrderId,
+          restoredEpoch,
+          attributedClaim.driverId,
+          "accept",
+          acceptAuditLog ?? {
+            auditId: attributedAcceptAuditId,
+            requestId: attributedClaim.requestId,
+            actionName: "relay_driver_accept",
+            actorType: "ops_user",
+            tenantId: null,
+            createdAt: attributedClaim.dispatchedAt ?? committed.updatedAt,
+          },
+        );
+      }
       this.recordAudit(
         {
           actorId: null,
@@ -3675,6 +3834,44 @@ export class ForwarderService implements OnModuleInit {
         draft.offerEpoch = restoredEpoch;
       }
       draft.status = nextStatus;
+      let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
+      let attributedAcceptAuditId: string | null = null;
+      if (
+        (nextStatus === "confirmed_by_platform" ||
+          nextStatus === "completed_synced") &&
+        draft.acceptedDriverId === null
+      ) {
+        attributedClaim = this.resolveDispatchedAcceptClaimForConfirmation(
+          canonical,
+          restoredEpoch,
+          command.payload,
+        );
+        if (attributedClaim) {
+          draft.acceptedDriverId = attributedClaim.driverId;
+          const acceptAuditId = this.buildForwardedDriverAuditId({
+            actionName: "relay_driver_accept",
+            resourceId: draft.mirrorOrderId,
+            driverId: attributedClaim.driverId,
+            offerEpoch: restoredEpoch,
+            requestId: attributedClaim.requestId,
+          });
+          attributedAcceptAuditId = acceptAuditId;
+          draft.driverActionAudits = this.upsertPersistedDriverActionAudit(
+            draft.driverActionAudits,
+            {
+              auditId: acceptAuditId,
+              requestId: attributedClaim.requestId,
+              actionName: "relay_driver_accept",
+              driverId: attributedClaim.driverId,
+              offerEpoch: restoredEpoch,
+              action: "accept",
+              actorType: "ops_user",
+              tenantId: null,
+              createdAt: attributedClaim.dispatchedAt ?? completedAt,
+            },
+          );
+        }
+      }
       if (nextStatus !== "broadcasted") {
         draft.acceptRelayClaim = null;
         draft.acceptRelayClaims = null;
@@ -3711,6 +3908,45 @@ export class ForwarderService implements OnModuleInit {
         "complete_forwarder_reconciliation",
         requestId,
       );
+      if (attributedClaim && attributedAcceptAuditId) {
+        this.recordAcceptRequestId(
+          committed.mirrorOrderId,
+          restoredEpoch,
+          attributedClaim.driverId,
+          attributedClaim.requestId,
+        );
+        const acceptAuditLog = this.recordAudit(
+          {
+            actorId: attributedClaim.driverId,
+            actorType: "ops_user",
+            tenantId: null,
+            moduleName: "forwarder",
+            actionName: "relay_driver_accept",
+            resourceType: "forwarded_order",
+            resourceId: committed.mirrorOrderId,
+            auditId: attributedAcceptAuditId,
+            newValuesSummary: {
+              status: committed.status,
+              acceptedDriverId: committed.acceptedDriverId,
+            },
+          },
+          attributedClaim.requestId,
+        );
+        this.recordDriverActionAudit(
+          committed.mirrorOrderId,
+          restoredEpoch,
+          attributedClaim.driverId,
+          "accept",
+          acceptAuditLog ?? {
+            auditId: attributedAcceptAuditId,
+            requestId: attributedClaim.requestId,
+            actionName: "relay_driver_accept",
+            actorType: "ops_user",
+            tenantId: null,
+            createdAt: attributedClaim.dispatchedAt ?? committed.updatedAt,
+          },
+        );
+      }
       this.recordAudit(
         {
           actorId: null,

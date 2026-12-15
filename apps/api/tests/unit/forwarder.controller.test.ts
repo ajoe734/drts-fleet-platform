@@ -11735,4 +11735,437 @@ describe("ForwarderController", () => {
     expect(max2Res.result.data.outcome).toBe("accept_pending");
     expect(max2Res.acceptCalls).toBe(1);
   });
+
+  const setupR16MultiInstanceHarness = async (
+    externalOrderId: string,
+    candidateDrivers: string[] = ["drv-demo-001"],
+  ) => {
+    const validExpiry = new Date(
+      Date.now() + 96 * 60 * 60 * 1000,
+    ).toISOString();
+    const { storedOrders, forwarderRepository } = createR12EClaimRaceHarness();
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => [],
+      } as never,
+    );
+    const vehicleEligibilityService = new VehicleEligibilityService(
+      regulatoryRegistryService,
+      auditNotificationService,
+    );
+    const sharedPresenceMemory = new Map<
+      string,
+      Map<string, Record<string, unknown>>
+    >();
+
+    const createInstance = async () => {
+      const sandboxAdapter = new SandboxAdapter();
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+        undefined,
+        vehicleEligibilityService,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        undefined,
+        forwarderService,
+        undefined,
+        sandboxAdapter,
+      );
+      (
+        presenceService as unknown as {
+          memory: Map<string, Map<string, Record<string, unknown>>>;
+        }
+      ).memory = sharedPresenceMemory;
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+      return {
+        sandboxAdapter,
+        forwarderService,
+        presenceService,
+        presenceController,
+        controller,
+      };
+    };
+
+    const writer = await createInstance();
+    const peer = await createInstance();
+    const boundByDriver = new Map<
+      string,
+      Awaited<ReturnType<PlatformPresenceController["bindAccount"]>>
+    >();
+    for (const targetDriverId of candidateDrivers) {
+      const targetIdentity: BootstrapRequestIdentity = {
+        ...driverIdentity(targetDriverId),
+        scopes: ["dispatch:read", "driver:read", "driver:write"],
+      };
+      const bound = await writer.presenceController.bindAccount(
+        targetIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        `req-r16-bind-${targetDriverId}-${externalOrderId}`,
+      );
+      await writer.presenceController.setOnline(
+        targetIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        `req-r16-on-${targetDriverId}-${externalOrderId}`,
+      );
+      boundByDriver.set(targetDriverId, bound);
+    }
+
+    const ingested = await writer.forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId,
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "standard_taxi",
+        },
+      },
+      `req-r16-ing-${externalOrderId}`,
+    );
+    await writer.forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: candidateDrivers },
+      `req-r16-bcast-${externalOrderId}`,
+    );
+    return {
+      storedOrders,
+      forwarderRepository,
+      auditNotificationService,
+      writer,
+      peer,
+      boundByDriver,
+      bound: boundByDriver.get(candidateDrivers[0]!)!,
+      ingested,
+    };
+  };
+
+  it("discovers order by mirrorOrderId on cold peer during syncNativeStatus(cancelled_by_platform) while keeping unknown IDs 404 (R16-F)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    // Case 1: Cold peer (never called GET) syncs cancelled_by_platform -> writer sees instruction & 0 dispatches
+    {
+      const h = await setupR16MultiInstanceHarness("r16f-cold-peer");
+      const acceptSpy = vi.spyOn(h.writer.sandboxAdapter, "accept");
+
+      const syncRes = await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "cancelled_by_platform" },
+        "req-r16f-cold-sync",
+      );
+      expect(syncRes.data.status).toBe("cancelled_by_platform");
+
+      const writerDetail = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-r16f-writer-detail",
+      );
+      expect(writerDetail.data.localStatus).toBe("cancelled_by_platform");
+      expect(writerDetail.data.driverActionState).toBe("read_only");
+      expect(writerDetail.data.allowedActions).toEqual([]);
+      expect(writerDetail.data.opsInstructions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "cancelled_by_platform",
+            taskId: h.ingested.mirrorOrderId,
+          }),
+        ]),
+      );
+
+      await expect(
+        h.writer.controller.acceptForwardedOrder(
+          h.ingested.mirrorOrderId,
+          idA,
+          {},
+          "req-r16f-accept-after-cancel",
+        ),
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(acceptSpy).not.toHaveBeenCalled();
+
+      // Unknown ID still returns 404 FORWARDED_ORDER_NOT_FOUND
+      await expect(
+        h.peer.controller.syncNativeStatus(
+          "FWD-unknown-r16f",
+          { nativeStatus: "cancelled_by_platform" },
+          "req-r16f-unknown",
+        ),
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "FORWARDED_ORDER_NOT_FOUND",
+      });
+    }
+
+    // Case 2: Controls (warmed peer and writer syncNativeStatus)
+    for (const mode of ["warm_peer", "writer"] as const) {
+      const h = await setupR16MultiInstanceHarness(`r16f-${mode}`);
+      const acceptSpy = vi.spyOn(h.writer.sandboxAdapter, "accept");
+      if (mode === "warm_peer") {
+        await h.peer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          "req-r16f-warm-get",
+        );
+      }
+      const targetController =
+        mode === "warm_peer" ? h.peer.controller : h.writer.controller;
+      const syncRes = await targetController.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "cancelled_by_platform" },
+        `req-r16f-sync-${mode}`,
+      );
+      expect(syncRes.data.status).toBe("cancelled_by_platform");
+      const view = await h.writer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        `req-r16f-get-${mode}`,
+      );
+      expect(view.data.opsInstructions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: "cancelled_by_platform" }),
+        ]),
+      );
+      expect(acceptSpy).not.toHaveBeenCalled();
+    }
+  });
+
+  it("attributes acceptedDriverId, accept audit, actionReceipt, and visible trip when syncNativeStatus(confirmed_by_platform) lands while adapter.accept return is blocked, without overwriting lost_race/cancelled_by_platform (R16-C)", async () => {
+    const driverA = "drv-demo-001";
+    const idA: BootstrapRequestIdentity = {
+      ...driverIdentity(driverA),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+
+    for (const syncCaller of [
+      "writer",
+      "warm_peer",
+      "cold_peer",
+    ] as const) {
+      const h = await setupR16MultiInstanceHarness(
+        `r16c-confirm-${syncCaller}`,
+      );
+      if (syncCaller === "warm_peer") {
+        await h.peer.controller.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          `req-r16c-warm-${syncCaller}`,
+        );
+      }
+
+      let adapterExecutedResolve!: () => void;
+      const adapterExecuted = new Promise<void>((r) => {
+        adapterExecutedResolve = r;
+      });
+      let releaseReturn!: () => void;
+      const returnGate = new Promise<void>((r) => {
+        releaseReturn = r;
+      });
+      const acceptCalls: string[] = [];
+      const origAccept = h.writer.sandboxAdapter.accept.bind(
+        h.writer.sandboxAdapter,
+      );
+      vi.spyOn(h.writer.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          acceptCalls.push(input.driverId);
+          const res = await origAccept(input);
+          adapterExecutedResolve();
+          await returnGate;
+          return res;
+        },
+      );
+
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        `req-r16c-acc-${syncCaller}`,
+      );
+      await adapterExecuted;
+
+      const syncTarget =
+        syncCaller === "writer" ? h.writer.controller : h.peer.controller;
+      const syncRes = await syncTarget.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        `req-r16c-sync-${syncCaller}`,
+      );
+      expect(syncRes.data.status).toBe("confirmed_by_platform");
+
+      releaseReturn();
+      const acceptRes = await acceptPromise;
+      expect(acceptCalls).toEqual([driverA]);
+      expect(acceptRes.data.outcome).toBe("confirmed_by_platform");
+      expect(acceptRes.data.taskView?.localStatus).toBe(
+        "confirmed_by_platform",
+      );
+      expect(acceptRes.data.taskView?.driverActionState).toBe("in_progress");
+      expect(acceptRes.data.actionReceipt).toMatchObject({
+        status: "completed",
+      });
+      expect(acceptRes.data.actionReceipt?.auditId).toBeTruthy();
+
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        status?: string;
+        acceptedDriverId?: string | null;
+        driverActionAudits?: Array<{ driverId?: string; action?: string }>;
+      };
+      expect(persisted.status).toBe("confirmed_by_platform");
+      expect(persisted.acceptedDriverId).toBe(driverA);
+      expect(persisted.driverActionAudits).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ driverId: driverA, action: "accept" }),
+        ]),
+      );
+
+      for (const reader of [h.writer.controller, h.peer.controller]) {
+        const list = await reader.listDriverTaskViews(
+          idA,
+          undefined,
+          `req-r16c-list-${syncCaller}`,
+        );
+        expect(list.data.items).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              taskId: h.ingested.mirrorOrderId,
+              localStatus: "confirmed_by_platform",
+              driverActionState: "in_progress",
+            }),
+          ]),
+        );
+        const detail = await reader.getDriverTaskView(
+          h.ingested.mirrorOrderId,
+          idA,
+          undefined,
+          `req-r16c-det-${syncCaller}`,
+        );
+        expect(detail.data.localStatus).toBe("confirmed_by_platform");
+      }
+    }
+
+    // Control 1: Release adapter.accept first, then syncNativeStatus(confirmed_by_platform)
+    {
+      const h = await setupR16MultiInstanceHarness("r16c-normal-confirm");
+      const acc = await h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        "req-r16c-ctrl-acc",
+      );
+      expect(acc.data.outcome).toBe("accept_pending");
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        "req-r16c-ctrl-sync",
+      );
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        acceptedDriverId?: string | null;
+      };
+      expect(persisted.acceptedDriverId).toBe(driverA);
+      const detail = await h.peer.controller.getDriverTaskView(
+        h.ingested.mirrorOrderId,
+        idA,
+        undefined,
+        "req-r16c-ctrl-det",
+      );
+      expect(detail.data.localStatus).toBe("confirmed_by_platform");
+    }
+
+    // Control 2: lost_race and cancelled_by_platform during blocked adapter.accept keep acceptedDriverId: null & remain read-only visible
+    for (const terminalStatus of ["lost_race", "cancelled_by_platform"] as const) {
+      const h = await setupR16MultiInstanceHarness(`r16c-${terminalStatus}`);
+      let adapterExecutedResolve!: () => void;
+      const adapterExecuted = new Promise<void>((r) => {
+        adapterExecutedResolve = r;
+      });
+      let releaseReturn!: () => void;
+      const returnGate = new Promise<void>((r) => {
+        releaseReturn = r;
+      });
+      const origAccept = h.writer.sandboxAdapter.accept.bind(
+        h.writer.sandboxAdapter,
+      );
+      vi.spyOn(h.writer.sandboxAdapter, "accept").mockImplementation(
+        async (input) => {
+          const res = await origAccept(input);
+          adapterExecutedResolve();
+          await returnGate;
+          return res;
+        },
+      );
+
+      const acceptPromise = h.writer.controller.acceptForwardedOrder(
+        h.ingested.mirrorOrderId,
+        idA,
+        { expectedOfferEpoch: 1 } as never,
+        `req-r16c-term-acc-${terminalStatus}`,
+      );
+      await adapterExecuted;
+
+      await h.peer.controller.syncNativeStatus(
+        h.ingested.mirrorOrderId,
+        { nativeStatus: terminalStatus },
+        `req-r16c-term-sync-${terminalStatus}`,
+      );
+      releaseReturn();
+
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      const persisted = h.storedOrders.get(h.ingested.mirrorOrderId) as {
+        status?: string;
+        acceptedDriverId?: string | null;
+      };
+      expect(persisted.status).toBe(terminalStatus);
+      expect(persisted.acceptedDriverId).toBeNull();
+
+      const list = await h.writer.controller.listDriverTaskViews(
+        idA,
+        undefined,
+        `req-r16c-term-list-${terminalStatus}`,
+      );
+      expect(list.data.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            taskId: h.ingested.mirrorOrderId,
+            localStatus: terminalStatus,
+            driverActionState: "read_only",
+          }),
+        ]),
+      );
+    }
+  });
 });
