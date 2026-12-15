@@ -4,11 +4,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { NativeConfirmationUtterance } from "@drts/contracts";
+import type {
+  NativeConfirmationUtterance,
+  TrustedExecutionContext,
+} from "@drts/contracts";
 
 import { seedVoiceDispatchWorkFixture } from "../../../../tests/support/voice-dispatch-workitem-postgres-fixture";
 import { callbackOtpProvider } from "../../../../tests/unit/voice-r03-callback-recipient-20261210/verified-callback";
-import { buildTrustedExecutionContext } from "../../../voice-media-worker/src/server/voice-api-client";
 import { VoiceCapabilityGuard } from "../../src/common/auth/voice-capability.guard";
 import { VoiceCapabilityService } from "../../src/common/auth/voice-capability.service";
 import { DatabaseService } from "../../src/common/db";
@@ -160,27 +162,29 @@ describe.skipIf(!connectionString)(
             signal: new AbortController().signal,
           },
         );
+        const trustedContext: TrustedExecutionContext = {
+          voiceSessionId,
+          resourceScopeId: f.scopeId,
+          routeProfileVersion: 1,
+          controlOwner: "ai",
+          leaseEpoch,
+          sessionVersion: session.sessionVersion,
+          providerConnectionGeneration: 1,
+          providerCallId,
+          providerResponseId:
+            confirmationUtterance?.providerResponseId ??
+            `resp_${providerCallId}`,
+          executionRef: `exec_${providerCallId}`,
+          sourceUtteranceRefs: confirmationUtterance
+            ? [confirmationUtterance.sourceUtteranceRef]
+            : [],
+          ...(confirmationUtterance ? { confirmationUtterance } : {}),
+          inputEpoch: session.inputEpoch,
+          lastProcessedInputSequence: session.lastAppliedControlSequence,
+        };
         const result = await gateway.executeToolCall({
           toolCall,
-          trustedContext: buildTrustedExecutionContext({
-            voiceSessionId,
-            resourceScopeId: f.scopeId,
-            routeProfileVersion: 1,
-            leaseEpoch,
-            sessionVersion: session.sessionVersion,
-            providerCallId,
-            ...(confirmationUtterance
-              ? {
-                  confirmationUtterance,
-                  providerResponseId: confirmationUtterance.providerResponseId,
-                  sourceUtteranceRefs: [
-                    confirmationUtterance.sourceUtteranceRef,
-                  ],
-                }
-              : {}),
-            inputEpoch: session.inputEpoch,
-            lastProcessedInputSequence: session.lastAppliedControlSequence,
-          }),
+          trustedContext,
         });
         expect(result.correlation_ref).toBe("exec_" + providerCallId);
         return result;
