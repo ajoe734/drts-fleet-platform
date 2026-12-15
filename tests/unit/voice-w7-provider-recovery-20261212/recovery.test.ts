@@ -2633,8 +2633,10 @@ it.each([1, 2])(
   },
 );
 
-async function queueOnAdmittedLeg(recovered: boolean) {
-  const f = await setup("openai_realtime", admitted());
+async function queueOnAdmittedLeg(recovered: boolean, empty = false) {
+  const start = admitted();
+  if (empty) start.store.snapshot = null;
+  const f = await setup("openai_realtime", start);
   const wire = recovered ? await drop(f) : f.wires[0]!;
   wire.ready();
   await tick();
@@ -3628,10 +3630,13 @@ it.each(["connecting", "active"])(
   },
 );
 
-it.each([false, true])(
+it.each([false, true, "lookup", "edited"] as const)(
   "VA-R06 K restores a change after cancelling the wait (preview=%s)",
   async (preview) => {
-    const { f, wire, cancel, handoffRef } = await queueOnAdmittedLeg(false);
+    const { f, wire, cancel, handoffRef } = await queueOnAdmittedLeg(
+      false,
+      true,
+    );
     const handoff = f.store.execute!;
     const d = domain(f);
     const execute = f.store.execute!;
@@ -3644,23 +3649,42 @@ it.each([false, true])(
         randomBytes(32).toString("base64"),
       );
       vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "offline");
-      onTestFinished(() => vi.unstubAllEnvs());
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
       const contact_ref = await verifyCallbackContact((call) =>
         d.invoke(call, 1, "verify"),
       );
-      wire.propose("handoff", "preview", "prepare_callback", {
+      const args = {
         contact_ref,
         callback_window: "tomorrow",
         pending_goal: "support",
         replace_handoff_ref: handoffRef,
-      });
+      };
+      wire.propose("handoff", "preview", "prepare_callback", args);
       await tick();
       expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+      if (preview === "edited") {
+        wire.propose("handoff", "edit", "prepare_callback", {
+          ...args,
+          task_ref: d.intents[0]!.taskRef,
+          callback_window: "evening",
+        });
+        await tick();
+        expect(wire.outputs().at(-1)).toEqual(["edit", "ok"]);
+      }
       expect(f.store.writes).toHaveLength(0);
     }
     await cancel();
     f.store.execute = execute;
     d.state.session.conversationMode = "active";
+    if (preview === "lookup") {
+      wire.propose("handoff", "lookup", "get_operation_status", {
+        operation_ref: d.intents[0]!.operationRef,
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["lookup", "ok"]);
+    }
     if (preview) {
       wire.propose("handoff", "retired", "present_confirmation", {
         proposal_ref: [...d.proposals.keys()][0],
@@ -3829,22 +3853,24 @@ it.each([
   },
 );
 
-it.each(["booking", "callback", "resource"])(
+it.each(["booking", "callback", "resource", "version"])(
   "VA-R06 K rejects missing or inconsistent durable %s after replacement",
   async (reason) => {
     const { f, wire, confirm, operationRef } =
       await queuedCallback("connecting");
     await confirm();
     expect(wire.outputs().at(-1)).toEqual(["confirm", "ok"]);
-    if (reason === "resource") {
+    if (reason === "resource" || reason === "version") {
       const execute = f.store.execute!;
       f.store.execute = async (request) => {
         const result = await execute(request);
         if (
           request.toolCall.name === "get_operation_status" &&
           request.toolCall.args.operation_ref === operationRef
-        )
-          result.data.resource_ref = "different";
+        ) {
+          if (reason === "version") f.session.session_version--;
+          else result.data.resource_ref = "different";
+        }
         return result;
       };
     } else {
