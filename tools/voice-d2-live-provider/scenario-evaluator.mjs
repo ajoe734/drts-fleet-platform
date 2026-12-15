@@ -166,6 +166,13 @@ function hasValidGeneration(obs) {
 function hasValidProviderTurn(obs) {
   return isHexDigest(obs.provider_turn_sha256);
 }
+// api-observer-proxy.mjs's projectToolExecutionRequest only ever sets
+// `session_sha256` from a genuine voice session id (hashOpaqueId of the real
+// path-segment sessionId) -- never forged. This is the API's own notion of
+// "same live session", independent of the provider wire's connection_sha256.
+function hasValidSessionHash(obs) {
+  return isHexDigest(obs.session_sha256);
+}
 
 // A tool_dispatched/api_response_received marker's correlation_sha256 can
 // coincidentally equal this call's digest via live-observation-bridge.mjs's
@@ -313,8 +320,37 @@ function evaluateArgumentDispatchBinding(
   let sawOrderViolation = false;
   let sawContamination = false;
   let sawApiDispatchViolation = false;
+  let sawBindingIdentityConflict = false;
   let validPassGroup = false;
   let anyBoundSuccessfulDispatchWitnessed = false;
+
+  // Cross-CALL-GROUP identity bindings, proven independently within each
+  // call's own group above but never compared against a DIFFERENT call's
+  // group until now. openai-realtime-duplex-session.ts only ever hands out
+  // a new connection_sha256 together with an incremented generation on
+  // reconnect (:392-427,473-476,825-826) -- within one live session, a
+  // single wire connection can never genuinely correspond to two different
+  // generations, nor can a single (session, generation) pair genuinely
+  // correspond to two different sockets. Likewise, native-provider-
+  // observation.ts's wire turn is hash(connection:response_id) and
+  // api-observer-proxy.mjs's API turn is hash(response_id) (:62-81,154-175,
+  // 141-189) -- two different hashes of related but non-identical inputs
+  // that must NEVER be byte-compared directly, but whose OWN internal
+  // equality must still agree: the SAME wire turn under the SAME connection
+  // can only ever have come from one response_id, so it cannot genuinely
+  // correspond to two different API turns, and two DIFFERENT wire turns
+  // under that same connection cannot genuinely correspond to the same API
+  // turn. Each map's key includes every dimension the invariant depends on
+  // (session for the connection<->generation bindings; connection for the
+  // turn bindings) so an unrelated normal reconnect (new connection AND new
+  // generation), a normal turn change (new wire turn AND new API turn), or
+  // the same generation number reused by a different session never collides
+  // with a prior entry -- only a genuine, already-proven contradiction on
+  // the SAME key does.
+  const connectionGenerationBySessionConnection = new Map();
+  const connectionBySessionGeneration = new Map();
+  const apiTurnByConnectionWireTurn = new Map();
+  const wireTurnByConnectionApiTurn = new Map();
 
   for (const callId of callIds) {
     const rows = providerRowsByCall.get(callId) ?? [];
@@ -502,6 +538,73 @@ function evaluateArgumentDispatchBinding(
     const obsIsGenuine =
       obs !== undefined && hasValidGeneration(obs) && hasValidProviderTurn(obs);
 
+    // Cross-call binding checks: this call's own group already proved (via
+    // the contamination check above) it has at most one genuine wire
+    // connection and at most one genuine wire turn, and `obsIsGenuine`
+    // already proved this call's own apiObservations entry carries a
+    // genuine generation and API turn. Comparing THOSE already-proven values
+    // against a DIFFERENT call's already-proven values in the SAME case is
+    // the only way to see a contradiction that is invisible from inside
+    // either call's own group alone. This never requires a second call, a
+    // shared turn, or a shared generation across the whole case -- it only
+    // ever fires when two calls' own proven identities genuinely disagree on
+    // the same key.
+    const [connection] = connectionIds;
+    const [wireTurn] = turnIds;
+    if (connection !== undefined && obsIsGenuine && hasValidSessionHash(obs)) {
+      const session = obs.session_sha256;
+      const generation = obs.generation;
+      const connectionKey = `${session}:${connection}`;
+      const priorGenerationForConnection =
+        connectionGenerationBySessionConnection.get(connectionKey);
+      if (
+        priorGenerationForConnection !== undefined &&
+        priorGenerationForConnection !== generation
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        connectionGenerationBySessionConnection.set(connectionKey, generation);
+      }
+
+      const generationKey = `${session}:${generation}`;
+      const priorConnectionForGeneration =
+        connectionBySessionGeneration.get(generationKey);
+      if (
+        priorConnectionForGeneration !== undefined &&
+        priorConnectionForGeneration !== connection
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        connectionBySessionGeneration.set(generationKey, connection);
+      }
+    }
+    if (connection !== undefined && wireTurn !== undefined && obsIsGenuine) {
+      const apiTurn = obs.provider_turn_sha256;
+      const wireTurnKey = `${connection}:${wireTurn}`;
+      const priorApiTurnForWireTurn =
+        apiTurnByConnectionWireTurn.get(wireTurnKey);
+      if (
+        priorApiTurnForWireTurn !== undefined &&
+        priorApiTurnForWireTurn !== apiTurn
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        apiTurnByConnectionWireTurn.set(wireTurnKey, apiTurn);
+      }
+
+      const apiTurnKey = `${connection}:${apiTurn}`;
+      const priorWireTurnForApiTurn =
+        wireTurnByConnectionApiTurn.get(apiTurnKey);
+      if (
+        priorWireTurnForApiTurn !== undefined &&
+        priorWireTurnForApiTurn !== wireTurn
+      ) {
+        sawBindingIdentityConflict = true;
+      } else {
+        wireTurnByConnectionApiTurn.set(apiTurnKey, wireTurn);
+      }
+    }
+
     if (obsIsGenuine && !isSuccessfulDispatchObservation(obs)) {
       // A failed/rejected/error-coded dispatch for this exact call
       // contradicts a timeline that claims tool_result_sent -- never masked
@@ -541,12 +644,19 @@ function evaluateArgumentDispatchBinding(
     validPassGroup = true;
   }
 
-  if (sawContamination || sawOrderViolation || sawApiDispatchViolation) {
+  if (
+    sawContamination ||
+    sawOrderViolation ||
+    sawApiDispatchViolation ||
+    sawBindingIdentityConflict
+  ) {
     const reason = sawContamination
       ? "cross_connection_or_tool_call_identity_conflict"
       : sawOrderViolation
         ? "tool_dispatched_before_arguments_complete_or_result_before_dispatch"
-        : "api_dispatch_observation_failed_duplicated_or_unbound_for_call";
+        : sawApiDispatchViolation
+          ? "api_dispatch_observation_failed_duplicated_or_unbound_for_call"
+          : "cross_call_connection_session_generation_or_turn_binding_conflict";
     return verdict("fail", reason, [
       { name: "same_call_identity_across_stages", passed: !sawContamination },
       { name: "correct_dispatch_order", passed: !sawOrderViolation },
@@ -558,6 +668,10 @@ function evaluateArgumentDispatchBinding(
         // was never reached (e.g. a different violation short-circuited
         // the loop before apiObservations were ever checked).
         passed: anyBoundSuccessfulDispatchWitnessed && !sawApiDispatchViolation,
+      },
+      {
+        name: "consistent_connection_session_generation_and_turn_binding",
+        passed: !sawBindingIdentityConflict,
       },
     ]);
   }
@@ -575,6 +689,10 @@ function evaluateArgumentDispatchBinding(
         { name: "api_response_precedes_result", passed: true },
         {
           name: "bound_successful_api_dispatch_observation",
+          passed: true,
+        },
+        {
+          name: "consistent_connection_session_generation_and_turn_binding",
           passed: true,
         },
       ],

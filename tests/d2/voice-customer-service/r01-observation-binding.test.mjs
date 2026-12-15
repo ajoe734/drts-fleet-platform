@@ -48,6 +48,7 @@ const TURN_A = digest("provider-turn-a");
 const TURN_B = digest("provider-turn-b");
 const API_TURN_A = digest("api-turn-a");
 const API_TURN_B = digest("api-turn-b");
+const SESSION_A = digest("session-a");
 
 const run = (events, overrides = {}) =>
   evaluateAllCases({
@@ -154,6 +155,7 @@ function apiObservationFor({
   statusCode = 200,
   outcome = "ok",
   errorCode,
+  sessionHash,
 } = {}) {
   return {
     kind: "tool_execution",
@@ -165,6 +167,7 @@ function apiObservationFor({
     status_code: statusCode,
     outcome,
     ...(errorCode !== undefined ? { error_code: errorCode } : {}),
+    ...(sessionHash !== undefined ? { session_sha256: sessionHash } : {}),
   };
 }
 
@@ -1727,6 +1730,198 @@ test("a generation-unbound dispatch marker placed AFTER arguments_complete also 
   });
   assert.equal(result.status, "not_run");
   assert.equal(result.reason, "no_hosted_evidence");
+});
+
+// --- Codex round-7 reopen: a call group's own connection/turn and its own
+// apiObservations' generation/API-turn can each be internally self-
+// consistent (no contamination, no ambiguity, no order violation) and STILL
+// jointly contradict a DIFFERENT call group's equally self-consistent
+// identity in the SAME case -- a single wire connection cannot genuinely
+// belong to two different (session, generation) pairs, a single (session,
+// generation) pair cannot genuinely belong to two different wire
+// connections, and under one wire connection a single wire turn cannot
+// genuinely correspond to two different API turns (nor the reverse). Call
+// A below is a complete, correctly-ordered pass by itself; call B shares
+// call A's wire connection/turn/generation but is deliberately missing its
+// own argument_delta, so B can never become a validPassGroup on its own --
+// its proven connection/session/generation/turn identity must still be
+// compared against A's. ---
+
+const SESSION_B = digest("session-b");
+
+// Builds call A's full, correctly-ordered timeline plus call B's
+// delta-less [arguments_complete, tool_dispatched, api_response_received,
+// tool_result_sent] timeline (and both calls' apiObservations), letting
+// each caller independently vary only the ONE binding dimension under
+// test on B's side.
+function sharedCaseTwoCallBindingFixture({
+  bConnectionId = CONN_A,
+  bWireTurn = TURN_A,
+  bGeneration = 1,
+  bApiTurn = API_TURN_A,
+  bSessionHash = SESSION_A,
+} = {}) {
+  const events = [
+    delta({ callId: CALL_A, connectionId: CONN_A, turn: TURN_A, sequence: 2 }),
+    complete({
+      callId: CALL_A,
+      connectionId: CONN_A,
+      toolName: TOOL,
+      turn: TURN_A,
+      sequence: 3,
+    }),
+    complete({
+      callId: CALL_B,
+      connectionId: bConnectionId,
+      toolName: "resolve_location",
+      turn: bWireTurn,
+      sequence: 4,
+    }),
+    dispatched({ callId: CALL_A, generation: 1 }),
+    apiResponseReceived({ callId: CALL_A, generation: 1 }),
+    resultSent({
+      callId: CALL_A,
+      connectionId: CONN_A,
+      toolName: TOOL,
+      turn: TURN_A,
+      sequence: 5,
+    }),
+    dispatched({ callId: CALL_B, generation: bGeneration }),
+    apiResponseReceived({ callId: CALL_B, generation: bGeneration }),
+    resultSent({
+      callId: CALL_B,
+      connectionId: bConnectionId,
+      toolName: "resolve_location",
+      turn: bWireTurn,
+      sequence: 6,
+    }),
+  ];
+  const apiObservations = [
+    apiObservationFor({
+      callId: CALL_A,
+      generation: 1,
+      toolName: TOOL,
+      turn: API_TURN_A,
+      sessionHash: SESSION_A,
+    }),
+    apiObservationFor({
+      callId: CALL_B,
+      generation: bGeneration,
+      toolName: "resolve_location",
+      turn: bApiTurn,
+      sessionHash: bSessionHash === null ? undefined : bSessionHash,
+    }),
+  ];
+  return { events, apiObservations };
+}
+
+test("two calls sharing one wire connection/turn/generation/session, with B missing its own delta, pass cleanly on A alone (finding, round 7 baseline)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("the same session's single wire connection cannot genuinely be bound to two different generations (finding 1, round 7)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bGeneration: 2,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same session and generation cannot genuinely be bound to two different wire sockets (finding 1, round 7 reverse)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same wire connection and wire turn cannot genuinely correspond to two different API turns (finding 2, round 7)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bApiTurn: API_TURN_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("two different wire turns under the same wire connection cannot genuinely collapse into one API turn (finding 2, round 7 reverse)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bWireTurn: TURN_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("changing B's wire turn AND its own API turn together to a fresh, consistent pair stays a clean pass (finding 2, round 7 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("a normal reconnect (new connection AND new generation together, same session) is not a binding conflict (round 7 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bGeneration: 2,
+    bApiTurn: API_TURN_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("the same generation number reused by a different session is not a binding conflict (round 7 regression guard)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+    bSessionHash: SESSION_B,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("a binding conflict is never raised when neither apiObservations entry carries a session_sha256 at all (missing association stays unverified, not a violation)", () => {
+  // With neither side proving a genuine session identity, the
+  // connection<->generation cross-check has nothing to compare and must
+  // stay silent -- even though B's generation (2) differs from A's (1),
+  // which WOULD be flagged as a conflict if both carried the same
+  // session_sha256 (see the round-7 finding-1 test above). B's own missing
+  // delta still keeps B itself from passing, but nothing here must
+  // manufacture a case-level fail.
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture({
+    bGeneration: 2,
+    bSessionHash: null,
+  });
+  apiObservations[0] = apiObservationFor({
+    callId: CALL_A,
+    generation: 1,
+    toolName: TOOL,
+    turn: API_TURN_A,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
 });
 
 test("Gemini Live stays not_run with the original protocol-boundary reason regardless of event shape", () => {
