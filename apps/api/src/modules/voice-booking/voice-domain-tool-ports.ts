@@ -1769,8 +1769,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const matches = intents.filter(
         (i) => i.taskRef === taskRef || i.operationRef === operationRef,
       );
+      // The snapshot may still point to the active-mode draft. Every
+      // waiting edit, including the first transition, needs the live queue.
       const waitingEdit =
-        !task &&
         matches.length > 0 &&
         mode === "handoff_wait" &&
         tool === "prepare_callback";
@@ -1928,7 +1929,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           )
         : task?.activeProposalRef;
       if (!previousRef)
-        return task?.status === "collecting" &&
+        return !waitingEdit &&
+          task?.status === "collecting" &&
           active?.intentId !== intent.intentId
           ? save(operationRef, tx, intent)
           : conflict();
@@ -1962,8 +1964,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // Only the time window may change. Pin the recipient, verification
         // event, contact revision, queue and purpose from the original preview.
         const contact = details.payload.contactRef;
+        // Only the active-mode proposal can acquire a queue binding.
+        // Later previews must carry it unchanged, even when the snapshot
+        // still names the pre-wait proposal.
+        const enteringWait =
+          prior.payload.replaceHandoffRef === null &&
+          prior.payload.waitingHandoffRef === undefined &&
+          prior.payload.waitingLeaseEpoch === undefined;
         if (
           typeof contact !== "string" ||
+          details.payload.waitingLeaseEpoch !== live.leaseEpoch ||
+          (enteringWait &&
+            (!details.payload.waitingHandoffRef ||
+              (restored && task?.activeProposalRef !== previousRef))) ||
           !["prepared", "presenting", "awaiting_confirmation"].includes(
             prior.status,
           ) ||
@@ -1973,6 +1986,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           computePayloadHash(prior.payload) !== prior.payloadHash ||
           computePayloadHash({
             ...prior.payload,
+            ...(enteringWait
+              ? {
+                  waitingHandoffRef: details.payload.waitingHandoffRef,
+                  waitingLeaseEpoch: live.leaseEpoch,
+                }
+              : {}),
             callbackWindow: details.payload.callbackWindow,
           }) !== details.payloadHash
         )
@@ -2951,8 +2970,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       callbackWindow: args.callback_window,
       pendingGoal: args.pending_goal,
       replaceHandoffRef: args.replace_handoff_ref ?? null,
-      ...(waitingHandoffRef
-        ? { waitingHandoffRef, waitingLeaseEpoch: context.claims.leaseEpoch }
+      ...(waitingHandoffRef ? { waitingHandoffRef } : {}),
+      ...(waitingHandoffRef || args.replace_handoff_ref
+        ? { waitingLeaseEpoch: context.claims.leaseEpoch }
         : {}),
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();

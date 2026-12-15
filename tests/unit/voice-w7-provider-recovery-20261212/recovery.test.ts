@@ -5517,10 +5517,14 @@ it.each(
     });
     await tick();
     const allowed = ["window", "presented"].includes(scenario);
-    expect(wire.outputs().at(-1)).toEqual([
-      "edit",
-      allowed ? "ok" : "rejected",
-    ]);
+    if (scenario === "owner") {
+      expect(f.adapter.isTerminated()).toBe(true);
+      expect(wire.outputs().at(-1)).toEqual(["preview", "ok"]);
+    } else
+      expect(wire.outputs().at(-1)).toEqual([
+        "edit",
+        allowed ? "ok" : "rejected",
+      ]);
     expect(d.rows.size).toBe(1);
     expect(d.proposals.size).toBe(allowed ? 3 : 2);
     expect(f.store.writes).toHaveLength(1);
