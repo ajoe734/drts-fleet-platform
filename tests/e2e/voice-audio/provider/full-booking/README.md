@@ -1,6 +1,6 @@
 # VOICE-E2E-LIVE-PROVIDER-001-DEV-4
 
-基準為 2026-12-15 的 `origin/dev`，完整版本 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。
+初版基準為 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。2026-12-15 為重驗 #4006，已併入 `origin/dev` 的 `0f712b9ed5c8ae03e966f54e05e14f240fd1d413`。
 這是 B01 即時叫車及同一路程拒絕的兩通合成測試。候選 SHA 取 PR head，合併點另計。
 只有 [PR 工作流程](../../../../../.github/workflows/voice-full-booking-sim.yml) 執行通話。不要在 VM 啟動容器、媒體或產品服務。
 
@@ -63,24 +63,37 @@ timeout 70 env TSX_TSCONFIG_PATH="$PWD/$F/loader.json" node --import tsx --test 
 - 在 `bootstrap-auth.guard.ts:727`，開放路由攜帶 Bearer 時先執行一般 `verifyAccessToken`。語音憑證的 `aud=voice-tool-gateway` 和一般登入憑證的契約不同。兩種入口都需要產品端核對。保留原有認證、權限、重放保護、建單及拒絕斷言，交 Supervisor 協調。
 - Node 22.23.2 上探針退出碼 1，四項對照通過，八個合法入口失敗，父測試也標為失敗。下方三組離線回歸分別 15、19、381 項通過，型別、lint、格式及差異檢查退出碼均為 0。主工作區增量證據在 `.local/voice-e2e-live-provider-001-dev-4/b489f69a8/20261215T0326Z/` 的 `receipt.json`、`repro-diagnostics.log`、`production.log`、`guard-routes.log` 與 `verify-anchor.log`。產品碼和 `apiEnvironment` 與舊版一致。尚未完成任何一通的建單、派單或覆誦後拒絕。
 
+### PR #3991 併入 #4006 後的認證回歸
+
+Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platform/pull/4006) 以 `7b6065dfc8ff7642ee8785cc5b43e4868fc0a0a9` 合入 dev。用前節相同命令和未修改的探針，在 Node 22.23.2 比對 `6fb21695dce2a32fc0bd0f4deebec5443c91ca26`（退出 1）與合併後的 `93705a4140e422853df9ffcfd95fc01c03b369a4`（退出 0）。兩次均未啟動服務。
+
+| 觸發情境                           | 正式依據                                                                                                                 | 合併前後與對照                                                                                                                                 | 待驗                                       |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| 同一張工作負載憑證連續呼叫六個入口 | `resolveRouteAuthPolicy` 只對列舉的路由套用 `VOICE_WORKLOAD_ROUTE_KEY`，`tryGoogleWorkloadIdentityFallback` 驗證服務身分 | 六個 401 變成六個通過，測試 JWKS 讀取從零次變成一次。錯誤受眾仍遭全域守衛拒絕。直接呼叫 adapter 的錯誤主體、受眾、方法、路徑及重放對照仍遭拒絕 | Job 實際工作負載身分、admission 及 session |
+| 工具及覆誦完成請求攜帶通話憑證     | `VoiceBookingController` 以 `VoiceCapabilityRoute` 標記兩個入口，`BootstrapAuthGuard` 將憑證留給專用驗證器               | 兩個 401 變成兩個通過。工作負載憑證仍無法通過通話簽章驗證                                                                                      | 受理工具、覆誦及資料庫授權狀態             |
+
+`669eb4c1852f3cf5fbe484007052cb920fd5d44f` 的 `guard-probe.mjs` 另核對工作負載僅有 `voice:capability:issue`、讀取簽章公鑰、通話憑證維持原值且未賦予 IAM 身分。`Containerfile` 建置時一併執行探針。下方三組分別通過 28（含探針父測試）、19、381 項。另在 `apps/api` 執行 `timeout 100 node ../../node_modules/vitest/vitest.mjs run tests/unit/voice-worker-route-auth.test.ts --maxWorkers=1 --no-cache`，合併版通過 46 項。全部退出 0，無略過。
+
+主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/6fb21695d/20261215T1031Z/`。見 `guard-before.log`、`guard-merged.log`、`voice-worker-auth.log`、`build-tests.log`、`preflight-anchor.log`、`readback-anchor.log`。前三輪依首次建置失敗紀錄及兩份原收據重算合計 US$0，見 `history.log` 和 `cost-inputs.sha256`。新通話的用量與業務結果以同 SHA 的 hosted 收據為準。
+
 ### 逐項驗收
 
-| 驗收項               | 正式依據與改動                                                                                                                                                               | 基準與本版差異                                                                          | 檢查與證據                                        | 待驗                                  |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------- |
-| 同通建單及派單       | `database.ts` 以 V0086、V0147 連結會話，`offered` 呼叫 D1 `createdBooking`，檢查合成司機車輛、派單工作、有效 offer 與司機任務                                                | #3910 run 49219405082 的 SIM-02 無自主工具，#3853 是元件驗證。本版未建單就失敗          | `offline.mjs` 驗證缺單、錯會話及漏派拒收          | hosted 正例收據                       |
-| 問句與覆誦           | `media.mjs`、`conversation.mjs`、`policy.mjs`、原生工具觀察器                                                                                                                | 取代預排輪次，確認或否定必須在播放證據之後                                              | 問句分支、逾時、錯誤確認代次及已換票測試          | 真實模型選擇與雙向 RTP                |
-| 拒絕                 | `VoiceConfirmationService.respondToProposalConfirmation` 的 invalidated/reject 及全庫 `effects`                                                                              | 沒來電、沒有票據或未決均不算拒絕                                                        | 逐一驗證訂單、派單、任務與 receipt 計數非零時失敗 | hosted 拒絕收據                       |
-| 隔離、預算與公開資料 | `provider-observation.mjs`、`run.mjs`、`collect.py` 與 D2 的隱私掃描                                                                                                         | 只有結構化收據可寫入工作日誌                                                            | 首次嘗試、累積上限、媒體雜湊及隱私拒絕測試        | 同 SHA 的 CI、Claude 獨立審查與合併   |
-| VM 與外部副作用      | PR 的 `isolated-call`、`api-boundary.mjs` 及 `entry.sh`                                                                                                                      | 沿用私有一次性 Job 且只開放既定出口。未改共用服務、資料庫或產品                         | 本機限時離線檢查，未手動 dispatch                 | 新 SHA 的 PR 工作流程                 |
-| 範圍與交接           | 本文件開頭三張卡的接點、PR #3991                                                                                                                                             | 變更僅限 full-booking 與專用 workflow                                                   | 差異路徑及提交 trailers 檢查                      | 由同 SHA 收據、CI、獨立審查與合併確認 |
-| 產品行為風險         | 上列認證重現。另見 `VoicePbxAdmissionService` 建立 CRM 的 unknown、`VoiceSessionRepository.findAssertedCallerPhone` 與 `VoiceDomainToolPorts.executeConfirmedProposalEffect` | 兩階段憑證遭全域 guard 拒絕，未帶入來電號碼是否影響建單尚不明。未修改產品或寫入來電號碼 | `guard-probe.mjs` 及 `offline.mjs`                | 產品端處理後重驗兩通                  |
+| 驗收項               | 正式依據與改動                                                                                                                                                                                                      | 基準與本版差異                                                                 | 檢查與證據                                        | 待驗                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------- | --------------------------------------------------------- |
+| 同通建單及派單       | `database.ts` 以 V0086、V0147 連結會話，`offered` 呼叫 D1 `createdBooking`，檢查合成司機車輛、派單工作、有效 offer 與司機任務                                                                                       | #3910 run 49219405082 的 SIM-02 無自主工具，#3853 是元件驗證。本版未建單就失敗 | `offline.mjs` 驗證缺單、錯會話及漏派拒收          | hosted 正例收據                                           |
+| 問句與覆誦           | `media.mjs`、`conversation.mjs`、`policy.mjs`、原生工具觀察器                                                                                                                                                       | 取代預排輪次，確認或否定必須在播放證據之後                                     | 問句分支、逾時、錯誤確認代次及已換票測試          | 真實模型選擇與雙向 RTP                                    |
+| 拒絕                 | `VoiceConfirmationService.respondToProposalConfirmation` 的 invalidated/reject 及全庫 `effects`                                                                                                                     | 沒來電、沒有票據或未決均不算拒絕                                               | 逐一驗證訂單、派單、任務與 receipt 計數非零時失敗 | hosted 拒絕收據                                           |
+| 隔離、預算與公開資料 | `provider-observation.mjs`、`run.mjs`、`collect.py` 與 D2 的隱私掃描                                                                                                                                                | 只有結構化收據可寫入工作日誌                                                   | 首次嘗試、累積上限、媒體雜湊及隱私拒絕測試        | 同 SHA 的 CI、Claude 獨立審查與合併                       |
+| VM 與外部副作用      | PR 的 `isolated-call`、`api-boundary.mjs` 及 `entry.sh`                                                                                                                                                             | 沿用私有一次性 Job 且只開放既定出口。未改共用服務、資料庫或產品                | 本機限時離線檢查，未手動 dispatch                 | 新 SHA 的 PR 工作流程                                     |
+| 範圍與交接           | 本文件開頭三張卡的接點、PR #3991                                                                                                                                                                                    | 變更僅限 full-booking 與專用 workflow                                          | 差異路徑及提交 trailers 檢查                      | 由同 SHA 收據、CI、獨立審查與合併確認                     |
+| 產品行為風險         | `VoicePbxAdmissionService.ensureCrmCallRow` 建立 CRM 的 `unknown`，`VoiceSessionRepository.findAssertedCallerPhone` 回傳 null，`VoiceDomainToolPorts.executeConfirmedProposalEffect` 缺號碼時回 `IDENTITY_REQUIRED` | 兩階段認證已通過離線探針。未補寫來電號碼或修改產品                             | `guard-probe.mjs` 及 `offline.mjs`                | 核對 hosted 收據的 `caller_present`、工具結果和資料庫計數 |
 
-程式檢查版 `07e71edd7ad0b37b0d71c683e89b861001a26ff9`，Node 22.23.2。下列離線三組分別 13、19、381 項通過，退出碼皆為 0。因本機套件連結缺漏，使用現有 pnpm 套件目錄及解析設定。實際命令與結果見上述證據目錄的 `offline-anchor.log` 和 `verify-anchor.log`。最終候選、PR、CI 及後續審查以同卡狀態紀錄為準。
+早期檢查版 `07e71edd7ad0b37b0d71c683e89b861001a26ff9` 尚未加入探針，三組分別 13、19、381 項通過。併入 #4006 後的命令如下。最終候選、PR、CI 及後續審查以同卡狀態紀錄為準。
 
 ```sh
 F=tests/e2e/voice-audio/provider/full-booking
 V=tests/e2e/voice-audio
-timeout 90 env TSX_TSCONFIG_PATH="$PWD/$F/loader.json" node --import tsx --test "$F/offline.mjs"
+timeout 90 env TSX_TSCONFIG_PATH="$PWD/$F/loader.json" node --import tsx --test "$F/offline.mjs" "$F/guard-probe.mjs"
 timeout 90 node --test "$V/provider/preflight.test.mjs" tests/d2/voice-customer-service/budget-and-privacy.test.mjs
 timeout 120 env -u DATABASE_URL -u VOICE_AUDIO_PG_CONTROL_URL VOICE_AUDIO_HOSTED_PG=0 pnpm exec vitest run "$V/provider/native-tool-events.test.ts" "$V/provider/worker-profile.test.ts" "$V/api-db/readback.test.ts" "$V/api-db/dispatch.test.ts" --maxWorkers=2 --no-cache
 ```
