@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   nativeConfirmationUtteranceSchema,
   type TrustedExecutionContext,
@@ -267,7 +268,15 @@ export async function canConfirmRebookStep(
       computePayloadHash(b)
   )
     return false;
-  if (cancelling) return proposal.payload.replacementHash === other.payloadHash;
+  // Never execute a draft over an existing command, even if its intent
+  // projection has fallen behind the durable receipt.
+  if (await repo.findOperationReceiptByExecutionRef(sid, refs.createOp, tx))
+    return false;
+  if (cancelling)
+    return (
+      proposal.payload.replacementHash === other.payloadHash &&
+      !(await repo.findOperationReceiptByExecutionRef(sid, refs.cancelOp, tx))
+    );
 
   const receipt = await repo.findOperationReceiptByExecutionRef(
     sid,
@@ -299,4 +308,66 @@ export async function canConfirmRebookStep(
         answer.providerResponseId !== first.providerResponseId &&
         answer.providerCallId !== first.providerCallId))
   );
+}
+
+// The failure projection and event share the confirmation's session lock.
+// A write/read error must roll the entire attempt back, including consumption.
+export async function recordRebookFailure(
+  repo: VoiceBookingRepository,
+  tx: VoiceQueryExecutor,
+  proposal: VoiceProposalRecord,
+  causationRef: string,
+  errorCode: string,
+  data: Record<string, unknown>,
+) {
+  const { intentId, voiceSessionId, taskRef, operationRef, effect } = proposal;
+  await repo.bindIntentResource(
+    {
+      intentId,
+      status: "failed",
+      expectedUnboundStatus:
+        effect === "create_booking" ? "drafting" : "collecting",
+    },
+    tx,
+  );
+  const receipt = await repo.findOperationReceiptByExecutionRef(
+    voiceSessionId,
+    operationRef,
+    tx,
+  );
+  if (
+    receipt?.state !== "failed" ||
+    receipt.effect !== effect ||
+    receipt.operationRef !== operationRef ||
+    receipt.taskRef !== taskRef
+  )
+    throw new Error("Rebooking failure receipt could not be verified");
+  const projection = {
+    ...data,
+    effect,
+    error_code: errorCode,
+    receipt_status: receipt.state,
+  };
+  const event = await repo.appendApplicationEvent(
+    {
+      eventRef: `evt_${randomUUID().slice(0, 12)}`,
+      voiceSessionId,
+      taskRef,
+      operationRef,
+      resourceVersion: String(receipt.receiptVersion),
+      causationRef,
+      eventType: `${effect}_failed`,
+      publicProjection: projection,
+      occurredAt: new Date().toISOString(),
+    },
+    tx,
+  );
+  if (
+    event.voiceSessionId !== voiceSessionId ||
+    event.operationRef !== operationRef ||
+    event.eventType !== `${effect}_failed` ||
+    event.publicProjection.receipt_status !== receipt.state
+  )
+    throw new Error("Rebooking failure event could not be verified");
+  return projection;
 }

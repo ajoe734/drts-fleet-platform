@@ -38,6 +38,7 @@ import {
   type RebookBinding,
   type RebookRequest,
 } from "./voice-rebook-preflight";
+import { recordRebookFailure } from "./voice-rebook-confirmation";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
@@ -3074,6 +3075,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       context.verifiedCallScope?.resourceScope.brandId ?? "default";
     const callId = session?.callId ?? context.claims.voiceSessionId;
 
+    let uncertainFailure: Record<string, unknown> | undefined;
     let onConfirmedInvoked = false;
     let onConfirmedResult:
       | Awaited<
@@ -3094,6 +3096,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         signal: context.signal,
         onConfirmed: async (tx, proposal, confirmationId) => {
           onConfirmedInvoked = true;
+          // Only a classified rejection keeps the answer consumed. Thrown
+          // errors (including a create receipt write failure) still roll
+          // back the whole confirmation and allow the original retry.
+          const binding = isRebook(proposal)
+            ? (proposal.payload.rebook as RebookBinding)
+            : null;
+          if (binding) await tx.query("SAVEPOINT voice_rebook_effect");
           const effectOutcome = await this.executeConfirmedProposalEffect(
             proposal,
             confirmationId,
@@ -3103,48 +3112,61 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             tx,
           );
           if (!effectOutcome.ok) {
-            if (proposal.effect === "create_booking" && isRebook(proposal)) {
-              const binding = proposal.payload.rebook as RebookBinding;
-              throw new ConfirmedEffectRejectedError({
-                ...effectOutcome,
-                data: {
-                  original_booking_ref: binding.bookingRef,
-                  original_status: "cancelled",
-                  cancellation_operation_ref: rebookRefs(binding.attemptRef)
-                    .cancelOp,
-                  operation_ref: proposal.operationRef,
-                  receipt_status: "failed",
-                },
-              });
-            }
-            throw new ConfirmedEffectRejectedError(effectOutcome);
+            if (!binding) throw new ConfirmedEffectRejectedError(effectOutcome);
+            const refs = rebookRefs(binding.attemptRef);
+            uncertainFailure = {
+              original_booking_ref: binding.bookingRef,
+              operation_ref: proposal.operationRef,
+              ...(proposal.effect === "create_booking"
+                ? {
+                    original_status: "cancelled",
+                    cancellation_operation_ref: refs.cancelOp,
+                  }
+                : { replacement_operation_ref: refs.createOp }),
+            };
+            // Undo any staged domain changes without releasing the session
+            // lock or committing an unverified failure.
+            await tx.query("ROLLBACK TO SAVEPOINT voice_rebook_effect");
+            const data = await recordRebookFailure(
+              repo,
+              tx,
+              proposal,
+              corr,
+              effectOutcome.errorCode,
+              uncertainFailure,
+            );
+            onConfirmedResult = { ...effectOutcome, data };
+            return onConfirmedResult;
           }
           onConfirmedResult = effectOutcome;
           return effectOutcome;
         },
       });
     } catch (err) {
+      if (uncertainFailure) {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+          error_message: "換車結果尚未確認，請分別查詢取消及重訂進度。",
+          suggested_next_actions: ["get_operation_status"],
+          correlation_ref: corr,
+          data: { ...uncertainFailure, receipt_status: "unknown" },
+        };
+      }
       if (err instanceof ConfirmedEffectRejectedError) {
         const failedProposal = await repo
           .findProposalByRef?.(args.proposal_ref)
           .catch(() => null);
-        // Both bookkeeping writes below are outside the rolled-back
-        // confirmation transaction (it already reverted the proposal to
-        // its pre-attempt, reconfirmable state). Whether this reports a
-        // durable terminal failure must depend on whether they actually
-        // landed, not on an optimistic assumption: a swallowed write error
-        // here previously still returned `receipt_status: "failed"`,
-        // falsely declaring an outcome nothing had persisted. Without that
-        // persisted record, `get_operation_status` has nothing to recover
-        // and a caller cannot be told this operation is truly finished.
-        let bookkept = false;
         if (failedProposal) {
-          try {
-            await repo.bindIntentResource({
+          await repo
+            .bindIntentResource({
               intentId: failedProposal.intentId,
               status: "failed",
-            });
-            await repo.appendApplicationEvent({
+            })
+            .catch(() => undefined);
+          await repo
+            .appendApplicationEvent({
               eventRef: `evt_${randomUUID().slice(0, 12)}`,
               voiceSessionId: context.claims.voiceSessionId,
               taskRef: failedProposal.taskRef,
@@ -3160,20 +3182,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 ...(err.data ?? {}),
               },
               occurredAt: new Date().toISOString(),
-            });
-            bookkept = true;
-          } catch {
-            bookkept = false;
-          }
-        }
-        if (!bookkept) {
-          return this.rejected(
-            "respond_to_confirmation",
-            "OPERATION_PENDING",
-            "無法持久記錄本次操作的失敗結果，尚未能宣告終局失敗，請分別查詢兩筆操作後再處理。",
-            corr,
-            { ...(err.data ?? {}), receipt_status: "unknown" },
-          );
+            })
+            .catch(() => undefined);
         }
         return this.rejected(
           "respond_to_confirmation",

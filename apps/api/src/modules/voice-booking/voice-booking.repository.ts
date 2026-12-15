@@ -1911,24 +1911,29 @@ export class VoiceBookingRepository {
       boundOrderId?: string | null;
       targetResourceRef?: string | null;
       status?: string;
+      expectedUnboundStatus?: "drafting" | "collecting";
     },
     executor?: VoiceQueryExecutor,
   ): Promise<void> {
     if (!this.isEnabled()) return;
-    await (executor ?? this.requireDatabase()).query(
+    const result = await (executor ?? this.requireDatabase()).query(
       `UPDATE voice.intent
        SET bound_order_id = COALESCE($2, bound_order_id),
            target_resource_ref = COALESCE($3, target_resource_ref),
            status = COALESCE($4, status),
            updated_at = now()
-       WHERE intent_id = $1`,
+       WHERE intent_id = $1
+         AND ($5::text IS NULL OR (status = $5 AND bound_order_id IS NULL))`,
       [
         input.intentId,
         input.boundOrderId ?? null,
         input.targetResourceRef ?? null,
         input.status ?? "committed",
+        input.expectedUnboundStatus ?? null,
       ],
     );
+    if (input.expectedUnboundStatus && result.rowCount !== 1)
+      throw new Error("Voice intent no longer unbound at expected status");
   }
 
   async upsertLocationTask(

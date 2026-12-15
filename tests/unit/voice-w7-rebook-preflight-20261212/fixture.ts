@@ -97,9 +97,15 @@ export function fixture({ withMatrix = true } = {}) {
   const events: VoiceApplicationEventRecord[] = [];
   const slots = new Map<string, Record<string, unknown>>();
   const commands: unknown[][] = [];
+  const faults = { createReceipt: false };
+  let savedOrder: typeof order;
   const query = async (sql: string, v: unknown[] = []) => {
     const rows = (...rows: unknown[]) => ({ rows });
-    if (sql.includes("INSERT INTO voice.confirmation")) {
+    if (sql === "SAVEPOINT voice_rebook_effect") {
+      savedOrder = structuredClone(order);
+    } else if (sql === "ROLLBACK TO SAVEPOINT voice_rebook_effect") {
+      Object.assign(order, savedOrder);
+    } else if (sql.includes("INSERT INTO voice.confirmation")) {
       slots.set(String(v[0]), {
         confirmation_id: v[0],
         voice_session_id: v[1],
@@ -165,6 +171,7 @@ export function fixture({ withMatrix = true } = {}) {
         ),
       );
     } else if (sql.includes("INSERT INTO voice.command_receipt")) {
+      if (faults.createReceipt) throw new Error("receipt write failed");
       commands.push(v);
       return rows({ command_id: v[0] });
     } else if (sql.includes("i.status AS intent_status")) {
@@ -560,6 +567,7 @@ export function fixture({ withMatrix = true } = {}) {
     proposals,
     intents,
     commands,
+    faults,
     enqueue,
     repo,
     slots,

@@ -996,3 +996,96 @@ describe("replacement contact integrity", () => {
     },
   );
 });
+
+describe("reconciliation of cancelled and replacement operations", () => {
+  it.each(["event failure", "binding not applied"])(
+    "returns both operations without a terminal claim on %s",
+    async (fault) => {
+      const h = fixture();
+      const { send, phone, cancellation, creation, receipt, status } =
+        await lostPhone(h);
+      if (fault === "event failure") {
+        const append = h.repo.appendApplicationEvent.bind(h.repo);
+        vi.spyOn(h.repo, "appendApplicationEvent").mockImplementation(
+          async (event, tx) => {
+            if (event.eventType === "create_booking_failed")
+              throw new Error("event storage unavailable");
+            return append(event, tx);
+          },
+        );
+      } else {
+        vi.spyOn(h.repo, "bindIntentResource").mockResolvedValueOnce(undefined);
+      }
+      const result = await send();
+      expect.soft(result).toMatchObject({
+        outcome: "pending",
+        error_code: "OPERATION_PENDING",
+        data: {
+          operation_ref: creation,
+          cancellation_operation_ref: cancellation,
+          receipt_status: "unknown",
+        },
+        suggested_next_actions: ["get_operation_status"],
+      });
+      expect(await status(cancellation)).toBe("succeeded");
+      expect.soft(await status(creation)).toBe("drafting");
+      expect(await receipt(cancellation)).toMatchObject({
+        resourceRef: "original",
+        state: "succeeded",
+      });
+      expect.soft(await receipt(creation)).toBeNull();
+      expect
+        .soft(h.events.filter((e) => e.eventType === "create_booking_failed"))
+        .toHaveLength(0);
+      expect(h.create).not.toHaveBeenCalled();
+      h.caller.phone = phone;
+      expect((await send()).data.receipt_status).toBe("succeeded");
+      expect(h.commands).toHaveLength(1);
+    },
+  );
+
+  it("never replaces a prior durable create receipt with failure", async () => {
+    const h = fixture();
+    const { send, creation, status } = await lostPhone(h);
+    const intent = await h.repo.findIntentByOperationRef(
+      h.session.voiceSessionId,
+      creation,
+    );
+    h.commands.push([
+      "existing",
+      intent!.intentId,
+      "brand",
+      "call",
+      "hash",
+      "already-created",
+    ]);
+    const result = await send();
+    expect.soft(result.data.receipt_status).not.toBe("failed");
+    expect(await status(creation)).toBe("succeeded");
+    expect(h.intents.get(intent!.intentId)!.status).not.toBe("failed");
+    expect(
+      h.events.filter((e) => e.eventType === "create_booking_failed"),
+    ).toHaveLength(0);
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps a real command receipt exception retryable with the same confirmation", async () => {
+    const h = fixture();
+    const { send, phone, cancellation, creation, receipt, status } =
+      await lostPhone(h);
+    h.caller.phone = phone;
+    h.faults.createReceipt = true;
+    await expect(send()).rejects.toThrow("receipt write failed");
+    expect(await status(cancellation)).toBe("succeeded");
+    expect(await status(creation)).toBe("drafting");
+    expect(await receipt(creation)).toBeNull();
+    expect(h.commands).toHaveLength(0);
+    expect(h.enqueue).not.toHaveBeenCalled();
+    h.faults.createReceipt = false;
+    expect((await send()).data.receipt_status).toBe("succeeded");
+    expect((await send()).data.idempotent_replay).toBe(true);
+    expect(await status(creation)).toBe("succeeded");
+    expect(h.commands).toHaveLength(1);
+    expect(h.cancel).toHaveBeenCalledOnce();
+  });
+});
