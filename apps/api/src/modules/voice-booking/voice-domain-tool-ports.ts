@@ -1620,6 +1620,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const { session, snapshot } =
       await this.booking!.sessions.getDialogueSnapshotRestoration(sid);
     const tasks = snapshot?.content.tasks;
+    if (snapshot === null) return null;
     if (
       !snapshot ||
       !tasks?.length ||
@@ -1855,7 +1856,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const restored = needsSnapshot
       ? await this.readSessionTasks(context)
       : undefined;
-    if (needsSnapshot && !restored && !initialLocation) return conflict();
+    if (needsSnapshot && !restored && !(initialLocation && restored === null))
+      return conflict();
     const session = restored?.session ?? (await repo.findSessionById(sid));
     if (!session || session.sessionVersion !== trusted.sessionVersion)
       return conflict();
@@ -5251,6 +5253,31 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
     if (call && (!task || prepareTaskKinds[call.name] === task.kind))
       return call;
+    // A first change may have committed just before transport loss.
+    // Prove the transition again against the original collecting snapshot.
+    if (
+      firstBinding &&
+      task?.kind === "booking" &&
+      !task.resourceRefs?.length &&
+      call?.name === "prepare_booking_change"
+    ) {
+      const owners = await repo.withTransaction((tx) =>
+        this.selectedStopOwners(tx, claims.voiceSessionId, call.args.changes),
+      );
+      if (
+        owners?.length &&
+        owners.length === proposal.locationEvidenceRefs.length &&
+        owners.every(
+          (row, i) =>
+            row.taskRef === task.taskRef &&
+            row.locationRef === proposal.locationEvidenceRefs[i] &&
+            restored.snapshot.content.locationTaskRefs?.includes(
+              row.locationTaskRef,
+            ),
+        )
+      )
+        return call;
+    }
   }
 
   // Recheck the original target and grant under the same session lock as

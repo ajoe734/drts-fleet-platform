@@ -175,6 +175,20 @@ function canPrepare(task: Task) {
   );
 }
 
+// Before its first operation a location search has no business effect.
+// Only the API can authorize and bind that placeholder to an order change.
+function canBindKind(previous: Task, kind: Task["kind"]) {
+  return (
+    previous.kind === kind ||
+    (kind === "booking_change" &&
+      previous.kind === "booking" &&
+      previous.status === "collecting" &&
+      !previous.operationRef &&
+      !previous.activeProposalRef &&
+      !previous.resourceRefs?.length)
+  );
+}
+
 type LocationBinding = {
   taskRef: string;
   field: "pickup" | "dropoff";
@@ -631,6 +645,7 @@ class NativeTasks {
       activeProposalRef: proposal_ref,
     };
     this.bind(task, effect);
+    this.collectingBookings.delete(task_ref);
     const target = preparationTarget(call);
     if (target) this.targets.set(task.taskRef, target);
     this.fresh.set(proposal_ref, task);
@@ -655,7 +670,7 @@ class NativeTasks {
       const current = this.known.get(stored.taskRef);
       if (!current) return stored;
       requireValid(
-        current.kind === stored.kind &&
+        canBindKind(stored, current.kind) &&
           (!stored.operationRef ||
             stored.operationRef === current.operationRef) &&
           (canPrepare(stored) || !canPrepare(current)) &&
@@ -1323,7 +1338,7 @@ export class NativeProviderRecovery {
       const index = tasks.findIndex((t) => t.taskRef === taskRef);
       const previous = tasks[index];
       requireValid(
-        !previous || (previous.kind === kind && canPrepare(previous)),
+        !previous || (canBindKind(previous, kind) && canPrepare(previous)),
       );
       if (previous?.activeProposalRef)
         this.tasks.retire(previous.activeProposalRef);
