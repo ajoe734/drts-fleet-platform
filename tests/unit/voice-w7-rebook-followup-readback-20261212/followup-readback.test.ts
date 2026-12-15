@@ -287,4 +287,224 @@ describe("VA-B11 session-scoped rebooking readback", () => {
       followupKey: missing.followupKey,
     });
   });
+
+  it.each(["cancellation", "creation"] as const)(
+    "leaves a same-version %s conflict unresolved",
+    async (side) => {
+      const { rows, read } = fixture();
+      Object.assign(rows.cancellation!, command, {
+        receipt_status: "succeeded",
+        order_id: bookingRef,
+      });
+      Object.assign(rows.creation!, command);
+      const previous = assessed(await read());
+      rows[side]!.receipt_status = "rejected";
+      expect(await read(previous)).toMatchObject({
+        ...unresolved,
+        reason: `${side}_version_conflict`,
+        creation: null,
+        cancellation: side === "creation" ? previous.cancellation : null,
+      });
+      expect(previous.needsFollowup).toBe(true);
+    },
+  );
+
+  it("does not use an earlier success to mask an unverified new order", async () => {
+    const { rows, read } = fixture();
+    Object.assign(rows.create!, bound);
+    Object.assign(rows.creation!, bound, command, {
+      intent_status: "committed",
+      receipt_status: "succeeded",
+      order_id: replacement,
+    });
+    const previous = assessed(await read());
+    expect(previous.needsFollowup).toBe(false);
+    rows.creation!.order_id = "other";
+    expect(await read(previous)).toMatchObject({
+      ...unresolved,
+      reason: "unverified_creation",
+    });
+    rows.create = null;
+    expect(await read(previous)).toMatchObject({
+      ...unresolved,
+      reason: "unverified_attempt",
+    });
+  });
+});
+
+describe("VA-B11 preflight and intent identity", () => {
+  it.each([
+    ["cancellation", { operationRef: createOp }],
+    ["creation", { operationRef: "op_new_rebook_corrected" }],
+    ["creation", { taskRef: "task_rebook_other" }],
+    ["cancellation", { voiceSessionId: "elsewhere" }],
+    ["creation", { effect: "cancel_booking" }],
+    ["cancellation", { resourceRefs: ["other"] }],
+    ["creation", { resourceVersions: { [bookingRef]: "8" } }],
+    ["binding", { originalVersion: 0 }],
+    ["binding", { callId: "other" }],
+    ["binding", { attemptRef: "rebook_other" }],
+    ["binding", { bookingRef: "other" }],
+  ] as const)(
+    "rejects mismatched %s preflight evidence (%#)",
+    async (part, change) => {
+      const { read } = fixture();
+      const input = { ...verified, [part]: { ...verified[part], ...change } };
+      expect(await read(undefined, input)).toMatchObject({
+        ...unresolved,
+        reason: "unverified_attempt",
+      });
+    },
+  );
+
+  it.each(["session", "scope", "cancel", "create"] as const)(
+    "cannot reconstruct a missing %s from the previous pair",
+    async (key) => {
+      const { rows, read } = fixture();
+      const previous = assessed(await read());
+      rows[key] = null;
+      expect(await read(previous)).toMatchObject({
+        ...unresolved,
+        reason: "unverified_attempt",
+      });
+    },
+  );
+
+  it.each([
+    ["session", { voice_session_id: "other" }],
+    ["session", { call_id: "other" }],
+    ["scope", { scope_id: "other" }],
+    ["scope", { brand_id: "" }],
+    ["cancel", { voice_session_id: "other" }],
+    ["create", { voice_session_id: "other" }],
+    ["cancel", { task_ref: "task_rebook_other" }],
+    ["create", { task_ref: null }],
+    ["cancel", { intent_id: "other" }],
+    ["create", { intent_id: cancelId }],
+    ["cancel", { action: "create_owned_order" }],
+    ["create", { action: "create_booking" }],
+    ["cancel", { effect: "change_booking" }],
+    ["create", { effect: null }],
+    ["cancel", { operation_ref: createOp }],
+    ["create", { operation_ref: "op_new_rebook_other" }],
+    ["cancel", { target_resource_type: "customer_case" }],
+    ["cancel", { target_resource_ref: "other" }],
+    ["cancel", { bound_order_id: null }],
+    ["cancel", { bound_order_id: "other" }],
+    ["create", { bound_order_id: bookingRef }],
+    ["create", { target_resource_type: "customer_case" }],
+    ["create", { ...bound, target_resource_ref: "other" }],
+  ] as const)(
+    "does not rely on a foreign or incomplete %s row (%#)",
+    async (key, change) => {
+      const { rows, read } = fixture();
+      Object.assign(rows[key]!, change);
+      expect(await read()).toMatchObject({
+        ...unresolved,
+        reason: "unverified_attempt",
+      });
+    },
+  );
+
+  it("does not accept an order ID from the command or the caller in place of an intent binding", async () => {
+    const { rows, read } = fixture();
+    Object.assign(rows.creation!, command, {
+      receipt_status: "succeeded",
+      order_id: replacement,
+    });
+    const extra = { ...verified, replacementOrderId: replacement };
+    expect(await read(undefined, extra)).toMatchObject({
+      ...unresolved,
+      reason: "unverified_creation",
+      cancellation: { state: "succeeded", resourceRef: bookingRef },
+    });
+  });
+
+  it.each([
+    ["cancel", { status: "failed" }],
+    ["create", { status: "committed" }],
+    ["create", { ...bound, status: "drafting" }],
+  ] as const)(
+    "rejects contradictory %s commit and order bindings (%#)",
+    async (key, change) => {
+      const { rows, read } = fixture();
+      Object.assign(rows[key]!, change);
+      if (key === "cancel") {
+        Object.assign(rows.cancellation!, command, {
+          intent_status: "failed",
+          receipt_status: "succeeded",
+          order_id: bookingRef,
+        });
+      } else if (change.status === "drafting") {
+        Object.assign(rows.creation!, command, change, {
+          receipt_status: "succeeded",
+          order_id: replacement,
+        });
+      } else {
+        rows.creation = null;
+      }
+      expect(await read()).toMatchObject({
+        ...unresolved,
+        reason: "unverified_attempt",
+      });
+    },
+  );
+
+  it.each([
+    ["cancellation", { order_id: "other" }],
+    ["creation", { brand_id: "other" }],
+    ["creation", { call_id: "other" }],
+    ["creation", { intent_id: cancelId }],
+    ["creation", { operation_ref: cancelOp }],
+    ["creation", { task_ref: "task_rebook_other" }],
+  ] as const)(
+    "checks the mapped %s receipt against the attempt (%#)",
+    async (side, change) => {
+      const { rows, read } = fixture();
+      Object.assign(
+        rows[side]!,
+        command,
+        { receipt_status: side === "cancellation" ? "succeeded" : "pending" },
+        change,
+      );
+      expect(await read()).toMatchObject({
+        ...unresolved,
+        reason: `unverified_${side}`,
+      });
+    },
+  );
+
+  it("never infers cancellation from the intent when no verified receipt is available", async () => {
+    const { read, rows } = fixture();
+    rows.cancellation = null;
+    expect(await read()).toMatchObject({
+      ...unresolved,
+      reason: "unverified_cancellation",
+    });
+  });
+
+  it.each([
+    { voiceSessionId: "another-session" },
+    { brandId: "another-brand" },
+    { callId: "another-call" },
+    { originalVersion: 5 },
+    { createIntentId: "another-create" },
+    { replacementOrderId: "previously-bound" },
+  ])(
+    "rejects a different replay identity even with identical projected operation keys (%#)",
+    async (change) => {
+      const { rows, read } = fixture();
+      const previous = assessed(await read());
+      rows.cancellation = null;
+      expect(
+        await read({
+          ...previous,
+          attempt: { ...previous.attempt, ...change },
+        }),
+      ).toMatchObject({
+        ...unresolved,
+        reason: "unverified_attempt",
+      });
+    },
+  );
 });

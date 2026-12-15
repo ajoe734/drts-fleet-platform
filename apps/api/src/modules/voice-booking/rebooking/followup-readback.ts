@@ -88,16 +88,12 @@ async function readAttempt(
   if (
     !session ||
     session.voiceSessionId !== voiceSessionId ||
-    session.callId !== callId
+    session.callId !== callId ||
+    !session.resourceScopeId
   )
     return null;
   const scope = await repo.findResourceScopeById(session.resourceScopeId, tx);
-  if (
-    !scope ||
-    !session.resourceScopeId ||
-    scope.scopeId !== session.resourceScopeId
-  )
-    return null;
+  if (!scope || scope.scopeId !== session.resourceScopeId) return null;
 
   const cancel = await repo.findIntentByOperationRef(
     voiceSessionId,
@@ -114,9 +110,13 @@ async function readAttempt(
     !create ||
     !matchesStep(cancellation, cancel, binding, "cancel_booking") ||
     !matchesStep(creation, create, binding, "create_owned_order") ||
+    // Both writers bind the order at commit. A receipt cannot repair a
+    // contradictory binding, even when it names the expected order.
+    cancel.status !== "committed" ||
     cancel.targetResourceType !== "order" ||
     cancel.targetResourceRef !== bookingRef ||
     cancel.boundOrderId !== bookingRef ||
+    (create.status === "committed") !== (create.boundOrderId !== null) ||
     (create.targetResourceType != null &&
       create.targetResourceType !== "order") ||
     (create.targetResourceRef != null &&
@@ -168,20 +168,21 @@ export async function readRebookFollowup(
       attempt = null;
   }
 
-  const current = attempt
-    ? {
-        cancellation: await repo.findOperationReceiptByExecutionRef(
-          voiceSessionId,
-          verified!.cancellation.operationRef,
-          tx,
-        ),
-        creation: await repo.findOperationReceiptByExecutionRef(
-          voiceSessionId,
-          verified!.creation.operationRef,
-          tx,
-        ),
-      }
-    : { cancellation: null, creation: null };
+  const current =
+    attempt && verified
+      ? {
+          cancellation: await repo.findOperationReceiptByExecutionRef(
+            voiceSessionId,
+            verified.cancellation.operationRef,
+            tx,
+          ),
+          creation: await repo.findOperationReceiptByExecutionRef(
+            voiceSessionId,
+            verified.creation.operationRef,
+            tx,
+          ),
+        }
+      : { cancellation: null, creation: null };
   const result = assessRebookFollowup(attempt, current, previous);
   return result.kind === "assessed" ? { ...result, attempt: attempt! } : result;
 }
