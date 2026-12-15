@@ -2189,6 +2189,42 @@ def reconcile_candidate_lifecycle(
         # passing check now sorts ahead of the one this task's board
         # record already settled on -- pass that recorded URL through so
         # still-valid evidence stays stable (DEV-FIX-1992273A4B060926 F1c).
+        if observation.get("workflowRunLookupFailed"):
+            # `candidate_pr_observation` already isolated this one
+            # candidate's Actions run-provenance lookup to its own
+            # `GitHubBusError` -- rather than raising and losing every
+            # other already-confirmed field this round (the read that
+            # reaches here is otherwise a genuine, matching PR) -- so
+            # `candidate_ci_status` can keep returning a plain "running"
+            # instead of raising itself (see
+            # `test_metadata_lookup_failure_stays_pending`). But written
+            # straight through the native transaction below, that
+            # degraded-to-"running" value is indistinguishable from CI
+            # genuinely still in progress: it could silently overwrite a
+            # previously recorded success/failure, and because it never
+            # raised `GitHubBusError` up to this function's own caller,
+            # `unverified_candidates` stayed empty -- leaving
+            # `request_candidate_auto_merge`'s gate with nothing to block
+            # a same-round merge on. Isolate it exactly like any other
+            # single-candidate read failure instead: leave the board's
+            # existing CI/merge fields untouched and let the next round's
+            # fresh read confirm or refute them (DEV-FIX-1992273A4B060926
+            # F1d).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_workflow_run_lookup_failed",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} Actions run provenance unavailable this round; "
+                        "not trusting CI evidence."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
         ci_status, ci_run_url = candidate_ci_status(
             observation, preferred_url=str(task.get("ci_run_url") or ""))
         merge = observation.get("mergeCommit") or {}

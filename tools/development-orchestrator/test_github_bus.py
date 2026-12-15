@@ -3850,6 +3850,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.list_scripts: dict[str, list[Any]] = {}
         self.review_scripts: dict[int, list[Any]] = {}
         self.ready_scripts: dict[int, list[Any]] = {}
+        self.actions_scripts: dict[str, list[Any]] = {}
         self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
         self.enterContext(mock.patch.object(github_bus, "upsert_review_pr", return_value=False))
         self.enterContext(
@@ -3918,6 +3919,12 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self._assert_exhausted(self.ready_scripts, number, "`gh pr ready` for #")
         self.ready_scripts[number] = list(payloads)
 
+    def queue_actions_runs(self, head_sha: str, *payloads: Any) -> None:
+        self._assert_exhausted(
+            self.actions_scripts, head_sha, "`gh api .../actions/runs?head_sha=` for",
+        )
+        self.actions_scripts[head_sha] = list(payloads)
+
     def _respond(self, args: list[str], payload: Any) -> subprocess.CompletedProcess[str]:
         if isinstance(payload, BaseException):
             raise payload
@@ -3962,6 +3969,13 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             if script:
                 return self._respond(args, script.pop(0))
             return self._respond(args, [])
+        if args[0] == "api" and "/actions/runs?head_sha=" in args[1]:
+            head = args[1].split("head_sha=", 1)[1].split("&", 1)[0]
+            script = self.actions_scripts.get(head)
+            if not script:
+                raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
+            payload = script.pop(0)
+            return self._respond(args, payload)
         raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
 
     _DISPATCH_GUARD_ENV_VARS = (
@@ -4095,6 +4109,115 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual({row["task_id"] for row in mismatch_logs}, {"SHA-DRIFT-NOT-TRUSTED"})
         # The mismatch is logged once, not re-logged every round it persists.
         self.assertEqual(len(mismatch_logs), 1)
+
+    def test_actions_run_lookup_failure_isolates_one_candidate_without_overwriting_ci_or_merging(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d regression: `candidate_pr_observation`
+        isolates a failed Actions run-provenance lookup to its own
+        `workflowRunLookupFailed` flag on an otherwise-valid PR read, rather
+        than raising `GitHubBusError` -- so `reconcile_candidate_lifecycle`'s
+        per-candidate isolation at the PR-read boundary (the `except
+        GitHubBusError` block) never saw it. Left unhandled past that point,
+        `candidate_ci_status` degraded the unknown state to a plain
+        "running" that read exactly like fresh, confirmed CI progress:
+        writing it straight through the native transaction could silently
+        overwrite previously recorded CI evidence, and because
+        `unverified_candidates` never gained this task's id, the auto-merge
+        gate had nothing to block a same-round merge on once some other read
+        this round happened to report success. This must isolate the one
+        affected candidate exactly like any other single-candidate read
+        failure -- leaving its board CI fields untouched and excluding it
+        from this round's auto-merge -- while an unrelated, unaffected
+        candidate still reconciles and merges normally in the same round.
+        T1's Actions read fails for three consecutive rounds, then recovers
+        on the fourth."""
+        pr701 = f"https://github.com/{self.REPO}/pull/701"
+        pr702 = f"https://github.com/{self.REPO}/pull/702"
+
+        def base_task(task_id: str, generation: str) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Claude2", "reviewer": "Codex", "status": "integrating",
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": generation,
+            }
+
+        t1 = {
+            **base_task("ACTIONS-LOOKUP-FAILS", "gen-1"),
+            "candidate_sha": self.SHA1, "candidate_branch": "codex/actions-fail",
+            "pr_url": pr701, "reviewed_sha": self.SHA1,
+        }
+        t2 = {
+            **base_task("UNRELATED-NO-PR-URL", "gen-2"),
+            "candidate_sha": self.SHA2, "candidate_branch": "codex/unrelated",
+            "reviewed_sha": self.SHA2,
+        }
+        self.write_tasks([t1, t2])
+
+        def actions_linked_observation() -> dict[str, Any]:
+            return {
+                "url": pr701, "state": "OPEN", "isDraft": False,
+                "headRefName": "codex/actions-fail", "headRefOid": self.SHA1,
+                "mergeStateStatus": "CLEAN", "mergeCommit": None,
+                "statusCheckRollup": [{
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                }],
+            }
+
+        run1_success = [{"workflow_runs": [{
+            "id": 1, "workflow_id": 7, "event": "pull_request",
+            "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
+            "pull_requests": [{"number": 701}],
+            "created_at": "2026-12-15T00:00:00Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+        }]}]
+        actions_404 = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 fake@example.invalid")
+
+        ok2 = self.observation(url=pr702, branch="codex/unrelated", head=self.SHA2, ci="success")
+        self.queue_list("codex/unrelated", [{
+            "number": 702, "url": pr702, "headRefName": "codex/unrelated",
+            "headRefOid": self.SHA2, "state": "OPEN",
+        }])
+        merge702 = ["pr", "merge", "702", "--repo", self.REPO, "--auto", "--squash"]
+        merge701 = ["pr", "merge", "701", "--repo", self.REPO, "--auto", "--squash"]
+
+        # Rounds 1-3: both reconciliation passes read T1's PR successfully,
+        # but the Actions run-provenance lookup fails both times each round.
+        # T1 must stay untouched (no ci_status/ci_run_url ever recorded) and
+        # excluded from auto-merge, while T2 -- wholly unrelated and never
+        # touching the Actions endpoint -- reconciles and merges in round 1
+        # and is left alone afterward.
+        for round_index in range(3):
+            self.queue_view(701, actions_linked_observation(), actions_linked_observation())
+            self.queue_actions_runs(self.SHA1, actions_404, actions_404)
+            if round_index == 0:
+                self.queue_view(702, ok2, ok2, ok2)
+            else:
+                self.queue_view(702, ok2, ok2)
+            self.assertEqual(self.sync(), round_index == 0)
+            task1 = self.read_task("ACTIONS-LOOKUP-FAILS")
+            self.assertNotIn("ci_status", task1)
+            self.assertNotIn("ci_sha", task1)
+            self.assertEqual(self.merge_calls, [merge702])
+            lookup_failed_logs = [
+                row for row in self.read_logs()
+                if row["type"] == "github_candidate_workflow_run_lookup_failed"
+                and row["task_id"] == "ACTIONS-LOOKUP-FAILS"
+            ]
+            self.assertEqual(len(lookup_failed_logs), 2 * (round_index + 1))
+
+        # Round 4: the Actions lookup recovers on both reconciliation passes
+        # and on the auto-merge stage's own head re-check (3 calls total).
+        # T1 now reconciles to a genuine success and merges; T2 (already
+        # merged) is not touched again.
+        self.queue_view(701, actions_linked_observation(), actions_linked_observation(), actions_linked_observation())
+        self.queue_actions_runs(self.SHA1, run1_success, run1_success, run1_success)
+        self.queue_view(702, ok2, ok2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.read_task("ACTIONS-LOOKUP-FAILS")["ci_status"], "success")
+        self.assertEqual(self.merge_calls, [merge702, merge701])
 
     def test_review_fetch_failure_isolates_the_candidate_from_merge_and_recovers_next_round(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 regression: both reconciliation passes
