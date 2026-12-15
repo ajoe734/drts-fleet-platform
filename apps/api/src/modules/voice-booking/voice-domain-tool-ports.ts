@@ -3345,7 +3345,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             message: "請查詢原單的取消收據與最新狀態，未建立新單。",
           };
         }
-        originalPassenger = original.passenger;
+        const { passengerId, roles } = original.passenger;
+        originalPassenger = {
+          ...originalContacts.passengerContact,
+          ...(passengerId != null ? { passengerId } : {}),
+          ...(roles?.length ? { roles: [...roles] } : {}),
+        };
       }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
@@ -3562,7 +3567,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (created.orderId === rebook.bookingRef ||
           created.voiceIntentId !== proposal.intentId ||
           created.callId !== callId ||
-          created.serviceProductCode !== rebook.product)
+          created.serviceProductCode !== rebook.product ||
+          computePayloadHash(created.passenger) !==
+            computePayloadHash(originalPassenger))
       ) {
         return {
           ok: false,

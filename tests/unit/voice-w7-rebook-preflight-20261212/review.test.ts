@@ -1500,3 +1500,81 @@ describe("Codex review of 1a34d986c matrix and expiry", () => {
     },
   );
 });
+
+describe("Codex review of 1a34d986c additional boundaries", () => {
+  it.each([
+    "employee",
+    "cardholder",
+    "vip",
+    "tenant",
+    "partner",
+    "program",
+    "blank ID",
+  ])(
+    "stops before cancellation for non-transferable passenger %s",
+    async (scope) => {
+      const h = fixture();
+      Object.assign(h.order.passenger, {
+        passengerId: scope === "blank ID" ? "  " : "passenger-p",
+        roles: [
+          "passenger",
+          ...(["employee", "cardholder", "vip"].includes(scope) ? [scope] : []),
+        ],
+      });
+      if (scope === "tenant") {
+        Object.assign(h.order, { tenantId: "tenant" });
+        Object.assign(h.scope.runtimeMapping, { tenantId: "tenant" });
+      }
+      if (scope === "partner") Object.assign(h.order, { partnerId: "partner" });
+      if (scope === "program")
+        Object.assign(h.order, { partnerProgramId: "program" });
+      const change = await h.change({ timing: { mode: "on_demand" } });
+      const preview = await h.preview(change.data.task_ref);
+      expect.soft(preview.outcome).toBe("unavailable");
+      expect.soft(preview.error_message).toContain("人工");
+      expect(
+        (await h.cancellation(change.data.task_ref)).data.proposal_ref,
+      ).toBeUndefined();
+      expect(h.order.status).toBe("created");
+    },
+  );
+
+  it("rechecks partner scope on the locked original", async () => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    await h.arm(oldRef);
+    h.locked.override = { partnerId: "partner" };
+    expect(
+      (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).outcome,
+    ).toBe("rejected");
+    expect(h.order.status).toBe("created");
+  });
+
+  it.each(["missing", "read error", "empty", "deleted class"])(
+    "never fills gaps from the vehicle cache on %s",
+    async (reason) => {
+      const h = fixture();
+      h.setLuggage(3);
+      const change = await h.change({ timing: { mode: "on_demand" } });
+      if (reason === "missing") delete h.domain.vehicleMatrix;
+      else
+        h.domain.vehicleMatrix = {
+          loadAll: async () => {
+            if (reason === "read error") throw new Error("storage unavailable");
+            return reason === "empty"
+              ? []
+              : h.vehicleEligibility
+                  .listMatrix()
+                  .filter((row) => row.licenseType === "taxi");
+          },
+        };
+      expect(
+        (await h.preview(change.data.task_ref, { luggage_count: 3 })).outcome,
+      ).toBe("unavailable");
+      expect(
+        (await h.cancellation(change.data.task_ref)).data.proposal_ref,
+      ).toBeUndefined();
+      expect(h.order.status).toBe("created");
+    },
+  );
+});

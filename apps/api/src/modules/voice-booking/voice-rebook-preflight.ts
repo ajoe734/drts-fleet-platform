@@ -206,6 +206,12 @@ export function originalConditions(
       order.operatingUnitId,
       order.tenantId,
     ],
+    partnerId: order.partnerId,
+    partnerProgramId: order.partnerProgramId,
+    partnerEntrySlug: order.partnerEntrySlug,
+    partnerBookingDetails: order.partnerBookingDetails,
+    eligibilityVerificationId: order.eligibilityVerificationId,
+    issuerAuthorizationRef: order.issuerAuthorizationRef,
     passenger: order.passenger,
     bookedBy: order.bookedBy,
     onsiteContact: order.onsiteContact,
@@ -387,7 +393,24 @@ export function rebookContacts(
   const parsed = bookingRequirementsSchema.safeParse(order.bookingRequirements);
   if (!parsed.success || !order.passenger?.phone?.trim()) return null;
   const { bookerContact, passengerContact, driverContactRole } = parsed.data;
+  // An ordinary voice taxi is created without tenant or partner context.
+  // A grant for the original order does not transfer directory membership,
+  // partner entitlements or other privileged roles to that new order.
+  const { passengerId, roles } = order.passenger;
   if (
+    order.tenantId != null ||
+    order.partnerId != null ||
+    order.partnerProgramId != null ||
+    order.partnerEntrySlug != null ||
+    order.partnerBookingDetails != null ||
+    order.eligibilityVerificationId != null ||
+    order.issuerAuthorizationRef != null ||
+    (passengerId != null &&
+      (typeof passengerId !== "string" ||
+        !passengerId.trim() ||
+        passengerId.trim() !== passengerId)) ||
+    (roles != null &&
+      (!Array.isArray(roles) || roles.some((role) => role !== "passenger"))) ||
     !bookerContact.phone.trim() ||
     !passengerContact.phone.trim() ||
     normalizePhoneForOwnershipMatch(passengerContact.phone) !==
