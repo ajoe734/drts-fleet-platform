@@ -1728,3 +1728,296 @@ describe("Codex review of 1a34d986c additional boundaries", () => {
     },
   );
 });
+
+// Use the real cancellation path, including its synchronous precondition,
+// CAS and release. Only durable storage and after-commit sinks are doubles.
+function cancellationWriter(
+  h: Harness,
+  onLock = async () => {},
+  assignmentBundle = {},
+) {
+  const updateOrderWithCas = vi.fn(
+    async (_tx: unknown, order: OwnedOrderRecord) => {
+      Object.assign(h.order, order);
+      return ++h.order.aggregateVersion;
+    },
+  );
+  const repository = {
+    isEnabled: () => true,
+    withTransaction: async (
+      work: (client: unknown) => Promise<unknown>,
+      tx: unknown,
+    ) => work(tx),
+    loadOrderCancellationForUpdate: vi.fn(async () => {
+      await onLock();
+      return {
+        order: structuredClone(h.order),
+        aggregateVersion: h.order.aggregateVersion,
+        assignment: null,
+        task: null,
+        dispatchJobs: [],
+        ...assignmentBundle,
+      };
+    }),
+    updateOrderWithCas,
+    persistOrderWorkflow: vi.fn(async (_tx: unknown, _workflow: unknown) => {}),
+    releaseDispatchResourceReservations: vi.fn(async () => {}),
+  };
+  const service: OwnedMobilityService = Object.assign(
+    Object.create(OwnedMobilityService.prototype),
+    {
+      ownedMobilityRepository: repository,
+      listComplianceGatesForOrder: () => [],
+      resolveDispatchQueueState: () => ({}),
+    },
+  );
+  Object.assign(h.domain, { ownedMobilityRepository: repository });
+  Object.assign(h.ownedMobility, {
+    cancelOwnedOrder: async (
+      ...args: Parameters<typeof service.cancelOwnedOrder>
+    ) => {
+      const result = await service.cancelOwnedOrder(...args);
+      return { ...result, finalize: async () => {} };
+    },
+  });
+  return repository;
+}
+
+describe("Codex review of 10829b270", () => {
+  it.each(["omit", "preserve", "clear", "no task"])(
+    "retains wheelchair after a timing correction (%s)",
+    async (mode) => {
+      const h = fixture();
+      const first = await h.change({
+        passenger_count: 1,
+        required_capabilities: ["wheelchair"],
+      });
+      const task = first.data.task_ref;
+      const second = await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        ...(mode === "no task" ? {} : { task_ref: task }),
+        changes: {
+          timing: { mode: "on_demand" },
+          ...(mode === "clear" ? { required_capabilities: [] } : {}),
+        },
+      });
+      expect(second.data.task_ref).toBe(task);
+      const preview = await h.preview(task, {
+        passenger_count: 1,
+        ...(mode === "preserve"
+          ? { required_capabilities: ["wheelchair"] }
+          : {}),
+      });
+      const cancel = await h.cancellation(task);
+      if (cancel.data.proposal_ref)
+        await confirmPair(
+          h,
+          String(cancel.data.proposal_ref),
+          String(preview.data.proposal_ref),
+        );
+      expect.soft(preview.outcome === "ok").toBe(mode === "clear");
+      expect
+        .soft(h.order.status)
+        .toBe(mode === "clear" ? "cancelled" : "created");
+      expect(h.create).toHaveBeenCalledTimes(mode === "clear" ? 1 : 0);
+    },
+  );
+
+  it("keeps explicit stops, instructions and luggage across changes without storing free text", async () => {
+    const h = fixture();
+    const changes = {
+      pickup_location_ref: "pickup",
+      passenger_instructions: "請留意乘客行李",
+      luggage_count: 2,
+    };
+    const task = (await h.change(changes)).data.task_ref;
+    const timing = { mode: "on_demand" };
+    await h.run("prepare_booking_change", {
+      booking_ref: "original",
+      task_ref: task,
+      changes: { timing },
+    });
+    expect(JSON.stringify(h.events)).not.toContain(
+      changes.passenger_instructions,
+    );
+    h.pickup.address.address = "新上車點";
+    expect((await h.preview(task, { timing })).outcome).not.toBe("ok");
+    expect((await h.preview(task, { timing, ...changes })).outcome).toBe("ok");
+  });
+
+  it.each(["during lock", "before answer", "unchanged"])(
+    "rechecks the persisted matrix %s",
+    async (phase) => {
+      const h = fixture();
+      Object.assign(h.order, {
+        approvalRequestIds: [],
+        complianceFlags: [],
+        bookedBy: null,
+        onsiteContact: null,
+      });
+      h.setLuggage(3);
+      const reduce = await persistedMatrix(h, true);
+      const writer = cancellationWriter(h, async () => {
+        if (phase === "during lock") await reduce();
+      });
+      const task = (await h.change({ timing: { mode: "on_demand" } })).data
+        .task_ref;
+      const preview = await h.preview(task, { luggage_count: 3 });
+      const ref = String((await h.cancellation(task)).data.proposal_ref);
+      if (phase === "unchanged") {
+        await confirmPair(h, ref, String(preview.data.proposal_ref));
+        expect(writer.updateOrderWithCas).toHaveBeenCalledOnce();
+        return;
+      }
+      await h.arm(ref);
+      if (phase === "before answer") await reduce();
+      const result = await gatewayConfirm(h, ref, ["utt_call-session_2"]);
+      if (phase === "during lock")
+        expect(writer.loadOrderCancellationForUpdate).toHaveBeenCalled();
+      expect.soft(writer.updateOrderWithCas).not.toHaveBeenCalled();
+      expect.soft(result.data.status).not.toBe("cancelled");
+      expect(h.order.status).toBe("created");
+    },
+  );
+
+  describe.each(["pickup", "dropoff"] as const)("%s directions", (key) => {
+    it.each([
+      "different",
+      "explicit",
+      "same",
+      "different place",
+      "new entrance",
+    ])("compares driver instructions (%s)", async (mode) => {
+      const h = fixture();
+      const normalizedAddress = h.order[key].address;
+      const address = normalizedAddress + "（乘客描述：東門）";
+      Object.assign(h.order[key], { normalizedAddress, placeId: key, address });
+      Object.assign(h[key].address, { ...h.order[key] });
+      if (mode === "different" || mode === "explicit")
+        h[key].address.address = address.replace("東", "西");
+      if (mode === "different place")
+        Object.assign(h[key].address, { placeId: "elsewhere" });
+      if (mode === "new entrance")
+        Object.assign(h[key], { entranceId: "west" });
+      const task = (
+        await h.change({
+          timing: { mode: "on_demand" },
+          ...(mode === "explicit" ? { [key + "_location_ref"]: key } : {}),
+        })
+      ).data.task_ref;
+      const preview = await h.preview(task);
+      const cancel = await h.cancellation(task);
+      if (cancel.data.proposal_ref) {
+        const created = await confirmPair(
+          h,
+          String(cancel.data.proposal_ref),
+          String(preview.data.proposal_ref),
+        );
+        expect(created[key].address).toBe(h[key].address.address);
+      }
+      const allowed = mode === "explicit" || mode === "same";
+      expect.soft(preview.outcome === "ok").toBe(allowed);
+      expect(h.order.status).toBe(allowed ? "cancelled" : "created");
+    });
+  });
+
+  it.each(["correct", "reject", "rollback", "revoked", "reused answer"])(
+    "tracks the unsubmitted operation after cancellation (%s)",
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const h = fixture();
+        const { oldRef, newRef } = await h.pair();
+        const cancel = h.proposals.get(oldRef)!.operationRef;
+        const create = h.proposals.get(newRef)!.operationRef;
+        await h.arm(oldRef);
+        expect(
+          (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).data.status,
+        ).toBe("cancelled");
+        await h.arm(newRef);
+        const answer = () =>
+          h.run(
+            "respond_to_confirmation",
+            {
+              proposal_ref: newRef,
+              decision: mode === "reject" ? "reject" : "correct",
+            },
+            [
+              mode === "reused answer"
+                ? "utt_call-session_2"
+                : "utt_call-session_3",
+            ],
+          );
+        if (mode === "rollback") {
+          vi.spyOn(h.repo, "appendApplicationEvent").mockRejectedValueOnce(
+            new Error("rollback correction"),
+          );
+          await expect(answer()).rejects.toThrow("rollback correction");
+          expect(h.proposals.get(newRef)?.status).toBe("awaiting_confirmation");
+          expect(h.intents.get(h.proposals.get(newRef)!.intentId)?.status).toBe(
+            "drafting",
+          );
+        }
+        if (mode === "revoked") h.access.active = false;
+        const result = await answer();
+        if (mode === "revoked" || mode === "reused answer") {
+          expect(result.outcome).toBe("rejected");
+          expect(h.intents.get(h.proposals.get(newRef)!.intentId)?.status).toBe(
+            "drafting",
+          );
+          return;
+        }
+        const data = {
+          original_status: "cancelled",
+          cancellation_operation_ref: cancel,
+          operation_ref: create,
+          receipt_status: "rejected",
+          submitted: false,
+        };
+        expect
+          .soft(result.data)
+          .toMatchObject({
+            ...data,
+            decision_status: mode === "reject" ? "rejected" : "corrected",
+          });
+        expect.soft(result.suggested_next_actions).toContain("request_handoff");
+        const status = (operation_ref: string) =>
+          h.run("get_operation_status", { operation_ref });
+        expect
+          .soft((await status(create)).data)
+          .toMatchObject({ ...data, status: "rejected" });
+        expect((await status(cancel)).data.status).toBe("succeeded");
+        expect(
+          (
+            await h.preview(h.proposals.get(newRef)!.taskRef, {
+              passenger_count: 2,
+            })
+          ).outcome,
+        ).not.toBe("ok");
+        expect((await h.confirm(newRef, "yes-create")).outcome).toBe(
+          "rejected",
+        );
+        vi.advanceTimersByTime(121000);
+        expect.soft((await h.present(newRef)).data).toMatchObject(data);
+        expect
+          .soft((await status(create)).data)
+          .toMatchObject({ ...data, status: "rejected" });
+        expect(
+          h.events.filter(
+            (e) =>
+              e.operationRef === create &&
+              e.publicProjection.receipt_status === "rejected",
+          ),
+        ).toHaveLength(1);
+        h.access.active = false;
+        expect((await status(create)).error_code).toBe(
+          "RESOURCE_NOT_ACCESSIBLE",
+        );
+        expect(h.cancel).toHaveBeenCalledOnce();
+        expect(h.create).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});

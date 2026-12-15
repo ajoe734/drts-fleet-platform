@@ -246,3 +246,15 @@ Codex 審查 `1a34d986cd14f04be8a07c33290b2b7339d7c697`，代次 `84951815de404e
 | `same_sha_independent_review_ci_dev_merge`                  | 以上錨點均普通推送。提交檢查用 `check_commit_trailers.py --base origin/dev --head HEAD`，另核對本機、遠端、PR head 和兩個自動觸發的 run。                                                                                                                                                                                                                                   | `anchorDiff`、`anchorScope`、`anchorTrailers` 退出 0。舊 SHA 的 CI 僅供追溯。                                                                                                                                                                                                         | 新候選須待同版 CI、Codex 獨審、受保護 dev 合併與原驗收流程。未部署，未認列 VA-B11 全案。                                                                                                                                  |
 
 本輪首跑 `beforeBroad` 缺媒體 worker 的 S3 依賴，405 過 11 敗、3 檔無法載入。只在本工作樹重接 pnpm 快取後重跑完整 46 檔。`fixtureFormat` 發現歷史檔既有換行，套用 Prettier 後通過。`afterContact` 首次依例外訊息比對，Nest 僅回傳通用訊息，改以正式 `ApiRequestError.code` 對照前後版。`broad` 的轉接替身缺快照方法、無 TTS 設定與通知失敗等輸出均保留在原 log。
+
+### 2026-12-15 Codex 退修 10829b270 · PR #3887
+
+獨審來源為 Codex，候選 `10829b270dbcc38ffc0f3d858822683b085d3b4b`，代次 `1df7528fc37744be9bc0813f38bc2fc0`。相鄰版 `1a34d986cd14f04be8a07c33290b2b7339d7c697` 五項原觸發已過。本輪依 VA-B11、對話工具契約 §§3.3–6、客服架構 §7，保留前輪證據。下列路徑相對於工作樹。機器紀錄放在 `.local/voice-w7-rebook-preflight-20261212/repair-10829b270/`，每個檢查對應 `commands.txt`、`results.txt` 及同名 log。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。
+
+先在退修版只增加 `review.test.ts` 的 `Codex review of 10829b270`。執行 `timeout 120s pnpm exec vitest run --no-cache --maxWorkers=2 tests/unit/voice-w7-rebook-preflight-20261212/review.test.ts -t 'Codex review of 10829b270'`，before 退出 1，15 敗、8 過、123 項名稱排除。使用正式工具、資格、確認、gateway 與收據投影。電話、語音來源、身分資料、儲存與外部服務用替身，鎖單案接正式取消至 CAS 和釋放，替代提交後投影。
+
+1. 同工作追加 timing 時，`handlePrepareBookingChange` 重算原單基準，`latestRequest` 只看最後事件。略去輪椅會取消且新建，其他明示欄位也被丟失。保留未更正欄位、允許明示清除，失效舊覆誦。
+2. `qualifyReplacement` 取矩陣後，`OwnedMobilityService.cancelOwnedOrder` 等 `loadOrderCancellationForUpdate` 期間兩型降至兩件，舊版仍寫 CAS 一次。先降容與未降容對照均過。需在相同交易鎖定完整配置並以取得鎖後的容量判定。
+3. `matchesOriginalRoute` 比對正規地址時跳過司機所見的 address。東西門、placeId 及入口不同均可取消並寫入兩端新指示。未明示變更要保留，明示變更要重驗。
+4. `respondToProposalConfirmation` 對第二步 correct 只撤銷提案，未送出的操作持續 drafting。reject 也無終止收據。須保留成功取消收據，受授權、回答及租約約束地結束草稿，測事件回滾與重試。
+5. 舊測試的企業單增加了正式 `_executeCreateTenantBooking` 不會提供的欄位，缺少必填 tenant。保留為合成邊界測試，不再用它認列正式來源。另核對可建立、可授權且不能直接沿用已派車輛的換車情境。
