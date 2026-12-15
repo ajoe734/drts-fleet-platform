@@ -454,6 +454,7 @@ export class NativeVoiceCallRoute {
         this.duplexSession,
         () =>
           !this.closed &&
+          recovery.isPbxAttached?.() !== false &&
           this.fence.getOutputEpoch() === epoch &&
           this.fence.issueAccess(options.principalId)?.owner === "ai",
         (generation) => {
@@ -2049,14 +2050,12 @@ const NOOP_NATIVE_VOICE_CALL_BRIDGE: NativeVoiceCallBridge = {
   close: () => {},
 };
 
-/** This bridge's own bookkeeping for a session that has shown at least one
- * of the two signals route creation is gated on, but not yet both. */
+/** Per-leg state from the first signal through construction of the route. */
 interface PendingAttach {
   mediaStarted?: boolean;
   mediaReady: boolean;
   bridgeAttached: boolean;
-  beforeAttachPending?: boolean;
-  beforeAttachCompleted?: boolean;
+  attaching?: boolean;
   binding?: GetSessionResult["session"];
   bufferedAudio: Uint8Array[];
 }
@@ -2095,6 +2094,15 @@ export function attachNativeVoiceCallBridge(
     delete state.binding;
   }
 
+  function carrierAttached(sessionId: string): boolean {
+    // Stasis removes the carrier before awaiting ARI cleanup and emitting
+    // call.ended. A pending gate or retry can finish during that interval.
+    return (
+      !source.controller ||
+      !!source.controller.getHandoffCarrierChannel(sessionId)
+    );
+  }
+
   function endSession({ sessionId }: { sessionId?: string }) {
     if (closed || typeof sessionId !== "string" || !sessionId.trim()) return;
     // Invalidate the gate and detach before close() can synchronously emit
@@ -2106,11 +2114,7 @@ export function attachNativeVoiceCallBridge(
     // while the carrier is still attached. Once removed, the controller
     // rejects replayed attachments without retaining every historical id.
     // Event-only sources have no live index, so keep their fence until close.
-    if (
-      !source.controller ||
-      source.controller.getHandoffCarrierChannel(sessionId)
-    )
-      blocked.add(sessionId);
+    if (carrierAttached(sessionId)) blocked.add(sessionId);
     else blocked.delete(sessionId);
     route?.close();
   }
@@ -2124,58 +2128,41 @@ export function attachNativeVoiceCallBridge(
     return state;
   }
 
-  // The actual UV-NATIVE-002 review r3 fix
-  // (`092415-native-pbx-bridge-attach-event-order.json`): a
-  // `NativeVoiceCallRoute` -- and the real provider dispatch it starts --
-  // is only ever created once BOTH the chan_websocket handshake
-  // (`media.ready`) AND the ARI bridge-attach confirmation
-  // (`call.media_attached`) have fired for this exact session, in either
-  // order. Any inbound audio that arrived in the gap between the first
-  // signal and the second is replayed into the route, in order, the
-  // instant it is actually created -- never dropped, and never forwarded
-  // to a provider for a leg that may still fail to attach.
+  // ARI attachment and the media handshake may arrive in either order.
+  // Reserve the attempt before invoking callbacks, including synchronous ones.
   function tryCreateRoute(sessionId: string): void {
-    if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
     const state = pending.get(sessionId);
-    if (
-      !state ||
-      !state.mediaReady ||
-      !state.bridgeAttached ||
-      state.beforeAttachPending
-    )
-      return;
-    if (!state.beforeAttachCompleted) {
-      state.beforeAttachPending = true;
-      const openingTurn = options.beforeAttach?.(sessionId, (session) => {
-        if (pending.get(sessionId) === state) state.binding = session;
-      });
-      if (openingTurn) {
-        state.bufferedAudio.length = 0;
-        const finish = (decision?: void | "blocked") => {
-          if (pending.get(sessionId) !== state) return;
-          if (decision === "blocked") {
-            discardPending(sessionId);
-            blocked.add(sessionId);
-            return;
-          }
-          state.beforeAttachPending = false;
-          state.beforeAttachCompleted = true;
-          tryCreateRoute(sessionId);
-        };
-        void openingTurn.then(finish, () => finish("blocked"));
-        return;
-      }
-    }
+    if (!state?.mediaReady || !state.bridgeAttached || state.attaching) return;
+    if (!carrierAttached(sessionId)) return discardPending(sessionId);
+    state.attaching = true;
+    const openingTurn = options.beforeAttach?.(sessionId, (session) => {
+      if (pending.get(sessionId) === state) state.binding = session;
+    });
+    if (!openingTurn) return finishAttach(sessionId, state);
+    // Audio received before or during consent is never business input.
+    state.bufferedAudio.length = 0;
+    void openingTurn.then(
+      (decision) => finishAttach(sessionId, state, decision),
+      () => finishAttach(sessionId, state, "blocked"),
+    );
+  }
+
+  function finishAttach(
+    sessionId: string,
+    state: PendingAttach,
+    decision?: void | "blocked",
+  ): void {
     if (pending.get(sessionId) !== state) return;
+    if (!carrierAttached(sessionId)) return discardPending(sessionId);
     if (
-      options.providerRecovery &&
-      (!state.binding || options.providerRecovery.signal.aborted)
+      decision === "blocked" ||
+      (options.providerRecovery &&
+        (!state.binding || options.providerRecovery.signal.aborted))
     ) {
       discardPending(sessionId);
       blocked.add(sessionId);
       return;
     }
-    state.beforeAttachPending = true;
     const route = new NativeVoiceCallRoute({
       sessionId,
       scopeId:
@@ -2189,7 +2176,9 @@ export function attachNativeVoiceCallBridge(
               binding: state.binding,
               // This route is registered only after BOTH PBX signals for this leg.
               isPbxAttached: (): boolean =>
-                !closed && routes.get(sessionId) === route,
+                !closed &&
+                carrierAttached(sessionId) &&
+                routes.get(sessionId) === route,
             },
           }
         : {}),
@@ -2280,11 +2269,7 @@ export function attachNativeVoiceCallBridge(
   listen("call.media_attached", ({ sessionId }) => {
     if (closed || !sessionId || routes.has(sessionId) || blocked.has(sessionId))
       return;
-    if (
-      source.controller &&
-      !source.controller.getHandoffCarrierChannel(sessionId)
-    )
-      return;
+    if (!carrierAttached(sessionId)) return;
     getPending(sessionId).bridgeAttached = true;
     tryCreateRoute(sessionId);
   });
@@ -2300,7 +2285,7 @@ export function attachNativeVoiceCallBridge(
     // blocked/unknown session's audio is simply never forwarded, exactly
     // as if this bridge had never attached to it.
     const state = pending.get(sessionId);
-    if (!state || state.beforeAttachPending) return;
+    if (!state || state.attaching) return;
     state.bufferedAudio.push(chunk);
     while (state.bufferedAudio.length > MAX_PENDING_ATTACH_AUDIO_FRAMES) {
       state.bufferedAudio.shift();
