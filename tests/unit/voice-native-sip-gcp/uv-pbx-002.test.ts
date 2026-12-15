@@ -7,6 +7,13 @@ import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import { VoiceCapabilityService } from "../../../apps/api/src/common/auth/voice-capability.service";
+import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
+import { createVoiceBookingCreateToolPort } from "../../../apps/api/src/modules/voice-booking/voice-booking-create-tools";
+import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import {
+  buildTrustedExecutionContext,
+  VoiceApiClient,
+} from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import { VoiceLineScopeService } from "../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import type {
   VoiceBookingRepository,
@@ -337,6 +344,13 @@ function createFakeVoiceDb() {
       };
     }
 
+    if (text.startsWith("SELECT c.record FROM crm.phase1_call_sessions")) {
+      const record = [...crmCalls.values()].find(
+        (row) => row.voiceSessionId === values[0],
+      );
+      return { rows: record ? [{ record }] : [], rowCount: record ? 1 : 0 };
+    }
+
     if (text.startsWith("INSERT INTO crm.phase1_call_sessions")) {
       const [callId, recordJson] = values as [string, string];
       if (crmCalls.has(callId)) {
@@ -544,6 +558,130 @@ const RESOURCE_SCOPE: VoiceResourceScopeRecord = {
 describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-authority issuance)", () => {
   beforeAll(() => {
     process.env.JWT_SECRET = "uv-pbx-002-unit-test-secret-at-least-32-chars!";
+  });
+
+  it("carries the Stasis caller through PBX admission to prepare_booking", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const repo = repository as unknown as VoiceBookingRepository;
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repo),
+      repo,
+      capabilityIssuer,
+    );
+    const api = new VoiceBookingController(
+      {} as never,
+      {} as never,
+      undefined,
+      capabilityIssuer,
+      undefined,
+      undefined,
+      repo,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      service,
+    );
+    const caller = "+12025550123";
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://voice.invalid",
+        fetchImpl: async (url, init) => {
+          const headers = new Headers(init?.headers);
+          const result = await api.admitPbxCall(
+            systemIdentity("ari-controller-1"),
+            JSON.parse(String(init?.body)),
+            undefined,
+            headers.get("idempotency-key") ?? undefined,
+          );
+          expect(
+            [String(url), ...headers.values(), JSON.stringify(result)].some(
+              (value) => value.includes(caller),
+            ),
+          ).toBe(false);
+          return Response.json(result);
+        },
+      },
+      { getToken: async () => "fixture-workload" },
+    );
+    const ari = new FakeAriClient();
+    const controller = new StasisCallController(
+      ari,
+      { admitCall: (request) => client.admitPbxCall(request) },
+      CONTROLLER_OPTIONS,
+    );
+    const start = inboundStasisStart("chan-book", LINE_BINDING.dnis, caller);
+    start.channel.caller = { number: "+12025550124" };
+    await controller.handleEvent(start);
+    expect(ari.calls).toContain("answer:chan-book");
+    const session = repository.db.sessions.get("carrier-trunk:chan-book")!;
+    const sessions = new VoiceSessionRepository({
+      isEnabled: () => true,
+      query: repository.db.query,
+    } as never);
+    // Only exercise the phone gate. Qualification, location and proposal
+    // persistence downstream are exercised against PostgreSQL in r03.
+    const qualify = vi.fn().mockResolvedValue({
+      bookingRequirements: { policyVersion: "v1" },
+      bookingQualification: {
+        validUntil: new Date(Date.now() + 60_000).toISOString(),
+        timingMode: "on_demand",
+        serviceProductCode: "taxi_realtime",
+      },
+    });
+    const port = createVoiceBookingCreateToolPort({
+      sessions,
+      locations: {
+        getResolvedLocation: vi.fn().mockResolvedValue({
+          rawText: "fixture",
+          selectedCandidateId: "candidate",
+        }),
+      },
+      draft: { qualify },
+      repository: {
+        findSessionById: vi.fn(),
+        createOrGetTaskIntent: vi
+          .fn()
+          .mockResolvedValue({ intentId: "intent" }),
+        createProposal: vi.fn().mockResolvedValue({ proposalRef: "proposal" }),
+      },
+    });
+    const result = await port.prepareBooking(
+      {
+        pickup_location_ref: "pickup",
+        dropoff_location_ref: "dropoff",
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+      },
+      {
+        trusted: buildTrustedExecutionContext({
+          voiceSessionId: session.voice_session_id,
+          resourceScopeId: session.resource_scope_id,
+          leaseEpoch: session.lease_epoch,
+          routeProfileVersion: session.route_profile_version,
+          providerCallId: session.provider_call_id,
+          sessionVersion: 1,
+        }),
+        conversationMode: "active",
+        grant: null,
+        activeTaskRef: null,
+      },
+    );
+    expect(result.error_code).toBeUndefined();
+    expect(result.outcome).toBe("ok");
+    expect(
+      qualify.mock.calls[0]![1].requirements.passengerContact.phone === caller,
+    ).toBe(true);
+    expect(JSON.stringify(result).includes(caller)).toBe(false);
   });
 
   it("admits a normal inbound call entry point: resolves line scope and mints an 'admit' token that verifies back to the same session", async () => {
