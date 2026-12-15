@@ -1,421 +1,91 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-
+import { describe, expect, it } from "vitest";
 import {
   analyzeFactoryCallers,
-  discoverFactoryExports,
-  isTestPath,
-  type FactoryAnalysis,
-  type FactoryTarget,
+  analyzeIndexedFactories,
 } from "./factory-callers";
 
-// VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211-DEV
-//
-// This is development-only tooling for the original card
-// VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211 (owner Claude2,
-// reviewer Claude). It builds and self-validates a TypeScript AST
-// analyzer that distinguishes, for each of the 14 voice-booking
-// factories named in that card, real production callers from
-// test-only references from missing definitions — using actual import
-// binding resolution (including aliasing, re-export chains, and
-// namespace imports), not a textual/static list match. It does not
-// modify the original card, its candidate, any production file, or any
-// existing test.
+// R03 §8. Rerun this file on the integration SHA before the parent task
+// VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211 decides which factories
+// to retain and which test coverage to move to VoiceDomainToolPorts.executeToolCall.
+it("reports the current Git index and resolves the real DBQA invocation", () => {
+  const report = analyzeIndexedFactories();
+  console.log(JSON.stringify(report));
+  expect(report.sha).toMatch(/^[0-9a-f]{40}$/);
+  expect(new Set(report.factories.map((row) => row.name)).size).toBe(14);
+  expect(new Set(report.factories.map((row) => row.definitionFile)).size).toBe(
+    9,
+  );
 
-const REPO_ROOT = path.resolve(__dirname, "../../..");
+  const dbqa =
+    "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts";
+  const state = report.factories.find(
+    (row) => row.name === "createVoiceStatePersistencePort",
+  );
+  expect(state?.definitionLine).toBeGreaterThan(0);
+  expect(state?.testCallSites).toContainEqual({
+    file: dbqa,
+    line: expect.any(Number),
+  });
 
-const KNOWN_DEFINITION_FILES = [
-  "apps/api/src/modules/voice-booking/voice-booking-create-tools.ts",
-  "apps/api/src/modules/voice-booking/voice-booking-change-tools.ts",
-  "apps/api/src/modules/voice-booking/voice-booking-query-tools.ts",
-  "apps/api/src/modules/voice-booking/voice-callback-tools.ts",
-  "apps/api/src/modules/voice-booking/voice-identity-tool-ports.ts",
-  "apps/api/src/modules/voice-booking/voice-refund-tools.ts",
-  "apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts",
-  "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
-  "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
-];
+  // The same module exports both functions. A file-based matcher previously
+  // assigned every call in book.test.ts to both, including lines 604 and 613.
+  const book = "tests/unit/voice-customer-service/book.test.ts";
+  const bookCalls = report.factories.flatMap((row) =>
+    row.testCallSites
+      .filter((site) => site.file === book)
+      .map((site) => site.line),
+  );
+  expect(new Set(bookCalls).size).toBe(bookCalls.length);
+}, 60_000);
 
-function byName(results: FactoryAnalysis[], name: string): FactoryAnalysis {
-  const hit = results.find((r) => r.name === name);
-  if (!hit) throw new Error(`no analysis result for ${name}`);
-  return hit;
-}
-
-describe("real repository index: the 9-file / 14-factory inventory", () => {
-  it("discovers exactly the factories currently exported from the 9 known files", () => {
-    const targets = discoverFactoryExports(REPO_ROOT, KNOWN_DEFINITION_FILES);
-    const byFile = new Map<string, number>();
-    for (const t of targets) {
-      byFile.set(t.definitionFile, (byFile.get(t.definitionFile) ?? 0) + 1);
+it("uses staged definitions and callers, excluding unstaged and untracked sources", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "voice-index-"));
+  try {
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: root, timeout: 5000, encoding: "utf8" });
+    function write(file: string, text: string) {
+      mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      writeFileSync(path.join(root, file), text);
     }
-    // Snapshot of the current repo state at this SHA. If an upstream
-    // task changes which factories exist, this assertion (not the
-    // analyzer logic) is what needs updating.
-    expect(targets.map((t) => t.name).sort()).toEqual(
-      [
-        "createVoiceBookingCancellationEffectHandler",
-        "createVoiceBookingChangeEffectHandler",
-        "createVoiceBookingChangeToolPort",
-        "createVoiceBookingCreateEffectHandler",
-        "createVoiceBookingCreateToolPort",
-        "createVoiceBookingQueryToolPort",
-        "createVoiceCallbackEffectHandler",
-        "createVoiceCallbackToolPort",
-        "createVoiceConfirmationPort",
-        "createVoiceHandoffCoordinationPort",
-        "createVoiceIdentityToolPort",
-        "createVoiceRefundAutoEffectHandler",
-        "createVoiceRefundToolPort",
-        "createVoiceStatePersistencePort",
-      ].sort(),
+    git("init", "-q");
+    write("tsconfig.json", '{"compilerOptions":{}}');
+    git("add", "tsconfig.json");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "-qm",
+      "index fixture",
     );
-    expect(byFile.size).toBe(9);
-  });
+    const name = "createVoiceCallbackToolPort";
+    const module = "apps/api/src/modules/voice-booking/voice-callback-tools";
+    const call = `import { ${name} as make } from "./${module}";\nmake();`;
+    write(module + ".ts", `export function ${name}() {}`);
+    write("entry.ts", call);
+    git("add", module + ".ts", "entry.ts");
+    write("entry.ts", "// unstaged");
+    write("outside.ts", call);
 
-  it("classifies all 14 discovered factories against the real source tree", () => {
-    const targets = discoverFactoryExports(REPO_ROOT, KNOWN_DEFINITION_FILES);
-    expect(targets.length).toBeGreaterThan(0);
-    const results = analyzeFactoryCallers(REPO_ROOT, targets);
-    expect(results).toHaveLength(targets.length);
-
-    for (const result of results) {
-      expect(result.definitionFound).toBe(true);
-      // Matches the original card's finding at this SHA: none of the
-      // 14 have a production caller yet, only test references.
-      expect(result.status).toBe("test_only");
-      expect(result.formalCallSites).toEqual([]);
-      expect(result.testCallSites.length).toBeGreaterThan(0);
-    }
-  }, 30_000);
-
-  it("identifies the DBQA integration test as a genuine (non-textual) caller of createVoiceStatePersistencePort", () => {
-    const targets = discoverFactoryExports(REPO_ROOT, KNOWN_DEFINITION_FILES);
-    const results = analyzeFactoryCallers(REPO_ROOT, targets);
-    const statePort = byName(results, "createVoiceStatePersistencePort");
-    const dbqaSite = statePort.testCallSites.find(
-      (site) =>
-        site.file ===
-        "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts",
+    const report = analyzeIndexedFactories(root);
+    expect(report.sha).toBe(git("rev-parse", "HEAD").trim());
+    expect(report.staged).toEqual([module + ".ts", "entry.ts"]);
+    expect(
+      report.factories.find((row) => row.name === name)?.formalCallSites,
+    ).toEqual([{ file: "entry.ts", line: 2 }]);
+    expect(report.missingDefinitions).toContain(
+      "createVoiceCallbackEffectHandler",
     );
-    expect(dbqaSite).toBeDefined();
-  }, 30_000);
-});
-
-describe("isTestPath", () => {
-  it("treats any tests/ directory segment as a test path", () => {
-    expect(isTestPath("tests/unit/foo/bar.ts")).toBe(true);
-    expect(isTestPath("apps/bank-console-web/tests/unit/x.ts")).toBe(true);
-  });
-
-  it("treats *.test.ts and *.spec.ts filenames as test paths outside tests/", () => {
-    expect(isTestPath("apps/api/src/modules/foo.test.ts")).toBe(true);
-    expect(isTestPath("apps/api/src/modules/foo.spec.tsx")).toBe(true);
-  });
-
-  it("treats ordinary production paths as non-test", () => {
-    expect(isTestPath("apps/api/src/modules/voice-booking/foo.ts")).toBe(false);
-  });
-});
-
-describe("analyzer counter-example fixtures (symbol resolution, not text match)", () => {
-  let fixtureDir: string;
-
-  afterEach(() => {
-    if (fixtureDir) {
-      rmSync(fixtureDir, { recursive: true, force: true });
-    }
-  });
-
-  function writeFixture(relPath: string, contents: string): void {
-    const absPath = path.join(fixtureDir, relPath);
-    mkdirSync(path.dirname(absPath), { recursive: true });
-    writeFileSync(absPath, contents, "utf8");
+    expect(report.missingDefinitions).toContain("createVoiceRefundToolPort");
+    expect(report.missingDefinitions).toHaveLength(13);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
-
-  function makeFixtureDir(): string {
-    fixtureDir = mkdtempSync(
-      path.join(tmpdir(), "voice-factory-caller-fixture-"),
-    );
-    return fixtureDir;
-  }
-
-  it("recognizes a call through an aliased named import", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "src/caller.ts",
-      [
-        `import { createFoo as makeFoo } from "./def";`,
-        `export function run() { return makeFoo(1); }`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "src/caller.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.definitionFound).toBe(true);
-    expect(result.formalCallSites).toEqual([
-      { file: "src/caller.ts", line: 2 },
-    ]);
-    expect(result.status).toBe("formal_caller");
-  });
-
-  it("follows a re-export barrel chain to find the real caller", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture("src/barrel.ts", `export { createFoo } from "./def";\n`);
-    writeFixture(
-      "tests/caller.test.ts",
-      [
-        `import { createFoo } from "../src/barrel";`,
-        `it("calls through the barrel", () => { createFoo(2); });`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "src/barrel.ts"),
-      path.join(fixtureDir, "tests/caller.test.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.testCallSites).toEqual([
-      { file: "tests/caller.test.ts", line: 2 },
-    ]);
-    expect(result.formalCallSites).toEqual([]);
-    expect(result.status).toBe("test_only");
-  });
-
-  it("recognizes a call through a namespace import", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "src/caller.ts",
-      [
-        `import * as def from "./def";`,
-        `export function run() { return def.createFoo(3); }`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "src/caller.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.formalCallSites).toEqual([
-      { file: "src/caller.ts", line: 2 },
-    ]);
-  });
-
-  it("does NOT count a same-named local function that shadows the real factory (no import present)", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "tests/shadow.test.ts",
-      [
-        // Deliberately does not import createFoo from def.ts at all.
-        `function createFoo(x: number) { return x + 1; }`,
-        `it("calls its own local helper, not the real factory", () => { createFoo(4); });`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "tests/shadow.test.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.testCallSites).toEqual([]);
-    expect(result.formalCallSites).toEqual([]);
-    expect(result.indirectReferences).toEqual([]);
-    expect(result.status).toBe("unreferenced");
-  });
-
-  it("does NOT count a comment or string literal mention as a reference", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "tests/comment.test.ts",
-      [
-        `// TODO: wire this up to call createFoo() directly someday.`,
-        `const label = "createFoo";`,
-        `it("does nothing real", () => { expect(label).toBe("createFoo"); });`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "tests/comment.test.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.testCallSites).toEqual([]);
-    expect(result.formalCallSites).toEqual([]);
-    expect(result.indirectReferences).toEqual([]);
-    expect(result.status).toBe("unreferenced");
-  });
-
-  it("reports a genuine but non-call reference as indirect, not as a caller", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "src/registry.ts",
-      [
-        `import { createFoo } from "./def";`,
-        `export const registry = [createFoo];`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "src/registry.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.formalCallSites).toEqual([]);
-    expect(result.testCallSites).toEqual([]);
-    expect(result.indirectReferences).toEqual([
-      { file: "src/registry.ts", line: 2 },
-    ]);
-    expect(result.status).toBe("unreferenced");
-  });
-
-  it("reports missing_definition instead of throwing when the factory no longer exists", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createBar(x: number) { return x; }\n`,
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.definitionFound).toBe(false);
-    expect(result.status).toBe("missing_definition");
-    expect(result.formalCallSites).toEqual([]);
-    expect(result.testCallSites).toEqual([]);
-  });
-
-  it("buckets a production caller and a test caller separately for the same factory", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "src/prod-caller.ts",
-      [
-        `import { createFoo } from "./def";`,
-        `export function wire() { return createFoo(5); }`,
-        "",
-      ].join("\n"),
-    );
-    writeFixture(
-      "tests/unit/caller.test.ts",
-      [
-        `import { createFoo } from "../../src/def";`,
-        `it("also calls it in a test", () => { createFoo(6); });`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "src/prod-caller.ts"),
-      path.join(fixtureDir, "tests/unit/caller.test.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.formalCallSites).toEqual([
-      { file: "src/prod-caller.ts", line: 2 },
-    ]);
-    expect(result.testCallSites).toEqual([
-      { file: "tests/unit/caller.test.ts", line: 2 },
-    ]);
-    expect(result.status).toBe("formal_caller");
-  });
-
-  it("does not mistake an unrelated same-named export from a different module for the target", () => {
-    makeFixtureDir();
-    writeFixture(
-      "src/def.ts",
-      `export function createFoo(x: number) { return x; }\n`,
-    );
-    writeFixture(
-      "src/unrelated.ts",
-      `export function createFoo(x: string) { return x; }\n`,
-    );
-    writeFixture(
-      "tests/wrong-module.test.ts",
-      [
-        `import { createFoo } from "../src/unrelated";`,
-        `it("calls a different createFoo", () => { createFoo("x"); });`,
-        "",
-      ].join("\n"),
-    );
-
-    const targets: FactoryTarget[] = [
-      { name: "createFoo", definitionFile: "src/def.ts" },
-    ];
-    const results = analyzeFactoryCallers(fixtureDir, targets, [
-      path.join(fixtureDir, "src/def.ts"),
-      path.join(fixtureDir, "src/unrelated.ts"),
-      path.join(fixtureDir, "tests/wrong-module.test.ts"),
-    ]);
-    const result = byName(results, "createFoo");
-    expect(result.testCallSites).toEqual([]);
-    expect(result.formalCallSites).toEqual([]);
-    expect(result.status).toBe("unreferenced");
-  });
 });
 
 describe("factory symbol identity", () => {
@@ -423,18 +93,11 @@ describe("factory symbol identity", () => {
   const target = { name: "createFoo", definitionFile };
 
   function inspect(files: Record<string, string>) {
-    const root = mkdtempSync(path.join(tmpdir(), "voice-factory-"));
-    try {
-      const paths = Object.entries(files).map(([file, source]) => {
-        const absolute = path.join(root, file);
-        mkdirSync(path.dirname(absolute), { recursive: true });
-        writeFileSync(absolute, source);
-        return absolute;
-      });
-      return byName(analyzeFactoryCallers(root, [target], paths), target.name);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const [row] = analyzeFactoryCallers(new Map(Object.entries(files)), [
+      target,
+    ]);
+    if (!row) throw new Error("missing analysis row");
+    return row;
   }
 
   const definition = "export function createFoo() {}";
@@ -477,5 +140,80 @@ make();`,
   it("detects calls in the defining module", () => {
     const result = inspect({ [definitionFile]: definition + "\ncreateFoo();" });
     expect(result.formalCallSites).toEqual([{ file: definitionFile, line: 2 }]);
+  });
+});
+
+describe("reference classification", () => {
+  const target = { name: "createFoo", definitionFile: "src/def.ts" };
+  function analyze(files: Record<string, string>) {
+    const [row] = analyzeFactoryCallers(
+      new Map(
+        Object.entries({
+          "src/def.ts": "export const createFoo = () => 42;",
+          ...files,
+        }),
+      ),
+      [target],
+      { "@api/*": ["src/*"] },
+    );
+    if (!row) throw new Error("missing analysis row");
+    return row;
+  }
+
+  it("follows named, namespace, path and star exports across a cycle", () => {
+    const row = analyze({
+      "src/a.ts": 'export * from "./b"; export * from "./def";',
+      "src/b.ts": 'export * from "./a";',
+      "src/other.ts": "export function createFoo() {}",
+      "src/unrelated.ts": 'import { createFoo } from "./other"; createFoo();',
+      "src/wire.ts": `import * as ports from "@api/b";
+(ports.createFoo)();
+ports["createFoo"]?.();`,
+      "tests/helper.ts": 'import {createFoo as make} from "../src/a"; make();',
+      "src/tests/client.ts": 'import {createFoo} from "./../def"; createFoo();',
+      "src/entry.test.ts": 'import {createFoo} from "./def"; createFoo();',
+      "src/entry.spec.ts": 'import {createFoo} from "./def"; createFoo();',
+    });
+    expect(row.formalCallSites).toEqual([
+      { file: "src/wire.ts", line: 2 },
+      { file: "src/wire.ts", line: 3 },
+    ]);
+    expect(row.testCallSites.map((site) => site.file).sort()).toEqual([
+      "src/entry.spec.ts",
+      "src/entry.test.ts",
+      "src/tests/client.ts",
+      "tests/helper.ts",
+    ]);
+  });
+
+  it("keeps callbacks, stored values, shorthand and type queries out of direct calls", () => {
+    const row = analyze({
+      "src/register.ts": `import { createFoo } from "./def";
+register(createFoo);
+const stored = createFoo;
+stored();
+const registry = { createFoo };`,
+      "src/unused.ts": 'import { createFoo } from "./def"; // createFoo()',
+      "tests/types.ts": `import { createFoo as make } from "../src/def";
+type Result = ReturnType<typeof make>;`,
+    });
+    expect(row.formalCallSites).toEqual([]);
+    expect(row.testCallSites).toEqual([]);
+    expect(row.indirectReferences).toEqual(
+      [2, 3, 5].map((line) => ({ file: "src/register.ts", line })),
+    );
+    expect(row.testIndirectReferences).toEqual([
+      { file: "tests/types.ts", line: 2 },
+    ]);
+  });
+
+  it("reports a removed or unexported definition even if a stale import remains", () => {
+    const row = analyze({
+      "src/def.ts": "function createFoo() {} export const replacement = 42;",
+      "src/stale.ts": 'import { createFoo } from "./def"; createFoo();',
+    });
+    expect(row.definitionLine).toBeNull();
+    expect(row.formalCallSites).toEqual([]);
+    expect(row.testCallSites).toEqual([]);
   });
 });

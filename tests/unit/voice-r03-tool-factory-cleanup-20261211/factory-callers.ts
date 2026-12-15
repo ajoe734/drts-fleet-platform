@@ -1,573 +1,324 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
-export interface FactoryTarget {
+interface FactoryTarget {
   name: string;
   definitionFile: string;
 }
 
-export interface ReferenceSite {
+// R03 §8, VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211. These are
+// questions for each new index, including after a factory or file is removed.
+function targets(module: string, ...names: string[]): FactoryTarget[] {
+  const definitionFile = `apps/api/src/modules/voice-booking/${module}.ts`;
+  return names.map((name) => ({ name, definitionFile }));
+}
+
+const voiceFactories = [
+  ...targets(
+    "voice-booking-create-tools",
+    "createVoiceBookingCreateToolPort",
+    "createVoiceBookingCreateEffectHandler",
+  ),
+  ...targets(
+    "voice-booking-change-tools",
+    "createVoiceBookingChangeToolPort",
+    "createVoiceBookingChangeEffectHandler",
+    "createVoiceBookingCancellationEffectHandler",
+  ),
+  ...targets("voice-booking-query-tools", "createVoiceBookingQueryToolPort"),
+  ...targets(
+    "voice-callback-tools",
+    "createVoiceCallbackToolPort",
+    "createVoiceCallbackEffectHandler",
+  ),
+  ...targets("voice-identity-tool-ports", "createVoiceIdentityToolPort"),
+  ...targets(
+    "voice-refund-tools",
+    "createVoiceRefundToolPort",
+    "createVoiceRefundAutoEffectHandler",
+  ),
+  ...targets("voice-handoff-tool-ports", "createVoiceHandoffCoordinationPort"),
+  ...targets("voice-confirmation.service", "createVoiceConfirmationPort"),
+  ...targets("voice-booking.repository", "createVoiceStatePersistencePort"),
+];
+
+interface ReferenceSite {
   file: string;
   line: number;
 }
 
-export type FactoryStatus =
-  | "missing_definition"
-  | "formal_caller"
-  | "test_only"
-  | "unreferenced";
-
-export interface FactoryAnalysis {
-  name: string;
-  definitionFile: string;
-  definitionFound: boolean;
+export interface FactoryAnalysis extends FactoryTarget {
   definitionLine: number | null;
   formalCallSites: ReferenceSite[];
   testCallSites: ReferenceSite[];
   indirectReferences: ReferenceSite[];
-  status: FactoryStatus;
+  testIndirectReferences: ReferenceSite[];
 }
 
-const SKIP_DIRECTORY_NAMES = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "build",
-  ".turbo",
-  ".next",
-  "coverage",
-]);
+export function isTestPath(file: string): boolean {
+  return /(^|\/)tests\/|\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
+}
 
-const SOURCE_EXTENSIONS = [".ts", ".tsx"];
+type Sources = ReadonlyMap<string, string>;
 
-/**
- * Lists candidate source files under the given repo-relative root
- * directories. This is a cheap filesystem walk only; classification of
- * what counts as a "caller" always happens later via AST/symbol
- * resolution, never from this file list alone.
- */
-export function listCandidateFiles(
-  repoRoot: string,
-  rootDirs: string[] = ["apps", "packages", "tests"],
-): string[] {
-  const results: string[] = [];
-
-  const walk = (absDir: string): void => {
-    let entries;
-    try {
-      entries = readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (SKIP_DIRECTORY_NAMES.has(entry.name)) continue;
-        walk(path.join(absDir, entry.name));
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      if (!SOURCE_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) continue;
-      results.push(path.join(absDir, entry.name));
-    }
+// Build the reverse import graph before binding. This keeps the unit test
+// small while still following renamed barrels whose users never spell the
+// factory name. Both passes resolve modules against the same indexed sources.
+function factoryProgram(
+  sources: Sources,
+  targets: FactoryTarget[],
+  paths: ts.MapLike<string[]>,
+) {
+  const options: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    baseUrl: "/",
+    paths,
+    allowJs: true,
+    jsx: ts.JsxEmit.ReactJSX,
+    noLib: true,
+    types: [],
+    noResolve: true,
   };
-
-  for (const dir of rootDirs) {
-    walk(path.resolve(repoRoot, dir));
-  }
-  return results;
-}
-
-/**
- * A reference site counts as a test reference when it sits under any
- * `tests` directory segment, or the file itself is a `*.test.ts(x)` /
- * `*.spec.ts(x)` file (which may live outside a `tests/` tree, e.g. an
- * app-local `tests/` folder or a colocated spec).
- */
-export function isTestPath(relFile: string): boolean {
-  const normalized = relFile.split(path.sep).join("/");
-  const segments = normalized.split("/");
-  if (segments.slice(0, -1).includes("tests")) return true;
-  return /\.(test|spec)\.tsx?$/.test(normalized);
-}
-
-const sourceFileCache = new Map<string, ts.SourceFile | null>();
-
-function parseFileCached(absFile: string): ts.SourceFile | null {
-  if (sourceFileCache.has(absFile)) {
-    return sourceFileCache.get(absFile) ?? null;
-  }
-  let source: ts.SourceFile | null = null;
-  try {
-    const text = readFileSync(absFile, "utf8");
-    const scriptKind = absFile.endsWith(".tsx")
-      ? ts.ScriptKind.TSX
-      : ts.ScriptKind.TS;
-    source = ts.createSourceFile(
-      absFile,
-      text,
-      ts.ScriptTarget.Latest,
-      /* setParentNodes */ true,
-      scriptKind,
-    );
-  } catch {
-    source = null;
-  }
-  sourceFileCache.set(absFile, source);
-  return source;
-}
-
-/** Clears the per-process source parse cache. Tests use fresh temp-dir
- * paths per case, so this is only needed if a test reuses a file path. */
-export function clearAnalysisCache(): void {
-  sourceFileCache.clear();
-}
-
-function resolveModuleSpecifier(
-  importerAbsFile: string,
-  specifierText: string,
-): string | null {
-  if (!specifierText.startsWith(".")) return null;
-  const importerDir = path.dirname(importerAbsFile);
-  const basePath = path.resolve(importerDir, specifierText);
-  const candidates = [
-    basePath,
-    `${basePath}.ts`,
-    `${basePath}.tsx`,
-    path.join(basePath, "index.ts"),
-    path.join(basePath, "index.tsx"),
-  ];
-  for (const candidate of candidates) {
-    try {
-      if (existsSync(candidate) && statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      continue;
+  const host: ts.ModuleResolutionHost = {
+    fileExists: (file) => sources.has(file.slice(1)),
+    readFile: (file) => sources.get(file.slice(1)),
+  };
+  const cache = ts.createModuleResolutionCache("/", (file) => file, options);
+  const importers = new Map<string, Set<string>>();
+  for (const [file, text] of sources) {
+    for (const specifier of ts.preProcessFile(text, true, true).importedFiles) {
+      const dependency = ts.resolveModuleName(
+        specifier.fileName,
+        "/" + file,
+        options,
+        host,
+        cache,
+      ).resolvedModule;
+      if (!dependency) continue;
+      const key = dependency.resolvedFileName;
+      if (!importers.has(key)) importers.set(key, new Set());
+      importers.get(key)?.add("/" + file);
     }
   }
-  return null;
+
+  const files = new Map<string, ts.SourceFile>();
+  const providers = new Set(
+    targets.map((target) => "/" + target.definitionFile),
+  );
+  function addFile(file: string) {
+    const text = host.readFile(file);
+    if (text === undefined || files.has(file)) return;
+    const source = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.ES2022,
+      true,
+    );
+    files.set(file, source);
+    // Only re-exports can forward the same binding to another module.
+    // Assigning a factory to a new variable is already an indirect reference.
+    if (
+      source.statements.some(
+        (s) => ts.isExportDeclaration(s) || ts.isExportAssignment(s),
+      )
+    ) {
+      providers.add(file);
+    }
+  }
+  // Set iteration includes newly added barrels and terminates on cycles.
+  for (const file of providers) {
+    addFile(file);
+    for (const importer of importers.get(file) ?? []) addFile(importer);
+  }
+  return ts.createProgram([...files.keys()], options, {
+    ...host,
+    getSourceFile: (file) => files.get(file),
+    getCurrentDirectory: () => "/",
+    getCanonicalFileName: (file) => file,
+    useCaseSensitiveFileNames: () => true,
+    getDefaultLibFileName: () => "",
+    getNewLine: () => "\n",
+    writeFile: () => {},
+  });
 }
 
-function hasExportModifier(node: ts.Node): boolean {
-  if (!ts.canHaveModifiers(node)) return false;
-  return (ts.getModifiers(node) ?? []).some(
-    (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+function isDirectCall(node: ts.Node): boolean {
+  let expression = node;
+  if (
+    (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) ||
+    (ts.isStringLiteral(node) &&
+      ts.isElementAccessExpression(node.parent) &&
+      node.parent.argumentExpression === node)
+  ) {
+    expression = node.parent;
+  }
+  while (
+    ts.isParenthesizedExpression(expression.parent) ||
+    ts.isNonNullExpression(expression.parent) ||
+    ts.isAsExpression(expression.parent) ||
+    ts.isTypeAssertionExpression(expression.parent) ||
+    ts.isSatisfiesExpression(expression.parent)
+  ) {
+    expression = expression.parent;
+  }
+  return (
+    ts.isCallExpression(expression.parent) &&
+    expression.parent.expression === expression
   );
 }
 
-function findExportedDeclaration(
-  source: ts.SourceFile,
-  name: string,
-): ts.Statement | null {
-  for (const stmt of source.statements) {
-    if (!hasExportModifier(stmt)) continue;
-    if (
-      (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
-      stmt.name?.text === name
-    ) {
-      return stmt;
-    }
-    if (ts.isVariableStatement(stmt)) {
-      const hit = stmt.declarationList.declarations.some(
-        (decl) => ts.isIdentifier(decl.name) && decl.name.text === name,
-      );
-      if (hit) return stmt;
-    }
-  }
-  return null;
-}
-
-interface ExportOrigin {
-  file: string;
-  line: number;
-}
-
-/**
- * Resolves where `exportedName` imported from `absFile` ultimately comes
- * from, following `export { x } from "./y"`, `export * from "./y"`, and
- * local re-export (`import { x }; export { x };`) chains. Returns null
- * when the chain does not resolve to a real declaration (e.g. a bare
- * package specifier, or a dangling re-export) rather than throwing, so a
- * removed/renamed factory shows up as "not found" instead of crashing.
- */
-function resolveExportOrigin(
-  absFile: string,
-  exportedName: string,
-  visited: Set<string> = new Set(),
-): ExportOrigin | null {
-  const visitKey = `${absFile}::${exportedName}`;
-  if (visited.has(visitKey)) return null;
-  visited.add(visitKey);
-
-  const source = parseFileCached(absFile);
-  if (!source) return null;
-
-  const direct = findExportedDeclaration(source, exportedName);
-  if (direct) {
-    const { line } = source.getLineAndCharacterOfPosition(
-      direct.getStart(source),
-    );
-    return { file: absFile, line: line + 1 };
-  }
-
-  for (const stmt of source.statements) {
-    if (!ts.isExportDeclaration(stmt)) continue;
-
-    if (
-      stmt.moduleSpecifier &&
-      ts.isStringLiteral(stmt.moduleSpecifier) &&
-      stmt.exportClause &&
-      ts.isNamedExports(stmt.exportClause)
-    ) {
-      for (const element of stmt.exportClause.elements) {
-        if (element.name.text !== exportedName) continue;
-        const targetFile = resolveModuleSpecifier(
-          absFile,
-          stmt.moduleSpecifier.text,
-        );
-        if (!targetFile) continue;
-        const innerName = element.propertyName?.text ?? element.name.text;
-        const resolved = resolveExportOrigin(targetFile, innerName, visited);
-        if (resolved) return resolved;
-      }
-      continue;
-    }
-
-    if (
-      stmt.moduleSpecifier &&
-      ts.isStringLiteral(stmt.moduleSpecifier) &&
-      !stmt.exportClause
-    ) {
-      const targetFile = resolveModuleSpecifier(
-        absFile,
-        stmt.moduleSpecifier.text,
-      );
-      if (!targetFile) continue;
-      const resolved = resolveExportOrigin(targetFile, exportedName, visited);
-      if (resolved) return resolved;
-      continue;
-    }
-
-    if (
-      !stmt.moduleSpecifier &&
-      stmt.exportClause &&
-      ts.isNamedExports(stmt.exportClause)
-    ) {
-      for (const element of stmt.exportClause.elements) {
-        if (element.name.text !== exportedName) continue;
-        const localName = element.propertyName?.text ?? element.name.text;
-        const binding = findImportBinding(source, absFile, localName);
-        if (!binding) continue;
-        const resolved = resolveExportOrigin(
-          binding.file,
-          binding.importedName,
-          visited,
-        );
-        if (resolved) return resolved;
-      }
-    }
-  }
-
-  return null;
-}
-
-function findImportBinding(
-  source: ts.SourceFile,
-  absFile: string,
-  localName: string,
-): { file: string; importedName: string } | null {
-  for (const stmt of source.statements) {
-    if (
-      !ts.isImportDeclaration(stmt) ||
-      !stmt.moduleSpecifier ||
-      !ts.isStringLiteral(stmt.moduleSpecifier) ||
-      !stmt.importClause?.namedBindings ||
-      !ts.isNamedImports(stmt.importClause.namedBindings)
-    ) {
-      continue;
-    }
-    for (const element of stmt.importClause.namedBindings.elements) {
-      if (element.name.text !== localName) continue;
-      const targetFile = resolveModuleSpecifier(
-        absFile,
-        stmt.moduleSpecifier.text,
-      );
-      if (!targetFile) continue;
-      return {
-        file: targetFile,
-        importedName: element.propertyName?.text ?? element.name.text,
-      };
-    }
-  }
-  return null;
-}
-
-interface TargetBindings {
-  namedLocals: Set<string>;
-  namespaceLocals: Set<string>;
-}
-
-/**
- * Determines, for a single candidate file, which local identifiers (if
- * any) are genuinely bound to `targetName` as declared in
- * `definitionFileAbs` — via a direct named import (including aliasing)
- * or a namespace import, each verified through `resolveExportOrigin`.
- * A file that merely contains the text `targetName` (a comment, a
- * string, or an unrelated same-named local declaration) yields empty
- * sets here, so it contributes no reference sites downstream.
- */
-function collectBindingsForTarget(
-  source: ts.SourceFile,
-  absFile: string,
-  targetName: string,
-  definitionFileAbs: string,
-): TargetBindings {
-  const namedLocals = new Set<string>();
-  const namespaceLocals = new Set<string>();
-  const normalizedDefinitionFile = path.resolve(definitionFileAbs);
-
-  for (const stmt of source.statements) {
-    if (
-      !ts.isImportDeclaration(stmt) ||
-      !stmt.moduleSpecifier ||
-      !ts.isStringLiteral(stmt.moduleSpecifier) ||
-      !stmt.importClause
-    ) {
-      continue;
-    }
-    const specifierText = stmt.moduleSpecifier.text;
-    if (!specifierText.startsWith(".")) continue;
-    const targetFile = resolveModuleSpecifier(absFile, specifierText);
-    if (!targetFile) continue;
-
-    const bindings = stmt.importClause.namedBindings;
-    if (bindings && ts.isNamedImports(bindings)) {
-      for (const element of bindings.elements) {
-        const importedName = element.propertyName?.text ?? element.name.text;
-        const origin = resolveExportOrigin(targetFile, importedName);
-        if (origin && path.resolve(origin.file) === normalizedDefinitionFile) {
-          namedLocals.add(element.name.text);
-        }
-      }
-    } else if (bindings && ts.isNamespaceImport(bindings)) {
-      const origin = resolveExportOrigin(targetFile, targetName);
-      if (origin && path.resolve(origin.file) === normalizedDefinitionFile) {
-        namespaceLocals.add(bindings.name.text);
-      }
-    }
-  }
-
-  return { namedLocals, namespaceLocals };
-}
-
-interface RawSite {
-  line: number;
-}
-
-/**
- * Walks the AST (skipping import-declaration subtrees so the import
- * statement itself is never counted as a usage) looking for identifiers
- * that resolved to a genuine binding for the target factory. A usage is
- * a "call" only when it is the callee of a CallExpression; any other
- * usage (passed as a value, reassigned, re-exported without a local
- * call, etc.) is reported as "indirect" rather than guessed at.
- */
-function collectUsages(
-  source: ts.SourceFile,
-  bindings: TargetBindings,
-  targetName: string,
-): { calls: RawSite[]; indirect: RawSite[] } {
-  const calls: RawSite[] = [];
-  const indirect: RawSite[] = [];
-
-  const lineOf = (node: ts.Node): number =>
-    source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-
-  const isCallCallee = (node: ts.Node): boolean =>
-    node.parent !== undefined &&
-    ts.isCallExpression(node.parent) &&
-    node.parent.expression === node;
-
-  const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node)) return;
-
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      bindings.namespaceLocals.has(node.expression.text) &&
-      node.name.text === targetName
-    ) {
-      (isCallCallee(node) ? calls : indirect).push({ line: lineOf(node) });
-      return;
-    }
-
-    if (ts.isIdentifier(node) && bindings.namedLocals.has(node.text)) {
-      (isCallCallee(node) ? calls : indirect).push({ line: lineOf(node) });
-    }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(source);
-  return { calls, indirect };
-}
-
-/**
- * Scans `definitionFiles` (repo-relative) for exported top-level
- * functions/consts/classes whose name matches `namePattern`. Used to
- * discover the current set of factories instead of hard-coding the 14
- * names as a permanently-required list: if an upstream cleanup task
- * removes or renames one, discovery reflects that automatically.
- */
-export function discoverFactoryExports(
-  repoRoot: string,
-  definitionFiles: string[],
-  namePattern: RegExp = /^create[A-Z]/,
-): FactoryTarget[] {
-  const targets: FactoryTarget[] = [];
-  for (const relFile of definitionFiles) {
-    const absFile = path.resolve(repoRoot, relFile);
-    const source = parseFileCached(absFile);
-    if (!source) continue;
-    for (const stmt of source.statements) {
-      if (!hasExportModifier(stmt)) continue;
-      const names: string[] = [];
-      if (
-        (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
-        stmt.name
-      ) {
-        names.push(stmt.name.text);
-      } else if (ts.isVariableStatement(stmt)) {
-        for (const decl of stmt.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name)) names.push(decl.name.text);
-        }
-      }
-      for (const name of names) {
-        if (namePattern.test(name)) {
-          targets.push({ name, definitionFile: relFile });
-        }
-      }
-    }
-  }
-  return targets;
-}
-
-/**
- * Core analysis entry point. For each target factory: locates its
- * definition (gracefully reporting "missing_definition" instead of
- * throwing when it is gone), then scans candidate files for genuine
- * call sites, bucketed into production ("formal") vs test callers, plus
- * any indirect (non-call) references reported separately so they are
- * never silently folded into either bucket.
- */
 export function analyzeFactoryCallers(
-  repoRoot: string,
-  targets: FactoryTarget[],
-  candidateFiles?: string[],
+  sources: Sources,
+  targets: FactoryTarget[] = voiceFactories,
+  paths: ts.MapLike<string[]> = {},
 ): FactoryAnalysis[] {
-  const files = candidateFiles ?? listCandidateFiles(repoRoot);
-  const fileTextCache = new Map<string, string>();
-  const readCached = (absFile: string): string => {
-    const cached = fileTextCache.get(absFile);
-    if (cached !== undefined) return cached;
-    let text = "";
-    try {
-      text = readFileSync(absFile, "utf8");
-    } catch {
-      text = "";
+  const program = factoryProgram(sources, targets, paths);
+  const checker = program.getTypeChecker();
+  function resolve(symbol: ts.Symbol) {
+    return symbol.flags & ts.SymbolFlags.Alias
+      ? checker.getAliasedSymbol(symbol)
+      : symbol;
+  }
+
+  const bySymbol = new Map<ts.Symbol, FactoryAnalysis>();
+  const rows = targets.map((target) => {
+    const row: FactoryAnalysis = {
+      ...target,
+      definitionLine: null,
+      formalCallSites: [],
+      testCallSites: [],
+      indirectReferences: [],
+      testIndirectReferences: [],
+    };
+    const source = program.getSourceFile("/" + target.definitionFile);
+    const module = source && checker.getSymbolAtLocation(source);
+    const named =
+      module &&
+      checker.getExportsOfModule(module).find((s) => s.name === target.name);
+    const symbol = named && resolve(named);
+    const declaration = symbol?.valueDeclaration;
+    if (
+      source &&
+      symbol &&
+      declaration &&
+      declaration.getSourceFile() === source &&
+      (ts.isFunctionDeclaration(declaration) ||
+        ts.isVariableDeclaration(declaration))
+    ) {
+      row.definitionLine =
+        source.getLineAndCharacterOfPosition(declaration.getStart()).line + 1;
+      bySymbol.set(symbol, row);
     }
-    fileTextCache.set(absFile, text);
-    return text;
-  };
+    return row;
+  });
 
-  return targets.map((target) => {
-    const definitionFileAbs = path.resolve(repoRoot, target.definitionFile);
-    const definitionSource = parseFileCached(definitionFileAbs);
-    const definitionStmt = definitionSource
-      ? findExportedDeclaration(definitionSource, target.name)
-      : null;
-    const definitionFound =
-      definitionStmt !== null && definitionSource !== null;
-    const definitionLine =
-      definitionFound && definitionSource && definitionStmt
-        ? definitionSource.getLineAndCharacterOfPosition(
-            definitionStmt.getStart(definitionSource),
-          ).line + 1
-        : null;
-
-    const formalCallSites: ReferenceSite[] = [];
-    const testCallSites: ReferenceSite[] = [];
-    const indirectReferences: ReferenceSite[] = [];
-
-    if (definitionFound) {
-      for (const absFile of files) {
-        if (path.resolve(absFile) === definitionFileAbs) continue;
-        // Cheap text pre-filter only selects which files are worth the
-        // expensive AST parse+resolution below; it never decides the
-        // caller/test/indirect classification by itself.
-        const text = readCached(absFile);
-        if (!text.includes(target.name)) continue;
-
-        const source = parseFileCached(absFile);
-        if (!source) continue;
-
-        const bindings = collectBindingsForTarget(
-          source,
-          absFile,
-          target.name,
-          definitionFileAbs,
-        );
-        if (
-          bindings.namedLocals.size === 0 &&
-          bindings.namespaceLocals.size === 0
-        ) {
-          continue;
+  // Limit expensive type queries on unrelated properties. All local import
+  // aliases and renamed exports are candidates, including namespace members.
+  const names = new Set([...bySymbol.keys()].map((symbol) => symbol.name));
+  for (const source of program.getSourceFiles()) {
+    for (const statement of source.statements) {
+      if (ts.isImportDeclaration(statement)) {
+        const clause = statement.importClause;
+        if (clause?.name) names.add(clause.name.text);
+        if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const item of clause.namedBindings.elements) {
+            if (item.propertyName) names.add(item.name.text);
+          }
         }
-
-        const { calls, indirect } = collectUsages(
-          source,
-          bindings,
-          target.name,
-        );
-        const relFile = path
-          .relative(repoRoot, absFile)
-          .split(path.sep)
-          .join("/");
-        const test = isTestPath(relFile);
-
-        for (const call of calls) {
-          (test ? testCallSites : formalCallSites).push({
-            file: relFile,
-            line: call.line,
-          });
-        }
-        for (const ref of indirect) {
-          indirectReferences.push({ file: relFile, line: ref.line });
-        }
+      } else if (
+        ts.isExportDeclaration(statement) &&
+        statement.exportClause &&
+        ts.isNamedExports(statement.exportClause)
+      ) {
+        for (const item of statement.exportClause.elements)
+          names.add(item.name.text);
       }
     }
-
-    let status: FactoryStatus;
-    if (!definitionFound) {
-      status = "missing_definition";
-    } else if (formalCallSites.length > 0) {
-      status = "formal_caller";
-    } else if (testCallSites.length > 0) {
-      status = "test_only";
-    } else {
-      status = "unreferenced";
+  }
+  for (const source of program.getSourceFiles()) {
+    const file = source.fileName.slice(1);
+    const test = isTestPath(file);
+    function visit(node: ts.Node) {
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+      if (
+        ts.isIdentifier(node) ||
+        (ts.isStringLiteral(node) && ts.isElementAccessExpression(node.parent))
+      ) {
+        if (!names.has(node.text)) return;
+        const binding = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent)
+          : checker.getSymbolAtLocation(node);
+        const symbol = binding && resolve(binding);
+        const row = symbol && bySymbol.get(symbol);
+        if (!row || symbol.valueDeclaration === node.parent) return;
+        const site = {
+          file,
+          line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+        };
+        if (isDirectCall(node)) {
+          (test ? row.testCallSites : row.formalCallSites).push(site);
+        } else {
+          (test ? row.testIndirectReferences : row.indirectReferences).push(
+            site,
+          );
+        }
+        return;
+      }
+      ts.forEachChild(node, visit);
     }
+    visit(source);
+  }
+  return rows;
+}
 
-    return {
-      name: target.name,
-      definitionFile: target.definitionFile,
-      definitionFound,
-      definitionLine,
-      formalCallSites,
-      testCallSites,
-      indirectReferences,
-      status,
-    };
-  });
+// Use the index even for a tracked file edited or removed in the worktree.
+// Report staged changes explicitly so HEAD alone never labels a different tree.
+export function analyzeIndexedFactories(
+  root = path.resolve(__dirname, "../../.."),
+) {
+  function git(...args: string[]) {
+    return execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 10_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  }
+  const sha = git("rev-parse", "HEAD").trim();
+  const staged = git("diff", "--cached", "--name-only", "-z", sha)
+    .split("\0")
+    .filter(Boolean);
+  const modified = new Set(git("diff", "--name-only", "-z").split("\0"));
+  const read = (file: string) =>
+    modified.has(file)
+      ? git("show", ":" + file)
+      : readFileSync(path.join(root, file), "utf8");
+  const sources = new Map<string, string>();
+  for (const file of git("ls-files", "-z").split("\0")) {
+    if (/\.[cm]?[jt]sx?$/.test(file)) sources.set(file, read(file));
+  }
+  const config = ts.readConfigFile("tsconfig.json", read);
+  if (config.error)
+    throw new Error(
+      ts.flattenDiagnosticMessageText(config.error.messageText, "\n"),
+    );
+  const factories = analyzeFactoryCallers(
+    sources,
+    voiceFactories,
+    config.config.compilerOptions.paths,
+  );
+  const missingDefinitions = factories
+    .filter((row) => row.definitionLine === null)
+    .map((row) => row.name);
+  return {
+    sha,
+    staged,
+    sourceCount: sources.size,
+    factories,
+    missingDefinitions,
+  };
 }
