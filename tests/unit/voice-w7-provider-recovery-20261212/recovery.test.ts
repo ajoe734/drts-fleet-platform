@@ -2449,7 +2449,7 @@ async function queueOnAdmittedLeg(recovered: boolean) {
     });
     f.store.execute = undefined;
   };
-  return { f, wire, cancel };
+  return { f, wire, cancel, handoffRef: item!.handoffId };
 }
 
 it.each([false, true])(
@@ -2839,3 +2839,28 @@ it("distinct targets still require authorization for the new order", async () =>
   expect(f.calls).toHaveLength(2);
   expect(d.rows.size).toBe(1);
 });
+
+it.each(["correlation", "handoff", "status"])(
+  "VA-H05 refuses a mismatched cancel %s even when the session moved to collecting",
+  async (field) => {
+    const { f, wire, handoffRef } = await queueOnAdmittedLeg(false);
+    const execute = f.store.execute!;
+    f.store.execute = async (request) => {
+      const result = await execute(request);
+      expect(result.outcome).toBe("ok");
+      if (field === "correlation") result.correlation_ref = "another";
+      if (field === "handoff") result.data.handoff_ref = "another";
+      if (field === "status") result.data.status = "connecting";
+      return result;
+    };
+    wire.propose("handoff", "cancel", "cancel_handoff", {
+      handoff_ref: handoffRef,
+    });
+    await tick();
+    expect(f.session.dialog_state).toBe("collecting");
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(wire.outputs()).toEqual([["request", "ok"]]);
+    await tick(1000);
+    expect(f.wires).toHaveLength(1);
+  },
+);

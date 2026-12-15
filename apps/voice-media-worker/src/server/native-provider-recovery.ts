@@ -530,17 +530,20 @@ export class NativeProviderRecovery {
       (call.name === "request_handoff" || call.name === "cancel_handoff")
     ) {
       const { handoff_ref, status, conversation_mode } = result.data;
-      requireValid(
+      // A request can return a minimal acknowledgement. Forward it, but
+      // never treat it as proof that a queued handoff was cancelled.
+      const correlated =
         result.tool === call.name &&
-          result.correlation_ref === `exec_${callId}` &&
-          validRef(handoff_ref),
-      );
+        result.correlation_ref === `exec_${callId}`;
       if (call.name === "request_handoff") {
-        this.waitingRef = handoff_ref;
+        this.waitingRef =
+          correlated && validRef(handoff_ref) ? handoff_ref : undefined;
         this.cancelledWaitVersion = undefined;
       } else {
         requireValid(
-          handoff_ref === call.args.handoff_ref && status === "cancelled",
+          correlated &&
+            handoff_ref === call.args.handoff_ref &&
+            status === "cancelled",
         );
         if (waiting && conversation_mode === "active") {
           requireValid(!this.waitingRef || this.waitingRef === handoff_ref);
