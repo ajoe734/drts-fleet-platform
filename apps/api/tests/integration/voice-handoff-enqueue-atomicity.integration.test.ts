@@ -1,18 +1,26 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { NativeConfirmationUtterance } from "@drts/contracts";
 
 import { seedVoiceDispatchWorkFixture } from "../../../../tests/support/voice-dispatch-workitem-postgres-fixture";
+import { callbackOtpProvider } from "../../../../tests/unit/voice-r03-callback-recipient-20261210/verified-callback";
+import { buildTrustedExecutionContext } from "../../../voice-media-worker/src/server/voice-api-client";
 import { VoiceCapabilityGuard } from "../../src/common/auth/voice-capability.guard";
 import { VoiceCapabilityService } from "../../src/common/auth/voice-capability.service";
 import { DatabaseService } from "../../src/common/db";
 import { VoiceHandoffQueueRepository } from "../../src/modules/callcenter/voice-handoff-queue.repository";
 import { VoiceHandoffQueueService } from "../../src/modules/callcenter/voice-handoff-queue.service";
+import { GeoProviderConfigService } from "../../src/modules/geo/geo-provider-config.service";
+import { GeoService } from "../../src/modules/geo/geo.service";
 import { VoiceBookingAuthorizationService } from "../../src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingRepository } from "../../src/modules/voice-booking/voice-booking.repository";
+import { VoiceCallbackService } from "../../src/modules/voice-booking/voice-callback.service";
+import { VoiceConfirmationService } from "../../src/modules/voice-booking/voice-confirmation.service";
+import { VoiceContactService } from "../../src/modules/voice-booking/voice-contact.service";
 import { VoiceDomainToolPorts } from "../../src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceHandoffService } from "../../src/modules/voice-booking/voice-handoff.service";
@@ -51,9 +59,15 @@ describe.skipIf(!connectionString)(
       await pool.query(
         "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL",
       );
+      vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "handoff-test");
+      vi.stubEnv(
+        "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+        randomBytes(32).toString("base64"),
+      );
     }, 240_000);
 
     afterAll(async () => {
+      vi.unstubAllEnvs();
       try {
         await pool?.end();
         if (created) await admin.query(`DROP DATABASE "${name}"`);
@@ -62,7 +76,7 @@ describe.skipIf(!connectionString)(
       }
     });
 
-    async function fixture() {
+    async function fixture(geo?: GeoService) {
       const f = await seedVoiceDispatchWorkFixture(pool, {
         confirmationState: "readback_playing",
       });
@@ -73,24 +87,49 @@ describe.skipIf(!connectionString)(
       );
       const db = new DatabaseService(pool);
       const sessions = new VoiceSessionRepository(db);
+      const sessionService = new VoiceSessionService(sessions);
       const booking = new VoiceBookingRepository(db);
       const queue = new VoiceHandoffQueueService(
         new VoiceHandoffQueueRepository(db),
       );
       const service = new VoiceHandoffService(
         sessions,
-        new VoiceSessionService(sessions),
+        sessionService,
         booking,
         queue,
       );
+      const contacts = new VoiceContactService(sessions);
+      const callbacks = new VoiceCallbackService(sessions, db, contacts);
+      // Proposal confirmation does not use the booking-only evidence/draft ports.
+      const confirmation = new VoiceConfirmationService(
+        booking,
+        {} as never,
+        {} as never,
+      );
       const ports = new VoiceDomainToolPorts(
         new VoiceHandoffToolPorts(booking, service),
+        geo,
+        undefined,
+        {
+          sessions: sessionService,
+          sessionRepository: sessions,
+          contacts,
+          repository: booking,
+          confirmation,
+          drafts: {} as never,
+          credential: "fixture",
+        },
         undefined,
         undefined,
+        {
+          otp: callbackOtpProvider() as never,
+          callbacks,
+          handoffService: service,
+        },
       );
 
-      // Only the credential verifier is synthetic. Guard, scope/lease checks,
-      // gateway schemas, tool dispatch, confirmation logic and storage are real.
+      // Synthetic boundaries: token verification, SMS, geo and caller media.
+      // Guard, scope/lease checks, gateway schemas, domain services and SQL are real.
       const verifier = new VoiceCapabilityService();
       vi.spyOn(verifier, "verify").mockReturnValue({
         iss: "test-issuer",
@@ -101,9 +140,15 @@ describe.skipIf(!connectionString)(
         resourceScopeId: f.scopeId,
         routeProfileVersion: 1,
         leaseEpoch,
-        scopes: ["session_execute", "handoff_request"],
+        scopes: ["session_execute", "handoff_request", "address_resolve"],
       });
-      const execute = (toolCall: unknown) => {
+      const execute = async (
+        toolCall: unknown,
+        providerCallId: string = randomUUID(),
+        confirmationUtterance?: NativeConfirmationUtterance,
+      ) => {
+        const session = await sessions.findSessionById(voiceSessionId);
+        if (!session) throw new Error("Missing test session");
         const gateway = new VoiceToolGatewayService(
           new VoiceCapabilityGuard(verifier, booking),
           booking,
@@ -115,24 +160,30 @@ describe.skipIf(!connectionString)(
             signal: new AbortController().signal,
           },
         );
-        return gateway.executeToolCall({
+        const result = await gateway.executeToolCall({
           toolCall,
-          trustedContext: {
+          trustedContext: buildTrustedExecutionContext({
             voiceSessionId,
             resourceScopeId: f.scopeId,
             routeProfileVersion: 1,
-            controlOwner: "ai",
             leaseEpoch,
-            sessionVersion: 1,
-            providerConnectionGeneration: 1,
-            providerResponseId: randomUUID(),
-            providerCallId: f.callId,
-            executionRef: randomUUID(),
-            sourceUtteranceRefs: [],
-            inputEpoch: 0,
-            lastProcessedInputSequence: 1,
-          },
+            sessionVersion: session.sessionVersion,
+            providerCallId,
+            ...(confirmationUtterance
+              ? {
+                  confirmationUtterance,
+                  providerResponseId: confirmationUtterance.providerResponseId,
+                  sourceUtteranceRefs: [
+                    confirmationUtterance.sourceUtteranceRef,
+                  ],
+                }
+              : {}),
+            inputEpoch: session.inputEpoch,
+            lastProcessedInputSequence: session.lastAppliedControlSequence,
+          }),
         });
+        expect(result.correlation_ref).toBe("exec_" + providerCallId);
+        return result;
       };
       const request = (reason = "需要真人", goal = "預約") =>
         execute({
@@ -155,6 +206,10 @@ describe.skipIf(!connectionString)(
       });
       return {
         db,
+        booking,
+        contacts,
+        callbacks,
+        confirmation,
         sessions,
         queue,
         service,
@@ -211,6 +266,284 @@ describe.skipIf(!connectionString)(
         });
       },
     );
+
+    it.each([
+      { length: 120, replacement: "current" },
+      { length: 121, replacement: "current" },
+      { length: 160, replacement: "current" },
+      { length: 160, replacement: "invalid" },
+    ])(
+      "VA-H11 callback with $length-character references and $replacement handoff",
+      async ({ length, replacement }) => {
+        const h = await fixture();
+        const sid = h.voiceSessionId;
+        const phone = "0900000111";
+        await h.contacts.initializeContacts({
+          voiceSessionId: sid,
+          callerPhone: phone,
+        });
+        const queued = await h.request();
+        expect(queued.data.conversation_mode).toBe("handoff_wait");
+        const handoffRef = String(queued.data.handoff_ref);
+        // The worker prefixes the provider tool call ID with "exec_".
+        const callId = () => randomUUID().padEnd(length - 5, "x");
+        const taskRef = "任".repeat(length - 1) + "務";
+        const challenge = await h.execute(
+          {
+            name: "begin_identity_verification",
+            args: {
+              purpose: "callback_contact",
+              method: "sms_otp",
+              target: { kind: "claimed_contact", phone },
+            },
+          },
+          callId(),
+        );
+        expect(challenge.outcome).toBe("ok");
+        expect(challenge.correlation_ref).toHaveLength(length);
+        const verified = await h.execute(
+          {
+            name: "complete_identity_verification",
+            args: {
+              challenge_ref: challenge.data.challenge_ref,
+              code: "246810",
+            },
+          },
+          callId(),
+        );
+        expect(verified).toMatchObject({
+          outcome: "ok",
+          data: { purpose: "callback_contact", account_verified: false },
+        });
+        expect(await h.booking.listApplicationEvents(sid)).toMatchObject([
+          {
+            eventType: "identity_verification_challenge_issued",
+            operationRef: challenge.data.challenge_ref,
+            causationRef: challenge.correlation_ref,
+            publicProjection: { purpose: "callback_contact" },
+          },
+          {
+            eventType: "identity_verification_challenge_consumed",
+            operationRef: challenge.data.challenge_ref,
+            causationRef: verified.correlation_ref,
+          },
+          {
+            eventType: "identity_verification_contact_verified",
+            operationRef: verified.data.contact_ref,
+            causationRef: verified.correlation_ref,
+          },
+        ]);
+        const pendingGoal = "詢".repeat(600);
+        const window = [2, 3]
+          .map((hours) =>
+            new Date(Date.now() + hours * 3_600_000).toISOString(),
+          )
+          .join("..");
+        const prepared = await h.execute(
+          {
+            name: "prepare_callback",
+            args: {
+              task_ref: taskRef,
+              contact_ref: verified.data.contact_ref,
+              callback_window: window,
+              pending_goal: pendingGoal,
+              replace_handoff_ref:
+                replacement === "current" ? handoffRef : "x".repeat(length),
+            },
+          },
+          callId(),
+        );
+        expect(prepared).toMatchObject({
+          outcome: "ok",
+          data: { task_ref: taskRef },
+        });
+        const proposalRef = String(prepared.data.proposal_ref);
+        const operationRef = String(prepared.data.operation_ref);
+        expect(
+          await h.booking.findIntentByOperationRef(sid, operationRef),
+        ).toMatchObject({ taskRef });
+        expect(await h.booking.findProposalByRef(proposalRef)).toMatchObject({
+          taskRef,
+          operationRef,
+          payload: { pendingGoal, callbackWindow: window },
+        });
+        const presented = await h.execute(
+          {
+            name: "present_confirmation",
+            args: { proposal_ref: proposalRef },
+          },
+          callId(),
+        );
+        expect(presented.outcome).toBe("ok");
+        const confirmationId = String(presented.data.confirmation_id);
+        // Simulate only the media worker's post-playback attestation. Arm the
+        // real confirmation and bind the answer to this exact provider call.
+        const playback = { playbackSequence: 1, playbackGeneration: 1 };
+        expect(
+          await h.confirmation.markProposalReadbackCompleted({
+            voiceSessionId: sid,
+            confirmationId,
+            ...playback,
+          }),
+        ).toBe(true);
+        const answerId = callId();
+        const answer: NativeConfirmationUtterance = {
+          requestId: randomUUID(),
+          providerCallId: answerId,
+          providerResponseId: "resp_" + answerId,
+          providerItemId: randomUUID(),
+          sourceUtteranceRef: randomUUID(),
+          callerLegId: sid,
+          confirmationId,
+          echoFiltered: true,
+          startedAfterPlaybackSeq: playback.playbackSequence,
+          playbackGeneration: playback.playbackGeneration,
+        };
+        const respond = () =>
+          h.execute(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: proposalRef, decision: "confirm" },
+            },
+            answerId,
+            answer,
+          );
+        const result = await respond();
+        const events = await h.booking.listApplicationEvents(sid);
+        const tasks = await pool.query(
+          "SELECT task_id, create_command_id FROM voice.callback_task WHERE voice_session_id = $1",
+          [sid],
+        );
+        expect(events).toHaveLength(4);
+        expect(events.at(-1)).toMatchObject({
+          taskRef,
+          operationRef,
+          causationRef: "exec_" + answerId,
+        });
+        if (replacement === "invalid") {
+          expect(result).toMatchObject({
+            outcome: "rejected",
+            error_code: "RESOURCE_NOT_ACCESSIBLE",
+          });
+          expect(events.at(-1)?.eventType).toBe("schedule_callback_failed");
+          expect(tasks.rows).toEqual([]);
+          expect(await h.queue.findActiveForSession(sid)).toMatchObject({
+            handoffId: handoffRef,
+            status: "queued",
+          });
+          expect((await h.state()).session?.conversationMode).toBe(
+            "handoff_wait",
+          );
+          return;
+        }
+        expect(result).toMatchObject({
+          outcome: "ok",
+          data: {
+            receipt_status: "succeeded",
+            replaced_handoff_ref: handoffRef,
+            operation_ref: operationRef,
+            callback_ref: expect.any(String),
+          },
+        });
+        expect(events.at(-1)).toMatchObject({
+          eventType: "schedule_callback_completed",
+          publicProjection: result.data,
+        });
+        expect(await h.queue.getHandoffItem(handoffRef)).toMatchObject({
+          status: "cancelled",
+          handoffStatus: "cancelled",
+        });
+        expect(await h.queue.findActiveForSession(sid)).toBeNull();
+        expect((await h.state()).session).toMatchObject({
+          conversationMode: "active",
+          confirmationState: "consumed",
+          activeConfirmationId: null,
+        });
+        const taskId = String(result.data.callback_ref);
+        expect(tasks.rows).toEqual([
+          { task_id: taskId, create_command_id: expect.any(String) },
+        ]);
+        expect(await h.callbacks.getTaskForRead(taskId)).toMatchObject({
+          voiceSessionId: sid,
+          status: "pending",
+          contactPhone: phone,
+          consentRef: confirmationId,
+          reason: pendingGoal + " (" + window + ")",
+        });
+        expect(await respond()).toMatchObject({
+          outcome: "ok",
+          data: {
+            idempotent_replay: true,
+            callback_ref: taskId,
+            task_ref: taskRef,
+            receipt_status: "succeeded",
+          },
+        });
+        expect(await h.booking.listApplicationEvents(sid)).toEqual(events);
+      },
+      20_000,
+    );
+
+    it("preserves the full waiting location task key on insert and conflict", async () => {
+      const unexpected = async () => {
+        throw new Error("Only geo search is expected");
+      };
+      const geo = new GeoService(
+        {
+          providerId: "google",
+          search: async () => ({
+            provider: "google",
+            candidates: [],
+            generatedAt: new Date().toISOString(),
+          }),
+          reverse: unexpected,
+          resolve: unexpected,
+          route: unexpected,
+        },
+        new GeoProviderConfigService({
+          DRTS_ENV: "test",
+          MAP_PROVIDER_MODE: "external",
+          MAP_PROVIDER_NAME: "google",
+          GOOGLE_MAPS_GEOCODING_API_KEY: "fixture",
+          GOOGLE_MAPS_ROUTES_API_KEY: "fixture",
+        }),
+      );
+      const h = await fixture(geo);
+      expect((await h.request()).data.conversation_mode).toBe("handoff_wait");
+      const search = (taskRef: string) =>
+        h.execute({
+          name: "resolve_location",
+          args: {
+            mode: "search",
+            field: "pickup",
+            description: "車站",
+            task_ref: taskRef,
+          },
+        });
+      const prefix = "地".repeat(159);
+      const taskRef = prefix + "甲";
+      const first = await search(taskRef);
+      const ref = String(first.data.location_task_ref);
+      expect(first).toMatchObject({
+        outcome: "needs_input",
+        data: { task_ref: taskRef, resolution_version: 1 },
+      });
+      const second = await search(prefix + "乙");
+      expect(second.data).toMatchObject({
+        task_ref: prefix + "乙",
+        resolution_version: 1,
+        location_task_ref: expect.any(String),
+      });
+      expect(second.data.location_task_ref).not.toBe(ref);
+      expect((await search(taskRef)).data).toMatchObject({
+        location_task_ref: ref,
+        resolution_version: 2,
+      });
+      expect(await h.booking.findLocationTaskByRef(ref)).toMatchObject({
+        taskRef,
+        resolutionVersion: 2,
+      });
+    });
 
     // Add a temporary write fault to the real table. NOT VALID leaves prior
     // fixtures alone but PostgreSQL enforces the check on every new write.
