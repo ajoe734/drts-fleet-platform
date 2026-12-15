@@ -18,6 +18,7 @@ import {
   AUTH_OPEN_ROUTE_KEY,
   AUTH_REQUIRED_SCOPES_KEY,
   AUTH_ROUTE_READ_METHODS,
+  AUTH_VOICE_CAPABILITY_ROUTE_KEY,
   isAgencyAllowedWriteRoute,
 } from "./auth.constants";
 import type {
@@ -282,6 +283,16 @@ export class BootstrapAuthGuard implements CanActivate {
     }
 
     if (isOpenRoute) {
+      // Only a marked method can delegate its bearer to a voice verifier.
+      // Do not interpret a session capability as an IAM or anonymous identity.
+      if (
+        this.reflector.getAllAndOverride<boolean>(
+          AUTH_VOICE_CAPABILITY_ROUTE_KEY,
+          [context.getHandler()],
+        )
+      ) {
+        return true;
+      }
       const resolution = this.populateOpenRouteIdentity(
         request,
         baseHeaders,

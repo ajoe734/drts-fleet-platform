@@ -9,11 +9,16 @@ import {
   AUTH_ALLOWED_REALMS_KEY,
   AUTH_OPEN_ROUTE_KEY,
   AUTH_REQUIRED_SCOPES_KEY,
+  AUTH_VOICE_CAPABILITY_ROUTE_KEY,
   FEATURE_GATED_FLAG_KEY,
 } from "./auth.constants";
 import { extractBootstrapRequestIdentity } from "./auth.extractor";
 
 export const OpenRoute = () => SetMetadata(AUTH_OPEN_ROUTE_KEY, true);
+
+/** Only for OpenRoute handlers that verify the voice credential themselves. */
+export const VoiceCapabilityRoute = (): MethodDecorator =>
+  SetMetadata(AUTH_VOICE_CAPABILITY_ROUTE_KEY, true);
 
 export const RequireScopes = (...scopes: string[]) =>
   SetMetadata(AUTH_REQUIRED_SCOPES_KEY, scopes);

@@ -26,6 +26,7 @@ import {
 } from "../../common/api-envelope";
 import {
   OpenRoute,
+  VoiceCapabilityRoute,
   RequireRealms,
   RequireScopes,
   CurrentIdentity,
@@ -1746,6 +1747,7 @@ export class VoiceBookingController {
   }
   @Post("sessions/:sessionId/recording-checkpoints")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async createRecordingCheckpoint(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1939,6 +1941,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/input-resolutions")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async resolveInput(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1994,6 +1997,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/events")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async recordControlEvent(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2092,6 +2096,7 @@ export class VoiceBookingController {
 
   @Post("recording-confirmation-evidence/query")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async readPbxRecordingConfirmation(
     @Headers("authorization") credential: string,
     @Body()
@@ -2550,6 +2555,7 @@ export class VoiceBookingController {
     "sessions/:sessionId/pbx-booking-receipts/:confirmationId",
   ])
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async readPbxBookingReceipt(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string | undefined,
@@ -2790,6 +2796,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/tool-executions")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async executeToolCall(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2917,6 +2924,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/confirmations/:confirmationId/readback-completed")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async markConfirmationReadbackCompleted(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string,
@@ -3079,6 +3087,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async persistDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3147,6 +3156,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/dialogue-snapshot/resolve")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async resolveDialogueSnapshotOutcome(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3199,6 +3209,7 @@ export class VoiceBookingController {
    */
   @Get("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async getDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
