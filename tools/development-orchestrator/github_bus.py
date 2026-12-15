@@ -267,7 +267,15 @@ def _is_global_github_failure(combined: str) -> bool:
 
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
     if not command_exists("gh"):
-        raise GitHubBusError("GitHub CLI `gh` is not installed.")
+        # A missing `gh` binary fails every candidate's read the same way,
+        # not just the one being attempted right now -- it is exactly the
+        # kind of global condition the offline backoff exists for, not a
+        # per-candidate read error to isolate and retry immediately
+        # (DEV-FIX-1992273A4B060926).
+        message = "GitHub CLI `gh` is not installed."
+        if allow_offline:
+            raise GitHubBusOffline(message)
+        raise GitHubBusError(message)
     timeout_seconds = 8.0
     try:
         cfg = load_config()
@@ -284,7 +292,13 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
     if proc.returncode == 0:
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-    if allow_offline and _is_global_github_failure(combined):
+    # `gh`'s own exit-code contract (`gh help exit-codes`) reserves 4 for
+    # "the command requires authentication" unconditionally -- it is a
+    # global identity failure regardless of what wording that particular
+    # `gh` version put in stderr, so it must reach the offline backoff
+    # the same way the 401/429 status-code and phrase markers below do
+    # (DEV-FIX-1992273A4B060926).
+    if allow_offline and (proc.returncode == 4 or _is_global_github_failure(combined)):
         raise GitHubBusOffline(trim_text(combined, 600))
     raise GitHubBusError(trim_text(combined, 600))
 
@@ -456,13 +470,22 @@ def _coerce_pr_number(value: Any) -> int | None:
     round's cache-hit path re-raises the same `ValueError` with zero GitHub
     requests, so the candidate can never recover even once GitHub is back up
     (DEV-FIX-1992273A4B060926).
+
+    `str.isdigit()` is not a safe guard for this: it returns `True` for
+    Unicode digit characters (e.g. the superscript "²") that `int()`
+    still cannot parse, which raised the exact same escaping `ValueError`
+    this function exists to prevent. Attempt the conversion directly and
+    treat any failure as "not a usable number" (DEV-FIX-1992273A4B060926).
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        coerced = int(value.strip())
+    if isinstance(value, str):
+        try:
+            coerced = int(value.strip())
+        except ValueError:
+            return None
         return coerced if coerced > 0 else None
     return None
 
@@ -1122,6 +1145,12 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
 
 IN_FLIGHT_WORKFLOW_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
 FAILED_WORKFLOW_CONCLUSIONS = frozenset({"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"})
+# Only these conclusions are a resolved, non-failing pass. Any other value --
+# including GitHub's own "STALE" (the check ran against a commit that is no
+# longer this PR's head) or an unrecognized future conclusion -- must not be
+# treated as proof of success; it isolates to "running"/pending until GitHub
+# reports one of these or an explicit failure (DEV-FIX-1992273A4B060926).
+SUCCESSFUL_WORKFLOW_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 
 
 def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
@@ -1195,7 +1224,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
                 pending = True
                 continue
             failures.setdefault(run_id, check_url)
-        if status != "COMPLETED" or not conclusion:
+        if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
             pending = True
     for run in workflow_runs:
         conclusion = str(run.get("conclusion") or "").upper()
@@ -1507,11 +1536,47 @@ def reconcile_candidate_lifecycle(
                 )
                 changed = True
             continue
+        task_branch = str(task.get("candidate_branch") or "").strip()
+        if task_branch and str(observation.get("headRefName") or "") != task_branch:
+            # Same head SHA but a different branch name than the task's own
+            # candidate_branch (e.g. a bound PR's branch was renamed on
+            # GitHub, or a stale cache/lookup resolved to the wrong PR) is
+            # not a confirmed match for this candidate. Committing
+            # CANDIDATE_BRANCH from this observation would silently
+            # overwrite the task's branch record with an unverified value
+            # instead of isolating the mismatch like any other bad read
+            # (DEV-FIX-1992273A4B060926).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_branch_mismatch",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} branch {observation.get('headRefName') or '-'} differs from "
+                        f"handoff candidate branch {task_branch}; not trusting this read."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
         # The head matches the handoff again: the drift marker, if any, is stale.
         task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
         ci_status, ci_run_url = candidate_ci_status(observation)
         merge = observation.get("mergeCommit") or {}
-        merge_sha = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
+        merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
+        # Only an actually-MERGED PR with a well-formed commit oid is merge
+        # evidence. An OPEN PR can carry a speculative/stale `mergeCommit`
+        # preview from GitHub, and a malformed oid proves nothing -- writing
+        # either straight through as `merge_sha` let `command_reconcile_candidate`
+        # record the task `done` with a fabricated merge SHA before any real
+        # merge happened (DEV-FIX-1992273A4B060926).
+        merge_sha = (
+            merge_oid
+            if str(observation.get("state") or "").upper() == "MERGED" and re.fullmatch(r"[0-9a-f]{40}", merge_oid)
+            else ""
+        )
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
             "CANDIDATE_CI_STATUS": ci_status,
@@ -1548,14 +1613,37 @@ def reconcile_candidate_lifecycle(
             observed_fields["merge_sha"] = merge_sha
         if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
             continue
-        run_ai_status(
-            config,
-            "reconcile-candidate",
-            str(task["id"]),
-            f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}.",
-            actor="Supervisor",
-            extra_env=env,
-        )
+        try:
+            run_ai_status(
+                config,
+                "reconcile-candidate",
+                str(task["id"]),
+                f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}.",
+                actor="Supervisor",
+                extra_env=env,
+            )
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            # The native transaction's own rejection (e.g. it independently
+            # validates the branch/SHA/generation it was handed) must not be
+            # swallowed as if nothing happened, but it also must not abort
+            # every remaining candidate in this round just because this one
+            # candidate's write was refused -- isolate it like any other
+            # single-candidate failure instead of letting it escape this
+            # loop uncaught (DEV-FIX-1992273A4B060926).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_reconcile_rejected",
+                    "task_id": task.get("id"),
+                    "message": trim_text(str(exc), 600),
+                    "github_pr": number,
+                },
+            )
+            continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         entry["review_pr"] = {
             "number": number,
@@ -1628,15 +1716,30 @@ def request_candidate_auto_merge(
                 },
             )
             continue
-        if str(observation.get("headRefOid") or "") != candidate_sha:
+        task_branch = str(task.get("candidate_branch") or "").strip()
+        head_matches = str(observation.get("headRefOid") or "") == candidate_sha
+        # `candidate_pr_observation` always requests `headRefName`, so a real
+        # GitHub read always reports it; only skip the branch check when the
+        # observation genuinely has no opinion on it (the key is absent).
+        branch_matches = (
+            not task_branch
+            or "headRefName" not in observation
+            or str(observation.get("headRefName") or "") == task_branch
+        )
+        if not head_matches or not branch_matches:
+            # A same-SHA PR on a different branch than the reviewed
+            # candidate's own `candidate_branch` is not the reviewed
+            # candidate -- requesting a merge for it, or recording its oid as
+            # `auto_merge_candidate_sha`, would act on the wrong PR entirely
+            # (DEV-FIX-1992273A4B060926).
             write_activity_log(
                 config,
                 {
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
                     "message": (
-                        f"PR #{number} head no longer matches reviewed candidate "
-                        f"{candidate_sha[:12]}; awaiting a fresh handoff."
+                        f"PR #{number} head/branch no longer matches reviewed candidate "
+                        f"{candidate_sha[:12]} on {task_branch or '-'}; awaiting a fresh handoff."
                     ),
                     "github_pr": number,
                 },
@@ -2036,13 +2139,28 @@ def _review_entry_is_well_formed(review: Any) -> bool:
     `id` is required: it is both the de-duplication key and, when missing,
     the only thing standing between a dropped CHANGES_REQUESTED review and
     treating the round as clean. `user`, when present, must be a dict so
-    `.get("login")` below cannot raise AttributeError on a malformed entry
-    (DEV-FIX-1992273A4B060926).
+    `.get("login")` below cannot raise AttributeError on a malformed entry.
+    `login`, `state` and `body`, when present, must each be a string: a
+    non-string `login` reached `.strip()` below and a non-string `body`
+    reached `trim_text()`'s `re.sub()`, both raising uncaught
+    `AttributeError`/`TypeError` that escaped this module's per-candidate
+    isolation and aborted every remaining candidate's review poll in the
+    same round (DEV-FIX-1992273A4B060926).
     """
     if not isinstance(review, dict) or review.get("id") is None:
         return False
     user = review.get("user")
-    return user is None or isinstance(user, dict)
+    if user is not None:
+        if not isinstance(user, dict):
+            return False
+        login = user.get("login")
+        if login is not None and not isinstance(login, str):
+            return False
+    state = review.get("state")
+    if state is not None and not isinstance(state, str):
+        return False
+    body = review.get("body")
+    return body is None or isinstance(body, str)
 
 
 def poll_pr_reviews(
@@ -2159,6 +2277,32 @@ def poll_pr_reviews(
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
                 )
                 changed = True
+            else:
+                # An unrecognized or missing `state` (e.g. `PENDING`,
+                # `DISMISSED`, or a future GitHub review state this module
+                # does not act on) is not equivalent to "nothing to do" --
+                # marking this id processed here would permanently dedupe
+                # away a later poll where GitHub resolves the SAME review id
+                # to `CHANGES_REQUESTED`/`APPROVED`, leaving the candidate
+                # stuck with no signoff and no way to ever see that review
+                # again (DEV-FIX-1992273A4B060926). Leave it unprocessed so
+                # the next poll re-evaluates it, and don't let auto-merge
+                # trust this round's cached fields for the task either.
+                if unverified_candidates is not None:
+                    unverified_candidates.add(str(task.get("id")))
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_pr_review_state_unrecognized",
+                        "task_id": task["id"],
+                        "message": (
+                            f"PR #{number} review {review_id} has unrecognized state "
+                            f"{review.get('state')!r}; leaving unprocessed."
+                        ),
+                        "github_pr": number,
+                    },
+                )
+                continue
             seen.add(key)
     bus_state["processed_review_ids"] = list(seen)
     return changed
