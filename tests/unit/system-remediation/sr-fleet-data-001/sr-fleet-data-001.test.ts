@@ -43,7 +43,6 @@ import {
   loadCases,
   loadDashboard,
   loadDrivers,
-  loadTraining,
   loadTrips,
   loadVehicles,
   scopeDriverRows,
@@ -197,15 +196,6 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
       expect(casesView.rows).toEqual([]);
       expect(casesView.connected).toBe(false);
       expect(casesView.source).toBe("fallback");
-    });
-
-    it("loadTraining returns empty rows, neutral summary and connected: false", async () => {
-      const trainingView = await loadTraining();
-      expect(trainingView.rows).toEqual([]);
-      expect(trainingView.connected).toBe(false);
-      expect(trainingView.summary.completionPct).toBe("—");
-      expect(trainingView.summary.pendingHeadcount).toBe("—");
-      expect(trainingView.summary.overdueIncomplete).toBe("—");
     });
 
     it("dashboard supplemental indicators explicitly mark unintegrated status", async () => {

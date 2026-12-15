@@ -13,8 +13,8 @@
 // Endpoint coverage (DH-FLP-BE-CLIENT): dashboard, drivers, vehicles, trips,
 // quality-metrics, statements (+ revenue, derived from the latest statement),
 // documents (pending supply-submission documents), and cases (+ detail and
-// timeline). Training has no fleet-partner endpoint yet, so it returns an
-// explicit unintegrated/empty state.
+// timeline). The training page uses the authoritative Academy endpoints through
+// academy-data.server.ts and academy-api.server.ts.
 //
 // Field gaps: the portal contracts intentionally do not yet surface every
 // decorative column the design fixtures carry (e.g. per-driver document /
@@ -123,14 +123,6 @@ export type FleetQuality = {
   v: string;
   tone: "success" | "warn" | "neutral";
   delta: string;
-};
-
-export type FleetTraining = {
-  course: string;
-  en: string;
-  completed: number;
-  total: number;
-  pct: number;
 };
 
 export type FleetDashboardSupplemental = {
@@ -1438,32 +1430,6 @@ export async function loadDocuments(): Promise<DocumentsView> {
     const message = err instanceof Error ? err.message : "READ_FAILED";
     return { rows: [], source: "fallback", error: message || "READ_FAILED" };
   }
-}
-
-export interface TrainingView {
-  rows: FleetTraining[];
-  summary: {
-    completionPct: string;
-    pendingHeadcount: string;
-    overdueIncomplete: string;
-  };
-  source: DataSource;
-  connected?: boolean;
-}
-
-export async function loadTraining(): Promise<TrainingView> {
-  // No /api/fleet-partner/training endpoint in DH-FLP-BE-CLIENT yet.
-  // Explicitly mark as unintegrated without injecting fake fixture records.
-  return {
-    rows: [],
-    summary: {
-      completionPct: "—",
-      pendingHeadcount: "—",
-      overdueIncomplete: "—",
-    },
-    source: "fallback",
-    connected: false,
-  };
 }
 
 // --- shell nav badges -------------------------------------------------------

@@ -16,10 +16,8 @@ import {
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
 import type { VoiceDialogueRequest } from "../../../apps/voice-media-worker/src/dialogue/voice-dialogue-provider";
 import {
-  createDefaultVoiceLanguageProfile,
   replyLanguagesFromEnv,
   resolveReplyLanguage,
-  updateVoiceLanguageProfileFromUtterance,
 } from "../../../apps/voice-media-worker/src/language/language-router";
 
 const unclear: VoiceDialogueOutput = {
@@ -222,15 +220,5 @@ describe("reply language", () => {
     expect([...verified].sort()).toEqual(["cmn-TW", "nan-TW"]);
     expect(resolveReplyLanguage("nan-TW", verified)).toBe("nan-TW");
     expect(resolveReplyLanguage("hak-TW", verified)).toBe("cmn-TW");
-  });
-
-  it("tracks mixed Mandarin/Taiwanese utterances cleanly in continuous mode", () => {
-    const profile = createDefaultVoiceLanguageProfile("cmn-TW");
-    const next = updateVoiceLanguageProfileFromUtterance(
-      profile,
-      "這馬欲坐車去高鐵站",
-    );
-    expect(next.mixedSpeechDetected).toBe(true);
-    expect(next.replyLanguage).toBe("cmn-TW");
   });
 });

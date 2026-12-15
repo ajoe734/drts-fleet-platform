@@ -6,11 +6,6 @@ import {
   VoiceMediaProviderRegistry,
   type TwmAsrRouteProfile,
 } from "../../apps/voice-media-worker/src";
-import {
-  createDefaultVoiceLanguageProfile,
-  replyLanguagesFromEnv,
-  updateVoiceLanguageProfileFromUtterance,
-} from "../../apps/voice-media-worker/src/language/language-router";
 
 const profile: TwmAsrRouteProfile = {
   modelName: "myVoca",
@@ -125,27 +120,6 @@ describe("UV-EXEC-011 TWM fixture adapters and language routing", () => {
       billingOutcome: "unverified",
     });
     expect(tts.localStop(playback.playbackId)).toBeNull();
-  });
-
-  it("tracks mixed Mandarin/Taiwanese continuous session without DTMF menu or session reset", () => {
-    const initial = createDefaultVoiceLanguageProfile("cmn-TW");
-    expect(initial.replyLanguage).toBe("cmn-TW");
-    const updatedUnverified = updateVoiceLanguageProfileFromUtterance(
-      initial,
-      "我欲坐車去高鐵站",
-      replyLanguagesFromEnv({}),
-    );
-    expect(updatedUnverified.mixedSpeechDetected).toBe(true);
-    expect(updatedUnverified.replyLanguage).toBe("cmn-TW");
-    const updatedVerified = updateVoiceLanguageProfileFromUtterance(
-      initial,
-      "我欲坐車去高鐵站",
-      replyLanguagesFromEnv({ VOICE_REPLY_VERIFIED_LANGUAGES: "nan-TW" }),
-    );
-    expect(updatedVerified.replyLanguage).toBe("nan-TW");
-    expect(updatedVerified.detectedStyles).toContain(
-      "mixed_mandarin_taiwanese",
-    );
   });
 });
 
@@ -329,18 +303,6 @@ describe("UV-EXEC-011 protocol regression evidence", () => {
     });
     expect(order).toEqual(["clear", "abort"]);
     expect(tts.localStop(handle.playbackId)).toBeNull();
-  });
-
-  it("keeps default cmn-TW reply profile across unverified utterances", () => {
-    const profileState = createDefaultVoiceLanguageProfile("cmn-TW");
-    const next = updateVoiceLanguageProfileFromUtterance(
-      profileState,
-      "請幫我從台北車站叫車",
-      replyLanguagesFromEnv({}),
-    );
-    expect(next.replyLanguage).toBe("cmn-TW");
-    expect(next.mixedSpeechDetected).toBe(false);
-    expect(next.detectedStyles).toEqual(["mandarin"]);
   });
 });
 

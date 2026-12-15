@@ -61,7 +61,8 @@
         "VCS-CORPUS-HOLD-004"
       ],
       "own_test_files": [
-        "tests/unit/voice-customer-service/auth.test.ts"
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts",
+        "tests/unit/voice-r03-history-order-auth-20261210/history-order-auth.test.ts"
       ],
       "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
     },
@@ -135,7 +136,8 @@
         "VCS-CORPUS-DEV-004"
       ],
       "own_test_files": [
-        "tests/unit/voice-customer-service/book.test.ts"
+        "tests/unit/voice-customer-service/book.test.ts",
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts"
       ],
       "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
     },
@@ -154,7 +156,7 @@
       ],
       "linked_seed_corpus_ids": [],
       "own_test_files": [
-        "tests/unit/voice-customer-service/query.test.ts"
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts"
       ],
       "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
     },
@@ -178,7 +180,8 @@
       ],
       "own_test_files": [
         "tests/unit/uv-exec-020.test.ts",
-        "tests/unit/voice-customer-service/change.test.ts"
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts",
+        "tests/unit/voice-llm-redesign-20261207/r02-domain-ports-fixes.test.ts"
       ],
       "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
     },
@@ -217,7 +220,8 @@
       ],
       "linked_seed_corpus_ids": [],
       "own_test_files": [
-        "tests/unit/voice-customer-service/refund.test.ts"
+        "tests/unit/voice-customer-service/refund.test.ts",
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts"
       ],
       "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
     },
@@ -259,7 +263,8 @@
         "VCS-CORPUS-HOLD-004"
       ],
       "own_test_files": [
-        "tests/unit/voice-customer-service/callback.test.ts"
+        "tests/unit/voice-customer-service/formal-domain-regression.test.ts",
+        "tests/unit/voice-r03-callback-recipient-20261210/verified-recipient.test.ts"
       ],
       "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
     },

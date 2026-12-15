@@ -1,5 +1,8 @@
 # 持續對話式語音客服：Agent 平行開發與任務規格
 
+> **目前執行補充（2026-12-15）：** 本文與原 JSON 保留最初 33 卡的定義快照，勿依其中舊 factory／test 路徑重新建立已淘汰實作。
+> 已刪檔案、正式 caller 回歸與新的修復／驗收範圍見[具體工作說明](project-remediation-work-items-20261215.md)、[補充 JSON](project-remediation-task-supplement-20261215.json)及[清理映射](../04-uat/voice-factory-cleanup-verification-20261215.md)。既有任務由現行 Supervisor 核對後更新 metadata，不重跑此波舊註冊器，也不重設原任務歷史。
+
 - 日期：2026-12-07，Asia/Taipei。設計來源 PR：[#3623](https://github.com/ajoe734/drts-fleet-platform/pull/3623)；該 PR 已合併，本任務包以接續 PR 交付。登錄來源必須是包含本文件及 JSON 的實際審查版本，不能只用原設計 SHA。
 - 適用：[完整目標架構](../02-architecture/target-voice-customer-service-architecture.md)、[工具契約](../02-architecture/target-voice-dialogue-and-tool-contracts.md)、[混語與地理](../02-architecture/target-voice-multilingual-and-conversational-geo.md)、[53 項程式盤點](voice-architecture-inventory-and-selective-refactoring.md)、[86 項驗收](../04-uat/target-voice-customer-service-acceptance.md)。
 - 任務定義：[task manifest JSON](target-voice-customer-service-task-manifest.json)。JSON 保存 ID、完整硬依賴、檔案範圍、交付、驗收與責任對照；本文說明排程、整合及逐項 brief。兩者在同一 PR 一起維護。
