@@ -124,13 +124,15 @@ function caseIntent(intent: VoiceIntentRecord) {
 
 function validSelection(row: VoiceLocationTaskRecord) {
   return (
+    Number.isSafeInteger(row.resolutionVersion) &&
+    row.resolutionVersion > 0 &&
     row.operationalStatus === "eligible" &&
-    row.locationRef &&
+    !!row.locationRef &&
     row.locationRef === row.resolvedLocation?.locationRef &&
     row.resolutionState === "operationally_validated" &&
-    row.selectedCandidateRef &&
+    !!row.selectedCandidateRef &&
     !row.rejectedCandidateRefs.includes(row.selectedCandidateRef) &&
-    row.expiresAt &&
+    !!row.expiresAt &&
     Date.parse(row.expiresAt) > Date.now() &&
     Date.parse(String(row.resolvedLocation.validUntil)) > Date.now() &&
     row.candidates.some(
@@ -836,6 +838,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               live.dialogState === "closed" ||
               live.voiceSessionId !== context.claims.voiceSessionId ||
               live.sessionVersion !== context.trustedContext.sessionVersion ||
+              live.inputEpoch !== context.trustedContext.inputEpoch ||
               live.leaseEpoch !== context.claims.leaseEpoch ||
               live.resourceScopeId !== context.claims.resourceScopeId ||
               live.routeProfileVersion !== context.claims.routeProfileVersion ||
@@ -1985,6 +1988,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const owners = stops ? await this.selectedStopOwners(tx, sid, stops) : [];
       if (
         !owners ||
+        (stops &&
+          (owners.length !== details.locationEvidenceRefs.length ||
+            owners.some(
+              (row, index) =>
+                row.locationRef !== details.locationEvidenceRefs[index],
+            ))) ||
         (firstChange &&
           !owners.every((row) =>
             restored?.snapshot.content.locationTaskRefs?.includes(
@@ -2012,7 +2021,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const separate = (prior: VoiceProposalRecord) =>
           (sameTask &&
             task &&
-            prior.locationEvidenceRefs.some(
+            prior.locationEvidenceRefs.length === 2 &&
+            prior.locationEvidenceRefs.every(
               (ref, i) => ref !== details.locationEvidenceRefs[i],
             )) ||
           distinctTrip(prior, input);
@@ -5560,6 +5570,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (
       !restored ||
       !restored.snapshot.content.locationTaskRefs?.includes(ref) ||
+      (restored.snapshot.content.conversationMode &&
+        restored.snapshot.content.conversationMode !== "active") ||
       resolveSessionConversationMode(restored.session) !== "active" ||
       restored.snapshot.content.handoff
     )

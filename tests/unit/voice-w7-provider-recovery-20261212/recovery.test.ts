@@ -1466,11 +1466,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
       return {
         rows: [...locations.values()]
           .filter(
-            (l) =>
-              l.voiceSessionId === args[0] &&
-              (sql.includes("location_ref = $2")
-                ? l.locationRef
-                : l.taskRef) === args[1],
+            (l) => l.voiceSessionId === args[0] && l.locationRef === args[1],
           )
           .map((l) => ({ location_task_ref: l.locationTaskRef })),
       };
@@ -1512,13 +1508,13 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     }
     if (
       sql.includes("UPDATE voice.confirmation") &&
-      sql.includes("proposal_id = $3")
+      sql.includes("intent_id = $2")
     ) {
       for (const c of confirmations.values()) {
         if (
           c.voice_session_id === args[0] &&
           c.intent_id === args[1] &&
-          c.proposal_id === args[2] &&
+          (!sql.includes("proposal_id = $3") || c.proposal_id === args[2]) &&
           ["readback_playing", "awaiting_answer"].includes(String(c.state))
         )
           c.state = "invalidated";
@@ -7859,3 +7855,57 @@ it("VA-R06 AD a verified second departure can revalidate only its own saved stop
     second.operationRef,
   );
 });
+
+it.each(["search", "reselect", "refine"])(
+  "VA-R06 AF invalidates an already presented slot on %s",
+  async (mode) => {
+    const {
+      d,
+      first,
+      args,
+      dropoff,
+      choice,
+      search,
+      locate,
+      select,
+      reconnect,
+    } = await selectedTrip();
+    first.propose("initial", "prepare", "prepare_booking", args);
+    await tick();
+    const proposal = [...d.proposals.values()][0]!;
+    const presentation = await d.invoke(
+      {
+        name: "present_confirmation",
+        args: { proposal_ref: proposal.proposalRef },
+      },
+      1,
+      "read",
+    );
+    expect(presentation.outcome).toBe("ok");
+    const slot = d.confirmations.get(
+      String(presentation.data.confirmation_id),
+    )!;
+    expect(slot.state).toBe("readback_playing");
+    if (mode === "search") await search("dropoff", "Elsewhere", args.task_ref);
+    else if (mode === "reselect")
+      await select(choice, dropoff.resolution_version);
+    else
+      await locate({
+        mode: "refine",
+        field: "dropoff",
+        location_task_ref: dropoff.location_task_ref,
+        expected_resolution_version: dropoff.resolution_version,
+        clue_updates: [
+          { op: "set", field: "entrance_description", value: "rear" },
+        ],
+      });
+    expect(slot.state).toBe("invalidated");
+    expect(proposal.status).toBe("invalidated");
+    const wire = await reconnect();
+    expect(restoredProjection(wire).confirmation_armed).toBe(false);
+    expect(JSON.stringify(restoredProjection(wire))).not.toContain(
+      dropoff.location_ref,
+    );
+    expect(d.rows.size).toBe(1);
+  },
+);
