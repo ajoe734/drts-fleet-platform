@@ -93,6 +93,7 @@ import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import { ServiceProductService } from "../service-product/service-product.service";
 import { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 import { ComplaintService } from "../complaint/complaint.service";
@@ -515,6 +516,7 @@ export class VoiceBookingController {
     private readonly vehicleMatrix?: VehicleEligibilityRepository,
     @Optional()
     private readonly ownedMobilityRepository?: OwnedMobilityRepository,
+    @Optional() private readonly serviceProducts?: ServiceProductService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -2915,6 +2917,7 @@ export class VoiceBookingController {
             ...(this.voiceCallbackService
               ? { callbacks: this.voiceCallbackService }
               : {}),
+            ...(this.serviceProducts ? { products: this.serviceProducts } : {}),
             ...(this.vehicleEligibilityService
               ? { vehicleEligibility: this.vehicleEligibilityService }
               : {}),

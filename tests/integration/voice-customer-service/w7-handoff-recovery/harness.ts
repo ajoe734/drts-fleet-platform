@@ -115,6 +115,7 @@ const ORDERED_VOICE_MIGRATIONS = [
   "V0014__feature_flags.sql",
   "V0025__vehicle_eligibility_matrix.sql",
   "V0027__service_product_and_vehicle_eligibility_extensions.sql",
+  "V0057__runtime_profile_service_product_policy.sql",
   "V0031__feature_flags_tenant_override_constraint_fix.sql",
   "V0086__voice_persistence_domain_schema.sql",
   "V0087__dispatch_resource_reservations.sql",
@@ -833,6 +834,7 @@ function buildW7PgHarness(
     undefined,
     {
       ownedMobility,
+      products,
       vehicleEligibility,
       vehicleMatrix,
       otp: otpStub as never,

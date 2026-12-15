@@ -49,6 +49,7 @@ import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import {
   hasBookingCapacity,
+  lockRebookProducts,
   readCapacity,
   type CapacitySources,
 } from "./voice-rebook-capacity";
@@ -1629,6 +1630,46 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
+  // The catalogs are locked and qualifyResolved has refreshed the same
+  // service. Recheck time-dependent conditions synchronously in ORDERCORE's
+  // precondition as even the final aggregate read can cross a deadline.
+  private stillQualified(result: {
+    bookingQualification: BookingQualification;
+    bookingRequirements: BookingRequirements;
+  }) {
+    const q = result.bookingQualification;
+    const products = this.domain?.products;
+    if (
+      !products ||
+      !(Date.parse(q.validUntil) > Date.now()) ||
+      (q.timingMode === "scheduled" &&
+        !assertValidScheduledWindowIso(q.requestedAt).ok)
+    )
+      return false;
+    const product = products.getRuntimeServiceProductByType(
+      q.serviceProductCode,
+    );
+    if (
+      !product?.active ||
+      product.timing !==
+        (q.timingMode === "scheduled" ? "reservation" : "realtime")
+    )
+      return false;
+    try {
+      const policy = products.assertRuntimeProfileServiceProductActive(
+        q.runtimeProfileCode,
+        q.serviceProductCode,
+      );
+      return (
+        result.bookingRequirements.policyVersion ===
+        `voice-v1:${q.scopeVersion}:${policy.updatedAt}:${product.updatedAt}`
+      );
+    } catch (error) {
+      if (error instanceof ApiRequestError) return false;
+      throw error;
+    }
+  }
+
   private async qualifyReplacement(
     original: OwnedOrderRecord,
     payload: Record<string, unknown>,
@@ -1669,30 +1710,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     >["args"]["timing"];
     if (timing.mode === "scheduled" && timing.time_zone !== "Asia/Taipei")
       return null;
-    const command = bookingCommand(
-      payload,
-      pickup,
-      dropoff,
-      contacts,
-      timing.mode === "scheduled" ? timing.pickup_at : new Date().toISOString(),
-    );
     try {
-      const result = await this.booking.drafts.qualifyResolved(
-        sid,
-        command,
-        tx,
-      );
       const taxi =
         original.serviceProductCode === "taxi_realtime" ||
         original.serviceProductCode === "taxi_reservation";
-      if (
-        taxi &&
-        (original.bookingQualification?.resourceScopeId !==
-          result.bookingQualification.resourceScopeId ||
-          (original.status !== "assigned" &&
-            original.status !== "driver_accepted"))
-      )
-        return null;
       // Use ORDERCORE's assignment/task/job/order lock order. During
       // cancellation these locks and the matrix lock live until outer commit.
       // Previews release their short-lived assignment read before playback.
@@ -1712,7 +1733,31 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           return null;
       }
       const capacity = await readCapacity(this.domain, tx);
-      if (!hasBookingCapacity(capacity, result)) return null;
+      if (tx) await lockRebookProducts(tx);
+      const command = bookingCommand(
+        payload,
+        pickup,
+        dropoff,
+        contacts,
+        timing.mode === "scheduled"
+          ? timing.pickup_at
+          : new Date().toISOString(),
+      );
+      const result = await this.booking.drafts.qualifyResolved(
+        sid,
+        command,
+        tx,
+      );
+      if (
+        taxi &&
+        (original.bookingQualification?.resourceScopeId !==
+          result.bookingQualification.resourceScopeId ||
+          (original.status !== "assigned" &&
+            original.status !== "driver_accepted"))
+      )
+        return null;
+      if (!this.stillQualified(result) || !hasBookingCapacity(capacity, result))
+        return null;
       const dispatchHash =
         taxi && locked
           ? replacementDispatchHash(
@@ -3422,6 +3467,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         | { mode: "on_demand" }
         | { mode: "scheduled"; pickup_at: string; time_zone: string };
       const isScheduled = timing.mode === "scheduled";
+      const rebookCapacity = rebook
+        ? await readCapacity(this.domain, tx)
+        : null;
+      if (rebook && tx) await lockRebookProducts(tx);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       let requestedAtIso = nowIso;
@@ -3473,10 +3522,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (
         rebook &&
-        (!hasBookingCapacity(
-          await readCapacity(this.domain, tx),
-          qualifyResult,
-        ) ||
+        (!hasBookingCapacity(rebookCapacity, qualifyResult) ||
           qualificationHash({
             ...qualifyResult,
             callerPhone: assertedCallerPhone,
@@ -3576,6 +3622,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      if (
+        rebook &&
+        (!this.stillQualified(qualifyResult) ||
+          !hasBookingCapacity(rebookCapacity, qualifyResult) ||
+          !(Date.parse(rebook.expiresAt) > Date.now()))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "原單已取消，新方案已過期，未建立新單。請協助追蹤。",
+        };
+      }
       let created: OwnedOrderRecord;
       let finalizeCreation: (() => Promise<void>) | undefined;
       try {
@@ -4239,6 +4297,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         if (
           rebook &&
           (!replacementQualification ||
+            !this.stillQualified(replacementQualification) ||
             !hasBookingCapacity(
               replacementQualification.capacity,
               replacementQualification,

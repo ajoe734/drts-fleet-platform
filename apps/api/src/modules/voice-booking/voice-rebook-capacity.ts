@@ -3,12 +3,23 @@ import type {
   BookingRequirements,
   VehicleEligibilityMatrixRecord,
 } from "@drts/contracts";
+import type { ServiceProductService } from "../service-product/service-product.service";
 import type { VoiceQueryExecutor } from "./voice-booking.repository";
 import { bookingRequirementFailures } from "../vehicle-eligibility/booking-requirements";
 import type { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import type { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
 
+// V0027 allows an insert for a previously absent product type (including
+// a runtime default). Hold both catalogs stable across the product service's
+// authoritative reads on pooled connections and the voice transaction.
+export async function lockRebookProducts(tx: VoiceQueryExecutor) {
+  await tx.query(
+    "LOCK TABLE ops.phase1_service_products, ops.runtime_profile_service_product_policies IN SHARE MODE",
+  );
+}
+
 export interface CapacitySources {
+  products?: ServiceProductService;
   vehicleEligibility?: VehicleEligibilityService;
   vehicleMatrix?: Pick<VehicleEligibilityRepository, "loadAll">;
 }

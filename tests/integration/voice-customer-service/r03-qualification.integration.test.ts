@@ -13,7 +13,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
-import { readCapacity } from "../../../apps/api/src/modules/voice-booking/voice-rebook-capacity";
+import {
+  lockRebookProducts,
+  readCapacity,
+} from "../../../apps/api/src/modules/voice-booking/voice-rebook-capacity";
 import { recordRebookFailure } from "../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -63,6 +66,7 @@ const MIGRATIONS = [
   "V0014__feature_flags.sql",
   "V0025__vehicle_eligibility_matrix.sql",
   "V0027__service_product_and_vehicle_eligibility_extensions.sql",
+  "V0057__runtime_profile_service_product_policy.sql",
   "V0031__feature_flags_tenant_override_constraint_fix.sql",
   "V0086__voice_persistence_domain_schema.sql",
   "V0087__dispatch_resource_reservations.sql",
@@ -223,6 +227,7 @@ describe.skipIf(!connectionString)(
         {
           ownedMobility: owned,
           ownedMobilityRepository: ownedRepository,
+          products,
           vehicleEligibility,
           vehicleMatrix,
         },
@@ -699,6 +704,26 @@ describe.skipIf(!connectionString)(
         await vehicleMatrix.replaceAll(original);
       }
     });
+
+    it.each([
+      "phase1_service_products",
+      "runtime_profile_service_product_policies",
+    ])(
+      "blocks concurrent %s writes until the rebooking transaction ends",
+      async (table) => {
+        const writer = () =>
+          repository.withTransaction(async (tx) => {
+            await tx.query(
+              `LOCK TABLE ops.${table} IN ROW EXCLUSIVE MODE NOWAIT`,
+            );
+          });
+        await repository.withTransaction(async (tx) => {
+          await lockRebookProducts(tx);
+          await expect(writer()).rejects.toMatchObject({ code: "55P03" });
+        });
+        await writer();
+      },
+    );
 
     it.each(["failed", "expired"] as const)(
       "commits a %s rebooking intent and event together and never overwrites a committed order",

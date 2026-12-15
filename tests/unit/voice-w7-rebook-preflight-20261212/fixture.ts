@@ -101,6 +101,7 @@ export function fixture({ withMatrix = true } = {}) {
   let savedOrder: typeof order;
   const query = async (sql: string, v: unknown[] = []) => {
     const rows = (...rows: unknown[]) => ({ rows });
+    if (sql.startsWith("LOCK TABLE ops.phase1_service_products")) return rows();
     if (sql.startsWith("LOCK TABLE admin.phase1_vehicle_eligibility_matrix")) {
       matrixReads.push("share");
     } else if (sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")) {
@@ -418,6 +419,7 @@ export function fixture({ withMatrix = true } = {}) {
   };
   const matrixReads: string[] = [];
   const domain = {
+    products,
     ownedMobility,
     ownedMobilityRepository: {
       loadOrderCancellationForUpdate: async () => ({
