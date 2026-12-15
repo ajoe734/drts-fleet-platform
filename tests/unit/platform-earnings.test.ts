@@ -165,7 +165,7 @@ describe("platform earnings repository SQL parameter boundary for non-uuid demo 
 
       expect(items).toEqual([]);
       expect(query).toHaveBeenCalledTimes(1);
-      expect(query.mock.calls[0][1][0]).toBeNull();
+      expect(query.mock.calls[0]![1]![0]).toBeNull();
     },
   );
 
@@ -228,7 +228,7 @@ describe("platform earnings repository SQL parameter boundary for non-uuid demo 
 
     const items = await repo.aggregateByDriver(realDriverId, "today");
 
-    expect(query.mock.calls[0][1][0]).toBe(realDriverId);
+    expect(query.mock.calls[0]![1]![0]).toBe(realDriverId);
     expect(items).toEqual([
       {
         platformCode: "uber",
