@@ -938,18 +938,34 @@ def upsert_review_pr(
         live = candidate_pr_observation(repo, int(pr_ref["number"]))
         if live.get("workflowRunLookupFailed"):
             note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(pr_ref["number"]))
-        if (
+        live_state = str(live.get("state") or "").upper()
+        if live_state not in {"OPEN", "CLOSED", "MERGED"} or not isinstance(live.get("isDraft"), bool):
+            # `gh pr view --json state` only ever returns OPEN/CLOSED/MERGED,
+            # and `isDraft` is always a real bool when the read itself
+            # succeeded -- anything else (a null/missing/other-typed state,
+            # or a non-bool `isDraft`) is a malformed read, not evidence the
+            # PR actually moved. Evicting the cache below without marking it
+            # unverified let a later, independent re-read of the identical
+            # PR this same round (another reconciliation pass, the
+            # auto-merge gate's own re-read) that happened to come back
+            # clean go on to report success and request a merge as if this
+            # malformed read had never happened (DEV-FIX-1992273A4B060926
+            # F1d-3).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task["id"]))
+            pr_ref = None
+            entry["review_pr"] = None
+        elif (
             live.get("headRefOid") != candidate_sha
             or live.get("headRefName") != branch
-            or str(live.get("state") or "").upper() != "OPEN"
-            or not isinstance(live.get("isDraft"), bool)
+            or live_state != "OPEN"
         ):
             # A warm cache can be self-consistent on branch/sha alone while
-            # GitHub's own read shows the PR already CLOSED, or reports a
-            # draft flag this function cannot trust the type of -- sending
-            # `pr edit`/`--add-reviewer` to it anyway mutated a dead or
-            # unverifiable PR before any mismatch was ever noticed
-            # (DEV-FIX-1992273A4B060926 F1).
+            # GitHub's own read shows the PR already CLOSED/MERGED, or the
+            # head/branch has genuinely drifted ahead -- that is confirmed,
+            # legitimate GitHub state, not an unverifiable read, so a fresh
+            # cache miss and re-search next round is the correct response,
+            # same as any other cache miss, below.
             pr_ref = None
             entry["review_pr"] = None
     variables = {
@@ -1026,6 +1042,20 @@ def upsert_review_pr(
                     or str(live.get("state") or "").upper() != "OPEN"
                     or not isinstance(live.get("isDraft"), bool)
                 ):
+                    # This candidate has no `pr_url` binding -- `found` came
+                    # from a branch search this round, written speculatively
+                    # before this `live` re-read could confirm it. Returning
+                    # False here only ever skipped this function's own
+                    # edit/create write; it never told the rest of this same
+                    # sync cycle not to trust this PR, so a later,
+                    # independent re-read of the identical PR this same
+                    # round (another reconciliation pass, the auto-merge
+                    # gate's own re-read) that happened to come back clean
+                    # went on to report success and request a merge as if
+                    # this disagreement had never happened
+                    # (DEV-FIX-1992273A4B060926 F1d-3).
+                    if unverified_candidates is not None:
+                        unverified_candidates.add(str(task["id"]))
                     return False
                 run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
                 pr = {"number": number, "url": found.get("url"), "title": title, "headRefName": branch}
@@ -1161,6 +1191,44 @@ def recover_workflow_runs(
     return recovered
 
 
+def _status_check_rollup_malformed(checks: Any) -> bool:
+    """True iff `checks` -- already reduced via `data.get("statusCheckRollup")
+    or []` -- is neither a legitimately absent/empty rollup nor a
+    well-formed list of check dicts.
+
+    `gh pr view --json statusCheckRollup` never legitimately returns
+    anything else. A non-list, non-empty value (e.g. an object), a list
+    entry that is not a check dict at all (e.g. `None`), or a dict entry
+    whose `name`/`status`/`conclusion`/`detailsUrl` is some other JSON type,
+    is exactly as unverifiable as a failed Actions-run lookup. Sharing this
+    one predicate between `candidate_pr_observation` (fetch-time isolation)
+    and `candidate_ci_status` (classification-time isolation, also exercised
+    directly with hand-built observations that skip the fetch boundary)
+    keeps both call sites flagging the same malformed shapes instead of one
+    of them silently resolving a non-list rollup to "queued"/"running" with
+    no diagnostic and no `unverified_candidates` mark
+    (DEV-FIX-1992273A4B060926 F1-2).
+    """
+    if not checks:
+        return False
+    if not isinstance(checks, list):
+        return True
+    for check in checks:
+        if not isinstance(check, dict):
+            return True
+        name = check.get("name")
+        if name is not None and not isinstance(name, str):
+            return True
+        if not isinstance(check.get("status") or "", str):
+            return True
+        if not isinstance(check.get("conclusion") or "", str):
+            return True
+        details_url = check.get("detailsUrl")
+        if details_url is not None and not isinstance(details_url, str):
+            return True
+    return False
+
+
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data = gh_json(
         [
@@ -1208,6 +1276,23 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data["url"] = url
     data["number"] = number
     checks = data.get("statusCheckRollup") or []
+    if _status_check_rollup_malformed(checks):
+        # A rollup this ill-shaped (e.g. GitHub returning an object instead
+        # of an array, or a list containing a bare `None`/a dict with a
+        # non-string `name`) is not "no checks yet" -- `... or []` above
+        # only normalizes an absent/empty field, and the `isinstance(checks,
+        # list)` guard just below silently skips all per-item validation
+        # whenever this field is not a list at all. Every caller of this
+        # function already isolates `workflowRunLookupFailed` the moment it
+        # is set (DEV-FIX-1992273A4B060926 F1d) -- some of them (e.g.
+        # `upsert_review_pr`'s bound-PR branch) never look at
+        # `statusCheckRollup` themselves and would otherwise treat this read
+        # as a clean, fully-confirmed observation. Flagging it here, at the
+        # read boundary, isolates this one candidate's malformed response
+        # for every caller instead of only the ones that happen to also call
+        # `candidate_ci_status` this same round (DEV-FIX-1992273A4B060926
+        # F1-2).
+        data["workflowRunLookupFailed"] = True
     if isinstance(checks, list):
         # A check's own `detailsUrl` feeds `action_run_id`/`github_actions_run_id`
         # (chair_policy.py), which requires an exact `re.fullmatch` and therefore
@@ -1710,22 +1795,18 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         return "merge_conflict", ""
 
     checks = observation.get("statusCheckRollup") or []
-    if not isinstance(checks, list) or not checks:
-        return "queued", ""
-    if any(
-        not isinstance(check, dict)
-        or (check.get("name") is not None and not isinstance(check.get("name"), str))
-        or not isinstance(check.get("status") or "", str)
-        or not isinstance(check.get("conclusion") or "", str)
-        or (check.get("detailsUrl") is not None and not isinstance(check.get("detailsUrl"), str))
-        for check in checks
-    ):
-        # A malformed rollup entry is not "no check for that job" -- the
-        # dict-only filtering below would otherwise silently drop it and let
-        # an empty remaining rollup read as a false "success" instead of
-        # unresolved CI (DEV-FIX-1992273A4B060926). The same applies when the
-        # entry is a dict but `status`/`conclusion` is some other JSON type
-        # (e.g. an object): `str(check.get("conclusion") or "")` would stringify
+    if _status_check_rollup_malformed(checks):
+        # A malformed rollup is not "no check for that job" -- a non-list,
+        # non-empty value (e.g. GitHub returning an object instead of an
+        # array) previously fell through the old `not isinstance(checks,
+        # list) or not checks` guard into plain "queued" with no diagnostic
+        # and no `unverified_candidates` mark, and the dict-only filtering
+        # that used to live directly below would otherwise silently drop a
+        # malformed list entry and let an empty remaining rollup read as a
+        # false "success" instead of unresolved CI
+        # (DEV-FIX-1992273A4B060926 F1/F1-2). The same applies when an entry
+        # is a dict but `status`/`conclusion` is some other JSON type (e.g.
+        # an object): `str(check.get("conclusion") or "")` would stringify
         # it into a non-empty, non-matching value that reads as a completed,
         # non-failing check instead of an unresolved one. A `name` that is
         # some other JSON type (e.g. `{}` or `[]`) is unhashable -- building
@@ -1747,6 +1828,8 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # (DEV-FIX-1992273A4B060926 F1).
         observation["workflowRunLookupFailed"] = True
         return "running", ""
+    if not checks:
+        return "queued", ""
     details_url = ""
     preferred_match = ""
     failures: dict[int | None, str] = {}
@@ -2361,8 +2444,20 @@ def reconcile_candidate_lifecycle(
             # trust would still confirm half of the same unprovable merge
             # evidence -- a MERGED PR without a well-formed oid must stay
             # unresolved here, like any other unverifiable observation
-            # (DEV-FIX-1992273A4B060926).
-            ci_status, ci_run_url = "running", ""
+            # (DEV-FIX-1992273A4B060926). Previously this only degraded
+            # `ci_status` to "running" in place and fell through to the
+            # ordinary write below -- with no diagnostic and no
+            # `unverified_candidates` mark, so a later, unrelated read of
+            # the same candidate this same cycle's second reconciliation
+            # pass (or the auto-merge gate's own re-read) that happened to
+            # come back clean went on to report "success" and request a
+            # merge as if this malformed MERGED/oid read had never happened.
+            # Isolating it exactly like any other single-candidate read
+            # failure -- note it and skip this candidate entirely this
+            # round -- lets the next round's fresh read confirm or refute
+            # it instead (DEV-FIX-1992273A4B060926 F1-1).
+            note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
+            continue
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
             "CANDIDATE_CI_STATUS": ci_status,

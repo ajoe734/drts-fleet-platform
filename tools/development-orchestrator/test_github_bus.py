@@ -964,14 +964,47 @@ class GitHubBusCommandTests(unittest.TestCase):
         drops non-dict entries, which previously left no checks at all and
         reported a false "success" -- this must stay unresolved ("running")
         instead of voting green on data that was never actually read."""
-        status, _ = github_bus.candidate_ci_status(
-            {
-                "state": "OPEN",
-                "mergeStateStatus": "CLEAN",
-                "statusCheckRollup": [None],
-            }
-        )
+        observation = {
+            "state": "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [None],
+        }
+        status, _ = github_bus.candidate_ci_status(observation)
         self.assertEqual(status, "running")
+        self.assertTrue(observation.get("workflowRunLookupFailed"))
+
+    def test_candidate_ci_status_does_not_trust_a_non_list_rollup_as_queued(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1-2: `statusCheckRollup` is present but
+        is some other JSON type entirely (e.g. an object) rather than an
+        array. `data.get("statusCheckRollup") or []` only normalizes an
+        absent/empty field, so this non-empty dict previously survived
+        straight through the old `not isinstance(checks, list) or not
+        checks` early return into a plain "queued" -- indistinguishable
+        from a genuinely still-queued PR, with no diagnostic and no
+        `unverified_candidates` mark. It must be isolated the same way as
+        any other malformed rollup shape instead."""
+        observation = {
+            "state": "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": {"bad": 1},
+        }
+        status, _ = github_bus.candidate_ci_status(observation)
+        self.assertEqual(status, "running")
+        self.assertTrue(observation.get("workflowRunLookupFailed"))
+
+    def test_candidate_ci_status_treats_an_absent_or_empty_rollup_as_queued(self) -> None:
+        """A legitimately absent or empty rollup (no checks have reported
+        yet) must still resolve to "queued" with no flag set -- the new
+        shared malformed-rollup predicate must not treat `None`/`[]` as
+        malformed (DEV-FIX-1992273A4B060926 F1-2)."""
+        for rollup in (None, []):
+            with self.subTest(rollup=rollup):
+                observation = {
+                    "state": "OPEN", "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup,
+                }
+                status, _ = github_bus.candidate_ci_status(observation)
+                self.assertEqual(status, "queued")
+                self.assertFalse(observation.get("workflowRunLookupFailed"))
 
     def test_candidate_ci_status_does_not_trust_an_object_shaped_conclusion_as_success(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 5): the rollup entry here is a
@@ -1066,19 +1099,26 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(unknown, "running")
         self.assertEqual(still_success, "success")
 
-    def test_reconcile_does_not_record_ci_success_from_a_merged_prs_malformed_oid(self) -> None:
-        """DEV-FIX-1992273A4B060926 F1 (round 8): the companion fix to
+    def test_reconcile_isolates_a_merged_prs_malformed_oid_without_a_transaction(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1-1: the companion fix to
         `test_reconcile_does_not_record_a_merge_sha_from_an_open_prs_speculative_merge_preview`
-        above, but for a PR already reporting `state: MERGED` with a
+        below, but for a PR already reporting `state: MERGED` with a
         malformed oid (rather than a still-`OPEN` PR's speculative
-        preview). The prior round only closed the `merge_sha` half of this
-        gap; `ci_status`/`ci_sha` must stay unresolved too, not get
-        recorded as a confirmed green light for a merge this module never
-        actually verified. `candidate_ci_status` itself still maps any
-        MERGED state straight to "success" (it is also used by the
-        CI-recovery classifier elsewhere, which already layers its own
-        stricter checks on top) -- this is this write path's own, local
-        override, since it has no such extra layer."""
+        preview). An earlier round only closed the `merge_sha` half of this
+        gap by downgrading `ci_status` to "running" in place and still
+        writing that through the ordinary transaction -- with no
+        diagnostic and no `unverified_candidates` mark, so a later,
+        unrelated read of the same candidate this same cycle's second
+        reconciliation pass (or the auto-merge gate's own re-read) that
+        happened to come back clean could still report "success" and
+        request a merge as if this malformed read had never happened. This
+        round isolates it exactly like any other single-candidate read
+        failure instead: no transaction at all this round, a recorded
+        diagnostic, and the candidate marked unverified for the rest of
+        this sync cycle. See
+        `test_historic_merge_only_writes_new_ci_or_reviewed_merge_evidence`
+        for the companion case where `mergeCommit.oid` *is* a well-formed
+        40-hex oid and the candidate still resolves through to `done`."""
         task = {
             "id": "MERGED-INVALID-OID-001",
             "status": "integrating",
@@ -1095,17 +1135,23 @@ class GitHubBusCommandTests(unittest.TestCase):
             "mergeCommit": {"oid": "invalid"},
             "statusCheckRollup": [],
         }
+        unverified_candidates: set[str] = set()
         with (
             mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
             mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+            mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
         ):
             changed = github_bus.reconcile_candidate_lifecycle(
-                self.config, {"tasks": {}}, {"tasks": [task]}, "ajoe734/pantheon"
+                self.config, {"tasks": {}}, {"tasks": [task]}, "ajoe734/pantheon",
+                unverified_candidates=unverified_candidates,
             )
-        self.assertTrue(changed)
-        run_ai_status.assert_called_once()
-        self.assertEqual(run_ai_status.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "running")
-        self.assertEqual(run_ai_status.call_args.kwargs["extra_env"]["MERGE_SHA"], "")
+        self.assertFalse(changed)
+        run_ai_status.assert_not_called()
+        self.assertIn("MERGED-INVALID-OID-001", unverified_candidates)
+        self.assertEqual(
+            write_activity_log.call_args.args[1]["type"],
+            "github_candidate_workflow_run_lookup_failed",
+        )
 
     def test_reconcile_does_not_record_a_merge_sha_from_an_open_prs_speculative_merge_preview(self) -> None:
         """DEV-FIX-1992273A4B060926 F1 (round 6): GitHub can report a
@@ -2336,6 +2382,56 @@ class GitHubBusCommandTests(unittest.TestCase):
                 with mock.patch.object(github_bus, "gh_json", return_value=observation):
                     with self.assertRaises(github_bus.GitHubBusError):
                         github_bus.candidate_pr_observation("ajoe734/pantheon", 1)
+
+    def test_candidate_pr_observation_flags_a_malformed_rollup_at_the_read_boundary(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1-2: a rollup this ill-shaped (e.g.
+        GitHub returning an object instead of an array, or a list
+        containing a bare `None`/a dict with a non-string `name`) is not
+        "no checks yet". Previously only `candidate_ci_status` ever
+        flagged this, which left any caller that reads `statusCheckRollup`
+        itself unflagged -- `upsert_review_pr`'s bound-PR branch never
+        inspects CI evidence at all, so it treated this exact read as a
+        clean, fully-confirmed observation and still synced PR readiness
+        from it with no diagnostic and no `unverified_candidates` mark.
+        `workflowRunLookupFailed` must be set at the point this field is
+        first read, not only at the point it is later classified."""
+        base = {
+            "url": "https://github.com/ajoe734/pantheon/pull/1",
+            "state": "OPEN",
+            "headRefName": "codex/fail-001",
+            "headRefOid": "a" * 40,
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+        }
+        for rollup in (
+            {"bad": 1},
+            [None],
+            [{"name": {}, "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        ):
+            with self.subTest(rollup=rollup):
+                observation = dict(base, statusCheckRollup=rollup)
+                with mock.patch.object(github_bus, "gh_json", return_value=observation):
+                    data = github_bus.candidate_pr_observation("ajoe734/pantheon", 1)
+                self.assertTrue(data.get("workflowRunLookupFailed"))
+
+    def test_candidate_pr_observation_does_not_flag_an_absent_or_empty_rollup(self) -> None:
+        """A legitimately absent or empty rollup (no checks have reported
+        yet for this PR) must not be flagged -- only a rollup that is
+        actually ill-shaped (DEV-FIX-1992273A4B060926 F1-2)."""
+        base = {
+            "url": "https://github.com/ajoe734/pantheon/pull/1",
+            "state": "OPEN",
+            "headRefName": "codex/fail-001",
+            "headRefOid": "a" * 40,
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+        }
+        for rollup in (None, []):
+            with self.subTest(rollup=rollup):
+                observation = dict(base, statusCheckRollup=rollup)
+                with mock.patch.object(github_bus, "gh_json", return_value=observation):
+                    data = github_bus.candidate_pr_observation("ajoe734/pantheon", 1)
+                self.assertFalse(data.get("workflowRunLookupFailed"))
 
     def test_auto_merge_write_offline_is_not_swallowed(self) -> None:
         """DEV-FIX-1992273A4B060926 F2: an offline failure while requesting
@@ -3745,6 +3841,181 @@ class GitHubBusCommandTests(unittest.TestCase):
         ]
         self.assertEqual(synced[0]["github_url"], canonical_url)
         self.assertNotIn("example.invalid", synced[0]["github_url"])
+
+    def test_upsert_review_pr_warm_cache_malformed_live_read_is_marked_unverified(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d-3: the warm, unbound cache-hit
+        branch re-reads the cached PR live before trusting it. A malformed
+        read here (a `state` that is not one of OPEN/CLOSED/MERGED, or a
+        non-bool `isDraft`) is not confirmed GitHub state the way a
+        genuinely CLOSED PR or a real head/branch drift is. Previously this
+        branch only evicted the cache without marking the candidate
+        unverified, so a later, independent re-read of the identical PR
+        this same round (another reconciliation pass, the auto-merge
+        gate's own re-read) that happened to come back clean could still
+        report success and request a merge as if this malformed read had
+        never happened."""
+        config = {
+            "github_bus": {
+                "default_branch": "dev",
+                "auto_request_reviewers": False,
+                "templates": {"review_pr": "tools/development-orchestrator/templates/github_review_pr.md"},
+            }
+        }
+        task = {
+            "id": "LIN-001", "title": "Lineage task", "summary_zh": "review me",
+            "status": "review", "owner": "Codex", "reviewer": "Claude",
+            "depends_on": [], "artifacts": [], "next": "ready for review",
+            "candidate_sha": "new-sha", "candidate_branch": "claude/t1",
+        }
+        found = {
+            "number": 1, "url": "https://github.com/ajoe734/pantheon/pull/1",
+            "headRefName": "claude/t1", "headRefOid": "new-sha",
+        }
+        confirmed = {
+            "isDraft": False, "state": "OPEN",
+            "headRefOid": "new-sha", "headRefName": "claude/t1",
+        }
+        for malformed in (
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": None, "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": "true"},
+        ):
+            with self.subTest(malformed=malformed):
+                bus_state = {
+                    "tasks": {
+                        "LIN-001": {
+                            "review_pr": {
+                                "number": 77, "branch": "claude/t1", "head_sha": "new-sha",
+                                "url": "https://github.com/ajoe734/pantheon/pull/77",
+                            }
+                        }
+                    }
+                }
+                unverified_candidates: set[str] = set()
+                with (
+                    mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                    mock.patch.object(github_bus, "build_template_body", return_value="body\n"),
+                    mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                    mock.patch.object(github_bus, "run_gh"),
+                    mock.patch.object(
+                        github_bus, "candidate_pr_observation",
+                        side_effect=[malformed, confirmed, confirmed],
+                    ),
+                    mock.patch.object(github_bus, "write_activity_log"),
+                ):
+                    changed = github_bus.upsert_review_pr(
+                        config, bus_state, {"tasks": [task]}, "ajoe734/pantheon", task,
+                        unverified_candidates=unverified_candidates,
+                    )
+                self.assertTrue(changed)
+                self.assertIn("LIN-001", unverified_candidates)
+
+    def test_upsert_review_pr_warm_cache_legitimate_mismatch_is_not_marked_unverified(self) -> None:
+        """A live read that genuinely confirms the cached PR moved -- a
+        real head/branch drift ahead, or a real CLOSED state -- is
+        confirmed GitHub state, not an unverifiable read. It must fall
+        back to an ordinary cache-miss re-search without marking the
+        candidate unverified (DEV-FIX-1992273A4B060926 F1d-3)."""
+        config = {
+            "github_bus": {
+                "default_branch": "dev",
+                "auto_request_reviewers": False,
+                "templates": {"review_pr": "tools/development-orchestrator/templates/github_review_pr.md"},
+            }
+        }
+        task = {
+            "id": "LIN-001", "title": "Lineage task", "summary_zh": "review me",
+            "status": "review", "owner": "Codex", "reviewer": "Claude",
+            "depends_on": [], "artifacts": [], "next": "ready for review",
+            "candidate_sha": "new-sha", "candidate_branch": "claude/t1",
+        }
+        found = {
+            "number": 1, "url": "https://github.com/ajoe734/pantheon/pull/1",
+            "headRefName": "claude/t1", "headRefOid": "new-sha",
+        }
+        confirmed = {
+            "isDraft": False, "state": "OPEN",
+            "headRefOid": "new-sha", "headRefName": "claude/t1",
+        }
+        for legitimate in (
+            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "state": "OPEN", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/other", "state": "OPEN", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "CLOSED", "isDraft": False},
+        ):
+            with self.subTest(legitimate=legitimate):
+                bus_state = {
+                    "tasks": {
+                        "LIN-001": {
+                            "review_pr": {
+                                "number": 77, "branch": "claude/t1", "head_sha": "new-sha",
+                                "url": "https://github.com/ajoe734/pantheon/pull/77",
+                            }
+                        }
+                    }
+                }
+                unverified_candidates: set[str] = set()
+                with (
+                    mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                    mock.patch.object(github_bus, "build_template_body", return_value="body\n"),
+                    mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                    mock.patch.object(github_bus, "run_gh"),
+                    mock.patch.object(
+                        github_bus, "candidate_pr_observation",
+                        side_effect=[legitimate, confirmed, confirmed],
+                    ),
+                    mock.patch.object(github_bus, "write_activity_log"),
+                ):
+                    changed = github_bus.upsert_review_pr(
+                        config, bus_state, {"tasks": [task]}, "ajoe734/pantheon", task,
+                        unverified_candidates=unverified_candidates,
+                    )
+                self.assertTrue(changed)
+                self.assertEqual(unverified_candidates, set())
+
+    def test_upsert_review_pr_find_existing_pr_live_mismatch_is_marked_unverified(self) -> None:
+        """DEV-FIX-1992273A4B060926 F1d-3: this candidate has no `pr_url`
+        binding and no warm cache -- `found` came from a fresh branch
+        search this round, written speculatively before the live re-check
+        below could confirm it. Returning False on a live mismatch
+        previously only skipped this function's own edit write; it never
+        told the rest of this same sync cycle not to trust this PR, so a
+        later, independent re-read of the identical PR this same round
+        that happened to come back clean could still report success and
+        request a merge as if this disagreement had never happened."""
+        config = {
+            "github_bus": {
+                "default_branch": "dev",
+                "auto_request_reviewers": False,
+                "templates": {"review_pr": "tools/development-orchestrator/templates/github_review_pr.md"},
+            }
+        }
+        task = {
+            "id": "LIN-001", "title": "Lineage task", "summary_zh": "review me",
+            "status": "review", "owner": "Codex", "reviewer": "Claude",
+            "depends_on": [], "artifacts": [], "next": "ready for review",
+            "candidate_sha": "new-sha", "candidate_branch": "claude/t1",
+        }
+        bus_state = {"tasks": {}}
+        found = {
+            "number": 1, "url": "https://github.com/ajoe734/pantheon/pull/1",
+            "headRefName": "claude/t1", "headRefOid": "new-sha",
+        }
+        drifted = {"headRefOid": "9" * 40, "headRefName": "claude/t1", "state": "OPEN", "isDraft": True}
+        unverified_candidates: set[str] = set()
+        with (
+            mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+            mock.patch.object(github_bus, "build_template_body", return_value="body\n"),
+            mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+            mock.patch.object(github_bus, "run_gh") as run_gh,
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=drifted),
+            mock.patch.object(github_bus, "write_activity_log"),
+        ):
+            changed = github_bus.upsert_review_pr(
+                config, bus_state, {"tasks": [task]}, "ajoe734/pantheon", task,
+                unverified_candidates=unverified_candidates,
+            )
+        self.assertFalse(changed)
+        self.assertIn("LIN-001", unverified_candidates)
+        self.assertTrue(all(call.args[0][:2] != ["pr", "edit"] for call in run_gh.call_args_list))
 
     def test_auto_merge_is_requested_once_for_a_same_sha_candidate(self) -> None:
         task = {
