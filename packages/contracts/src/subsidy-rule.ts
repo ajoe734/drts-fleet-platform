@@ -9,16 +9,15 @@ const instant = z.iso
       !value.startsWith("0000") &&
       Number.isFinite(Date.parse(value)),
   );
-const period = {
+const periodSchema = z.strictObject({
   effectiveFrom: instant,
   effectiveTo: instant.nullish(),
-};
+});
 function ordered({ effectiveFrom, effectiveTo }: z.infer<typeof periodSchema>) {
   return (
     effectiveTo == null || Date.parse(effectiveFrom) < Date.parse(effectiveTo)
   );
 }
-const periodSchema = z.strictObject(period);
 const revision = z.int32().positive();
 
 export const createSubsidyDraftSchema = periodSchema.refine(ordered);

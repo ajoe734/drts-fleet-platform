@@ -3566,6 +3566,8 @@ const en = {
   "pricing.tripFee.mixedSubsidyLinkage":
     "Mixed reimbursement requires subsidy reconciliation",
   "pricing.tripFee.platformFundedOnly": "Platform funded only",
+  "pricing.subsidy.subtitle":
+    "Manage driver reimbursement policies. Publishing a version does not change driver statements or settlement.",
   "pricing.subsidy.name": "Platform discount reimbursement",
   "pricing.subsidy.owned": "Completed owned trips",
   "pricing.subsidy.scope":
@@ -7309,12 +7311,14 @@ const zh: typeof en = {
   "pricing.filter.option.last30d": "最近 30 天",
   "pricing.tripFee.mixedSubsidyLinkage": "混合報銷需要補助對帳",
   "pricing.tripFee.platformFundedOnly": "僅平台資助",
+  "pricing.subsidy.subtitle":
+    "管理司機補差規則。發布版本不會變更司機對帳或結算。",
   "pricing.subsidy.name": "平台優惠補差",
   "pricing.subsidy.owned": "已完成的自營行程",
   "pricing.subsidy.scope":
     "限已完成的自營行程。平台將其負擔的乘客折扣全額補給司機，排除外部平台已吸收的折扣、合作方權益及企業合約補貼。",
   "pricing.subsidy.window":
-    "台北時間（Asia/Taipei），含起日時間、不含迄日時間。迄日可留空，已發布版本的生效區間不能重疊。",
+    "台北時間（Asia/Taipei）。生效區間含開始時間，不含結束時間。結束時間可留空，各版本的生效區間不能重疊。",
   "pricing.subsidy.open": "無期限",
   "pricing.subsidy.immutable":
     "發布後無法修改或刪除。若未設失效時間，後續所有時段都將被占用。",

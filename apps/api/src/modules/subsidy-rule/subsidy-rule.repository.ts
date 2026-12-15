@@ -64,7 +64,7 @@ export class SubsidyRuleRepository {
   ) {}
 
   private get db() {
-    if (!this.database.isEnabled()) {
+    if (!this.database.isEnabled() || !this.audit.isEnabled()) {
       throw new ApiRequestError(
         503,
         "SUBSIDY_STORAGE_UNAVAILABLE",
@@ -134,8 +134,8 @@ export class SubsidyRuleRepository {
           [version, command.revision, actorId, command.reason, randomUUID()],
         );
         const rule = changedRule(result.rows[0]) as PublishedSubsidyRule;
-        // AuditLogRepository uses the same ambient transaction. The deferred
-        // foreign key also prevents committing a version without its audit.
+        // AuditLogRepository uses the same DatabaseService transaction.
+        // Await the durable append before committing either change.
         await this.audit.append(
           createAuditLogRecord({
             auditId: rule.auditId,
@@ -153,7 +153,12 @@ export class SubsidyRuleRepository {
         return rule;
       });
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "23P01") {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "23P01"
+      ) {
         throw new ApiRequestError(
           409,
           "SUBSIDY_PERIOD_OVERLAP",

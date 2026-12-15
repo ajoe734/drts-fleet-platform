@@ -117,7 +117,7 @@ it.skipIf(!process.env.DATABASE_URL)(
     const stale = { code: "SUBSIDY_DRAFT_CHANGED" };
     const reason = "  Platform-funded promotion  ";
     await expect(
-      db.withTransaction(async (client) => {
+      db.withTransaction(async () => {
         const original = (await api.create({ effectiveFrom: start })).data;
         const version = String(original.version);
         expect(original).toMatchObject({ status: "draft", effectiveTo: null });
@@ -193,7 +193,16 @@ it.skipIf(!process.env.DATABASE_URL)(
         ).toEqual(overlap);
         expect((await api.list()).data.items).not.toContainEqual(overlap);
         expect((await api.versions()).data.items).toEqual([open, published]);
-        await client.query("SET CONSTRAINTS ALL IMMEDIATE");
+        // Probe the migration guard independently of the repository's draft
+        // predicate. The nested transaction contains the expected PG error.
+        await expect(
+          db.withTransaction((client) =>
+            client.query(
+              "UPDATE billing.subsidy_rules SET publish_reason = 'tampered' WHERE version = $1",
+              [published.version],
+            ),
+          ),
+        ).rejects.toMatchObject({ code: "23514" });
         throw rollback;
       }),
     ).rejects.toBe(rollback);

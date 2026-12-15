@@ -1190,13 +1190,13 @@ export default function PricingPage() {
 
   const pricingRows = useMemo(() => buildPricingRows(rules, t), [rules, t]);
   const feePlanRows = useMemo(() => buildFeePlanRows(plans, t), [plans, t]);
-  const [versions, setVersions] = useState<PublishedSubsidyRule[]>([]);
+  const [versions, setVersions] = useState<PublishedSubsidyRule[] | null>(null);
   const [historyError, setHistoryError] = useState(false);
   useEffect(() => {
     if (activeTab !== "history") return;
     let current = true;
     setHistoryError(false);
-    setVersions([]);
+    setVersions(null);
     client
       .listSubsidyRuleVersions()
       .then((items) => {
@@ -1211,7 +1211,7 @@ export default function PricingPage() {
   }, [activeTab, client]);
 
   const historyRows = useMemo(
-    () => buildHistoryRows(rules, plans, versions, t),
+    () => buildHistoryRows(rules, plans, versions ?? [], t),
     [plans, rules, versions, t],
   );
 
@@ -1692,7 +1692,11 @@ export default function PricingPage() {
       <CanvasPageHeader
         theme={theme}
         title={t("pricing.pageTitle")}
-        subtitle={t("pricing.pageSubtitle")}
+        subtitle={
+          activeTab === "subsidy"
+            ? t("pricing.subsidy.subtitle")
+            : t("pricing.pageSubtitle")
+        }
         actions={
           activeTab === "subsidy" ? null : (
             <>
@@ -1769,7 +1773,7 @@ export default function PricingPage() {
           />
         ) : null}
 
-        {publishReceipt ? (
+        {publishReceipt && activeTab !== "subsidy" ? (
           <CanvasBanner
             theme={theme}
             tone="success"
@@ -2389,7 +2393,11 @@ export default function PricingPage() {
               padding={0}
               title={t("pricing.card.historyTable.title")}
             >
-              {filteredHistoryRows.length === 0 ? (
+              {!versions && !historyError ? (
+                <div role="status" style={loadingStyle}>
+                  {t("pricing.loadingWorkspace")}
+                </div>
+              ) : filteredHistoryRows.length === 0 ? (
                 <div style={emptyStateStyle}>{t("pricing.empty.history")}</div>
               ) : (
                 <CanvasTable<HistoryRow>

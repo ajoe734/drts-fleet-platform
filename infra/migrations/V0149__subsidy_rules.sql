@@ -10,7 +10,9 @@ CREATE TABLE IF NOT EXISTS billing.subsidy_rules (
   published_at timestamptz,
   published_by text,
   publish_reason text,
-  audit_id uuid UNIQUE REFERENCES admin.audit_logs(audit_id) DEFERRABLE INITIALLY DEFERRED,
+  -- Preserve the V0080 archival boundary. As in V0118, keep an audit
+  -- reference and write its record in the same transaction without an FK.
+  audit_id uuid UNIQUE,
   CHECK (effective_to IS NULL OR effective_from < effective_to),
   CHECK (
     (published_at IS NULL AND published_by IS NULL AND publish_reason IS NULL AND audit_id IS NULL)
