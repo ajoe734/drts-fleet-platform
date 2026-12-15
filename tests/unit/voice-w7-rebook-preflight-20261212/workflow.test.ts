@@ -307,13 +307,6 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
       case "readback":
         slot.evidence = {};
         break;
-      // A genuine playback-generation mismatch cannot be expressed through
-      // this harness's `speech()`, which always derives the answer's
-      // `playbackGeneration` from the active slot's *current* row -- so
-      // mutating `slot.playback_generation` here can never disagree with
-      // the answer it produces. `review.test.ts`'s "only accepts one fresh
-      // answer" case covers this invariant correctly, by overriding the
-      // confirmation evidence directly instead of the slot it is read from.
       case "stale readback":
         h.proposals.get(oldRef)!.authoritativeReadback = "取消這張訂單嗎？";
         break;

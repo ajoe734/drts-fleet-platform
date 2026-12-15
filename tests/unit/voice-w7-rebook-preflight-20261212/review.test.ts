@@ -782,3 +782,49 @@ describe("Codex review of 5995e5d9d", () => {
     },
   );
 });
+
+describe("independent readback and connection evidence", () => {
+  it.each(["cancel", "create"])(
+    "rejects unknown transport and expired %s answers",
+    async (step) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      if (step === "create") {
+        expect(
+          (
+            await gatewayConfirm(h, oldRef, ["utt_call-session_2"], {
+              providerConnectionGeneration: 1,
+            })
+          ).data.status,
+        ).toBe("cancelled");
+        await h.arm(newRef, undefined, 4);
+      }
+      const ref = step === "cancel" ? oldRef : newRef;
+      const sources = [
+        step === "cancel" ? "utt_call-session_2" : "utt_call-session_3",
+      ];
+      expect(
+        (
+          await gatewayConfirm(h, ref, sources, {
+            providerConnectionGeneration: 0,
+          })
+        ).outcome,
+      ).toBe("rejected");
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(Date.parse(h.proposals.get(ref)!.expiresAt) + 1);
+        expect(
+          (
+            await gatewayConfirm(h, ref, sources, {
+              providerConnectionGeneration: 1,
+            })
+          ).error_code,
+        ).toBe("PROPOSAL_EXPIRED");
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(step === "cancel" ? h.cancel : h.create).not.toHaveBeenCalled();
+    },
+  );
+});

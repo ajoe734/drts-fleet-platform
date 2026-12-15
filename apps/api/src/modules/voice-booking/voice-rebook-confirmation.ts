@@ -99,17 +99,8 @@ function playbackAnswer(
         context.inputEpoch !== session.inputEpoch ||
         context.providerResponseId !== answer.providerResponseId ||
         context.providerCallId !== answer.providerCallId ||
-        // Connection generation and playback (output-fence) generation are
-        // two independent counters with no shared scale: a live connection
-        // never reconnecting still advances its own playback generation by
-        // one `localClear()` per readback and per barge-in, while the
-        // connection generation only changes on an actual provider
-        // reconnect. Comparing their magnitudes against each other rejects
-        // valid answers (or accepts stale ones) by coincidence of their
-        // current values. Each is verified only against its own
-        // authoritative source: playback generation against the armed
-        // slot's recorded value above, connection generation against its
-        // own validity (a known, authenticated transport).
+        // Zero means unknown transport. The output fence advances on every
+        // clear, independently of reconnects, and is checked against the slot.
         !Number.isSafeInteger(context.providerConnectionGeneration) ||
         context.providerConnectionGeneration <= 0))
   )
