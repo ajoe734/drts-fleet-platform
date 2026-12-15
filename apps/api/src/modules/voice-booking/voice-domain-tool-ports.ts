@@ -1685,23 +1685,32 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const taxi =
         original.serviceProductCode === "taxi_realtime" ||
         original.serviceProductCode === "taxi_reservation";
+      if (
+        taxi &&
+        (original.bookingQualification?.resourceScopeId !==
+          result.bookingQualification.resourceScopeId ||
+          (original.status !== "assigned" &&
+            original.status !== "driver_accepted"))
+      )
+        return null;
       // Use ORDERCORE's assignment/task/job/order lock order. During
       // cancellation these locks and the matrix lock live until outer commit.
       // Previews release their short-lived assignment read before playback.
-      const orders = this.domain.ownedMobilityRepository;
-      const lock = (client: VoiceQueryExecutor) =>
-        orders!.loadOrderCancellationForUpdate(client, original.orderId);
-      if ((taxi || tx) && !orders) return null;
-      const locked = tx
-        ? await lock(tx)
-        : taxi
-          ? await this.booking.repository.withTransaction(lock)
-          : null;
-      if (
-        locked &&
-        originalConditions(locked.order) !== originalConditions(original)
-      )
-        return null;
+      let locked;
+      if (taxi || tx) {
+        const orders = this.domain.ownedMobilityRepository;
+        if (!orders) return null;
+        const lock = (client: VoiceQueryExecutor) =>
+          orders.loadOrderCancellationForUpdate(client, original.orderId);
+        locked = tx
+          ? await lock(tx)
+          : await this.booking.repository.withTransaction(lock);
+        if (
+          !locked ||
+          originalConditions(locked.order) !== originalConditions(original)
+        )
+          return null;
+      }
       const capacity = await readCapacity(this.domain, tx);
       if (!hasBookingCapacity(capacity, result)) return null;
       const dispatchHash =
@@ -1796,7 +1805,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return this.rejected(
         "prepare_booking",
         "ORDER_VERSION_CHANGED",
-        "原單或換車條件已變更，請重新核對。",
+        "無法核對原單或換車條件，原單保留。請補齊接送點、時間、人數、行李及特殊需求，仍無法核對時請轉人工。",
         corr,
       );
     }
@@ -4234,6 +4243,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               replacementQualification.capacity,
               replacementQualification,
             ) ||
+            (rebook.dispatchHash !== null &&
+              !exceedsDispatchedProduct(
+                lockedOrder,
+                replacementQualification.bookingRequirements,
+                replacementQualification.capacity,
+              )) ||
             originalConditions(lockedOrder) !== rebook.originalHash ||
             !(Date.parse(rebook.expiresAt) > Date.now()))
         ) {
@@ -4822,7 +4837,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       isReplacementTask(intent.taskRef)
     ) {
       const sid = context.claims.voiceSessionId;
-      const expiry = await repo.withTransaction(async (tx) => {
+      const unsubmitted = await repo.withTransaction(async (tx) => {
         const session = await repo.findSessionById(sid, tx, true);
         const request = await latestRequest(
           repo,
@@ -4849,7 +4864,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           "read",
         );
       });
-      if (!expiry)
+      if (!unsubmitted)
         return this.rejected(
           "get_operation_status",
           "RESOURCE_NOT_ACCESSIBLE",
@@ -4859,9 +4874,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return this.ok(
         "get_operation_status",
         {
-          ...expiry,
+          ...unsubmitted,
           task_ref: intent.taskRef,
-          status: expiry.receipt_status,
+          status: unsubmitted.receipt_status,
           resource_ref: null,
         },
         corr,

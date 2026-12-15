@@ -133,7 +133,6 @@ export function replacementDispatchHash(
     original.serviceBucket !== "standard_taxi" ||
     original.operatingAuthorizationId != null ||
     original.serviceProductCode !== bookingQualification.serviceProductCode ||
-    originalConditions(locked.order) !== originalConditions(original) ||
     !assignment ||
     !task ||
     assignment.status !==
@@ -141,6 +140,9 @@ export function replacementDispatchHash(
     assignment.orderId !== original.orderId ||
     task.orderId !== original.orderId ||
     assignment.taskId !== task.taskId ||
+    task.vehicleId !== assignment.vehicleId ||
+    task.driverId !== assignment.driverId ||
+    task.dispatchJobId !== assignment.dispatchJobId ||
     assignment.assignmentId !== task.assignmentId ||
     assignment.serviceProductCode !== original.serviceProductCode ||
     task.serviceProductCode !== original.serviceProductCode ||
@@ -238,19 +240,18 @@ export function originalLuggageCount(order: OwnedOrderRecord) {
 // Geo keeps the passenger's directions in the display text even when its
 // normalized provider address is identical. Compare stable stop evidence,
 // excluding resolution timestamps and transient candidate references.
-function stopEvidence(location?: VoiceResolvedLocation) {
-  const resolved = location as
-    | (VoiceResolvedLocation & {
-        placeId?: string | null;
-        pickupPlan?: {
-          pickupPointRef?: string | null;
-          passengerDescription?: string | null;
-        } | null;
-      })
-    | undefined;
+function stopEvidence(
+  resolved?: VoiceResolvedLocation & {
+    placeId?: string | null;
+    pickupPlan?: {
+      pickupPointRef?: string | null;
+      passengerDescription?: string | null;
+    } | null;
+  },
+) {
   return {
     entrance: resolved?.entranceId ?? null,
-    place: resolved?.placeId ?? resolved?.address.placeId ?? null,
+    place: resolved?.placeId ?? resolved?.address?.placeId ?? null,
     point: resolved?.pickupPlan?.pickupPointRef ?? null,
     description: resolved?.pickupPlan?.passengerDescription ?? null,
   };

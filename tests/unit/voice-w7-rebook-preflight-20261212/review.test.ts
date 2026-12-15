@@ -1760,7 +1760,9 @@ function cancellationWriter(
       };
     }),
     updateOrderWithCas,
-    persistOrderWorkflow: vi.fn(async (_tx: unknown, _workflow: unknown) => {}),
+    persistOrderWorkflow: vi
+      .fn<(tx: unknown, workflow: unknown) => Promise<void>>()
+      .mockResolvedValue(undefined),
     releaseDispatchResourceReservations: vi.fn(async () => {}),
   };
   const service: OwnedMobilityService = Object.assign(
@@ -1846,6 +1848,25 @@ describe("Codex review of 10829b270", () => {
     expect((await h.preview(task, { timing, ...changes })).outcome).toBe("ok");
   });
 
+  it("requires a new verified request if the prior field evidence is incomplete", async () => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    await h.arm(oldRef);
+    const request = h.events.find(
+      (e) => e.eventType === "booking_replacement_requested",
+    )!;
+    Reflect.deleteProperty(request.publicProjection, "field_hashes");
+    const task = request.taskRef;
+    await h.run("prepare_booking_change", {
+      booking_ref: "original",
+      task_ref: task,
+      changes: { timing: { mode: "on_demand" } },
+    });
+    expect((await h.preview(task)).outcome).not.toBe("ok");
+    expect((await h.confirm(oldRef)).outcome).toBe("rejected");
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
   it.each(["during lock", "before answer", "unchanged"])(
     "rechecks the persisted matrix %s",
     async (phase) => {
@@ -1890,6 +1911,7 @@ describe("Codex review of 10829b270", () => {
       "same",
       "different place",
       "new entrance",
+      "new meeting point",
     ])("compares driver instructions (%s)", async (mode) => {
       const h = fixture();
       const normalizedAddress = h.order[key].address;
@@ -1902,6 +1924,8 @@ describe("Codex review of 10829b270", () => {
         Object.assign(h[key].address, { placeId: "elsewhere" });
       if (mode === "new entrance")
         Object.assign(h[key], { entranceId: "west" });
+      if (mode === "new meeting point")
+        Object.assign(h[key], { pickupPlan: { pickupPointRef: "west" } });
       const task = (
         await h.change({
           timing: { mode: "on_demand" },
@@ -2139,6 +2163,9 @@ describe("10829b270 same-call source", () => {
     expect(h.proposals.get(oldRef)!.authoritativeReadback).toContain(
       "行李 3 件",
     );
+    expect(h.proposals.get(oldRef)!.authoritativeReadback).toContain(
+      "解除原派車",
+    );
     await h.arm(oldRef, ["utt_call-session_2"]);
     if (mode === "lost assignment")
       Object.assign(assigned, { assignment: null, task: null });
@@ -2198,8 +2225,18 @@ describe("10829b270 same-call source", () => {
   it.each(["unassigned", "timing only", "fits original"])(
     "does not count an ordinary change as replacement (%s)",
     async (mode) => {
-      const { h, original, timing, preview } = await dispatchedVoiceTaxi(
-        mode !== "unassigned",
+      const { h, original, bundle, timing, preview } =
+        await dispatchedVoiceTaxi(mode !== "unassigned");
+      const writer = cancellationWriter(
+        h,
+        async () => {},
+        mode === "unassigned"
+          ? {}
+          : {
+              assignment: bundle.assignment,
+              task: bundle.task,
+              dispatchJobs: [bundle.dispatchJob],
+            },
       );
       const booking_ref = original.orderId;
       const luggage_count =
@@ -2228,7 +2265,7 @@ describe("10829b270 same-call source", () => {
         (await h.cancellation(change.data.task_ref, booking_ref)).data
           .proposal_ref,
       ).toBeUndefined();
-      expect(h.cancel).not.toHaveBeenCalled();
+      expect(writer.updateOrderWithCas).not.toHaveBeenCalled();
     },
   );
 });
