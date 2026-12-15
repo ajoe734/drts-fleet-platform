@@ -417,3 +417,65 @@ describe("analyzer counter-example fixtures (symbol resolution, not text match)"
     expect(result.status).toBe("unreferenced");
   });
 });
+
+describe("factory symbol identity", () => {
+  const definitionFile = "src/factories.ts";
+  const target = { name: "createFoo", definitionFile };
+
+  function inspect(files: Record<string, string>) {
+    const root = mkdtempSync(path.join(tmpdir(), "voice-factory-"));
+    try {
+      const paths = Object.entries(files).map(([file, source]) => {
+        const absolute = path.join(root, file);
+        mkdirSync(path.dirname(absolute), { recursive: true });
+        writeFileSync(absolute, source);
+        return absolute;
+      });
+      return byName(analyzeFactoryCallers(root, [target], paths), target.name);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const definition = "export function createFoo() {}";
+
+  it("distinguishes two factories exported by the same module", () => {
+    const result = inspect({
+      [definitionFile]: definition + "\nexport function createBar() {}",
+      "src/use.ts": `import { createFoo, createBar } from "./factories";
+createFoo();
+createBar();`,
+    });
+    expect(result.formalCallSites).toEqual([{ file: "src/use.ts", line: 2 }]);
+  });
+
+  it("follows a renamed barrel even when the caller never spells the original name", () => {
+    const result = inspect({
+      [definitionFile]: definition,
+      "src/index.ts": 'export { createFoo as make } from "./factories";',
+      "tools/use.ts": `import { make as build } from "../src";
+build();`,
+    });
+    expect(result.formalCallSites).toEqual([{ file: "tools/use.ts", line: 2 }]);
+  });
+
+  it("respects shadowing and ignores comments, strings and unrelated properties", () => {
+    const result = inspect({
+      [definitionFile]: definition,
+      "src/use.ts": `import { createFoo as make } from "./factories";
+function local() { function make() {} make(); }
+function run(make: () => void) { make(); }
+({ make() {} }).make();
+// make();
+const label = "make()";
+make();`,
+    });
+    expect(result.formalCallSites).toEqual([{ file: "src/use.ts", line: 7 }]);
+    expect(result.indirectReferences).toEqual([]);
+  });
+
+  it("detects calls in the defining module", () => {
+    const result = inspect({ [definitionFile]: definition + "\ncreateFoo();" });
+    expect(result.formalCallSites).toEqual([{ file: definitionFile, line: 2 }]);
+  });
+});
