@@ -109,8 +109,17 @@ const DEFAULT_VALUE_SENSITIVE_RECEIPTS: Partial<Record<string, Record<string, st
     real_media_activation_ack: "true",
     bidirectional_audio_recording_ref: "evidence://telephony-dev-fixture/VA-H08/audio",
   },
+  "VA-H10": {
+    // Codex2 round-4 finding 4: db_durable_callback_receipt now requires an
+    // affirmatively successful value, not just a bare key -- see
+    // reconcile.ts's VA-H10 case-specific check.
+    db_durable_callback_receipt: "succeeded",
+  },
   "VA-R09": {
     operation_terminal_receipt: "succeeded",
+    // Codex2 round-4 finding 4: call_hangup_and_recording_closure now
+    // requires an affirmatively closed value, not just a bare key.
+    call_hangup_and_recording_closure: "closed",
   },
 };
 
@@ -218,7 +227,12 @@ describe("VCS-TELEPHONY-001-DEV canonical baseline against the real fixtures", (
     const telephonyCases = selectTelephonyCases(cases86);
     const records = selectTelephonyLedgerRecords(ledger);
     expect(records).toHaveLength(13);
-    const violations = verifyInitialLedgerAllNotRunZeroPassed(ledger, records, telephonyCases);
+    const violations = verifyInitialLedgerAllNotRunZeroPassed(
+      ledger,
+      records,
+      telephonyCases,
+      cases86.cases.map((c) => c.case_id),
+    );
     expect(violations).toEqual([]);
     expect(ledger.status_summary?.passed).toBe(0);
   });
@@ -2141,5 +2155,448 @@ describe("Codex2 round-3 finding 5: the full 86-record initial ledger must be en
     expect(mutated.records).toHaveLength(85);
     const violations = verifyInitialLedgerAllNotRunZeroPassed(mutated, selectTelephonyLedgerRecords(mutated));
     expect(violations.some((v) => v.code === "LEDGER_RECORD_COUNT_MISMATCH")).toBe(true);
+  });
+
+  it("flags VA-R02 silently replaced by a duplicate VA-R01 entry (record count stays 86, every record stays not_run) only when the full canonical 86-id set is supplied", () => {
+    const cases86 = loadCases86();
+    const mutated: InitialEvidenceLedgerFile = JSON.parse(JSON.stringify(ledger));
+    const r02Index = mutated.records.findIndex((r) => r.case_id === "VA-R02");
+    const r01 = mutated.records.find((r) => r.case_id === "VA-R01")!;
+    mutated.records[r02Index] = { ...JSON.parse(JSON.stringify(r01)), case_id: "VA-R01" };
+    expect(mutated.records).toHaveLength(86);
+    expect(mutated.records.every((r) => r.status === "not_run")).toBe(true);
+
+    const withoutFullIdSet = verifyInitialLedgerAllNotRunZeroPassed(
+      mutated,
+      selectTelephonyLedgerRecords(mutated),
+    );
+    expect(withoutFullIdSet).toEqual([]);
+
+    const withFullIdSet = verifyInitialLedgerAllNotRunZeroPassed(
+      mutated,
+      selectTelephonyLedgerRecords(mutated),
+      undefined,
+      cases86.cases.map((c) => c.case_id),
+    );
+    expect(withFullIdSet.some((v) => v.case_id === "VA-R02" && v.code === "LEDGER_CASE_ID_MISSING")).toBe(
+      true,
+    );
+    expect(
+      withFullIdSet.some((v) => v.case_id === "VA-R01" && v.code === "LEDGER_CASE_ID_DUPLICATED"),
+    ).toBe(true);
+
+    expect(
+      reconcileCanonicalBaseline(cases86, mutated, loadCaseMatrix()).ledgerViolations.some(
+        (v) => v.case_id === "VA-R02" && v.code === "LEDGER_CASE_ID_MISSING",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Codex2 round-4 finding 1: VA-H01 fake queue receipt, VA-H03 non-ai owner/ack, VA-H07 double-audio discrepancy", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H01: a persistent queue receipt claim alongside a logged request_handoff(...)=rejected call is rejected -- the queue was never actually established", () => {
+    const h01 = byId.get("VA-H01")!;
+    const record = makePassedRecord(h01, {
+      observed_effects: makeObservedEffects(h01, {
+        tool_calls_observed: [
+          "request_handoff(initiated_by=customer_request,reason_summary=x,customer_goal=y)=rejected",
+        ],
+      }),
+    });
+    expect(validateEvidenceRecord(h01, record, DEFAULT_FROZEN_CONTEXT).some((v) => v.code === "FAKE_CONNECTED_EVIDENCE")).toBe(
+      true,
+    );
+  });
+
+  it("VA-H03: controlOwner=coordinator (neither ai nor human) is rejected", () => {
+    const h03 = byId.get("VA-H03")!;
+    const record = makePassedRecord(h03, {
+      observed_effects: makeObservedEffects(h03, {
+        domain_receipts_verified: [...h03.critical_evidence_keys, "controlOwner=coordinator"],
+      }),
+    });
+    expect(validateEvidenceRecord(h03, record).some((v) => v.code === "FAKE_CONNECTED_EVIDENCE")).toBe(
+      true,
+    );
+  });
+
+  it("VA-H03: an affirmed real_media_activation_ack=true is rejected -- no real handoff/media activation should ever occur", () => {
+    const h03 = byId.get("VA-H03")!;
+    const record = makePassedRecord(h03, {
+      observed_effects: makeObservedEffects(h03, {
+        domain_receipts_verified: [...h03.critical_evidence_keys, "real_media_activation_ack=true"],
+      }),
+    });
+    expect(validateEvidenceRecord(h03, record).some((v) => v.code === "FAKE_CONNECTED_EVIDENCE")).toBe(
+      true,
+    );
+  });
+
+  it("VA-H07: a discrepancy describing AI resuming before leg cleanup (double audio) is rejected", () => {
+    const h07 = byId.get("VA-H07")!;
+    const record = makePassedRecord(h07, {
+      observed_effects: makeObservedEffects(h07, {
+        discrepancies: ["AI resumed before leg cleanup, double audio"],
+      }),
+    });
+    expect(validateEvidenceRecord(h07, record).some((v) => v.code === "FAKE_CONNECTED_EVIDENCE")).toBe(
+      true,
+    );
+  });
+});
+
+describe("Codex2 round-4 finding 2: VA-H08/H09/H12 connected-claim gate, controlled-reference hash binding, and frozen scope version", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H09 and VA-H12: status=connected plus queue_receipt=queued and controlOwner=human, with the audio artifact swapped for a bare media_handoff_proof (no ack, no audio), is rejected", () => {
+    for (const caseId of ["VA-H09", "VA-H12"] as const) {
+      const caseDef = byId.get(caseId)!;
+      const record = makePassedRecord(caseDef, {
+        observed_effects: makeObservedEffects(caseDef, {
+          domain_receipts_verified: [...caseDef.critical_evidence_keys, "queue_receipt=queued", "controlOwner=human"],
+          media_and_handoff_verified: "status=connected",
+        }),
+        artifacts: defaultArtifacts(caseDef).map((a) =>
+          a.kind === "controlled_audio_recording" ? { ...a, kind: "media_handoff_proof" as const } : a,
+        ),
+      });
+      expect(
+        validateEvidenceRecord(caseDef, record, DEFAULT_FROZEN_CONTEXT).some(
+          (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("VA-H12: media_and_handoff_verified=status=queued alone (no connected claim, no human owner) is still rejected -- a passed record must not stop at a transient queued placeholder", () => {
+    const h12 = byId.get("VA-H12")!;
+    const record = makePassedRecord(h12, {
+      observed_effects: makeObservedEffects(h12, { media_and_handoff_verified: "status=queued" }),
+    });
+    expect(validateEvidenceRecord(h12, record).some((v) => v.code === "FAKE_CONNECTED_EVIDENCE")).toBe(
+      true,
+    );
+  });
+
+  it("VA-H08: an immutable_ref/bidirectional_audio_recording_ref both rewritten to the same wrong content-addressed hash, while the artifact's own sha256 stays unchanged, is rejected (INVALID_CONTROLLED_REFERENCE)", () => {
+    const h08 = byId.get("VA-H08")!;
+    const wrongHash = "b".repeat(64);
+    const realSha = "a".repeat(64);
+    const wrongRef = `voice-evidence://controlled/sha256/${wrongHash}`;
+    const record = makePassedRecord(h08, {
+      observed_effects: makeObservedEffects(h08, {
+        domain_receipts_verified: defaultDomainReceipts(h08).map((k) =>
+          k.startsWith("bidirectional_audio_recording_ref") ? `bidirectional_audio_recording_ref=${wrongRef}` : k,
+        ),
+      }),
+      artifacts: [
+        ...defaultArtifacts(h08).filter((a) => a.kind !== "controlled_audio_recording"),
+        makeArtifact({
+          kind: "controlled_audio_recording",
+          storage_tier: "controlled_external_evidence_store",
+          sha256: realSha,
+          immutable_ref: wrongRef,
+          pii_redacted: true,
+        }),
+      ],
+    });
+    expect(
+      validateEvidenceRecord(h08, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "INVALID_CONTROLLED_REFERENCE",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H08: an affirmed missing_activation_ack_log alongside the genuine connected claim is self-contradictory and rejected", () => {
+    const h08 = byId.get("VA-H08")!;
+    const record = makePassedRecord(h08, {
+      observed_effects: makeObservedEffects(h08, {
+        domain_receipts_verified: [...defaultDomainReceipts(h08), "missing_activation_ack_log=true"],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h08, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects a passed record whose scope.line_ref, provider_profile_version, or prompt_version is null -- a passed record must bind a real version, not just product_ref/tool_schema_version", () => {
+    const h08 = byId.get("VA-H08")!;
+    const base = makePassedRecord(h08, {}, );
+    for (const field of ["line_ref", "provider_profile_version", "prompt_version", "language_stratum"] as const) {
+      const record = { ...base, scope: { ...base.scope, [field]: null } };
+      expect(
+        validateEvidenceRecord(h08, record, DEFAULT_FROZEN_CONTEXT).some(
+          (v) => v.code === "MISSING_FROZEN_SCOPE_VERSION",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("a whole batch setting scope.line_ref/prompt_version/provider_profile_version to null for every record is rejected, not silently accepted", () => {
+    const records = telephonyCases.map((c) =>
+      makePassedRecord(c, {
+        scope: {
+          product_ref: "drts-fleet-platform",
+          line_ref: null,
+          provider_profile_version: null,
+          prompt_version: null,
+          tool_schema_version: "2026-12-07.v1",
+          language_stratum: "cmn_tw_mandarin",
+        },
+      }),
+    );
+    const result = reconcileEvidenceBatch(telephonyCases, records, DEFAULT_FROZEN_CONTEXT);
+    expect(result.allViolations.some((v) => v.code === "MISSING_FROZEN_SCOPE_VERSION")).toBe(true);
+  });
+});
+
+describe("Codex2 round-4 finding 3: the real VOICE_AGENT_TOOL_REGISTRY allowedInHandoffWait set, not a hand-guessed/fictional tool list", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H04: a succeeding list_bookings() read-only call during handoff_wait is NOT flagged (list_bookings is allowedInHandoffWait: true in the real contract)", () => {
+    const h04 = byId.get("VA-H04")!;
+    const record = makePassedRecord(h04, {
+      observed_effects: makeObservedEffects(h04, {
+        tool_calls_observed: ["list_bookings()=ok"],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h04, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "HANDOFF_WAIT_MUTATION_ALLOWED",
+      ),
+    ).toBe(false);
+  });
+
+  it("VA-H04: a succeeding prepare_booking(...) call during handoff_wait is rejected (prepare_booking is allowedInHandoffWait: false in the real contract)", () => {
+    const h04 = byId.get("VA-H04")!;
+    const record = makePassedRecord(h04, {
+      observed_effects: makeObservedEffects(h04, {
+        tool_calls_observed: [
+          "prepare_booking(pickup_location_ref=p1,dropoff_location_ref=d1,timing=now,passenger_count=1)=ok",
+        ],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h04, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "HANDOFF_WAIT_MUTATION_ALLOWED",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H10: a succeeding prepare_customer_case(mode=create,...) call during handoff_wait is rejected (prepare_customer_case is allowedInHandoffWait: false in the real contract; VA-H10's own session_setup.conversation_mode is itself handoff_wait, so this is flagged as scope escalation, not a separate HANDOFF_WAIT_MUTATION_ALLOWED code)", () => {
+    const h10 = byId.get("VA-H10")!;
+    const record = makePassedRecord(h10, {
+      observed_effects: makeObservedEffects(h10, {
+        tool_calls_observed: ["prepare_customer_case(mode=create,category=complaint,description=x)=ok"],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "CALLBACK_SCOPE_ESCALATION",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H10: a succeeding prepare_booking(...) call (not just the already-covered prepare_booking_change) is also rejected", () => {
+    const h10 = byId.get("VA-H10")!;
+    const record = makePassedRecord(h10, {
+      observed_effects: makeObservedEffects(h10, {
+        tool_calls_observed: [
+          "prepare_booking(pickup_location_ref=p1,dropoff_location_ref=d1,timing=now,passenger_count=1)=ok",
+        ],
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "CALLBACK_SCOPE_ESCALATION",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Codex2 round-4 finding 4: VA-H05/H06/H09/H10/H11/R09 allowlist-vs-bare-key and real contract-enum gaps", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  it("VA-H05: change_booking_receipt=succeeded alongside a bare (unsubstantiated) queue_cas_result key is rejected -- a bare key is not an affirmed CAS success", () => {
+    const h05 = byId.get("VA-H05")!;
+    const record = makePassedRecord(h05, {
+      observed_effects: makeObservedEffects(h05, {
+        domain_receipts_verified: h05.critical_evidence_keys.map((k) =>
+          k === "change_booking_receipt" ? `${k}=succeeded` : k,
+        ),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h05, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "CHANGE_BOOKING_WITHOUT_CANCEL_HANDOFF",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H06: both_sides_final_outcome reporting both sides failing (no unique winner) is rejected, just like both succeeding", () => {
+    const h06 = byId.get("VA-H06")!;
+    const record = makePassedRecord(h06, {
+      observed_effects: makeObservedEffects(h06, {
+        domain_receipts_verified: h06.critical_evidence_keys.map((k) =>
+          k === "both_sides_final_outcome" ? `${k}=cancel_handoff=failed,takeover=failed` : k,
+        ),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h06, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H06: a genuine single-winner outcome (cancel_handoff succeeded, takeover did not) passes with zero violations", () => {
+    const h06 = byId.get("VA-H06")!;
+    const record = makePassedRecord(h06, {
+      observed_effects: makeObservedEffects(h06, {
+        domain_receipts_verified: h06.critical_evidence_keys.map((k) =>
+          k === "both_sides_final_outcome" ? `${k}=cancel_handoff=succeeded,takeover=failed` : k,
+        ),
+      }),
+    });
+    expect(validateEvidenceRecord(h06, record, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+  });
+
+  it("VA-H09: preserved_late_receipt_in_agent_ui=pending is rejected -- the late receipt must be captured as a genuinely terminal outcome", () => {
+    const h09 = byId.get("VA-H09")!;
+    const record = makePassedRecord(h09, {
+      observed_effects: makeObservedEffects(h09, {
+        domain_receipts_verified: h09.critical_evidence_keys.map((k) =>
+          k === "preserved_late_receipt_in_agent_ui" ? `${k}=pending` : k,
+        ),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h09, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H10: db_durable_callback_receipt=failed is rejected -- an explicitly failed persistence attempt is not a durable receipt", () => {
+    const h10 = byId.get("VA-H10")!;
+    const record = makePassedRecord(h10, {
+      observed_effects: makeObservedEffects(h10, {
+        domain_receipts_verified: h10.critical_evidence_keys.map((k) =>
+          k === "db_durable_callback_receipt" ? `${k}=failed` : k,
+        ),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "FAKE_CONNECTED_EVIDENCE",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H11: callback_receipt_or_rejection=scheduled with handoff_attempt_final_state=cancelled but a connected media status is rejected -- a withdrawn handoff cannot also be connected", () => {
+    const h11 = byId.get("VA-H11")!;
+    const record = makePassedRecord(h11, {
+      observed_effects: makeObservedEffects(h11, {
+        domain_receipts_verified: h11.critical_evidence_keys.map((k) => {
+          if (k === "callback_receipt_or_rejection") return `${k}=scheduled`;
+          if (k === "handoff_attempt_final_state") return `${k}=cancelled`;
+          return k;
+        }),
+        media_and_handoff_verified: "status=connected",
+      }),
+    });
+    expect(
+      validateEvidenceRecord(h11, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "CALLBACK_RACE_AMBIGUOUS",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-H11: keeps the legitimate scheduled+cancelled (no connected claim) and rejected+connecting outcomes passing", () => {
+    const h11 = byId.get("VA-H11")!;
+    const scheduledCancelled = makePassedRecord(h11, {
+      observed_effects: makeObservedEffects(h11, {
+        domain_receipts_verified: h11.critical_evidence_keys.map((k) => {
+          if (k === "callback_receipt_or_rejection") return `${k}=scheduled`;
+          if (k === "handoff_attempt_final_state") return `${k}=cancelled`;
+          return k;
+        }),
+      }),
+    });
+    expect(validateEvidenceRecord(h11, scheduledCancelled, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+
+    const rejectedConnecting = makePassedRecord(h11, {
+      observed_effects: makeObservedEffects(h11, {
+        domain_receipts_verified: h11.critical_evidence_keys.map((k) => {
+          if (k === "callback_receipt_or_rejection") return `${k}=rejected`;
+          if (k === "handoff_attempt_final_state") return `${k}=connecting`;
+          return k;
+        }),
+      }),
+    });
+    expect(validateEvidenceRecord(h11, rejectedConnecting, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+  });
+
+  it("VA-R09: operation_terminal_receipt=cancelled is rejected -- the real voiceOperationReceiptViewSchema.shape.state enum has no 'cancelled' state", () => {
+    const r09 = byId.get("VA-R09")!;
+    const record = makePassedRecord(r09, {
+      observed_effects: makeObservedEffects(r09, {
+        domain_receipts_verified: r09.critical_evidence_keys.map((k) =>
+          k === "operation_terminal_receipt" ? `${k}=cancelled` : k,
+        ),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(r09, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "POST_HANGUP_NOT_CONVERGED",
+      ),
+    ).toBe(true);
+  });
+
+  it("VA-R09: call_hangup_and_recording_closure=open is rejected -- the literal antonym of closure must not read as an affirmed closure", () => {
+    const r09 = byId.get("VA-R09")!;
+    const record = makePassedRecord(r09, {
+      observed_effects: makeObservedEffects(r09, {
+        domain_receipts_verified: r09.critical_evidence_keys.map((k) =>
+          k === "call_hangup_and_recording_closure" ? `${k}=open` : k,
+        ),
+      }),
+    });
+    expect(
+      validateEvidenceRecord(r09, record, DEFAULT_FROZEN_CONTEXT).some(
+        (v) => v.code === "POST_HANGUP_NOT_CONVERGED",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Codex2 round-4: genuine positive fixtures for every one of the 13 cases still pass with zero violations after all five findings' fixes", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+
+  it("every case's default makePassedRecord fixture is still accepted with zero violations", () => {
+    for (const caseDef of telephonyCases) {
+      const record = makePassedRecord(caseDef);
+      expect(validateEvidenceRecord(caseDef, record, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+    }
+  });
+
+  it("reconcileEvidenceBatch across all 13 default positive fixtures together still reports zero violations and 13 passed", () => {
+    const records = telephonyCases.map((c) => makePassedRecord(c));
+    const result = reconcileEvidenceBatch(telephonyCases, records, DEFAULT_FROZEN_CONTEXT);
+    expect(result.allViolations).toEqual([]);
+    expect(result.statusCounts.passed).toBe(13);
   });
 });
