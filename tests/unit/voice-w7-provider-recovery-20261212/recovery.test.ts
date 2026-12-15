@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { randomBytes, randomUUID } from "node:crypto";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import {
   callbackOtpProvider,
@@ -1437,11 +1437,57 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     command: null as object | null,
     confirmation: null as object | null,
     eligibility: "eligible_auto",
+    authorizedOrders: ["order", "other"],
+    refundAccess: ["order", "other"],
   };
+  // Feed the repository its database rows, including the result reference
+  // written by bindIntentResource. No precomputed refund receipt.
+  const query = vi.fn(async (sql: string, args: unknown[]) => {
+    if (sql.includes("UPDATE voice.intent")) {
+      const row = [...rows.values()].find((r) => r.intentId === args[0])!;
+      Object.assign(row, { targetResourceRef: args[2], status: args[3] });
+    }
+    if (sql.includes("FROM voice.intent")) {
+      const row = rows.get(String(args[1]));
+      if (row && row.voiceSessionId === args[0])
+        return {
+          rows: [
+            {
+              voice_session_id: row.voiceSessionId,
+              intent_id: row.intentId,
+              action: row.action,
+              operation_ref: row.operationRef,
+              task_ref: row.taskRef,
+              effect: row.effect,
+              target_resource_ref: row.targetResourceRef,
+              target_resource_type: row.targetResourceType,
+              status: row.status,
+              intent_status: row.status,
+              created_at: new Date(),
+              updated_at: new Date(),
+            },
+          ],
+        };
+    }
+    if (sql.includes("FROM voice.proposal")) {
+      return {
+        rows: [...proposals.values()]
+          .filter((p) => p.status === "consumed")
+          .map((p) => ({ proposal_ref: p.proposalRef })),
+      };
+    }
+    return { rows: [] };
+  });
+  const stored = new VoiceBookingRepository({
+    isEnabled: () => true,
+    query,
+  } as never);
   const repository = {
     isEnabled: () => true,
     withTransaction: async (run: (tx: object) => Promise<unknown>) =>
-      run({ query: vi.fn() }),
+      run({ query }),
+    bindIntentResource: stored.bindIntentResource.bind(stored),
+    upsertCallResourceLink: vi.fn(),
     findSessionById: async () => ({
       ...claims,
       callId: "call",
@@ -1471,7 +1517,10 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
             {
               purpose,
               grantRef: "grant",
-              allowedResourceRefs: ["order", "other"],
+              allowedResourceRefs:
+                purpose === "refund_access"
+                  ? state.refundAccess
+                  : ["order", "other"],
             },
           ],
     createIdentityGrant: async (grant: object) => {
@@ -1485,13 +1534,13 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     },
     createOrGetTaskIntent: async (intent: Intent) => {
       intents.push(intent);
-      if (!rows.has(intent.operationRef))
-        rows.set(intent.operationRef, {
-          ...intent,
-          intentId: "id-" + intent.operationRef,
-          status:
-            intent.effect === "create_booking" ? "drafting" : "collecting",
-        });
+      if (rows.has(intent.operationRef))
+        return stored.createOrGetTaskIntent(intent);
+      rows.set(intent.operationRef, {
+        ...intent,
+        intentId: "id-" + intent.operationRef,
+        status: intent.effect === "create_booking" ? "drafting" : "collecting",
+      });
       return rows.get(intent.operationRef);
     },
     createProposal: async (p: Proposal) => {
@@ -1514,13 +1563,19 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     findIntentByOperationRef: async (_session: string, ref: string) =>
       rows.get(ref) ?? null,
     findReceiptByActionKey: async () => state.command,
-    findOperationReceiptByExecutionRef: async () => state.receipt,
+    findOperationReceiptByExecutionRef: async (sid: string, ref: string) =>
+      state.receipt ?? stored.findOperationReceiptByExecutionRef(sid, ref),
     findActiveSessionConfirmation: async () => state.confirmation,
   };
   const sessions = {
     getDialogueSnapshotRestoration: (sid: string) =>
       f.api.getDialogueSnapshotRestoration(sid, "fixture"),
   };
+  const executeRefund = vi.fn(async () => ({
+    refundId: "refund-result",
+    amountMinor: 100,
+  }));
+  const submitReview = vi.fn(() => ({ caseNo: "review-result" }));
   const ports = new VoiceDomainToolPorts(
     {} as never,
     undefined,
@@ -1539,6 +1594,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     undefined,
     {
       otp: callbackOtpProvider(),
+      complaints: { createComplaintCase: submitReview },
       ownedMobility: {
         getOrderForRead: async (orderId: string) => ({
           orderId,
@@ -1547,6 +1603,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
         }),
       },
       paymentRefund: {
+        executeVoicePolicyRefund: executeRefund,
         evaluateVoiceRefundEligibility: async () => ({
           eligibility: state.eligibility,
           refundableAmountMinor: 100,
@@ -1560,11 +1617,14 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     ports.executeToolCall(toolCall, {
       trustedContext,
       claims: { ...claims, scopes: f.scopes.at(-1) ?? [] } as never,
-      authorizedOrderIds: ["order", "other"],
+      authorizedOrderIds: state.authorizedOrders,
       signal: f.access.signal,
       verifiedCallScope: {
         lineBindingId: "line",
-        resourceScope: { brandId: "brand", runtimeMapping: {} },
+        resourceScope: {
+          brandId: "brand",
+          runtimeMapping: { voiceAutoRefundMaxMinor: 100 },
+        },
       },
     });
   f.store.execute = execute;
@@ -1579,7 +1639,16 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
         providerCallId: id,
       }),
     });
-  return { intents, rows, proposals, state, invoke };
+  return {
+    intents,
+    rows,
+    proposals,
+    state,
+    invoke,
+    query,
+    executeRefund,
+    submitReview,
+  };
 }
 
 it("VA-R06 B revalidates on the same domain intent with a different proposal and reconciles it again", async () => {
@@ -2969,6 +3038,192 @@ it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
     ]);
     expect(f.calls.filter((c) => c.toolCall.name === name)).toHaveLength(1);
     expect(d.rows.size).toBe(2);
+  },
+);
+
+async function completedRefund(
+  eligibility: "eligible_auto" | "review_required",
+) {
+  const f = await setup();
+  const d = domain(f);
+  d.state.eligibility = eligibility;
+  const prepared = await d.invoke(
+    {
+      name: "prepare_refund",
+      args: { booking_ref: "order", reason: "duplicate" },
+    },
+    1,
+    "prior",
+  );
+  expect(prepared.outcome).toBe("ok");
+  const proposal = d.proposals.get(String(prepared.data.proposal_ref))!;
+  const proposal_ref = proposal.proposalRef;
+  const presented = await d.invoke(
+    {
+      name: "present_confirmation",
+      args: { proposal_ref },
+    },
+    1,
+    "read",
+  );
+  expect(presented.outcome).toBe("ok");
+  const confirmationId = String(presented.data.confirmation_id);
+  // Simulate completed playback and the trusted worker's post-playback turn.
+  d.state.confirmation = {
+    confirmationId,
+    intentId: proposal.intentId,
+    proposalId: proposal.proposalId,
+    confirmationPurpose: proposal.confirmationPurpose,
+    state: "awaiting_answer",
+    armedAfterPlaybackSeq: 1,
+    playbackGeneration: 1,
+    evidence: { armedAtInputEpoch: f.session.input_epoch },
+  };
+  const confirmed = await f.store.execute!({
+    toolCall: {
+      name: "respond_to_confirmation",
+      args: { proposal_ref, decision: "confirm" },
+    },
+    trustedContext: buildTrustedExecutionContext({
+      voiceSessionId: "voice",
+      resourceScopeId: "scope",
+      routeProfileVersion: 2,
+      leaseEpoch: f.session.lease_epoch,
+      sessionVersion: f.session.session_version,
+      inputEpoch: f.session.input_epoch,
+      providerCallId: "confirm",
+      sourceUtteranceRefs: ["answer"],
+      confirmationUtterance: {
+        requestId: randomUUID(),
+        providerResponseId: "resp_confirm",
+        providerItemId: "item",
+        providerCallId: "confirm",
+        sourceUtteranceRef: "answer",
+        callerLegId: "voice",
+        confirmationId,
+        startedAfterPlaybackSeq: 1,
+        playbackGeneration: 1,
+        echoFiltered: true,
+      },
+    }),
+  });
+  expect(confirmed).toMatchObject({
+    outcome: "ok",
+    data: { receipt_status: "succeeded" },
+  });
+  d.state.confirmation = null;
+  const automatic = eligibility === "eligible_auto";
+  expect(d.executeRefund).toHaveBeenCalledTimes(automatic ? 1 : 0);
+  expect(d.submitReview).toHaveBeenCalledTimes(automatic ? 0 : 1);
+  expect(proposal.status).toBe("consumed");
+  const resultRef = automatic ? "refund-result" : "review-result";
+  expect(d.rows.get(proposal.operationRef)).toMatchObject({
+    status: "committed",
+    targetResourceRef: resultRef,
+  });
+  return { f, d, proposal, resultRef };
+}
+
+it.each([
+  ["eligible_auto", false],
+  ["review_required", false],
+  ["eligible_auto", true],
+  ["review_required", true],
+] as const)(
+  "VA-R06 I learns the original order from a completed %s receipt (replacement %s)",
+  async (eligibility, replace) => {
+    const { f, d, proposal, resultRef } = await completedRefund(eligibility);
+    let wire = f.wires[0]!;
+    wire.ready();
+    if (replace) {
+      wire.start("initial");
+      wire.propose("initial", "trip", "prepare_booking", booking("trip"));
+      await tick();
+      expect(wire.outputs()).toEqual([["trip", "ok"]]);
+      wire = await replaceWire(f);
+    } else {
+      wire.start("resumed");
+    }
+    wire.propose("resumed", "receipt", "get_operation_status", {
+      operation_ref: proposal.operationRef,
+    });
+    await tick();
+    const status = wire.sent
+      .map((s) => JSON.parse(s))
+      .find((frame) => frame.item?.call_id === "receipt");
+    const data = JSON.parse(status.item.output).data;
+    expect(data).toMatchObject({
+      status: "succeeded",
+      resource_ref: resultRef,
+      effect: proposal.effect,
+    });
+    expect(data.revalidation).toBeUndefined();
+    expect.soft(data.target_booking_ref).toBe("order");
+    for (const [id, booking_ref] of [
+      ["repeat", "order"],
+      ["new", "other"],
+    ] as const)
+      wire.propose("resumed", id, "prepare_refund", {
+        booking_ref,
+        reason: "duplicate",
+      });
+    await tick();
+    expect(wire.outputs()).toEqual([
+      ["receipt", "ok"],
+      ["repeat", "rejected"],
+      ["new", "ok"],
+    ]);
+    expect(
+      f.calls
+        .filter((c) => c.toolCall.name === "prepare_refund")
+        .map((c) => c.toolCall.args),
+    ).toEqual([{ booking_ref: "other", reason: "duplicate" }]);
+    expect(
+      [...d.rows.values()].filter((r) => r.effect === proposal.effect),
+    ).toHaveLength(2);
+    expect(
+      d.executeRefund.mock.calls.length + d.submitReview.mock.calls.length,
+    ).toBe(1);
+  },
+);
+
+it.each([
+  "order access",
+  "refund grant",
+  "foreign proposal",
+  "different operation",
+  "different effect",
+  "different target",
+  "missing",
+  "ambiguous",
+])(
+  "VA-R06 I never substitutes the refund result ID for the original order on %s",
+  async (reason) => {
+    const { f, d, proposal, resultRef } =
+      await completedRefund("eligible_auto");
+    const operation_ref = proposal.operationRef;
+    // The result ID even collides with an authorized order in this case.
+    d.state.authorizedOrders.push(resultRef);
+    d.state.refundAccess.push(resultRef);
+    if (reason === "order access") d.state.authorizedOrders.shift();
+    if (reason === "refund grant") d.state.refundAccess.shift();
+    if (reason === "foreign proposal") proposal.voiceSessionId = "another";
+    if (reason === "different operation") proposal.operationRef = "another";
+    if (reason === "different effect") proposal.effect = "submit_refund_review";
+    if (reason === "different target") proposal.payload.bookingRef = "other";
+    if (reason === "missing") d.proposals.clear();
+    if (reason === "ambiguous")
+      d.proposals.set("second", { ...proposal, proposalRef: "second" });
+    f.scopes.push(["session_execute", "order_read_bound"]);
+    const status = await d.invoke(
+      { name: "get_operation_status", args: { operation_ref } },
+      1,
+      "receipt",
+    );
+    expect(status.outcome).toBe("ok");
+    expect(status.data.resource_ref).toBe(resultRef);
+    expect(status.data.target_booking_ref).toBeUndefined();
+    expect(status.data.revalidation).toBeUndefined();
   },
 );
 
