@@ -4,6 +4,9 @@ import {
   callbackOtpProvider,
   verifyCallbackContact,
 } from "../voice-r03-callback-recipient-20261210/verified-callback";
+import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -1415,7 +1418,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
     voiceSessionId: "voice",
     resourceScopeId: "scope",
     routeProfileVersion: 2,
-    leaseEpoch: 3,
+    leaseEpoch: f.session.lease_epoch,
   };
   type Intent = Parameters<VoiceBookingRepository["createOrGetTaskIntent"]>[0];
   type Proposal = Parameters<VoiceBookingRepository["createProposal"]>[0];
@@ -1548,7 +1551,7 @@ function domain(f: Awaited<ReturnType<typeof setup>>) {
   const execute = ({ toolCall, trustedContext }: VoiceToolExecutionRequest) =>
     ports.executeToolCall(toolCall, {
       trustedContext,
-      claims: claims as never,
+      claims: { ...claims, scopes: f.scopes.at(-1) ?? [] } as never,
       authorizedOrderIds: ["order", "other"],
       signal: f.access.signal,
       verifiedCallScope: {
@@ -1590,7 +1593,8 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
   await tick();
   expect(f.route.isConnected()).toBe(true);
   second.start("resumed");
-  second.propose("resumed", "two", "prepare_booking", booking("next"));
+  const restored = restoredPreparation(second);
+  second.propose("resumed", "two", restored.name, restored.args);
   await tick();
   expect(intents.map((i) => i.operationRef)).toEqual([
     intents[0]!.operationRef,
@@ -1614,8 +1618,9 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
   ]);
   const third = f.wires[2]!;
   third.start("again");
-  third.propose("again", "three", "prepare_booking", {
-    ...booking("next"),
+  const updated = restoredPreparation(third);
+  third.propose("again", "three", updated.name, {
+    ...updated.args,
     passenger_count: 2,
   });
   await tick();
@@ -1711,7 +1716,9 @@ it.each([
     second.ready();
     await tick();
     second.start("resumed");
-    second.propose("resumed", "two", name, args);
+    const restored = restoredPreparation(second);
+    expect(restored.name).toBe(name);
+    second.propose("resumed", "two", restored.name, restored.args);
     await tick();
     expect(d.rows.size).toBe(1);
     expect(second.outputs()).toEqual([["two", "ok"]]);
@@ -2259,3 +2266,314 @@ it("VA-R06 B gives a repeated first-generation event its original deadline", asy
   });
   expect(proposals.size).toBe(1);
 });
+
+function restoredProjection(wire: Wire) {
+  const frame = wire.sent.find((s) =>
+    s.includes("APPLICATION_EVENT:dialogue_restored"),
+  );
+  expect(frame).toBeDefined();
+  const text = JSON.parse(frame!).item.content[0].text as string;
+  return JSON.parse(text.slice(text.indexOf(" ") + 1)) as {
+    confirmation_armed: boolean;
+    tasks: {
+      task_ref: string;
+      operation_ref: string;
+      revalidation_required: boolean;
+      revalidation?: unknown;
+    }[];
+  };
+}
+
+function restoredPreparation(wire: Wire, index = 0) {
+  const projection = restoredProjection(wire);
+  expect(projection.confirmation_armed).toBe(false);
+  const task = projection.tasks[index]!;
+  expect(task.revalidation_required).toBe(true);
+  expect(task.revalidation).toBeDefined();
+  const call = voiceToolExecutionRequestSchema.shape.toolCall.parse(
+    task.revalidation,
+  );
+  expect(call.args).toMatchObject({ task_ref: task.task_ref });
+  return call;
+}
+
+it.each([1, 2])(
+  "VA-R06 F revalidates trip %i solely from the replacement wire",
+  async (n) => {
+    const f = await setup();
+    const d = domain(f);
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    const args = {
+      ...booking("next"),
+      pickup_location_ref: "pickup-" + n,
+      dropoff_location_ref: "dropoff-" + n,
+      passenger_count: n,
+      timing:
+        n === 1
+          ? { mode: "on_demand" }
+          : {
+              mode: "scheduled",
+              pickup_at: "2030-12-20T08:30:00+08:00",
+              time_zone: "Asia/Taipei",
+            },
+      luggage_count: n,
+      required_capabilities: ["child_seat"],
+    };
+    first.propose("initial", "one", "prepare_booking", args);
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    const original = [...d.proposals.values()][0]!;
+    original.expiresAt = new Date(0).toISOString();
+    Object.assign(original.payload.pickupLocation as object, {
+      address: "PRIVATE_ADDRESS",
+      lat: 23,
+    });
+    first.close();
+    await tick(250);
+    const second = f.wires[1]!;
+    second.ready();
+    await tick();
+    const call = restoredPreparation(second);
+    expect(call).toMatchObject({ name: "prepare_booking", args });
+    const projection = restoredProjection(second);
+    expect(projection.tasks[0]!.operation_ref).toBe(original.operationRef);
+    expect(second.sent.join("")).not.toContain(original.proposalRef);
+    expect(second.sent.join("")).not.toMatch(
+      /PRIVATE_ADDRESS|qualificationScope|identityGrant|authoritative_readback|intent_id|payload_hash/,
+    );
+    second.start("resumed");
+    second.propose("resumed", "expired", "present_confirmation", {
+      proposal_ref: original.proposalRef,
+    });
+    second.propose("resumed", "two", call.name, call.args);
+    await tick();
+    expect(second.outputs()).toEqual([
+      ["expired", "rejected"],
+      ["two", "ok"],
+    ]);
+    expect(d.rows.size).toBe(1);
+    const renewed = [...d.proposals.values()][1]!;
+    expect(renewed).toMatchObject({
+      operationRef: original.operationRef,
+      intentId: original.intentId,
+      proposalVersion: 2,
+    });
+    expect(renewed.proposalRef).not.toBe(original.proposalRef);
+    expect(f.playReadback).not.toHaveBeenCalled();
+  },
+);
+
+async function queueOnAdmittedLeg(recovered: boolean) {
+  const f = await setup("openai_realtime", admitted());
+  const wire = recovered ? await drop(f) : f.wires[0]!;
+  wire.ready();
+  await tick();
+  const findSessionById = async (id: string) =>
+    (await f.api.getSession(id)).session;
+  const repository = {
+    findSessionById,
+    casUpdateSessionControl: async (
+      id: string,
+      version: number,
+      patch: {
+        dialogState: string;
+        conversationMode: string;
+        controlOwner: string;
+      },
+    ) => {
+      if (
+        id !== f.session.voice_session_id ||
+        version !== f.session.session_version
+      )
+        return null;
+      Object.assign(f.session, {
+        dialog_state: patch.dialogState,
+        conversation_mode: patch.conversationMode,
+        control_owner: patch.controlOwner,
+        session_version: version + 1,
+      });
+      return findSessionById(id);
+    },
+  };
+  const queue = new VoiceHandoffQueueService();
+  const service = new VoiceHandoffService(
+    repository as never,
+    {
+      getDialogueSnapshotRestoration: (id: string) =>
+        f.api.getDialogueSnapshotRestoration(id, "fixture"),
+    } as never,
+    repository as never,
+    queue,
+  );
+  const ports = new VoiceHandoffToolPorts(repository as never, service);
+  f.store.execute = async ({ toolCall, trustedContext }) => {
+    if (
+      toolCall.name !== "request_handoff" &&
+      toolCall.name !== "cancel_handoff"
+    )
+      throw new Error("unexpected tool");
+    return ports.executeHandoffTool(toolCall, {
+      trustedContext,
+      claims: { voiceSessionId: "voice", leaseEpoch: 0 } as never,
+      signal: f.access.signal,
+    });
+  };
+  wire.start("handoff");
+  wire.propose("handoff", "request", "request_handoff", {
+    initiated_by: "customer_request",
+    reason_summary: "agent",
+    customer_goal: "change ride",
+  });
+  await tick();
+  expect(wire.outputs()).toEqual([["request", "ok"]]);
+  expect(f.session.conversation_mode).toBe("handoff_wait");
+  const item = await queue.findActiveForSession("voice");
+  expect(item?.status).toBe("queued");
+  const cancel = async () => {
+    wire.propose("handoff", "cancel", "cancel_handoff", {
+      handoff_ref: item!.handoffId,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["cancel", "ok"]);
+    expect((await queue.getHandoffItem(item!.handoffId))?.status).toBe(
+      "cancelled",
+    );
+    expect(f.session).toMatchObject({
+      dialog_state: "collecting",
+      conversation_mode: "active",
+      media_state: "connecting",
+      control_owner: "ai",
+      lease_epoch: 0,
+    });
+    f.store.execute = undefined;
+  };
+  return { f, wire, cancel };
+}
+
+it.each([false, true])(
+  "VA-H05 keeps tools after cancellation on the same attached leg (recovered=%s)",
+  async (recovered) => {
+    const { f, wire, cancel } = await queueOnAdmittedLeg(recovered);
+    await cancel();
+    wire.propose("handoff", "help");
+    await tick();
+    expect(f.calls.at(-1)?.toolCall.name).toBe("search_service_knowledge");
+    expect(wire.outputs().at(-1)).toEqual(["help", "ok"]);
+    expect(f.adapter.isTerminated()).toBe(false);
+  },
+);
+
+it.each([false, true])(
+  "VA-H05 recovers a drop immediately after cancellation (recovered=%s)",
+  async (recovered) => {
+    const { f, wire, cancel } = await queueOnAdmittedLeg(recovered);
+    await cancel();
+    wire.close();
+    await tick(recovered ? 500 : 250);
+    expect(f.wires).toHaveLength(recovered ? 3 : 2);
+    const replacement = f.wires.at(-1)!;
+    replacement.ready();
+    await tick();
+    expect(f.route.isConnected()).toBe(true);
+    replacement.start("after");
+    replacement.propose("after", "help");
+    await tick();
+    expect(replacement.outputs()).toEqual([["help", "ok"]]);
+  },
+);
+
+it.each(["waiting", "owner", "lease", "call", "takeover", "revoked"])(
+  "VA-H05 stops a replacement after %s",
+  async (reason) => {
+    const { f, wire, cancel } = await queueOnAdmittedLeg(false);
+    if (reason !== "waiting") await cancel();
+    if (reason === "owner") f.session.control_owner = "human";
+    if (reason === "lease") f.session.lease_epoch++;
+    if (reason === "call") f.session.call_id = "other";
+    if (reason === "takeover") f.session.conversation_mode = "connecting";
+    if (reason === "revoked") f.access.abort();
+    wire.close();
+    await tick(1000);
+    expect(f.wires).toHaveLength(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+  },
+);
+
+it.each([
+  "prepare_booking_cancellation",
+  "prepare_refund",
+  "prepare_booking_change",
+] as const)(
+  "distinct targets allow server-assigned tasks for %s in both generations",
+  async (name) => {
+    const f = await setup();
+    const d = domain(f);
+    const args = (booking_ref: string) =>
+      name === "prepare_booking_change"
+        ? { booking_ref, changes: { passenger_count: 2 } }
+        : { booking_ref, reason: "duplicate" };
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, args("order"));
+    first.propose("initial", "two", name, args("other"));
+    await tick();
+    expect(first.outputs()).toEqual([
+      ["one", "ok"],
+      ["two", "ok"],
+    ]);
+    expect(new Set(d.intents.map((i) => i.taskRef)).size).toBe(2);
+    expect(d.rows.size).toBe(2);
+    first.close();
+    await tick(250);
+    const second = f.wires[1]!;
+    second.ready();
+    await tick();
+    expect(restoredProjection(second).tasks).toHaveLength(2);
+    second.start("resumed");
+    second.propose("resumed", "retry", name, args("other"));
+    await tick();
+    expect(second.outputs()).toEqual([["retry", "rejected"]]);
+    expect(f.calls.filter((c) => c.toolCall.name === name)).toHaveLength(2);
+  },
+);
+
+it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
+  "distinct targets keep an accepted %s fenced while allowing another order after reconnect",
+  async (name) => {
+    const f = await setup();
+    const d = domain(f);
+    const args = (booking_ref: string) => ({
+      booking_ref,
+      reason: "duplicate",
+    });
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, args("order"));
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    d.state.receipt = {
+      state: "succeeded",
+      resourceRef: name === "prepare_refund" ? "refund-result" : "order",
+    };
+    first.close();
+    await tick(250);
+    const second = f.wires[1]!;
+    second.ready();
+    await tick();
+    expect(restoredProjection(second).tasks[0]?.revalidation).toBeUndefined();
+    second.start("resumed");
+    second.propose("resumed", "repeat", name, args("order"));
+    second.propose("resumed", "two", name, args("other"));
+    await tick();
+    expect(second.outputs()).toEqual([
+      ["repeat", "rejected"],
+      ["two", "ok"],
+    ]);
+    expect(f.calls.filter((c) => c.toolCall.name === name)).toHaveLength(2);
+    expect(d.rows.size).toBe(2);
+  },
+);
