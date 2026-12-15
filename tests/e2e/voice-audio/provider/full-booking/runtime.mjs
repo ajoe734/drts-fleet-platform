@@ -30,6 +30,10 @@ const common = {
   DRTS_ENV: "development",
 };
 
+export function workloadAudience(run) {
+  return "https://voice-api.invalid/" + run.runId;
+}
+
 // A fresh environment for each isolated database. Keep the worker on
 // Google identity. No internal key or signing material goes to the worker.
 export function apiEnvironment({ run, fixture, report, principal, audience }) {
@@ -255,7 +259,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     carrierEndpointName: fixture.providerAccountId,
     dnis: fixture.dnis,
   };
-  const audience = "https://voice-api.invalid/" + run.runId;
+  const audience = workloadAudience(run);
   const live = { completed: 0 };
   const collector = createNativeToolEvidenceCollector();
   let apiChild, media, bridge, proxy, tts, clock;
