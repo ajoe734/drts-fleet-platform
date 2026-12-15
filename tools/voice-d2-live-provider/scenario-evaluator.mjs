@@ -612,6 +612,20 @@ function evaluateArgumentDispatchBinding(
   const apiTurnByConnectionWireTurn = new Map();
   const wireTurnByConnectionApiTurn = new Map();
 
+  // Cross-call API-response-vs-apiObservations ordering evidence: one entry
+  // per call whose apiObservations record AND api_response_received bridge
+  // marker are both genuinely bound to each other (same generation-binding
+  // rule as `responseRow` itself). api-observer-proxy.mjs's
+  // projectToolExecutionObservation is only ever produced inside the SAME
+  // synchronous onApiObservation call that live-observation-bridge.mjs uses
+  // to append this call's api_response_received marker (:198-224,533-538) --
+  // the relative order two calls' apiObservations entries were appended in
+  // the `apiObservations` array is therefore never free to disagree with the
+  // relative order their own api_response_received markers were actually
+  // witnessed on the timeline, regardless of which call was dispatched
+  // first.
+  const crossCallApiResponseOrder = [];
+
   for (const callId of callIds) {
     const rows = providerRowsByCall.get(callId) ?? [];
     const callScopedApi = apiRowsByCall.get(callId) ?? [];
@@ -767,6 +781,13 @@ function evaluateArgumentDispatchBinding(
       ? rawResponseRow
       : undefined;
 
+    if (obs !== undefined && responseRow !== undefined) {
+      crossCallApiResponseOrder.push({
+        obsIndex: apiObservations.indexOf(obs),
+        responseIndex: responseRow.index,
+      });
+    }
+
     // Every pairwise ordering constraint among whatever stages are already
     // present, checked before gating on completeness -- a witnessed
     // reordering must never be hidden behind a stage that never arrived
@@ -895,30 +916,19 @@ function evaluateArgumentDispatchBinding(
       }
     }
 
-    // Reverse direction (session+generation -> connection): a bare
-    // `generation` number is only unique WITHIN one session (a different
-    // session's own counter can legitimately reuse the same number), so this
+    // Reverse direction (session+generation -> connection) is NOT checked
+    // here, per-row, from this one apiObservations entry's OWN session AND
+    // generation fields -- see the aggregate pass after this loop ends. A
+    // bare `generation` number is only unique WITHIN one session, so this
     // direction genuinely needs both a proven session AND a proven
-    // generation to mean anything -- unlike the forward direction above.
-    if (
-      connection !== undefined &&
-      obsHasValidGenerationBinding &&
-      obsHasValidSession
-    ) {
-      const session = obs.session_sha256;
-      const generation = obs.generation;
-      const generationKey = `${session}:${generation}`;
-      const priorConnectionForGeneration =
-        connectionBySessionGeneration.get(generationKey);
-      if (
-        priorConnectionForGeneration !== undefined &&
-        priorConnectionForGeneration !== connection
-      ) {
-        sawBindingIdentityConflict = true;
-      } else {
-        connectionBySessionGeneration.set(generationKey, connection);
-      }
-    }
+    // generation to mean anything, but those two facts can each be proven
+    // by a DIFFERENT call group bound to the SAME connection (one group's
+    // apiObservations entry carrying a genuine session with no generation,
+    // a DIFFERENT group's entry on that same connection carrying a genuine
+    // generation with no session): requiring both fields on one row here
+    // would let that split-evidence contradiction disappear the instant
+    // either field was merely omitted from whichever single row happened to
+    // carry the other.
     if (
       connection !== undefined &&
       wireTurn !== undefined &&
@@ -1001,6 +1011,116 @@ function evaluateArgumentDispatchBinding(
 
     anyBoundSuccessfulDispatchWitnessed = true;
     validPassGroup = true;
+  }
+
+  // Aggregate (session, generation) <-> connection uniqueness, built from
+  // the PER-CONNECTION facts the loop above already proved
+  // (`sessionByConnection`, `connectionGenerationByConnection`) -- NOT from
+  // a single apiObservations row's own session AND generation fields
+  // together. Two DIFFERENT call groups bound to the SAME connection can
+  // each independently prove a DIFFERENT half of this fact (one group's
+  // entry carrying a genuine session_sha256 with no generation, a different
+  // group's entry on that same connection carrying a genuine generation
+  // with no session_sha256): requiring both fields on one row would let
+  // that split-evidence contradiction -- the same connection, and hence the
+  // same (session, generation) pair, proven to also belong to a DIFFERENT
+  // connection -- disappear the instant either field was merely omitted
+  // from whichever single row happened to carry the other.
+  const connectionsWithProvenSessionOrGeneration = new Set([
+    ...sessionByConnection.keys(),
+    ...connectionGenerationByConnection.keys(),
+  ]);
+  for (const connection of connectionsWithProvenSessionOrGeneration) {
+    const session = sessionByConnection.get(connection);
+    const generation = connectionGenerationByConnection.get(connection);
+    if (session === undefined || generation === undefined) continue;
+    const generationKey = `${session}:${generation}`;
+    const priorConnectionForGeneration =
+      connectionBySessionGeneration.get(generationKey);
+    if (
+      priorConnectionForGeneration !== undefined &&
+      priorConnectionForGeneration !== connection
+    ) {
+      sawBindingIdentityConflict = true;
+    } else {
+      connectionBySessionGeneration.set(generationKey, connection);
+    }
+  }
+
+  // RECONNECT generation monotonicity: openai-realtime-duplex-session.ts
+  // (:392-432,473-476,825-826) always increments `generation` before
+  // closing the old transport and opening the new one on reconnect, and
+  // native-network-transport.ts (:175-177,241-245) observes that close
+  // synchronously -- so once a provider_disconnected row on one connection
+  // is proven, by ARRAY POSITION (never by comparing `sequence`, which is
+  // only ever meaningful WITHIN a single socket), to precede a
+  // provider_connected row on a DIFFERENT connection, AND both connections
+  // are already proven (via `sessionByConnection`) to belong to the SAME
+  // live session, the later connection's own proven generation
+  // (`connectionGenerationByConnection`) can never genuinely be less than or
+  // equal to the earlier connection's. Gaps are allowed (a real reconnect
+  // can skip generation numbers), so this only requires strictly GREATER,
+  // never "+1". Two connections never proven to share a session (including
+  // two genuinely independent, unrelated sockets) are excluded entirely --
+  // this never infers a reconnect from mere array adjacency, a shared
+  // session alone with no proven disconnect/connect boundary, or from the
+  // relative order API responses happened to complete in.
+  let sawReconnectGenerationRegression = false;
+  for (const {
+    event: disconnectEvent,
+    index: disconnectIndex,
+  } of indexedEvents) {
+    if (disconnectEvent.event_type !== "provider_disconnected") continue;
+    if (!hasValidConnection(disconnectEvent)) continue;
+    const disconnectedConnection = disconnectEvent.connection_sha256;
+    const disconnectSession = sessionByConnection.get(disconnectedConnection);
+    if (disconnectSession === undefined) continue;
+    const disconnectGeneration = connectionGenerationByConnection.get(
+      disconnectedConnection,
+    );
+    if (disconnectGeneration === undefined) continue;
+    for (const { event: connectEvent, index: connectIndex } of indexedEvents) {
+      if (connectEvent.event_type !== "provider_connected") continue;
+      if (!hasValidConnection(connectEvent)) continue;
+      const connectedConnection = connectEvent.connection_sha256;
+      if (connectedConnection === disconnectedConnection) continue;
+      if (!(disconnectIndex < connectIndex)) continue;
+      if (sessionByConnection.get(connectedConnection) !== disconnectSession) {
+        continue;
+      }
+      const connectGeneration =
+        connectionGenerationByConnection.get(connectedConnection);
+      if (connectGeneration === undefined) continue;
+      if (!(connectGeneration > disconnectGeneration)) {
+        sawReconnectGenerationRegression = true;
+      }
+    }
+  }
+  if (sawReconnectGenerationRegression) {
+    sawBindingIdentityConflict = true;
+  }
+
+  // Cross-call API-response-vs-apiObservations ordering: the relative order
+  // two calls' apiObservations entries appear in the `apiObservations`
+  // array must agree with the relative order their own api_response_received
+  // bridge markers were actually witnessed on the timeline (see
+  // `crossCallApiResponseOrder` above) -- never with the order either call
+  // was DISPATCHED in, and never for a call missing either side of this
+  // binding.
+  let sawApiObservationOrderViolation = false;
+  for (let i = 0; i < crossCallApiResponseOrder.length; i += 1) {
+    for (let j = i + 1; j < crossCallApiResponseOrder.length; j += 1) {
+      const a = crossCallApiResponseOrder[i];
+      const b = crossCallApiResponseOrder[j];
+      const obsOrderIsEarlier = a.obsIndex < b.obsIndex;
+      const responseOrderIsEarlier = a.responseIndex < b.responseIndex;
+      if (obsOrderIsEarlier !== responseOrderIsEarlier) {
+        sawApiObservationOrderViolation = true;
+      }
+    }
+  }
+  if (sawApiObservationOrderViolation) {
+    sawOrderViolation = true;
   }
 
   // Cross-RECONNECT event-id collisions: the scan above (:521-545,

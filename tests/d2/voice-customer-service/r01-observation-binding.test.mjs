@@ -2109,6 +2109,89 @@ test("a genuinely different connection with its own different generation, and no
   assert.equal(result.status, "pass");
 });
 
+// --- Codex same-version independent-review reopen (round 15), finding 1:
+// A already proves CONN_A belongs to (SESSION_A, generation 1), and B
+// proves CONN_B belongs to generation 1, and a THIRD call C -- sharing B's
+// connection and wire turn -- independently proves CONN_B also belongs to
+// SESSION_A. Together these three already-proven facts prove CONN_B, like
+// CONN_A, is bound to (SESSION_A, 1) -- the very conflict round-7-reverse
+// (above) already catches when ONE observation carries both fields. But
+// splitting the evidence so that B's own apiObservations entry carries
+// generation (no session) and C's carries session (no generation) let the
+// old per-row reverse check -- which required BOTH fields on the SAME row
+// -- miss it, because the facts needed to see the contradiction were each
+// proven by a DIFFERENT call group's entry on the same connection. ---
+
+test("splitting a proven single-connection shared-session-generation conflict across two different apiObservations entries still fails (finding 1, round 15)", () => {
+  const { events, apiObservations: o } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+  });
+  const callId = digest("call-C");
+  const C = {
+    ...fullCall({ callId, connectionId: CONN_B, turn: TURN_B })[1],
+    sequence: 7,
+  };
+  const OC = apiObservationFor({
+    callId,
+    turn: API_TURN_B,
+    sessionHash: SESSION_A,
+  });
+
+  const baseline = run([...events, C], { apiObservations: [...o, OC] });
+  assert.equal(baseline.status, "fail");
+  assert.equal(
+    baseline.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+
+  const splitApiObservations = [
+    o[0],
+    omit(o[1], "session_sha256"),
+    omit(OC, "generation"),
+  ];
+  const result = run([...events, C], {
+    apiObservations: splitApiObservations,
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same split-field conflict still fails when call C's event is listed first, before A and B's own events (finding 1, round 15 order-independence)", () => {
+  const { events, apiObservations: o } = sharedCaseTwoCallBindingFixture({
+    bConnectionId: CONN_B,
+    bWireTurn: TURN_B,
+    bApiTurn: API_TURN_B,
+  });
+  const callId = digest("call-C");
+  const C = {
+    ...fullCall({ callId, connectionId: CONN_B, turn: TURN_B })[1],
+    sequence: 1,
+  };
+  const OC = apiObservationFor({
+    callId,
+    turn: API_TURN_B,
+    sessionHash: SESSION_A,
+  });
+  const splitApiObservations = [
+    o[0],
+    omit(o[1], "session_sha256"),
+    omit(OC, "generation"),
+  ];
+  const result = run([C, ...events], {
+    apiObservations: splitApiObservations,
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
 // --- Codex round-9 reopen, finding 1: a call's apiObservations entry
 // recording an explicit backend failure (a bad status_code, a non-success
 // outcome, or a genuine error_code) was only treated as a violation when
@@ -3384,5 +3467,207 @@ test("a provider_connected row missing sequence/connection is excluded from the 
   const result = run([KInvalid, D, C, P, R, S, N, X], {
     apiObservations: [apiObservationFor()],
   });
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex same-version independent-review reopen (round 15), finding 2:
+// a provider_disconnected on one connection, proven by ARRAY POSITION to
+// precede a provider_connected on a DIFFERENT connection, with both
+// connections already proven (via a genuine apiObservations session_sha256)
+// to belong to the SAME live session, is a genuine reconnect boundary.
+// openai-realtime-duplex-session.ts (:392-432,473-476,825-826) always
+// increments `generation` before closing the old transport and opening the
+// new one -- the later connection's own proven generation can therefore
+// never genuinely be less than or equal to the earlier connection's. The
+// per-socket sequence scan and the one-to-one connection<->generation/
+// session binding checks never looked at this disconnect/connect boundary
+// at all, so a generation that went backward (or stayed flat) across a
+// proven reconnect still passed. ---
+
+function reconnectGenerationFixture({ aGeneration, bGeneration }) {
+  const A = fullCall({ generation: aGeneration });
+  const [deltaB, completeB, dispatchedB, responseB, resultB] = fullCall({
+    callId: CALL_B,
+    connectionId: CONN_B,
+    turn: TURN_B,
+    generation: bGeneration,
+  });
+  const events = [
+    ...A,
+    providerDisconnected(),
+    providerConnected({ connectionId: CONN_B }),
+    { ...deltaB, sequence: deltaB.sequence + 1 },
+    { ...completeB, sequence: completeB.sequence + 1 },
+    dispatchedB,
+    responseB,
+    { ...resultB, sequence: resultB.sequence + 1 },
+  ];
+  const apiObservations = [
+    apiObservationFor({ generation: aGeneration, sessionHash: SESSION_A }),
+    apiObservationFor({
+      callId: CALL_B,
+      turn: API_TURN_B,
+      generation: bGeneration,
+      sessionHash: SESSION_A,
+    }),
+  ];
+  return { events, apiObservations };
+}
+
+test("a provider_disconnected-then-provider_connected boundary within the same proven session rejects a generation that regresses by one (finding 2, round 15)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 2,
+    bGeneration: 1,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same reconnect boundary rejects a generation that regresses by more than one step (finding 2, round 15)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 3,
+    bGeneration: 1,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same reconnect boundary rejects a generation that regresses even though both sides skip numbers (finding 2, round 15)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 4,
+    bGeneration: 2,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "cross_call_connection_session_generation_or_turn_binding_conflict",
+  );
+});
+
+test("the same reconnect boundary accepts a genuinely incrementing generation (finding 2, round 15 regression guard)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 1,
+    bGeneration: 2,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("the same reconnect boundary accepts an incrementing generation that skips numbers (finding 2, round 15 regression guard)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 1,
+    bGeneration: 3,
+  });
+  const result = run(events, { apiObservations });
+  assert.equal(result.status, "pass");
+});
+
+test("a generation regression across a disconnect/connect boundary is not flagged when neither side's apiObservations entry proves a shared session (finding 2, round 15 regression guard)", () => {
+  const { events, apiObservations } = reconnectGenerationFixture({
+    aGeneration: 2,
+    bGeneration: 1,
+  });
+  const unprovenSession = [
+    omit(apiObservations[0], "session_sha256"),
+    omit(apiObservations[1], "session_sha256"),
+  ];
+  const result = run(events, { apiObservations: unprovenSession });
+  // Neither connection's session is proven, so this is two independent,
+  // unrelated sockets as far as the evaluator can tell -- not a reconnect.
+  // A's own call group (generation 2, no session) still cleanly passes on
+  // its own, and B is excluded from the forward connection<->generation
+  // conflict (different connection) and from the reconnect check (no
+  // proven session on either side).
+  assert.equal(result.status, "pass");
+});
+
+// --- Codex same-version independent-review reopen (round 15), finding 3:
+// api-observer-proxy.mjs's projectToolExecutionObservation is only ever
+// produced inside the SAME synchronous onApiObservation call that
+// live-observation-bridge.mjs uses to append that call's own
+// api_response_received bridge marker (:198-224,533-538) -- the relative
+// order two calls' apiObservations entries were appended in the
+// `apiObservations` array can therefore never genuinely disagree with the
+// relative order their own api_response_received markers were witnessed on
+// the timeline. Grouping apiObservations by call id (to resolve each
+// call's own `obs`) discarded this cross-call relative-order signal
+// entirely, so an apiObservations array whose order flatly contradicted
+// the witnessed timeline -- including a timeline reversed outright, not
+// just reordered to represent a genuinely different completion order --
+// still passed. ---
+
+test("reversing the apiObservations array for two calls whose api_response_received markers were witnessed in the opposite order fails (finding 3, round 15)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const baseline = run(events, { apiObservations });
+  assert.equal(baseline.status, "pass");
+
+  const reversed = [...apiObservations].reverse();
+  const result = run(events, { apiObservations: reversed });
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("a parallel-completion timeline where B's api_response_received is witnessed before A's accepts apiObservations ordered B-then-A but rejects A-then-B (finding 3, round 15 parallel)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const [da, ca, cb, pa, ra, sa, pb, rb, sb] = events;
+  // B's api_response_received (`rb`) is witnessed BEFORE A's (`ra`) here --
+  // a legitimate parallel completion where B's dispatch, though issued
+  // after A's, finishes first.
+  const parallelEvents = [da, ca, cb, pa, pb, rb, ra, sa, sb];
+  const [OA, OB] = apiObservations;
+
+  const consistentOrder = run(parallelEvents, {
+    apiObservations: [OB, OA],
+  });
+  assert.equal(consistentOrder.status, "pass");
+
+  const contradictingOrder = run(parallelEvents, {
+    apiObservations: [OA, OB],
+  });
+  assert.equal(contradictingOrder.status, "fail");
+  assert.equal(
+    contradictingOrder.reason,
+    "tool_dispatched_before_arguments_complete_or_result_before_dispatch",
+  );
+});
+
+test("reversing the apiObservations array does not manufacture a conflict when only one call has a bound api_response_received marker (finding 3, round 15 regression guard, missing R)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  // Strip B's tool_dispatched/api_response_received bridge markers entirely
+  // -- B no longer contributes any api_response_received evidence for the
+  // cross-call order check to compare A's against.
+  const eventsWithoutBMarkers = events.filter(
+    (event) =>
+      !(
+        (event.event_type === "tool_dispatched" ||
+          event.event_type === "api_response_received") &&
+        event.correlation_sha256 === CALL_B
+      ),
+  );
+  const reversed = [...apiObservations].reverse();
+  const result = run(eventsWithoutBMarkers, { apiObservations: reversed });
+  assert.equal(result.status, "pass");
+});
+
+test("an apiObservations entry tagged for a different case_id is excluded from the cross-call order check (finding 3, round 15 regression guard, unrelated case)", () => {
+  const { events, apiObservations } = sharedCaseTwoCallBindingFixture();
+  const reversed = [...apiObservations].reverse();
+  reversed[0] = { ...reversed[0], case_id: "VA-R99" };
+  // With B's own entry retagged to an unrelated case, only A's entry
+  // remains in THIS case's apiRowsByCall -- a single data point can never
+  // form a pairwise order conflict with itself.
+  const result = run(events, { apiObservations: reversed });
   assert.equal(result.status, "pass");
 });
