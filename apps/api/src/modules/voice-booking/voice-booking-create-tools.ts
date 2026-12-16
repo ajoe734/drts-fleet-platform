@@ -2,26 +2,18 @@ import { createHash } from "node:crypto";
 import type {
   BookingQualification,
   BookingRequirements,
-  OwnedOrderRecord,
   VoiceAgentToolCall,
-  VoiceOperationReceiptView,
   VoiceResolvedLocation,
   VoiceToolErrorCode,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
-import { readFinalizedCallRecording } from "./voice-recording-context";
-import { prepareVoiceOrder } from "../owned-mobility/voice-order-preparation";
 import type {
   VoiceBookingCreateToolPort,
-  VoiceConfirmationEffectHandler,
   VoiceVerifiedExecutionContext,
 } from "./voice-customer-service-ports";
-import type {
-  VoiceBookingRepository,
-  VoiceQueryExecutor,
-} from "./voice-booking.repository";
+import type { VoiceBookingRepository } from "./voice-booking.repository";
 import type {
   QualifyVoiceBookingCommand,
   VoiceBookingDraftService,
@@ -355,157 +347,6 @@ export function createVoiceBookingCreateToolPort(
         corr,
         ["present_confirmation"],
       );
-    },
-  };
-}
-
-export interface CreateVoiceBookingCreateEffectHandlerOptions {
-  readonly repository: Pick<VoiceBookingRepository, "findProposalByRef" | "findSessionById">;
-  readonly ownedMobility: {
-    createVoiceOrder(
-      order: OwnedOrderRecord,
-      context: string,
-    ): Promise<OwnedOrderRecord>;
-    getOrderForRead(orderId: string): Promise<OwnedOrderRecord>;
-  };
-  readonly dbExecutor: VoiceQueryExecutor;
-  readonly now?: () => number;
-}
-
-/**
- * Implements the `create_booking` `VoiceConfirmationEffectHandler`. Rebuilds
- * the full `OwnedOrderRecord` from the proposal's server-sealed qualification
- * snapshot (never from caller-supplied args at confirm time) via ORDERCORE's
- * `prepareVoiceOrder()`, then commits through the real
- * `OwnedMobilityService.createVoiceOrder()` -- the same persistence path
- * `ordercore.test.ts` exercises against the real repository CAS insert.
- *
- * Idempotency ("逾時回查"/timeout-then-requery): `commandId`/`orderId` is
- * derived deterministically from the proposal's own `operationRef`, which is
- * stable across every retry of confirming the *same* proposal. A retried
- * confirm (late/duplicate `respond_to_confirmation` after a timeout) hits
- * `ops.phase1_owned_orders`'s `ON CONFLICT (order_id) DO NOTHING` and is
- * mapped to `VOICE_ORDER_DUPLICATE_LINK`, which this handler recovers by
- * re-reading the already-committed order -- never a second order, never an
- * unhandled 500. A *different* `prepare_booking` call (a second leg of a
- * round trip, or a second attempt after the first proposal expired) gets its
- * own `operationRef` and therefore its own independent order ("兩單獨立").
- *
- * If the qualification snapshot's `validUntil` has lapsed by confirm time
- * (the caller took too long between prepare and confirm),
- * `applyVoiceBookingQualification` -- invoked inside `createVoiceOrder` --
- * throws `VOICE_QUALIFICATION_STALE`, which this handler lets propagate so
- * `respond_to_confirmation` reports a formal rejection instead of silently
- * creating a stale order; the caller must `prepare_booking` again.
- */
-export function createVoiceBookingCreateEffectHandler(
-  options: CreateVoiceBookingCreateEffectHandlerOptions,
-): VoiceConfirmationEffectHandler {
-  const nowFn = options.now ?? (() => Date.now());
-
-  return {
-    effect: "create_booking",
-
-    async executeConfirmedEffect(input): Promise<VoiceOperationReceiptView> {
-      const stored = await options.repository.findProposalByRef(
-        input.proposal.proposalRef,
-      );
-      if (!stored || stored.payloadHash !== input.proposal.payloadHash) {
-        throw new ApiRequestError(
-          409,
-          "VOICE_ACTION_PAYLOAD_CONFLICT",
-          "Booking proposal payload could not be re-verified at confirmation time.",
-        );
-      }
-      const payload = stored.payload as {
-        bookingQualification?: BookingQualification;
-        bookingRequirements?: BookingRequirements;
-        pickupNotes?: string | null;
-      };
-      if (!payload.bookingQualification || !payload.bookingRequirements) {
-        throw new ApiRequestError(
-          409,
-          "VOICE_QUALIFICATION_STALE",
-          "The sealed qualification snapshot for this proposal is missing or invalid.",
-        );
-      }
-
-      const session = await options.repository.findSessionById(
-        input.voiceSessionId,
-      );
-      if (!session) {
-        throw new ApiRequestError(
-          409,
-          "VOICE_SESSION_NOT_OWNER",
-          "The voice session for this booking is no longer active.",
-        );
-      }
-
-      const recording = await readFinalizedCallRecording(
-        options.dbExecutor,
-        session.callId,
-      );
-      if (!recording) {
-        throw new ApiRequestError(
-          409,
-          "VOICE_RECORDING_NOT_BOUND",
-          "The call recording must be finalized before a booking can be created.",
-        );
-      }
-
-      const commandId = deterministicRef(
-        "cmd_bk",
-        input.voiceSessionId,
-        "create_booking",
-        input.proposal.operationRef,
-      );
-      const orderId = `voice-${commandId}`;
-      const prepared = prepareVoiceOrder({
-        commandId,
-        callId: session.callId,
-        intentId: stored.intentId,
-        resourceScopeId:
-          payload.bookingQualification.resourceScopeId ??
-          session.resourceScopeId,
-        confirmationId: input.proposal.proposalRef,
-        recordingId: recording.recordingId,
-        checkpointId: recording.recordingEvidenceRef,
-        actorId: input.voiceSessionId,
-        snapshotHash: input.proposal.payloadHash,
-        snapshot: {
-          bookingQualification: payload.bookingQualification,
-          bookingRequirements: payload.bookingRequirements,
-          ...(payload.pickupNotes ? { pickupNotes: payload.pickupNotes } : {}),
-        },
-      });
-
-      let created: OwnedOrderRecord;
-      try {
-        created = await options.ownedMobility.createVoiceOrder(
-          prepared,
-          "voice-booking-create-tools:create_booking",
-        );
-      } catch (error) {
-        if (error instanceof ApiRequestError && error.code === "VOICE_ORDER_DUPLICATE_LINK") {
-          created = await options.ownedMobility.getOrderForRead(orderId);
-        } else {
-          throw error;
-        }
-      }
-
-      return {
-        operationRef: input.proposal.operationRef,
-        taskRef: input.proposal.taskRef,
-        actionKey: `${input.voiceSessionId}:create_booking:${input.proposal.operationRef}`,
-        effect: "create_booking",
-        state: "succeeded",
-        receiptVersion: 1,
-        resourceType: "order",
-        resourceRef: created.orderId,
-        pendingReason: null,
-        rejectionCode: null,
-        updatedAt: new Date(nowFn()).toISOString(),
-      };
     },
   };
 }
