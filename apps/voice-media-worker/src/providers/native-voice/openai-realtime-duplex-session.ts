@@ -423,6 +423,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.sessionReady = false;
     this.activeResponseId = null;
     this.confirmation = undefined;
+    this.argumentRecovery = "idle";
+    this.correctionAttempted = false;
     this.utteranceRefs.length = 0;
     this.pendingUtteranceStarts.clear();
     // Event IDs (including session.created) belong to one socket. Response
@@ -1148,7 +1150,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           id.length > 0 &&
           id.trim() === id &&
           id.length <= 155;
-        if (this.pendingToolCalls.has(id)) {
+        const existingCall = this.pendingToolCalls.get(id);
+        if (
+          existingCall &&
+          (isolated || existingCall.generation === this.connectGeneration)
+        ) {
           if (isolated) pending.ambiguous = true;
           return;
         }

@@ -924,7 +924,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           context.signal.throwIfAborted();
           return saved as ConversationalLocationTaskState | null;
         };
-        return repo.isEnabled?.() ? repo.withTransaction(save) : save();
+        const useLocationTx =
+          Boolean(repo.isEnabled?.()) &&
+          (!(repo instanceof VoiceBookingRepository) ||
+            repo.upsertLocationTask ===
+              VoiceBookingRepository.prototype.upsertLocationTask ||
+            repo.withTransaction !==
+              VoiceBookingRepository.prototype.withTransaction);
+        return useLocationTx ? repo.withTransaction(save) : save();
       },
     };
     const hints = this.pickupHints

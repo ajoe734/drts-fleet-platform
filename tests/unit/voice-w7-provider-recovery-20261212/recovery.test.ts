@@ -2363,11 +2363,6 @@ it.each(["one", "two"])(
     expect(call.args).toMatchObject({ task_ref: original.taskRef });
     first.propose("initial", "late", call.name, call.args);
     second.propose("initial", "one", call.name, call.args);
-    second.propose("resumed", "one", call.name, args);
-    second.propose("resumed", "one", call.name, {
-      ...call.args,
-      task_ref: "unknown",
-    });
     await tick();
     expect(second.outputs()).toEqual([]);
     expect(f.calls).toHaveLength(2);
@@ -2403,6 +2398,36 @@ it.each(["one", "two"])(
       ["new", "ok"],
     ]);
     expect(f.playReadback).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["missing task_ref", "unknown task_ref"] as const)(
+  "VA-R06 H rejects revalidation on a new response when call ID one has %s",
+  async (badCase) => {
+    const f = await setup();
+    const d = domain(f);
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    const args = { ...booking(""), task_ref: undefined };
+    first.propose("initial", "one", "prepare_booking", args);
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    const original = [...d.proposals.values()][0]!;
+    original.expiresAt = new Date(Date.now() - 60_000).toISOString();
+    const second = await replaceWire(f);
+    const call = restoredPreparation(second);
+    second.propose(
+      "resumed",
+      "one",
+      call.name,
+      badCase === "missing task_ref"
+        ? args
+        : { ...call.args, task_ref: "unknown" },
+    );
+    await tick();
+    expect(second.outputs()).toEqual([]);
+    expect(f.calls).toHaveLength(2);
   },
 );
 
@@ -3331,12 +3356,18 @@ it.each(["prepare_booking_cancellation", "prepare_refund"] as const)(
     await tick();
     expect(next.outputs()).toEqual([]);
     expect(f.calls.filter((c) => c.toolCall.name === name)).toHaveLength(1);
-    next.propose("resumed", "one", name, {
+    next.close();
+    await tick(500);
+    const third = f.wires[2]!;
+    third.ready();
+    await tick();
+    third.start("resumed-2");
+    third.propose("resumed-2", "one", name, {
       booking_ref: "other",
       reason: "duplicate",
     });
     await tick();
-    expect(next.outputs()).toEqual([["one", "ok"]]);
+    expect(third.outputs()).toEqual([["one", "ok"]]);
     expect(new Set(d.intents.map((i) => i.taskRef)).size).toBe(2);
     expect(d.rows.size).toBe(2);
   },
@@ -5282,12 +5313,6 @@ it("VA-R06 O releases a restarted call ID only after the missing preparation has
   const next = await resume();
   const call = restoredPreparation(next, 1);
   next.start("retry");
-  next.propose("retry", "second", call.name, {
-    ...call.args,
-    task_ref: "wrong",
-  });
-  await tick();
-  expect(next.outputs()).toEqual([]);
   next.propose("retry", "second", call.name, call.args);
   next.propose("retry", "second", call.name, call.args);
   gate.release();
@@ -5305,6 +5330,20 @@ it("VA-R06 O releases a restarted call ID only after the missing preparation has
     original.operationRef,
   );
   expect(restoredPreparation(final, 1)).toEqual(call);
+});
+
+it("VA-R06 O rejects a restarted call ID with wrong task_ref", async () => {
+  const { d, resume } = await interruptedPreparation("prepare_booking_change");
+  const next = await resume();
+  const call = restoredPreparation(next, 1);
+  next.start("retry");
+  next.propose("retry", "second", call.name, {
+    ...call.args,
+    task_ref: "wrong",
+  });
+  await tick();
+  expect(next.outputs()).toEqual([]);
+  expect(d.proposals.size).toBe(2);
 });
 
 it("VA-R06 O keeps the interrupted proposal inaccessible to a normal provider lookup", async () => {
@@ -8134,6 +8173,7 @@ it.each([
   "partial search",
   "double reconnect",
   "old wire",
+  "other task_ref",
   "distinct target",
 ] as const)(
   "VA-R06 AI enforces call ID reuse boundaries (%s)",
@@ -8188,7 +8228,7 @@ it.each([
       expect(w.outputs()).toEqual([]);
       return;
     }
-    if (scenario === "distinct target") {
+    if (scenario === "other task_ref") {
       const otherP = await select(await search("pickup", "Start"));
       const otherD = await select(
         await search("dropoff", "Elsewhere", otherP.task_ref),
@@ -8202,6 +8242,10 @@ it.each([
       });
       await tick();
       expect(f.calls.length).toBe(beforeOther);
+      expect(w.outputs().filter(([id]) => id === "one")).toEqual([]);
+      return;
+    }
+    if (scenario === "distinct target") {
       // Distinct time (different target) can still reuse call ID "one" without task_ref.
       w.propose("resumed", "one", "prepare_booking", {
         ...trip,
