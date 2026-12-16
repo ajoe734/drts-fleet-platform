@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   buildEnterpriseBookingCommand,
   createEnterpriseBookingDraft,
-  getEnterpriseBookingPreview,
+  buildEnterpriseBookingPreviewCommand,
+  buildEnterpriseBookingUpdateCommand,
+  createEnterpriseBookingDraftFromRecord,
+  formatDefaultPlacard,
   parseEnterpriseBookingDraft,
   serializeEnterpriseBookingDraft,
 } from "@/lib/enterprise-booking-draft";
+import { enterpriseDispatchBookingRecord } from "../fixtures/dispatch-booking-fixture";
 
 describe("enterprise booking draft", () => {
   it("starts new bookings in a future editable window", () => {
@@ -56,20 +60,73 @@ describe("enterprise booking draft", () => {
     expect(parsed).toEqual(initial);
   });
 
-  it("derives live approval preview from current draft values", () => {
+  it("leaves an authored note containing a non-trailing placard phrase intact", () => {
+    const booking = {
+      ...enterpriseDispatchBookingRecord,
+      notes: "Please ask for 需舉牌「Guest」 at the desk.",
+    };
+    const draft = createEnterpriseBookingDraftFromRecord(booking, {
+      separatePlacard: true,
+    });
+    expect(draft.notes).toBe(booking.notes);
+    expect(draft.placard).toBe(formatDefaultPlacard(booking.passenger.name));
+    expect(
+      buildEnterpriseBookingUpdateCommand(draft, undefined, {
+        originalBooking: booking,
+      }),
+    ).toEqual({});
+  });
+
+  it("retains a recorded placard on a notes-only edit when it matches today's default", () => {
+    const placard = formatDefaultPlacard(
+      enterpriseDispatchBookingRecord.passenger.name,
+    );
+    const instruction = `需舉牌「${placard}」`;
+    const booking = { ...enterpriseDispatchBookingRecord, notes: instruction };
+    const draft = createEnterpriseBookingDraftFromRecord(booking, {
+      separatePlacard: true,
+    });
+    expect(draft.notes).toBe("");
+    expect(
+      buildEnterpriseBookingUpdateCommand(draft, undefined, {
+        originalBooking: booking,
+      }),
+    ).toEqual({});
+    expect(
+      buildEnterpriseBookingUpdateCommand(
+        { ...draft, notes: "New meeting point" },
+        undefined,
+        {
+          originalBooking: booking,
+        },
+      ),
+    ).toEqual({ notes: `New meeting point · ${instruction}` });
+  });
+
+  it("sends tenant master references and the real pickup window for the live quote", () => {
     const draft = {
       ...createEnterpriseBookingDraft("zh"),
       pickup: "桃園機場 T1",
+      pickupAddressId: "pickup-master",
       dropoff: "新竹科學園區",
+      passengerId: "passenger-master",
+      reservationDate: "2099-01-05",
+      reservationTime: "10:00",
       vehicle: "van" as const,
-      luggageCount: "4",
+      notes: "private rider notes",
     };
 
-    const preview = getEnterpriseBookingPreview(draft, "zh");
-
-    expect(preview.approvalRequired).toBe(true);
-    expect(preview.bannerTone).toBe("warn");
-    expect(preview.estimatedFare).toBeGreaterThan(1500);
+    const command = buildEnterpriseBookingPreviewCommand(draft);
+    expect(command).toMatchObject({
+      pickupAddressId: "pickup-master",
+      passengerId: "passenger-master",
+      reservationWindowStart: "2099-01-05T02:00:00.000Z",
+      reservationWindowEnd: "2099-01-05T02:30:00.000Z",
+      vehiclePreference: "van",
+    });
+    expect(command).not.toHaveProperty("quotedFare");
+    expect(command).not.toHaveProperty("signoffRequired");
+    expect(command).not.toHaveProperty("notes");
   });
 
   it("maps the live draft to a tenant booking command without fixture helpers", () => {

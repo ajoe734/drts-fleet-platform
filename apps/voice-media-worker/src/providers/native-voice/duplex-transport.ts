@@ -118,7 +118,20 @@ export interface NativeVoiceInputTranscriptEvent {
   transcript: string;
 }
 
+/** Exactly one locally screened, completed G.711 caller segment. The worker
+ * owns the identifier. Never accept it from model-generated tool arguments. */
+export interface NativeConfirmationInput {
+  readonly requestId: string;
+  readonly audio: Uint8Array;
+  readonly instructions: string;
+}
+
 export interface NativeVoiceToolProposalEvent {
+  readonly confirmationRequestId?: string;
+  /** Provider cancellation can race the serialized mutation queue. */
+  readonly isConfirmationCurrent?: () => boolean;
+  /** Aborts when this confirmation proposal is revoked before completion. */
+  readonly confirmationSignal?: AbortSignal;
   kind: "tool_proposal";
   responseId: string;
   itemId: string;
@@ -204,6 +217,9 @@ export type NativeVoiceDuplexEvent =
 export interface NativeAudioDuplexSession {
   readonly candidateId: string;
   readonly supportsInputTranscript: boolean;
+  /** Adapter-owned connection identity. Media clears and playback attempts
+   * are independent of the provider socket's generation. */
+  getConnectionGeneration?(): number | undefined;
   /** Provider server-VAD silence window (ms) that ends an input item, if known. */
   readonly inputSilenceDurationMs?: number | undefined;
   connect(): Promise<void>;
@@ -216,7 +232,16 @@ export interface NativeAudioDuplexSession {
   commitInput(): void;
   clearInput(): void;
   requestResponse(): void;
+  /** Defer automatic responses on sessions that support explicit generation. */
+  beginConfirmationInput?(signal: AbortSignal): void;
+  requestConfirmationDecision?(
+    input: NativeConfirmationInput,
+    signal: AbortSignal,
+  ): void;
   submitToolResult?(callId: string, result: VoiceToolExecutionResult): void;
+  /** A main-route recovery rebuilds context from the API. Do not flush
+   * application events queued on the abandoned connection into its replacement. */
+  setApplicationEventsPaused?(paused: boolean): void;
   appendApplicationEvent?(event: DurableApplicationEvent): void;
   /** Rejects (without sending anything) a `responseId` that is not the
    * currently active response -- including when omitted and no response is

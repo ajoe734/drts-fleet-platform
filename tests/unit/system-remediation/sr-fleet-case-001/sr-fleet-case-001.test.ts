@@ -876,15 +876,15 @@ describe("SR-FLEET-CASE-001: 車行案件回覆與 Ops timeline 閉環", () => {
 
     it("loadCaseDetail should return full case detail, timeline, and attachments", async () => {
       const openResult = await loadCaseDetail("cmp_0908");
-      expect(openResult.caseDetail.id).toBe("cmp_0908");
+      expect(openResult.caseDetail!.id).toBe("cmp_0908");
       expect(openResult.timeline.length).toBeGreaterThanOrEqual(1);
 
       const platformResult = await loadCaseDetail("cmp_0912");
-      expect(platformResult.caseDetail.id).toBe("cmp_0912");
-      expect(platformResult.caseDetail.responsibility).toBe("platform");
+      expect(platformResult.caseDetail!.id).toBe("cmp_0912");
+      expect(platformResult.caseDetail!.responsibility).toBe("platform");
 
       const closedResult = await loadCaseDetail("cmp_closed_001");
-      expect(closedResult.caseDetail.status).toBe("closed");
+      expect(closedResult.caseDetail!.status).toBe("closed");
     });
   });
 });

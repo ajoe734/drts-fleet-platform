@@ -67,6 +67,10 @@ export function fmtTaipei(iso: string | null | undefined): string {
  * Formats leave start and end into Asia/Taipei range string.
  */
 export function formatLeaveRangeZh(startTimeUtc: string, endTimeUtc: string): string {
+  return formatLeaveRange(startTimeUtc, endTimeUtc, "zh");
+}
+
+export function formatLeaveRange(startTimeUtc: string, endTimeUtc: string, locale: "zh" | "en"): string {
   try {
     const start = toTaipeiDate(startTimeUtc);
     const end = toTaipeiDate(endTimeUtc);
@@ -87,6 +91,11 @@ export function formatLeaveRangeZh(startTimeUtc: string, endTimeUtc: string): st
       start.getUTCMonth() === end.getUTCMonth() &&
       start.getUTCDate() === end.getUTCDate();
 
+    if (locale === "en") {
+      const weekday = new Intl.DateTimeFormat("en-US", {weekday: "short", timeZone: "UTC"});
+      const first = `${sMonth}/${sDate} (${weekday.format(start)}) ${sTime}`;
+      return isSameDay ? `${first}–${eTime}` : `${first} – ${eMonth}/${eDate} (${weekday.format(end)}) ${eTime}`;
+    }
     if (isSameDay) {
       return `${sMonth}/${sDate}（${sDay}）${sTime}–${eTime}`;
     }

@@ -201,7 +201,7 @@ describe("canonical channel statement minor precision", () => {
     serve(statement);
     expect((await loadReferralStatements()).rows[0]!.share).toBe("NT$ 15.15");
     expect((await loadReferralUsage()).tripRows[0]!.share).toBe("NT$ 15.15");
-    expect((await loadReferralDashboard(period)).summary.estimatedShare).toBe(
+    expect((await loadReferralDashboard(period)).summary!.estimatedShare).toBe(
       "NT$ 15",
     );
   });

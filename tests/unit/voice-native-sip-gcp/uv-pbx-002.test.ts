@@ -6,7 +6,18 @@ import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
+import { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
 import { VoiceCapabilityService } from "../../../apps/api/src/common/auth/voice-capability.service";
+import { CallcenterFrequentPlacesService } from "../../../apps/api/src/modules/callcenter-assist/frequent-places.service";
+import type { ResolveLocationToolInput } from "../../../apps/api/src/modules/geo/voice-location.service";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
+import { createVoiceBookingCreateToolPort } from "../../../apps/api/src/modules/voice-booking/voice-booking-create-tools";
+import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import {
+  buildTrustedExecutionContext,
+  VoiceApiClient,
+} from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import { VoiceLineScopeService } from "../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import type {
   VoiceBookingRepository,
@@ -271,6 +282,7 @@ function createFakeVoiceDb() {
   const crmCalls = new Map<string, Record<string, unknown>>();
   const sessions = new Map<string, FakeSessionRow>();
   const ledger = new Map<string, FakeLedgerRow>();
+  const scopedFlags = new Map<string, boolean>();
   const legs = new Map<
     string,
     {
@@ -301,13 +313,26 @@ function createFakeVoiceDb() {
     }
 
     // Existing admission cases explicitly use an authorized shared no-stop
-    // fixture. Stop/failure/cross-replica cases live in uv-pbx-004's suite.
+    // fixture. Supports independent global (`voice.admissionStopped`) and
+    // scoped brand/line (`voice.killSwitch.*`) FOR SHARE queries.
     if (
       text.startsWith("SELECT") &&
       text.includes("FROM admin.feature_flags")
     ) {
-      expect(values).toEqual(["voice.admissionStopped"]);
       expect(text).toContain("tenant_id IS NULL FOR SHARE");
+      if (text.includes("flag_key = ANY($1::text[])")) {
+        expect(values).toHaveLength(1);
+        expect(Array.isArray(values[0])).toBe(true);
+        const keys = values[0] as string[];
+        for (const key of keys) {
+          expect(key.startsWith("voice.killSwitch.")).toBe(true);
+        }
+        const rows = keys
+          .filter((key) => scopedFlags.has(key))
+          .map((key) => ({ flag_key: key, enabled: scopedFlags.get(key)! }));
+        return { rows, rowCount: rows.length };
+      }
+      expect(values).toEqual(["voice.admissionStopped"]);
       return { rows: [{ enabled: false }], rowCount: 1 };
     }
 
@@ -321,6 +346,13 @@ function createFakeVoiceDb() {
         rows: row ? [{ profile_id: row.profileId, version: row.version }] : [],
         rowCount: row ? 1 : 0,
       };
+    }
+
+    if (text.startsWith("SELECT c.record FROM crm.phase1_call_sessions")) {
+      const record = [...crmCalls.values()].find(
+        (row) => row.voiceSessionId === values[0],
+      );
+      return { rows: record ? [{ record }] : [], rowCount: record ? 1 : 0 };
     }
 
     if (text.startsWith("INSERT INTO crm.phase1_call_sessions")) {
@@ -463,7 +495,15 @@ function createFakeVoiceDb() {
     throw new Error(`createFakeVoiceDb: unhandled SQL: ${text}`);
   };
 
-  return { query, routeProfiles, crmCalls, sessions, ledger, legs };
+  return {
+    query,
+    routeProfiles,
+    crmCalls,
+    sessions,
+    ledger,
+    legs,
+    scopedFlags,
+  };
 }
 
 type FakeVoiceDb = ReturnType<typeof createFakeVoiceDb>;
@@ -522,6 +562,455 @@ const RESOURCE_SCOPE: VoiceResourceScopeRecord = {
 describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-authority issuance)", () => {
   beforeAll(() => {
     process.env.JWT_SECRET = "uv-pbx-002-unit-test-secret-at-least-32-chars!";
+  });
+
+  function stasisFixture(caller: string) {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const repo = repository as unknown as VoiceBookingRepository;
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repo),
+      repo,
+      capabilityIssuer,
+    );
+    const api = new VoiceBookingController(
+      {} as never,
+      {} as never,
+      undefined,
+      capabilityIssuer,
+      undefined,
+      undefined,
+      repo,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      service,
+    );
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://voice.invalid",
+        fetchImpl: async (url, init) => {
+          const headers = new Headers(init?.headers);
+          const result = await api.admitPbxCall(
+            systemIdentity("ari-controller-1"),
+            JSON.parse(String(init?.body)),
+            undefined,
+            headers.get("idempotency-key") ?? undefined,
+          );
+          expect(
+            [String(url), ...headers.values(), JSON.stringify(result)].some(
+              (value) => value.includes(caller),
+            ),
+          ).toBe(false);
+          return Response.json(result);
+        },
+      },
+      { getToken: async () => "fixture-workload" },
+    );
+    const ari = new FakeAriClient();
+    const controller = new StasisCallController(
+      ari,
+      { admitCall: (request) => client.admitPbxCall(request) },
+      CONTROLLER_OPTIONS,
+    );
+    const sessions = new VoiceSessionRepository({
+      isEnabled: () => true,
+      query: repository.db.query,
+    } as never);
+    return { repository, sessions, ari, controller };
+  }
+
+  it("carries the Stasis caller through PBX admission to prepare_booking", async () => {
+    const caller = "+12025550123";
+    const { repository, sessions, ari, controller } = stasisFixture(caller);
+    const start = inboundStasisStart("chan-book", LINE_BINDING.dnis, caller);
+    start.channel.caller = { number: "+12025550124" };
+    await controller.handleEvent(start);
+    expect(ari.calls).toContain("answer:chan-book");
+    const session = repository.db.sessions.get("carrier-trunk:chan-book")!;
+    // Only exercise the phone gate. Qualification, location and proposal
+    // persistence downstream are exercised against PostgreSQL in r03.
+    const qualify = vi.fn().mockResolvedValue({
+      bookingRequirements: { policyVersion: "v1" },
+      bookingQualification: {
+        validUntil: new Date(Date.now() + 60_000).toISOString(),
+        timingMode: "on_demand",
+        serviceProductCode: "taxi_realtime",
+      },
+    });
+    const port = createVoiceBookingCreateToolPort({
+      sessions,
+      locations: {
+        getResolvedLocation: vi.fn().mockResolvedValue({
+          rawText: "fixture",
+          selectedCandidateId: "candidate",
+        }),
+      },
+      draft: { qualify },
+      repository: {
+        findSessionById: vi.fn(),
+        createOrGetTaskIntent: vi
+          .fn()
+          .mockResolvedValue({ intentId: "intent" }),
+        createProposal: vi.fn().mockResolvedValue({ proposalRef: "proposal" }),
+      },
+    });
+    const prepare = (session: FakeSessionRow) =>
+      port.prepareBooking(
+        {
+          pickup_location_ref: "pickup",
+          dropoff_location_ref: "dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        {
+          trusted: buildTrustedExecutionContext({
+            voiceSessionId: session.voice_session_id,
+            resourceScopeId: session.resource_scope_id,
+            leaseEpoch: session.lease_epoch,
+            routeProfileVersion: session.route_profile_version,
+            providerCallId: session.provider_call_id,
+            sessionVersion: 1,
+          }),
+          conversationMode: "active",
+          grant: null,
+          activeTaskRef: null,
+        },
+      );
+    const result = await prepare(session);
+    expect(result.error_code).toBeUndefined();
+    expect(result.outcome).toBe("ok");
+    expect(
+      qualify.mock.calls[0]![1].requirements.passengerContact.phone === caller,
+    ).toBe(true);
+    expect(JSON.stringify(result).includes(caller)).toBe(false);
+
+    const hidden = inboundStasisStart(
+      "chan-hidden",
+      LINE_BINDING.dnis,
+      "anonymous",
+    );
+    hidden.channel.caller = { number: caller };
+    await controller.handleEvent(hidden);
+    expect(ari.calls).toContain("answer:chan-hidden");
+    const withoutPhone = await prepare(
+      repository.db.sessions.get("carrier-trunk:chan-hidden")!,
+    );
+    expect(withoutPhone.error_code).toBe("IDENTITY_REQUIRED");
+    expect(qualify).toHaveBeenCalledOnce();
+  });
+
+  const address = (suffix: string) => `測試路${suffix}號`;
+
+  async function admitLocationCall({
+    hidden,
+    history,
+    unrelatedGrant = false,
+  }: {
+    hidden: boolean;
+    history: string;
+    unrelatedGrant?: boolean;
+  }) {
+    const caller = "0900000001";
+    const { repository, sessions, ari, controller } = stasisFixture(caller);
+    await controller.handleEvent(
+      inboundStasisStart(
+        "chan-geo",
+        LINE_BINDING.dnis,
+        hidden ? "anonymous" : caller,
+      ),
+    );
+    expect(ari.calls).toContain("answer:chan-geo");
+    const row = repository.db.sessions.get("carrier-trunk:chan-geo")!;
+    const session = {
+      lineBindingId: row.line_binding_id,
+      callId: row.call_id,
+      voiceSessionId: row.voice_session_id,
+      resourceScopeId: row.resource_scope_id,
+      routeProfileVersion: row.route_profile_version,
+      leaseEpoch: row.lease_epoch,
+      providerCallId: row.provider_call_id,
+      sessionVersion: 1,
+      controlOwner: "ai" as const,
+      dialogState: "active",
+    };
+    const { voiceSessionId } = session;
+    expect(
+      (await sessions.findAssertedCallerPhone(voiceSessionId)) ===
+        (hidden ? null : caller),
+    ).toBe(true);
+
+    // Keep real authorization, aggregation and candidate selection. Only
+    // substitute storage and the five same-district provider results.
+    type LocationWrite = Parameters<
+      VoiceBookingRepository["upsertLocationTask"]
+    >[0];
+    const tasks = new Map<
+      string,
+      LocationWrite & { resolutionVersion: number }
+    >();
+    const repo = {
+      findSessionById: async (id: string) =>
+        id === voiceSessionId ? session : null,
+      findResourceScopeById: async () => RESOURCE_SCOPE,
+      listCallResourceLinks: async () => [],
+      listActiveIdentityGrants: async () =>
+        unrelatedGrant
+          ? [
+              {
+                voiceSessionId,
+                purpose: "booking_access",
+                accountVerified: true,
+                allowedResourceRefs: ["another-booking"],
+                revokedAt: null,
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              },
+            ]
+          : [],
+      findLocationTaskByRef: async (ref: string) => tasks.get(ref) ?? null,
+      upsertLocationTask: async (input: LocationWrite) => {
+        const saved = {
+          ...input,
+          resolutionVersion: (input.expectedVersion ?? 0) + 1,
+        };
+        tasks.set(input.locationTaskRef, saved);
+        return saved;
+      },
+      invalidateProposalsForTask: async () => 0,
+    } as unknown as VoiceBookingRepository;
+    const findRecentPickupsByPhone = vi.fn(async (variants: string[]) =>
+      variants.includes(caller)
+        ? [
+            {
+              pickup: { address: address(history), lat: 25, lng: 121 },
+              createdAt: new Date().toISOString(),
+            },
+          ]
+        : [],
+    );
+    const geo = {
+      health: () => ({
+        status: "healthy",
+        mode: "external",
+        failClosed: false,
+      }),
+      search: vi.fn(async () => ({
+        degraded: false,
+        candidates: [..."甲乙丙丁戊"].map((suffix) => ({
+          candidateId: suffix,
+          displayName: address(suffix),
+          address: address(suffix),
+          district: "測試區",
+        })),
+      })),
+    };
+    const api = new VoiceBookingController(
+      {} as never,
+      {} as never,
+      undefined,
+      capabilityIssuer,
+      new VoiceCapabilityGuard(capabilityIssuer, repo),
+      {} as never,
+      repo,
+      new VoiceBookingAuthorizationService(repo),
+      {} as never,
+      undefined,
+      geo as never,
+      undefined,
+      {} as never,
+      sessions,
+      {} as never,
+      {} as never,
+      new CallcenterFrequentPlacesService({
+        findRecentPickupsByPhone,
+      } as never),
+    );
+    const capability = capabilityIssuer.issue(
+      systemIdentity("ari-controller-1"),
+      {
+        voiceSessionId,
+        resourceScopeId: session.resourceScopeId,
+        routeProfileVersion: session.routeProfileVersion,
+        leaseEpoch: session.leaseEpoch,
+        scopes: ["session_execute", "address_resolve"],
+      },
+    );
+    async function resolve(args: ResolveLocationToolInput) {
+      const { data: result } = await api.executeToolCall(
+        voiceSessionId,
+        { authorization: "Bearer " + capability.token },
+        {
+          toolCall: { name: "resolve_location", args },
+          trustedContext: buildTrustedExecutionContext({
+            ...session,
+            executionRef: randomUUID(),
+          }),
+        },
+      );
+      expect(result.outcome, result.error_code).toBe("needs_input");
+      expect(JSON.stringify(result).includes(caller)).toBe(false);
+      return result.data;
+    }
+    return { resolve, geo, findRecentPickupsByPhone };
+  }
+
+  describe.each(["pickup", "dropoff"] as const)(
+    "%s location hints after admission",
+    (field) => {
+      it.each([
+        { scenario: "anonymous", hidden: true, history: "丁" },
+        { scenario: "unmatched history", hidden: false, history: "己" },
+        { scenario: "fourth candidate", hidden: false, history: "丁" },
+        { scenario: "fifth candidate", hidden: false, history: "戊" },
+        {
+          scenario: "a grant for another booking",
+          hidden: false,
+          history: "丁",
+          unrelatedGrant: true,
+        },
+      ])(
+        "uses only current search and refine clues with $scenario",
+        async (scenario) => {
+          const { resolve, geo, findRecentPickupsByPhone } =
+            await admitLocationCall(scenario);
+          const description = "測試路";
+          const search = await resolve({ mode: "search", field, description });
+          const refine = await resolve({
+            mode: "refine",
+            field,
+            description,
+            location_task_ref: String(search.location_task_ref),
+            expected_resolution_version: Number(search.resolution_version),
+            clue_updates: [{ op: "set", field: "locality", value: "測試區" }],
+          });
+          for (const [mode, result] of Object.entries({ search, refine })) {
+            expect
+              .soft(result.candidates, mode)
+              .toMatchObject(
+                [..."甲乙丙"].map((suffix) => ({ label: address(suffix) })),
+              );
+            expect
+              .soft(result.discriminating_questions, mode)
+              .toEqual([
+                expect.stringContaining("測試路甲號／測試路乙號／測試路丙號"),
+              ]);
+            expect
+              .soft(/測試路[丁戊]號/.test(JSON.stringify(result)), mode)
+              .toBe(false);
+          }
+          // A caller can still identify a lower-ranked result on this call.
+          const explicit = await resolve({
+            mode: "refine",
+            field,
+            description,
+            location_task_ref: String(refine.location_task_ref),
+            expected_resolution_version: Number(refine.resolution_version),
+            clue_updates: [
+              {
+                op: "set",
+                field: "entrance_description",
+                value: address("戊"),
+              },
+            ],
+          });
+          expect(explicit.candidates).toMatchObject([
+            { label: address("戊") },
+            { label: address("甲") },
+            { label: address("乙") },
+          ]);
+          expect(geo.search).toHaveBeenCalledTimes(3);
+          expect(findRecentPickupsByPhone.mock.calls.length).toBe(0);
+        },
+      );
+    },
+  );
+
+  it("keeps the first caller assertion, including unknown, across replicas and changed retries", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const repo = repository as unknown as VoiceBookingRepository;
+    const scope = new VoiceLineScopeService(repo);
+    const resolve = vi.spyOn(scope, "resolveLineScope");
+    const replica = () =>
+      new VoicePbxAdmissionService(scope, repo, capabilityIssuer);
+    const sessions = new VoiceSessionRepository({
+      isEnabled: () => true,
+      query: repository.db.query,
+    } as never);
+    const line = {
+      providerAccountId: LINE_BINDING.providerAccountId,
+      dnis: LINE_BINDING.dnis,
+    };
+    const first = "0900000001";
+    const second = "+12025550123";
+    const invalid = [
+      undefined,
+      null,
+      12345678,
+      [first],
+      { number: first },
+      "",
+      "   ",
+      "anonymous",
+      "withheld",
+      "private",
+      "unknown",
+      "0000000000",
+      "+0123456789",
+      "1".repeat(7),
+      "1".repeat(16),
+      "12-345678",
+      "12345678\n",
+      "tel:" + first,
+    ];
+    for (const phone of [...invalid, first, second]) {
+      const call = { ...line, providerCallId: randomUUID() };
+      // A missing property is the original worker wire shape. Other JSON
+      // types exercise the API independently of the worker's validation.
+      const input =
+        phone === undefined ? call : { ...call, assertedCallerPhone: phone };
+      const admitted = await replica().admitCall(
+        systemIdentity("ari-controller-1"),
+        input as Parameters<VoicePbxAdmissionService["admitCall"]>[1],
+      );
+      const expected = phone === first || phone === second ? phone : null;
+      const retry = await replica().admitCall(
+        systemIdentity("ari-controller-2"),
+        {
+          ...call,
+          assertedCallerPhone: phone === second ? first : second,
+        },
+      );
+      expect(retry.sessionId).toBe(admitted.sessionId);
+      expect(retry.brandId).toBe(LINE_BINDING.brandId);
+      expect(retry.lineBindingId).toBe(LINE_BINDING.lineBindingId);
+      expect(
+        (await sessions.findAssertedCallerPhone(retry.sessionId)) === expected,
+      ).toBe(true);
+    }
+    expect(resolve).toHaveBeenCalledTimes((invalid.length + 2) * 2);
+    expect(
+      resolve.mock.calls.every(
+        ([arg]) =>
+          Object.keys(arg).length === 2 &&
+          arg.dnis === line.dnis &&
+          arg.providerAccountId === line.providerAccountId,
+      ),
+    ).toBe(true);
+    expect(repository.db.sessions.size).toBe(invalid.length + 2);
+    expect(repository.db.crmCalls.size).toBe(repository.db.sessions.size);
+    expect(repository.db.ledger.size).toBe(repository.db.sessions.size);
   });
 
   it("admits a normal inbound call entry point: resolves line scope and mints an 'admit' token that verifies back to the same session", async () => {
@@ -604,6 +1093,42 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(capabilityClaims.scopes).toContain("session_execute");
   });
 
+  it("enforces independent scoped brand/line kill-switch deny, revocation, and re-allow with FOR SHARE reads", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    repository.db.scopedFlags.set("voice.killSwitch.brand.brand-1", true);
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-scoped-denied",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_STOPPED" });
+    expect(repository.db.sessions.size).toBe(0);
+
+    repository.db.scopedFlags.set("voice.killSwitch.brand.brand-1", false);
+    const admitted = await service.admitCall(
+      systemIdentity("ari-controller-1"),
+      {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-scoped-restored",
+      },
+    );
+    expect(admitted.sessionId).toBeTruthy();
+    expect(admitted.brandId).toBe("brand-1");
+  });
+
   it("fails closed on an unbound DID (fake/unknown DID) -- never mints a token", async () => {
     const repository = fakeRepository({ bindings: [] });
     const service = new VoicePbxAdmissionService(
@@ -619,6 +1144,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         providerAccountId: "carrier-trunk",
         dnis: "0000000000",
         providerCallId: "chan-1",
+        assertedCallerPhone: "+12025550123",
       }),
     ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
   });
@@ -641,6 +1167,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         providerAccountId: "carrier-trunk",
         dnis: "0288001000",
         providerCallId: "chan-1",
+        assertedCallerPhone: "+12025550123",
       }),
     ).rejects.toMatchObject({ code: "VOICE_SCOPE_DENIED" });
   });
@@ -663,6 +1190,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         providerAccountId: "carrier-trunk",
         dnis: "0288001000",
         providerCallId: "chan-1",
+        assertedCallerPhone: "+12025550123",
       }),
     ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
   });
@@ -1485,7 +2013,10 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       inboundStasisStart("chan-1", "0288001000", "0912345678"),
     );
 
-    expect(admission.admitCall).toHaveBeenCalledWith({
+    const { assertedCallerPhone, ...route } =
+      admission.admitCall.mock.calls[0]![0];
+    expect(assertedCallerPhone === "0912345678").toBe(true);
+    expect(route).toEqual({
       providerAccountId: "carrier-trunk",
       dnis: "0288001000",
       providerCallId: "chan-1",
@@ -1500,6 +2031,61 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       channelId: "chan-1",
       sessionId: "session-1",
     });
+  });
+
+  it("answers hidden or malformed calls without inferring ANI from another channel field", async () => {
+    for (const ani of [
+      undefined,
+      "anonymous",
+      "",
+      "  ",
+      "hidden",
+      "1".repeat(100_000),
+      "1234#5678",
+    ]) {
+      const ari = new FakeAriClient();
+      const admission = fakeAdmissionPort(() => ({
+        sessionId: "session-1",
+        callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }));
+      const controller = new StasisCallController(
+        ari,
+        admission,
+        CONTROLLER_OPTIONS,
+      );
+      const event = inboundStasisStart("chan-1", LINE_BINDING.dnis, ani ?? "");
+      if (ani === undefined) event.args.pop();
+      event.channel.caller = { number: "+12025550123" };
+      event.channel.channelvars = { CALLERID: "+12025550124" };
+      await controller.handleEvent(event);
+      expect(ari.calls).toContain("answer:chan-1");
+      expect(
+        Object.hasOwn(
+          admission.admitCall.mock.calls[0]![0],
+          "assertedCallerPhone",
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("does not publish echoed caller information in admission errors", async () => {
+    const ari = new FakeAriClient();
+    const caller = "+12025550123";
+    const controller = new StasisCallController(
+      ari,
+      fakeAdmissionPort(() => {
+        throw new Error("upstream echoed " + caller);
+      }),
+      CONTROLLER_OPTIONS,
+    );
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", LINE_BINDING.dnis, caller),
+    );
+    expect(rejected).toHaveBeenCalledOnce();
+    expect(JSON.stringify(rejected.mock.calls).includes(caller)).toBe(false);
   });
 
   it("completes paired-channel correlation: the ExternalMedia leg's own StasisStart is bridged only after matching the sessionId correlator and channel id this controller itself created", async () => {
@@ -2891,11 +3477,20 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const sockets: FakePbxWebSocket[] = [];
     const handled = vi.fn();
     const errors = vi.fn();
-    const client = new AriEventStreamClient(config, fakePbxWebSocketFactory(sockets), handled, errors);
-    const valid = { data: JSON.stringify({
-      type: "StasisStart", application: config.appName, args: ["fixture-did"],
-      channel: { id: "fixture-channel", name: "PJSIP/carrier-trunk-fixture" },
-    }) };
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      handled,
+      errors,
+    );
+    const valid = {
+      data: JSON.stringify({
+        type: "StasisStart",
+        application: config.appName,
+        args: ["fixture-did"],
+        channel: { id: "fixture-channel", name: "PJSIP/carrier-trunk-fixture" },
+      }),
+    };
     try {
       client.connect();
       const stale = sockets[0]!;
@@ -2906,7 +3501,9 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
       expect(handled).toHaveBeenCalledOnce();
       stale.fire("error", { data: "fixture-sensitive" });
       expect(stale.closed).toBe(true);
-      expect(errors).toHaveBeenCalledExactlyOnceWith(new Error("ARI event stream connection error"));
+      expect(errors).toHaveBeenCalledExactlyOnceWith(
+        new Error("ARI event stream connection error"),
+      );
       stale.fire("open", {});
       stale.fire("message", valid);
       expect(client.connected).toBe(false);
@@ -3012,7 +3609,10 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
           type: "StasisStart",
           application: config.appName,
           args: ["fixture-did"],
-          channel: { id: "chan-reconnected", name: "PJSIP/carrier-trunk-reconnected" },
+          channel: {
+            id: "chan-reconnected",
+            name: "PJSIP/carrier-trunk-reconnected",
+          },
         }),
       });
       expect(received).toHaveLength(1);

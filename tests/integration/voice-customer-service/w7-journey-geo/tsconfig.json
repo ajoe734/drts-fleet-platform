@@ -1,0 +1,7 @@
+{
+  "extends": "../../../../tsconfig.json",
+  "include": [
+    "../w7-r03-journey-geo.integration.test.ts",
+    "./postgres-harness.ts"
+  ]
+}

@@ -16,7 +16,10 @@ import type {
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
-import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
+import type {
+  PbxRecordingNoticeAsset,
+  PbxTrustedCallAdmission,
+} from "../pbx/stasis-call-controller";
 import type { RecordingManifestRef } from "../recording/immutable-manifest";
 import type {
   ConfirmationBinding,
@@ -71,6 +74,7 @@ export function scopeForVoiceTool(
       return "knowledge_search";
     case "list_bookings":
     case "get_booking":
+    case "get_operation_status":
       return "order_read_bound";
     case "request_handoff":
     case "get_handoff_status":
@@ -94,6 +98,7 @@ export function buildTrustedExecutionContext(input: {
   inputEpoch?: number;
   lastProcessedInputSequence?: number;
   sourceUtteranceRefs?: string[];
+  confirmationUtterance?: TrustedExecutionContext["confirmationUtterance"];
   providerConnectionGeneration?: number;
 }): TrustedExecutionContext {
   return {
@@ -109,6 +114,9 @@ export function buildTrustedExecutionContext(input: {
     providerCallId: input.providerCallId,
     executionRef: input.executionRef ?? `exec_${input.providerCallId}`,
     sourceUtteranceRefs: input.sourceUtteranceRefs ?? [],
+    ...(input.confirmationUtterance
+      ? { confirmationUtterance: { ...input.confirmationUtterance } }
+      : {}),
     inputEpoch: input.inputEpoch ?? 0,
     lastProcessedInputSequence: input.lastProcessedInputSequence ?? 0,
   };
@@ -181,6 +189,9 @@ export interface GetSessionResult {
   session: {
     voiceSessionId: string;
     resourceScopeId: string;
+    callId?: string;
+    providerCallId?: string;
+    conversationMode?: string;
     providerAccountId?: string;
     routeProfileVersion: number;
     leaseEpoch: number;
@@ -213,12 +224,7 @@ export interface ResolveInputResult {
    * that happens to carry the right `voiceSessionId`/`inputEpoch`/
    * `sessionVersion+1` but a foreign scope/route/lease could still be
    * silently accepted. */
-  session: {
-    voiceSessionId: string;
-    sessionVersion: number;
-    resourceScopeId: string;
-    routeProfileVersion: number;
-    leaseEpoch: number;
+  session: GetSessionResult["session"] & {
     inputEpoch: number;
     pendingInput: boolean;
   };
@@ -327,12 +333,7 @@ export type ResolveDialogueSnapshotOutcomeResult =
     };
 
 export interface DialogueSnapshotRestorationResult {
-  session: {
-    voiceSessionId: string;
-    sessionVersion: number;
-    resourceScopeId: string;
-    routeProfileVersion: number;
-    leaseEpoch: number;
+  session: GetSessionResult["session"] & {
     inputEpoch: number;
     pendingInput: boolean;
     /** SD §5.4's ordered control-event watermark (`VoiceSessionRecord.
@@ -723,16 +724,12 @@ export class VoiceApiClient {
    * previously-missing provider webhook). `admission` carries only the
    * facts the ARI controller itself derived from Asterisk's own verified
    * channel identity (the matched PJSIP endpoint, the Stasis `EXTEN`
-   * argument, and the channel's own id as `providerCallId`) -- this
+   * argument, channel id, and optional unverified caller number) -- this
    * client adds no authority of its own beyond the workload identity
    * token every other call here already uses.
    */
   async admitPbxCall(
-    admission: {
-      providerAccountId: string;
-      dnis: string;
-      providerCallId: string;
-    },
+    admission: PbxTrustedCallAdmission,
     signal?: AbortSignal,
   ): Promise<{
     sessionId: string;
@@ -761,13 +758,24 @@ export class VoiceApiClient {
     const idempotencyKey = createHash("sha256")
       .update(`${admission.providerAccountId}\u0000${admission.providerCallId}`)
       .digest("hex");
-    return this.requestWithWorkloadIdentity(
-      "POST",
-      "/callcenter/voice/pbx/admissions",
-      admission,
-      signal,
-      idempotencyKey,
-    );
+    try {
+      return await this.requestWithWorkloadIdentity(
+        "POST",
+        "/callcenter/voice/pbx/admissions",
+        admission,
+        signal,
+        idempotencyKey,
+      );
+    } catch (error) {
+      if (!admission.assertedCallerPhone) throw error;
+      // A proxy or transport error can echo the POST body. Keep only a
+      // machine code and never forward free text from a numbered admission.
+      const code =
+        error instanceof VoiceApiError && /^VOICE_[A-Z_]+$/.test(error.code)
+          ? error.code
+          : "VOICE_PBX_ADMISSION_FAILED";
+      throw new VoiceApiError(code, "PBX admission failed");
+    }
   }
 
   /**
@@ -1417,6 +1425,7 @@ export class VoiceApiClient {
   ): Promise<T> {
     if (!signal) return operation;
     if (signal.aborted) {
+      void operation.catch(() => undefined);
       return Promise.reject(
         new Error(
           "voice_api_client_aborted: operation was already aborted before it could run.",
@@ -1485,6 +1494,7 @@ export class VoiceApiClient {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
     try {
+      signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
         fetchImpl(new URL(path, this.config.baseUrl), {

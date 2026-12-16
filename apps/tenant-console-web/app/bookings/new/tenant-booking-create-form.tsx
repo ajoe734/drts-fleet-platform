@@ -152,6 +152,7 @@ function getValidationMessages(t: Translator): TenantBookingValidationMessages {
       "newBooking.validation.reservationWindowInvalid",
     ),
     reservationWindowOrder: t("newBooking.validation.reservationWindowOrder"),
+    directionRequired: t("newBooking.validation.directionRequired"),
     flightNoRequired: t("newBooking.validation.flightNoRequired"),
     bookedByPairRequired: t("newBooking.validation.bookedByPairRequired"),
     onsiteContactPairRequired: t(
@@ -1810,7 +1811,10 @@ export function TenantBookingCreateForm({
                     />
                   </FieldShell>
 
-                  <FieldShell label={t("newBooking.programField.direction")}>
+                  <FieldShell
+                    error={visibleFieldErrors.direction}
+                    label={t("newBooking.programField.direction")}
+                  >
                     <select
                       onChange={(event) =>
                         setDirection(
@@ -1819,6 +1823,11 @@ export function TenantBookingCreateForm({
                       }
                       style={inputBaseStyle}
                       value={direction}
+                      required={
+                        businessDispatchSubtype ===
+                        "credit_card_airport_transfer"
+                      }
+                      aria-invalid={Boolean(visibleFieldErrors.direction)}
                     >
                       <option value="">{t("newBooking.option.notSet")}</option>
                       <option value="pickup">

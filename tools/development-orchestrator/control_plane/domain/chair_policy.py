@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime
 from typing import Any, Iterable, Mapping
 
-from .unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY
+from .unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY, acceptance_review_request_blocks_resume
 
 
 # Explicit Chair-only resume basis: the original review candidate's own CI has
@@ -35,6 +36,15 @@ CHAIR_REVIEW_OUTPUT_KEYS = frozenset(
 )
 
 
+def open_task_blockers(blockers: Iterable[Any] | None, task_id: str) -> list[dict[str, Any]]:
+    return [
+        row for row in blockers or []
+        if isinstance(row, dict)
+        and row.get("task_id") == task_id
+        and str(row.get("status") or "").lower() == "open"
+    ]
+
+
 def open_blocker_fingerprint(blockers: Iterable[Any] | None, task_id: str) -> tuple[str, int]:
     """Digest the exact open blocker records of one task, order-independently.
 
@@ -43,28 +53,108 @@ def open_blocker_fingerprint(blockers: Iterable[Any] | None, task_id: str) -> tu
     """
     rows = sorted(
         json.dumps(blocker, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        for blocker in blockers or []
-        if isinstance(blocker, dict)
-        and blocker.get("task_id") == task_id
-        and str(blocker.get("status") or "").lower() == "open"
+        for blocker in open_task_blockers(blockers, task_id)
     )
     digest = hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
     return digest, len(rows)
 
 
-def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | None:
-    """Return the retained review identity, or None if no original handoff stands."""
+def _retained_handoff(task: Mapping[str, Any]) -> dict[str, str] | None:
+    """Bind identity independently of the route this particular handoff can resume."""
     identity = {key: task.get(key) for key in CANDIDATE_CI_RECOVERY_IDENTITY_KEYS}
     if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
         return None
     if not _FULL_SHA.fullmatch(identity["candidate_sha"]) or identity["owner"] == identity["reviewer"]:
         return None
-    if task.get("reviewed_sha") or task.get("merge_sha"):
+    if task.get("merge_sha"):
         return None
     handoff = {key: identity[key] for key in identity if key != "pr_url"}
     if task.get("candidate_review_handoff") != handoff:
         return None
     return identity
+
+
+def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | None:
+    """The blocked Chair route is still limited to unapproved candidates."""
+    return None if task.get("reviewed_sha") else _retained_handoff(task)
+
+
+def github_actions_run_id(url: Any, *, pr_url: str | None = None) -> int | None:
+    """Parse an Actions run or job link, optionally bound to the candidate repository."""
+    match = re.fullmatch(
+        r"(https://github\.com/[^/\s]+/[^/\s]+)/actions/runs/(\d+)(?:/job/\d+)?(?:\?[^#]*)?",
+        url if isinstance(url, str) else "",
+    )
+    if not match or (pr_url is not None and not pr_url.startswith(match[1] + "/pull/")):
+        return None
+    return int(match[2])
+
+
+def _acceptance_review_blocks_retry(task: Mapping[str, Any], identity: dict[str, str]) -> bool:
+    request = task.get("acceptance_review_request")
+    if request is None:
+        return False
+    if acceptance_review_request_blocks_resume(request, identity):
+        return True
+    # This handoff is unmerged. Its missing merge SHA cannot by itself
+    # distinguish a historical resolution from a conflict in this generation.
+    fields = ("candidate_generation", "candidate_sha", "merge_sha", "reviewer", "request_id",
+              "requested_at", "requested_by", "reason", "evidence_ref", "resolved_at", "resolution")
+    if any(not isinstance(request.get(key), str) or not request[key].strip() for key in fields):
+        return True
+    if (request.get("task_id") != task["id"] or request["candidate_generation"] == identity["candidate_generation"]
+            or not _FULL_SHA.fullmatch(request["candidate_sha"]) or not _FULL_SHA.fullmatch(request["merge_sha"])
+            or request.get("reviewed_sha") != request["candidate_sha"]
+            or request.get("resolved_by") != request["reviewer"]):
+        return True
+    if request["requested_by"] not in {identity["owner"], request["reviewer"], "Supervisor"}:
+        previous_owners = task.get("previous_owners")
+        if not isinstance(previous_owners, list) or request["requested_by"] not in previous_owners:
+            return True
+    try:
+        requested = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
+        resolved = datetime.fromisoformat(request["resolved_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    return requested.tzinfo is None or resolved.tzinfo is None or resolved < requested
+
+
+def retained_ci_retry(state: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    """Only a failed, unmodified owner handoff awaiting CI, never an independent hold."""
+    if task.get("status") != "in_progress" or task.get("ci_status") != "failure":
+        return False
+    identity = _retained_handoff(task)
+    if not identity or task.get("ci_sha") != identity["candidate_sha"] or not _PR_URL.fullmatch(identity["pr_url"]):
+        return False
+    if task.get("reviewed_sha") and task["reviewed_sha"] != identity["candidate_sha"]:
+        return False
+    if task.get("mutates_canonical") is False or _acceptance_review_blocks_retry(task, identity):
+        return False
+    if any(task.get(k) for k in (
+        "external_gate", "waiting_for", "non_dispatchable", "dispatch_hold_reason",
+        "pending_review_decision", "review_decision_intent",
+    )) or open_task_blockers(state.get("blockers"), task["id"]):
+        return False
+    index = {row["id"]: row for row in state["tasks"]}
+    return all(index.get(dep, {}).get("status") == "done" for dep in task.get("depends_on") or ())
+
+
+def candidate_ci_blockers_recoverable(
+    blockers: Iterable[Any] | None, task: Mapping[str, Any], identity: Mapping[str, str],
+) -> bool:
+    """Keep the explicit single legacy-blocker route and require positive proof for a set.
+
+    Current writers label general blockers explicitly. Every open typed row
+    must be a CI blocker bound to the retained candidate on the exact PR.
+    """
+    rows = open_task_blockers(blockers, str(task.get("id") or ""))
+    if len(rows) == 1 and "kind" not in rows[0] and "candidate_ci_identity" not in rows[0]:
+        return True
+    return bool(rows) and all(
+        row.get("kind") == "candidate_ci"
+        and row.get("candidate_ci_identity") == identity
+        for row in rows
+    )
 
 
 MERGED_ACCEPTANCE_RESUME_ACTION_KEYS = frozenset(
