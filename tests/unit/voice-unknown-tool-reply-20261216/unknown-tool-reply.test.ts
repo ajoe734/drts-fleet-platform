@@ -200,7 +200,7 @@ describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: Gemini Live unknown and malformed t
           ],
         },
       };
-      project("received", JSON.stringify(frame));
+      project("message", JSON.stringify(frame));
       wire.message(frame);
       for (const raw of wire.sent.slice(before)) {
         project("sent", raw);
