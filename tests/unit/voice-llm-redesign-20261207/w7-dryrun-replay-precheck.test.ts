@@ -12,7 +12,6 @@ import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidenc
  * require real provider audio, real SIP/PBX telephony, real human evaluators,
  * and real hosted infrastructure.
  */
-import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import type {
@@ -29,11 +28,7 @@ import {
   VoiceBookingRepository,
   type VoiceSessionRecord,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import {
-  InMemoryVoiceConfirmationSlotStore,
-  VoiceConfirmationService,
-  createVoiceConfirmationPort,
-} from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
@@ -364,6 +359,23 @@ function makeStatefulDomainStack(options?: {
         }
         return { rows: [], rowCount: 1 };
       }
+      if (
+        sql.includes("SELECT confirmation_id") &&
+        sql.includes("FROM voice.confirmation") &&
+        sql.includes("proposal_id = $2")
+      ) {
+        const hit = confirmations
+          .filter(
+            (c) =>
+              c.voiceSessionId === params[0] &&
+              c.proposalId === params[1],
+          )
+          .at(-1);
+        return {
+          rows: hit ? [{ confirmation_id: hit.confirmationId }] : [],
+          rowCount: hit ? 1 : 0,
+        };
+      }
       if (sql.includes("UPDATE voice.session")) {
         sessionRow = {
           ...sessionRow,
@@ -461,7 +473,26 @@ function makeStatefulDomainStack(options?: {
       );
       return hit ?? null;
     }),
-    findOperationReceiptByExecutionRef: vi.fn(async () => null),
+    findOperationReceiptByExecutionRef: vi.fn(
+      async (sid: string, opRef: string) => {
+        const intent = intents.get(`${sid}:${opRef}`);
+        if (!intent || intent.status !== "committed") return null;
+        return {
+          operationRef: String(intent.operationRef),
+          taskRef: String(intent.taskRef),
+          actionKey: String(intent.operationRef),
+          effect: intent.effect,
+          state: "succeeded",
+          receiptVersion: 1,
+          resourceType: "order",
+          resourceRef:
+            (intent.targetResourceRef as string | null) ??
+            (intent.boundOrderId as string | null) ??
+            null,
+          updatedAt: new Date().toISOString(),
+        };
+      },
+    ),
     findReceiptByActionKey: vi.fn(async () => null),
     bindIntentResource: vi.fn(async (input: Record<string, unknown>) => {
       for (const i of intents.values()) {
@@ -678,6 +709,7 @@ function makeStatefulDomainStack(options?: {
     ports,
     confirmationService,
     handoffService,
+    ownedMobility,
     queueSvc,
     repository,
     orders,
@@ -1354,119 +1386,74 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     expect((await h.queue.getHandoffItem(hoRef))?.status).toBe("cancelled");
     expect(h.session.conversation_mode).toBe("active");
 
-    // VA-R09 mid-commit hangup receipt preservation via createVoiceConfirmationPort:
-    const slotStore = new InMemoryVoiceConfirmationSlotStore();
-    slotStore.seedSession(SID, 1);
-    const payload = { action: "create_booking" };
-    const payloadHash = createHash("sha256")
-      .update(JSON.stringify(payload))
-      .digest("hex");
-    slotStore.seedProposal(
-      SID,
+    // VA-R09 mid-commit hangup receipt preservation via VoiceDomainToolPorts + VoiceConfirmationService:
+    const r09 = makeStatefulDomainStack();
+    const prepR09 = await r09.ports.executeToolCall(
       {
-        proposalRef: "prop_r09_1",
-        taskRef: "task_r09_1",
-        operationRef: "op_r09_1",
-        proposalVersion: 1,
-        effect: "create_booking",
-        resourceRefs: [],
-        payloadHash,
-        resourceVersions: {},
-        policyVersion: "policy-v1",
-        locationEvidenceRefs: [],
-        authoritativeReadback: "確認建立預約嗎？",
-        readbackVersion: "v1",
-        confirmationPurpose: "create_booking",
-        expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        name: "prepare_booking",
+        args: {
+          task_ref: "task_r09_1",
+          pickup_location_ref: "loc_pickup_taipei_station",
+          dropoff_location_ref: "loc_dropoff_city_hall",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+          luggage_count: 0,
+        },
       },
-      new Date(Date.now() + 180_000).toISOString(),
+      r09.ctx("exec_r09_prep"),
     );
-    slotStore.seedUtteranceEvidence({
-      evidenceRef: "utt_r09_confirm",
-      voiceSessionId: SID,
-      callerLegId: "leg_r09_1",
-      inputItemId: "item_r09_1",
-      inputSequence: 12,
-      echoFiltered: true,
-      startedAfterPlaybackSeq: 12,
-      capturedAt: new Date().toISOString(),
-    });
+    expect(prepR09.outcome).toBe("ok");
+    const propR09 = String(prepR09.data.proposal_ref);
 
-    const confPort = createVoiceConfirmationPort({
-      store: slotStore,
-      now: () => Date.now(),
-    });
-    const vCtx = {
-      trusted: {
-        ...makeTrustedCtx("op_r09_1"),
-        sourceUtteranceRefs: ["utt_r09_confirm"],
-        confirmationEvidenceRef: "utt_r09_confirm",
-      },
-      conversationMode: "active" as const,
-      grant: null,
-      activeTaskRef: "task_r09_1",
-    };
-    const slotRes = await confPort.presentConfirmation(
-      { proposal_ref: "prop_r09_1" },
-      vCtx,
+    const presR09 = await r09.ports.executeToolCall(
+      { name: "present_confirmation", args: { proposal_ref: propR09 } },
+      r09.ctx("exec_r09_pres"),
     );
-    expect(slotRes.outcome).toBe("ok");
-    await confPort.markPlaybackCompleted({
-      voiceSessionId: SID,
-      proposalRef: "prop_r09_1",
-      readbackPlaybackId: String(slotRes.data.readback_playback_id),
-      playbackGeneration: 1,
-      armedAfterPlaybackSeq: 10,
-    });
-    const commitRes = await confPort.respondToConfirmation(
-      { proposal_ref: "prop_r09_1", decision: "confirm" },
-      vCtx,
+    expect(presR09.outcome).toBe("ok");
+    const confR09 = String(presR09.data.confirmation_id);
+    const evidenceR09 = await captureR03CallerEvidence(SID, confR09, (meta) =>
+      r09.confirmationService.markProposalReadbackCompleted({
+        voiceSessionId: SID,
+        confirmationId: confR09,
+        ...meta,
+      }),
+    );
+
+    const commitRes = await r09.ports.executeToolCall(
       {
-        effect: "create_booking",
-        executeConfirmedEffect: async () => ({
-          operationRef: "op_r09_1",
-          taskRef: "task_r09_1",
-          actionKey: "op_r09_1",
-          effect: "create_booking",
-          state: "succeeded",
-          resourceType: "order",
-          resourceRef: "ord_r09_committed",
-          receiptVersion: 1,
-          updatedAt: new Date().toISOString(),
-        }),
+        name: "respond_to_confirmation",
+        args: { proposal_ref: propR09, decision: "confirm" },
       },
+      r09.ctx("exec_r09_confirm", evidenceR09),
     );
     expect(commitRes.outcome).toBe("ok");
-    expect(
-      (commitRes.data.receipt as { resourceRef?: string })?.resourceRef,
-    ).toBe("ord_r09_committed");
+    const committedOrderId = String(commitRes.data.booking_ref);
+    expect(r09.orders.get(committedOrderId)?.status).toBe("created");
+    expect(r09.ownedMobility.createVoiceOrder).toHaveBeenCalledTimes(1);
 
-    // Caller hangs up; later reject/replay does NOT roll back the committed order
-    const postHangupReject = await confPort.respondToConfirmation(
-      { proposal_ref: "prop_r09_1", decision: "reject" },
-      vCtx,
+    // Caller hangs up; later reject/replay does NOT roll back or re-execute the committed order
+    const postHangupReject = await r09.ports.executeToolCall(
       {
-        effect: "create_booking",
-        executeConfirmedEffect: async () => {
-          throw new Error("must not re-execute after commit");
-        },
+        name: "respond_to_confirmation",
+        args: { proposal_ref: propR09, decision: "reject" },
       },
+      r09.ctx("exec_r09_reject"),
     );
     expect(postHangupReject.outcome).toBe("rejected");
-    const postHangupReplay = await confPort.respondToConfirmation(
-      { proposal_ref: "prop_r09_1", decision: "confirm" },
-      vCtx,
+    expect(postHangupReject.error_code).toBe("CONFIRMATION_NOT_ARMED");
+    expect(r09.orders.get(committedOrderId)?.status).toBe("created");
+    expect(r09.ownedMobility.createVoiceOrder).toHaveBeenCalledTimes(1);
+
+    const postHangupReplay = await r09.ports.executeToolCall(
       {
-        effect: "create_booking",
-        executeConfirmedEffect: async () => {
-          throw new Error("must not re-execute on replay");
-        },
+        name: "respond_to_confirmation",
+        args: { proposal_ref: propR09, decision: "confirm" },
       },
+      r09.ctx("exec_r09_replay", evidenceR09),
     );
     expect(postHangupReplay.outcome).toBe("ok");
     expect(postHangupReplay.data.idempotent_replay).toBe(true);
-    expect(
-      (postHangupReplay.data.receipt as { resourceRef?: string })?.resourceRef,
-    ).toBe("ord_r09_committed");
+    expect(postHangupReplay.data.booking_ref).toBe(committedOrderId);
+    expect(r09.ownedMobility.createVoiceOrder).toHaveBeenCalledTimes(1);
   });
 });
