@@ -2151,14 +2151,30 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // task_ref on resolve_location(search) gets a brand-new task per
       // call, so pickup and dropoff each still land on their own
       // still-collecting, still-unbound task. prepare_booking omitting
-      // task_ref then mints yet another task neither stop belongs to.
-      // Let that merge through only when every owner's own task is still a
-      // fresh, unbound booking placeholder (no intent, no operation, no
-      // active proposal) that the live snapshot already recorded, and its
-      // selected location is not claimed by any other task's still-live
-      // proposal -- never by relaxing version/expiry/scope/session checks,
-      // which stay enforced by `owners` (selectedStopOwners) above.
-      const unboundSelectedStopOwner = async (row: (typeof owners)[number]) => {
+      // task_ref then mints yet another task neither stop belongs to; and a
+      // caller correcting one stop before confirmation re-sends the
+      // *explicit* task_ref prepare_booking already returned, while the
+      // other, untouched stop still physically belongs to its own original
+      // placeholder task (location_task.task_ref is never rewritten). Let
+      // either shape merge through only when *neither* owner already
+      // belongs to this call's own task (a partial match -- one owner
+      // already this task's own, the other borrowed from some unrelated
+      // task -- must still fall through to the existing checks below; VA-R06
+      // AD's "mixed" case depends on that) and each owner is still a fresh,
+      // unbound booking placeholder (no intent, no operation, no active
+      // proposal of its own) that the live snapshot already recorded, whose
+      // selected location is not claimed -- as of right now in the
+      // database, not a possibly-stale snapshot, and excluding this call's
+      // own task's current proposal -- by any other task's still-live
+      // proposal. Two owners that already share one task need no merge and
+      // are rejected here on purpose: that pair must be prepared under its
+      // own task_ref instead, never re-split onto a third. Never by
+      // relaxing version/expiry/scope/session checks, which stay enforced
+      // by `owners` (selectedStopOwners) above.
+      const unboundSelectedStopOwner = async (
+        row: (typeof owners)[number],
+        excludeTaskRef: string,
+      ) => {
         const locationRef = row.locationRef;
         const ownerTask = tasks.find((t) => t.taskRef === row.taskRef);
         if (
@@ -2174,27 +2190,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           intents.some((i) => i.taskRef === row.taskRef)
         )
           return false;
-        for (const other of tasks) {
-          if (other.taskRef === row.taskRef || !other.activeProposalRef)
-            continue;
-          const proposal = await repo.findProposalByRef(
-            other.activeProposalRef,
-            tx,
-          );
-          if (
-            proposal &&
-            !["invalidated", "expired"].includes(proposal.status) &&
-            proposal.locationEvidenceRefs.includes(locationRef)
-          )
-            return false;
-        }
-        return true;
+        const { rows: liveClaims } = await tx.query<{ claimed: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM voice.proposal
+             WHERE voice_session_id = $1
+               AND task_ref <> $2
+               AND status NOT IN ('invalidated', 'expired')
+               AND location_evidence_refs ? $3
+           ) AS claimed`,
+          [sid, excludeTaskRef, locationRef],
+        );
+        return !liveClaims[0]?.claimed;
       };
       let unboundSelectedStops =
-        tool === "prepare_booking" && !stops?.task_ref && owners.length > 0;
+        tool === "prepare_booking" &&
+        owners.length === 2 &&
+        owners[0]!.taskRef !== owners[1]!.taskRef &&
+        owners.every((row) => row.taskRef !== taskRef);
       if (unboundSelectedStops) {
         for (const row of owners) {
-          if (!(await unboundSelectedStopOwner(row))) {
+          if (!(await unboundSelectedStopOwner(row, taskRef))) {
             unboundSelectedStops = false;
             break;
           }
@@ -2647,8 +2662,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           active.proposalId !== prior.proposalId) ||
         prior.payload.rebook ||
         // A distinct departure which reused a stop can renew the proven
-        // journey, but cannot borrow different selections or time.
+        // journey, but cannot borrow different selections or time -- unless
+        // this call's owners were just proven (above) to still be this
+        // task's own, still-unbound placeholders, in which case this is a
+        // pre-confirmation correction of this very booking's own stops, not
+        // a borrow from another trip.
         (!sameTask &&
+          !unboundSelectedStops &&
           (prior.locationEvidenceRefs.length !==
             details.locationEvidenceRefs.length ||
             prior.locationEvidenceRefs.some(

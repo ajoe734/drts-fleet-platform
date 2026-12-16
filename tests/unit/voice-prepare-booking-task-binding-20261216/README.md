@@ -59,12 +59,15 @@ reopen 後，Supervisor 於 2026-12-16T11:35Z 讀過兩輪 diff，指出：
   `handlePrepareBooking`：`task_ref` 省略時恆為
   `deterministicRef("task", voiceSessionId, "prepare_booking",
 newTaskSeed(...))`（同上，不再查詢）。
-- `savePreparedProposal`（同檔）在 `prepare_booking` 區段的兩處既有檢查
-  （緊接 `orphanSeededStops` 之後的早期檢查，以及迴圈跑完後的最終檢查）
-  現在都多一個 `!unboundSelectedStops` 選項：
+- `savePreparedProposal`（同檔）在 `prepare_booking` 區段的三處既有檢查
+  （緊接 `orphanSeededStops` 之後的早期檢查 Gate 1、迴圈跑完後的最終檢查
+  Gate 2、以及確認前更正用的 Gate 3——比對 `prior` 與新 `details` 的
+  `locationEvidenceRefs`/`timing` 是否相同）現在都多一個
+  `!unboundSelectedStops` 選項（第三輪 reopen 前只有 Gate 1／Gate 2 有，
+  詳見下節）：
 
   ```ts
-  const unboundSelectedStopOwner = async (row) => {
+  const unboundSelectedStopOwner = async (row, excludeTaskRef) => {
     const ownerTask = tasks.find((t) => t.taskRef === row.taskRef);
     if (
       !row.locationRef ||
@@ -79,28 +82,38 @@ newTaskSeed(...))`（同上，不再查詢）。
       intents.some((i) => i.taskRef === row.taskRef)
     )
       return false;
-    for (const other of tasks) {
-      if (other.taskRef === row.taskRef || !other.activeProposalRef) continue;
-      const proposal = await repo.findProposalByRef(
-        other.activeProposalRef,
-        tx,
-      );
-      if (
-        proposal &&
-        !["invalidated", "expired"].includes(proposal.status) &&
-        proposal.locationEvidenceRefs.includes(row.locationRef)
-      )
-        return false;
-    }
-    return true;
+    const { rows: liveClaims } = await tx.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM voice.proposal
+         WHERE voice_session_id = $1 AND task_ref <> $2
+           AND status NOT IN ('invalidated', 'expired')
+           AND location_evidence_refs ? $3
+       ) AS claimed`,
+      [sid, excludeTaskRef, row.locationRef],
+    );
+    return !liveClaims[0]?.claimed;
   };
+  let unboundSelectedStops =
+    tool === "prepare_booking" &&
+    owners.length === 2 &&
+    owners[0].taskRef !== owners[1].taskRef &&
+    owners.every((row) => row.taskRef !== taskRef);
+  if (unboundSelectedStops)
+    for (const row of owners)
+      if (!(await unboundSelectedStopOwner(row, taskRef))) {
+        unboundSelectedStops = false;
+        break;
+      }
   ```
 
-  `unboundSelectedStops` 只在 `tool === "prepare_booking" &&
-!stops?.task_ref`（模型省略 `task_ref`）且 `owners.length > 0` 時才嘗試
-  評估；owners（上車/下車各自現在的 `voice.location_task` 擁有者）**每一
-  個**都要同時通過上面全部條件，任一失敗整體視為 `false`，退回原本的
-  `conflict()`/`taskBindingConflict()`。
+  `unboundSelectedStops` 只在 `tool === "prepare_booking"` 且
+  `owners.length === 2`（上下車都已選定）時才嘗試評估，要求：(a) 兩個
+  owner 彼此不是同一個任務（防止 VA-R06 AD 的 duplicate-task 回歸，見下
+  節）；(b) **沒有任何**一個 owner 已經屬於這次呼叫的 `taskRef`（混合比
+  對——一個 owner 已是自己的任務、另一個是借來的陌生任務——必須整組退回
+  既有檢查，不可用這條路徑，見下節的 VA-R06 AD "mixed" 分析）；(c) 每個
+  owner 都要通過 `unboundSelectedStopOwner`。任一條件失敗整體視為
+  `false`，退回原本的 `conflict()`/`taskBindingConflict()`。
 
 ## 為什麼這樣設計是安全的（讀 native-provider-recovery.ts 後的結論）
 
@@ -128,6 +141,143 @@ newTaskSeed(...))`（同上，不再查詢）。
 
 因此本輪修正**完全不觸碰** `apps/voice-media-worker/**`，也不需要任何跨
 服務部署順序協調。
+
+## 第三輪 reopen（`d9ccd67b` → 本輪，Gemini2 2026-12-16T16:04Z）
+
+Hosted VOICE-R03 PG gate 跑 `d9ccd67b`（PR #4070）FAILED（run
+`49838458255`，job `153566388297`，merge commit `0dae8ea251ef`）：
+`r03-prepare-booking-task-binding-20261216.integration.test.ts:1144`
+（reopen D3 的 `lets the caller correct a merged booking's pickup before
+confirmation...`）預期 `ok`，實得 `RESOURCE_NOT_ACCESSIBLE`。同一輪 reviewer
+另在本機 `pnpm exec vitest run
+tests/unit/voice-w7-provider-recovery-20261212/recovery.test.ts` 發現 4 個
+既有案例（`VA-R06 AD (1,'omitted',...)`／`(2,'omitted',...)`）從 `rejected`
+回歸成 `ok`，並指出 D2 reopen 測試的「跨任務 `location_evidence_refs`」
+檢查其實從未真正觸發過（靠舊的 `distinctTrip`/`checkDraftBooking` 機制碰
+巧也拒絕，見下）。逐項定位與修正：
+
+1. **D3 根因（確認）**：`firstPrepare` 把上車（`task_p1`）＋下車
+   （`task_d1`）兩個 placeholder 合併進新建的 `bookingTaskRef`
+   （`task_b1`）之後，`voice.location_task` 的列**仍然**留在 `task_p1`／
+   `task_d1`（本卡從第一輪起就刻意不改寫 `location_task.task_ref`——
+   `native-provider-recovery.ts:486-490` 的 refine/select 復原邏輯要求
+   `taskRef` 跟上一輪一致，改了會壞掉）。呼叫端更正上車點
+   （`refine`+`select` 拿新 `location_ref`，`location_task.task_ref` 仍是
+   `task_p1`）後，帶著 `prepare_booking` 第一次回傳的
+   `task_ref=task_b1` 重新 `prepare_booking`：`owners` 仍是
+   `[task_p1 的列, task_d1 的列]`，兩者都 `!== task_b1`，所以
+   `sameTask === false`；而舊版 `unboundSelectedStops` 的前置條件是
+   `!stops?.task_ref`（模型省略 `task_ref`），這次呼叫明確帶
+   `task_ref=task_b1`，所以 `unboundSelectedStops` 恆為 `false`。
+   `sameTask`/`orphanSeededStops`/`unboundSelectedStops` 三者皆
+   `false`，於是 Gate 1（緊接 `orphanSeededStops` 之後的早期檢查）、
+   Gate 2（`compared`/`distinctTrip` 迴圈跑完後的最終檢查）都會拒絕；
+   即使放過前兩關，Gate 3（`!sameTask` 時凍結 `locationEvidenceRefs`/
+   `timing` 跟 `prior`（第一次的提案）必須完全相同）也會因為上車點的
+   `location_ref` 已經改變而拒絕。
+2. **修正**：
+   - `unboundSelectedStops` 的門檻改成「每個 owner 都**不**已經是這次
+     `taskRef` 自己（`owners.every((row) => row.taskRef !== taskRef)`）」
+     ——不再要求 `!stops?.task_ref`，讓帶著既有 `task_ref` 做確認前更正
+     的重送也能走這條路。**刻意**不是「只要有一個 owner 是自己就放行」：
+     見下方 VA-R06 AD "mixed" 分析，部分吻合（一個 owner 已是自己、另一
+     個是借來的陌生任務）必須整組退回既有檢查，否則會放寬成可以借用任
+     何未綁定但不屬於自己的站點。
+   - `unboundSelectedStopOwner` 判斷某個 location_ref 是否已被「別的任
+     務」的有效提案引用時，改成直接查詢權威的 `voice.proposal`（見下一
+     節），並新增 `excludeTaskRef` 參數：查詢時用
+     `task_ref <> excludeTaskRef`（呼叫處永遠傳目前這次呼叫的
+     `taskRef`）排除「自己這個任務目前的提案」——這正是 D3 需要的：
+     `task_b1` 自己先前那筆 `prepared` 的提案（`firstProposalRef`）引用
+     了 `task_p1`／`task_d1` 原本的 `location_ref` 完全合法，不能被當成
+     「被別人借用」。
+   - Gate 3（`!sameTask` 時凍結 stop／timing 的那段）新增
+     `!unboundSelectedStops`：一旦上面的檢查已經證明這次呼叫的 owners
+     全部是自己任務的、未被別人借走的未綁定 placeholder，這就是對自己這
+     筆草稿的合法更正，不是借用別的行程的站點，不應該被凍結。
+   - **PG 測試修正**（`recordPreparedBookingTask` 輔助函式，鏡照
+     `native-provider-recovery.ts` 約 813-824 行 `reconcile()` 在
+     `prepare_booking` 成功後把任務寫成
+     `{taskRef, kind, status:"prepared", operationRef, activeProposalRef}`
+     的真實形狀）：舊版 D3 測試在 `firstPrepare` 成功後從未把這個狀態寫
+     回快照，導致 `task = tasks.find(t => t.taskRef === taskRef)` 在
+     `secondPrepare` 時找不到 `task_b1`（`task` 為 `undefined`）。這本身
+     就會讓流程誤判成「全新任務的第一次寫入」（`!task?.operationRef` 為
+     `true`），在看到 DB 裡已經有 `matches.length > 0` 時直接
+     `return conflict()`——跟 `unboundSelectedStops` 的修正是兩個獨立但
+     都必要的修正；任一個不做，D3 都會失敗（手段不同：前者是
+     Gate1/2/3，後者是更早的「全新任務」短路）。
+3. **VA-R06 AD 回歸根因（確認）**：`selectedTrip()` 把上車／下車都綁在
+   同一個既有任務 `T1`（`choice = search("dropoff", ..., pickup.task_ref)`
+   明確帶 `pickup.task_ref`）；`omitted` 模式只把**這次 prepare_booking
+   呼叫自己**的 `task_ref` 設成 `undefined`（讓它另外產生全新任務
+   `T3`），但 `pickup_location_ref`/`dropoff_location_ref` 仍然是 `T1` 底
+   下**同一個**任務的兩個列。舊版 `unboundSelectedStopOwner` 只檢查快照
+   裡 `other.activeProposalRef` 指到的提案，從未檢查「兩個 owner 其實是
+   不是同一個任務」，於是把這個「一個已經配好對、尚未 prepare 的既有任
+   務」誤判成「兩個獨立的未綁定 placeholder」而放行合併，鑄出重複任務
+   `T3`。修正（`owners[0].taskRef !== owners[1].taskRef`）直接擋下：兩個
+   owner 本來就同一個任務時，`unboundSelectedStops` 恆為 `false`，必須用
+   那個任務自己的 `task_ref` 去 prepare，不能被省略 `task_ref` 的第三次
+   呼叫「偷走」重新配對。本機 `recovery.test.ts` 全數 909/909 通過（含全
+   部 9 種 `mode` × 2 種 `generation` × 2 種 `direct` 組合，零放寬斷言）。
+   - **VA-R06 AD "mixed" 模式交叉檢查（本輪新增的防護，不是既有回歸，
+     是本輪草稿曾經差點引入的新洞）**：`mixed` 模式讓
+     `dropoff_location_ref` 換成完全不相關的另一個任務 `T2` 的下車點，
+     但 `task_ref` 仍明確帶 `T1`（跟上車點同一個任務）。此時
+     `owners[0].taskRef(T1) !== owners[1].taskRef(T2)`（彼此不同）會通
+     過，若只檢查這一條（本輪草稿的第一版）`unboundSelectedStops` 會誤
+     判為可合併，讓 `T1` 的 `prepare_booking` 偷到 `T2` 的下車點——這正
+     是「沒有任何一個 owner 已經是 `taskRef` 自己」這條額外門檻要擋的：
+     `owners[0].taskRef === taskRef(T1)`，不符合「全部都不是自己」，整
+     組退回既有檢查（`sameTask`/`orphanSeededStops`/`compared` 機制），
+     跟本卡存在之前完全一致地拒絕。已在 `recovery.test.ts` 的
+     `mode === "mixed"` 案例本機驗證（期望 `rejected`，本機通過）。
+4. **D2 測試是假陽性（確認並修正）**：舊版 `unboundSelectedStopOwner` 只
+   迭代快照裡的 `tasks` 陣列找「別的任務」的 `activeProposalRef`；D2 測
+   試裡的 `explicitTask`（明確、從未出現過的 `task_ref`）依照
+   `recordLocation` 的 `issued` 語意本來就不會被記進快照（跟「拒絕 D1/
+   前面 explicit-task 測試」用的同一個事實），所以舊版迴圈永遠找不到
+   `explicitTask`，`unboundSelectedStopOwner` 對兩個新 owner 都回傳
+   `true`，`unboundSelectedStops` 被誤判成 `true`。測試仍然斷言
+   `rejected`，但那次拒絕其實是巧合：測試把下車點重查到跟
+   `explicitTask` 原本下車點**同一個地方**（兩次都用
+   `buildFakeGeo()` 預設的 `dropoff-1` 候選，沒呼叫 `requeryDropoff()`），
+   讓既有 `distinctTrip`（判斷是否為「已證實不同的行程」）判定「不是不
+   同行程」而在 `checkDraftBooking` 內直接 `return conflict()`——跟本卡
+   新增的跨任務檢查完全無關。修正兩處：
+   - 產品碼：`unboundSelectedStopOwner` 改成直接查 `voice.proposal`
+     （見上）——不再依賴快照是否記得 `explicitTask`，查的是這個
+     session 裡**當下**任何未失效/未過期的提案是否已經引用這個
+     `location_ref`，自然涵蓋 `explicitTask` 這種從未上快照的任務。
+   - 測試：下車點重查前呼叫 `requeryDropoff()`，讓它解析到真的不同的地
+     方（`dropoff-2`），使舊的 `distinctTrip` 機制獨立判定「是不同行
+     程」（不會再搶先拒絕），這樣唯一能讓 `secondPrepare` 被拒絕的就只
+     剩本輪新增的跨任務 `voice.proposal` 查詢——隔離出這個測試真正在驗
+     證的東西。
+
+## 歷史記錄：`r03-qualification.integration.test.ts` 在第二輪的失敗根因
+
+第二輪候選 `e94b84946`（hosted run `49787037130`，job `153385876445`）曾讓
+`tests/integration/voice-customer-service/r03-qualification.integration.test.ts`
+（不在本卡 `write_scopes`，屬既有共用 PG 套件）第 586 行附近
+（`on_demand to scheduled plus an out-of-area pickup rejects and preserves
+the original qualification`）失敗。根因：那一輪新增的
+`findSharedUnboundTaskRef`（`handlePrepareBooking` 省略 `task_ref` 時沿用
+「本通唯一未綁定任務」）把 `prepare_booking_change` 的 intent 綁到了種子
+資料（test fixture 直接寫入、非真實呼叫鏈產生）的
+`location_task.task_ref` 上，破壞了 `orphanSeededStops`（原本假設種子資
+料的任務必然是「孤兒」、不會被其他路徑綁定）這個前提。第三輪
+（`d9ccd67b`，本輪的基底）已把 `findActiveTripTaskRef`／
+`findSharedUnboundTaskRef` 整個撤回，search／`handlePrepareBooking` 省略
+`task_ref` 時一律各自新開任務，不再查詢/沿用任何既有任務，所以這個根因
+已不存在；`d9ccd67b` 的 hosted VOICE-R03 PG gate（run `49838458255`，job
+`153566388297`）確認 `r03-qualification.integration.test.ts` 16/16 全數
+通過。本輪（第三輪 reopen）未修改 `findActiveTripTaskRef`／
+`findSharedUnboundTaskRef` 相關邏輯（因為它們已不存在），所以這個結果應
+該維持不變；`dev` 上另一張卡 `VOICE-W7-REBOOK-PREFLIGHT-20261212`
+（PR #3887，審查中）也修改 `savePreparedProposal`，合併前仍需以最新
+`dev` 重新整合（見下方「已知限制」）。
 
 ## 拒絕訊息（`taskBindingConflict()`，已更新）
 
@@ -180,20 +330,21 @@ casUpdateSessionControl`（CAS 鎖定的既有控制面推進方法，production
 
 ### §0.7 驗證表
 
-| Finding／驗收項                                                                                              | 原始碼依據與修改位置                                                                                                                                                            | 舊版重現 → 修正版結果                                                                                                                                                                                                                                                                                                                                                                                                                    | 命令、退出碼、執行版本與證據位置                                                                                                                                                | 未驗項與具體限制                                                                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 主情境：全程不帶 `task_ref` 仍能建單 (`no_task_ref_trip_books_and_merged`)                                   | `voice-location.service.ts` search 分支（還原為恆新開）+ `voice-domain-tool-ports.ts` `unboundSelectedStops`/`unboundSelectedStopOwner`                                         | 舊碼（reopen 前）：`savePreparedProposal` 最終檢查回 `RESOURCE_NOT_ACCESSIBLE`。新碼：pickup/dropoff/dropoff 重查各自新開任務，`prepare_booking` 回 `ok`，`voice.intent` 只有一筆、`task_ref` 是全新值，與任一 placeholder 任務都不同                                                                                                                                                                                                    | PG 測試第一個 it block（`books a single trip when the model omits task_ref everywhere...`）；待 hosted VOICE-R03 PG gate 執行（本機無 PG，`UV_BOOKING_TEST_DATABASE_URL` 未設） | 舊碼 fail / 新碼 pass 的實際執行結果待 hosted CI；本機僅能靜態核對分支與行號                                                                                                                           |
-| P0-2（VA-G11 多趟行程隔離 / 顯式任務覆寫，reopen 指出的回歸）                                                | 還原 `findActiveTripTaskRef`：search 不再讀取任何既有任務，`fields.size===2` 誤併第一趟上/下車點的路徑已不存在                                                                  | 新增 PG it block「does not overwrite an explicit-task_ref trip's resolved stops...(reopen D1)」：第一趟明確 `task_ref` 已有上下車點、未 prepare；第二趟省略 `task_ref` 的新 search 之後，第一趟兩列的 `location_task_ref/field/resolution_version/location_ref` 原封不動                                                                                                                                                                 | PG 測試「does not overwrite...(reopen D1)」；單元 `tests/unit/voice-no-pbx-acceptance/scenarios.test.ts -t VA-G11`                                                              | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| P0-1（native-provider-recovery.ts 相容性，reopen 指出的回歸）                                                | 本輪完全還原 search/prepare 的沿用邏輯，不再讀取/依賴任何既有任務；見「為什麼這樣設計是安全的」一節                                                                             | 已不是「漏修」而是「不再需要修」：`recordLocation` 對省略 `task_ref` 的每次 search 仍各自視為全新任務，行為與本卡存在之前一致；merge 後的 `collecting` booking task 恰好是 `unboundSelectedStopOwner` 要求的形狀                                                                                                                                                                                                                         | 靜態核對 `native-provider-recovery.ts:468-515,828-879`（唯讀，本卡未修改此檔，write_scopes 不含它）                                                                             | 真實 worker 行為的端到端驗證屬 `VOICE-E2E-LIVE-PROVIDER-001-DEV-4` 範圍                                                                                                                                |
-| P1-3（拒絕訊息可執行下一步，且在現行 worker 下真的可行）                                                     | `voice-domain-tool-ports.ts` `taskBindingConflict()` 訊息更新                                                                                                                   | 舊（reopen 前）訊息要求「省略 task_ref 重新 search」，在現行 worker 下會被 `recordLocation` 丟掉；新訊息要求「重新 search+select 取得新 location_ref，或帶既有 prepare_booking 的 task_ref」，兩者皆為 worker 可行路徑                                                                                                                                                                                                                   | PG 測試「rejects prepare_booking omitting task_ref when pickup and dropoff were explicitly resolved under two different task_refs...」斷言新訊息字面值                          | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| P1-4a（prepare_booking 不得借用已綁定站點 / 同一對站點重複建單）                                             | `savePreparedProposal` 既有 `checkDraftBooking`/`compared`/`distinctTrip` 邏輯（本卡未鬆綁，`unboundSelectedStops` 不影響這段迴圈的執行）                                       | PG it block：重複用同一對已綁定站點二次 `prepare_booking`（省略 `task_ref`）→ 仍拒絕，intent 數維持 1                                                                                                                                                                                                                                                                                                                                    | PG 測試「prepare_booking omitting task_ref never re-binds stops a prior intent already owns」                                                                                   | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| P1-4a'（已被另一任務有效提案引用的地點不能被接納，reopen D2）                                                | `unboundSelectedStopOwner` 新增的跨任務 `activeProposalRef`/`locationEvidenceRefs` 檢查                                                                                         | 見下方「D2 測試的性質」說明：`selectedStopOwners` 的既有唯一性檢查與 `select` 永遠產生隨機 `location_ref` 這兩個既有不變式，使得「同一 session 內兩個不同任務的目前列合法地共享同一個 `location_ref`」在真實流程中不可達；PG it block 改為直接對真實 `voice.proposal` 列的 `location_evidence_refs` 做精確、有文件說明的前置設定（不碰 `savePreparedProposal` 本身），驗證新增的跨任務檢查在「假設發生 location_ref 巧合碰撞」時仍會拒絕 | PG 測試「rejects prepare_booking omitting task_ref when one still-unbound stop's location_ref is already evidence in another task's live proposal (reopen D2)」                 | 這是 defense-in-depth 探針，不是可由真實 `resolve_location` 呼叫鏈自然觸發的狀態；真正會被模型撞到的「借用已綁定站點」情境由上一行 P1-4a 的 `distinctTrip`/`compared` 既有機制保護，與本卡新增邏輯無關 |
-| P1-4b（跨 session location_ref 拒絕）                                                                        | `findLocationByLocationRef`/`selectedStopOwners` 既有 session 範圍查詢（本卡未變更）                                                                                            | PG it block：session B 用 session A 的 `location_ref` 省略 `task_ref` 呼叫 `prepare_booking` → 拒絕，兩邊 intent 皆 0                                                                                                                                                                                                                                                                                                                    | PG 測試「rejects a location_ref from a different voice session」                                                                                                                | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| P1-4c（同通兩趟顯式 `task_ref` 隔離、零覆寫 / VA-G11 同欄位）                                                | search 已還原為恆新開，不存在欄位資格判斷                                                                                                                                       | PG it block：兩次都省略 `task_ref`、都搜 `field=pickup` → 兩個不同 task_ref，且第一筆 `location_task` 列的 `resolution_version` 仍是 1（未被覆寫）                                                                                                                                                                                                                                                                                       | PG 測試「mints two separate tasks ... VA-G11 outward/return ... without overwriting the first」                                                                                 | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| D3（確認前更正：refine/select 換新 location_ref 後帶既有 task_ref 再 prepare，只有一筆有效草稿，舊提案退役） | `savePreparedProposal` 既有 `sameTask`/`prior.proposalRef !== proposalRef` 時 `invalidated` 舊提案的邏輯（本卡未變更，`unboundSelectedStops` 不涉入這條 `sameTask` 為真的路徑） | PG it block：merge 出的 booking 先 prepare 成功一次；對 pickup 的 `location_task` 做 `refine`+`select` 拿新 `location_ref`；帶第一次回傳的 `task_ref` 再 `prepare_booking` 一次 → `ok`，新舊 `proposal_ref` 不同，`voice.proposal` 只有第一筆是 `invalidated`、第二筆是 `prepared`，`voice.intent` 仍只有一筆                                                                                                                            | PG 測試「lets the caller correct a merged booking's pickup before confirmation, retiring the old draft (reopen D3)」                                                            | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| P1-4d（version/expiry/scope/lease/inputEpoch/sessionVersion/service-area/confirmation 檢查不因本卡放寬）     | 這些檢查全部位於 `savePreparedProposal`/`executeConversationalResolve` 既有程式碼，本卡未觸碰                                                                                   | PG it block（CAS/版本）：省略 `task_ref` 的 search 之後，用錯誤的 `expected_resolution_version` 仍被拒絕                                                                                                                                                                                                                                                                                                                                 | PG 測試「still enforces select's resolution-version CAS」；其餘子項由既有 `r03-geo-ports`、`w7-r03-journey-geo`、`dbqa-v0147` 等既有 PG 套件涵蓋，本卡未修改相關程式碼路徑      | scope/lease/inputEpoch/sessionVersion/confirmation 未在本檔新增逐項 PG 反向測試，依既有套件覆蓋範圍                                                                                                    |
-| P1-4e（search 不自動選定）                                                                                   | `executeConversationalResolve` search 分支回傳（本卡未變更此行為）                                                                                                              | `searchAndSelect` 輔助函式斷言 `expect(data.location_ref).toBeUndefined()`，套用到所有既有／新增情境                                                                                                                                                                                                                                                                                                                                     | PG 測試全部 it block                                                                                                                                                            | 待 hosted CI 執行結果                                                                                                                                                                                  |
-| P2（prettier／eslint）                                                                                       | `tests/unit/voice-prepare-booking-task-binding-20261216/README.md`、PG 測試檔、兩個原始碼檔                                                                                     | 修正前 `prettier --check` 對 README/PG 測試檔皆非 0；修正後四檔皆通過；`eslint` 全部乾淨                                                                                                                                                                                                                                                                                                                                                 | 本機已執行（見下「受影響既有測試」）                                                                                                                                            | 無                                                                                                                                                                                                     |
+| Finding／驗收項                                                                                              | 原始碼依據與修改位置                                                                                                                                                                                                                                                                                                                                                                               | 舊版重現 → 修正版結果                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 命令、退出碼、執行版本與證據位置                                                                                                                                                      | 未驗項與具體限制                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 主情境：全程不帶 `task_ref` 仍能建單 (`no_task_ref_trip_books_and_merged`)                                   | `voice-location.service.ts` search 分支（還原為恆新開）+ `voice-domain-tool-ports.ts` `unboundSelectedStops`/`unboundSelectedStopOwner`                                                                                                                                                                                                                                                            | 舊碼（reopen 前）：`savePreparedProposal` 最終檢查回 `RESOURCE_NOT_ACCESSIBLE`。新碼：pickup/dropoff/dropoff 重查各自新開任務，`prepare_booking` 回 `ok`，`voice.intent` 只有一筆、`task_ref` 是全新值，與任一 placeholder 任務都不同                                                                                                                                                                                                                                                                                                                                              | PG 測試第一個 it block（`books a single trip when the model omits task_ref everywhere...`）；待 hosted VOICE-R03 PG gate 執行（本機無 PG，`UV_BOOKING_TEST_DATABASE_URL` 未設）       | 舊碼 fail / 新碼 pass 的實際執行結果待 hosted CI；本機僅能靜態核對分支與行號                                                                                                                           |
+| P0-2（VA-G11 多趟行程隔離 / 顯式任務覆寫，reopen 指出的回歸）                                                | 還原 `findActiveTripTaskRef`：search 不再讀取任何既有任務，`fields.size===2` 誤併第一趟上/下車點的路徑已不存在                                                                                                                                                                                                                                                                                     | 新增 PG it block「does not overwrite an explicit-task_ref trip's resolved stops...(reopen D1)」：第一趟明確 `task_ref` 已有上下車點、未 prepare；第二趟省略 `task_ref` 的新 search 之後，第一趟兩列的 `location_task_ref/field/resolution_version/location_ref` 原封不動                                                                                                                                                                                                                                                                                                           | PG 測試「does not overwrite...(reopen D1)」；單元 `tests/unit/voice-no-pbx-acceptance/scenarios.test.ts -t VA-G11`                                                                    | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| P0-1（native-provider-recovery.ts 相容性，reopen 指出的回歸）                                                | 本輪完全還原 search/prepare 的沿用邏輯，不再讀取/依賴任何既有任務；見「為什麼這樣設計是安全的」一節                                                                                                                                                                                                                                                                                                | 已不是「漏修」而是「不再需要修」：`recordLocation` 對省略 `task_ref` 的每次 search 仍各自視為全新任務，行為與本卡存在之前一致；merge 後的 `collecting` booking task 恰好是 `unboundSelectedStopOwner` 要求的形狀                                                                                                                                                                                                                                                                                                                                                                   | 靜態核對 `native-provider-recovery.ts:468-515,828-879`（唯讀，本卡未修改此檔，write_scopes 不含它）                                                                                   | 真實 worker 行為的端到端驗證屬 `VOICE-E2E-LIVE-PROVIDER-001-DEV-4` 範圍                                                                                                                                |
+| P1-3（拒絕訊息可執行下一步，且在現行 worker 下真的可行）                                                     | `voice-domain-tool-ports.ts` `taskBindingConflict()` 訊息更新                                                                                                                                                                                                                                                                                                                                      | 舊（reopen 前）訊息要求「省略 task_ref 重新 search」，在現行 worker 下會被 `recordLocation` 丟掉；新訊息要求「重新 search+select 取得新 location_ref，或帶既有 prepare_booking 的 task_ref」，兩者皆為 worker 可行路徑                                                                                                                                                                                                                                                                                                                                                             | PG 測試「rejects prepare_booking omitting task_ref when pickup and dropoff were explicitly resolved under two different task_refs...」斷言新訊息字面值                                | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| P1-4a（prepare_booking 不得借用已綁定站點 / 同一對站點重複建單）                                             | `savePreparedProposal` 既有 `checkDraftBooking`/`compared`/`distinctTrip` 邏輯（本卡未鬆綁，`unboundSelectedStops` 不影響這段迴圈的執行）                                                                                                                                                                                                                                                          | PG it block：重複用同一對已綁定站點二次 `prepare_booking`（省略 `task_ref`）→ 仍拒絕，intent 數維持 1                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | PG 測試「prepare_booking omitting task_ref never re-binds stops a prior intent already owns」                                                                                         | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| P1-4a'（已被另一任務有效提案引用的地點不能被接納，reopen D2，第三輪修正為查真實 `voice.proposal`）           | `unboundSelectedStopOwner` 改成查詢權威的 `voice.proposal`（`task_ref <> excludeTaskRef AND status NOT IN ('invalidated','expired') AND location_evidence_refs ? $locationRef`），不再只看快照 `tasks` 裡的 `activeProposalRef`                                                                                                                                                                    | 第二輪舊碼：`explicitTask` 從未記進快照，舊版迴圈找不到它，`unboundSelectedStopOwner` 誤判 `true`；測試仍 `rejected`，但是巧合地靠既有 `distinctTrip`（下車點重查到同一個地方）而非本卡新增邏輯。第三輪新碼 + 測試改用 `requeryDropoff()`（下車點換成真的不同地方，讓 `distinctTrip` 獨立判定「是不同行程」）後，唯一仍會拒絕的路徑就是新的跨任務 `voice.proposal` 查詢                                                                                                                                                                                                            | PG 測試「rejects prepare_booking omitting task_ref when one still-unbound stop's location_ref is already evidence in another task's live proposal (reopen D2)」                       | 這是 defense-in-depth 探針，不是可由真實 `resolve_location` 呼叫鏈自然觸發的狀態；真正會被模型撞到的「借用已綁定站點」情境由上一行 P1-4a 的 `distinctTrip`/`compared` 既有機制保護，與本卡新增邏輯無關 |
+| P0（VA-R06 AD duplicate-task 回歸，第三輪 reviewer 本機發現）                                                | `unboundSelectedStops` 新增 `owners[0].taskRef !== owners[1].taskRef` 與 `owners.every(row => row.taskRef !== taskRef)` 兩個前置門檻                                                                                                                                                                                                                                                               | 第二輪舊碼：`recovery.test.ts` 的 `VA-R06 AD (1/2,'omitted',direct=true/false)` 4 案例從 `rejected`（0 intent）回歸成 `ok`（兩個已配對的既有 stop 被誤判成「兩個獨立的未綁定 placeholder」而合併進第三個新任務）。第三輪新碼：同一任務的兩個 owner 不再滿足 `unboundSelectedStops`，4 案例皆回到 `rejected`                                                                                                                                                                                                                                                                        | 本機 `pnpm exec vitest run tests/unit/voice-w7-provider-recovery-20261212/recovery.test.ts` exit 0，909/909 通過（這個檔案不在本卡 `write_scopes`，未修改，只跑來驗證production fix） | 無（純單元測試，本機可完整執行，非 PG）                                                                                                                                                                |
+| P1-4b（跨 session location_ref 拒絕）                                                                        | `findLocationByLocationRef`/`selectedStopOwners` 既有 session 範圍查詢（本卡未變更）                                                                                                                                                                                                                                                                                                               | PG it block：session B 用 session A 的 `location_ref` 省略 `task_ref` 呼叫 `prepare_booking` → 拒絕，兩邊 intent 皆 0                                                                                                                                                                                                                                                                                                                                                                                                                                                              | PG 測試「rejects a location_ref from a different voice session」                                                                                                                      | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| P1-4c（同通兩趟顯式 `task_ref` 隔離、零覆寫 / VA-G11 同欄位）                                                | search 已還原為恆新開，不存在欄位資格判斷                                                                                                                                                                                                                                                                                                                                                          | PG it block：兩次都省略 `task_ref`、都搜 `field=pickup` → 兩個不同 task_ref，且第一筆 `location_task` 列的 `resolution_version` 仍是 1（未被覆寫）                                                                                                                                                                                                                                                                                                                                                                                                                                 | PG 測試「mints two separate tasks ... VA-G11 outward/return ... without overwriting the first」                                                                                       | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| D3（確認前更正：refine/select 換新 location_ref 後帶既有 task_ref 再 prepare，只有一筆有效草稿，舊提案退役） | `unboundSelectedStops` 放寬到 `owners.every(row => row.taskRef !== taskRef)`（不再要求省略 `task_ref`）+ `unboundSelectedStopOwner` 的 `excludeTaskRef` 排除自己任務的現有提案 + Gate 3（`!sameTask` 凍結段）新增 `!unboundSelectedStops` + 測試新增 `recordPreparedBookingTask`（鏡照 worker `reconcile()` 把成功的 `prepare_booking` 寫成 `{status:"prepared",operationRef,activeProposalRef}`） | 第二輪舊碼（`d9ccd67b`，hosted run `49838458255`/job `153566388297` FAILED）：`unboundSelectedStops` 門檻要求省略 `task_ref`，這裡明確帶著第一次回傳的 `task_ref` 重送，恆為 `false`；加上測試從未把 `firstPrepare` 的 `prepared` 狀態寫回快照，`task` 查不到，Gate1/Gate2 的「全新任務」短路直接因 `matches.length>0` 回 `conflict()`；Gate3 即使繞過前兩關也會因為上車點的 `locationEvidenceRefs` 已改變而凍結。第三輪新碼：三個獨立修正點都補上後 → `ok`，新舊 `proposal_ref` 不同，`voice.proposal` 只有第一筆是 `invalidated`、第二筆是 `prepared`，`voice.intent` 仍只有一筆 | PG 測試「lets the caller correct a merged booking's pickup before confirmation, retiring the old draft (reopen D3)」                                                                  | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| P1-4d（version/expiry/scope/lease/inputEpoch/sessionVersion/service-area/confirmation 檢查不因本卡放寬）     | 這些檢查全部位於 `savePreparedProposal`/`executeConversationalResolve` 既有程式碼，本卡未觸碰                                                                                                                                                                                                                                                                                                      | PG it block（CAS/版本）：省略 `task_ref` 的 search 之後，用錯誤的 `expected_resolution_version` 仍被拒絕                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | PG 測試「still enforces select's resolution-version CAS」；其餘子項由既有 `r03-geo-ports`、`w7-r03-journey-geo`、`dbqa-v0147` 等既有 PG 套件涵蓋，本卡未修改相關程式碼路徑            | scope/lease/inputEpoch/sessionVersion/confirmation 未在本檔新增逐項 PG 反向測試，依既有套件覆蓋範圍                                                                                                    |
+| P1-4e（search 不自動選定）                                                                                   | `executeConversationalResolve` search 分支回傳（本卡未變更此行為）                                                                                                                                                                                                                                                                                                                                 | `searchAndSelect` 輔助函式斷言 `expect(data.location_ref).toBeUndefined()`，套用到所有既有／新增情境                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | PG 測試全部 it block                                                                                                                                                                  | 待 hosted CI 執行結果                                                                                                                                                                                  |
+| P2（prettier／eslint）                                                                                       | `tests/unit/voice-prepare-booking-task-binding-20261216/README.md`、PG 測試檔、兩個原始碼檔                                                                                                                                                                                                                                                                                                        | 修正前 `prettier --check` 對 README/PG 測試檔皆非 0；修正後四檔皆通過；`eslint` 全部乾淨                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 本機已執行（見下「受影響既有測試」）                                                                                                                                                  | 無                                                                                                                                                                                                     |
 
 ### D2 測試的性質（為什麼不是一般正向/反向測試）
 
@@ -256,7 +407,7 @@ checkDraftBooking／borrowsFromOther」保留），不是修這個 bug 的必要
   `savePreparedProposal`/`voice-agent-tools.ts`；本卡合併前需以最新 `dev`
   重新整合、保留其語意（未在本輪動作，待實際合併時機再處理）。
 
-## 受影響既有測試（本機已跑，皆全綠，無刪除/放寬任何既有斷言）
+## 受影響既有測試（第三輪本機已跑，皆全綠，無刪除/放寬任何既有斷言）
 
 - `tests/unit/voice-prepare-booking-task-binding-20261216/**`、
   `tests/unit/voice-agent-tool-schema-parity-20261215/**`、
@@ -264,18 +415,26 @@ checkDraftBooking／borrowsFromOther」保留），不是修這個 bug 的必要
   `prepare-booking-location-ref-guard.test.ts`）、
   `tests/unit/voice-w7-provider-wire-20261212/dispatcher.test.ts`、
   `tests/unit/audit-voice-application-regression-20261018/voice-domain-tool-ports.test.ts`、
-  `tests/unit/voice-customer-service/{contract,book,gemini,openai}.test.ts`、
+  `tests/unit/voice-customer-service/**`、
   `tests/unit/voice-w7-sip-replay-prep/**`、
-  `tests/unit/voice-no-pbx-acceptance/**` — 14 套件 254/254 通過
-  （`pnpm exec vitest run <上述路徑>`，exit 0）。
-- `tests/unit/voice-customer-service/**`、
-  `tests/unit/voice-w7-journey-geo/**` — 25 套件 273/273 通過（額外全量
-  回歸，`pnpm exec vitest run <上述路徑>`，exit 0）。
+  `tests/unit/voice-no-pbx-acceptance/**`、
+  `tests/unit/voice-w7-journey-geo/**` — 35 套件 492/492 通過
+  （`pnpm exec vitest run <上述路徑>`，exit 0，2026-12-16 本輪重跑）。
+- `tests/unit/voice-w7-provider-recovery-20261212/recovery.test.ts`
+  ——**不在**本卡 `write_scopes`、本輪未修改，但這是 reviewer 發現第二輪
+  回歸的檔案，特地本機重跑驗證 production fix：909/909 通過，含全部
+  `VA-R06 AD` 的 9 種 `mode` × 2 種 `generation` × 2 種 `direct` 組合
+  （`pnpm exec vitest run tests/unit/voice-w7-provider-recovery-20261212/recovery.test.ts`，
+  exit 0）。
 - `tests/integration/voice-customer-service/{r03-geo-ports,w7-r03-journey-geo,w7-r03-handoff-recovery}.integration.test.ts`
   — 本機無 PG，皆 `skip`（0 failed），import/編譯本身乾淨（本卡未修改這
   三個檔案，僅在 `write_scopes` 內列出以備日後協調整併）。
-- `pnpm exec eslint`（本卡修改的三個原始碼/測試檔）exit 0；
-  `pnpm exec prettier --check`（含本 README）exit 0；`apps/api` 範圍
-  `tsc --noEmit` exit 0；全 repo `NODE_OPTIONS=--max-old-space-size=6144
-pnpm exec tsc --noEmit -p tsconfig.json` exit 0，輸出中無任何本卡觸碰
-  檔案的錯誤。
+- `pnpm exec eslint`（本卡修改的兩個檔案：`voice-domain-tool-ports.ts`、
+  PG 測試檔）exit 0；`pnpm exec prettier --check`（同兩檔 + 本 README）
+  exit 0；`apps/api` 範圍 `tsc --noEmit`（先建置 `@drts/contracts`、
+  `@drts/control-plane-auth`）exit 0；全 repo
+  `NODE_OPTIONS=--max-old-space-size=6144 pnpm exec tsc --noEmit -p
+tsconfig.json` exit 0，輸出僅有 `tests/unit/tenant-google-bff.test.ts`
+  既有、與本卡無關的 5 個錯誤，無任何一行提到
+  `voice-domain-tool-ports`、`voice-location.service` 或本卡的 PG 測試
+  檔。

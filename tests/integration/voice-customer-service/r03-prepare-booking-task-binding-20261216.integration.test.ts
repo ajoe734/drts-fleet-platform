@@ -447,6 +447,49 @@ describe.skipIf(!connectionString)(
       });
     }
 
+    // Mirrors native-provider-recovery.ts's `reconcile()`/prepare success
+    // path (around line 813-824): once a prepare_booking tool result comes
+    // back `ok`, the worker replaces its in-memory task with
+    // `{taskRef, kind, status: "prepared", operationRef, activeProposalRef}`
+    // and persists it on the next turn. A caller correcting one stop before
+    // confirmation (reopen D3) re-sends this exact task_ref, so
+    // `savePreparedProposal` must see this task -- not an absent one -- to
+    // take the "editing an existing draft" path instead of the "first
+    // write" path.
+    async function recordPreparedBookingTask(
+      voiceSessionId: string,
+      taskRef: string,
+      operationRef: string,
+      proposalRef: string,
+    ) {
+      const session = await advanceTurn(voiceSessionId);
+      const { snapshot } =
+        await sessionService.getDialogueSnapshotRestoration(voiceSessionId);
+      if (!snapshot) throw new Error("Missing dialogue snapshot");
+      const tasks = (snapshot.content.tasks ?? []).filter(
+        (t) => t.taskRef !== taskRef,
+      );
+      tasks.push({
+        taskRef,
+        kind: "booking",
+        status: "prepared",
+        operationRef,
+        activeProposalRef: proposalRef,
+      });
+      snapshotTurnCounter += 1;
+      await sessionService.persistDialogueSnapshot({
+        voiceSessionId,
+        expectedSessionVersion: session.sessionVersion,
+        expectedResourceScopeId: scopeId,
+        expectedRouteProfileVersion: 1,
+        expectedLeaseEpoch: session.leaseEpoch,
+        inputEpoch: session.inputEpoch,
+        mediaEpoch: 0,
+        turnId: `turn-prepared-${snapshotTurnCounter}`,
+        content: { ...snapshot.content, tasks },
+      });
+    }
+
     let execCounter = 0;
     async function contextFor(
       voiceSessionId: string,
@@ -941,7 +984,16 @@ describe.skipIf(!connectionString)(
       // real `voice.location_task`/`voice.proposal` rows the prior real
       // tool calls wrote; `savePreparedProposal` itself is exercised for
       // real, unmocked, against that state.
-      const { geo } = buildFakeGeo();
+      //
+      // The dropoff re-search below deliberately requeries to a genuinely
+      // different place (reopen round) so the pre-existing `distinctTrip`/
+      // `checkDraftBooking` comparison -- unrelated to this task's fix --
+      // independently treats this as a separate, allowable trip. The only
+      // thing left to reject the second prepare_booking is the live
+      // cross-task proposal-evidence check this round adds to
+      // `unboundSelectedStopOwner`, isolating what this test actually
+      // proves.
+      const { geo, requeryDropoff } = buildFakeGeo();
       const ports = buildPorts(geo);
       const callId = await seedCall();
       const voiceSessionId = await addSession(callId);
@@ -1024,6 +1076,7 @@ describe.skipIf(!connectionString)(
         ],
       );
 
+      requeryDropoff();
       const freshDropoff = await searchAndSelect(
         ports,
         voiceSessionId,
@@ -1042,6 +1095,7 @@ describe.skipIf(!connectionString)(
         await contextFor(voiceSessionId),
       );
       expect(secondPrepare.outcome).toBe("rejected");
+      expect(secondPrepare.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
       const { rows: intentRows } = await pool.query(
         `SELECT task_ref FROM voice.intent WHERE voice_session_id = $1`,
         [voiceSessionId],
@@ -1074,8 +1128,21 @@ describe.skipIf(!connectionString)(
       const bookingTaskRef = String(
         (firstPrepare.data as Record<string, unknown>).task_ref,
       );
+      const firstOperationRef = String(
+        (firstPrepare.data as Record<string, unknown>).operation_ref,
+      );
       const firstProposalRef = String(
         (firstPrepare.data as Record<string, unknown>).proposal_ref,
+      );
+      // The real worker learns of the successful prepare_booking from its
+      // own tool result and persists the merged task as "prepared" on the
+      // next turn -- never hand-written here, through the same real
+      // persistDialogueSnapshot path recordCollectingBookingTask uses above.
+      await recordPreparedBookingTask(
+        voiceSessionId,
+        bookingTaskRef,
+        firstOperationRef,
+        firstProposalRef,
       );
 
       // The caller corrects pickup: refine the same location_task (CAS on
