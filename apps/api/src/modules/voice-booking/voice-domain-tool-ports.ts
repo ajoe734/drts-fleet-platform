@@ -875,8 +875,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         repo.findLocationTaskByRef(
           ref,
         ) as Promise<ConversationalLocationTaskState | null>,
-      findActiveTripTaskRef: (voiceSessionId) =>
-        this.findActiveTripTaskRef(voiceSessionId),
+      findActiveTripTaskRef: (voiceSessionId, field) =>
+        this.findActiveTripTaskRef(voiceSessionId, field),
       upsertLocationTask: async (row) => {
         // Geo IO has finished. Serialize the CAS and retirement of the old
         // proposal/slot with prepare, present and respond under the call lock.
@@ -1806,28 +1806,53 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: resolve_location(search)
   // omitting task_ref reuses the session's one uncommitted trip task so
   // repeated pickup/dropoff/re-search calls land on the same task without
-  // depending on the model echoing task_ref back.
+  // depending on the model echoing task_ref back. Reuse is restricted to a
+  // single unambiguous candidate task that is still fresh (its newest
+  // location_task row has not expired) and whose existing fields are
+  // exactly the opposite stop (completing the pair) or already both stops
+  // (a same-field re-search) -- never the same field alone, which is how
+  // VA-G11's two same-call, same-field, task_ref-omitted searches (outward
+  // vs return pickup) stay on separate tasks instead of colliding.
   private async findActiveTripTaskRef(
     voiceSessionId: string,
+    field: "pickup" | "dropoff",
   ): Promise<string | null> {
     const repo = this.booking?.repository;
     if (!repo?.isEnabled?.()) return null;
     const { rows } = await repo.withTransaction((tx) =>
-      tx.query<{ task_ref: string }>(
-        `SELECT lt.task_ref
+      tx.query<{ task_ref: string; field: string; expires_at: string | null }>(
+        `SELECT lt.task_ref, lt.field, lt.expires_at
          FROM voice.location_task lt
          WHERE lt.voice_session_id = $1
            AND NOT EXISTS (
              SELECT 1 FROM voice.intent i
              WHERE i.voice_session_id = lt.voice_session_id
                AND i.task_ref = lt.task_ref
-           )
-         ORDER BY lt.updated_at DESC
-         LIMIT 1`,
+           )`,
         [voiceSessionId],
       ),
     );
-    return rows[0]?.task_ref ?? null;
+    const opposite = field === "pickup" ? "dropoff" : "pickup";
+    const byTask = new Map<string, { fields: Set<string>; freshest: number }>();
+    for (const row of rows) {
+      const entry = byTask.get(row.task_ref) ?? {
+        fields: new Set<string>(),
+        freshest: Number.NEGATIVE_INFINITY,
+      };
+      entry.fields.add(row.field);
+      const expiresMs = row.expires_at ? Date.parse(row.expires_at) : NaN;
+      if (Number.isFinite(expiresMs))
+        entry.freshest = Math.max(entry.freshest, expiresMs);
+      byTask.set(row.task_ref, entry);
+    }
+    const now = Date.now();
+    const eligible = [...byTask.entries()].filter(
+      ([, entry]) =>
+        entry.freshest > now &&
+        (entry.fields.size === 2 ||
+          (entry.fields.size === 1 && entry.fields.has(opposite))),
+    );
+    return eligible.length === 1 ? eligible[0]![0] : null;
   }
 
   // Peeks at whether pickup/dropoff already share one task with no intent
@@ -1942,6 +1967,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "RESOURCE_NOT_ACCESSIBLE",
         "Cannot bind the proposal to an unsubmitted action in this session.",
         trusted.executionRef,
+      );
+    // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: when prepare_booking's
+    // pickup/dropoff stops do not already share one still-unbound task, the
+    // caller retrying the identical prepare_booking call (as happened in
+    // hosted run 49733750833) only ever gets the same rejection again. Name
+    // the one concrete step that can resolve it -- no passenger input,
+    // address, phone, internal ref or exception detail.
+    const taskBindingConflict = () =>
+      this.rejected(
+        tool,
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Cannot bind the proposal to an unsubmitted action in this session. Call resolve_location again for pickup and dropoff (omit task_ref so both land on the same trip), then retry prepare_booking without task_ref.",
+        trusted.executionRef,
+        {},
+        ["resolve_location"],
       );
     const matchesIntent = (intent: VoiceIntentRecord, operationRef: string) =>
       intent.voiceSessionId === sid &&
@@ -2431,7 +2471,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           !orphanSeededStops &&
           !owners.some((row) => compared.has(row.taskRef))
         )
-          return conflict();
+          return taskBindingConflict();
       }
       const directGen1Edit = directGen1NoSnapshot && matches.length > 0;
       if (

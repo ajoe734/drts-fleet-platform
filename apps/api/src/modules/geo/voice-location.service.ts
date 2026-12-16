@@ -74,8 +74,13 @@ export interface ConversationalLocationStore {
    * `task_ref`, the caller uses this to find the session's one still-
    * uncommitted trip task (if any) instead of minting a fresh task per
    * call, so pickup/dropoff searches for the same trip land on the same
-   * task without depending on the model echoing `task_ref` back. */
-  findActiveTripTaskRef?(voiceSessionId: string): Promise<string | null>;
+   * task without depending on the model echoing `task_ref` back. Scoped
+   * per field so two same-field searches (e.g. VA-G11 outward/return
+   * pickup) never collide onto the same task. */
+  findActiveTripTaskRef?(
+    voiceSessionId: string,
+    field: VoiceLocationField,
+  ): Promise<string | null>;
 }
 
 export type ResolveLocationToolInput =
@@ -435,7 +440,7 @@ export class VoiceLocationService {
       // bound to a different task and made prepare_booking unbindable).
       const taskRef =
         input.task_ref ??
-        (await store.findActiveTripTaskRef?.(voiceSessionId)) ??
+        (await store.findActiveTripTaskRef?.(voiceSessionId, input.field)) ??
         `task_${randomUUID().slice(0, 12)}`;
       const locationTaskRef = `loc_${input.field}_${randomUUID().slice(0, 12)}`;
       const clues = cluesToRecords(input.clues);

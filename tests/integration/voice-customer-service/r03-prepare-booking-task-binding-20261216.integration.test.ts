@@ -428,6 +428,8 @@ describe.skipIf(!connectionString)(
       );
       const data = searchResult.data as Record<string, unknown>;
       expect(data.candidates).toHaveLength(1);
+      // Search alone must never auto-select a winner.
+      expect(data.location_ref).toBeUndefined();
       const locationTaskRef = String(data.location_task_ref);
       const resolutionVersion = Number(data.resolution_version);
       const candidateRef = String(
@@ -459,6 +461,14 @@ describe.skipIf(!connectionString)(
       const { rows } = await pool.query<{ task_ref: string }>(
         "SELECT task_ref FROM voice.location_task WHERE location_ref = $1",
         [locationRef],
+      );
+      return rows[0]?.task_ref;
+    }
+
+    async function taskRefByLocationTaskRef(locationTaskRef: string) {
+      const { rows } = await pool.query<{ task_ref: string }>(
+        "SELECT task_ref FROM voice.location_task WHERE location_task_ref = $1",
+        [locationTaskRef],
       );
       return rows[0]?.task_ref;
     }
@@ -626,15 +636,204 @@ describe.skipIf(!connectionString)(
       );
       expect(prepareResult.outcome).toBe("rejected");
       expect(prepareResult.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
-      // No PII/internal-ID leakage in the rejection, and no order created.
+      // Fixed, actionable next step -- no PII/address/phone/internal ref or
+      // exception detail, so a retry with the same arguments does not loop.
       expect(prepareResult.error_message).toBe(
-        "Cannot bind the proposal to an unsubmitted action in this session.",
+        "Cannot bind the proposal to an unsubmitted action in this session. Call resolve_location again for pickup and dropoff (omit task_ref so both land on the same trip), then retry prepare_booking without task_ref.",
       );
+      expect(prepareResult.suggested_next_actions).toEqual([
+        "resolve_location",
+      ]);
       const { rows: intentRows } = await pool.query(
         `SELECT 1 FROM voice.intent WHERE voice_session_id = $1`,
         [voiceSessionId],
       );
       expect(intentRows).toHaveLength(0);
+    });
+
+    it("mints two separate tasks for two same-field, task_ref-omitted searches in one call (VA-G11 outward/return) without overwriting the first", async () => {
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const voiceSessionId = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(voiceSessionId);
+
+      const outward = await ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "search",
+            field: "pickup",
+            description: "PICKUP_MARKER",
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(outward.outcome, JSON.stringify(outward)).toBe("needs_input");
+      const outwardRef = String(
+        (outward.data as Record<string, unknown>).location_task_ref,
+      );
+
+      const returning = await ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "search",
+            field: "pickup",
+            description: "PICKUP_MARKER",
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(returning.outcome, JSON.stringify(returning)).toBe("needs_input");
+      const returningRef = String(
+        (returning.data as Record<string, unknown>).location_task_ref,
+      );
+
+      const [outwardTaskRef, returningTaskRef] = await Promise.all([
+        taskRefByLocationTaskRef(outwardRef),
+        taskRefByLocationTaskRef(returningRef),
+      ]);
+      expect(outwardTaskRef).toBeTruthy();
+      expect(returningTaskRef).toBeTruthy();
+      // Both omit task_ref and search the same field; they must never
+      // collide onto one task, matching VA-G11's existing in-memory-store
+      // isolation guarantee under the real PG-backed port.
+      expect(returningTaskRef).not.toBe(outwardTaskRef);
+      const { rows: firstRows } = await pool.query(
+        "SELECT field, resolution_version FROM voice.location_task WHERE location_task_ref = $1",
+        [outwardRef],
+      );
+      // The first search's own row is untouched -- no silent ON CONFLICT
+      // overwrite from the second, unrelated search.
+      expect(firstRows).toEqual([{ field: "pickup", resolution_version: 1 }]);
+    });
+
+    it("prepare_booking omitting task_ref never re-binds stops a prior intent already owns", async () => {
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const voiceSessionId = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(voiceSessionId);
+
+      const pickup = await searchAndSelect(ports, voiceSessionId, "pickup");
+      const dropoff = await searchAndSelect(ports, voiceSessionId, "dropoff");
+      const firstPrepare = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: pickup.locationRef,
+            dropoff_location_ref: dropoff.locationRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(firstPrepare.outcome, JSON.stringify(firstPrepare)).toBe("ok");
+
+      // Same two stops, same already-bound task, task_ref omitted again:
+      // must not mint a second intent for stops a prior intent already owns.
+      const secondPrepare = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: pickup.locationRef,
+            dropoff_location_ref: dropoff.locationRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(secondPrepare.outcome).toBe("rejected");
+      const { rows: intentRows } = await pool.query(
+        `SELECT task_ref FROM voice.intent WHERE voice_session_id = $1`,
+        [voiceSessionId],
+      );
+      expect(intentRows).toHaveLength(1);
+    });
+
+    it("rejects a location_ref from a different voice session even with task_ref omitted", async () => {
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const sessionA = await addSession(callId);
+      const sessionB = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(sessionA);
+      await seedNonEmptyDialogueSnapshot(sessionB);
+
+      const pickupA = await searchAndSelect(ports, sessionA, "pickup");
+      const dropoffB = await searchAndSelect(ports, sessionB, "dropoff");
+
+      const prepareResult = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: pickupA.locationRef,
+            dropoff_location_ref: dropoffB.locationRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(sessionB),
+      );
+      expect(prepareResult.outcome).toBe("rejected");
+      const { rows: intentRowsA } = await pool.query(
+        `SELECT 1 FROM voice.intent WHERE voice_session_id = $1`,
+        [sessionA],
+      );
+      const { rows: intentRowsB } = await pool.query(
+        `SELECT 1 FROM voice.intent WHERE voice_session_id = $1`,
+        [sessionB],
+      );
+      expect(intentRowsA).toHaveLength(0);
+      expect(intentRowsB).toHaveLength(0);
+    });
+
+    it("still enforces select's resolution-version CAS when the preceding search omitted task_ref", async () => {
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const voiceSessionId = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(voiceSessionId);
+
+      const searchResult = await ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "search",
+            field: "pickup",
+            description: "PICKUP_MARKER",
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      const data = searchResult.data as Record<string, unknown>;
+      const selectResult = await ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "select",
+            field: "pickup",
+            location_task_ref: String(data.location_task_ref),
+            // Wrong on purpose: the CAS guard must still reject this even
+            // though the search that produced it omitted task_ref.
+            expected_resolution_version: Number(data.resolution_version) + 1,
+            candidate_ref: String(
+              (data.candidates as Array<Record<string, unknown>>)[0]!
+                .candidate_ref,
+            ),
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(selectResult.outcome).not.toBe("ok");
+      const { rows } = await pool.query(
+        "SELECT location_ref FROM voice.location_task WHERE location_task_ref = $1",
+        [String(data.location_task_ref)],
+      );
+      expect(rows[0]?.location_ref ?? null).toBeNull();
     });
   },
 );
