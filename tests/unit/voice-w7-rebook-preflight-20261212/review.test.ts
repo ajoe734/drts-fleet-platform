@@ -2297,7 +2297,7 @@ function gatewayChange(h: Harness, changes: object, task?: unknown) {
       sessionVersion,
       inputEpoch,
       controlOwner: "ai",
-      providerConnectionGeneration: 4,
+      providerConnectionGeneration: 1,
       providerResponseId: "response_change",
       providerCallId: "call_change",
       executionRef: task ? "edit_replacement" : "edit_order",

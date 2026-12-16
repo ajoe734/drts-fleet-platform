@@ -234,6 +234,25 @@ export function fixture({ withMatrix = true } = {}) {
             }
           : {}),
       });
+    } else if (sql.includes("FROM voice.location_task")) {
+      if (
+        sql.includes("location_ref = $2") &&
+        (v[1] === "pickup" || v[1] === "dropoff")
+      ) {
+        return rows({ location_task_ref: `loc_task_${v[1]}` });
+      }
+      return rows();
+    } else if (sql.includes("FROM voice.proposal")) {
+      return rows(
+        ...[...proposals.values()]
+          .filter((p) => p.voiceSessionId === v[0] && p.intentId === v[1])
+          .sort((a, b) => b.proposalVersion - a.proposalVersion)
+          .map((p) => ({
+            proposal_ref: p.proposalRef,
+            proposal_version: p.proposalVersion,
+            status: p.status,
+          })),
+      );
     } else if (
       !/FROM voice\.(session|resource_scope)|INTO voice\.(draft_revision|booking_audit_intent)|FROM crm\.phase1_call_sessions/.test(
         sql,
@@ -291,6 +310,33 @@ export function fixture({ withMatrix = true } = {}) {
     findResourceScopeById: async () => scope,
     findResolvedLocationByRef: async (_sid: string, ref: string) =>
       ref === "pickup" ? pickup : ref === "dropoff" ? dropoff : null,
+    findLocationTaskByRef: async (key: string) => {
+      if (key !== "loc_task_pickup" && key !== "loc_task_dropoff") return null;
+      const field = key === "loc_task_pickup" ? "pickup" : "dropoff";
+      const resolvedLocation = field === "pickup" ? pickup : dropoff;
+      const now = new Date().toISOString();
+      return {
+        locationTaskId: key,
+        locationTaskRef: key,
+        voiceSessionId: sid,
+        taskRef: `seed_${field}`,
+        field,
+        resolutionVersion: 1,
+        resolutionState: "operationally_validated",
+        currentClues: [],
+        rejectedCandidateRefs: [],
+        candidates: [],
+        selectedCandidateRef: null,
+        locationRef: field,
+        locationKind: "address",
+        resolvedLocation,
+        pickupPlan: null,
+        operationalStatus: "eligible",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        createdAt: now,
+        updatedAt: now,
+      };
+    },
     listApplicationEvents: async () => events,
     appendApplicationEvent: async (...args: Parameters<typeof appendEvent>) => {
       const event = await appendEvent(...args);
@@ -519,6 +565,7 @@ export function fixture({ withMatrix = true } = {}) {
       claims: {
         voiceSessionId: sid,
         resourceScopeId: scope.scopeId,
+        routeProfileVersion: session.routeProfileVersion,
         leaseEpoch: session.leaseEpoch,
         servicePrincipalId: "voice",
       } as never,
@@ -529,9 +576,11 @@ export function fixture({ withMatrix = true } = {}) {
         leaseEpoch: session.leaseEpoch,
         inputEpoch: session.inputEpoch,
         resourceScopeId: scope.scopeId,
+        routeProfileVersion: session.routeProfileVersion,
+        sessionVersion: session.sessionVersion,
         ...(name === "respond_to_confirmation" ? speech(utterances[0]!) : {}),
         lastProcessedInputSequence: sequence,
-        providerConnectionGeneration: 4,
+        providerConnectionGeneration: 1,
       } as never,
       authorizedOrderIds: authorized,
       signal,
