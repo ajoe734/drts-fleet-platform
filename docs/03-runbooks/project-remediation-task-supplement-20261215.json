@@ -14,7 +14,14 @@
       "date": "2026-12-15",
       "work_items": ["V15", "V16", "V17", "V18"],
       "based_on_commit": "c85518a966c04a21f1f2c636c75075f4d77d2237",
-      "basis": "Gaps found while verifying the old-test mapping table. Reproduced with the formal VoiceDomainToolPorts and the existing f05-f06-f08-f11 unit harness using a temporary probe that is not committed. PostgreSQL, the HTTP gateway and the media worker were not run."
+      "basis": "Gaps found while verifying the old-test mapping table. Reproduced with the formal VoiceDomainToolPorts and the existing f05-f06-f08-f11 unit harness using a temporary probe that is not committed. PostgreSQL, the HTTP gateway and the media worker were not run.",
+      "updates": [
+        {
+          "date": "2026-12-16",
+          "work_items": ["V18"],
+          "note": "PR #3887 at ca20c37dd0 already implements the order-status check for changes and is not merged; dev at 43adef5e94 still has the defect. V18 now covers the missing tests, the PostgreSQL check and the product decision. Same temporary-probe method, not committed."
+        }
+      ]
     }
   ],
   "execution_document": "docs/03-runbooks/project-remediation-work-items-20261215.md",
@@ -1363,12 +1370,12 @@
         "finalizeDriverTaskCompletionInTransaction"
       ],
       "implementation_steps": [
-        "現況缺陷：改單提案建立後、來電者確認前，訂單若轉為已完成，確認仍回成功並改掉訂單內容。已用正式 domain 加測試替身重現：狀態維持 completed，行李數由 0 變 2。真 PG 尚未重現。取消在相同情況會正確拒絕，但沒有測試。",
+        "現況缺陷：改單提案建立後、來電者確認前，訂單若轉為已完成，確認仍回成功並改掉訂單內容。已用正式 domain 加測試替身重現：狀態維持 completed，行李數由 0 變 2。2026-12-16 以同一組測試重驗：dev（43adef5e94）仍有缺陷；#3887（ca20c37dd0）會拒絕且不改訂單，鎖定時才轉換狀態也一樣。真 PG 尚未重現。取消在相同情況會正確拒絕，但沒有測試。",
         "原因：改單在確認時只比對版本，不檢查狀態；依程式追讀，完成行程的寫入不會遞增 aggregateVersion，版本比對因此擋不住。",
-        "修法：改單在前置讀取與 commitVoiceOrderMutation 已鎖定的資料列上各檢查一次狀態，與 prepare_booking_change 共用同一個判斷。訂單已完成或已取消時回 ORDER_VERSION_CHANGED，不寫入。",
+        "修法：改單在前置讀取與 commitVoiceOrderMutation 已鎖定的資料列上各檢查一次狀態，與 prepare_booking_change 共用同一個判斷，不符就拒絕且不寫入。#3887 的 canPrepareVoiceChange 已照此實作；它與 dev 在這個檔案有衝突，解衝突後須確認三處呼叫都還在。前置讀取時它回 CAPABILITY_UNAVAILABLE，訊息是「原派車或資格已變更」，鎖定後才回 ORDER_VERSION_CHANGED；由 owner 確認模型能如實告知來電者訂單已完成或已取消，必要時統一為 ORDER_VERSION_CHANGED。",
         "不要只靠在完成行程時遞增版本來修。那會影響派遣等其他寫入者，也不能取代狀態檢查。",
-        "行程進行中（on_trip、proof_pending）能否改單由產品定案。目前 prepare 與確認都沒有擋，不得自行推定。",
-        "補測試：改單與取消，分別在版本相同但狀態為已完成、已取消時確認；PG 測試另驗前置讀取之後、取得鎖之前訂單才完成的情況。"
+        "司機出發後（enroute_pickup、arrived_pickup、on_trip、proof_pending）能否改單由產品定案，不得自行推定。目前 dev 的 prepare 與確認都沒有擋，#3887 則已先做成一律拒絕；須由產品確認或要求調整，並留下決定紀錄。",
+        "補測試：改單與取消，分別在版本相同但狀態為已完成、已取消時確認；PG 測試另驗前置讀取之後、取得鎖之前訂單才完成的情況。#3887 已測司機出發後的改單，但還沒有已完成、已取消的案例。"
       ],
       "reuse_targets": [
         "取消流程在鎖定前後各檢查一次的既有做法",
@@ -1385,7 +1392,7 @@
         "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts"
       ],
       "depends_on_work_items": [],
-      "coordination": "現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。#3887 修改同一檔案，且目前同樣沒有這項檢查，須先排定順序。若判定需要修改 owned-mobility.service.ts，先與 P02、V08 協調。",
+      "coordination": "現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。改單的狀態檢查已由 #3887 在同一檔案實作（2026-12-16 依 ca20c37dd0 核對，尚未合併），本項不另派第二位 writer 重做，只負責補測試、真 PG 驗證與產品決定。若 #3887 最後不合併或拆掉這項檢查，才由本項實作。若判定需要修改 owned-mobility.service.ts，先與 P02、V08 協調。",
       "positive_acceptance": [
         "未完成的訂單改單與取消行為不變",
         "狀態改變時模型會收到訂單已變更的結果，可如實告知來電者"

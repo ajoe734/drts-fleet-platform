@@ -11,6 +11,8 @@
 - [清理的逐組測試承接與未完邊界](../04-uat/voice-factory-cleanup-verification-20261215.md)
 
 > **2026-12-15 後續補充（Claude 複核）：** V15–V18 是核對舊測試對照表時找到的缺口，原本共 39 份。各項第 1 步的「重現」使用正式 domain 與既有 unit harness 的臨時測試，測試未提交；真 PG、HTTP gateway 與 media worker 都沒有實跑。
+>
+> **2026-12-16 更新（Claude 複核）：** V18 的改單狀態檢查已由 [#3887](https://github.com/ajoe734/drts-fleet-platform/pull/3887) 實作，尚未合併，`dev` 仍有缺陷。V18 只剩補測試、真 PG 驗證與產品決定，不要另外重做同一個修正。
 
 ## 1. 如何正式交給開發團隊
 
@@ -1041,17 +1043,17 @@
 - 正式符號／邊界：`executeConfirmedProposalEffect（change_booking、cancel_booking）`、`isOrderCancelableWindow`、`commitVoiceOrderMutation`、`finalizeDriverTaskCompletionInTransaction`
 - 寫入範圍：`apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts`；`tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts`；`tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts`
 - 硬相依：此切片的起始工作無新增整卡硬相依；保留原任務實際相依，具體整合里程碑如下。
-- 協調：現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。#3887 修改同一檔案，且目前同樣沒有這項檢查，須先排定順序。若判定需要修改 owned-mobility.service.ts，先與 P02、V08 協調。
+- 協調：現行 Supervisor 核對原卡/歸檔與 writer；同一檔案同時只給一位 writer，其他 agent 可先交契約、測試資料或唯讀審查。改單的狀態檢查已由 #3887 在同一檔案實作（2026-12-16 依 ca20c37dd0 核對，尚未合併），本項不另派第二位 writer 重做，只負責補測試、真 PG 驗證與產品決定。若 #3887 最後不合併或拆掉這項檢查，才由本項實作。若判定需要修改 owned-mobility.service.ts，先與 P02、V08 協調。
 - 相關 PR：[#3761](https://github.com/ajoe734/drts-fleet-platform/pull/3761)、[#3887](https://github.com/ajoe734/drts-fleet-platform/pull/3887)
 
 **實作與交付步驟**
 
-1. 現況缺陷：改單提案建立後、來電者確認前，訂單若轉為已完成，確認仍回成功並改掉訂單內容。已用正式 domain 加測試替身重現：狀態維持 completed，行李數由 0 變 2。真 PG 尚未重現。取消在相同情況會正確拒絕，但沒有測試。
+1. 現況缺陷：改單提案建立後、來電者確認前，訂單若轉為已完成，確認仍回成功並改掉訂單內容。已用正式 domain 加測試替身重現：狀態維持 completed，行李數由 0 變 2。2026-12-16 以同一組測試重驗：dev（43adef5e94）仍有缺陷；#3887（ca20c37dd0）會拒絕且不改訂單，鎖定時才轉換狀態也一樣。真 PG 尚未重現。取消在相同情況會正確拒絕，但沒有測試。
 2. 原因：改單在確認時只比對版本，不檢查狀態；依程式追讀，完成行程的寫入不會遞增 aggregateVersion，版本比對因此擋不住。
-3. 修法：改單在前置讀取與 commitVoiceOrderMutation 已鎖定的資料列上各檢查一次狀態，與 prepare_booking_change 共用同一個判斷。訂單已完成或已取消時回 ORDER_VERSION_CHANGED，不寫入。
+3. 修法：改單在前置讀取與 commitVoiceOrderMutation 已鎖定的資料列上各檢查一次狀態，與 prepare_booking_change 共用同一個判斷，不符就拒絕且不寫入。#3887 的 canPrepareVoiceChange 已照此實作；它與 dev 在這個檔案有衝突，解衝突後須確認三處呼叫都還在。前置讀取時它回 CAPABILITY_UNAVAILABLE，訊息是「原派車或資格已變更」，鎖定後才回 ORDER_VERSION_CHANGED；由 owner 確認模型能如實告知來電者訂單已完成或已取消，必要時統一為 ORDER_VERSION_CHANGED。
 4. 不要只靠在完成行程時遞增版本來修。那會影響派遣等其他寫入者，也不能取代狀態檢查。
-5. 行程進行中（on_trip、proof_pending）能否改單由產品定案。目前 prepare 與確認都沒有擋，不得自行推定。
-6. 補測試：改單與取消，分別在版本相同但狀態為已完成、已取消時確認；PG 測試另驗前置讀取之後、取得鎖之前訂單才完成的情況。
+5. 司機出發後（enroute_pickup、arrived_pickup、on_trip、proof_pending）能否改單由產品定案，不得自行推定。目前 dev 的 prepare 與確認都沒有擋，#3887 則已先做成一律拒絕；須由產品確認或要求調整，並留下決定紀錄。
+6. 補測試：改單與取消，分別在版本相同但狀態為已完成、已取消時確認；PG 測試另驗前置讀取之後、取得鎖之前訂單才完成的情況。#3887 已測司機出發後的改單，但還沒有已完成、已取消的案例。
 
 **沿用能力**
 
