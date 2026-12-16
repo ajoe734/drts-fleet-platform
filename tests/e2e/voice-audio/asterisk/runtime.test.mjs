@@ -830,6 +830,62 @@ test("startRuntime treats a probePreStart that returns a rejected promise as a b
   assert.equal(result.detail, "probe rejected");
 });
 
+// F2/F4 (round-10) companion, `probePreStart` path: the same throwing
+// -`message` error as the `driver.spawn()` throw (:3966 above) and the
+// asynchronous process "error" event (:3996 above), this time delivered as
+// the value a synchronously-throwing `probePreStart` throws. `describeError`
+// reads `error instanceof Error`/`error.message` inside its own try (see the
+// round-10 F2/F4 fix) regardless of which of this module's three call sites
+// hits it, so this must settle the same bounded `pre_start_probe_error` way,
+// never escape uncaught.
+test("startRuntime treats a probePreStart that throws an error whose own message getter throws as a bounded failure, never an unhandled throw", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const thrown = Object.defineProperty(new Error("placeholder"), "message", {
+    get() {
+      throw new Error("message read failed");
+    },
+  });
+  const driver = driverFor(process_, {
+    probePreStart: () => {
+      throw thrown;
+    },
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "pre_start_probe_error");
+  assert.equal(result.detail, "non_stringifiable_error");
+});
+
+// Same companion, `probePreStart`'s returned promise rejecting instead of
+// throwing synchronously (the rejected-promise counterpart just above).
+test("startRuntime treats a probePreStart whose rejected promise carries a throwing-message error as a bounded failure, never an unhandled rejection", async () => {
+  const ns = freshNamespace();
+  const process_ = new FakeProcess();
+  const thrown = Object.defineProperty(new Error("placeholder"), "message", {
+    get() {
+      throw new Error("message read failed");
+    },
+  });
+  const driver = driverFor(process_, {
+    probePreStart: () => Promise.reject(thrown),
+  });
+  const result = await startRuntime({
+    isolation: isolation(ns),
+    build: build(ns),
+    driver,
+    readyTimeoutMs: 1000,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "pre_start_probe_error");
+  assert.equal(result.detail, "non_stringifiable_error");
+});
+
 // --- concurrent stop/cancel: exactly one release, one shared result -------
 
 test("two concurrent stopRuntime calls on a slow-to-exit process resolve to the exact same result", async () => {
@@ -4287,6 +4343,100 @@ test("stopRuntime reports a bounded stop_timeout, never a false stopped, when th
     process_.calls,
     [],
     "a process whose exit is already (late) confirmed is never signalled",
+  );
+});
+
+// --- Round-12 retained-rejection fixes (Gemini2 review on
+// 2d950d32c3892aad24e99d2118d13465a702d9a1, round-12 return of PR #4032) ---
+
+// F2/F3 (round-12): `terminate()`'s SIGKILL escalation branch dropped
+// `entry.exitInfo` whenever `safeKill(child, "SIGKILL")` itself synchronously
+// caused the process to exit (`attachExitTracking`'s `onExit` writes
+// `entry.exitInfo` synchronously from the "exit" event) *after* the shared
+// `backstop` promise from the SIGTERM phase above had already settled
+// `{ settled: false }` — which it necessarily has, the only way this branch
+// is even reached with `afterTerm.settled` false in the first place being
+// that real time already ran past `realDeadlineAtMs` by then.
+// `Promise.race([exited.then(...), killDelay.then(...), backstop])` resolves
+// from whichever constituent promise's `.then()` handler was queued first;
+// an *already-settled* `backstop` always wins that race over a *brand-new*
+// `.then()` call on `exited` (even though `exited` itself is, by this point,
+// also already resolved) — see this file's own repro below. The old shape
+// reported `{ confirmed: false }` with no `exitInfo` at all, even though
+// this module already knew, synchronously, that the process was gone;
+// `release()`'s own `if (result.exitInfo)` branch then never ran, so
+// `entry.detachExitTracking()`/`entry.process = null` never happened either
+// — and the "exit" event that would otherwise trigger `lateCleanupPending`'s
+// own catch-up cleanup had already fired, once, permanently, and will never
+// fire again. Both the dangling "error" listener and the process handle
+// itself leaked for the entry's whole remaining lifetime. Fixed: `terminate()`
+// now returns `entry.exitInfo` (through the same `withinDeadline` check)
+// immediately after the `safeKill(child, "SIGKILL")` call that may have just
+// set it, before ever reaching the vulnerable race; and the race's own final
+// fallback also now carries `entry.exitInfo` forward (as `confirmed: false`,
+// never backfilled into success) instead of discarding it, in case it is
+// set on some later tick the immediate post-kill check still misses.
+test("stopRuntime detaches the error listener and releases the process handle for garbage collection, even when SIGKILL itself confirms exit synchronously after the backstop has already elapsed", async (t) => {
+  if (typeof global.gc !== "function") {
+    t.skip(
+      "requires node --expose-gc (see runtime.md's offline verification commands)",
+    );
+    return;
+  }
+  class SlowTermThenSyncKillProcess extends FakeProcess {
+    kill(signal) {
+      this.calls.push(signal);
+      if (signal === "SIGTERM") {
+        // Busy-wait past stopTimeoutMs (20ms) + the real backstop's own
+        // BACKSTOP_HEADROOM_MS (50ms) = 70ms, without ever confirming exit
+        // on SIGTERM itself — this is what makes the shared `backstop`
+        // promise already settled by the time terminate() reaches its
+        // SIGKILL escalation below.
+        const until = Date.now() + 90;
+        while (Date.now() < until) {
+          // Simulate a slow SIGTERM handler that never actually exits.
+        }
+        return;
+      }
+      // SIGKILL confirms exit synchronously, before safeKill() itself
+      // returns — the exact ordering this finding depends on.
+      this.emit("exit", null, signal);
+    }
+  }
+  async function runAndWeaken() {
+    const ns = freshNamespace();
+    const process_ = new SlowTermThenSyncKillProcess();
+    const driver = driverFor(process_, {
+      probePreStart: () => preStart(ns),
+      stopGraceMs: 10,
+    });
+    await startRuntime({
+      isolation: isolation(ns),
+      build: build(ns),
+      driver,
+      readyTimeoutMs: 1000,
+      stopTimeoutMs: 20,
+    });
+    const result = await stopRuntime(ns);
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "stop_timeout");
+    assert.deepEqual(process_.calls, ["SIGTERM", "SIGKILL"]);
+    assert.equal(
+      process_.listenerCount("error"),
+      0,
+      "the error listener must be detached once this module knows the process is gone, even on a bounded timeout result",
+    );
+    return new WeakRef(process_);
+  }
+  const ref = await runAndWeaken();
+  for (let i = 0; i < 10; i += 1) {
+    global.gc();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(
+    ref.deref(),
+    undefined,
+    "a SIGKILL-confirmed exit must still detach tracking and drop entry.process, even when the shared backstop settled first",
   );
 });
 

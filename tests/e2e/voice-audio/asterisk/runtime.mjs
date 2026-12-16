@@ -908,6 +908,29 @@ async function terminate(entry, realDeadlineAtMs, exitedBeforeRelease) {
     }
 
     if (!entry.exitInfo) safeKill(child, "SIGKILL");
+    // `safeKill`'s own `child.kill()` call may itself synchronously emit
+    // "exit" (see `attachExitTracking`'s `onExit`, which writes
+    // `entry.exitInfo` synchronously from that event) — most visibly from an
+    // injected test double, but nothing here assumes a real OS process
+    // could not do the same. When that already happened, the `Promise.race`
+    // below is not safe to reach: `backstop` is this same shared promise
+    // from the SIGTERM race above, and once real time has already run past
+    // `realDeadlineAtMs` (the only way this line is even reached with
+    // `afterTerm.settled` false) that `backstop` is *already resolved* —
+    // long before the brand-new `exited.then(...)` below even exists. A
+    // `Promise.race` between an already-settled promise and a newly
+    // -attached `.then()` on another already-settled promise always
+    // resolves from whichever was settled (and had `.then()` called on it)
+    // first, which here is the already-resolved `backstop`, not the
+    // just-created `exited.then(...)` — so the race below would report
+    // `{ confirmed: false }` and silently drop the `exitInfo` this module
+    // already has in hand. Returning it directly here, through the same
+    // `withinDeadline` every other branch uses, keeps the "late exit is
+    // reported as a timeout but still carries `exitInfo`" invariant intact
+    // instead of losing it to this ordering race.
+    if (entry.exitInfo) {
+      return withinDeadline({ confirmed: true, exitInfo: entry.exitInfo });
+    }
 
     const killDelay = delay(Math.max(realDeadlineAtMs - Date.now(), 0));
     const afterKill = await Promise.race([
@@ -916,8 +939,16 @@ async function terminate(entry, realDeadlineAtMs, exitedBeforeRelease) {
       backstop,
     ]);
     killDelay.cancel();
-    return afterKill.settled
-      ? withinDeadline({ confirmed: true, exitInfo: afterKill.exitInfo })
+    if (afterKill.settled) {
+      return withinDeadline({ confirmed: true, exitInfo: afterKill.exitInfo });
+    }
+    // Same ordering hazard as above can still surface here even though the
+    // immediate post-`safeKill` check just missed it (e.g. the exit arrived
+    // a tick later, still before `afterKill` settled): never discard
+    // `entry.exitInfo` once it exists, even while reporting the bounded
+    // timeout this attempt actually observed.
+    return entry.exitInfo
+      ? { confirmed: false, exitInfo: entry.exitInfo }
       : { confirmed: false };
   } finally {
     clearTimeout(backstopTimer);
