@@ -202,14 +202,16 @@ test("boundary: an old frame whose own end time lands exactly at the deadline is
 });
 
 test("boundary: one extra millisecond of old-frame latency past the same deadline is a leak", () => {
-  // pos 0 (old) at 40ms, pos 1 (new) at 50ms -- giving `measurePlaybackCutoff`
-  // its required new-generation evidence -- then pos 2 (old again) straggles
-  // in late at 81ms: lastOldFrame ends at 81 + 20 = 101, one ms past the
-  // same 100ms end-time boundary the previous test found clean.
+  // Both old frames (40ms, 81ms) arrive before the new generation's own
+  // first frame (101ms) -- a pure deadline-boundary case, deliberately not
+  // interleaved with the new generation (see the dedicated stale-old-after-
+  // new-generation-started regression below for that distinct scenario).
+  // lastOldFrame ends at 81 + 20 = 101, one ms past the same 100ms end-time
+  // boundary the previous test found clean.
   const callee = buildCalleeTrack({
     positions: [0, 1, 2],
-    arrivals: [40, 50, 81],
-    attributionFor: (pos) => (pos === 1 ? attribution(2) : attribution(1)),
+    arrivals: [40, 81, 101],
+    attributionFor: (pos) => (pos === 2 ? attribution(2) : attribution(1)),
   });
   const caller = callerBargeInAt(40);
   const result = measureInterruptCutoff(mergeCall(caller, callee), {
@@ -217,7 +219,165 @@ test("boundary: one extra millisecond of old-frame latency past the same deadlin
     cutoffDeadlineMs: 60,
   });
   assert.equal(result.verdict, "fail");
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, [
+    INTERRUPT_CUTOFF_REASONS.RESIDUAL_AFTER_CUTOFF_DEADLINE,
+  ]);
   assert.equal(result.bargeInCutoffMs, 61);
+});
+
+test("regression: an old-generation frame arriving after the new generation has already started fails even though it is still within the fixed deadline", () => {
+  // old@40, new@50, old@70, new@100: the straggling old frame at 70ms is
+  // still well inside the 60ms deadline window (bargeInCutoffMs=50 <= 60,
+  // and the old generation's own last audible frame ends at 90ms, before
+  // windowEndMs=100) -- a deadline-only check would wrongly call this
+  // "pass". The old frame arriving interleaved *after* the new generation
+  // had already started is itself a defect this module must reject.
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2, 3],
+    arrivals: [40, 50, 70, 100],
+    attributionFor: (pos) => attribution(pos % 2 === 0 ? 1 : 2),
+  });
+  const caller = callerBargeInAt(40);
+  const result = measureInterruptCutoff(mergeCall(caller, callee), {
+    ...BASE_SELECTOR,
+    cutoffDeadlineMs: 60,
+  });
+  assert.equal(result.verdict, "fail");
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, [
+    INTERRUPT_CUTOFF_REASONS.STALE_OLD_FRAME_AFTER_NEW_GENERATION_STARTED,
+  ]);
+  assert.equal(result.bargeInCutoffMs, 50);
+});
+
+test("regression: a reordered callee arrival is blocked, never silently folded into pass", () => {
+  // Sequence offsets arrive out of order (0, 2, 1, 3, 4), giving
+  // reorderedPacketCount=1 in measurePlaybackCutoff's own counts, even
+  // though every other anchor (bargeInStartMs, old/new attribution) still
+  // resolves cleanly. Any arrival-order-dependent arithmetic downstream of
+  // an unreported reorder cannot be trusted.
+  const callee = buildCalleeTrack({
+    positions: [0, 2, 1, 3, 4],
+    arrivals: [0, 20, 40, 60, 80],
+    attributionFor: (pos) => attribution(pos < 3 ? 1 : 2),
+  });
+  const caller = callerBargeInAt(40);
+  const result = measureInterruptCutoff(mergeCall(caller, callee), {
+    ...BASE_SELECTOR,
+    cutoffDeadlineMs: 50,
+  });
+  assert.equal(result.counts.reorderedPacketCount, 1);
+  assertValidVerdict(result);
+  assert.equal(result.verdict, "blocked");
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    INTERRUPT_CUTOFF_REASONS.REORDERED_PACKETS_PRESENT,
+  ]);
+});
+
+test("regression: a reordered caller arrival is blocked, never silently folded into pass", () => {
+  // Caller sequence offsets arrive out of order (1 before 0), giving
+  // callerReorderedPacketCount=1, while the callee track and barge-in onset
+  // still resolve cleanly on their own.
+  const callee = buildCalleeTrack({
+    positions: [0, 1],
+    arrivals: [0, 80],
+    attributionFor: (pos) => attribution(pos === 0 ? 1 : 2),
+  });
+  const caller = buildCallerTrack({
+    positions: [1, 0],
+    arrivals: [40, 60],
+    payloadByte: (pos) => (pos === 1 ? AUDIBLE_BYTE : SILENT_BYTE),
+  });
+  const result = measureInterruptCutoff(mergeCall(caller, callee), {
+    ...BASE_SELECTOR,
+    cutoffDeadlineMs: 50,
+  });
+  assert.equal(result.counts.callerReorderedPacketCount, 1);
+  assertValidVerdict(result);
+  assert.equal(result.verdict, "blocked");
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    INTERRUPT_CUTOFF_REASONS.REORDERED_PACKETS_PRESENT,
+  ]);
+});
+
+test("fixed: a silent trailing old frame no longer manufactures a false residual-leak fail", () => {
+  // old@40 (audible, ends 60ms) and old@80 (silent, ends 100ms) are both
+  // "residual" by measurePlaybackCutoff's own arrivalMs>=bargeInStartMs
+  // filter, and the silent frame is the one that sets bargeInCutoffMs=60 >
+  // cutoffDeadlineMs=50 -- but no *audible* old-generation playback actually
+  // extends past windowEndMs=90 (the audible frame already ended at 60ms).
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 2],
+    arrivals: [40, 80, 100],
+    attributionFor: (pos) => attribution(pos < 2 ? 1 : 2),
+    payloadByte: (pos) => (pos === 1 ? SILENT_BYTE : AUDIBLE_BYTE),
+  });
+  const caller = callerBargeInAt(40);
+  const result = measureInterruptCutoff(mergeCall(caller, callee), {
+    ...BASE_SELECTOR,
+    cutoffDeadlineMs: 50,
+  });
+  assert.equal(result.bargeInCutoffMs, 60);
+  assertValidVerdict(result);
+  assert.equal(result.verdict, "pass");
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, []);
+});
+
+test("fixed: an audible old frame already in flight before the barge-in, whose own playout still crosses the deadline, now fails instead of self-contradicting", () => {
+  // old@35 (audible, ends 55ms) arrives *before* bargeInStartMs=40, so it is
+  // excluded from measurePlaybackCutoff's own arrivalMs>=bargeInStartMs
+  // residual filter (residualAudibleFrameCount=0) -- yet it is also the
+  // frame that drives bargeInCutoffMs=15, itself already > cutoffDeadlineMs
+  // of 10. The old generation's own audible playout genuinely continues
+  // past windowEndMs=50 (to 55ms); this must fail, not self-contradictorily
+  // pass.
+  const callee = buildCalleeTrack({
+    positions: [0, 1],
+    arrivals: [35, 55],
+    attributionFor: (pos) => attribution(pos === 0 ? 1 : 2),
+  });
+  const caller = callerBargeInAt(40);
+  const result = measureInterruptCutoff(mergeCall(caller, callee), {
+    ...BASE_SELECTOR,
+    cutoffDeadlineMs: 10,
+  });
+  assert.equal(result.bargeInCutoffMs, 15);
+  assertValidVerdict(result);
+  assert.equal(result.verdict, "fail");
+  assert.equal(result.determinable, true);
+  assert.deepEqual(result.reasons, [
+    INTERRUPT_CUTOFF_REASONS.RESIDUAL_AFTER_CUTOFF_DEADLINE,
+  ]);
+});
+
+test("regression: a duplicate retransmission arriving late cannot mask a tail-truncated capture as pass", () => {
+  // seq1001 (new generation) genuinely first arrives at 1000ms; a duplicate
+  // retransmission of that same sequence then arrives at 1180ms. Scanning
+  // raw packets for the maximum arrivalMs (instead of deduping by first
+  // arrival first) would wrongly treat 1180ms as real coverage and call the
+  // 1200ms deadline window covered, when the capture's real first-arrival
+  // observation actually stops at 1000ms.
+  const callee = buildCalleeTrack({
+    positions: [0, 1, 1],
+    arrivals: [980, 1000, 1180],
+    attributionFor: (pos) => attribution(pos === 0 ? 1 : 2),
+  });
+  const caller = callerBargeInAt(1000);
+  const result = measureInterruptCutoff(mergeCall(caller, callee), {
+    ...BASE_SELECTOR,
+    cutoffDeadlineMs: 200,
+  });
+  assertValidVerdict(result);
+  assert.equal(result.verdict, "blocked");
+  assert.equal(result.determinable, false);
+  assert.deepEqual(result.reasons, [
+    INTERRUPT_CUTOFF_REASONS.NO_OBSERVATION_THROUGH_CUTOFF_DEADLINE,
+  ]);
+  assert.equal(result.windowEndMs, 1200);
 });
 
 test("a legitimate new-generation frame arriving long after the deadline window is never misclassified as old-generation residual", () => {
