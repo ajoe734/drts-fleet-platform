@@ -21,6 +21,7 @@ const keywords = {
   affirm: /[沒没][錯错]/,
   confirm: /照[這这][樣样]/,
   reject: /不要|不用/,
+  pardon: /[沒没][聽听][清清]楚/,
 };
 export function intelligible(branch, value) {
   return (

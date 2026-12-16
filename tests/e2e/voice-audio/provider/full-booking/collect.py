@@ -35,7 +35,7 @@ Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
 caller = report.get("caller", {})
 checks = caller.get("checks", {})
 branches = {"request", "pickup", "dropoff", "route", "party", "timing",
-            "contact", "repeat", "affirm", "confirm", "reject"}
+            "contact", "repeat", "affirm", "confirm", "reject", "pardon"}
 if (caller.get("synthesizer") != "sherpa-onnx-melo-tts-zh_en"
         or not re.fullmatch(r"[a-f0-9]{64}", caller.get("model_sha256", ""))
         or set(checks) != branches or not all(value is True for value in checks.values())):

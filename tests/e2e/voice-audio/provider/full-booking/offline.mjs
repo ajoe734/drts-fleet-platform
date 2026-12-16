@@ -23,6 +23,7 @@ import {
   answerQuestion,
   usageSample,
   maxTurns,
+  pardonLimit,
 } from "./policy.mjs";
 import { priorSpend } from "./prior-spend.mjs";
 import { geocode } from "./maps.mjs";
@@ -450,6 +451,22 @@ test("branch on actual question, never on a verbal request to confirm alone", ()
     () => nextTurn({ ...args, history: Array(maxTurns).fill("request") }),
     /turn_limit/,
   );
+});
+
+test("an unmapped question earns at most pardonLimit retries, never on silence", () => {
+  assert.equal(answerQuestion(" ", []), null);
+  assert.equal(answerQuestion("", []), null);
+  for (let used = 0; used < pardonLimit; used++)
+    assert.equal(
+      answerQuestion("今天天氣真好", Array(used).fill("pardon")),
+      "pardon",
+    );
+  assert.equal(
+    answerQuestion("今天天氣真好", Array(pardonLimit).fill("pardon")),
+    null,
+  );
+  // A pardon never leaks into the final decision or masks a real field.
+  assert.equal(answerQuestion("上車在哪裡", ["pardon", "pardon"]), "pickup");
 });
 
 test("affirm only follows an already-given answer that names no contradicting street", () => {
@@ -1250,6 +1267,12 @@ test("unrestricted recognition must identify the requested service, both roads a
   assert.ok(!intelligible("route", phrases.dropoff));
   assert.ok(!intelligible("confirm", phrases.reject));
   assert.ok(!intelligible("reject", phrases.confirm));
+  // The pardon retry keyword must never be confused with the decision
+  // keywords it is allowed to precede, in either direction.
+  for (const decisive of ["request", "confirm", "reject", "affirm"]) {
+    assert.ok(!intelligible("pardon", phrases[decisive]));
+    assert.ok(!intelligible(decisive, phrases.pardon));
+  }
 });
 
 test("preflight checks the exact queued frames once, rejects partial recognition, emits no text or bytes", async () => {
@@ -1338,8 +1361,28 @@ test("stalls distinguish missing responses, ASR, unmapped questions, and handoff
     ...pending,
     session: { ...pending.session, confirmation_state: "absent" },
   };
+  // Silence still falls straight to no_branch/asr_empty; it never spends a
+  // pardon retry on a question the caller could not even hear.
   assert.equal(nextTurn({ ...args, question: " " }), null);
-  assert.equal(nextTurn({ ...args, question: "天氣如何" }), null);
+  // An unmapped but audible question gets up to pardonLimit retries asking
+  // the AI to repeat itself before the call gives up as no_branch.
+  assert.equal(nextTurn({ ...args, question: "天氣如何" }), "pardon");
+  assert.equal(
+    nextTurn({
+      ...args,
+      question: "天氣如何",
+      history: [...args.history, ...Array(pardonLimit - 1).fill("pardon")],
+    }),
+    "pardon",
+  );
+  assert.equal(
+    nextTurn({
+      ...args,
+      question: "天氣如何",
+      history: [...args.history, ...Array(pardonLimit).fill("pardon")],
+    }),
+    null,
+  );
   assert.equal(
     nextTurn({ ...args, question: "從哪出發要去哪裡", history: ["request"] }),
     "route",

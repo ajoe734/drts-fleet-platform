@@ -106,7 +106,13 @@ export const phrases = Object.freeze({
   affirm: "對，沒錯",
   confirm: "好，照這樣",
   reject: "不要，先不用",
+  pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
 });
+
+// A real caller asks the driver's AI to repeat itself at most twice before
+// giving up; a third unmapped question still stalls as no_branch rather
+// than loop forever on a question this script can never recognize.
+export const pardonLimit = 2;
 
 const confirmPhrasing = /確認|确认|正確|正确|核對|核对|對嗎|对吗/;
 const PICKUP_STREET = "中山路";
@@ -157,6 +163,8 @@ export function answerQuestion(text, previous) {
   if (confirmPhrasing.test(q)) return "repeat";
   if (/[幫帮]您叫[車车]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(q))
     return "request";
+  if (q && previous.filter((t) => t === "pardon").length < pardonLimit)
+    return "pardon";
   return null;
 }
 
