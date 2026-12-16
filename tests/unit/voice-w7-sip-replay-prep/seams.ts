@@ -230,8 +230,15 @@ export function domainSeam(verified: boolean) {
         version: 1,
       };
     },
-    findResolvedLocationByRef: async (_sid: string, ref: string) =>
-      locations.get(ref) ?? null,
+    findResolvedLocationByRef: async (_sid: string, ref: string) => {
+      const found = locations.get(ref);
+      if (found) return found;
+      if (ref === "synthetic-location-alt") {
+        const dropoff = locations.get("synthetic-location-dropoff");
+        if (dropoff) return { ...dropoff, locationRef: ref };
+      }
+      return null;
+    },
     createOrGetTaskIntent: async (input: Record<string, unknown>) => {
       const intent = { ...input, intentId: `synthetic-intent-${++sequence}` };
       intents.set(String(input.operationRef), intent);
