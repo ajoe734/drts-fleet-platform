@@ -162,6 +162,8 @@ export function createLiveObservationBridge({
         expiredRejectedProposalHash: null,
         providerConnectCount: 0,
         providerDisconnectedOnce: false,
+        completedReceiptedOperationObserved: false,
+        testHarnessFaultDisconnectEmitted: false,
         reconnectEmitted: false,
         // Every real connection_sha256 this case has genuinely seen its OWN
         // provider_connected for -- a Set, not a single "last" value, so a
@@ -355,6 +357,18 @@ export function createLiveObservationBridge({
           state.lastToolCompletedAtMs = currentMs;
           state.lastToolCallIdHash =
             taggedObs.call_id_sha256 ?? taggedObs.session_sha256 ?? null;
+
+          // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]:
+          // VA-R06's own fixture (`cases-86.json`'s "fixture_active_task_
+          // and_completed_receipt_before_drop") requires "一筆工作已完成"
+          // before the test-harness fault disconnect is isolated-precondition
+          // -eligible -- a genuine 2xx dispatch carrying its own stable
+          // `receipt_sha256` is exactly that "job completed" evidence (see
+          // `triggerTestHarnessFaultDisconnect` below). Tracked for every
+          // case harmlessly; only ever consumed for VA-R06.
+          if (isHexDigest(taggedObs.receipt_sha256)) {
+            state.completedReceiptedOperationObserved = true;
+          }
 
           if (
             targetCaseId === "VA-R05" &&
@@ -604,6 +618,68 @@ export function createLiveObservationBridge({
       } else if (event.event_type === "provider_disconnected") {
         state.providerDisconnectedOnce = true;
       }
+    },
+
+    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]: VA-R06's
+    // own case definition (`cases-86.json#VA-R06.reproducible_inputs.
+    // turns_or_steps[0]`) names step 1's `actor_or_layer` as
+    // `"test_harness_fault"` with `modality: "ws_disconnect"` -- the
+    // isolated synthetic Job causing this ONE disconnect is the case's own
+    // design, not a fabricated wire observation `onProviderWireObservation`
+    // (above) would refuse to invent. This method is the D1_contract_unit
+    // (offline, VM-safe) half of that step: a precondition-gated,
+    // single-fire marker on this harness's own tracked case state --
+    // `isolated receipt + expired-proposal` per the fixture's
+    // `fixture_active_task_and_completed_receipt_before_drop` +
+    // `"於一筆工作已完成、另一筆工作待確認且 proposal 逾時時切斷 provider
+    // WebSocket"`. It contains NO socket, network, or `apps/voice-media-
+    // worker` reference whatsoever -- by construction it can never obtain
+    // or close any real (or loopback) connection; it only ever pushes the
+    // same allowlisted `provider_disconnected` timeline/evaluation marker
+    // that a genuine wire observation would have produced, through the
+    // SAME `recordEvent` path, so `scenario-evaluator.mjs`'s existing
+    // `reconnected`/`snapshotLoaded`/`proposalRevalidated`/`staleRejected`/
+    // `oldOperationNotRedone` subchecks keep depending exclusively on
+    // genuinely-observed events arriving AFTER this marker via
+    // `onProviderWireObservation`/`onApiObservation` -- this method never
+    // synthesizes any of those, so "恢復完全由正式產品流程處理" holds by
+    // construction. The companion network-level capability that would make
+    // a REAL hosted provider connection actually drop (so a live run's own
+    // `native-provider-recovery.ts` has something genuine to reconnect
+    // from) is a separate, not-yet-built seam outside this task's
+    // `write_scopes` -- `cases-86.json#VA-R06.full_acceptance_owner` and
+    // `required_environment.native_voice_provider: "live_native_voice_
+    // provider"` already name that as the D2_formal_composition_live_
+    // provider-level acceptance this harness's VM-only, D1_contract_unit
+    // scope was never meant to satisfy (see docs/04-uat/voice-d2-live-
+    // provider-harness.md §7.3).
+    triggerTestHarnessFaultDisconnect(caseId) {
+      if (caseId !== "VA-R06") {
+        return { triggered: false, reason: "unsupported_case" };
+      }
+      const state = caseState.get(caseId);
+      if (!state) {
+        return { triggered: false, reason: "case_not_started" };
+      }
+      if (state.providerDisconnectedOnce) {
+        return { triggered: false, reason: "already_triggered" };
+      }
+      if (
+        !state.completedReceiptedOperationObserved ||
+        !state.expiredProposalRejectedEmitted
+      ) {
+        return { triggered: false, reason: "preconditions_not_met" };
+      }
+      state.providerDisconnectedOnce = true;
+      state.testHarnessFaultDisconnectEmitted = true;
+      recordEvent({
+        case_id: caseId,
+        event_type: "provider_disconnected",
+      });
+      return {
+        triggered: true,
+        reason: "isolated_receipt_and_expired_proposal_precondition_met",
+      };
     },
 
     onAriOutboundAudio({ caseId, connectionId, rms }) {

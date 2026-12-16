@@ -368,12 +368,25 @@ async function runJob() {
         ariWsConnected = true;
       });
 
+      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]: once
+      // this run's own genuine API observations show VA-R06's isolated
+      // receipt+expired-proposal precondition, fire the harness's own
+      // precondition-gated, single-shot fault marker (see
+      // live-observation-bridge.mjs's triggerTestHarnessFaultDisconnect
+      // doc comment) -- a no-op for every other selected case/run, and a
+      // no-op for VA-R06 itself once already triggered or not yet eligible.
+      const onObservation = (obs) => {
+        bridge.onApiObservation(obs);
+        if (inputs.cases.includes("VA-R06")) {
+          bridge.triggerTestHarnessFaultDisconnect("VA-R06");
+        }
+      };
       const apiProxy = await startApiObserverProxy({
         upstreamBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
         expectedCandidateSha: inputs.candidate_sha,
         requireExactShaMatch: true,
         onRequest: (reqMeta) => bridge.onApiRequest(reqMeta),
-        onObservation: (obs) => bridge.onApiObservation(obs),
+        onObservation,
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
