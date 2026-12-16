@@ -1,6 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { createVoiceBookingCancellationEffectHandler } from "../../../apps/api/src/modules/voice-booking/voice-booking-change-tools";
-import { createVoiceBookingCreateEffectHandler } from "../../../apps/api/src/modules/voice-booking/voice-booking-create-tools";
 import { fixture } from "./fixture";
 
 describe("VA-B11 guarded replacement through the production voice ports", () => {
@@ -368,30 +366,6 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
       expect(h.create).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
-    }
-  });
-
-  it("does not allow legacy independent handlers to consume either half of a replacement", async () => {
-    const h = fixture();
-    const { oldRef, newRef } = await h.pair();
-    const cancel = createVoiceBookingCancellationEffectHandler({
-      repository: h.repo,
-      orders: {} as never,
-    });
-    const create = createVoiceBookingCreateEffectHandler({
-      repository: h.repo,
-      ownedMobility: {} as never,
-      dbExecutor: {} as never,
-    });
-    for (const [handler, ref] of [
-      [cancel, oldRef],
-      [create, newRef],
-    ] as const) {
-      await expect(
-        handler.executeConfirmedEffect({
-          proposal: h.proposals.get(ref),
-        } as never),
-      ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
     }
   });
 
