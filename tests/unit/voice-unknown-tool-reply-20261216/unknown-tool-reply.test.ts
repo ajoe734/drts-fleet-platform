@@ -60,7 +60,9 @@ class FixtureWire implements NativeVoiceTransportLike {
   }
 
   sentJson(): Array<Record<string, unknown>> {
-    return this.sent.map((entry) => JSON.parse(entry) as Record<string, unknown>);
+    return this.sent.map(
+      (entry) => JSON.parse(entry) as Record<string, unknown>,
+    );
   }
 }
 
@@ -412,9 +414,9 @@ describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: Gemini Live unknown and malformed t
           proposal: { name: "list_bookings", args: {} },
         });
         expect(geminiToolResponses(wire, before)).toHaveLength(1);
-        expect(() =>
-          session.sendToolResponse("1:u-mix", { ok: true }),
-        ).toThrow("no longer active");
+        expect(() => session.sendToolResponse("1:u-mix", { ok: true })).toThrow(
+          "no longer active",
+        );
 
         session.submitToolResult("1:v-mix", {
           tool: "list_bookings",
@@ -494,7 +496,9 @@ describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: Gemini Live unknown and malformed t
       // Cancel mid-turn from an error listener
       wire.message({
         toolCall: {
-          functionCalls: [{ id: "valid-turn", name: "list_bookings", args: {} }],
+          functionCalls: [
+            { id: "valid-turn", name: "list_bookings", args: {} },
+          ],
         },
       });
       const unsub = session.onEvent((event) => {
@@ -799,9 +803,9 @@ describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: OpenAI Realtime unknown and malform
           1,
         );
         expect(openAiOutputs(wire)).toHaveLength(1);
-        expect((openAiOutputs(wire)[0]!.item as { call_id: string }).call_id).toBe(
-          "call_u",
-        );
+        expect(
+          (openAiOutputs(wire)[0]!.item as { call_id: string }).call_id,
+        ).toBe("call_u");
 
         emitServer(wire, {
           type: "response.done",

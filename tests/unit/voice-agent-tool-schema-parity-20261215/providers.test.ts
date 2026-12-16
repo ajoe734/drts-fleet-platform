@@ -489,9 +489,9 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
           retryable: true,
           data: {},
         });
-        expect((arrayResult as { error_message: string }).error_message).toContain(
-          "JSON object",
-        );
+        expect(
+          (arrayResult as { error_message: string }).error_message,
+        ).toContain("JSON object");
         expect(JSON.stringify(arrayResult)).not.toMatch(
           /private-|correlation_ref|call_id/,
         );
