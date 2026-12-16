@@ -1705,9 +1705,12 @@ test("Gemini confirmation and dialogue never share IDs, responses, or next turns
   assert.equal(report.api.length, 1);
 });
 
-test("Gemini send failure and unknown input never imply corrective feedback", async (t) => {
+test("Gemini answers an unknown tool call once, and a later send failure never implies further corrective feedback", async (t) => {
   const trace = diagnostics();
   const { normal, report } = localVertex(t, trace.wrap);
+  // VOICE-UNKNOWN-TOOL-REPLY-20261216 (#4063) answers every rejected call
+  // (undeclared name or malformed args) instead of staying silent, so this
+  // first, still-sendable call gets its one UNKNOWN_TOOL correction.
   normal.calls({
     id: privateMarker,
     name: privateMarker,
@@ -1727,7 +1730,7 @@ test("Gemini send failure and unknown input never imply corrective feedback", as
         row.mode === "unknown" && !row.accepted && row.response === "none",
     ),
   );
-  assert.equal(normal.replies().length, 0);
+  assert.equal(normal.replies().length, 1);
   assert.equal(report.api.length, 0);
 });
 
@@ -1823,28 +1826,32 @@ test("Blob decoding orders observation only and never stalls another Vertex sock
   assert.equal(row.next, "model_turn");
 });
 
-test("Gemini unconsumed malformed envelopes cannot take a later reply or API observation", async (t) => {
+test("Gemini malformed envelopes answer once per ID, so a reused ID never takes a later reply or API observation", async (t) => {
   const trace = diagnostics();
   const { normal, report } = localVertex(t, trace.wrap);
+  // Array args are not a declared tool's object shape, but #4063 still
+  // answers both (INVALID_TOOL_ARGUMENTS) and consumes their IDs immediately.
   normal.calls(locationCall("reusable", []), locationCall("another", []));
+  assert.equal(normal.replies().length, 2);
+  // Reusing either ID is dropped outright, even with otherwise-valid args,
+  // because the ID was already consumed above.
   normal.calls(
     locationCall("reusable", complete),
     locationCall("another", missing),
   );
-  // Synchronous rejection of the second item precedes the first HTTP result.
-  assert.equal(normal.replies().length, 1);
+  assert.equal(normal.replies().length, 2);
   normal.calls(locationCall("reusable", missing));
   await drain();
-  assert.equal(report.api.length, 1);
+  assert.equal(report.api.length, 0);
   assert.equal(normal.replies().length, 2);
   const rows = trace.rows(report.api);
   assert.deepEqual(
     rows.map((r) => [r.sequence, r.response, r.api]),
     [
-      [2, "none", "not_observed"],
-      [2, "none", "not_observed"],
-      [3, "other", "observed"],
-      [3, "invalid_arguments", "not_observed"],
+      [2, "invalid_arguments", "not_observed"],
+      [2, "invalid_arguments", "not_observed"],
+      [3, "none", "not_observed"],
+      [3, "none", "not_observed"],
       [4, "none", "not_observed"],
     ],
   );
