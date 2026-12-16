@@ -43,6 +43,8 @@ from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
+UI_E2E_WORKFLOW = ".github/workflows/ci-integ.yml"
+UI_E2E_ENVIRONMENT = "ui-e2e-after-approval"
 MAX_PROCESSED_IDS = 2000
 
 
@@ -2134,6 +2136,79 @@ def _retry_has_local_work(
     return False
 
 
+def release_ui_e2e(
+    config: dict[str, Any],
+    entry: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    observation: dict[str, Any],
+) -> bool:
+    """Start the UI E2E jobs that wait for this exact candidate's approval.
+
+    ci-integ holds them on a GitHub environment, so a candidate that review
+    sends back never uses their runner time. Approving the environment resumes
+    the same run on the same SHA. CI recovery needs the whole run to finish
+    before the task can return to review, so it releases them as well.
+    """
+    if task.get("status") == "review" or (
+        task.get("status") == "integrating" and task.get("reviewed_sha") != task.get("candidate_sha")
+    ):
+        return False
+    for run in observation.get("workflowRuns") or []:
+        if (
+            run.get("head_sha") != task.get("candidate_sha")
+            or run.get("event") != "pull_request"
+            or not str(run.get("path") or "").startswith(UI_E2E_WORKFLOW)
+            or str(run.get("status") or "").lower() == "completed"
+        ):
+            continue
+        # A rerun asks for approval again, so remember the attempt as well.
+        attempt = f"{run['id']}:{run.get('run_attempt')}"
+        if entry.get("ui_e2e_released") == attempt:
+            continue
+        path = f"repos/{repo}/actions/runs/{run['id']}/pending_deployments"
+        try:
+            waiting = [
+                row["environment"]["id"] for row in gh_json(["api", path]) or []
+                if row["environment"]["name"] == UI_E2E_ENVIRONMENT
+            ]
+            if not waiting:
+                continue
+            run_gh([
+                "api", "--method", "POST", path, "-f", "state=approved",
+                "-f", f"comment=Released by the GitHub bus for {task['id']}",
+                *(arg for environment_id in waiting for arg in ("-F", f"environment_ids[]={environment_id}")),
+            ])
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            # One candidate must not stop the bus. The next sync tries again.
+            if entry.get("ui_e2e_release_failed") != attempt:
+                entry["ui_e2e_release_failed"] = attempt
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_ui_e2e_release_failed",
+                        "task_id": task.get("id"),
+                        "message": trim_text(str(exc), 600),
+                        "github_run": run["id"],
+                    },
+                )
+            continue
+        entry["ui_e2e_released"] = attempt
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_ui_e2e_released",
+                "task_id": task.get("id"),
+                "message": f"Released UI E2E for candidate {str(task['candidate_sha'])[:12]}.",
+                "github_run": run["id"],
+            },
+        )
+        return True
+    return False
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2215,6 +2290,9 @@ def reconcile_candidate_lifecycle(
             )
             continue
         head_sha = str(observation.get("headRefOid") or "").strip()
+        if head_sha == candidate_sha:
+            entry = task_bus_entry(bus_state, str(task["id"]))
+            changed = release_ui_e2e(config, entry, repo, task, observation) or changed
         if retry:
             # Failure sent the task to its owner. Only the same, strictly verified
             # open PR can return to its previous route. No merge or new approval.
