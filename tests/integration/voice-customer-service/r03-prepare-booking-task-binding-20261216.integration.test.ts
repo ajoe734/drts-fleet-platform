@@ -6,19 +6,43 @@
  * different random task per `resolve_location(search)` call (pickup,
  * dropoff, and a dropoff re-search all land on different tasks), so
  * `prepare_booking` -- itself minting yet another task when `task_ref` is
- * omitted -- always fails `RESOURCE_NOT_ACCESSIBLE` ("Cannot bind the
- * proposal to an unsubmitted action in this session.") in
+ * omitted -- always fails `RESOURCE_NOT_ACCESSIBLE` in
  * voice-domain-tool-ports.ts's `savePreparedProposal`, at the
- * `!sameTask && !orphanSeededStops && !owners.some(...)` check (around
- * line 2358 as of this fix). `orphanSeededStops` never applies here because
- * a real call always has a dialogue snapshot by the time `prepare_booking`
- * runs, so this suite persists one through the real
- * `VoiceSessionService.persistDialogueSnapshot` write path (never hand-
- * writes snapshot rows/fields).
+ * `!sameTask && !orphanSeededStops && !owners.some(...)` check.
+ * `orphanSeededStops` never applies here because a real call always has a
+ * dialogue snapshot by the time `prepare_booking` runs, so this suite
+ * persists one through the real `VoiceSessionService.persistDialogueSnapshot`
+ * write path (never hand-writes snapshot rows/fields).
+ *
+ * Reopen round (Supervisor 2026-12-16T11:35Z): the first fix made
+ * resolve_location(search) itself reuse a session's "active trip" task,
+ * which both raced with the call lock and (in `fields.size === 2` form)
+ * could let a second trip's search overwrite a first, already-resolved-but-
+ * unprepared trip's stop via `upsertLocationTask`'s
+ * `ON CONFLICT (voice_session_id, task_ref, field)`. That reuse is fully
+ * reverted here (search always mints a brand-new task when task_ref is
+ * omitted, exactly as before this task existed). The fix instead lives
+ * entirely inside `savePreparedProposal`'s existing call-locked transaction:
+ * a new `unboundSelectedStops` condition (alongside the pre-existing
+ * `orphanSeededStops`) lets `prepare_booking` merge pickup/dropoff stops
+ * that each still belong to their own fresh, still-`collecting`, intent-free
+ * "booking" task placeholder -- the exact shape
+ * `apps/voice-media-worker/src/server/native-provider-recovery.ts`'s
+ * `recordLocation`/`merge()` persist into the dialogue snapshot for a
+ * `search` call that omits `task_ref` (confirmed by reading that file: an
+ * omitted-`task_ref` search is recorded as `{taskRef, kind:"booking",
+ * status:"collecting"}` and its `location_task_ref` is added to
+ * `content.locationTaskRefs`; an *explicit*, never-before-seen `task_ref` is
+ * NOT recorded this way, since `recordLocation`'s `issued` guard requires it
+ * already be known). This suite's snapshot helper mirrors that real
+ * production write shape instead of hand-writing arbitrary task fields.
  *
  * Driven through the real caller `VoiceDomainToolPorts.executeToolCall`,
  * official V0147 repositories, and `VoiceLocationService`, against an
- * isolated real PostgreSQL database. Only the external geo HTTP boundary is
+ * isolated real PostgreSQL database. Turn advancement between snapshot
+ * writes uses the real `VoiceSessionRepository.casUpdateSessionControl` (the
+ * same CAS-fenced method production control-plane advances use), not a
+ * hand-rolled `UPDATE voice.session`. Only the external geo HTTP boundary is
  * synthetic (same convention as w7-r03-journey-geo.integration.test.ts's
  * `geoHarness`); nothing being verified here is mocked.
  *
@@ -363,6 +387,66 @@ describe.skipIf(!connectionString)(
       });
     }
 
+    // Advances the session's control-plane state one tick via the real,
+    // CAS-fenced `casUpdateSessionControl` (the same method production
+    // control-plane advances use), so the next `persistDialogueSnapshot`
+    // call lands at a new `(voice_session_id, session_version)` dedup key
+    // instead of replaying/conflicting with the previous turn's row.
+    async function advanceTurn(voiceSessionId: string) {
+      const session = await repository.findSessionById(voiceSessionId);
+      if (!session) throw new Error("Missing synthetic session");
+      const advanced = await sessionRepository.casUpdateSessionControl(
+        voiceSessionId,
+        session.sessionVersion,
+        {},
+      );
+      if (!advanced) throw new Error("Failed to advance session turn");
+      return advanced;
+    }
+
+    let snapshotTurnCounter = 0;
+    // Mirrors apps/voice-media-worker/src/server/native-provider-recovery.ts's
+    // `recordLocation`/`merge()`: a resolve_location(search) that omits
+    // task_ref mints a fresh, still-unbound "booking"/"collecting" task
+    // placeholder and records its location_task_ref in
+    // content.locationTaskRefs. The real worker persists this once per turn
+    // through VoiceSessionService.persistDialogueSnapshot; this helper does
+    // the same through that same real method, after a real search() call,
+    // instead of hand-writing snapshot task/location fields that never
+    // actually happened.
+    async function recordCollectingBookingTask(
+      voiceSessionId: string,
+      taskRef: string,
+      locationTaskRef: string,
+    ) {
+      const session = await advanceTurn(voiceSessionId);
+      const { snapshot } =
+        await sessionService.getDialogueSnapshotRestoration(voiceSessionId);
+      if (!snapshot) throw new Error("Missing dialogue snapshot");
+      const tasks = (snapshot.content.tasks ?? []).filter(
+        (t) => t.taskRef !== taskRef,
+      );
+      tasks.push({ taskRef, kind: "booking", status: "collecting" });
+      const locationTaskRefs = new Set(snapshot.content.locationTaskRefs ?? []);
+      locationTaskRefs.add(locationTaskRef);
+      snapshotTurnCounter += 1;
+      await sessionService.persistDialogueSnapshot({
+        voiceSessionId,
+        expectedSessionVersion: session.sessionVersion,
+        expectedResourceScopeId: scopeId,
+        expectedRouteProfileVersion: 1,
+        expectedLeaseEpoch: session.leaseEpoch,
+        inputEpoch: session.inputEpoch,
+        mediaEpoch: 0,
+        turnId: `turn-collect-${snapshotTurnCounter}`,
+        content: {
+          ...snapshot.content,
+          tasks,
+          locationTaskRefs: [...locationTaskRefs],
+        },
+      });
+    }
+
     let execCounter = 0;
     async function contextFor(
       voiceSessionId: string,
@@ -410,6 +494,8 @@ describe.skipIf(!connectionString)(
       };
     }
 
+    // search() with task_ref omitted, mirrored into the dialogue snapshot as
+    // the real worker would, then select().
     async function searchAndSelect(
       ports: VoiceDomainToolPorts,
       voiceSessionId: string,
@@ -435,6 +521,13 @@ describe.skipIf(!connectionString)(
       const candidateRef = String(
         (data.candidates as Array<Record<string, unknown>>)[0]!.candidate_ref,
       );
+      const taskRef = await taskRefByLocationTaskRef(locationTaskRef);
+      if (!taskRef) throw new Error("Missing minted task_ref");
+      await recordCollectingBookingTask(
+        voiceSessionId,
+        taskRef,
+        locationTaskRef,
+      );
       const selectResult = await ports.executeToolCall(
         {
           name: "resolve_location",
@@ -454,15 +547,8 @@ describe.skipIf(!connectionString)(
           (selectResult.data as Record<string, unknown>).location_ref,
         ),
         locationTaskRef,
+        taskRef,
       };
-    }
-
-    async function taskRefFor(locationRef: string) {
-      const { rows } = await pool.query<{ task_ref: string }>(
-        "SELECT task_ref FROM voice.location_task WHERE location_ref = $1",
-        [locationRef],
-      );
-      return rows[0]?.task_ref;
     }
 
     async function taskRefByLocationTaskRef(locationTaskRef: string) {
@@ -473,7 +559,17 @@ describe.skipIf(!connectionString)(
       return rows[0]?.task_ref;
     }
 
-    it("VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: pickup/dropoff search+select, a dropoff re-search+re-select, and prepare_booking with task_ref omitted everywhere still books on one task", async () => {
+    async function resolutionVersionFor(locationTaskRef: string) {
+      const { rows } = await pool.query<{ resolution_version: number }>(
+        "SELECT resolution_version FROM voice.location_task WHERE location_task_ref = $1",
+        [locationTaskRef],
+      );
+      const version = rows[0]?.resolution_version;
+      if (version === undefined) throw new Error("Missing location_task row");
+      return version;
+    }
+
+    it("VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: books a single trip when the model omits task_ref everywhere, merging the pickup/dropoff placeholder tasks search minted", async () => {
       const { geo, requeryDropoff } = buildFakeGeo();
       const ports = buildPorts(geo);
       const callId = await seedCall();
@@ -487,12 +583,12 @@ describe.skipIf(!connectionString)(
       requeryDropoff();
       const dropoff = await searchAndSelect(ports, voiceSessionId, "dropoff");
 
-      const pickupTaskRef = await taskRefFor(pickup.locationRef);
-      const dropoffTaskRef = await taskRefFor(dropoff.locationRef);
-      expect(pickupTaskRef).toBeTruthy();
-      // Fix: both stops land on the same session trip task without the
-      // model ever echoing task_ref back.
-      expect(dropoffTaskRef).toBe(pickupTaskRef);
+      // Fix (reopen round): unlike the first fix round, search never reuses
+      // a task across calls -- pickup, the first dropoff, and the
+      // re-searched dropoff each still mint their own task.
+      expect(pickup.taskRef).toBeTruthy();
+      expect(dropoff.taskRef).toBeTruthy();
+      expect(dropoff.taskRef).not.toBe(pickup.taskRef);
 
       const prepareResult = await ports.executeToolCall(
         {
@@ -510,7 +606,10 @@ describe.skipIf(!connectionString)(
       const bookingTaskRef = String(
         (prepareResult.data as Record<string, unknown>).task_ref,
       );
-      expect(bookingTaskRef).toBe(pickupTaskRef);
+      // The booking merges the two still-unbound placeholders' locations
+      // under its own fresh task; it does not adopt either placeholder.
+      expect(bookingTaskRef).not.toBe(pickup.taskRef);
+      expect(bookingTaskRef).not.toBe(dropoff.taskRef);
 
       const { rows: intentRows } = await pool.query(
         `SELECT task_ref, effect FROM voice.intent WHERE voice_session_id = $1`,
@@ -530,7 +629,6 @@ describe.skipIf(!connectionString)(
 
       const pickup = await searchAndSelect(ports, voiceSessionId, "pickup");
       const dropoff = await searchAndSelect(ports, voiceSessionId, "dropoff");
-      const firstTaskRef = await taskRefFor(pickup.locationRef);
 
       const prepareResult = await ports.executeToolCall(
         {
@@ -555,12 +653,11 @@ describe.skipIf(!connectionString)(
         voiceSessionId,
         "pickup",
       );
-      const secondTaskRef = await taskRefFor(secondPickup.locationRef);
-      expect(secondTaskRef).toBeTruthy();
-      expect(secondTaskRef).not.toBe(firstTaskRef);
+      expect(secondPickup.taskRef).toBeTruthy();
+      expect(secondPickup.taskRef).not.toBe(pickup.taskRef);
     });
 
-    it("does not merge stops the caller explicitly resolved under two different task_refs", async () => {
+    it("rejects prepare_booking omitting task_ref when pickup and dropoff were explicitly resolved under two different task_refs that the worker never recorded as unbound placeholders", async () => {
       const { geo } = buildFakeGeo();
       const ports = buildPorts(geo);
       const callId = await seedCall();
@@ -613,6 +710,13 @@ describe.skipIf(!connectionString)(
         );
       }
 
+      // Deliberately explicit, never-before-seen task_refs: per
+      // native-provider-recovery.ts's `recordLocation`, an explicit
+      // task_ref search is only recorded once it is already "known" (e.g.
+      // echoed back from a prior turn), so a brand-new one like this is
+      // never added as a collecting booking placeholder in the real
+      // dialogue snapshot -- unlike an omitted-task_ref search. This suite
+      // does not call recordCollectingBookingTask here, matching that.
       const pickupRef = await searchAndSelectWithTask(
         "pickup",
         explicitPickupTask,
@@ -639,7 +743,7 @@ describe.skipIf(!connectionString)(
       // Fixed, actionable next step -- no PII/address/phone/internal ref or
       // exception detail, so a retry with the same arguments does not loop.
       expect(prepareResult.error_message).toBe(
-        "Cannot bind the proposal to an unsubmitted action in this session. Call resolve_location again for pickup and dropoff (omit task_ref so both land on the same trip), then retry prepare_booking without task_ref.",
+        "These two locations do not belong to the same unsubmitted booking. Call resolve_location to search and select again for the location that needs correcting, then retry prepare_booking with its new location_ref. If you already have a prepare_booking result, pass that result's task_ref instead.",
       );
       expect(prepareResult.suggested_next_actions).toEqual([
         "resolve_location",
@@ -709,6 +813,72 @@ describe.skipIf(!connectionString)(
       expect(firstRows).toEqual([{ field: "pickup", resolution_version: 1 }]);
     });
 
+    it("does not overwrite an explicit-task_ref trip's resolved stops when a later, unrelated search omits task_ref (reopen D1)", async () => {
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const voiceSessionId = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(voiceSessionId);
+
+      const firstTripTask = `task_trip1_${randomUUID().slice(0, 8)}`;
+      async function searchAndSelectExplicit(field: "pickup" | "dropoff") {
+        const marker = field === "pickup" ? "PICKUP_MARKER" : "DROPOFF_MARKER";
+        const searchResult = await ports.executeToolCall(
+          {
+            name: "resolve_location",
+            args: {
+              mode: "search",
+              field,
+              description: marker,
+              task_ref: firstTripTask,
+            },
+          },
+          await contextFor(voiceSessionId),
+        );
+        const data = searchResult.data as Record<string, unknown>;
+        await ports.executeToolCall(
+          {
+            name: "resolve_location",
+            args: {
+              mode: "select",
+              field,
+              location_task_ref: String(data.location_task_ref),
+              expected_resolution_version: Number(data.resolution_version),
+              candidate_ref: String(
+                (data.candidates as Array<Record<string, unknown>>)[0]!
+                  .candidate_ref,
+              ),
+            },
+          },
+          await contextFor(voiceSessionId),
+        );
+      }
+
+      // Trip 1: both stops explicitly resolved under one task_ref, not yet
+      // prepared (no booking intent exists for it).
+      await searchAndSelectExplicit("pickup");
+      await searchAndSelectExplicit("dropoff");
+      const { rows: beforeRows } = await pool.query(
+        `SELECT location_task_ref, field, resolution_version, location_ref
+         FROM voice.location_task WHERE voice_session_id = $1 AND task_ref = $2
+         ORDER BY field`,
+        [voiceSessionId, firstTripTask],
+      );
+      expect(beforeRows).toHaveLength(2);
+
+      // Trip 2: a fresh, unrelated pickup search omitting task_ref.
+      await searchAndSelect(ports, voiceSessionId, "pickup");
+
+      const { rows: afterRows } = await pool.query(
+        `SELECT location_task_ref, field, resolution_version, location_ref
+         FROM voice.location_task WHERE voice_session_id = $1 AND task_ref = $2
+         ORDER BY field`,
+        [voiceSessionId, firstTripTask],
+      );
+      // Trip 1's rows are completely untouched.
+      expect(afterRows).toEqual(beforeRows);
+    });
+
     it("prepare_booking omitting task_ref never re-binds stops a prior intent already owns", async () => {
       const { geo } = buildFakeGeo();
       const ports = buildPorts(geo);
@@ -732,8 +902,9 @@ describe.skipIf(!connectionString)(
       );
       expect(firstPrepare.outcome, JSON.stringify(firstPrepare)).toBe("ok");
 
-      // Same two stops, same already-bound task, task_ref omitted again:
-      // must not mint a second intent for stops a prior intent already owns.
+      // Same two stops, same already-bound evidence, task_ref omitted
+      // again: must not mint a second intent for stops a prior intent
+      // already owns.
       const secondPrepare = await ports.executeToolCall(
         {
           name: "prepare_booking",
@@ -752,6 +923,247 @@ describe.skipIf(!connectionString)(
         [voiceSessionId],
       );
       expect(intentRows).toHaveLength(1);
+    });
+
+    it("rejects prepare_booking omitting task_ref when one still-unbound stop's location_ref is already evidence in another task's live proposal (reopen D2)", async () => {
+      // This is a defense-in-depth probe: `selectedStopOwners` already
+      // refuses an ambiguous `location_ref` (more than one current
+      // voice.location_task row sharing it) before `savePreparedProposal`
+      // ever reaches the new merge condition, and `resolve_location(select)`
+      // always mints a fresh random location_ref (never derived from the
+      // resolved place), so this exact state cannot arise from two
+      // independent real select() calls. It is only reachable the way a
+      // genuine coincidental collision would look to the server: the same
+      // location_ref string recorded as evidence on two different tasks'
+      // rows. The one piece of this precondition no real tool call can
+      // produce -- a second, independent row's `location_ref` colliding
+      // with a proposal's stored evidence -- is set up directly against the
+      // real `voice.location_task`/`voice.proposal` rows the prior real
+      // tool calls wrote; `savePreparedProposal` itself is exercised for
+      // real, unmocked, against that state.
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const voiceSessionId = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(voiceSessionId);
+
+      const explicitTask = `task_other_${randomUUID().slice(0, 8)}`;
+      async function searchAndSelectExplicit(field: "pickup" | "dropoff") {
+        const marker = field === "pickup" ? "PICKUP_MARKER" : "DROPOFF_MARKER";
+        const searchResult = await ports.executeToolCall(
+          {
+            name: "resolve_location",
+            args: {
+              mode: "search",
+              field,
+              description: marker,
+              task_ref: explicitTask,
+            },
+          },
+          await contextFor(voiceSessionId),
+        );
+        const data = searchResult.data as Record<string, unknown>;
+        const selectResult = await ports.executeToolCall(
+          {
+            name: "resolve_location",
+            args: {
+              mode: "select",
+              field,
+              location_task_ref: String(data.location_task_ref),
+              expected_resolution_version: Number(data.resolution_version),
+              candidate_ref: String(
+                (data.candidates as Array<Record<string, unknown>>)[0]!
+                  .candidate_ref,
+              ),
+            },
+          },
+          await contextFor(voiceSessionId),
+        );
+        return String(
+          (selectResult.data as Record<string, unknown>).location_ref,
+        );
+      }
+
+      const otherPickupRef = await searchAndSelectExplicit("pickup");
+      const otherDropoffRef = await searchAndSelectExplicit("dropoff");
+      const otherPrepare = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            task_ref: explicitTask,
+            pickup_location_ref: otherPickupRef,
+            dropoff_location_ref: otherDropoffRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(otherPrepare.outcome, JSON.stringify(otherPrepare)).toBe("ok");
+
+      // A fresh, genuinely unbound pickup placeholder from an
+      // omitted-task_ref search.
+      const freshPickup = await searchAndSelect(
+        ports,
+        voiceSessionId,
+        "pickup",
+      );
+
+      // Precondition only reachable via direct setup (see comment above):
+      // the other task's still-live proposal's stored evidence is made to
+      // list this fresh pickup's location_ref too, as a genuine provider
+      // collision would look from the server's point of view.
+      await pool.query(
+        `UPDATE voice.proposal
+         SET location_evidence_refs = $2::jsonb
+         WHERE voice_session_id = $1 AND task_ref = $3`,
+        [
+          voiceSessionId,
+          JSON.stringify([freshPickup.locationRef, otherDropoffRef]),
+          explicitTask,
+        ],
+      );
+
+      const freshDropoff = await searchAndSelect(
+        ports,
+        voiceSessionId,
+        "dropoff",
+      );
+      const secondPrepare = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: freshPickup.locationRef,
+            dropoff_location_ref: freshDropoff.locationRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(secondPrepare.outcome).toBe("rejected");
+      const { rows: intentRows } = await pool.query(
+        `SELECT task_ref FROM voice.intent WHERE voice_session_id = $1`,
+        [voiceSessionId],
+      );
+      expect(intentRows).toEqual([{ task_ref: explicitTask }]);
+    });
+
+    it("lets the caller correct a merged booking's pickup before confirmation, retiring the old draft (reopen D3)", async () => {
+      const { geo } = buildFakeGeo();
+      const ports = buildPorts(geo);
+      const callId = await seedCall();
+      const voiceSessionId = await addSession(callId);
+      await seedNonEmptyDialogueSnapshot(voiceSessionId);
+
+      const pickup = await searchAndSelect(ports, voiceSessionId, "pickup");
+      const dropoff = await searchAndSelect(ports, voiceSessionId, "dropoff");
+      const firstPrepare = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: pickup.locationRef,
+            dropoff_location_ref: dropoff.locationRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(firstPrepare.outcome, JSON.stringify(firstPrepare)).toBe("ok");
+      const bookingTaskRef = String(
+        (firstPrepare.data as Record<string, unknown>).task_ref,
+      );
+      const firstProposalRef = String(
+        (firstPrepare.data as Record<string, unknown>).proposal_ref,
+      );
+
+      // The caller corrects pickup: refine the same location_task (CAS on
+      // its current resolution_version, which select() already bumped) to
+      // get a new location_ref.
+      const pickupVersionBeforeRefine = await resolutionVersionFor(
+        pickup.locationTaskRef,
+      );
+      const refineResult = await ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "refine",
+            field: "pickup",
+            location_task_ref: pickup.locationTaskRef,
+            expected_resolution_version: pickupVersionBeforeRefine,
+            description: "PICKUP_MARKER corrected",
+            clue_updates: [
+              { op: "set", field: "landmark", value: "near the clinic" },
+            ],
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(refineResult.outcome, JSON.stringify(refineResult)).toBe(
+        "needs_input",
+      );
+      const refineData = refineResult.data as Record<string, unknown>;
+      const reselectResult = await ports.executeToolCall(
+        {
+          name: "resolve_location",
+          args: {
+            mode: "select",
+            field: "pickup",
+            location_task_ref: pickup.locationTaskRef,
+            expected_resolution_version: Number(refineData.resolution_version),
+            candidate_ref: String(
+              (refineData.candidates as Array<Record<string, unknown>>)[0]!
+                .candidate_ref,
+            ),
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(reselectResult.outcome, JSON.stringify(reselectResult)).toBe("ok");
+      const correctedPickupRef = String(
+        (reselectResult.data as Record<string, unknown>).location_ref,
+      );
+      expect(correctedPickupRef).not.toBe(pickup.locationRef);
+
+      // Re-prepare with the explicit task_ref the first prepare returned
+      // and the corrected pickup location_ref.
+      const secondPrepare = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            task_ref: bookingTaskRef,
+            pickup_location_ref: correctedPickupRef,
+            dropoff_location_ref: dropoff.locationRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        await contextFor(voiceSessionId),
+      );
+      expect(secondPrepare.outcome, JSON.stringify(secondPrepare)).toBe("ok");
+      const secondProposalRef = String(
+        (secondPrepare.data as Record<string, unknown>).proposal_ref,
+      );
+      expect(secondProposalRef).not.toBe(firstProposalRef);
+
+      const { rows: intentRows } = await pool.query(
+        `SELECT task_ref FROM voice.intent WHERE voice_session_id = $1`,
+        [voiceSessionId],
+      );
+      expect(intentRows).toEqual([{ task_ref: bookingTaskRef }]);
+      const { rows: proposalRows } = await pool.query<{
+        proposal_ref: string;
+        status: string;
+      }>(
+        `SELECT proposal_ref, status FROM voice.proposal
+         WHERE voice_session_id = $1 ORDER BY created_at`,
+        [voiceSessionId],
+      );
+      expect(proposalRows).toEqual([
+        { proposal_ref: firstProposalRef, status: "invalidated" },
+        { proposal_ref: secondProposalRef, status: "prepared" },
+      ]);
     });
 
     it("rejects a location_ref from a different voice session even with task_ref omitted", async () => {

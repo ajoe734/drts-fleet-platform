@@ -875,8 +875,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         repo.findLocationTaskByRef(
           ref,
         ) as Promise<ConversationalLocationTaskState | null>,
-      findActiveTripTaskRef: (voiceSessionId, field) =>
-        this.findActiveTripTaskRef(voiceSessionId, field),
       upsertLocationTask: async (row) => {
         // Geo IO has finished. Serialize the CAS and retirement of the old
         // proposal/slot with prepare, present and respond under the call lock.
@@ -1803,100 +1801,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return { session, snapshot, tasks };
   }
 
-  // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: resolve_location(search)
-  // omitting task_ref reuses the session's one uncommitted trip task so
-  // repeated pickup/dropoff/re-search calls land on the same task without
-  // depending on the model echoing task_ref back. Reuse is restricted to a
-  // single unambiguous candidate task that is still fresh (its newest
-  // location_task row has not expired) and whose existing fields are
-  // exactly the opposite stop (completing the pair) or already both stops
-  // (a same-field re-search) -- never the same field alone, which is how
-  // VA-G11's two same-call, same-field, task_ref-omitted searches (outward
-  // vs return pickup) stay on separate tasks instead of colliding.
-  private async findActiveTripTaskRef(
-    voiceSessionId: string,
-    field: "pickup" | "dropoff",
-  ): Promise<string | null> {
-    const repo = this.booking?.repository;
-    if (!repo?.isEnabled?.()) return null;
-    const { rows } = await repo.withTransaction((tx) =>
-      tx.query<{ task_ref: string; field: string; expires_at: string | null }>(
-        `SELECT lt.task_ref, lt.field, lt.expires_at
-         FROM voice.location_task lt
-         WHERE lt.voice_session_id = $1
-           AND NOT EXISTS (
-             SELECT 1 FROM voice.intent i
-             WHERE i.voice_session_id = lt.voice_session_id
-               AND i.task_ref = lt.task_ref
-           )`,
-        [voiceSessionId],
-      ),
-    );
-    const opposite = field === "pickup" ? "dropoff" : "pickup";
-    const byTask = new Map<string, { fields: Set<string>; freshest: number }>();
-    for (const row of rows) {
-      const entry = byTask.get(row.task_ref) ?? {
-        fields: new Set<string>(),
-        freshest: Number.NEGATIVE_INFINITY,
-      };
-      entry.fields.add(row.field);
-      const expiresMs = row.expires_at ? Date.parse(row.expires_at) : NaN;
-      if (Number.isFinite(expiresMs))
-        entry.freshest = Math.max(entry.freshest, expiresMs);
-      byTask.set(row.task_ref, entry);
-    }
-    const now = Date.now();
-    const eligible = [...byTask.entries()].filter(
-      ([, entry]) =>
-        entry.freshest > now &&
-        (entry.fields.size === 2 ||
-          (entry.fields.size === 1 && entry.fields.has(opposite))),
-    );
-    return eligible.length === 1 ? eligible[0]![0] : null;
-  }
-
-  // Peeks at whether pickup/dropoff already share one task with no intent
-  // bound yet, so a prepare_booking omitting task_ref can adopt that task
-  // instead of minting a brand-new one the stops never agree on. This is
-  // only a hint: savePreparedProposal still re-validates ownership under
-  // its own locks before anything is written.
-  private async findSharedUnboundTaskRef(
-    voiceSessionId: string,
-    pickupLocationRef: string,
-    dropoffLocationRef: string,
-  ): Promise<string | undefined> {
-    const repo = this.booking?.repository;
-    if (!repo?.isEnabled?.()) return undefined;
-    const { rows } = await repo.withTransaction((tx) =>
-      tx.query<{
-        location_ref: string;
-        task_ref: string;
-        has_intent: boolean;
-      }>(
-        `SELECT lt.location_ref, lt.task_ref,
-           EXISTS (
-             SELECT 1 FROM voice.intent i
-             WHERE i.voice_session_id = lt.voice_session_id
-               AND i.task_ref = lt.task_ref
-           ) AS has_intent
-         FROM voice.location_task lt
-         WHERE lt.voice_session_id = $1 AND lt.location_ref IN ($2, $3)`,
-        [voiceSessionId, pickupLocationRef, dropoffLocationRef],
-      ),
-    );
-    const pickupRow = rows.find((r) => r.location_ref === pickupLocationRef);
-    const dropoffRow = rows.find((r) => r.location_ref === dropoffLocationRef);
-    if (
-      !pickupRow ||
-      !dropoffRow ||
-      pickupRow.task_ref !== dropoffRow.task_ref ||
-      pickupRow.has_intent ||
-      dropoffRow.has_intent
-    )
-      return undefined;
-    return pickupRow.task_ref;
-  }
-
   // location_ref is not unique in V0147. Lock and verify the single
   // current selection before the first intent write, including on wire one.
   private async selectedStopOwners(
@@ -1972,13 +1876,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // pickup/dropoff stops do not already share one still-unbound task, the
     // caller retrying the identical prepare_booking call (as happened in
     // hosted run 49733750833) only ever gets the same rejection again. Name
-    // the one concrete step that can resolve it -- no passenger input,
-    // address, phone, internal ref or exception detail.
+    // the one concrete step the current worker can actually carry out --
+    // no passenger input, address, phone, internal ref or exception detail.
     const taskBindingConflict = () =>
       this.rejected(
         tool,
         "RESOURCE_NOT_ACCESSIBLE",
-        "Cannot bind the proposal to an unsubmitted action in this session. Call resolve_location again for pickup and dropoff (omit task_ref so both land on the same trip), then retry prepare_booking without task_ref.",
+        "These two locations do not belong to the same unsubmitted booking. Call resolve_location to search and select again for the location that needs correcting, then retry prepare_booking with its new location_ref. If you already have a prepare_booking result, pass that result's task_ref instead.",
         trusted.executionRef,
         {},
         ["resolve_location"],
@@ -2243,9 +2147,63 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         !stops?.task_ref &&
         owners.length > 0 &&
         owners.every((row) => !intents.some((i) => i.taskRef === row.taskRef));
+      // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: a caller that omits
+      // task_ref on resolve_location(search) gets a brand-new task per
+      // call, so pickup and dropoff each still land on their own
+      // still-collecting, still-unbound task. prepare_booking omitting
+      // task_ref then mints yet another task neither stop belongs to.
+      // Let that merge through only when every owner's own task is still a
+      // fresh, unbound booking placeholder (no intent, no operation, no
+      // active proposal) that the live snapshot already recorded, and its
+      // selected location is not claimed by any other task's still-live
+      // proposal -- never by relaxing version/expiry/scope/session checks,
+      // which stay enforced by `owners` (selectedStopOwners) above.
+      const unboundSelectedStopOwner = async (row: (typeof owners)[number]) => {
+        const locationRef = row.locationRef;
+        const ownerTask = tasks.find((t) => t.taskRef === row.taskRef);
+        if (
+          !locationRef ||
+          !ownerTask ||
+          ownerTask.kind !== "booking" ||
+          ownerTask.status !== "collecting" ||
+          ownerTask.operationRef ||
+          ownerTask.activeProposalRef ||
+          !restored?.snapshot.content.locationTaskRefs?.includes(
+            row.locationTaskRef,
+          ) ||
+          intents.some((i) => i.taskRef === row.taskRef)
+        )
+          return false;
+        for (const other of tasks) {
+          if (other.taskRef === row.taskRef || !other.activeProposalRef)
+            continue;
+          const proposal = await repo.findProposalByRef(
+            other.activeProposalRef,
+            tx,
+          );
+          if (
+            proposal &&
+            !["invalidated", "expired"].includes(proposal.status) &&
+            proposal.locationEvidenceRefs.includes(locationRef)
+          )
+            return false;
+        }
+        return true;
+      };
+      let unboundSelectedStops =
+        tool === "prepare_booking" && !stops?.task_ref && owners.length > 0;
+      if (unboundSelectedStops) {
+        for (const row of owners) {
+          if (!(await unboundSelectedStopOwner(row))) {
+            unboundSelectedStops = false;
+            break;
+          }
+        }
+      }
       if (
         !sameTask &&
         !orphanSeededStops &&
+        !unboundSelectedStops &&
         (tool !== "prepare_booking" ||
           (task
             ? !task.operationRef || !task.activeProposalRef
@@ -2469,6 +2427,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         if (
           !sameTask &&
           !orphanSeededStops &&
+          !unboundSelectedStops &&
           !owners.some((row) => compared.has(row.taskRef))
         )
           return taskBindingConflict();
@@ -3101,15 +3060,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
     const taskRef =
       args.task_ref ??
-      // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: a caller that never
-      // sends task_ref would otherwise get a fresh task here that neither
-      // stop belongs to. Adopt the one task pickup and dropoff already
-      // share (if any and still unbound) before falling back to minting.
-      (await this.findSharedUnboundTaskRef(
-        context.claims.voiceSessionId,
-        args.pickup_location_ref,
-        args.dropoff_location_ref,
-      )) ??
       this.deterministicRef(
         "task",
         context.claims.voiceSessionId,
