@@ -247,6 +247,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private sessionId: string | undefined;
   private sessionReady = false;
   private activeResponseId: string | null = null;
+  private interruptedResponseId: string | null = null;
   // A valid proposal delegates response.create to the route's batch drain.
   // An invalid-only turn has no such drain. Allow one correction until the
   // next caller utterance or a successful proposal, never during confirmation.
@@ -421,6 +422,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
+    this.interruptedResponseId = null;
     if (previous) {
       try {
         previous.close(1000, "reconnecting");
@@ -560,6 +562,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           // provider, so an unfinished speech-boundary pairing from this
           // transport can never be finalized against the next one's items.
           this.activeResponseId = null;
+          this.interruptedResponseId = null;
           this.pendingUtteranceStarts.clear();
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
@@ -603,6 +606,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     // an established-transport error must not let its response survive
     // into the next connect()'s fresh session either.
     this.activeResponseId = null;
+    this.interruptedResponseId = null;
     this.pendingUtteranceStarts.clear();
     try {
       transport.close(1000, "transport_error");
@@ -855,6 +859,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       );
     }
     this.argumentRecovery = "suppressed";
+    this.interruptedResponseId = target;
     this.sendClientEvent({ type: "response.cancel", response_id: target });
   }
 
@@ -878,6 +883,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
+    this.interruptedResponseId = null;
     this.cancelPendingTransport();
     if (transport) {
       try {
@@ -1084,6 +1090,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         }
         this.argumentRecovery = "idle";
         this.activeResponseId = responseId;
+        this.interruptedResponseId = null;
         this.knownResponseIds.add(responseId);
         this.emit({ kind: "response_started", responseId });
         return;
@@ -1146,7 +1153,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             feedback &&
             validId &&
             !isolated &&
-            this.activeResponseId === event.response_id
+            this.activeResponseId === event.response_id &&
+            this.interruptedResponseId !== event.response_id
           ) {
             this.trackPendingToolCall(id, true);
             if (this.argumentRecovery === "idle")
@@ -1214,6 +1222,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           return;
         }
         this.activeResponseId = null;
+        this.interruptedResponseId = null;
         const pending = this.confirmation;
         if (pending && pending.responseId === responseId) {
           this.confirmation = undefined;
@@ -1288,6 +1297,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       case "input_audio_buffer.speech_started":
         this.argumentRecovery = "suppressed";
         this.correctionAttempted = false;
+        if (this.activeResponseId) {
+          this.interruptedResponseId = this.activeResponseId;
+        }
         // Always track/emit causal speech-boundary events even when input
         // transcripts are disabled so utterance correlation and barge-in
         // never depend on ASR text.
