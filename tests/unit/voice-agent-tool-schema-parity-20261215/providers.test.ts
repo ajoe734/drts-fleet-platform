@@ -340,9 +340,7 @@ it("rejects malformed Gemini args, invalid filters and unknown fields on list_bo
   expect(errors).toMatchObject(
     calls.map(() => ({ code: "voice_tool_proposal_invalid" })),
   );
-  expect(replies).toMatchObject(
-    calls.slice(malformed.length).map(geminiRejection),
-  );
+  expect(replies).toMatchObject(calls.map(geminiRejection));
   expect(JSON.stringify(replies)).not.toContain("private-key");
 });
 
@@ -415,7 +413,16 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
         expect(events.some((e) => e.kind === "tool_proposal")).toBe(false);
         expect(JSON.stringify(events)).not.toContain("private-");
         const replies = wire.sent.slice(before);
-        expect(replies).toHaveLength(1);
+        expect(replies).toHaveLength(gemini ? 3 : 4);
+        const parseReply = (frame: Record<string, unknown>) =>
+          gemini
+            ? (
+                frame.toolResponse as {
+                  functionResponses: [{ response: unknown }];
+                }
+              ).functionResponses[0].response
+            : JSON.parse((frame.item as { output: string }).output);
+
         const reply = replies[0]!;
         if (gemini) {
           expect(reply).toMatchObject({
@@ -427,13 +434,7 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
             item: { type: "function_call_output", call_id: "bad" },
           });
         }
-        const result = gemini
-          ? (
-              reply.toolResponse as {
-                functionResponses: [{ response: unknown }];
-              }
-            ).functionResponses[0].response
-          : JSON.parse((reply.item as { output: string }).output);
+        const result = parseReply(reply);
         expect(result).toMatchObject({
           tool: name,
           outcome: "invalid_input",
@@ -446,7 +447,65 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
         );
         for (const field of expected)
           expect(result.error_message).toContain(field);
+
+        // Unknown tool call receives fixed UNKNOWN_TOOL reply without leaking
+        // the unknown name in response/output or events. (Gemini wire
+        // functionResponses[0].name carries the provider-required call name only.)
+        const unknownReply = replies[1]!;
+        if (gemini) {
+          expect(unknownReply).toMatchObject({
+            toolResponse: {
+              functionResponses: [
+                { id: "unknown", name: "private-unknown-tool" },
+              ],
+            },
+          });
+        } else {
+          expect(unknownReply).toMatchObject({
+            type: "conversation.item.create",
+            item: { type: "function_call_output", call_id: "unknown" },
+          });
+          expect(JSON.stringify(unknownReply)).not.toContain("private-");
+        }
+        const unknownResult = parseReply(unknownReply);
+        expect(unknownResult).toMatchObject({
+          tool: "unknown",
+          outcome: "invalid_input",
+          error_code: "UNKNOWN_TOOL",
+          retryable: false,
+          data: {},
+        });
+        expect(JSON.stringify(unknownResult)).not.toMatch(
+          /private-|correlation_ref|call_id/,
+        );
+
+        // Declared tool with non-object args receives INVALID_TOOL_ARGUMENTS.
+        const arrayReply = replies[2]!;
+        const arrayResult = parseReply(arrayReply);
+        expect(arrayResult).toMatchObject({
+          tool: name,
+          outcome: "invalid_input",
+          error_code: "INVALID_TOOL_ARGUMENTS",
+          retryable: true,
+          data: {},
+        });
+        expect((arrayResult as { error_message: string }).error_message).toContain(
+          "JSON object",
+        );
+        expect(JSON.stringify(arrayResult)).not.toMatch(
+          /private-|correlation_ref|call_id/,
+        );
+
         if (!gemini) {
+          const malformedResult = parseReply(replies[3]!);
+          expect(malformedResult).toMatchObject({
+            tool: name,
+            outcome: "invalid_input",
+            error_code: "INVALID_TOOL_ARGUMENTS",
+            retryable: true,
+            data: {},
+          });
+          expect(JSON.stringify(replies[3]!)).not.toContain("private-");
           wire.message({
             type: "response.done",
             response: {
@@ -463,7 +522,7 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
               ],
             },
           });
-          expect(wire.sent.slice(before + 1)).toMatchObject([
+          expect(wire.sent.slice(before + replies.length)).toMatchObject([
             { type: "response.create" },
           ]);
           responseId = "correction";
