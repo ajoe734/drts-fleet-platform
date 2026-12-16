@@ -115,19 +115,42 @@ it("observes Gemini empty arguments accepted by the adapter and pairs each resul
     }
   });
   const name = "list_bookings";
+  const malformed = [[], "{}", 42, false].map((args, index) => ({
+    id: `malformed-${index}`,
+    name,
+    args,
+  }));
   socket.frame({
     toolCall: {
-      functionCalls: [[], "{}", 42, false].map((args, index) => ({
-        id: `malformed-${index}`,
-        name,
-        args,
-      })),
+      functionCalls: malformed,
     },
   });
   expect(proposals).toEqual([]);
   expect(events.map((event) => event.event_type)).toEqual([
     "provider_connected",
+    ...malformed.map(() => "tool_result_sent"),
   ]);
+  const malformedReplies = socket.sent.slice(1).map((sent) => JSON.parse(sent));
+  expect(malformedReplies).toHaveLength(malformed.length);
+  expect(malformedReplies).toMatchObject(
+    malformed.map(({ id }) => ({
+      toolResponse: {
+        functionResponses: [
+          {
+            id,
+            name,
+            response: {
+              tool: name,
+              outcome: "invalid_input",
+              error_code: "INVALID_TOOL_ARGUMENTS",
+              retryable: true,
+              data: {},
+            },
+          },
+        ],
+      },
+    })),
+  );
 
   const calls = [
     { id: "omitted-args", name },
@@ -146,7 +169,13 @@ it("observes Gemini empty arguments accepted by the adapter and pairs each resul
       correlation_ref: "synthetic-empty-args",
     });
   }
+  expect(events).toHaveLength(1 + malformed.length + calls.length * 2);
   expect(events.slice(1)).toMatchObject([
+    ...malformed.map(({ id }) => ({
+      event_type: "tool_result_sent",
+      call_id_sha256: digest(id),
+      tool_name: name,
+    })),
     ...calls.map(({ id }) => ({
       event_type: "arguments_complete",
       call_id_sha256: digest(id),

@@ -1202,24 +1202,43 @@ function argumentGuidance(
   }
 }
 
-/** Both native transports use the same strict execution contract. Invalid
- * envelopes and undeclared names cannot be correlated to a declared tool. */
+const UNKNOWN_TOOL_ERROR_MESSAGE = `Tool does not exist. Use only declared tools: ${VOICE_AGENT_TOOL_NAMES.join(", ")}.`;
+
+/** Both native transports use the same strict execution contract. Every
+ * rejected call produces fixed, safe feedback derived solely from the
+ * declared catalog so the provider is never left waiting in silence. */
 export function parseVoiceProviderToolCall(name: unknown, args: unknown) {
   const parsed = voiceAgentToolCallSchema.safeParse({ name, args });
   if (parsed.success) return parsed;
   const tool = VOICE_AGENT_TOOL_NAMES.find((candidate) => candidate === name);
-  const feedback =
-    tool && isArgumentObject(args)
-      ? {
-          tool,
-          outcome: "invalid_input",
-          error_code: "INVALID_TOOL_ARGUMENTS",
-          error_message: `Use only declared fields. Omit unused fields. ${argumentGuidance(tool, args)}`,
-          retryable: true,
-          data: {},
-        }
-      : undefined;
-  return { success: false, feedback } as const;
+  if (tool) {
+    const objectArgs = isArgumentObject(args);
+    const error_message = objectArgs
+      ? `Use only declared fields. Omit unused fields. ${argumentGuidance(tool, args)}`
+      : `Arguments must be a JSON object. Use only declared fields. Omit unused fields. ${argumentGuidance(tool, {})}`;
+    return {
+      success: false,
+      feedback: {
+        tool,
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+        error_message,
+        retryable: true,
+        data: {},
+      },
+    } as const;
+  }
+  return {
+    success: false,
+    feedback: {
+      tool: "unknown",
+      outcome: "invalid_input",
+      error_code: "UNKNOWN_TOOL",
+      error_message: UNKNOWN_TOOL_ERROR_MESSAGE,
+      retryable: false,
+      data: {},
+    },
+  } as const;
 }
 
 /** Authenticated media-worker metadata; never populated from model tool args.
