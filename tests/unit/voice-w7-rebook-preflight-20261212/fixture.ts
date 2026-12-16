@@ -92,6 +92,7 @@ export function fixture({ withMatrix = true } = {}) {
   });
   const pickup = point("甲地", 25.05);
   const dropoff = point("乙地", 25.07);
+  const other = point("丙地", 25.09);
   const intents = new Map<string, VoiceIntentRecord>();
   const proposals = new Map<string, VoiceProposalRecord>();
   const events: VoiceApplicationEventRecord[] = [];
@@ -309,7 +310,13 @@ export function fixture({ withMatrix = true } = {}) {
     findSessionById: async () => session,
     findResourceScopeById: async () => scope,
     findResolvedLocationByRef: async (_sid: string, ref: string) =>
-      ref === "pickup" ? pickup : ref === "dropoff" ? dropoff : null,
+      ref === "pickup"
+        ? pickup
+        : ref === "dropoff"
+          ? dropoff
+          : ref === "other"
+            ? other
+            : null,
     findLocationTaskByRef: async (key: string) => {
       if (key !== "loc_task_pickup" && key !== "loc_task_dropoff") return null;
       const field = key === "loc_task_pickup" ? "pickup" : "dropoff";
