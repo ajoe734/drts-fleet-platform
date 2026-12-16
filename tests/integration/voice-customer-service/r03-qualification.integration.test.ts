@@ -822,8 +822,12 @@ describe.skipIf(!connectionString)(
       async (outcome) => {
         const session = await normalSession();
         const { ports } = makePorts();
-        const load = async () => {
-          const ref = await prepare(ports, session);
+        const load = async (
+          args?: Partial<
+            Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"]
+          >,
+        ) => {
+          const ref = await prepare(ports, session, args);
           const proposal = await repository.findProposalByRef(ref);
           if (!proposal) throw new Error("Missing prepared create operation");
           return proposal;
@@ -833,7 +837,13 @@ describe.skipIf(!connectionString)(
           (await confirm(ports, session, committed.proposalRef)).data
             .receipt_status,
         ).toBe("succeeded");
-        const draft = await load();
+        const draft = await load({
+          timing: {
+            mode: "scheduled",
+            pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
+            time_zone: "Asia/Taipei",
+          },
+        });
         const record = (proposal: typeof draft, abort = false) =>
           repository.withTransaction(async (tx) => {
             await repository.findSessionById(session.voiceSessionId, tx, true);
