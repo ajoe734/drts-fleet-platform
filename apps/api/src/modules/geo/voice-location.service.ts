@@ -3,6 +3,7 @@ import { Injectable } from "@nestjs/common";
 import {
   isValidGeoPoint,
   type GeocodeCandidate,
+  type VoiceAgentToolName,
   type VoiceLocationClues,
   type VoiceLocationClueUpdate,
   type VoiceLocationField,
@@ -105,6 +106,11 @@ export interface ResolveLocationToolOutput {
     | "ORDER_VERSION_CHANGED"
     | "RESOURCE_NOT_ACCESSIBLE";
   data: Record<string, unknown>;
+  /** Set only when search/refine returned at least one candidate, so the
+   * model's visible next step is to call resolve_location again with
+   * mode=select. Omitted (never implying select) when there are zero
+   * candidates to select from. */
+  suggestedNextActions?: readonly VoiceAgentToolName[];
 }
 
 function cluesToRecords(
@@ -488,6 +494,9 @@ export class VoiceLocationService {
               : ["landmark_selection", "pickup_point_selection"],
           expires_at: state.expiresAt,
         },
+        ...(candidates.length > 0
+          ? { suggestedNextActions: ["resolve_location"] as const }
+          : {}),
       };
     }
 
@@ -677,6 +686,9 @@ export class VoiceLocationService {
               : ["landmark_selection"],
           expires_at: updated.expiresAt,
         },
+        ...(candidates.length > 0
+          ? { suggestedNextActions: ["resolve_location"] as const }
+          : {}),
       };
     }
 
@@ -1307,6 +1319,9 @@ export function createVoiceConversationalGeoPort(
         outcome: result.outcome,
         ...(result.errorCode ? { error_code: result.errorCode } : {}),
         data: result.data,
+        ...(result.suggestedNextActions
+          ? { suggested_next_actions: [...result.suggestedNextActions] }
+          : {}),
         correlation_ref: `geo_${ctx.trusted.executionRef}`,
       };
     },

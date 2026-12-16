@@ -495,6 +495,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     message: string,
     corr: string,
     data: Record<string, unknown> = {},
+    suggestedNextActions?: VoiceAgentToolCall["name"][],
   ): VoiceToolExecutionResult {
     return {
       tool,
@@ -502,6 +503,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       error_code: errorCode,
       error_message: message,
       data,
+      ...(suggestedNextActions
+        ? { suggested_next_actions: suggestedNextActions }
+        : {}),
       correlation_ref: corr,
     };
   }
@@ -660,6 +664,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       outcome: outcome.outcome,
       ...(outcome.errorCode ? { error_code: outcome.errorCode } : {}),
       data: outcome.data,
+      ...(outcome.suggestedNextActions
+        ? { suggested_next_actions: [...outcome.suggestedNextActions] }
+        : {}),
       correlation_ref: corr,
     };
   }
@@ -1444,8 +1451,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return this.rejected(
         "prepare_booking",
         "LOCATION_AMBIGUOUS",
-        "Pickup or dropoff location_ref is invalid or expired; re-resolve location first.",
+        "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
         corr,
+        {},
+        ["resolve_location"],
       );
     }
     const scope = await repo.findResourceScopeById(
@@ -1633,6 +1642,36 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "Resource scope unavailable.",
         corr,
       );
+
+    if (args.changes.pickup_location_ref || args.changes.dropoff_location_ref) {
+      const [updatedPickup, updatedDropoff] = await Promise.all([
+        args.changes.pickup_location_ref
+          ? this.findLocationByLocationRef(
+              context.claims.voiceSessionId,
+              args.changes.pickup_location_ref,
+            )
+          : Promise.resolve(null),
+        args.changes.dropoff_location_ref
+          ? this.findLocationByLocationRef(
+              context.claims.voiceSessionId,
+              args.changes.dropoff_location_ref,
+            )
+          : Promise.resolve(null),
+      ]);
+      if (
+        (args.changes.pickup_location_ref && !updatedPickup) ||
+        (args.changes.dropoff_location_ref && !updatedDropoff)
+      ) {
+        return this.rejected(
+          "prepare_booking_change",
+          "LOCATION_AMBIGUOUS",
+          "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
+          corr,
+          {},
+          ["resolve_location"],
+        );
+      }
+    }
 
     const taskRef =
       args.task_ref ??
