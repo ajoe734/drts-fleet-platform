@@ -6,6 +6,7 @@ on:
     types: [opened, synchronize]
     paths:
       - "tests/e2e/voice-audio/provider/full-booking/**"
+      - "!tests/e2e/voice-audio/provider/full-booking/README.md"
       - ".github/workflows/voice-full-booking-sim.yml"
 
 permissions:

@@ -47,6 +47,7 @@ import {
   checkApiAuth,
   ingressOptions,
   observeChild,
+  projectLocationDiagnostics,
 } from "./runtime.mjs";
 
 const apiArgs = {
@@ -227,6 +228,186 @@ test("D2 keeps API error codes on their own failures without changing response b
   assert.ok(report.failures.slice(routes.length).every((f) => !f.error_code));
 });
 
+test("location diagnostics project only integers, booleans and fixed enums, never raw refs or addresses", () => {
+  const refs = new Set();
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode: "search", field: "pickup" },
+      {
+        candidates: [
+          { label: "私密地址一" },
+          { label: "私密地址二" },
+          { label: "私密地址三" },
+        ],
+        resolution_state: "selection_required",
+      },
+      refs,
+    ),
+    {
+      tool: "resolve_location",
+      mode: "search",
+      field: "pickup",
+      candidates: 3,
+      resolution_state: "selection_required",
+      has_location_ref: false,
+    },
+  );
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode: "select", field: "dropoff", candidate_ref: "cand_1" },
+      {
+        candidates: [],
+        resolution_state: "resolved",
+        location_ref: "loc_private_ref",
+      },
+      refs,
+    ),
+    {
+      tool: "resolve_location",
+      mode: "select",
+      field: "dropoff",
+      candidates: 0,
+      resolution_state: "resolved",
+      has_location_ref: true,
+    },
+  );
+  assert.ok(refs.has("loc_private_ref"));
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "prepare_booking",
+      {
+        pickup_location_ref: "loc_never_selected",
+        dropoff_location_ref: "loc_private_ref",
+      },
+      undefined,
+      refs,
+    ),
+    {
+      tool: "prepare_booking",
+      pickup_ref_selected: false,
+      dropoff_ref_selected: true,
+    },
+  );
+  // Unmapped or injected values can never leave this function as free text.
+  const sanitized = projectLocationDiagnostics(
+    "resolve_location",
+    { mode: "'; DROP TABLE", field: "桃園市中壢區" },
+    { candidates: "not-an-array", resolution_state: "made_up_state" },
+    new Set(),
+  );
+  assert.deepEqual(sanitized, {
+    tool: "resolve_location",
+    mode: "unknown",
+    field: "unknown",
+    candidates: 0,
+    resolution_state: "unknown",
+    has_location_ref: false,
+  });
+  assert.ok(!JSON.stringify(sanitized).includes("桃園"));
+});
+
+test("location diagnostics reach the receipt through the real ingress without leaking the response body", async () => {
+  const report = {
+    ...apiArgs.report,
+    failures: [],
+    api: [],
+    diagnostics: { codes: [] },
+  };
+  const privateLabel = "桃園市中壢區機密地標九十九號";
+  const responses = new Map();
+  const core = createApiObserverCore(
+    ingressOptions({}, report, async (url) => {
+      return new Response(responses.get(new URL(url).pathname), {
+        status: 200,
+        headers: { "x-drts-candidate-sha": report.candidate_sha },
+      });
+    }),
+  );
+  const submit = async (toolCall, resBody) => {
+    responses.set(
+      "/api/callcenter/voice/sessions/s/tool-executions",
+      JSON.stringify(resBody),
+    );
+    const result = await core.handleRequest({
+      url: "/callcenter/voice/sessions/s/tool-executions",
+      method: "POST",
+      body: JSON.stringify({ toolCall }),
+    });
+    assert.equal(result.statusCode, 200);
+  };
+  await submit(
+    {
+      id: "c1",
+      name: "resolve_location",
+      args: { mode: "search", field: "pickup" },
+    },
+    {
+      data: {
+        outcome: "needs_input",
+        data: {
+          candidates: [{ label: privateLabel }, {}],
+          resolution_state: "selection_required",
+        },
+      },
+    },
+  );
+  await submit(
+    {
+      id: "c2",
+      name: "resolve_location",
+      args: { mode: "select", field: "pickup" },
+    },
+    {
+      data: {
+        outcome: "ok",
+        data: {
+          candidates: [],
+          resolution_state: "resolved",
+          location_ref: "loc_secret",
+        },
+      },
+    },
+  );
+  await submit(
+    {
+      id: "c3",
+      name: "prepare_booking",
+      args: {
+        pickup_location_ref: "loc_secret",
+        dropoff_location_ref: "loc_other",
+      },
+    },
+    { data: { outcome: "ok", data: {} } },
+  );
+  assert.deepEqual(report.diagnostics.location_calls, [
+    {
+      tool: "resolve_location",
+      mode: "search",
+      field: "pickup",
+      candidates: 2,
+      resolution_state: "selection_required",
+      has_location_ref: false,
+    },
+    {
+      tool: "resolve_location",
+      mode: "select",
+      field: "pickup",
+      candidates: 0,
+      resolution_state: "resolved",
+      has_location_ref: true,
+    },
+    {
+      tool: "prepare_booking",
+      pickup_ref_selected: true,
+      dropoff_ref_selected: false,
+    },
+  ]);
+  const log = formatSafeStructuredLog(report);
+  assert.doesNotMatch(log, /桃園|loc_secret|loc_other/);
+});
+
 const pending = {
   history: ["request", "route"],
   scenario: "B01",
@@ -269,6 +450,54 @@ test("branch on actual question, never on a verbal request to confirm alone", ()
     () => nextTurn({ ...args, history: Array(maxTurns).fill("request") }),
     /turn_limit/,
   );
+});
+
+test("affirm only follows an already-given answer that names no contradicting street", () => {
+  // Already gave this field, and the readback names only the fixed street.
+  assert.equal(
+    answerQuestion("上車地中山路一百號對嗎", ["request", "pickup"]),
+    "affirm",
+  );
+  assert.equal(
+    answerQuestion("從中山路一百號上車到中央路二十號下車對嗎", [
+      "request",
+      "route",
+    ]),
+    "affirm",
+  );
+  // A readback that names a different street must be corrected, not affirmed.
+  assert.equal(
+    answerQuestion("上車地中正路一百號對嗎", ["request", "pickup"]),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("到中正路二十號下車對嗎", ["request", "dropoff"]),
+    "dropoff",
+  );
+  // Nothing has been said yet, so a confirm-style question still recites.
+  assert.equal(answerQuestion("上車地中山路一百號對嗎", []), "pickup");
+  // A generic confirm with no identifiable field is still a full repeat.
+  assert.equal(answerQuestion("請確認", ["request", "pickup"]), "repeat");
+  const session = { ...pending.session, confirmation_state: "absent" };
+  assert.equal(
+    nextTurn({
+      ...pending,
+      session,
+      history: ["request", "pickup"],
+      question: "上車地中山路一百號對嗎",
+    }),
+    "affirm",
+  );
+});
+
+test("affirm never leaks into the proposal readback stage", () => {
+  const args = {
+    ...pending,
+    history: ["request", "pickup"],
+    session: { ...pending.session, confirmation_state: "readback_playing" },
+  };
+  assert.equal(nextTurn({ ...args, question: "上車地中山路一百號對嗎" }), null);
+  assert.equal(nextTurn({ ...args, question: "對，沒錯" }), null);
 });
 
 test("same slot, playback watermark and generation gate both decisions", () => {

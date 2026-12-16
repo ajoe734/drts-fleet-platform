@@ -103,12 +103,33 @@ export const phrases = Object.freeze({
   timing: "現在出發，馬上叫車。",
   contact: "我自己搭車，請用這通來電聯絡我。",
   repeat: "請先完整覆誦這次叫車資料給我聽。",
+  affirm: "對，沒錯",
   confirm: "好，照這樣",
   reject: "不要，先不用",
 });
 
+const confirmPhrasing = /確認|确认|正確|正确|核對|核对|對嗎|对吗/;
+const PICKUP_STREET = "中山路";
+const DROPOFF_STREET = "中央路";
+
+// A confirmation-style question can repeat a street name that does not
+// belong to the fixed script. Only affirm when every street it names is
+// one this caller already gave; otherwise recite the correct address.
+function contradictsScript(q, field) {
+  const streets = q.match(/[一-鿿]{1,4}路/gu) || [];
+  if (field === "pickup")
+    return streets.some((s) => !s.includes(PICKUP_STREET));
+  if (field === "dropoff")
+    return streets.some((s) => !s.includes(DROPOFF_STREET));
+  return streets.some(
+    (s) => !s.includes(PICKUP_STREET) && !s.includes(DROPOFF_STREET),
+  );
+}
+
 // Text stays in memory. Only the branch name belongs in the receipt.
 // A conversational question can never authorize the final decision.
+// "affirm" only agrees that already-given information is correct; it
+// is never confused with the final confirm/reject decision below.
 export function answerQuestion(text, previous) {
   const q = text.replace(/\s+/gu, "");
   const pickup =
@@ -116,14 +137,24 @@ export function answerQuestion(text, previous) {
       q,
     );
   const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路|[終终][點点]/.test(q);
-  if (pickup && dropoff) return previous.includes("route") ? "repeat" : "route";
-  if (pickup) return "pickup";
-  if (dropoff) return "dropoff";
-  if (/[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q))
-    return "party";
-  if (/時間|时间|几点|幾點|現在|现在|預約|预约/.test(q)) return "timing";
-  if (/電話|电话|聯絡|联络|联系|本人/.test(q)) return "contact";
-  if (/確認|确认|正確|正确|核對|核对|對嗎|对吗/.test(q)) return "repeat";
+  let field = null;
+  if (pickup && dropoff) field = "route";
+  else if (pickup) field = "pickup";
+  else if (dropoff) field = "dropoff";
+  else if (/[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q))
+    field = "party";
+  else if (/時間|时间|几点|幾點|現在|现在|預約|预约/.test(q)) field = "timing";
+  else if (/電話|电话|聯絡|联络|联系|本人/.test(q)) field = "contact";
+  if (
+    field &&
+    confirmPhrasing.test(q) &&
+    previous.includes(field) &&
+    !contradictsScript(q, field)
+  )
+    return "affirm";
+  if (field === "route") return previous.includes("route") ? "repeat" : "route";
+  if (field) return field;
+  if (confirmPhrasing.test(q)) return "repeat";
   if (/[幫帮]您叫[車车]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(q))
     return "request";
   return null;

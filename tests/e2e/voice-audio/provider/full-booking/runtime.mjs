@@ -11,6 +11,7 @@ import {
   startApiObserverProxy,
 } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
@@ -178,9 +179,57 @@ async function healthy(url, signal, sha) {
   );
 }
 
+const LOCATION_MODES = new Set(["search", "select", "refine"]);
+
+// Only an integer, a boolean or a value from the candidate's own contract
+// enum may leave this function. Never the address, label, ref or question
+// a resolve_location/prepare_booking call actually carried.
+export function projectLocationDiagnostics(
+  toolName,
+  args,
+  data,
+  knownLocationRefs,
+) {
+  const field = contracts.voiceLocationFieldSchema.safeParse(args?.field)
+    .success
+    ? args.field
+    : "unknown";
+  if (toolName === "resolve_location") {
+    const mode = LOCATION_MODES.has(args?.mode) ? args.mode : "unknown";
+    const resolutionState = contracts.locationResolutionStateSchema.safeParse(
+      data?.resolution_state,
+    ).success
+      ? data.resolution_state
+      : "unknown";
+    const locationRef =
+      typeof data?.location_ref === "string" && data.location_ref
+        ? data.location_ref
+        : null;
+    if (locationRef) knownLocationRefs.add(locationRef);
+    return {
+      tool: "resolve_location",
+      mode,
+      field,
+      candidates: Array.isArray(data?.candidates) ? data.candidates.length : 0,
+      resolution_state: resolutionState,
+      has_location_ref: locationRef !== null,
+    };
+  }
+  return {
+    tool: "prepare_booking",
+    pickup_ref_selected:
+      typeof args?.pickup_location_ref === "string" &&
+      knownLocationRefs.has(args.pickup_location_ref),
+    dropoff_ref_selected:
+      typeof args?.dropoff_location_ref === "string" &&
+      knownLocationRefs.has(args.dropoff_location_ref),
+  };
+}
+
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
 export function ingressOptions(live, report, upstream = fetch) {
+  const knownLocationRefs = new Set();
   return {
     upstreamBaseUrl: api,
     expectedCandidateSha: report.candidate_sha,
@@ -191,6 +240,9 @@ export function ingressOptions(live, report, upstream = fetch) {
         /^\/callcenter\/voice\/sessions\/([^/]+)\/confirmations\/([^/]+)\/readback-completed$/.exec(
           url.pathname,
         );
+      const isToolExecution =
+        classifyVoiceApiEndpoint(init.method, url.pathname).kind ===
+        "tool_execution";
       const response = await upstream(
         api + "/api" + url.pathname + url.search,
         {
@@ -198,6 +250,33 @@ export function ingressOptions(live, report, upstream = fetch) {
           signal: AbortSignal.timeout(12000),
         },
       );
+      if (isToolExecution) {
+        const toolCall = (() => {
+          try {
+            return JSON.parse(String(init.body ?? "")).toolCall;
+          } catch {
+            return undefined;
+          }
+        })();
+        if (
+          toolCall?.name === "resolve_location" ||
+          toolCall?.name === "prepare_booking"
+        ) {
+          const body = await response
+            .clone()
+            .json()
+            .catch(() => null);
+          report.diagnostics.location_calls ??= [];
+          report.diagnostics.location_calls.push(
+            projectLocationDiagnostics(
+              toolCall.name,
+              toolCall.args,
+              body?.data?.data,
+              knownLocationRefs,
+            ),
+          );
+        }
+      }
       if (match && response.ok) {
         const ack = (await response.clone().json()).data;
         if (
