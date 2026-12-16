@@ -316,7 +316,11 @@ async function runJob() {
   const negativeConfigCheck =
     await runNegativeConfigSubprocessCheck(workerEntrypoint);
 
-  const bridge = createLiveObservationBridge({ startedAtMs });
+  const bridge = createLiveObservationBridge({
+    startedAtMs,
+    expectedWireProvider:
+      provider === "gemini_live" ? "gemini_vertex" : "openai",
+  });
   const fixtureStatus = {};
   const preparedAudio = {};
   let executedSyntheticCalls = 0;
