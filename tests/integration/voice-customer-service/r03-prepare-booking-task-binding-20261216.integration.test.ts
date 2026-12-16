@@ -1302,6 +1302,10 @@ describe.skipIf(!connectionString)(
       // A third, unrelated search mints its own still-collecting placeholder
       // task that has never itself seen a second stop or a prepare_booking.
       const other = await searchAndSelect(ports, voiceSessionId, "pickup");
+      const { rows: beforeRows } = await pool.query(
+        "SELECT field, resolution_version, location_ref FROM voice.location_task WHERE location_task_ref = $1",
+        [other.locationTaskRef],
+      );
 
       const prepareResult = await ports.executeToolCall(
         {
@@ -1328,13 +1332,7 @@ describe.skipIf(!connectionString)(
         "SELECT field, resolution_version, location_ref FROM voice.location_task WHERE location_task_ref = $1",
         [other.locationTaskRef],
       );
-      expect(otherRows).toEqual([
-        {
-          field: "pickup",
-          resolution_version: 1,
-          location_ref: other.locationRef,
-        },
-      ]);
+      expect(otherRows).toEqual(beforeRows);
     });
 
     it("rejects prepare_booking when an explicit task_ref that already owns a prepared draft's own stops is given an unrelated pair of unbound placeholders instead (reopen P0 Finding 1c)", async () => {

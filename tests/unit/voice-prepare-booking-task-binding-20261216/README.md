@@ -570,3 +570,50 @@ tsconfig.json` exit 0，輸出僅有 `tenant-console-web`/`passenger-app-web`/
   解析問題）既有、與本卡無關的錯誤，無任何一行提到
   `voice-domain-tool-ports`、`voice-location.service` 或本卡的 PG 測試
   檔。
+
+## 第五輪（PR #4070 reviewer hosted CI 核驗 → 本輪修正測試斷言，Claude2）
+
+Reviewer（Gemini2）對第四輪候選 `869156152e0fabcf670eeeaf77519d7f56ac8af4`
+（HEAD==PR #4070 head）做 code review 與本機驗證（`eslint`/`prettier`/
+`tsc --noEmit` 乾淨、`pnpm exec vitest` 35 套件 1399/1399 通過，含
+`recovery.test.ts` 909/909 VA-R06 AD），確認第四輪 Finding 1（Gate 1 /
+explicit-task_ref zero-location_task guard）與 Finding 2
+（live-claims + `borrowsFromOther`）的 production fix 本身正確。另外觸發
+hosted run `49860064668` / job `153643378000`（merge commit
+`14d0b91756d435ac8c6099aa4e398f74b7f0a51d`）實際以 PostgreSQL 執行全部
+16 個 `r03-*` 整合測試檔；本卡自己的
+`r03-prepare-booking-task-binding-20261216.integration.test.ts` 14 個 it
+block 中 13 個通過，其餘 15 個 `r03-*` PG 套件（含
+`r03-qualification`、D1/D2/D3、Finding 1a/1c/2）全部通過，合計 268/269。
+
+**唯一失敗（1/269，`job 153643378000`）**：測試斷言本身的 off-by-one，不是
+production code 缺陷——
+
+- 位置：本檔（PG 測試）第四輪新增的 hijack 測試「rejects prepare_booking
+  when an explicit task_ref names another still-collecting placeholder
+  task, hijacking a different pair of unbound stops (reopen P0 Finding
+  1b)」，舊行號 L1327-1337。
+- 根因：`other = await searchAndSelect(ports, voiceSessionId, "pickup")`
+  內部先 `search`（`voice.location_task` 新建列，
+  `resolution_version = 1`）再 `select`（CAS 推進，`resolution_version`
+  變成 `2`），所以 `searchAndSelect` 回傳時 `other` 這個
+  `location_task` 列的 `resolution_version` 已經是 `2`；舊斷言誤寫成
+  `resolution_version: 1`，與 `select` 的既有 CAS 推進行為（本卡未改動
+  這段）不符，不是 Gate 1/2/3 或 `unboundSelectedStops` 的任何路徑造成。
+- 證據：同一次 hosted CI run 裡，緊鄰在它之前的 `prepareResult.outcome
+toBe("rejected")` 與 `intentRows toHaveLength(0)` 兩個斷言（驗證
+  hijack 確實被拒絕、零 intent）皆已通過；只有最後核對
+  `voice.location_task` 列未被動過的斷言因期望值寫錯而失敗。
+- 修正：把 `const inventedTaskRef = ...` 之後、`prepareResult = await
+ports.executeToolCall(...)` 之前新增一次
+  `beforeRows`（查詢同一個 `location_task_ref` 的
+  `field`/`resolution_version`/`location_ref`），`prepare_booking` 之後
+  原本的 `otherRows` 斷言改成 `expect(otherRows).toEqual(beforeRows)`——
+  與本檔既有的 P0-2（VA-G11）測試在 L918-936 用的 `beforeRows`/`afterRows`
+  快照比對是同一種既有模式，不新增業務邏輯假設、不依賴寫死的版本號。
+  `voice-domain-tool-ports.ts` 本輪未改動。
+
+| Finding／驗收項                                                   | 原始碼依據與修改位置                                                                                  | 舊版重現 → 修正版結果                                                                                                                                                                                         | 命令、退出碼、執行版本與證據位置                                                                                                                                                                                                       | 未驗項與具體限制                                                                                |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| 第四輪 reviewer 核驗：Finding 1/Finding 2 production fix 是否正確 | `voice-domain-tool-ports.ts`（本輪未改動，唯讀核對）                                                  | hosted run `49860064668` / job `153643378000`：16 個 `r03-*` PG 套件 268/269 pass，唯一失敗項與 production code 無關（見下一行）                                                                              | hosted CI run `49860064668` / job `153643378000`（merge `14d0b91756d435ac8c6099aa4e398f74b7f0a51d`）；reviewer 本機 `eslint`/`prettier`/`tsc --noEmit` 乾淨、`vitest` 35 套件 1399/1399（含 `recovery.test.ts` 909/909）               | 無，reviewer 已核驗                                                                             |
+| 測試斷言 off-by-one（Finding 1b hijack 測試，L1331-1337）         | 本檔（PG 測試）；`other` 的 `location_task.resolution_version` 在 `select` 後已是 `2`，舊斷言誤寫 `1` | 舊：斷言期望 `resolution_version: 1`，實際 `select` 後是 `2`，job `153643378000` 中此斷言失敗（其餘兩個斷言皆通過）；新：改為 `prepare_booking` 前後各查一次同一筆 `location_task` 列並比對相等，不寫死版本號 | 本機 `pnpm exec prettier --check`、`pnpm exec eslint` 僅對本檔 exit 0；`NODE_OPTIONS=--max-old-space-size=8192 pnpm run typecheck:root` exit 0；PG 執行結果待下一次 hosted CI（本機無 `UV_BOOKING_TEST_DATABASE_URL`，見上方既有限制） | 新斷言本身的 PG 執行結果待 hosted CI 重跑；本機僅能核對編譯與型別正確，無法本機跑通 PG it block |
