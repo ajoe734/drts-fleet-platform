@@ -3,11 +3,12 @@ import {
   VOICE_AGENT_TOOL_REGISTRY,
   type VoiceToolExecutionResult,
   type NativeConfirmationUtterance,
+  type VoiceUtteranceEvidence,
 } from "@drts/contracts";
 import { type VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
 import {
-  type ConfirmationEchoReference,
+  ConfirmationEchoReference,
   RecentCarrierAudio,
 } from "../media/confirmation-echo-reference";
 import { VoiceVadEchoGate, muLawToPcm16 } from "../media/audio-codec";
@@ -2077,6 +2078,279 @@ export function createPbxNativeAttachGate(
       if (!(await ownsMedia())) return "blocked";
     }
   };
+}
+
+// ---------------------------------------------------------------------------
+// VOICE-R03-NATURAL-RECORDING-CONSENT-20261210
+// ---------------------------------------------------------------------------
+
+const RECORDING_CONSENT_DECISION_TIMEOUT_MS = 10_000;
+
+/** Caller-facing wording stays the already-approved static notice audio
+ * (`pbx-recording-consent.ts`'s `readApprovedAudio`), unchanged. This is only
+ * the model-facing judgment instruction for the SAME trusted-evidence
+ * criteria `requestConfirmationDecision` already uses for order
+ * confirmations (post-playback, caller leg, non-echo) -- mirrored wording,
+ * never a new caller-facing script. */
+function recordingConsentInstructions(proposalRef: string): string {
+  return [
+    "只判斷這一段來電者語音是否明確同意剛播放完畢的錄音告知。只呼叫一次 respond_to_confirmation。",
+    "假設、引用、背景聲、無關或不完整的回答用 unclear，不會用 correct。明確同意用 confirm，明確拒絕用 reject，其餘一律 unclear。",
+    JSON.stringify({ proposal_ref: proposalRef }),
+  ].join("\n");
+}
+
+export interface RecordingConsentNoticeWindow {
+  readonly sessionId: string;
+  readonly carrierLegId: string;
+  readonly noticeSourceEventId: string;
+  /** Exactly the bytes already sent to the caller as the recording notice
+   * (`pbx-recording-consent.ts`'s `sendNoticeFrame` loop) -- primes this
+   * slot's own `ConfirmationEchoReference` so a caller frame that is merely
+   * an acoustic echo of that same notice is never mistaken for a reply. */
+  readonly noticeAudio: Uint8Array;
+  readonly noticeFrameSize: number;
+}
+
+export interface RecordingConsentDecision {
+  readonly granted: boolean;
+  readonly utterance: VoiceUtteranceEvidence;
+}
+
+interface RecordingConsentSegment {
+  audio: Uint8Array;
+  length: number;
+  speechEnd: number;
+}
+
+/**
+ * A scope-limited decision channel for exactly one question -- "did the
+ * caller consent to recording" -- mirroring `NativeVoiceCallRoute`'s own
+ * `requestConfirmationDecision`/`callerSegment` trusted-evidence pipeline
+ * (post-playback, caller leg, echo-filtered via the same
+ * `VoiceVadEchoGate`/`ConfirmationEchoReference`), but never the business
+ * route itself: no `executeToolCall`, no business dialogue, no tool other
+ * than `respond_to_confirmation` is ever reachable on this session, and it
+ * owns exactly one throwaway `NativeAudioDuplexSession` that this function
+ * terminates the instant a decisive answer is reached or `signal` aborts --
+ * never left open past this one decision (R03: "掛斷後零新連線"). The
+ * caller (`pbx-recording-consent.ts`) owns feeding inbound carrier audio via
+ * `feedAudio`; this never subscribes to the PBX gateway itself.
+ */
+export function createRecordingConsentConfirmationSlot(
+  createDuplexSession: (
+    sessionId: string,
+    fence: VoiceMediaOutputFence,
+  ) => NativeAudioDuplexSession,
+  window: RecordingConsentNoticeWindow,
+  signal: AbortSignal,
+): {
+  feedAudio: (chunk: Uint8Array) => void;
+  result: Promise<RecordingConsentDecision | undefined>;
+} {
+  const proposalRef = `recording_consent:${window.noticeSourceEventId}`;
+  const fence = new VoiceMediaOutputFence({
+    sessionId: window.sessionId,
+    scopeId: window.sessionId,
+    sink: { clear: () => {}, write: () => undefined },
+    maxBufferedAudioMs: 10_000,
+  });
+  const duplexSession = createDuplexSession(window.sessionId, fence);
+  const echoReference = new ConfirmationEchoReference();
+  for (
+    let offset = 0;
+    offset + window.noticeFrameSize <= window.noticeAudio.length;
+    offset += window.noticeFrameSize
+  ) {
+    echoReference.recordSent(
+      window.noticeAudio.subarray(offset, offset + window.noticeFrameSize),
+    );
+  }
+  const vad = new VoiceVadEchoGate({
+    speechRmsThreshold: DEFAULT_VAD_RMS_THRESHOLD,
+    isLikelyEcho: (samples) => echoReference.isLikelyEcho(samples),
+  });
+
+  let closed = false;
+  let inSpeech = false;
+  let confirmationSilenceMs = Infinity;
+  let segment: RecordingConsentSegment | undefined;
+  let dispatching = false;
+  let inputSequence = 0;
+  let unsubscribeEvents: (() => void) | undefined;
+  let resolveResult: (value: RecordingConsentDecision | undefined) => void;
+  const result = new Promise<RecordingConsentDecision | undefined>(
+    (resolve) => {
+      resolveResult = resolve;
+    },
+  );
+
+  function closeSlot(outcome?: RecordingConsentDecision): void {
+    if (closed) return;
+    closed = true;
+    unsubscribeEvents?.();
+    try {
+      // Terminate even a still-connecting attempt, not only an already-open
+      // one -- a pending transport abandoned without `terminate()` is still
+      // a connection this decision would otherwise leak (R03: "掛斷後零新連線").
+      if (!duplexSession.isTerminated()) duplexSession.terminate();
+    } catch {
+      // Best effort only -- a transport already gone away is not an error.
+    }
+    resolveResult(outcome);
+  }
+  signal.addEventListener("abort", () => closeSlot(), { once: true });
+  void duplexSession.connect().catch(() => {
+    // Never opened: no decision is possible on this slot. The DTMF path
+    // (or the overall consent timeout) remains the only route to an answer.
+  });
+
+  function dispatchDecision(finished: RecordingConsentSegment): void {
+    if (closed || finished.speechEnd === 0) {
+      dispatching = false;
+      return;
+    }
+    const requestId = randomUUID();
+    const cancel = new AbortController();
+    const requestSignal = AbortSignal.any([
+      signal,
+      cancel.signal,
+      AbortSignal.timeout(RECORDING_CONSENT_DECISION_TIMEOUT_MS),
+    ]);
+    let settled = false;
+    const unsubscribe = duplexSession.onEvent((event: NativeVoiceDuplexEvent) => {
+      if (settled || closed || event.kind !== "tool_proposal") return;
+      const proposal: NativeVoiceToolProposalEvent = event;
+      if (
+        proposal.proposal.name !== "respond_to_confirmation" ||
+        proposal.confirmationRequestId !== requestId ||
+        proposal.proposal.args.proposal_ref !== proposalRef
+      )
+        return;
+      settled = true;
+      cancel.abort();
+      try {
+        duplexSession.submitToolResult?.(proposal.callId, {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: {},
+          correlation_ref: proposal.callId,
+        });
+      } catch {
+        // Ignore if the transport already closed.
+      }
+      const decision = proposal.proposal.args.decision;
+      if (decision === "confirm" || decision === "reject") {
+        const utterance: VoiceUtteranceEvidence = {
+          evidenceRef: `rc_${requestId}`,
+          voiceSessionId: window.sessionId,
+          callerLegId: window.carrierLegId,
+          inputItemId: proposal.itemId,
+          providerResponseId: proposal.responseId,
+          providerCallId: proposal.callId,
+          inputSequence: ++inputSequence,
+          startedAfterPlaybackSeq: 0,
+          echoFiltered: true,
+          capturedAt: new Date().toISOString(),
+        };
+        closeSlot({ granted: decision === "confirm", utterance });
+      } else {
+        // unclear/correct: never decisive. Re-arm for another attempt.
+        dispatching = false;
+      }
+    });
+    unsubscribeEvents = unsubscribe;
+    requestSignal.addEventListener(
+      "abort",
+      () => {
+        unsubscribe();
+        if (!settled) dispatching = false;
+      },
+      { once: true },
+    );
+    try {
+      duplexSession.beginConfirmationInput?.(requestSignal);
+      duplexSession.requestConfirmationDecision?.(
+        {
+          requestId,
+          audio: finished.audio.slice(0, finished.speechEnd),
+          instructions: recordingConsentInstructions(proposalRef),
+        },
+        requestSignal,
+      );
+    } catch {
+      settled = true;
+      cancel.abort();
+      dispatching = false;
+    } finally {
+      finished.audio.fill(0);
+    }
+  }
+
+  function feedAudio(chunk: Uint8Array): void {
+    if (closed || signal.aborted) return;
+    const assessment = vad.assessPcm16(muLawToPcm16(chunk));
+    const frameDurationMs =
+      (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
+    const turnGapMs =
+      duplexSession.inputSilenceDurationMs ??
+      DEFAULT_INPUT_SILENCE_DURATION_MS;
+    const startsUtterance = confirmationSilenceMs >= turnGapMs;
+    confirmationSilenceMs = assessment.speechCandidate
+      ? 0
+      : confirmationSilenceMs + frameDurationMs;
+    if (
+      assessment.speechCandidate &&
+      (assessment.likelyEcho || !assessment.echoChecked)
+    ) {
+      // Never trim an uncertain or reflected syllable into a decision.
+      segment = undefined;
+    }
+    if (assessment.speechCandidate && !assessment.likelyEcho) {
+      if (!inSpeech) {
+        inSpeech = true;
+        if (
+          startsUtterance &&
+          assessment.echoChecked &&
+          !segment &&
+          !dispatching &&
+          duplexSession.requestConfirmationDecision &&
+          duplexSession.isConnected()
+        ) {
+          segment = {
+            audio: new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES),
+            length: 0,
+            speechEnd: 0,
+          };
+        }
+      }
+    } else {
+      inSpeech = false;
+    }
+    if (!segment) return;
+    if (
+      !duplexSession.isConnected() ||
+      segment.length + chunk.length > segment.audio.length
+    ) {
+      segment = undefined;
+      return;
+    }
+    if (assessment.speechCandidate) {
+      segment.audio.set(chunk, segment.length);
+      segment.speechEnd = segment.length + chunk.length;
+    } else {
+      segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
+    }
+    segment.length += chunk.length;
+    if (confirmationSilenceMs >= turnGapMs) {
+      const finished = segment;
+      segment = undefined;
+      dispatching = true;
+      dispatchDecision(finished);
+    }
+  }
+
+  return { feedAudio, result };
 }
 
 export interface NativeVoiceCallBridge {
