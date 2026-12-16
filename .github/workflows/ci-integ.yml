@@ -1516,6 +1516,45 @@ jobs:
           name: voice-booking-command-postgres-${{ github.sha }}
           path: .artifacts/voice-booking-command/postgres-results.json
           if-no-files-found: warn
+      - name: Verify voice handoff enqueue on migrated PostgreSQL (zero skips)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          VOICE_HANDOFF_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          mkdir -p .artifacts/voice-handoff
+          pnpm --dir apps/api exec vitest run \
+            tests/unit/voice-handoff-enqueue-atomicity.test.ts \
+            tests/integration/voice-handoff-enqueue-atomicity.integration.test.ts \
+            --no-file-parallelism --reporter=verbose --reporter=json \
+            --outputFile.json="$PWD/.artifacts/voice-handoff/results.json"
+          python3 - <<'PY_GATE'
+          import json, os
+          from pathlib import Path
+          report = json.loads(Path(".artifacts/voice-handoff/results.json").read_text())
+          if not report.get("success"):
+              raise SystemExit("Voice handoff run failed")
+          print(f"Voice handoff head={os.environ['HEAD_SHA']} checkout={os.environ['GITHUB_SHA']}")
+          expected = {
+              "apps/api/tests/unit/voice-handoff-enqueue-atomicity.test.ts": 16,
+              "apps/api/tests/integration/voice-handoff-enqueue-atomicity.integration.test.ts": 16,
+          }
+          for path, minimum in expected.items():
+              files = [f for f in report["testResults"] if Path(f["name"]).resolve() == Path(path).resolve()]
+              if len(files) != 1 or files[0].get("status") != "passed":
+                  raise SystemExit(f"Missing, duplicate or failed Vitest suite for {path}")
+              tests = files[0]["assertionResults"]
+              names = {t["fullName"] for t in tests}
+              if len(names) != len(tests) or len(names) < minimum or any(t["status"] != "passed" for t in tests):
+                  raise SystemExit(f"Incomplete, duplicate or skipped voice handoff checks in {path}")
+              print(f"{path} — {len(tests)} passed, zero skipped")
+          PY_GATE
+      - name: Upload voice handoff enqueue evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-handoff-enqueue-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
+          path: .artifacts/voice-handoff/results.json
+          if-no-files-found: error
       - name: Run UV-EXEC-024 real PostgreSQL two-instance race & fault matrix
         env:
           UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
