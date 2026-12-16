@@ -27,7 +27,14 @@ const completed = (call) => ({
   outcome: "ok",
   ...call,
 });
-const events = [opened(slow), opened(fast), sent(fast), sent(slow)];
+const nextTurnCreate = { case_id, event_type: "response_create" };
+const events = [
+  opened(slow),
+  opened(fast),
+  sent(fast),
+  sent(slow),
+  nextTurnCreate,
+];
 const api = [completed(fast), completed(slow)];
 const run = (timeline, observations) =>
   evaluateAllCases({
@@ -109,6 +116,30 @@ test("a missing row, provider turn, call digest or original same-turn pair is in
         sent({ ...fast, provider_turn_sha256: undefined }),
         sent(slow),
       ],
+      api,
+    ),
+    "not_run",
+  );
+});
+
+test("the next turn's response_create must be dispatched exactly once after both reversed-order results", () => {
+  // No next-turn dispatch yet observed: inconclusive, not a violation --
+  // the harness's observation window may simply have ended first.
+  assert.equal(
+    run([opened(slow), opened(fast), sent(fast), sent(slow)], api),
+    "not_run",
+  );
+  // Exactly one next-turn dispatch after both results: pass.
+  assert.equal(run(events, api), "pass");
+  // A SECOND response_create after the results is a witnessed duplicate
+  // next-turn dispatch, even though everything else about the same-turn
+  // pair is otherwise genuine.
+  assert.equal(run([...events, nextTurnCreate], api), "fail");
+  // A response_create witnessed BEFORE both results have been sent does not
+  // count as the next turn's dispatch.
+  assert.equal(
+    run(
+      [opened(slow), opened(fast), nextTurnCreate, sent(fast), sent(slow)],
       api,
     ),
     "not_run",

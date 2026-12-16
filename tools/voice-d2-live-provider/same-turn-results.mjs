@@ -9,6 +9,20 @@ const hasIdentity = (row) =>
 // The provider observer must supply the original name and call ID, together
 // with a session-bound provider-turn digest. A socket/correlation digest is
 // not a provider call ID. The proxy records completions after boundary delays.
+//
+// native-provider-observation.ts's wire turn is hash(connection_sha256 +
+// ":" + response_id); api-observer-proxy.mjs's API-side turn is
+// hash(providerResponseId) ALONE -- two different hashes of related but
+// non-identical inputs that are NEVER byte-comparable (see
+// scenario-evaluator.mjs's extensive comment on this for VA-R01). `slow`/
+// `fast`/`sent` all come from the SAME wire source as each other (native-
+// provider-observation.ts, same connection) so comparing their own
+// provider_turn_sha256 values directly is valid; `completed` comes from
+// apiObservations (api-observer-proxy.mjs) and must never be byte-compared
+// against the wire turn -- only checked for genuine presence (already done
+// by `hasIdentity` above) and for self-consistency against the OTHER
+// completed row, which the API's own request/response pairing can still
+// prove even though its hash scheme differs from the wire's.
 export function evaluateSameTurnResults(caseEvents, apiObservations) {
   function verdict(status, reason, subchecks = []) {
     return {
@@ -56,10 +70,17 @@ export function evaluateSameTurnResults(caseEvents, apiObservations) {
     [fast.call_id_sha256, FAST],
   ]);
   for (const rows of [completed, sent]) {
+    // `sent` is wire-side (native-provider-observation.ts, same connection
+    // as slow/fast) so comparing its own provider_turn_sha256 directly
+    // against the wire turn is valid. `completed` is API-side
+    // (api-observer-proxy.mjs) and must NEVER be byte-compared against the
+    // wire turn -- see the module comment above.
+    const isWireSide = rows === sent;
     const seen = new Set();
     for (const row of rows) {
       if (
-        row.provider_turn_sha256 !== slow.provider_turn_sha256 ||
+        (isWireSide &&
+          row.provider_turn_sha256 !== slow.provider_turn_sha256) ||
         !byId.has(row.call_id_sha256) ||
         seen.has(row.call_id_sha256) ||
         (row.tool_name !== undefined &&
@@ -78,6 +99,13 @@ export function evaluateSameTurnResults(caseEvents, apiObservations) {
     completed.some((row) => typeof row.tool_name !== "string")
   )
     return missing();
+  // The API never shares the wire's own turn hash scheme, but its own two
+  // completions for one genuine same-turn pair must still agree with EACH
+  // OTHER: api-observer-proxy.mjs hashes the same providerResponseId for
+  // both calls dispatched within one real provider turn.
+  if (completed[0].provider_turn_sha256 !== completed[1].provider_turn_sha256) {
+    return violation();
+  }
   if (
     completed[0].call_id_sha256 !== fast.call_id_sha256 ||
     sent[0].call_id_sha256 !== fast.call_id_sha256 ||
@@ -85,9 +113,26 @@ export function evaluateSameTurnResults(caseEvents, apiObservations) {
     caseEvents.indexOf(sent[1]) < caseEvents.indexOf(slow)
   )
     return violation();
+  // The real OpenAI Realtime flow issues exactly one `response.create` for
+  // the NEXT turn once both reversed-order tool results are submitted
+  // (native-provider-observation.ts's outbound response.create projection).
+  // Zero is inconclusive -- the harness's observation window may simply have
+  // ended before the worker issued it; more than one is a witnessed
+  // duplicate next-turn dispatch.
+  const lastResultIndex = Math.max(
+    caseEvents.indexOf(sent[0]),
+    caseEvents.indexOf(sent[1]),
+  );
+  const nextTurnCreates = caseEvents.filter(
+    (row, index) =>
+      row.event_type === "response_create" && index > lastResultIndex,
+  );
+  if (nextTurnCreates.length > 1) return violation();
+  if (nextTurnCreates.length === 0) return missing();
   return verdict("pass", "verified_same_turn_reverse_order_call_results", [
     { name: "same_turn_distinct_provider_calls", passed: true },
     { name: "fast_tool_returned_before_slow_tool", passed: true },
     { name: "two_tool_results_sent_once_each", passed: true },
+    { name: "single_next_turn_dispatched_after_results", passed: true },
   ]);
 }

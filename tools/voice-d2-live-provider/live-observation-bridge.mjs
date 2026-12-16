@@ -13,6 +13,15 @@ const STALE_GENERATION_ERROR_CODES = new Set([
   "STALE_GENERATION",
   "VOICE_GENERATION_STALE",
 ]);
+// Distinct failure mode from STALE_GENERATION_ERROR_CODES: the underlying
+// booking/confirmation PROPOSAL itself expired, independent of whether the
+// connection generation is stale. Conflating the two let an unrelated
+// expired-proposal rejection masquerade as proof of generation fencing, or
+// vice versa -- see the `proposal_revalidated` emission below.
+const EXPIRED_PROPOSAL_ERROR_CODES = new Set(["PROPOSAL_EXPIRED"]);
+const HEX_DIGEST_RE = /^[0-9a-f]{64}$/;
+const isHexDigest = (value) =>
+  typeof value === "string" && HEX_DIGEST_RE.test(value);
 
 function proposalCorrelationHash(obs) {
   return obs.receipt_sha256 ?? obs.call_id_sha256 ?? null;
@@ -48,6 +57,18 @@ export function createLiveObservationBridge({
 } = {}) {
   const timeline = [];
   const apiObservations = [];
+  // Every event scenario-evaluator.mjs/same-turn-results.mjs ever see, in
+  // TRUE chronological (call) order -- both the validated/allowlist-stripped
+  // `timeline` entries AND the raw provider-wire entries. Array POSITION is
+  // itself an ordering signal those evaluators rely on (see
+  // scenario-evaluator.mjs's `violatesOrder`), so this must never be
+  // reconstructed by concatenating `timeline` and the wire-only events as
+  // two separate blocks after the fact -- that would silently destroy the
+  // real interleaving between e.g. a wire `arguments_complete` and the
+  // bridge's own `tool_dispatched` marker for the SAME call. Never written
+  // to timeline.json; job-runner.mjs reads this (not `timeline`) as the
+  // `events` input to evaluateAllCases.
+  const evaluationEvents = [];
   const mediaAudioSummaries = {};
   const caseState = new Map();
   let activeCaseId = null;
@@ -67,6 +88,7 @@ export function createLiveObservationBridge({
         rawEvent.elapsed_ms !== undefined ? rawEvent.elapsed_ms : elapsedMs(),
     });
     timeline.push(validated);
+    evaluationEvents.push(validated);
     return validated;
   }
 
@@ -92,6 +114,12 @@ export function createLiveObservationBridge({
         proposalRevalidatedEmitted: false,
         staleGenRejectedEmitted: false,
         staleRejectedProposalHash: null,
+        expiredProposalRejectedEmitted: false,
+        expiredRejectedProposalHash: null,
+        providerConnectCount: 0,
+        providerDisconnectedOnce: false,
+        reconnectEmitted: false,
+        lastProviderConnection: null,
       };
       caseState.set(caseId, state);
     }
@@ -270,15 +298,22 @@ export function createLiveObservationBridge({
             typeof taggedObs.generation === "number" &&
             taggedObs.generation >= 2 &&
             !state.proposalRevalidatedEmitted &&
-            // A later 2xx success only proves the EXPIRED PROPOSAL was
-            // revalidated when it names the same proposal/operation that
-            // was actually rejected for a stale generation. An unrelated
-            // generation>=2 success (different operation, or no prior
-            // stale rejection at all) must stay unverified.
-            state.staleGenRejectedEmitted &&
-            state.staleRejectedProposalHash !== null &&
-            proposalCorrelationHash(taggedObs) ===
-              state.staleRejectedProposalHash
+            // A later 2xx success only proves a PROPOSAL was revalidated
+            // when it names the same proposal/operation that was actually
+            // rejected earlier -- independently, by EITHER a genuine stale-
+            // generation rejection OR a genuine expired-proposal rejection
+            // (two distinct failure modes; see EXPIRED_PROPOSAL_ERROR_CODES
+            // above). An unrelated generation>=2 success (different
+            // operation, or no prior rejection of either kind) must stay
+            // unverified.
+            ((state.staleGenRejectedEmitted &&
+              state.staleRejectedProposalHash !== null &&
+              proposalCorrelationHash(taggedObs) ===
+                state.staleRejectedProposalHash) ||
+              (state.expiredProposalRejectedEmitted &&
+                state.expiredRejectedProposalHash !== null &&
+                proposalCorrelationHash(taggedObs) ===
+                  state.expiredRejectedProposalHash))
           ) {
             state.proposalRevalidatedEmitted = true;
             recordEvent({
@@ -302,6 +337,20 @@ export function createLiveObservationBridge({
             ...(corr ? { correlation_sha256: corr } : {}),
             generation: taggedObs.generation ?? 1,
           });
+        } else if (
+          targetCaseId === "VA-R06" &&
+          typeof taggedObs.error_code === "string" &&
+          EXPIRED_PROPOSAL_ERROR_CODES.has(taggedObs.error_code) &&
+          !state.expiredProposalRejectedEmitted
+        ) {
+          // Expired-proposal rejection is tracked purely as internal state
+          // (no public timeline event_type exists for it, and no VA-R06
+          // subcheck currently requires one): it exists only to gate a
+          // later genuine `proposal_revalidated`, exactly like
+          // `staleRejectedProposalHash` gates the stale-generation path.
+          state.expiredProposalRejectedEmitted = true;
+          state.expiredRejectedProposalHash =
+            proposalCorrelationHash(taggedObs);
         }
         return;
       }
@@ -379,6 +428,50 @@ export function createLiveObservationBridge({
         generation: observation.generation,
       });
       apiObservations.push(observation);
+    },
+
+    // Real wire-level observation forwarded via IPC from
+    // provider-wire-observer.mjs's opt-in subscribeNativeProviderObservation
+    // hook (job-runner.mjs), never fabricated. Full wire fidelity
+    // (call_id_sha256/connection_sha256/sequence/provider_turn_sha256/
+    // tool_name) is required by scenario-evaluator.mjs (VA-R01) and
+    // same-turn-results.mjs (VA-R03), but validateEvidenceEvent's public
+    // timeline allowlist strips exactly those fields -- so these are kept
+    // on a SEPARATE internal channel (returned by getState() but never
+    // written to the public timeline.json artifact).
+    onProviderWireObservation(event) {
+      if (!event || typeof event !== "object") return;
+      const targetCaseId = activeCaseId;
+      if (!targetCaseId) return;
+      const state = ensureCase(targetCaseId);
+      evaluationEvents.push({ ...event, case_id: targetCaseId });
+
+      // `session_reconnected` has no wire-level equivalent of its own --
+      // native-provider-observation.ts only ever hands out a NEW
+      // connection_sha256 together with provider_connected on reconnect.
+      // Genuinely derived (never fabricated): only fires on a SECOND,
+      // DIFFERENT real connection for this case that arrives after this
+      // case already saw a genuine provider_disconnected.
+      if (
+        event.event_type === "provider_connected" &&
+        isHexDigest(event.connection_sha256)
+      ) {
+        if (state.lastProviderConnection !== event.connection_sha256) {
+          state.lastProviderConnection = event.connection_sha256;
+          state.providerConnectCount += 1;
+          if (state.providerDisconnectedOnce && !state.reconnectEmitted) {
+            state.reconnectEmitted = true;
+            recordEvent({
+              case_id: targetCaseId,
+              event_type: "session_reconnected",
+              correlation_sha256: event.connection_sha256,
+              generation: state.providerConnectCount,
+            });
+          }
+        }
+      } else if (event.event_type === "provider_disconnected") {
+        state.providerDisconnectedOnce = true;
+      }
     },
 
     onAriOutboundAudio({ caseId, connectionId, rms }) {
@@ -534,6 +627,7 @@ export function createLiveObservationBridge({
       return {
         timeline: [...timeline],
         apiObservations: [...apiObservations],
+        evaluationEvents: [...evaluationEvents],
         mediaAudioSummaries: { ...mediaAudioSummaries },
       };
     },

@@ -374,20 +374,41 @@ async function runJob() {
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
       const c07Selected = inputs.cases.includes("VA-C07");
+      // Opt-in, default-off real provider-wire observation (see
+      // provider-wire-observer.mjs): only the three cases that genuinely
+      // need native-provider-observation.ts's wire fidelity (call id,
+      // connection, sequence, provider turn, tool name) pay for the IPC
+      // channel; every other case run never subscribes.
+      const providerWireSelected = inputs.cases.some((id) =>
+        ["VA-R01", "VA-R03", "VA-R06"].includes(id),
+      );
       const observer = fileURLToPath(
         new URL("./c07-provider-observer.mjs", import.meta.url),
+      );
+      const providerWireObserver = fileURLToPath(
+        new URL("./provider-wire-observer.mjs", import.meta.url),
       );
       const workerEnv = { ...process.env };
       delete workerEnv.D2_PREPARED_GRANT_BASE64;
       let activeC07Fixture;
       const workerChild = spawn(
         process.execPath,
-        [...(c07Selected ? ["--import", observer] : []), workerEntrypoint],
+        [
+          ...(c07Selected ? ["--import", observer] : []),
+          ...(providerWireSelected ? ["--import", providerWireObserver] : []),
+          workerEntrypoint,
+        ],
         {
-          stdio: ["ignore", "pipe", "pipe", ...(c07Selected ? ["ipc"] : [])],
+          stdio: [
+            "ignore",
+            "pipe",
+            "pipe",
+            ...(c07Selected || providerWireSelected ? ["ipc"] : []),
+          ],
           env: {
             ...workerEnv,
             ...(c07Selected ? { D2_C07_OBSERVE: "1" } : {}),
+            ...(providerWireSelected ? { D2_PROVIDER_WIRE_OBSERVE: "1" } : {}),
             NODE_ENV: "production",
             DRTS_ENV: "development",
             VOICE_MEDIA_PORT: String(workerPort),
@@ -409,10 +430,14 @@ async function runJob() {
       // Never leak raw child stdout/stderr to Cloud Logging.
       workerChild.stdout.on("data", () => {});
       workerChild.stderr.on("data", () => {});
-      if (c07Selected) {
+      if (c07Selected || providerWireSelected) {
         workerChild.on("message", (row) => {
-          const observation = activeC07Fixture?.projectProviderRejection(row);
-          if (observation) bridge.onProviderSchemaRejection(observation);
+          if (row?.kind === "provider_schema_rejection") {
+            const observation = activeC07Fixture?.projectProviderRejection(row);
+            if (observation) bridge.onProviderSchemaRejection(observation);
+          } else if (row?.kind === "provider_wire_observation") {
+            bridge.onProviderWireObservation(row.event);
+          }
         });
       }
 
@@ -713,7 +738,8 @@ async function runJob() {
     }
   }
 
-  const { timeline, apiObservations, mediaAudioSummaries } = bridge.getState();
+  const { timeline, apiObservations, evaluationEvents, mediaAudioSummaries } =
+    bridge.getState();
 
   const evaluatedCases =
     inputs.dry_run || !budgetReservation.ok
@@ -722,7 +748,16 @@ async function runJob() {
           selectedCases: inputs.cases,
           dryRun: inputs.dry_run,
           provider,
-          events: timeline,
+          // `timeline` alone is the public, validateEvidenceEvent-allowlisted
+          // artifact written to timeline.json below. `evaluationEvents`
+          // (bridge.getState()) preserves the TRUE chronological order
+          // between those same validated entries and the raw provider-wire
+          // entries (full native-provider-observation.ts fidelity, never
+          // allowlist-stripped) needed for VA-R01/VA-R03/VA-R06 evaluation
+          // -- never written to disk, and never reconstructed by
+          // concatenating `timeline` and the wire events separately, which
+          // would destroy their real interleaving.
+          events: evaluationEvents,
           apiObservations,
           mediaAudioSummaries,
           staticInspection,

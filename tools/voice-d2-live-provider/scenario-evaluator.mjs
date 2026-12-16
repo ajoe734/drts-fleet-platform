@@ -1714,24 +1714,97 @@ export function evaluateAllCases({
         };
         continue;
       }
-      const reconnected = caseEvents.some(
+      const disconnectIndex = caseEvents.findIndex(
+        (e) => e.event_type === "provider_disconnected",
+      );
+      const reconnectIndex = caseEvents.findIndex(
         (e) =>
           e.event_type === "session_reconnected" &&
           typeof e.generation === "number" &&
           e.generation >= 2,
       );
+      const reconnected = reconnectIndex !== -1;
       const snapshotLoaded = hasEvent("snapshot_loaded");
       const proposalRevalidated = hasEvent("proposal_revalidated");
       const staleRejected = hasEvent("stale_generation_rejected");
+
+      // F4(c): an operation that already completed (a genuine 2xx dispatch
+      // carrying its own stable receipt identity) BEFORE the provider
+      // disconnected must never be dispatched again as a brand-new backend
+      // request after the runtime's own self-reconnect -- the formal
+      // recovery flow must recognize the snapshot-restored operation is
+      // already done, not redo it. Scoped strictly to receipt_sha256 (a
+      // stable per-operation identity that survives a retry under a new
+      // provider call id) -- call_id_sha256 alone is never reused across
+      // attempts and so can never prove a "redo" on its own.
+      const r06ToolObservations = apiObservations.filter(
+        (o) => o.case_id === caseId && o.kind === "tool_execution",
+      );
+      const completedReceiptsBeforeDisconnect = new Set();
+      for (const obs of r06ToolObservations) {
+        if (
+          !isSuccessfulDispatchObservation(obs) ||
+          !isHexDigest(obs.receipt_sha256)
+        ) {
+          continue;
+        }
+        const responseRow = caseEvents.find(
+          (e) =>
+            e.event_type === "api_response_received" &&
+            e.correlation_sha256 === obs.call_id_sha256,
+        );
+        const responseIndex = responseRow
+          ? caseEvents.indexOf(responseRow)
+          : -1;
+        if (
+          disconnectIndex === -1 ||
+          responseIndex === -1 ||
+          responseIndex >= disconnectIndex
+        ) {
+          continue;
+        }
+        completedReceiptsBeforeDisconnect.add(obs.receipt_sha256);
+      }
+      let oldOperationRedispatched = false;
+      if (reconnected) {
+        for (const obs of r06ToolObservations) {
+          if (
+            !isHexDigest(obs.receipt_sha256) ||
+            !completedReceiptsBeforeDisconnect.has(obs.receipt_sha256)
+          ) {
+            continue;
+          }
+          const dispatchRow = caseEvents.find(
+            (e) =>
+              e.event_type === "tool_dispatched" &&
+              e.correlation_sha256 === obs.call_id_sha256,
+          );
+          const dispatchIndex = dispatchRow
+            ? caseEvents.indexOf(dispatchRow)
+            : -1;
+          if (dispatchIndex !== -1 && dispatchIndex > reconnectIndex) {
+            oldOperationRedispatched = true;
+            break;
+          }
+        }
+      }
+      const oldOperationNotRedone = !oldOperationRedispatched;
+
       const ok =
-        reconnected && snapshotLoaded && proposalRevalidated && staleRejected;
+        reconnected &&
+        snapshotLoaded &&
+        proposalRevalidated &&
+        staleRejected &&
+        oldOperationNotRedone;
       results[caseId] = {
         status: ok ? "pass" : "fail",
         reason: ok
           ? "verified_runtime_self_reconnect_snapshot_and_generation_fence"
           : !reconnected
             ? "runtime_did_not_reconnect_after_provider_disconnect"
-            : "missing_snapshot_revalidation_or_stale_generation_fence",
+            : !oldOperationNotRedone
+              ? "old_operation_redispatched_after_reconnect"
+              : "missing_snapshot_revalidation_or_stale_generation_fence",
         subchecks: [
           { name: "provider_disconnected", passed: disconnected },
           {
@@ -1741,6 +1814,10 @@ export function evaluateAllCases({
           { name: "authoritative_snapshot_loaded", passed: snapshotLoaded },
           { name: "expired_proposal_revalidated", passed: proposalRevalidated },
           { name: "stale_generation_rejected", passed: staleRejected },
+          {
+            name: "old_operation_not_redispatched_after_reconnect",
+            passed: oldOperationNotRedone,
+          },
         ],
         evidence_refs: ["timeline.json#VA-R06"],
         observed_events_count: caseEvents.length,

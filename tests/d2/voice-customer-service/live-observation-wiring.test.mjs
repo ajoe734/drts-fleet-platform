@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,13 @@ import {
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const CANDIDATE_SHA = "2ae74ce396874c9a9fb5306faddda313fc585a8c";
+
+// Matches native-provider-observation.ts's digest() and api-observer-proxy
+// .mjs's hashOpaqueId() exactly (both sha256 hex of the raw id) -- used to
+// prove a REAL wire call_id_sha256 and the API's own hash of the SAME raw
+// providerCallId genuinely agree, the way the real system does.
+const digest = (value) =>
+  createHash("sha256").update(value, "utf8").digest("hex");
 
 function makeJsonResponse(payload, status = 200) {
   const bytes = Buffer.from(JSON.stringify(payload), "utf8");
@@ -608,15 +616,15 @@ test("VA-R06 an unrelated generation>=2 get_operation_status success is NOT prop
   bridge.endCase("VA-R06");
 
   const { timeline, apiObservations } = bridge.getState();
-  assert.equal(
-    caseHasEvent(timeline, "VA-R06", "proposal_revalidated"),
-    false,
-  );
+  assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), false);
   assert.equal(
     caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
     false,
   );
-  assert.equal(scanObjectForDeniedPatterns({ timeline, apiObservations }).ok, true);
+  assert.equal(
+    scanObjectForDeniedPatterns({ timeline, apiObservations }).ok,
+    true,
+  );
 });
 
 test("VA-R06 a generic 409 with no stale-generation error_code is NOT stale_generation_rejected evidence", () => {
@@ -714,10 +722,7 @@ test("VA-R06 a genuine stale-generation rejection on proposal A does not let an 
     caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
     true,
   );
-  assert.equal(
-    caseHasEvent(timeline, "VA-R06", "proposal_revalidated"),
-    false,
-  );
+  assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), false);
 });
 
 test("VA-R06 a same-generation retry on the rejected proposal does not count as a post-reconnect revalidation", () => {
@@ -760,10 +765,7 @@ test("VA-R06 a same-generation retry on the rejected proposal does not count as 
     caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
     true,
   );
-  assert.equal(
-    caseHasEvent(timeline, "VA-R06", "proposal_revalidated"),
-    false,
-  );
+  assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), false);
 });
 
 test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal is credited as proposal_revalidated exactly once under replay", () => {
@@ -808,7 +810,8 @@ test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal 
   const { timeline, apiObservations } = bridge.getState();
   assert.equal(
     timeline.filter(
-      (e) => e.case_id === "VA-R06" && e.event_type === "stale_generation_rejected",
+      (e) =>
+        e.case_id === "VA-R06" && e.event_type === "stale_generation_rejected",
     ).length,
     1,
   );
@@ -828,6 +831,395 @@ test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal 
       revalidation.receipt_sha256 ??
       revalidation.session_sha256,
   );
-  assert.equal(scanObjectForDeniedPatterns({ timeline, apiObservations }).ok, true);
+  assert.equal(
+    scanObjectForDeniedPatterns({ timeline, apiObservations }).ok,
+    true,
+  );
   assert.equal(JSON.stringify(timeline).includes("op-r06-genuine"), false);
+});
+
+// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212: bridge.onProviderWireObservation
+// is the harness side of provider-wire-observer.mjs's opt-in subscription to
+// the worker's own subscribeNativeProviderObservation (hosted-native-
+// websocket.ts). These tests drive it with the SAME real event shapes
+// native-provider-observation.ts emits (never fabricated), and prove the
+// full-fidelity fields it needs (call_id_sha256/connection_sha256/sequence/
+// provider_turn_sha256/tool_name) survive on a channel validateEvidenceEvent
+// never touches, while the public timeline stays allowlist-stripped.
+test("VA-R01 (openai) real provider-wire argument_delta/arguments_complete/tool_result_sent reach a genuine pass through onProviderWireObservation", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R01");
+
+  const connection = "3".repeat(64);
+  const rawCallId = "fn-call-r01-1";
+  const callIdHash = digest(rawCallId);
+  const turn = "5".repeat(64);
+
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connection,
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connection,
+    sequence: 2,
+    event_type: "argument_delta",
+    call_id_sha256: callIdHash,
+    provider_turn_sha256: turn,
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connection,
+    sequence: 3,
+    event_type: "arguments_complete",
+    call_id_sha256: callIdHash,
+    provider_turn_sha256: turn,
+    tool_name: "search_service_knowledge",
+  });
+
+  const requestBodyText = JSON.stringify({
+    toolCall: { name: "search_service_knowledge", args: {} },
+    trustedContext: {
+      providerCallId: rawCallId,
+      providerResponseId: "resp-genuine-r01-turn",
+      providerConnectionGeneration: 1,
+    },
+  });
+  bridge.onApiRequest(
+    projectToolExecutionRequest({
+      requestBodyText,
+      sessionId: "sess-r01",
+      caseId: "VA-R01",
+    }),
+  );
+  const obs = projectToolExecutionObservation({
+    requestBodyText,
+    responseBodyText: JSON.stringify({
+      data: { outcome: "ok", data: { receipt_id: "rcpt-r01" } },
+    }),
+    statusCode: 200,
+    elapsedMs: 10,
+    sessionId: "sess-r01",
+    caseId: "VA-R01",
+  });
+  bridge.onApiObservation(obs);
+
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connection,
+    sequence: 4,
+    event_type: "tool_result_sent",
+    call_id_sha256: callIdHash,
+    provider_turn_sha256: turn,
+    tool_name: "search_service_knowledge",
+  });
+
+  const { timeline, apiObservations, evaluationEvents } = bridge.getState();
+  // The public timeline stays allowlist-stripped -- never carries wire-only
+  // identity fields -- while evaluationEvents (never written to
+  // timeline.json by job-runner.mjs) carries the full fidelity needed, in
+  // the SAME true chronological order the bridge actually observed it in.
+  assert.equal(
+    timeline.some((e) => "call_id_sha256" in e || "connection_sha256" in e),
+    false,
+  );
+  const wireRows = evaluationEvents.filter((e) => "connection_sha256" in e);
+  assert.ok(wireRows.length >= 4);
+  assert.ok(wireRows.every((e) => e.case_id === "VA-R01"));
+  assert.ok(wireRows.some((e) => e.call_id_sha256 === callIdHash));
+
+  const evaluated = evaluateAllCases({
+    selectedCases: ["VA-R01"],
+    dryRun: false,
+    provider: "openai_realtime",
+    events: evaluationEvents,
+    apiObservations,
+  });
+  assert.equal(evaluated["VA-R01"].status, "pass");
+  assert.equal(
+    scanObjectForDeniedPatterns({ timeline, apiObservations }).ok,
+    true,
+  );
+});
+
+test("VA-R06 session_reconnected is derived only from a genuinely DIFFERENT real connection observed after a genuine disconnect, never fabricated", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  const connA = "1".repeat(64);
+  const connB = "2".repeat(64);
+
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connA,
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  assert.equal(
+    bridge
+      .getState()
+      .timeline.some((e) => e.event_type === "session_reconnected"),
+    false,
+  );
+
+  // A re-emitted open on the SAME connection (no genuine disconnect yet,
+  // and not even a different connection) must never be mistaken for one.
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connA,
+    sequence: 2,
+    event_type: "provider_connected",
+  });
+  assert.equal(
+    bridge
+      .getState()
+      .timeline.some((e) => e.event_type === "session_reconnected"),
+    false,
+  );
+
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connA,
+    sequence: 3,
+    event_type: "provider_disconnected",
+    termination: "close",
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connB,
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+
+  const { timeline, evaluationEvents } = bridge.getState();
+  assert.equal(
+    timeline.some((e) => e.event_type === "provider_disconnected"),
+    false, // not pushed to the public timeline directly by the bridge...
+  );
+  // ...but genuinely present on the internal channel evaluateAllCases reads.
+  assert.ok(
+    evaluationEvents.some((e) => e.event_type === "provider_disconnected"),
+  );
+  const reconnect = timeline.find(
+    (e) => e.event_type === "session_reconnected",
+  );
+  assert.ok(reconnect);
+  assert.equal(reconnect.generation, 2);
+  assert.equal(reconnect.case_id, "VA-R06");
+
+  // Reconnecting a SECOND time must not re-emit the signal (observed exactly
+  // once per case, matching every other `*Emitted` guard in this module).
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: connB,
+    sequence: 2,
+    event_type: "provider_disconnected",
+    termination: "close",
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "3".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  assert.equal(
+    bridge
+      .getState()
+      .timeline.filter((e) => e.event_type === "session_reconnected").length,
+    1,
+  );
+});
+
+test("VA-R06 PROPOSAL_EXPIRED revalidated at a later generation is credited as proposal_revalidated independently of any stale-generation rejection", () => {
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 1_000,
+    now: () => 2_000,
+  });
+  bridge.beginCase("VA-R06");
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-only",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-expired-only",
+    generation: 1,
+    statusCode: 409,
+    responseData: {
+      error_code: "PROPOSAL_EXPIRED",
+      outcome: "rejected",
+      data: { operation_id: "op-r06-expired-only" },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-only",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-expired-only-retry",
+    generation: 2,
+    statusCode: 200,
+    responseData: {
+      tool: "respond_to_confirmation",
+      outcome: "accepted",
+      data: { operation_id: "op-r06-expired-only" },
+    },
+  });
+  bridge.endCase("VA-R06");
+
+  const { timeline } = bridge.getState();
+  // No stale-generation rejection was ever observed in this session.
+  assert.equal(
+    caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
+    false,
+  );
+  assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), true);
+});
+
+test("VA-R06 an operation already completed before disconnect must not be re-dispatched after reconnect", () => {
+  function buildBaseRecovery() {
+    const bridge = createLiveObservationBridge({
+      startedAtMs: 1_000,
+      now: () => 2_000,
+    });
+    bridge.beginCase("VA-R06");
+    bridge.onProviderWireObservation({
+      provider: "openai",
+      connection_sha256: "1".repeat(64),
+      sequence: 1,
+      event_type: "provider_connected",
+    });
+
+    // Operation completes successfully BEFORE the disconnect.
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-old-op",
+      toolName: "get_operation_status",
+      callId: "1:call-r06-old-op",
+      generation: 1,
+      statusCode: 200,
+      responseData: {
+        tool: "get_operation_status",
+        outcome: "ok",
+        data: { operation_id: "op-r06-old" },
+      },
+    });
+
+    bridge.onProviderWireObservation({
+      provider: "openai",
+      connection_sha256: "1".repeat(64),
+      sequence: 2,
+      event_type: "provider_disconnected",
+      termination: "close",
+    });
+    bridge.onProviderWireObservation({
+      provider: "openai",
+      connection_sha256: "2".repeat(64),
+      sequence: 1,
+      event_type: "provider_connected",
+    });
+
+    bridge.onApiObservation({
+      case_id: "VA-R06",
+      kind: "dialogue_snapshot",
+      status_code: 200,
+    });
+
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-expired",
+      toolName: "respond_to_confirmation",
+      callId: "1:call-r06-expired",
+      generation: 1,
+      statusCode: 409,
+      responseData: {
+        error_code: "PROPOSAL_EXPIRED",
+        outcome: "rejected",
+        data: { operation_id: "op-r06-expired" },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-expired",
+      toolName: "respond_to_confirmation",
+      callId: "1:call-r06-expired-retry",
+      generation: 2,
+      statusCode: 200,
+      responseData: {
+        tool: "respond_to_confirmation",
+        outcome: "accepted",
+        data: { operation_id: "op-r06-expired" },
+      },
+    });
+
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-stale",
+      toolName: "get_operation_status",
+      callId: "1:call-r06-stale",
+      generation: 1,
+      statusCode: 409,
+      responseData: {
+        error_code: "STALE_GENERATION",
+        outcome: "rejected",
+        data: { operation_id: "op-r06-stale" },
+      },
+    });
+
+    return bridge;
+  }
+
+  function evaluate(bridge) {
+    bridge.endCase("VA-R06");
+    const { apiObservations, evaluationEvents } = bridge.getState();
+    return evaluateAllCases({
+      selectedCases: ["VA-R06"],
+      dryRun: false,
+      provider: "gemini_live",
+      events: evaluationEvents,
+      apiObservations,
+    })["VA-R06"];
+  }
+
+  const cleanBridge = buildBaseRecovery();
+  const cleanResult = evaluate(cleanBridge);
+  assert.equal(cleanResult.status, "pass");
+  assert.ok(
+    cleanResult.subchecks.find(
+      (s) => s.name === "old_operation_not_redispatched_after_reconnect",
+    ).passed,
+  );
+
+  const redoneBridge = buildBaseRecovery();
+  // The ALREADY-completed operation (same receipt "op-r06-old") is
+  // dispatched again under a brand-new call id after the reconnect.
+  runFormalToolExecution(redoneBridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-old-op",
+    toolName: "get_operation_status",
+    callId: "1:call-r06-old-op-redo",
+    generation: 2,
+    statusCode: 200,
+    responseData: {
+      tool: "get_operation_status",
+      outcome: "ok",
+      data: { operation_id: "op-r06-old" },
+    },
+  });
+  const redoneResult = evaluate(redoneBridge);
+  assert.equal(redoneResult.status, "fail");
+  assert.equal(
+    redoneResult.reason,
+    "old_operation_redispatched_after_reconnect",
+  );
+  assert.equal(
+    redoneResult.subchecks.find(
+      (s) => s.name === "old_operation_not_redispatched_after_reconnect",
+    ).passed,
+    false,
+  );
 });
