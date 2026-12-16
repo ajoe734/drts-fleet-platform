@@ -82,6 +82,7 @@ const DEFAULT_ISSUER = "drts_voice_pbx_admission_issuer";
  * (`VoiceMediaSessionAuthority`) -- this TTL only bounds how long an
  * UNCONSUMED token stays presentable at all. */
 const DEFAULT_TOKEN_TTL_SECONDS = 600;
+const MAX_RECORDING_CONSENT_ANSWER_WINDOW_MS = 60_000;
 
 /**
  * The server-side-configured "approved published route profile" admitCall
@@ -160,6 +161,7 @@ interface PbxConsentGrantRow {
   consent: Record<string, unknown>;
   notice_at: Date | string;
   consent_at: Date | string;
+  notice_sequence?: number | string;
 }
 
 export interface VoicePbxCallAuthorityTokenClaims {
@@ -1625,15 +1627,25 @@ export class VoicePbxAdmissionService {
     mediaEpoch: number,
     consentEventSourceId: string,
   ) {
-    if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId))
-      return undefined;
+    const isDtmfConsentSource = /^asterisk-dtmf:[a-f0-9]{64}$/.test(
+      consentEventSourceId,
+    );
+    const speechEvidenceRef = consentEventSourceId.startsWith("speech-consent:")
+      ? consentEventSourceId.slice("speech-consent:".length)
+      : undefined;
+    const isSpeechConsentSource =
+      speechEvidenceRef !== undefined &&
+      consentEventSourceId.length <= 150 &&
+      speechEvidenceRef.length > 0 &&
+      speechEvidenceRef === speechEvidenceRef.trim();
+    if (!isDtmfConsentSource && !isSpeechConsentSource) return undefined;
     return this.repository.withTransaction(async (tx) => {
       const result = await tx.query<PbxConsentGrantRow>(
         `
           SELECT s.call_id, scope.brand_id, s.provider_account_id, s.line_binding_id,
                  leg.leg_id, profile.recording_policy, notice.payload AS notice,
                  consent.payload AS consent, notice.occurred_at AS notice_at,
-                 consent.occurred_at AS consent_at
+                 consent.occurred_at AS consent_at, notice.sequence AS notice_sequence
           FROM voice.session AS s
           JOIN voice.resource_scope AS scope ON scope.scope_id = s.resource_scope_id
           JOIN voice.line_binding AS line ON line.line_binding_id = s.line_binding_id
@@ -1698,35 +1710,38 @@ export class VoicePbxAdmissionService {
         ],
       );
       const row = result.rows[0];
+      if (!row?.notice || !row.consent) return undefined;
+
+      const policyScope = {
+        brandId: row.brand_id,
+        providerAccountId: row.provider_account_id,
+        lineBindingId: row.line_binding_id,
+      };
+      const noticeAt = new Date(row.notice_at).getTime();
+      const consentAt = new Date(row.consent_at).getTime();
       if (
-        !row?.notice ||
-        !row.consent ||
+        !Number.isFinite(noticeAt) ||
+        !Number.isFinite(consentAt) ||
+        consentAt <= noticeAt ||
+        consentAt - noticeAt > MAX_RECORDING_CONSENT_ANSWER_WINDOW_MS ||
         !resolveRecordingEligibility(
           row.recording_policy,
-          {
-            brandId: row.brand_id,
-            providerAccountId: row.provider_account_id,
-            lineBindingId: row.line_binding_id,
-          },
+          policyScope,
           new Date(),
+        ).eligible ||
+        !resolveRecordingEligibility(
+          row.recording_policy,
+          policyScope,
+          new Date(consentAt),
         ).eligible
       )
         return undefined;
 
       const { notice, consent } = row;
       const approvedAsset = readRecordingNoticeAsset(row.recording_policy);
-      const noticeAt = new Date(row.notice_at).getTime();
-      const consentAt = new Date(row.consent_at).getTime();
-      const durationMs = consent.durationMs;
       if (
-        !Number.isFinite(noticeAt) ||
-        !Number.isFinite(consentAt) ||
-        typeof durationMs !== "number" ||
-        !Number.isSafeInteger(durationMs) ||
-        durationMs < 1 ||
-        consentAt - durationMs <= noticeAt ||
-        notice.asteriskId !== consent.asteriskId ||
         !approvedAsset ||
+        !isNonEmptyString(notice.asteriskId) ||
         notice.audioSha256 !== approvedAsset.audioSha256 ||
         notice.audioFormat !== approvedAsset.format ||
         notice.expectedDigit !== approvedAsset.expectedDigit ||
@@ -1738,11 +1753,53 @@ export class VoicePbxAdmissionService {
           row.recording_policy.disclosureTextVersion ||
         typeof notice.expectedDigit !== "string" ||
         !/^[0-9#*]$/.test(notice.expectedDigit) ||
-        consent.digit !== notice.expectedDigit ||
-        consent.timingSource !== "provider" ||
         consent.replay !== false
       )
         return undefined;
+
+      if (isDtmfConsentSource) {
+        const durationMs = consent.durationMs;
+        if (
+          consent.method !== undefined ||
+          typeof durationMs !== "number" ||
+          !Number.isSafeInteger(durationMs) ||
+          durationMs < 1 ||
+          consentAt - durationMs <= noticeAt ||
+          notice.asteriskId !== consent.asteriskId ||
+          consent.digit !== notice.expectedDigit ||
+          consent.timingSource !== "provider"
+        )
+          return undefined;
+      } else {
+        const noticeSequence = Number(row.notice_sequence);
+        const inputSequence = consent.inputSequence;
+        const startedAfterPlaybackSeq = consent.startedAfterPlaybackSeq;
+        if (
+          consent.method !== "speech_llm" ||
+          consent.timingSource !== "speech_utterance" ||
+          consent.consentPurpose !== "recording_disclosure" ||
+          consent.granted !== true ||
+          consent.sourceUtteranceRef !== speechEvidenceRef ||
+          !isNonEmptyString(consent.inputItemId) ||
+          consent.inputItemId.trim().length === 0 ||
+          consent.callerLegId !== row.leg_id ||
+          typeof inputSequence !== "number" ||
+          !Number.isSafeInteger(inputSequence) ||
+          inputSequence < 0 ||
+          !Number.isSafeInteger(noticeSequence) ||
+          noticeSequence < 1 ||
+          typeof startedAfterPlaybackSeq !== "number" ||
+          !Number.isSafeInteger(startedAfterPlaybackSeq) ||
+          startedAfterPlaybackSeq < noticeSequence ||
+          consent.echoFiltered !== true ||
+          (consent.asteriskId !== undefined &&
+            consent.asteriskId !== notice.asteriskId) ||
+          consent.digit !== undefined ||
+          consent.durationMs !== undefined
+        )
+          return undefined;
+      }
+
       const history = await this.repository.readRecordingContinuation(
         claims.voiceSessionId,
         undefined,
@@ -1767,7 +1824,7 @@ export class VoicePbxAdmissionService {
         },
         approvedAsset,
         consentAt,
-        asteriskId: consent.asteriskId,
+        asteriskId: notice.asteriskId,
       };
     });
   }
