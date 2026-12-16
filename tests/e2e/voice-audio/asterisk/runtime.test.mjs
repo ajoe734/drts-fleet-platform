@@ -4440,6 +4440,105 @@ test("stopRuntime detaches the error listener and releases the process handle fo
   );
 });
 
+// --- Round-13 retained-rejection fix (Gemini2 review on
+// a072778bd65c96d77b00cd0465b80b28bb9f8b0e, round-13 return of PR #4032) ---
+
+// F2/F3 (round-13): the round-12 fix immediately above closed the gap where
+// `terminate()`'s own final `entry.exitInfo` read (runtime.mjs's
+// `withinDeadline`/`afterKill` branch) could miss an exit that had not yet
+// fired. But `release()` — `terminate()`'s only caller — re-opened the same
+// hazard one layer out: once `terminate()` returns, resuming `release()`'s
+// `await terminate(...)` itself takes a microtask hop or more (an async
+// function's return value is delivered to its awaiter via the promise
+// machinery, never the same tick it returns on). If the real "exit" event
+// lands in *that* gap — after `terminate()`'s own last `entry.exitInfo` read
+// found nothing, but before `release()` resumes — `attachExitTracking`'s
+// `onExit` already ran by then, saw `entry.lateCleanupPending` still false
+// (the line that sets it had not yet executed), and skipped its own
+// cleanup; `release()` then read only `result.exitInfo` (still `undefined`)
+// and set `lateCleanupPending = true` only after the one `onExit` that could
+// ever have acted on it had already fired, permanently. Both the "error"
+// listener and the process handle leaked for the entry's whole remaining
+// lifetime. Fixed by also reading `entry.exitInfo` directly at this line
+// (runtime.mjs:1052) — current by the time `release()` resumes no matter how
+// many microtask hops the exit took to arrive, since no `await` separates
+// that read from `lateCleanupPending`'s own assignment in the `else` branch,
+// so the two can never observe a torn state. Covers a spread of hop counts
+// (not just the one hop that happened to expose this on this engine) since
+// nothing about the fix — or the hazard it closes — depends on a specific
+// count.
+for (let depth = 0; depth <= 4; depth += 1) {
+  test(`stopRuntime still detaches the error listener and releases the process handle when SIGKILL's exit confirmation lands ${depth + 1} microtask hop(s) after the kill() call returns`, async (t) => {
+    if (typeof global.gc !== "function") {
+      t.skip(
+        "requires node --expose-gc (see runtime.md's offline verification commands)",
+      );
+      return;
+    }
+    class DelayedSigkillExitProcess extends FakeProcess {
+      kill(signal) {
+        this.calls.push(signal);
+        if (signal === "SIGTERM") {
+          // Busy-wait past stopTimeoutMs (20ms) + BACKSTOP_HEADROOM_MS
+          // (50ms) = 70ms, without ever confirming exit on SIGTERM itself —
+          // this is what makes the shared `backstop` promise already settled
+          // by the time terminate() reaches its SIGKILL escalation below.
+          const until = Date.now() + 90;
+          while (Date.now() < until) {
+            // Simulate a slow SIGTERM handler that never actually exits.
+          }
+          return;
+        }
+        // SIGKILL confirms exit, but only after `depth` extra no-op
+        // microtask hops — never synchronously, and never on the very next
+        // hop — so the "exit" event can land anywhere relative to
+        // terminate()'s own last `entry.exitInfo` read and release()'s
+        // resumption from `await terminate(...)`.
+        let chain = Promise.resolve();
+        for (let i = 0; i < depth; i += 1) {
+          chain = chain.then(() => {});
+        }
+        chain.then(() => this.emit("exit", null, signal));
+      }
+    }
+    async function runAndWeaken() {
+      const ns = freshNamespace();
+      const process_ = new DelayedSigkillExitProcess();
+      const driver = driverFor(process_, {
+        probePreStart: () => preStart(ns),
+        stopGraceMs: 10,
+      });
+      await startRuntime({
+        isolation: isolation(ns),
+        build: build(ns),
+        driver,
+        readyTimeoutMs: 1000,
+        stopTimeoutMs: 20,
+      });
+      const result = await stopRuntime(ns);
+      assert.equal(result.status, "failed");
+      assert.equal(result.reason, "stop_timeout");
+      assert.deepEqual(process_.calls, ["SIGTERM", "SIGKILL"]);
+      assert.equal(
+        process_.listenerCount("error"),
+        0,
+        "the error listener must be detached once this module knows the process is gone, however many microtask hops its exit confirmation took to arrive",
+      );
+      return new WeakRef(process_);
+    }
+    const ref = await runAndWeaken();
+    for (let i = 0; i < 10; i += 1) {
+      global.gc();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(
+      ref.deref(),
+      undefined,
+      "a SIGKILL exit confirmed only after release() resumes from terminate() must still detach tracking and drop entry.process",
+    );
+  });
+}
+
 // --- inspectRuntime -----------------------------------------------------
 
 test("inspectRuntime reports undefined for a namespace this module has never seen", () => {

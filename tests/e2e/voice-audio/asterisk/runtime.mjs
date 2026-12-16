@@ -1049,7 +1049,22 @@ function release(entry) {
       // `onExit` listener that recorded it already ran once, synchronously,
       // before `terminate()` itself could even return, so no later `onExit`
       // will ever come along to finish this cleanup if this branch does not.
-      if (result.exitInfo) {
+      // Reads `entry.exitInfo` too, not just `result.exitInfo` — see the
+      // round-13 F2/F3 fix: even after the round-12 fix made `terminate()`
+      // itself re-read `entry.exitInfo` immediately after its own
+      // `safeKill(child, "SIGKILL")` call, the real "exit" can still arrive
+      // in the gap between `terminate()`'s own `return` and this `await`
+      // resuming here — an async function's return value reaches its
+      // awaiter only after at least one more microtask hop. `onExit` (above)
+      // can already have run by then, seen `lateCleanupPending` still false
+      // (this line had not yet run), and skipped its own cleanup; relying on
+      // `result.exitInfo` alone would then take the `else` branch below and
+      // set `lateCleanupPending` only after the one `onExit` that could ever
+      // have acted on it already fired, leaking the listeners and process
+      // handle forever. No `await` separates this read from that `else`
+      // branch's own assignment, so the two can never observe a torn state
+      // regardless of how many microtask hops the exit took to arrive.
+      if (result.exitInfo || entry.exitInfo) {
         entry.detachExitTracking?.();
         entry.detachExitTracking = null;
         entry.process = null;
