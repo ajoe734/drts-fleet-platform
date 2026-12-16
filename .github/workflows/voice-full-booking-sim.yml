@@ -21,7 +21,7 @@ env:
 
 jobs:
   isolated-call:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/voice-e2e-live-provider-001-dev-4'
+    if: github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '/voice-e2e-live-provider-001-dev-4')
     name: B01 and refusal (ARI loopback, Vertex and private PostGIS)
     runs-on: ubuntu-24.04
     environment: dev

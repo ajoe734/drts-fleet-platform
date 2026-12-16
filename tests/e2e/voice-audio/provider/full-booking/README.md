@@ -165,3 +165,11 @@ timeout 90 env TSX_TSCONFIG_PATH="$PWD/$F/loader.json" node --import tsx --test 
 timeout 90 node --test "$V/provider/preflight.test.mjs" tests/d2/voice-customer-service/budget-and-privacy.test.mjs
 timeout 120 env -u DATABASE_URL -u VOICE_AUDIO_PG_CONTROL_URL VOICE_AUDIO_HOSTED_PG=0 pnpm exec vitest run "$V/provider/native-tool-events.test.ts" "$V/provider/worker-profile.test.ts" "$V/api-db/readback.test.ts" "$V/api-db/dispatch.test.ts" --maxWorkers=2 --no-cache
 ```
+
+#### 候選 `9c2105d95` / PR #4054：workflow 分支守門跳過 isolated-call
+
+- candidate 9c2105d95be7de2b7354b593637523bfb7a5fe31 handoff 後，GitHub bus 於 CI (integration trunk) run 49684376412 回報 `ci_status=failure`（job 153045727621 `dependency-security`）。核對 `dev` 自身最新 run 49677224221（2026-12-16T00:47Z 前，trunk 自己也是 `failure`，同一 `dependency-security` job）確認這是 trunk 既有、與本卡 write_scopes 無關的既存缺口，非本候選引入；未改動 `package.json`／`pnpm-lock.yaml`／`tools/ci/dependency_security.py`。
+- 同一批次另查到本卡真正關鍵的 `Voice full booking simulation` workflow（run 49679720491，PR 轉正式前觸發）conclusion 是 `skipped`，而非失敗或略過等待。追查 `.github/workflows/voice-full-booking-sim.yml:24` 的 `isolated-call` job `if` 條件寫死 `github.head_ref == 'codex/voice-e2e-live-provider-001-dev-4'`——這是前任 owner Codex 遺留的分支守門，所有權轉給 Claude2 後實際分支是 `claude2/voice-e2e-live-provider-001-dev-4`，造成條件恆假、唯一會跑真 SIP/RTP/Vertex/PostGIS 的 job 整輪被跳過，驗收項全數未驗證。
+- 修正為 `endsWith(github.head_ref, '/voice-e2e-live-provider-001-dev-4')`，搭配既有 `github.event.pull_request.head.repo.full_name == github.repository`，使任一受權 agent 分支前綴（`claude2/`、`codex/`、`gemini/`…）都能觸發同一授權任務的 job，同時維持只信任本倉庫內、符合本任務 ID 尾綴分支的限制；不放寬到任意分支。核對 `prior-spend.mjs:26` 的 `GITHUB_HEAD_REF` 比對本就取執行時環境變數、無寫死分支名，不需同步修改。
+- 回歸：`offline.mjs`＋`guard-probe.mjs` 39 過、`handoff-probe.mjs` 2 過、`preflight`/`budget-and-privacy` 19 過、vitest 4 檔 381 過，皆 0 fail；`git diff --check` 乾淨；YAML 經 `python3 -c "import yaml; yaml.safe_load(...)"` 解析成功。未啟動任何服務、容器或 workflow_dispatch。證據：`.local/voice-e2e-live-provider-001-dev-4/<CANDIDATE_SHA>/`（本輪新增）。
+- 待驗：新 SHA 推送後由 PR #4054 pull_request 事件（非手動 dispatch）觸發 `isolated-call`，核對其確實執行（非 skipped）且達成上方驗收表；`dependency-security` 的 trunk 既存失敗預期與本候選無關，若合併前仍未修復由其他已知工單處理，不在本卡 write_scopes 內修正。
