@@ -80,7 +80,28 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
     if (
       receipt.sim_channel !== "full_booking" ||
       receipt.run_id !== String(run.databaseId) ||
-      receipt.candidate_sha !== run.headSha ||
+      receipt.candidate_sha !== run.headSha
+    )
+      throw Error("budget_receipt_invalid");
+    // run.mjs only creates a call once corpus() (stage "synthesis", with the
+    // caller's own "caller_check" sub-stage) finishes without throwing. A
+    // receipt stuck at either stage, with no calls yet and the budget gate's
+    // own prior/cumulative figures unchanged, proves gcloud never dialed —
+    // the same zero-cost guarantee hasNoSpendEvidence gives a missing
+    // receipt, so this stays the only pre-dial shortcut; every other stage
+    // (including "calls" and "budget_stop") still requires a full receipt.
+    if (receipt.stage === "synthesis" || receipt.stage === "caller_check") {
+      if (
+        !Array.isArray(receipt.calls) ||
+        receipt.calls.length !== 0 ||
+        receipt.run_micros !== 0 ||
+        receipt.prior_micros !== receipt.cumulative_micros ||
+        receipt.prior_micros !== spent
+      )
+        throw Error("budget_receipt_invalid");
+      continue;
+    }
+    if (
       receipt.stage !== "finished" ||
       !Array.isArray(receipt.calls) ||
       receipt.calls.length !== cases.length

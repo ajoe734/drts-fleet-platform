@@ -933,6 +933,98 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   );
 });
 
+test("a receipt stuck at synthesis or caller_check before any call counts as zero spend only when calls are empty and the budget gate's own figures match history, otherwise it fails closed", () => {
+  const base = {
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "claude2/task",
+    conclusion: "failure",
+  };
+  const paid = {
+    ...base,
+    number: 1,
+    databaseId: 1,
+    headSha: "a".repeat(40),
+  };
+  const billedCall = {
+    ...profile,
+    scenario: cases[0],
+    candidate_sha: paid.headSha,
+    geo_micros: 55,
+    connections: 1,
+    usage: [
+      {
+        socket: 1,
+        ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+      },
+    ],
+  };
+  const freeCall = {
+    ...profile,
+    scenario: cases[1],
+    candidate_sha: paid.headSha,
+    geo_micros: 0,
+    connections: 0,
+    usage: [],
+  };
+  const paidMicros =
+    callCost(billedCall).cost_micros + callCost(freeCall).cost_micros;
+  const paidReceipt = {
+    sim_channel: "full_booking",
+    run_id: String(paid.databaseId),
+    candidate_sha: paid.headSha,
+    stage: "finished",
+    calls: [billedCall, freeCall],
+  };
+  const stopped = {
+    ...base,
+    number: 2,
+    databaseId: 2,
+    headSha: "b".repeat(40),
+  };
+  const history = [paid, stopped];
+  const env = {
+    GITHUB_RUN_NUMBER: "3",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const zeroSpend = (stage) => ({
+    sim_channel: "full_booking",
+    run_id: String(stopped.databaseId),
+    candidate_sha: stopped.headSha,
+    stage,
+    calls: [],
+    run_micros: 0,
+    prior_micros: paidMicros,
+    cumulative_micros: paidMicros,
+  });
+  const receiptFor = (stoppedReceipt) => (r) =>
+    r === paid ? paidReceipt : stoppedReceipt;
+  for (const stage of ["synthesis", "caller_check"])
+    assert.equal(
+      priorSpend(env, history, receiptFor(zeroSpend(stage))),
+      paidMicros,
+    );
+  for (const bad of [
+    { calls: [freeCall] },
+    { run_micros: 1 },
+    { run_micros: null },
+    { cumulative_micros: paidMicros + 1 },
+    { prior_micros: paidMicros - 1, cumulative_micros: paidMicros - 1 },
+    { stage: "calls" },
+    { stage: "budget_stop" },
+    { stage: "authorization" },
+  ])
+    assert.throws(() =>
+      priorSpend(
+        env,
+        history,
+        receiptFor({ ...zeroSpend("synthesis"), ...bad }),
+      ),
+    );
+});
+
 test("RTP identity covers headers, WAV identity covers decoded audio and detects packet loss", () => {
   const a = capture(),
     b = capture();
