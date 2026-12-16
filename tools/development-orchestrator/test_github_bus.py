@@ -7476,6 +7476,106 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class UiE2EReleaseTests(unittest.TestCase):
+    """Run the real reconcile loop; double only GitHub, the board and the log."""
+
+    HEAD = "a" * 40
+    BRANCH = "claude/ui-e2e"
+    URL = "https://github.com/example/repo/pull/7"
+    PENDING = "repos/example/repo/actions/runs/5/pending_deployments"
+
+    def setUp(self) -> None:
+        self.run = {"id": 5, "run_attempt": 1, "workflow_id": 7, "event": "pull_request",
+                    "path": ".github/workflows/ci-integ.yml", "head_branch": self.BRANCH,
+                    "head_sha": self.HEAD, "pull_requests": [{"number": 7}],
+                    "created_at": "2026-12-15T15:00:00Z", "status": "waiting", "conclusion": None}
+        self.task = {"id": "T", "status": "integrating", "owner": "Codex", "reviewer": "Claude",
+                     "candidate_sha": self.HEAD, "reviewed_sha": self.HEAD,
+                     "candidate_branch": self.BRANCH, "pr_url": self.URL}
+        self.observation = {"state": "OPEN", "number": 7, "url": self.URL, "isDraft": False,
+                            "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                            "statusCheckRollup": [{
+                                "workflowName": "CI", "name": "lint", "status": "COMPLETED",
+                                "conclusion": "SUCCESS", "startedAt": "2026-12-15T15:00:01Z",
+                                "detailsUrl": "https://github.com/example/repo/actions/runs/5/job/50"}],
+                            "workflowRuns": [self.run]}
+        self.waiting = [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}},
+                        {"environment": {"id": 32, "name": "production"}}]
+        self.bus_state = {"tasks": {}}
+        self.enterContext(mock.patch.object(
+            github_bus, "candidate_pr_observation", side_effect=lambda *_: self.observation))
+        self.enterContext(mock.patch.object(github_bus, "run_ai_status"))
+        self.log = self.enterContext(mock.patch.object(github_bus, "write_activity_log"))
+        self.lookup = self.enterContext(mock.patch.object(
+            github_bus, "gh_json", side_effect=lambda _: self.waiting))
+        self.gh = self.enterContext(mock.patch.object(github_bus, "run_gh"))
+
+    def sync(self) -> None:
+        github_bus.reconcile_candidate_lifecycle(
+            {}, self.bus_state, {"tasks": [self.task]}, "example/repo", runtime_state={"workers": {}})
+
+    def test_candidate_under_review_keeps_waiting(self) -> None:
+        self.task.update(status="review", reviewed_sha=None)
+        self.sync()
+        self.lookup.assert_not_called()
+        self.gh.assert_not_called()
+
+    def test_approved_candidate_is_released_once_and_only_for_the_ui_environment(self) -> None:
+        self.sync()
+        self.sync()
+        self.gh.assert_called_once()
+        args = self.gh.call_args.args[0]
+        self.assertEqual(args[:4], ["api", "--method", "POST", self.PENDING])
+        self.assertIn("state=approved", args)
+        self.assertEqual([arg for arg in args if "environment_ids" in arg], ["environment_ids[]=31"])
+
+    def test_release_waits_until_the_jobs_ask_for_approval(self) -> None:
+        waiting, self.waiting = self.waiting, []
+        self.sync()
+        self.gh.assert_not_called()
+        self.waiting = waiting
+        self.sync()
+        self.gh.assert_called_once()
+
+    def test_a_rerun_is_released_again(self) -> None:
+        self.sync()
+        self.run["run_attempt"] = 2
+        self.sync()
+        self.assertEqual(self.gh.call_count, 2)
+
+    def test_other_shas_runs_and_stale_approvals_are_never_released(self) -> None:
+        for name, target, change in (
+            ("new push", self.observation, {"headRefOid": "b" * 40}),
+            ("run of another SHA", self.run, {"head_sha": "b" * 40}),
+            ("stale approval", self.task, {"reviewed_sha": "b" * 40}),
+            ("finished run", self.run, {"status": "completed", "conclusion": "success"}),
+            ("other workflow", self.run, {"path": ".github/workflows/deploy-prod.yml"}),
+            ("dispatch", self.run, {"event": "workflow_dispatch"}),
+        ):
+            with self.subTest(name), mock.patch.dict(target, change):
+                self.sync()
+                self.gh.assert_not_called()
+
+    def test_ci_recovery_releases_without_approval(self) -> None:
+        # This route returns to review only after the whole run has passed.
+        handoff = {"owner": "Codex", "reviewer": "Claude", "candidate_sha": self.HEAD,
+                   "candidate_branch": self.BRANCH, "candidate_generation": "first"}
+        self.task.update(handoff, status="in_progress", reviewed_sha=None, ci_status="failure",
+                         ci_sha=self.HEAD, candidate_review_handoff=handoff,
+                         ci_run_url="https://github.com/example/repo/actions/runs/5/job/50")
+        self.sync()
+        self.gh.assert_called_once()
+
+    def test_a_refused_release_is_logged_once_and_does_not_stop_the_bus(self) -> None:
+        self.gh.side_effect = github_bus.GitHubBusError("HTTP 403")
+        self.sync()
+        self.sync()
+        self.assertEqual(self.gh.call_count, 2)
+        failures = [call for call in self.log.call_args_list
+                    if call.args[1]["type"] == "candidate_ui_e2e_release_failed"]
+        self.assertEqual(len(failures), 1)
+
+
 class PreMergeIntegrationGateTests(unittest.TestCase):
     """A candidate's green CI describes its own head, not where it will land.
 
