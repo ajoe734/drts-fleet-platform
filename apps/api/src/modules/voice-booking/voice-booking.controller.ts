@@ -60,6 +60,7 @@ import { VoiceBookingRepository } from "./voice-booking.repository";
 import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import {
   VoicePbxAdmissionService,
+  type PbxTrustedCallAdmission,
   type VoicePbxCallAuthorityOperation,
 } from "./voice-pbx-admission.service";
 import {
@@ -84,10 +85,7 @@ import { VoiceConfirmationService } from "./voice-confirmation.service";
 import { VoiceContactService } from "./voice-contact.service";
 import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceSessionRepository } from "./voice-session.repository";
-import {
-  VoiceDomainToolPorts,
-  type VoicePickupHints,
-} from "./voice-domain-tool-ports";
+import { VoiceDomainToolPorts } from "./voice-domain-tool-ports";
 import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-places.service";
 import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
@@ -478,8 +476,8 @@ export class VoiceBookingController {
     private readonly voiceBookingDraftService?: VoiceBookingDraftService,
     @Optional()
     private readonly voiceConfirmationService?: VoiceConfirmationService,
-    @Optional()
-    private readonly frequentPlaces?: CallcenterFrequentPlacesService,
+    // Preserve the positional constructor slot for existing callers.
+    @Optional() _frequentPlaces?: CallcenterFrequentPlacesService,
     @Optional()
     private readonly voicePbxAdmissionService?: VoicePbxAdmissionService,
     /** UV-RAG-002: forwarded into `VoiceDomainToolPorts` for the
@@ -507,18 +505,6 @@ export class VoiceBookingController {
     @Optional()
     private readonly voiceCallbackService?: VoiceCallbackService,
   ) {}
-
-  /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
-   * caller ID, used only to order address candidates. */
-  private pickupHints(): VoicePickupHints | undefined {
-    const places = this.frequentPlaces;
-    const sessions = this.voiceSessionRepository;
-    if (!places || !sessions) return undefined;
-    return async (voiceSessionId) =>
-      places.forPhoneBestEffort(
-        await sessions.findAssertedCallerPhone(voiceSessionId),
-      );
-  }
 
   /**
    * `voiceCapabilityService`/`voiceCapabilityGuard`/`voiceSessionService`/
@@ -775,7 +761,7 @@ export class VoiceBookingController {
   async admitPbxCall(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Body()
-    body: { providerAccountId: string; dnis: string; providerCallId: string },
+    body: PbxTrustedCallAdmission,
     @Headers("x-request-id") requestId?: string,
     @Headers("idempotency-key") idempotencyKey?: string,
   ) {
@@ -789,6 +775,9 @@ export class VoiceBookingController {
         providerAccountId: body.providerAccountId,
         dnis: body.dnis,
         providerCallId: body.providerCallId,
+        ...(typeof body.assertedCallerPhone === "string"
+          ? { assertedCallerPhone: body.assertedCallerPhone }
+          : {}),
       },
       idempotencyKey,
     );
@@ -2880,7 +2869,10 @@ export class VoiceBookingController {
                   : {}),
               }
             : undefined,
-          this.pickupHints(),
+          // SD §4.1(5): phone-wide pickup history has no order or tenant
+          // scope. Ranking before the top-three cutoff exposes addresses
+          // in questions. Use only this call's location clues.
+          undefined,
           this.passengerKnowledgeRetrievalService && this.voicePolicyService
             ? {
                 retrieval: this.passengerKnowledgeRetrievalService,

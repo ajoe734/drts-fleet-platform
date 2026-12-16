@@ -1,5 +1,6 @@
 import {
   VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  parseVoiceProviderToolCall,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
 } from "@drts/contracts";
@@ -15,7 +16,6 @@ import {
 } from "./types";
 import {
   getRealtimeVoiceTools,
-  parseRealtimeFunctionCall,
   RealtimeSharedGateBridge,
 } from "./shared-gate-bridge";
 import type {
@@ -191,7 +191,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * acceptance: "晚到收據保留"). */
   private applicationEventsPaused = false;
   private readonly pendingApplicationEvents: DurableApplicationEvent[] = [];
-  /** Every call id this session has proposed via `tool_proposal`, keyed to
+  /** Proposed calls and already answered argument errors, keyed to
    * the `connectGeneration` active when it was proposed. `submitToolResult`
    * uses this to deliver each call id's result at most once and to reject
    * one proposed under an earlier (now-superseded) connection generation
@@ -248,6 +248,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private sessionId: string | undefined;
   private sessionReady = false;
   private activeResponseId: string | null = null;
+  // A valid proposal delegates response.create to the route's batch drain.
+  // An invalid-only turn has no such drain. Allow one correction until the
+  // next caller utterance or a successful proposal, never during confirmation.
+  private argumentRecovery: "idle" | "pending" | "suppressed" = "idle";
+  private correctionAttempted = false;
   /** Every response id this session has adopted as active via an actually
    * received `response.created` -- never via inference from some other
    * response-scoped event (see `checkActiveResponse`, R5b). Used to fence a
@@ -784,6 +789,10 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       return;
     }
     record.submitted = true;
+    this.sendFunctionOutput(callId, result);
+  }
+
+  private sendFunctionOutput(callId: string, result: object): void {
     this.sendClientEvent({
       type: "conversation.item.create",
       item: {
@@ -863,6 +872,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         `Response '${target}' is not the currently active response; refusing to cancel.`,
       );
     }
+    this.argumentRecovery = "suppressed";
     this.sendClientEvent({ type: "response.cancel", response_id: target });
   }
 
@@ -956,10 +966,22 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     return true;
   }
 
-  private trackPendingToolCall(callId: string): void {
+  // Recovery sends run inside the transport's message callback. Contain a
+  // failed send here, and only retire the connection that actually failed.
+  private sendArgumentRecovery(send: () => void): void {
+    const transport = this.transport;
+    if (!transport) return;
+    try {
+      send();
+    } catch {
+      this.failEstablishedTransport(transport, "Realtime tool recovery failed");
+    }
+  }
+
+  private trackPendingToolCall(callId: string, submitted = false): void {
     this.pendingToolCalls.set(callId, {
       generation: this.connectGeneration,
-      submitted: false,
+      submitted,
     });
     if (this.pendingToolCalls.size > MAX_TRACKED_TOOL_CALLS) {
       const oldest = this.pendingToolCalls.keys().next().value;
@@ -1086,6 +1108,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           if (pending.responseId !== undefined) pending.ambiguous = true;
           else pending.responseId = responseId;
         }
+        this.argumentRecovery = "idle";
         this.activeResponseId = responseId;
         this.knownResponseIds.add(responseId);
         this.emit({ kind: "response_started", responseId });
@@ -1117,47 +1140,71 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "response.function_call_arguments.done": {
         if (!this.checkActiveResponse(event)) return;
+        const pending = this.confirmation;
+        const isolated = pending && pending.responseId === event.response_id;
+        const id = event.call_id;
+        const validId =
+          typeof id === "string" &&
+          id.length > 0 &&
+          id.trim() === id &&
+          id.length <= 155;
+        if (this.pendingToolCalls.has(id)) {
+          if (isolated) pending.ambiguous = true;
+          return;
+        }
+        let args: unknown;
         try {
-          const pending = this.confirmation;
-          if (pending && pending.responseId === event.response_id) {
-            // An arguments-done event can be followed by a cancellation,
-            // incomplete output, or a second decision. Wait for final status.
-            if (
-              pending.proposal ||
-              this.pendingToolCalls.has(event.call_id) ||
-              event.name !== "respond_to_confirmation"
-            ) {
-              pending.ambiguous = true;
-              return;
-            }
-            pending.arguments = event.arguments;
-            pending.proposal = {
-              kind: "tool_proposal",
-              responseId: event.response_id,
-              itemId: event.item_id,
-              callId: event.call_id,
-              proposal: parseRealtimeFunctionCall(event),
-            };
-            return;
-          }
-          const proposal = parseRealtimeFunctionCall(event);
-          this.trackPendingToolCall(event.call_id);
-          this.emit({
-            kind: "tool_proposal",
-            responseId: event.response_id,
-            itemId: event.item_id,
-            callId: event.call_id,
-            proposal,
-          });
-        } catch (error) {
-          if (this.confirmation?.responseId === event.response_id)
-            this.confirmation.ambiguous = true;
+          if (typeof event.arguments === "string")
+            args = JSON.parse(event.arguments);
+        } catch {
+          // Malformed JSON stays outside the tool contract. Never echo the wire.
+        }
+        const parsed = parseVoiceProviderToolCall(event.name, args);
+        if (!validId || !parsed.success) {
+          if (isolated) pending.ambiguous = true;
           this.emit({
             kind: "error",
             code: "voice_tool_proposal_invalid",
-            message: error instanceof Error ? error.message : String(error),
+            message: "Invalid Realtime tool call",
           });
+          const feedback = !parsed.success && parsed.feedback;
+          if (
+            feedback &&
+            validId &&
+            !isolated &&
+            this.activeResponseId === event.response_id
+          ) {
+            this.trackPendingToolCall(id, true);
+            if (this.argumentRecovery === "idle")
+              this.argumentRecovery = "pending";
+            this.sendArgumentRecovery(() =>
+              this.sendFunctionOutput(id, feedback),
+            );
+          }
+          return;
         }
+        const proposal: NativeVoiceToolProposalEvent = {
+          kind: "tool_proposal",
+          responseId: event.response_id,
+          itemId: event.item_id,
+          callId: id,
+          proposal: parsed.data,
+        };
+        if (isolated) {
+          // A later cancellation, incomplete output or second decision still
+          // invalidates confirmation. Never retry it as an ordinary tool.
+          if (pending.proposal || event.name !== "respond_to_confirmation") {
+            pending.ambiguous = true;
+            return;
+          }
+          pending.arguments = event.arguments;
+          pending.proposal = proposal;
+          return;
+        }
+        this.argumentRecovery = "suppressed";
+        this.correctionAttempted = false;
+        this.trackPendingToolCall(id);
+        this.emit(proposal);
         return;
       }
       case "conversation.item.input_audio_transcription.completed": {
@@ -1234,6 +1281,17 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             status: event.response.status,
           });
         }
+        if (
+          event.response.status === "completed" &&
+          this.argumentRecovery === "pending" &&
+          !this.correctionAttempted &&
+          !this.confirmation &&
+          !this.activeResponseId &&
+          this.isConnected()
+        ) {
+          this.correctionAttempted = true;
+          this.sendArgumentRecovery(() => this.requestResponse());
+        }
         if (event.response.usage) {
           this.emit({
             kind: "usage",
@@ -1254,6 +1312,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         return;
       }
       case "input_audio_buffer.speech_started":
+        this.argumentRecovery = "suppressed";
+        this.correctionAttempted = false;
         // Always track/emit causal speech-boundary events even when input
         // transcripts are disabled so utterance correlation and barge-in
         // never depend on ASR text.

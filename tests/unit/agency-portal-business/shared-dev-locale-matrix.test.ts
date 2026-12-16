@@ -306,10 +306,37 @@ type RealProbe = (
     record: RealRecordFn,
   ) => Promise<void>,
 ) => Promise<void>;
+type ExpectedRouteStateReceipt = {
+  label: string;
+  routeKey: string;
+  path: string;
+  role: string;
+  locale: Locale;
+};
+type RouteStateReceiptSetResult = {
+  status: "verified" | "fail";
+  reason?: string;
+  expectedCount: number;
+  actualDistinctLabelCount: number;
+  actualReceiptCount: number;
+  missingLabels: string[];
+  duplicateLabels: Array<{ label: string; count: number }>;
+  malformedReceipts: Array<{ label: string; reason: string }>;
+  mismatchedFields: Array<{
+    label: string;
+    expected: Record<string, unknown>;
+    actual: Record<string, unknown>;
+  }>;
+  unexpectedLabels: string[];
+};
+type VerifyRouteStateReceiptSet = (
+  sourceResults: unknown,
+) => RouteStateReceiptSetResult;
 
 const {
   ALL_MATRIX_PATHS,
   AUTHENTICATED_PATHS,
+  EXPECTED_ROUTE_STATE_RECEIPTS,
   MATRIX_COPY,
   MISSING_RECORD_ID,
   REDIRECT_URI_BOUNCE_CHECKS,
@@ -336,9 +363,11 @@ const {
   tripExportsRouteStateReceipt,
   tripRecordDetailErrorState,
   tripRecordDetailRouteStateReceipt,
+  verifyRouteStateReceiptSet,
 } = (await import(matrixProbePath)) as {
   ALL_MATRIX_PATHS: AllMatrixPathEntry[];
   AUTHENTICATED_PATHS: PathEntry[];
+  EXPECTED_ROUTE_STATE_RECEIPTS: ExpectedRouteStateReceipt[];
   MATRIX_COPY: Record<Locale, MatrixCopyEntry>;
   MISSING_RECORD_ID: string;
   REDIRECT_URI_BOUNCE_CHECKS: string[];
@@ -367,6 +396,7 @@ const {
   tripExportsRouteStateReceipt: TripExportsRouteStateReceipt;
   tripRecordDetailErrorState: TripRecordDetailErrorState;
   tripRecordDetailRouteStateReceipt: TripRecordDetailRouteStateReceipt;
+  verifyRouteStateReceiptSet: VerifyRouteStateReceiptSet;
 };
 
 const { main: runLocaleProbeMain, verifyViewerTripExportsForbidden } =
@@ -3478,6 +3508,25 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
         error: "pending",
         permission: "verified",
       });
+
+      // Both role logins fail offline (no real credentials), so none of the
+      // 36 authenticated route-state receipts exist in this run; the §3.2
+      // full-set completeness gate added at the end of main() must locate
+      // that gap instead of only counting how many route-state receipts
+      // happened to be produced, and it must never claim the denominator is
+      // satisfied on a run this incomplete.
+      const completenessCheck = byCheck.get(
+        "matrix:route-state-receipt-completeness",
+      )!;
+      expect(completenessCheck.status).toBe("fail");
+      expect(completenessCheck.missingLabels).toHaveLength(36);
+      expect(
+        (completenessCheck.missingLabels as string[]).every(
+          (label) =>
+            label.startsWith("viewer:") || label.startsWith("exporter:"),
+        ),
+      ).toBe(true);
+      expect(completenessCheck.duplicateLabels).toEqual([]);
     } finally {
       process.chdir(originalCwd);
       for (const [key, value] of Object.entries(savedEnv)) {
@@ -3486,6 +3535,305 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
       }
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("verifyRouteStateReceiptSet §3.2 full-set completeness gate", () => {
+  // Minimal always-valid routeStates (all 4 required states "not-applicable")
+  // built through the real buildRouteStateReceipt(), so these fixtures carry
+  // genuine receipt shape without needing a page/browser stub. Individual
+  // route content (empty/error/permission correctness per path) is already
+  // covered by the other describe blocks in this file; this block tests only
+  // whether the SET of 40 receipts a run produced is complete, unique and
+  // correctly tagged.
+  function syntheticState(
+    path: string,
+    locale: Locale,
+    routeState: RouteStateName,
+  ) {
+    return {
+      path,
+      locale,
+      routeState,
+      status: "not-applicable" as const,
+      reason: "synthetic-completeness-fixture",
+      sourceRef: "test-fixture",
+    };
+  }
+
+  function toRecordedStatus(factsStatus: string | undefined): string {
+    return factsStatus === "fail"
+      ? "fail"
+      : factsStatus === "pending"
+        ? "pending"
+        : "pass";
+  }
+
+  function buildFullSyntheticChecks(): Array<Record<string, unknown>> {
+    return EXPECTED_ROUTE_STATE_RECEIPTS.map((expected) => {
+      const receipt = buildRouteStateReceipt({
+        routeKey: expected.routeKey,
+        path: expected.path,
+        locale: expected.locale,
+        role: expected.role,
+        routeStates: {
+          normal: syntheticState(expected.path, expected.locale, "normal"),
+          empty: syntheticState(expected.path, expected.locale, "empty"),
+          error: syntheticState(expected.path, expected.locale, "error"),
+          permission: syntheticState(
+            expected.path,
+            expected.locale,
+            "permission",
+          ),
+        },
+      });
+      return {
+        check: expected.label,
+        ...receipt,
+        status: toRecordedStatus(receipt.status),
+      };
+    });
+  }
+
+  it("confirms the official §3.2 denominator: 2 public paths × 2 locales + 9 authenticated paths × 2 roles × 2 locales = 40", () => {
+    expect(EXPECTED_ROUTE_STATE_RECEIPTS).toHaveLength(40);
+    expect(
+      new Set(EXPECTED_ROUTE_STATE_RECEIPTS.map((e) => e.label)).size,
+    ).toBe(40);
+  });
+
+  it("verifies a complete, uniquely-tagged 40-receipt set as the full denominator, without upgrading or downgrading any individual receipt", () => {
+    const checks = buildFullSyntheticChecks();
+    expect(checks).toHaveLength(40);
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("verified");
+    expect(result.expectedCount).toBe(40);
+    expect(result.actualReceiptCount).toBe(40);
+    expect(result.actualDistinctLabelCount).toBe(40);
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([]);
+    expect(result.malformedReceipts).toEqual([]);
+    expect(result.mismatchedFields).toEqual([]);
+    expect(result.unexpectedLabels).toEqual([]);
+  });
+
+  it("catches a dropped exporter-locale receipt masked by a duplicate of another receipt, which a bare total-count === 40 check would miss", () => {
+    const checks = buildFullSyntheticChecks();
+    const droppedLabel = "exporter:matrix:route-state:drivers:zh";
+    const withoutDropped = checks.filter((c) => c.check !== droppedLabel);
+    const duplicateSource = withoutDropped.find(
+      (c) => c.check === "exporter:matrix:route-state:vehicles:zh",
+    )!;
+    const broken = [...withoutDropped, { ...duplicateSource }];
+
+    // The gap this task closes: a naive aggregate count check alone would
+    // accept this broken set because the raw total never moved off 40.
+    expect(broken).toHaveLength(40);
+
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.actualReceiptCount).toBe(40);
+    expect(result.missingLabels).toEqual([droppedLabel]);
+    expect(result.duplicateLabels).toEqual([
+      { label: "exporter:matrix:route-state:vehicles:zh", count: 2 },
+    ]);
+  });
+
+  it("flags a duplicate receipt even when nothing else is missing", () => {
+    const checks = buildFullSyntheticChecks();
+    const dup = checks.find(
+      (c) => c.check === "viewer:matrix:route-state:home:en",
+    )!;
+    const broken = [...checks, { ...dup }];
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.actualReceiptCount).toBe(41);
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([
+      { label: "viewer:matrix:route-state:home:en", count: 2 },
+    ]);
+  });
+
+  it("locates a receipt recorded under the right label but tagged with the wrong role", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "viewer:matrix:route-state:operations:zh",
+    );
+    const broken = checks.map((c, i) =>
+      i === idx ? { ...c, role: "exporter" } : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([]);
+    expect(result.mismatchedFields).toEqual([
+      {
+        label: "viewer:matrix:route-state:operations:zh",
+        expected: {
+          path: "/reports/operations",
+          role: "viewer",
+          locale: "zh",
+          routeKey: "operations",
+        },
+        actual: {
+          path: "/reports/operations",
+          role: "exporter",
+          locale: "zh",
+          routeKey: "operations",
+        },
+      },
+    ]);
+  });
+
+  it("locates a receipt recorded under the right label but tagged with a mismatched locale", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "anonymous:matrix:route-state:invite:en",
+    );
+    const broken = checks.map((c, i) =>
+      i === idx ? { ...c, locale: "zh" } : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.mismatchedFields).toEqual([
+      {
+        label: "anonymous:matrix:route-state:invite:en",
+        expected: {
+          path: "/invite",
+          role: "anonymous",
+          locale: "en",
+          routeKey: "invite",
+        },
+        actual: {
+          path: "/invite",
+          role: "anonymous",
+          locale: "zh",
+          routeKey: "invite",
+        },
+      },
+    ]);
+  });
+
+  it("locates a receipt recorded under the right label but tagged with a mismatched path/routeKey", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "exporter:matrix:route-state:tripRecords:en",
+    );
+    const broken = checks.map((c, i) =>
+      i === idx
+        ? { ...c, path: "/qualifications/vehicles", routeKey: "vehicles" }
+        : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.mismatchedFields).toEqual([
+      {
+        label: "exporter:matrix:route-state:tripRecords:en",
+        expected: {
+          path: "/trip-records",
+          role: "exporter",
+          locale: "en",
+          routeKey: "tripRecords",
+        },
+        actual: {
+          path: "/qualifications/vehicles",
+          role: "exporter",
+          locale: "en",
+          routeKey: "vehicles",
+        },
+      },
+    ]);
+  });
+
+  it("flags an entire disabled role as 18 missing labels instead of a silent pass", () => {
+    const checks = buildFullSyntheticChecks().filter(
+      (c) => !String(c.check).startsWith("exporter:"),
+    );
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toHaveLength(18);
+    expect(
+      result.missingLabels.every((label) => label.startsWith("exporter:")),
+    ).toBe(true);
+    expect(result.duplicateLabels).toEqual([]);
+  });
+
+  it("locates a receipt that is missing a required route state instead of silently matching", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "viewer:matrix:route-state:complaints:en",
+    );
+    // Reproduces exactly what probe()'s own catch block writes when
+    // buildRouteStateReceipt() throws on a missing required state: only
+    // {check, status, reason} survive, with no path/role/locale/routeKey.
+    const broken = checks.map((c, i) =>
+      i === idx
+        ? {
+            check: c.check,
+            status: "fail",
+            reason: "invalid-route-state-permission",
+          }
+        : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.malformedReceipts).toEqual([
+      {
+        label: "viewer:matrix:route-state:complaints:en",
+        reason: "invalid-route-state-permission",
+      },
+    ]);
+  });
+
+  it("flags an unexpected route-state label outside the official 11-path catalog", () => {
+    const checks = buildFullSyntheticChecks();
+    checks.push({
+      check: "admin:matrix:route-state:home:en",
+      path: "/",
+      role: "admin",
+      locale: "en",
+      routeKey: "home",
+      status: "pass",
+    });
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.unexpectedLabels).toEqual([
+      "admin:matrix:route-state:home:en",
+    ]);
+  });
+
+  it("passes the completeness gate without upgrading or downgrading any individual receipt's own fail/pending/not-applicable status", () => {
+    const checks = buildFullSyntheticChecks();
+    const pendingIdx = checks.findIndex(
+      (c) => c.check === "anonymous:matrix:route-state:login:zh",
+    );
+    // A real login receipt is legitimately "pending" (real OAuth error
+    // round-trip is tracked separately, per §3.7) even on an otherwise
+    // complete run; the completeness gate must not treat that as a gap.
+    checks[pendingIdx] = {
+      ...checks[pendingIdx],
+      status: "pending",
+      receiptStatus: "mixed-pending",
+    };
+    const failIdx = checks.findIndex(
+      (c) => c.check === "viewer:matrix:route-state:tripRecords:zh",
+    );
+    checks[failIdx] = {
+      ...checks[failIdx],
+      status: "fail",
+      receiptStatus: "mixed-fail",
+    };
+
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("verified");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([]);
+    // The completeness gate is read-only: it never mutates or re-derives any
+    // individual receipt's own fail/pending/not-applicable status.
+    expect(checks[pendingIdx]!.status).toBe("pending");
+    expect(checks[failIdx]!.status).toBe("fail");
   });
 });
 
@@ -4050,6 +4398,7 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
     expect(failedChecks(withoutEvidence)).toEqual([
       "viewer:locale-normal-ui-login",
       "exporter:locale-normal-ui-login",
+      "matrix:route-state-receipt-completeness",
     ]);
     expect(withoutEvidence.auditCheck).toMatchObject({
       check: "matrix:platform-admin-audit-chain",

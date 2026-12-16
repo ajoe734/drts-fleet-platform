@@ -16,7 +16,10 @@ import type {
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
-import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
+import type {
+  PbxRecordingNoticeAsset,
+  PbxTrustedCallAdmission,
+} from "../pbx/stasis-call-controller";
 import type { RecordingManifestRef } from "../recording/immutable-manifest";
 import type {
   ConfirmationBinding,
@@ -721,16 +724,12 @@ export class VoiceApiClient {
    * previously-missing provider webhook). `admission` carries only the
    * facts the ARI controller itself derived from Asterisk's own verified
    * channel identity (the matched PJSIP endpoint, the Stasis `EXTEN`
-   * argument, and the channel's own id as `providerCallId`) -- this
+   * argument, channel id, and optional unverified caller number) -- this
    * client adds no authority of its own beyond the workload identity
    * token every other call here already uses.
    */
   async admitPbxCall(
-    admission: {
-      providerAccountId: string;
-      dnis: string;
-      providerCallId: string;
-    },
+    admission: PbxTrustedCallAdmission,
     signal?: AbortSignal,
   ): Promise<{
     sessionId: string;
@@ -759,13 +758,24 @@ export class VoiceApiClient {
     const idempotencyKey = createHash("sha256")
       .update(`${admission.providerAccountId}\u0000${admission.providerCallId}`)
       .digest("hex");
-    return this.requestWithWorkloadIdentity(
-      "POST",
-      "/callcenter/voice/pbx/admissions",
-      admission,
-      signal,
-      idempotencyKey,
-    );
+    try {
+      return await this.requestWithWorkloadIdentity(
+        "POST",
+        "/callcenter/voice/pbx/admissions",
+        admission,
+        signal,
+        idempotencyKey,
+      );
+    } catch (error) {
+      if (!admission.assertedCallerPhone) throw error;
+      // A proxy or transport error can echo the POST body. Keep only a
+      // machine code and never forward free text from a numbered admission.
+      const code =
+        error instanceof VoiceApiError && /^VOICE_[A-Z_]+$/.test(error.code)
+          ? error.code
+          : "VOICE_PBX_ADMISSION_FAILED";
+      throw new VoiceApiError(code, "PBX admission failed");
+    }
   }
 
   /**

@@ -4193,6 +4193,15 @@ const en = {
   "revenue.action.filterVehicle": "Vehicle",
   "revenue.action.refresh": "Refresh now",
   "revenue.action.export": "Export",
+  "revenue.export.roleRequired":
+    "Only a finance reviewer or operations manager can export revenue.",
+  "revenue.export.unavailable":
+    "Revenue export is unavailable. Refresh the page and try again.",
+  "revenue.export.changed":
+    "Trip details have changed. Refresh the page before exporting.",
+  "revenue.export.downloading": "Downloading…",
+  "revenue.kpi.incomplete":
+    "Mixed currencies or missing fares prevent a single total.",
   "revenue.action.exportDisabled": "Export not enabled in phase 1",
   "revenue.action.retry": "Retry",
   "revenue.action.clearFilters": "Clear filters",
@@ -8723,6 +8732,11 @@ const zh: Record<keyof typeof en, string> = {
   "revenue.action.filterVehicle": "車輛",
   "revenue.action.refresh": "立即更新",
   "revenue.action.export": "匯出",
+  "revenue.export.roleRequired": "僅營運財務與營運主管可匯出營收。",
+  "revenue.export.unavailable": "目前無法匯出營收，請重新整理後再試。",
+  "revenue.export.changed": "行程明細已變更，請重新整理後再匯出。",
+  "revenue.export.downloading": "下載中…",
+  "revenue.kpi.incomplete": "幣別不一致或缺少車資，無法顯示合計。",
   "revenue.action.exportDisabled": "Phase 1 暫未啟用匯出",
   "revenue.action.retry": "重試",
   "revenue.action.clearFilters": "清除篩選",

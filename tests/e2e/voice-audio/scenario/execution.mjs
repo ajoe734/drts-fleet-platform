@@ -1,0 +1,365 @@
+import {
+  REJECTIONS,
+  applyEvent,
+  beginWait,
+  compileCase,
+  createTimelineState,
+  runTimeline,
+} from "./timeline.mjs";
+
+// Only bind observations the timeline actually understands. A reference to a
+// fault, audit or human check is not permission to execute or simulate it.
+const eventTypes = new Map([
+  ["authoritative_readback", "proposal_presented"],
+  ["async_tool_result", "tool_call_completed"],
+  ["durable_application_event", "receipt_committed"],
+  ["pstn_hangup", "sip_bye"],
+]);
+
+// The cursor describes the case inputs only. All call/proposal/lease state is
+// owned by timeline.mjs. Each yield consumes exactly one new observation.
+function* instructions(steps) {
+  yield { target: { type: "session_ready" } };
+  let readback;
+  let operationIdHash;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    const { modality, event_ref: eventRef } = step;
+    if (step.media) {
+      // A clarification can change the assistant clip, but it cannot renew
+      // the proposal or release an unbound confirmation (VA-C10).
+      const directReply = steps[i - 1]?.modality === "authoritative_readback";
+      yield { step, readback, directReply };
+      continue;
+    }
+
+    const next = steps[i + 1];
+    if (
+      (modality === "authoritative_readback" &&
+        next?.modality === "audio_speech_barge_in") ||
+      modality === "dialogue_clarification"
+    ) {
+      // This reference belongs to the actual assistant audio. In particular,
+      // VA-C04 interrupts a readback before a proposal can be presented.
+      yield { step: next, eventRef };
+      // The same audio observation covers the prompt and the caller turn.
+      i++;
+      continue;
+    }
+    if (modality === "sip_answer_and_takeover") {
+      const request = yield { step, target: { type: "handoff_requested" } };
+      yield {
+        step,
+        target: {
+          type: "handoff_media_ack",
+          eventRef,
+          attemptIdHash: request.attemptIdHash,
+        },
+        expiresMs: request.deadlineMs,
+      };
+      continue;
+    }
+    const type = eventTypes.get(modality);
+    if (!type) return { step, reason: "unsupported_event_ref" };
+    const target = { type, eventRef };
+    if (type === "receipt_committed") target.operationIdHash = operationIdHash;
+    const observed = yield { step, target };
+    if (type === "proposal_presented") {
+      if (!observed.playbackGeneration)
+        return { step, reason: "missing_playback_generation" };
+      readback = observed;
+    }
+    if (type === "tool_call_completed") {
+      operationIdHash = observed.operationIdHash;
+      if (typeof operationIdHash !== "string" || !operationIdHash)
+        return { step, reason: "missing_operation_id" };
+    }
+  }
+}
+
+function matchesAudio(audio, pending, call) {
+  const { step, eventRef, readback } = pending;
+  const { playbackGeneration, playbackIdHash, atMs } = audio;
+  if (eventRef && audio.eventRef !== eventRef) return false;
+
+  if (step.modality === "audio_speech_barge_in") {
+    return (
+      audio.phase === "playing" &&
+      !Object.values(call.proposals).some(
+        (p) => p.playbackIdHash === playbackIdHash,
+      ) &&
+      Number.isSafeInteger(audio.startedAtMs) &&
+      audio.startedAtMs >= pending.startedAtMs &&
+      atMs > audio.startedAtMs &&
+      (step.barge_in_offset_ms === null ||
+        atMs - audio.startedAtMs === step.barge_in_offset_ms)
+    );
+  }
+  if (audio.phase !== "completed") return false;
+  if (!readback) return true;
+  return (
+    (!pending.directReply || playbackIdHash === readback.playbackIdHash) &&
+    playbackGeneration === readback.playbackGeneration &&
+    audio.proposalIdHash === readback.proposalIdHash &&
+    audio.proposalVersion === readback.proposalVersion
+  );
+}
+
+/**
+ * Run one case against an in-process observation source. The clock, source
+ * and command receiver use synchronous callbacks (see execution.md). Resolves
+ * with step diagnostics only, never a verdict about a call or business result.
+ */
+export async function executeCase({
+  caseId,
+  playbackIndex,
+  callIdHash,
+  source,
+  clock,
+  timeoutMs,
+  send,
+  signal,
+}) {
+  const plan = compileCase(caseId, playbackIndex);
+  const commands = [];
+  const rejections = [];
+  const mediaWaits = [];
+  let state = createTimelineState();
+  const result = (reason, gaps) => ({
+    case_id: caseId,
+    reason,
+    gaps,
+    commands,
+    rejections,
+    mediaWaits,
+    state,
+  });
+  if (plan.gaps.length) return result("missing_material", plan.gaps);
+  if (signal?.aborted) return result("cancelled", []);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
+    throw new TypeError("A positive bounded timeoutMs is required");
+
+  const cursor = instructions(plan.steps);
+  const retired = new Set();
+  let latestGeneration = 1;
+  const done = Promise.withResolvers();
+  let stopped = false;
+  let pending;
+  let disarm;
+  let unsubscribe;
+  let sending = false;
+
+  function finish(reason, gaps = []) {
+    if (stopped) return;
+    stopped = true;
+    if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
+    done.resolve(result(reason, gaps));
+  }
+  function stopWaiting(reason) {
+    const { step, mediaWait } = pending;
+    const gaps = mediaWait
+      ? [{ reason, step: step.step, turn_id: step.turn_id }]
+      : runTimeline([], state).gaps;
+    finish(reason, gaps);
+  }
+
+  function advance(event) {
+    disarm?.();
+    disarm = undefined;
+    const { value, done: complete } = cursor.next(event);
+    if (complete) {
+      if (value)
+        finish(value.reason, [
+          {
+            reason: value.reason,
+            step: value.step.step,
+            event_ref: value.step.event_ref,
+          },
+        ]);
+      else finish("steps_complete");
+      return;
+    }
+    pending = value;
+    const { target, step, readback } = pending;
+    const bound = pending.expiresMs ?? readback?.expiresMs ?? Infinity;
+    if (bound <= state.atMs)
+      return finish(readback ? "expired_proposal" : "event_timeout");
+    pending.startedAtMs = state.atMs;
+    pending.deadlineMs = Math.min(state.atMs + timeoutMs, bound);
+    if (!Number.isSafeInteger(pending.deadlineMs))
+      throw new TypeError("Invalid wait deadline");
+    if (target) {
+      state = beginWait(
+        state,
+        { ...target, callIdHash },
+        pending.deadlineMs - state.atMs,
+      );
+    } else {
+      pending.mediaWait = {
+        step: step.step,
+        turn_id: step.turn_id,
+        startedAtMs: state.atMs,
+        deadlineMs: pending.deadlineMs,
+        lastObserved: null,
+        endedAtMs: null,
+      };
+      mediaWaits.push(pending.mediaWait);
+    }
+    disarm = clock.at(pending.deadlineMs, wake);
+  }
+
+  // Rejected events leave reducer time untouched. Always advance it from
+  // the monotonic clock, including on silence and delayed callbacks.
+  function tick(now) {
+    if (now < state.atMs) throw new RangeError("Non-monotonic clock");
+    if (now !== state.atMs)
+      state = applyEvent(state, { type: "tick", atMs: now }).state;
+    if (now >= pending.deadlineMs) {
+      const attempt = state.handoffs[pending.target?.attemptIdHash];
+      if (attempt?.state === "expired" && attempt.answeredAtMs === null)
+        stopWaiting("no_answer");
+      else if (pending.deadlineMs === pending.readback?.expiresMs)
+        stopWaiting("expired_proposal");
+      else stopWaiting("event_timeout");
+    }
+  }
+
+  function observe(event, now) {
+    if (event.callIdHash !== callIdHash) return tick(now);
+    if (event.atMs > now || event.type === "tick")
+      throw new TypeError("Expected an observed timeline event");
+    const reduced = applyEvent(state, event);
+    if (!reduced.outcome.accepted) {
+      rejections.push(reduced.outcome);
+      tick(now);
+      // Never authorize further playback if a terminal observation arrived
+      // out of order. Preserve the rejection instead of rewriting its time.
+      if (
+        reduced.outcome.code === REJECTIONS.NON_MONOTONIC_CLOCK &&
+        (event.type === "sip_bye" || event.type === "handoff_withdrawn")
+      )
+        finish(reduced.outcome.code);
+      return;
+    }
+    state = reduced.state;
+    tick(now);
+    if (event.type === "sip_bye") return finish("call_ended");
+    if (event.type === "handoff_withdrawn") return finish("handoff_withdrawn");
+    const { readback } = pending;
+    if (
+      readback &&
+      (event.type === "proposal_presented" ||
+        state.calls[callIdHash].proposals[readback.proposalIdHash].decided)
+    )
+      return finish("stale_generation");
+    const wait = state.waits.at(-1);
+    if (pending.target && wait.status === "observed")
+      advance(wait.lastObserved);
+  }
+
+  function playback() {
+    if (sending) return;
+    // Read the live binding, not a playback snapshot retained by a callback.
+    const audio = source.currentPlayback(callIdHash);
+    if (stopped || !audio || audio.callIdHash !== callIdHash) return;
+    const { step, mediaWait } = pending;
+    const call = state.calls[callIdHash];
+    const { atMs, playbackGeneration, playbackIdHash, turnId } = audio;
+    if (
+      !Number.isSafeInteger(atMs) ||
+      atMs < (mediaWait?.lastObserved?.atMs ?? pending.startedAtMs) ||
+      atMs > state.atMs ||
+      typeof playbackIdHash !== "string" ||
+      !playbackIdHash ||
+      retired.has(playbackIdHash) ||
+      !Number.isSafeInteger(playbackGeneration) ||
+      playbackGeneration < latestGeneration ||
+      playbackGeneration < (call?.playbackGeneration ?? 1)
+    )
+      return;
+    latestGeneration = playbackGeneration;
+    if (audio.phase === "cancelled") retired.add(playbackIdHash);
+    if (!mediaWait) return;
+    mediaWait.lastObserved = {
+      atMs,
+      playbackGeneration,
+      playbackIdHash,
+      turnId,
+      phase: audio.phase,
+    };
+    if (
+      step.modality === "audio_speech_barge_in" &&
+      audio.phase === "completed"
+    ) {
+      retired.add(playbackIdHash);
+      return;
+    }
+    if (!matchesAudio(audio, pending, call)) return;
+    if (turnId !== step.turn_id)
+      return finish("unavailable_branch", [
+        { step: step.step, reason: "unavailable_branch" },
+      ]);
+
+    tick(clock.now());
+    if (stopped || signal?.aborted) return;
+    const command = {
+      type: "play",
+      case_id: caseId,
+      callIdHash,
+      sessionIdHash: call.sessionIdHash,
+      playbackGeneration,
+      playbackIdHash,
+      atMs: state.atMs,
+      media: step.media,
+    };
+    // Consume before invoking user code, including a re-entrant callback.
+    retired.add(playbackIdHash);
+    mediaWait.endedAtMs = state.atMs;
+    commands.push(command);
+    sending = true;
+    send(structuredClone(command));
+    sending = false;
+    if (!stopped) advance();
+  }
+
+  function guard(action) {
+    return (input) => {
+      if (stopped) return;
+      try {
+        const now = clock.now();
+        // Allow the reducer to see the source timestamp before clock time
+        // unless the absolute deadline has already elapsed.
+        if (now >= pending.deadlineMs) return tick(now);
+        action(input, now);
+      } catch (error) {
+        stopped = true;
+        done.reject(error);
+      }
+    };
+  }
+  function onClock(action) {
+    return guard((_, now) => {
+      tick(now);
+      action?.();
+    });
+  }
+  const wake = onClock();
+  const cancel = onClock(() => finish("cancelled"));
+  try {
+    signal?.addEventListener("abort", cancel, { once: true });
+    state = applyEvent(state, { type: "tick", atMs: clock.now() }).state;
+    advance();
+    unsubscribe = source.subscribe({
+      event: guard(observe),
+      playback: onClock(playback),
+      end: onClock(() => stopWaiting("missing_event")),
+      error: onClock(() => finish("source_error")),
+    });
+    return await done.promise;
+  } finally {
+    stopped = true;
+    signal?.removeEventListener("abort", cancel);
+    disarm?.();
+    unsubscribe?.();
+  }
+}

@@ -46,6 +46,18 @@ export interface PbxTrustedCallAdmission extends TrustedCallAdmission {
    * a timed-out HTTP call retried) resolves to the SAME durable admission
    * record/session id instead of minting an unrelated new one. */
   providerCallId: string;
+  /** Optional, unverified Stasis CALLERID(num). Never a routing or identity grant. */
+  assertedCallerPhone?: string;
+}
+
+/** Match voice contact syntax without coercion or guessing a country code.
+ * An all-zero placeholder or invalid international prefix is not dialable. */
+function callerPhoneOrUnknown(phone: unknown): string {
+  return typeof phone === "string" &&
+    /^\+?\d{8,15}$/.test(phone) &&
+    !/^(?:\+0|0+$)/.test(phone)
+    ? phone
+    : "unknown";
 }
 
 /**
@@ -564,9 +576,8 @@ export class VoicePbxAdmissionService {
    * caller from Asterisk's own verified channel identity (the matched
    * PJSIP endpoint name, the Stasis `EXTEN` dialplan argument, and the
    * channel's own id as `providerCallId`), never from a caller-presented
-   * SIP header or request field: there is nothing in
-   * `PbxTrustedCallAdmission` for a spoofed/hidden ANI, cross-tenant
-   * header, or unknown peer to influence, and
+   * SIP header or request field. The optional caller number is excluded
+   * from line resolution and the idempotency key, and
    * `VoiceLineScopeService.resolveLineScope` fails closed (never guesses)
    * on zero or more than one match.
    *
@@ -636,7 +647,10 @@ export class VoicePbxAdmissionService {
       );
     }
 
-    const resolved = await this.lineScope.resolveLineScope(admission);
+    const resolved = await this.lineScope.resolveLineScope({
+      providerAccountId: admission.providerAccountId,
+      dnis: admission.dnis,
+    });
 
     const { session, carrierLegId } = await this.repository.withTransaction(
       async (tx) => {
@@ -865,15 +879,11 @@ export class VoicePbxAdmissionService {
    * (that FK-closing link is written by `linkCrmCallToSession` only after
    * the `voice.session` row this call_id will point to actually exists;
    * see `V0088__voice_runtime_identity_linkage.sql`'s
-   * `fk_phase1_call_sessions_voice_session`). `callerPhone` is the
-   * established "genuinely not yet known" sentinel (same literal
-   * `CallcenterService.linkOrderToCallSession` defaults to) -- there is no
-   * caller-asserted ANI anywhere in `PbxTrustedCallAdmission` for this to
-   * read instead. `ON CONFLICT DO NOTHING` makes a retried admission for
-   * the same call a safe no-op; this never overwrites an already-linked
-   * row (e.g. one a human-agent takeover has since enriched).
-   */
-  /** Returns `true` only when THIS call actually inserted the row (via
+   * `fk_phase1_call_sessions_voice_session`). The first committed caller
+   * assertion wins, including "unknown". Neither a retry nor a competing
+   * insert may replace it or backfill a previously hidden number.
+   *
+   * Returns `true` only when THIS call actually inserted the row (via
    * `RETURNING call_id`) -- `false` when `ON CONFLICT DO NOTHING` found one
    * already there. Callers that might later need to undo this exact
    * insert (a losing `voice.session` race, see `createSessionAndAttachLedger`)
@@ -884,6 +894,7 @@ export class VoicePbxAdmissionService {
   private async ensureCrmCallRow(
     tx: VoiceQueryExecutor,
     callId: string,
+    assertedCallerPhone: string | undefined,
   ): Promise<boolean> {
     const now = new Date().toISOString();
     const result = await tx.query<{ call_id: string }>(
@@ -898,7 +909,7 @@ export class VoicePbxAdmissionService {
         JSON.stringify({
           callId,
           callType: "booking",
-          callerPhone: "unknown",
+          callerPhone: callerPhoneOrUnknown(assertedCallerPhone),
           agentId: null,
           agentIdentityAnnounced: false,
           agentIdentityAnnouncedAt: null,
@@ -1242,7 +1253,11 @@ export class VoicePbxAdmissionService {
       });
       const callId = this.deriveCallId(admission);
       const routeProfile = await this.ensureRouteProfile(tx);
-      const createdCrmRow = await this.ensureCrmCallRow(tx, callId);
+      const createdCrmRow = await this.ensureCrmCallRow(
+        tx,
+        callId,
+        admission.assertedCallerPhone,
+      );
       session = await this.createOrReuseVoiceSession(
         tx,
         callId,

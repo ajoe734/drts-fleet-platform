@@ -7,6 +7,7 @@ import type {
   BookingQualification,
 } from "./booking-requirements";
 export * from "./booking-requirements";
+export * from "./subsidy-rule";
 import type { PassengerServiceSelection } from "./passenger-app";
 import { PLATFORM_CODES } from "./platform-codes";
 import type { PlatformCode } from "./platform-codes";
@@ -8093,6 +8094,7 @@ export * from "./platform-codes";
 export * from "./platform-adapter-registry";
 export * from "./iam-policy-catalog";
 export * from "./ui-runtime";
+export * from "./ops-revenue-export";
 export * from "./phase1-delta-supply-eligibility";
 export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";
