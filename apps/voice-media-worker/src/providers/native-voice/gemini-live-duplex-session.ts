@@ -524,16 +524,20 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         return;
       }
       const cancellation = asObject(message.toolCallCancellation);
+      const cancelledIds = new Set<string>();
       if (Array.isArray(cancellation?.ids)) {
         for (const id of cancellation.ids) {
-          if (typeof id === "string" && this.toolCalls.has(id))
-            this.toolCalls.set(id, null);
+          if (typeof id === "string") {
+            cancelledIds.add(id);
+            if (this.toolCalls.has(id)) this.toolCalls.set(id, null);
+          }
         }
       }
       const content = asObject(message.serverContent);
       if (content?.interrupted === true) this.muteCurrentTurn();
       const calls = asObject(message.toolCall)?.functionCalls;
-      if (Array.isArray(calls)) this.receiveTools(connection, calls);
+      if (Array.isArray(calls))
+        this.receiveTools(connection, calls, cancelledIds);
       const parts = asObject(content?.modelTurn)?.parts;
       if (Array.isArray(parts)) this.receiveAudio(connection, parts);
       if (this.connection !== connection) return;
@@ -553,7 +557,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     return responseId;
   }
 
-  private receiveTools(connection: Connection, calls: unknown[]): void {
+  private receiveTools(
+    connection: Connection,
+    calls: unknown[],
+    cancelledIds?: ReadonlySet<string>,
+  ): void {
     if (
       this.isolatedInstructions &&
       (calls.length !== 1 || this.toolCalls.size)
@@ -583,23 +591,37 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           !result.success &&
           result.feedback &&
           validId &&
+          !cancelledIds?.has(id) &&
           this.connection === connection &&
+          !this.mutedTurn &&
           !this.isolatedInstructions &&
           !this.toolCalls.has(id) &&
           this.toolCalls.size < MAX_TOOL_CALLS
         ) {
           this.toolCalls.set(id, null);
+          // Gemini Live BidiGenerateContent FunctionResponse requires `name`
+          // to match the provider's FunctionCall.name. Echo the wire name ONLY
+          // in this provider-protocol field; `response`, events, logs, and
+          // observation receipts strictly carry fixed catalog/unknown values.
+          const responseName =
+            result.feedback.tool !== "unknown"
+              ? result.feedback.tool
+              : typeof call?.name === "string" &&
+                  call.name.trim().length > 0 &&
+                  call.name.length <= 160
+                ? call.name
+                : result.feedback.tool;
           this.send({
             toolResponse: {
               functionResponses: [
-                { id, name: result.feedback.tool, response: result.feedback },
+                { id, name: responseName, response: result.feedback },
               ],
             },
           });
         }
         continue;
       }
-      if (this.toolCalls.has(id)) continue;
+      if (cancelledIds?.has(id) || this.toolCalls.has(id)) continue;
       if (this.toolCalls.size >= MAX_TOOL_CALLS)
         throw new Error("Gemini Live tool replay limit");
       this.toolCalls.set(id, result.data.name);

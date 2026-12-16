@@ -323,7 +323,7 @@ describe("VCS-GEMINI-001: generation-fenced call IDs and tool-result replay", ()
     }
   });
 
-  it("emits voice_tool_proposal_invalid and replies with an INVALID_TOOL_ARGUMENTS toolResponse for declared tools with invalid arguments without executing them", async () => {
+  it("emits voice_tool_proposal_invalid and replies once with fixed error toolResponse for invalid args, non-object args, and undeclared tools without executing them", async () => {
     const { session, sockets, events } = createGeminiSession();
     try {
       const socket = await connectAndReady(session, sockets);
@@ -357,11 +357,19 @@ describe("VCS-GEMINI-001: generation-fenced call IDs and tool-result replay", ()
       expect(() =>
         session.sendToolResponse("1:bad-args-1", { ok: true }),
       ).toThrow("no longer active");
+      expect(() =>
+        session.sendToolResponse("1:malformed-non-object", { ok: true }),
+      ).toThrow("no longer active");
+      expect(() =>
+        session.sendToolResponse("1:undeclared-1", { ok: true }),
+      ).toThrow("no longer active");
 
-      // Declared tool receives structured INVALID_TOOL_ARGUMENTS feedback so Gemini Live can recover;
-      // undeclared tool receives no toolResponse.
+      // Declared tools receive INVALID_TOOL_ARGUMENTS; undeclared tools receive
+      // fixed UNKNOWN_TOOL feedback so Gemini Live does not wait in silence.
+      // Only Gemini's wire `functionResponses[0].name` matches FunctionCall.name;
+      // `response`, events, and logs never carry the unknown tool name or args.
       const toolResponses = socket.sent.slice(sentCountBefore);
-      expect(toolResponses).toHaveLength(1);
+      expect(toolResponses).toHaveLength(3);
       expect(toolResponses[0]).toMatchObject({
         toolResponse: {
           functionResponses: [
@@ -379,6 +387,53 @@ describe("VCS-GEMINI-001: generation-fenced call IDs and tool-result replay", ()
           ],
         },
       });
+      expect(toolResponses[1]).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "malformed-non-object",
+              name: "list_bookings",
+              response: {
+                tool: "list_bookings",
+                outcome: "invalid_input",
+                error_code: "INVALID_TOOL_ARGUMENTS",
+                retryable: true,
+                data: {},
+              },
+            },
+          ],
+        },
+      });
+      expect(toolResponses[2]).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "undeclared-1",
+              name: "create_booking_receipt",
+              response: {
+                tool: "unknown",
+                outcome: "invalid_input",
+                error_code: "UNKNOWN_TOOL",
+                retryable: false,
+                data: {},
+              },
+            },
+          ],
+        },
+      });
+      const unknownResponse = (
+        toolResponses[2] as {
+          toolResponse: {
+            functionResponses: [{ response: { error_message: string } }];
+          };
+        }
+      ).toolResponse.functionResponses[0].response;
+      for (const toolName of VOICE_AGENT_TOOL_NAMES) {
+        expect(unknownResponse.error_message).toContain(toolName);
+      }
+      expect(JSON.stringify(unknownResponse)).not.toMatch(
+        /create_booking_receipt|unexpected_key|nope/,
+      );
     } finally {
       session.terminate();
     }
