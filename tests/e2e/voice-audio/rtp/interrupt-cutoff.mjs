@@ -1,16 +1,12 @@
-import {
-  PCMU_TRACK_PROFILE,
-  analyzeTrackPackets,
-  unwrapSequenceNumbers,
-  validateTrackProfile,
-} from "./track-analysis.mjs";
-import { ulawToPcm16Le } from "../sip-to-llm-sim/audio-synth.mjs";
+import { measurePlaybackCutoff } from "./playback-cutoff.mjs";
 import { nat } from "../evidence/format.mjs";
 
 export const INTERRUPT_CUTOFF_REASONS = Object.freeze({
-  ASSISTANT_TRACK_PACKET_LOSS_PRESENT: "assistant_track_packet_loss_present",
-  ASSISTANT_TRACK_REORDERED: "assistant_track_reordered",
-  NO_RESIDUAL_AUDIBLE_FRAMES_OBSERVED: "no_residual_audible_frames_observed",
+  PLAYBACK_CUTOFF_NOT_DETERMINABLE: "playback_cutoff_not_determinable",
+  NO_OBSERVATION_THROUGH_CUTOFF_DEADLINE:
+    "no_callee_observation_through_cutoff_deadline",
+  RESIDUAL_AFTER_CUTOFF_DEADLINE:
+    "residual_audible_playback_after_cutoff_deadline",
 });
 
 // Matches `evidence/format.mjs`'s STATUSES vocabulary ("pass"/"fail"/"blocked")
@@ -22,144 +18,146 @@ export const INTERRUPT_CUTOFF_VERDICTS = Object.freeze([
   "blocked",
 ]);
 
-// Mirrors the decoded-PCM16 silence threshold `track-analysis.mjs` applies to
-// its *reconstructed, sequence-ordered* timeline (see its `describeTrackWav`).
-// That export only returns track-wide aggregate counts, not a per-packet,
-// arrival-ordered audibility flag, so this module decodes each packet's own
-// payload directly -- the question here ("did audible assistant output keep
-// arriving in real time past the cutoff deadline?") is inherently about
-// arrival order, not reconstructed media-timeline order.
-const RESIDUAL_SILENCE_RMS_THRESHOLD = 1;
+// `measurePlaybackCutoff`'s own accepted `arrivalMs` range already leaves a
+// 1_000_000ms margin below `Number.MAX_SAFE_INTEGER` (see its
+// `MAX_SAFE_ARRIVAL_MS`) specifically so its own ms arithmetic can never
+// overflow. Capping `cutoffDeadlineMs` at that same margin means
+// `bargeInStartMs + cutoffDeadlineMs` below can likewise never exceed
+// `Number.MAX_SAFE_INTEGER`, for every `bargeInStartMs` that module could
+// ever actually return.
+const MAX_CUTOFF_DEADLINE_MS = 1_000_000;
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function mergeProfile(selector) {
-  return validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...selector?.profile });
-}
-
-function isAudiblePacket(packet) {
-  const payload =
-    packet.payload instanceof Uint8Array
-      ? packet.payload
-      : Uint8Array.from(packet.payload);
-  const pcm16 = ulawToPcm16Le(payload);
-  const sampleCount = pcm16.byteLength / 2;
-  const view = new DataView(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
-  let energy = 0;
-  for (let i = 0; i < sampleCount; i += 1) {
-    const sample = view.getInt16(i * 2, true);
-    energy += sample * sample;
-  }
-  const rms = Math.sqrt(energy / sampleCount);
-  return rms >= RESIDUAL_SILENCE_RMS_THRESHOLD;
-}
-
-// First-arrival index for each unique unwrapped sequence number, in arrival
-// order -- the same "first arrival wins, duplicates don't recount" rule
-// `track-analysis.mjs` documents for its own reconstruction, applied here to
-// avoid a late duplicate retransmission of already-old content inflating the
-// residual-audible count as if it were newly-arriving audio.
-function firstArrivalIndicesInOrder(packets) {
-  const unwrapped = unwrapSequenceNumbers(packets);
-  const firstIndexBySeq = new Map();
-  unwrapped.forEach((seq, index) => {
-    if (!firstIndexBySeq.has(seq)) firstIndexBySeq.set(seq, index);
-  });
-  return [...firstIndexBySeq.values()];
-}
-
 /**
- * Measures, from a single assistant/callee-direction PCMU packet array
- * (the per-track shape `track-analysis.mjs`'s `analyzeTrackPackets` already
- * consumes and produces loss/reorder/duplicate counts for) and an
- * externally-supplied barge-in instant, whether audible assistant playback
- * kept arriving past a fixed cutoff deadline after that instant.
+ * Applies a fixed-deadline SLA check on top of `playback-cutoff.mjs`'s
+ * (`VOICE-E2E-RTP-001-DEV-2`) own generation-attributed, caller/assistant
+ * dual-track cutoff measurement.
  *
- * This does not attribute frames to a playback generation/attempt id and
- * does not derive `bargeInStartMs` from caller VAD evidence itself -- both
- * of those are `playback-cutoff.mjs`'s (`VOICE-E2E-RTP-001-DEV-2`) concern.
- * Here `bargeInStartMs` is a caller-side instant the test fixture already
- * knows, and the only question asked is a fixed-deadline SLA check: did
- * audible output stop within `selector.cutoffDeadlineMs` of that instant.
+ * `packets` and `selector` are exactly the merged, arrival-ordered
+ * caller+callee capture and the old/new playback-attempt selector
+ * `measurePlaybackCutoff` already accepts, plus one addition specific to
+ * this module: `selector.cutoffDeadlineMs`, the fixed SLA (in ms) the old
+ * generation's own residual audible playback must stop within, measured
+ * from the caller's own barge-in onset.
+ *
+ * This module adds no RTP parsing, attribution, generation-selection, echo
+ * or barge-in-onset logic of its own -- every envelope and consistency
+ * check `measurePlaybackCutoff` already performs (canonical PCMU profile,
+ * safe-integer non-decreasing `arrivalMs`, real `Uint8Array` payloads, loss/
+ * reorder/duplicate/unattributed/silence-only detection, generation
+ * attribution) is reused verbatim, so a legitimate new-generation frame is
+ * never misclassified as old-generation residual just because it happens to
+ * arrive late, and any of `measurePlaybackCutoff`'s own non-determinable
+ * reasons propagate here as `blocked`, never silently as `pass`.
+ *
+ * On top of that, this module adds exactly one more determinability
+ * requirement, specific to its own fixed deadline: the capture must
+ * actually have been observed for long enough to prove the assistant
+ * stopped by the deadline. `measurePlaybackCutoff` only requires *some*
+ * callee observation at or after the barge-in; it knows nothing about this
+ * module's own, independently-chosen `cutoffDeadlineMs`. A capture whose
+ * last callee frame arrives before the deadline window closes cannot
+ * distinguish "the assistant genuinely fell silent by the deadline" from
+ * "the capture (or the assistant's own RTP stream) simply stopped being
+ * observed first" -- both produce the exact same (empty) evidence past that
+ * point, so that case is reported `blocked`, never a silent `pass`.
  */
-export function measureInterruptCutoff(assistantPackets, selector) {
+export function measureInterruptCutoff(packets, selector) {
   requireValue(
     selector !== null && typeof selector === "object",
     "missing_selector",
   );
-  nat(selector.bargeInStartMs, "selector.bargeInStartMs");
   nat(selector.cutoffDeadlineMs, "selector.cutoffDeadlineMs");
+  requireValue(
+    selector.cutoffDeadlineMs <= MAX_CUTOFF_DEADLINE_MS,
+    "cutoff_deadline_too_large",
+  );
 
-  const profile = mergeProfile(selector);
-  const trackAnalysis = analyzeTrackPackets(assistantPackets, { profile });
+  const cutoffResult = measurePlaybackCutoff(packets, selector, {
+    profile: selector.profile,
+  });
 
-  const bargeInStartMs = selector.bargeInStartMs;
-  const windowEndMs = bargeInStartMs + selector.cutoffDeadlineMs;
+  const reasons = [...cutoffResult.reasons];
+  const shared = {
+    callIdHash: cutoffResult.callIdHash,
+    oldPlaybackGeneration: cutoffResult.oldPlaybackGeneration,
+    oldPlaybackIdHash: cutoffResult.oldPlaybackIdHash,
+    newPlaybackGeneration: cutoffResult.newPlaybackGeneration,
+    newPlaybackIdHash: cutoffResult.newPlaybackIdHash,
+    precisionMs: cutoffResult.precisionMs,
+    cutoffDeadlineMs: selector.cutoffDeadlineMs,
+    bargeInStartMs: cutoffResult.bargeInStartMs,
+    bargeInCutoffMs: cutoffResult.bargeInCutoffMs,
+    residualFrameCount: cutoffResult.residualFrameCount,
+    residualAudibleFrameCount: cutoffResult.residualAudibleFrameCount,
+    residualSilentFrameCount: cutoffResult.residualSilentFrameCount,
+    counts: cutoffResult.counts,
+  };
 
-  let residualFrameCount = 0;
-  let residualAfterDeadlineCount = 0;
-  let lastResidualArrivalMs = null;
-  const residualAfterDeadlineArrivalMs = [];
-
-  for (const index of firstArrivalIndicesInOrder(assistantPackets)) {
-    const packet = assistantPackets[index];
-    if (packet.arrivalMs < bargeInStartMs) continue;
-    if (!isAudiblePacket(packet)) continue;
-    lastResidualArrivalMs =
-      lastResidualArrivalMs === null
-        ? packet.arrivalMs
-        : Math.max(lastResidualArrivalMs, packet.arrivalMs);
-    if (packet.arrivalMs >= windowEndMs) {
-      residualAfterDeadlineCount += 1;
-      residualAfterDeadlineArrivalMs.push(packet.arrivalMs);
-    } else {
-      residualFrameCount += 1;
-    }
+  if (!cutoffResult.determinable) {
+    reasons.push(INTERRUPT_CUTOFF_REASONS.PLAYBACK_CUTOFF_NOT_DETERMINABLE);
+    return {
+      ...shared,
+      windowEndMs: null,
+      determinable: false,
+      verdict: "blocked",
+      reasons,
+    };
   }
 
-  const reasons = [];
-  if (trackAnalysis.lostPacketCount > 0) {
-    reasons.push(INTERRUPT_CUTOFF_REASONS.ASSISTANT_TRACK_PACKET_LOSS_PRESENT);
-  }
-  if (trackAnalysis.reorderedPacketCount > 0) {
-    reasons.push(INTERRUPT_CUTOFF_REASONS.ASSISTANT_TRACK_REORDERED);
-  }
-  if (residualFrameCount === 0 && residualAfterDeadlineCount === 0) {
-    reasons.push(INTERRUPT_CUTOFF_REASONS.NO_RESIDUAL_AUDIBLE_FRAMES_OBSERVED);
+  // Safe: capped by `MAX_CUTOFF_DEADLINE_MS` against `measurePlaybackCutoff`'s
+  // own `bargeInStartMs` margin (see that constant's own comment above).
+  const windowEndMs = cutoffResult.bargeInStartMs + selector.cutoffDeadlineMs;
+
+  // `splitByDirection` inside `measurePlaybackCutoff` already guarantees at
+  // least one callee packet reached this point (determinable=true can only
+  // follow a successful call), so this array is never empty.
+  const lastCalleeArrivalMs = Math.max(
+    ...packets
+      .filter((packet) => packet.direction === "callee")
+      .map((packet) => packet.arrivalMs),
+  );
+  const coveredThroughDeadline =
+    lastCalleeArrivalMs + cutoffResult.precisionMs >= windowEndMs;
+
+  if (!coveredThroughDeadline) {
+    reasons.push(
+      INTERRUPT_CUTOFF_REASONS.NO_OBSERVATION_THROUGH_CUTOFF_DEADLINE,
+    );
+    return {
+      ...shared,
+      windowEndMs,
+      determinable: false,
+      verdict: "blocked",
+      reasons,
+    };
   }
 
-  // A capture with evidenced loss or reordering anywhere in the assistant
-  // track cannot be trusted to have faithfully captured the critical
-  // post-barge-in window either -- the same gap or misordering could just
-  // as easily have hidden a real residual leak. Per the acceptance
-  // criteria, these scenarios must never be silently reported as "pass".
-  const determinable =
-    trackAnalysis.lostPacketCount === 0 &&
-    trackAnalysis.reorderedPacketCount === 0;
-
-  const verdict = !determinable
-    ? "blocked"
-    : residualAfterDeadlineCount > 0
-      ? "fail"
-      : "pass";
+  // `bargeInCutoffMs` is `measurePlaybackCutoff`'s own
+  // `max(0, lastOldFrame.arrivalMs + packetizationMs - bargeInStartMs)` --
+  // the old generation's own last-arriving frame's end time, relative to the
+  // barge-in onset, already scoped to the *selected old generation only* (an
+  // audible new-generation frame, however late it arrives, never
+  // contributes to it). Comparing that directly against `cutoffDeadlineMs`
+  // (rather than comparing raw frame `arrivalMs` against `windowEndMs`, as a
+  // naive per-frame scan would) is what correctly accounts for the frame's
+  // own `precisionMs` duration and never misclassifies a legitimate new
+  // generation's own (possibly late) arrival as old-generation leakage.
+  const residualAfterDeadline =
+    cutoffResult.residualAudibleFrameCount > 0 &&
+    cutoffResult.bargeInCutoffMs > selector.cutoffDeadlineMs;
+  if (residualAfterDeadline) {
+    reasons.push(INTERRUPT_CUTOFF_REASONS.RESIDUAL_AFTER_CUTOFF_DEADLINE);
+  }
 
   return {
-    precisionMs: profile.packetizationMs,
-    bargeInStartMs,
+    ...shared,
     windowEndMs,
-    determinable,
+    determinable: true,
+    verdict: residualAfterDeadline ? "fail" : "pass",
     reasons,
-    verdict,
-    residualFrameCount,
-    residualAfterDeadlineCount,
-    residualAfterDeadlineArrivalMs,
-    lastResidualArrivalMs,
-    counts: {
-      lostPacketCount: trackAnalysis.lostPacketCount,
-      duplicatePacketCount: trackAnalysis.duplicatePacketCount,
-      reorderedPacketCount: trackAnalysis.reorderedPacketCount,
-    },
   };
 }
