@@ -30,12 +30,6 @@ import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-bookin
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { VoiceConfirmationController } from "../../../apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller";
-import {
-  createDefaultVoiceLanguageProfile,
-  replyLanguagesFromEnv,
-  resolveReplyLanguage,
-  updateVoiceLanguageProfileFromUtterance,
-} from "../../../apps/voice-media-worker/src/language/language-router";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
@@ -1409,35 +1403,6 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
     h.sessionState.controlOwner = "human";
     await expect(h.runTool("list_bookings", {})).rejects.toThrow(
       "voice_session_not_owner",
-    );
-  });
-
-  it("VOICE-LLM-07: adapts language smoothly across Mandarin, Taiwanese, and mixed utterances without DTMF locking", () => {
-    let profile = createDefaultVoiceLanguageProfile();
-    expect(profile.replyLanguage).toBe("cmn-TW");
-
-    const verifiedBoth = new Set<"cmn-TW" | "nan-TW" | "hak-TW">([
-      "cmn-TW",
-      "nan-TW",
-    ]);
-    profile = updateVoiceLanguageProfileFromUtterance(
-      profile,
-      "欲坐車去車站，拍謝請問啥物時候會到",
-      verifiedBoth,
-    );
-    expect(profile.mixedSpeechDetected).toBe(true);
-    expect(profile.replyLanguage).toBe("nan-TW");
-
-    // Subsequent Mandarin utterance adapts smoothly without locked state
-    profile = updateVoiceLanguageProfileFromUtterance(
-      profile,
-      "沒關係改講國語好了，幫我預約明天早上八點從市政府出發",
-      verifiedBoth,
-    );
-    expect(profile.replyLanguage).toBe("cmn-TW");
-    expect(resolveReplyLanguage("nan-TW", verifiedBoth)).toBe("nan-TW");
-    expect(resolveReplyLanguage("hak-TW", replyLanguagesFromEnv({}))).toBe(
-      "cmn-TW",
     );
   });
 

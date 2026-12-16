@@ -9,14 +9,27 @@ points so the team can answer three different questions quickly:
 
 ## Start Here
 
+- [ChatGPT progress, dead-code cleanup and verification — 2026-12-15](04-uat/project-remediation-verification-20261215.md)
+  Current fixed-SHA audit, actual deletions, formal-caller regressions, remaining
+  duplicate paths, and corrected interpretation of the hosted SIP/model simulation.
+- [Actionable remediation work items and parallel ownership — 2026-12-15](03-runbooks/project-remediation-work-items-20261215.md)
+  43 document work items mapped back to existing tasks, with exact scopes,
+  reuse/removal plans, dependencies, positive/negative acceptance and evidence.
+  [Machine-readable supplement](03-runbooks/project-remediation-task-supplement-20261215.json)
+  is a reviewable specification, not a second runtime task board.
+- [Voice factory cleanup and test migration evidence — 2026-12-15](04-uat/voice-factory-cleanup-verification-20261215.md)
+  Removed factories, retained production-service tests, formal replacements,
+  three explicit unfinished behaviors, and embedded confirmation/state follow-up.
 - [ChatGPT whole-project progress review — 2026-12-13](04-uat/project-progress-review-20261213.md)
-  Current source/PR/Actions review across the platform, with evidence boundaries,
-  thirteen findings, and a written developer-feedback format.
+  Historical source/PR/Actions snapshot with thirteen findings. The 2026-12-15
+  verification above updates merged fixes and remaining work without rewriting
+  this earlier evidence.
 - [Team written feedback & task-board alignment — 2026-12-13](04-uat/project-progress-feedback-20261213.md)
   PRG-01–PRG-13 responses mapped to live board task IDs, current PRs/SHAs,
   GCP Vertex AI readiness notes, and R03 natural-recording-consent follow-up.
 - [Project convergence and parallel execution plan — 2026-12-13](03-runbooks/project-convergence-plan-20261213.md)
-  Reuses existing tasks and product paths; prioritizes formal-caller fixes,
+  Earlier convergence plan, extended by the detailed 2026-12-15 work items;
+  reuses existing tasks and product paths and prioritizes formal-caller fixes,
   a complete SIP/WAV booking journey, and version-aligned delivery evidence.
 - [SIP/WAV simulation design, corrected 2026-12-13](02-architecture/voice-e2e-audio-simulation-harness-20261212.md)
   Extends canonical D0–D4 with an explicit audio/SIP profile; PSTN is not a

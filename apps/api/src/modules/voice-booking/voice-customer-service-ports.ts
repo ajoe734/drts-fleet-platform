@@ -4,7 +4,6 @@ import type {
   PreparedProposal,
   TrustedExecutionContext,
   VoiceAgentToolCall,
-  VoiceCallbackContactCandidate,
   VoiceConfirmationSlot,
   VoiceHandoffPublicStatus,
   VoiceIdentityGrant,
@@ -18,15 +17,14 @@ import type {
   VoiceSessionConversationMode,
   VoiceToolExecutionResult,
   VoiceUtteranceEvidence,
-  VoiceVerificationPurpose,
 } from "@drts/contracts";
 
 /**
  * VOICE-LLM-REDESIGN-20261207 (VCS-CONTRACT-001):
- * Frozen typed ports between the single `/tool-executions` gateway and all
- * downstream domain/persistence/media modules (`STATE`, `AUTH`, `CONFIRM`,
- * `AUDIO`, `ORDERCORE`, `BOOK`, `QUERY`, `CHANGE`, `CASE`, `REFUND`, `GEO`,
- * `RAG`, `HANDOFF`, `CALLBACK`, `RECORDING`, `UI`).
+ * Shared persistence/media/domain contracts used alongside the single
+ * `/tool-executions` gateway. Tool routing is owned by VoiceDomainToolPorts;
+ * the retired test-only identity/booking/query/change/refund/callback factory
+ * interfaces are intentionally absent.
  */
 
 export interface VoiceVerifiedExecutionContext {
@@ -96,43 +94,6 @@ export interface VoiceStatePersistencePort {
   ): Promise<readonly string[]>;
 
   appendApplicationEvent(event: DurableApplicationEvent): Promise<void>;
-}
-
-// ---------------------------------------------------------------------------
-// AUTH / Identity Grant & Callback Contact Ports (VCS-AUTH-001)
-// ---------------------------------------------------------------------------
-
-export interface VoiceIdentityToolPort {
-  beginVerification(
-    args: Extract<
-      VoiceAgentToolCall,
-      { name: "begin_identity_verification" }
-    >["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-
-  completeVerification(
-    args: Extract<
-      VoiceAgentToolCall,
-      { name: "complete_identity_verification" }
-    >["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-
-  resolveActiveGrant(
-    voiceSessionId: string,
-    principalGrantRef?: string | undefined,
-  ): Promise<VoiceIdentityGrant | null>;
-
-  assertGrantScope(
-    grant: VoiceIdentityGrant | null,
-    purpose: VoiceVerificationPurpose,
-    resourceRef?: string | undefined,
-  ): VoiceIdentityGrant;
-
-  listCallbackContacts(
-    voiceSessionId: string,
-  ): Promise<readonly VoiceCallbackContactCandidate[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -226,48 +187,6 @@ export interface VoiceOrderTransactionPort {
   }): Promise<VoiceOperationReceiptView>;
 }
 
-export interface VoiceBookingCreateToolPort {
-  prepareBooking(
-    args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-}
-
-export interface VoiceBookingQueryToolPort {
-  listBookings(
-    args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-
-  getBooking(
-    args: Extract<VoiceAgentToolCall, { name: "get_booking" }>["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-
-  getOperationStatus(
-    args: Extract<VoiceAgentToolCall, { name: "get_operation_status" }>["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-}
-
-export interface VoiceBookingChangeToolPort {
-  prepareBookingChange(
-    args: Extract<
-      VoiceAgentToolCall,
-      { name: "prepare_booking_change" }
-    >["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-
-  prepareBookingCancellation(
-    args: Extract<
-      VoiceAgentToolCall,
-      { name: "prepare_booking_cancellation" }
-    >["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
-}
-
 export interface VoiceCustomerCaseToolPort {
   prepareCustomerCase(
     args: Extract<
@@ -289,13 +208,6 @@ export interface VoiceCustomerCaseToolPort {
     grant: VoiceIdentityGrant;
     actionKey: string;
   }): Promise<{ caseRef: string }>;
-}
-
-export interface VoiceRefundToolPort {
-  prepareRefund(
-    args: Extract<VoiceAgentToolCall, { name: "prepare_refund" }>["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -367,13 +279,6 @@ export interface VoiceHandoffCoordinationPort {
     status: VoiceHandoffPublicStatus;
     reason?: string | undefined;
   }>;
-}
-
-export interface VoiceCallbackToolPort {
-  prepareCallback(
-    args: Extract<VoiceAgentToolCall, { name: "prepare_callback" }>["args"],
-    ctx: VoiceVerifiedExecutionContext,
-  ): Promise<VoiceToolExecutionResult>;
 }
 
 export interface VoiceRecordingConsentPort {

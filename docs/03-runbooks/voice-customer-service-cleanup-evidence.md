@@ -1,5 +1,9 @@
 # VCS-CLEANUP-001：53 項盤點逐項處置確認與全 repo reference 證據
 
+> **2026-12-15 後續驗證：** 以下保留 12/08 的查核快照及任務歷史，不代表目前所有殘留已清除。
+> 六個 unit-only factory、孤兒型別與未用語言 heuristic 已在新的清理候選移除；embedded confirmation/state、舊 worker composition 與退休 app 尚有具體搬遷工作。
+> 請讀[最新驗證](../04-uat/project-remediation-verification-20261215.md)、[逐組測試承接](../04-uat/voice-factory-cleanup-verification-20261215.md)與[V09後續收斂](project-remediation-work-items-20261215.md#v09)。本註記不改寫原卡已記錄的 done／候選歷史。
+
 - 日期：2026-12-08，Asia/Taipei。
 - 任務：`VCS-CLEANUP-001`（owner `Claude`，reviewer `Claude2`）。
 - 查核基準：此 worktree `claude/vcs-cleanup-001`，fork 自 `origin/dev@687ba218a0818f748295f8ad65c7fec053dddefe`（含 `VCS-COMPOSE-001` #3684）。本文件所有「已確認」結論均以此 SHA 的實際原始碼為準；凍結候選 F 已合併，merge SHA `527724b19293821ee38ed7005c2158102cbfa33c`（PR #3686），第 7 節記錄其與交審 SHA 的樹狀一致性複核，完整 manifest 見 [release-candidate.md](../04-uat/voice-customer-service-release-candidate.md)。

@@ -17,11 +17,10 @@ import {
 import type { NativeVoiceDuplexEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 
 /**
- * VOICE-LLM-VERIFY-20261208 F14: the audit found `language-router.ts`'s
- * `updateVoiceLanguageProfileFromUtterance` text-cue heuristic has no
- * production caller, so a passing test against it cannot stand in for
- * verified Taiwanese comprehension/output evidence. These tests cover the
- * honest replacement bookkeeping instead: `evaluateLanguageCapabilityEvidence`
+ * VOICE-LLM-VERIFY-20261208 F14: the unused transcript-cue heuristic was
+ * removed during the 2026-12-15 cleanup. A text marker test cannot stand in
+ * for verified Taiwanese comprehension/output evidence. These tests cover
+ * the retained capability bookkeeping: `evaluateLanguageCapabilityEvidence`
  * (the shared pure function) and the comparison collector's per-case and
  * per-profile cohort reporting built on it. The scenarios/audio below are
  * ad hoc unit-test doubles for exercising collector logic, not the EVAL
@@ -199,7 +198,9 @@ function makeRunner(
     responseTrigger: "server_vad",
     bargeInStrategy: "cancel_only",
     createSession: () => new ScriptedDuplexSession(onCommit),
-    ...(verifiedOutputLanguages !== undefined ? { verifiedOutputLanguages } : {}),
+    ...(verifiedOutputLanguages !== undefined
+      ? { verifiedOutputLanguages }
+      : {}),
   };
 }
 
@@ -317,7 +318,10 @@ describe("comparison collector language capability cohort", () => {
       expectedOutcome: "handoff_human",
       requiredOutputLanguage: "nan-TW",
     };
-    const runner = makeRunner(emitUnderstoodHandoffTurn, replyLanguagesFromEnv({}));
+    const runner = makeRunner(
+      emitUnderstoodHandoffTurn,
+      replyLanguagesFromEnv({}),
+    );
     const profile = await collectForSingleScenario(scenario, runner);
 
     expect(profile.cases[0]!.language_capability).toEqual([
