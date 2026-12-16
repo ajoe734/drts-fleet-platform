@@ -366,6 +366,7 @@ async function runNoticeConsent(
               noticeSourceEventId,
               noticeAudio: audio,
               noticeFrameSize: optimalFrameSize,
+              noticeSequence: watermark + 1,
             },
             AbortSignal.any([
               signal,

@@ -117,7 +117,7 @@ function createFakeDuplexSession() {
 
 type Command = Parameters<VoiceApiClient["recordPbxRecordingEvidence"]>[2];
 
-function startOpening() {
+function startOpening(optimalFrameSize = 160) {
   const events = new EventEmitter();
   const emitDtmf = (input: PbxCarrierDtmfEvent) =>
     events.emit("call.carrier_dtmf", input);
@@ -194,13 +194,14 @@ function startOpening() {
   events.emit("media.started", {
     sessionId,
     format: "ulaw",
-    optimalFrameSize: 160,
+    optimalFrameSize,
   });
   const done = start(sessionId);
   if (!done) throw new Error("Missing PBX opening");
 
   async function afterNoticePlayed() {
-    await vi.waitFor(() => expect(sentFrames.length).toBe(2));
+    const expectedFrames = noticeAudio.length / optimalFrameSize;
+    await vi.waitFor(() => expect(sentFrames.length).toBe(expectedFrames));
     return sentFrames;
   }
 
@@ -364,6 +365,86 @@ it("tears down the speech slot with zero new connections once the call hangs up"
   expect(call.duplex.terminated).toBe(true);
   expect(call.createDuplexSession).toHaveBeenCalledOnce();
   expect(call.commands).toHaveLength(1);
+});
+
+it("records a non-zero startedAfterPlaybackSeq watermarked to the notice, even when the PBX negotiated a non-160-byte notice frame", async () => {
+  // R03 review F4: `optimalFrameSize: 320` (40 ms ptime) means the notice is
+  // sent as one 320-byte frame, not two 160-byte ones. Priming
+  // `ConfirmationEchoReference` with the wrong chunk size previously
+  // self-disposed it (silently breaking echo detection, and so blocking
+  // every future segment arm -- `assessment.echoChecked` stays false
+  // forever once disposed), and `startedAfterPlaybackSeq` was hardcoded to
+  // 0 instead of the notice's own persisted sequence.
+  const call = startOpening(320);
+  await call.afterNoticePlayed();
+  for (let i = 0; i < 4; i++) call.inbound(makeSpeechMuLawFrame());
+  silence(call);
+  const request = await call.waitForDecisionRequest();
+  call.resolveDecision(request.requestId, "confirm");
+  await call.done;
+  expect(call.commands).toMatchObject([
+    { eventType: "recording_notice_delivered", sequence: 5 },
+    {
+      eventType: "recording_consent_received",
+      payload: {
+        method: "speech_llm",
+        granted: true,
+        startedAfterPlaybackSeq: 5,
+      },
+    },
+  ]);
+});
+
+it("re-arms immediately -- not after the full decision timeout -- when the provider ends the turn without a decisive tool call", async () => {
+  // R03 review F3: listening only for `tool_proposal` left `dispatching`
+  // stuck true until the entire 10 s `RECORDING_CONSENT_DECISION_TIMEOUT_MS`
+  // elapsed on a `response_terminal`/`cancelled`/`error`/`ended` event with
+  // no matching tool call. This never waits that out: both requests below
+  // must appear within the default (1 s) `vi.waitFor` timeout, which the
+  // old 10 s stall could not meet.
+  const call = startOpening();
+  await call.afterNoticePlayed();
+  for (let i = 0; i < 4; i++) call.inbound(makeSpeechMuLawFrame());
+  silence(call);
+  const first = await call.waitForDecisionRequest();
+  call.duplex.emit({ kind: "response_terminal", responseId: "r", status: "completed" });
+
+  for (let i = 0; i < 4; i++) call.inbound(makeSpeechMuLawFrame());
+  silence(call);
+  const second = await vi.waitFor(() => {
+    if (call.duplex.requests.length < 2) throw new Error("no second request yet");
+    return call.duplex.requests[1]!;
+  });
+  expect(second.requestId).not.toBe(first.requestId);
+  call.resolveDecision(second.requestId, "confirm");
+  await call.done;
+  expect(call.commands).toMatchObject([
+    { eventType: "recording_notice_delivered" },
+    { eventType: "recording_consent_received", payload: { granted: true } },
+  ]);
+});
+
+it("creates zero connections when the decision window already ended before the slot is constructed", () => {
+  // R03 review F2: a hangup racing the notice-evidence write that precedes
+  // `speechConsent(...)` must never still open a transport.
+  const control = new AbortController();
+  control.abort();
+  const createDuplexSession = vi.fn(() => createFakeDuplexSession().session);
+  const slot = createRecordingConsentConfirmationSlot(
+    createDuplexSession,
+    {
+      sessionId,
+      carrierLegId: "carrier-leg",
+      noticeSourceEventId: "asterisk-recording-notice:pre-aborted",
+      noticeAudio: new Uint8Array(160),
+      noticeFrameSize: 160,
+      noticeSequence: 1,
+    },
+    control.signal,
+  );
+  slot.feedAudio(makeSpeechMuLawFrame());
+  expect(createDuplexSession).not.toHaveBeenCalled();
+  return slot.result.then((outcome) => expect(outcome).toBeUndefined());
 });
 
 it("does not open a speech slot at all when no speech-consent factory is configured (DTMF-only regression)", async () => {
