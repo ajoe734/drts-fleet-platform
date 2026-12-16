@@ -74,6 +74,7 @@ export function scopeForVoiceTool(
       return "knowledge_search";
     case "list_bookings":
     case "get_booking":
+    case "get_operation_status":
       return "order_read_bound";
     case "request_handoff":
     case "get_handoff_status":
@@ -188,6 +189,9 @@ export interface GetSessionResult {
   session: {
     voiceSessionId: string;
     resourceScopeId: string;
+    callId?: string;
+    providerCallId?: string;
+    conversationMode?: string;
     providerAccountId?: string;
     routeProfileVersion: number;
     leaseEpoch: number;
@@ -220,12 +224,7 @@ export interface ResolveInputResult {
    * that happens to carry the right `voiceSessionId`/`inputEpoch`/
    * `sessionVersion+1` but a foreign scope/route/lease could still be
    * silently accepted. */
-  session: {
-    voiceSessionId: string;
-    sessionVersion: number;
-    resourceScopeId: string;
-    routeProfileVersion: number;
-    leaseEpoch: number;
+  session: GetSessionResult["session"] & {
     inputEpoch: number;
     pendingInput: boolean;
   };
@@ -334,12 +333,7 @@ export type ResolveDialogueSnapshotOutcomeResult =
     };
 
 export interface DialogueSnapshotRestorationResult {
-  session: {
-    voiceSessionId: string;
-    sessionVersion: number;
-    resourceScopeId: string;
-    routeProfileVersion: number;
-    leaseEpoch: number;
+  session: GetSessionResult["session"] & {
     inputEpoch: number;
     pendingInput: boolean;
     /** SD §5.4's ordered control-event watermark (`VoiceSessionRecord.

@@ -22,7 +22,11 @@ import type {
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
 import { isStrictVoiceMediaEnvironment } from "./environment";
-import type { VoiceApiClient } from "./voice-api-client";
+import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
+import {
+  NativeProviderRecovery,
+  type NativeProviderRecoveryOptions,
+} from "./native-provider-recovery";
 
 /**
  * UV-NATIVE-002: wires an already-verified native (speech-to-speech) duplex
@@ -91,6 +95,10 @@ export interface NativeVoiceToolCallMeta {
   /** Local fence only. A reconnect can start during API admission, before
    * the replacement provider is ready to emit its reconnected event. */
   readonly isConnectionCurrent?: () => boolean;
+  /** Local-only check before minting a capability for the current leg. */
+  readonly checkSession?: (session: GetSessionResult["session"]) => void;
+  /** Local dispatch boundary, after admission and before the HTTP request. */
+  readonly onDispatch?: () => void;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -110,6 +118,9 @@ export interface NativeVoiceCallRouteOptions {
    * under (SD §5.4 owner/epoch model, `../media/output-fence.ts`). */
   principalId: string;
   pbx: NativePbxAudioPort;
+  providerRecovery?: NativeProviderRecoveryOptions & {
+    binding: GetSessionResult["session"];
+  };
   /** Builds the duplex session against THIS route's own fence, so the
    * session's internal barge-in bridge (`RealtimeSharedGateBridge.
    * handleBargeIn`) and this route's own `handleBargeIn` below always
@@ -262,6 +273,8 @@ export class NativeVoiceCallRoute {
   private readonly duplexSession: NativeAudioDuplexSession;
   private readonly vad: VoiceVadEchoGate;
   private readonly unsubscribe: () => void;
+  private readonly recovery: NativeProviderRecovery | undefined;
+  private readonly revoke = () => this.close();
   private activeResponseId: string | null = null;
   private activeItemId: string | null = null;
   private confirmedSentAudioMs = 0;
@@ -277,7 +290,13 @@ export class NativeVoiceCallRoute {
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
   /** Per-session Tool Execution & Response Scheduler state */
-  private readonly submittedToolCallIds = new Set<string>();
+  private readonly submittedToolCallIds = new Map<
+    string,
+    {
+      generation: number;
+      preparedTask?: string;
+    }
+  >();
   private toolConnection = new AbortController();
   private readyConnectionGeneration = 0;
   private responseConnectionGeneration: number | undefined;
@@ -330,6 +349,7 @@ export class NativeVoiceCallRoute {
     onTransmitted,
     onDiscarded,
   ) => {
+    const connection = this.toolConnection.signal;
     const readback = this.completedReadback;
     const responseId = this.activeResponseId;
     this.checkOutputEpoch();
@@ -340,6 +360,10 @@ export class NativeVoiceCallRoute {
     const transmitted = () => {
       if (settled) return;
       settled = true;
+      if (connection.aborted) {
+        onDiscarded?.();
+        return;
+      }
       if (
         this.closed ||
         !responseId ||
@@ -421,6 +445,41 @@ export class NativeVoiceCallRoute {
     this.unsubscribe = this.duplexSession.onEvent((event) =>
       this.handleDuplexEvent(event),
     );
+    const recovery = options.providerRecovery;
+    if (recovery) {
+      if (
+        recovery.signal.aborted ||
+        recovery.binding.voiceSessionId !== options.sessionId ||
+        recovery.binding.resourceScopeId !== options.scopeId
+      ) {
+        this.close();
+        return;
+      }
+      const epoch = this.fence.getOutputEpoch();
+      this.recovery = new NativeProviderRecovery(
+        recovery,
+        recovery.binding,
+        this.duplexSession,
+        () =>
+          !this.closed &&
+          recovery.isPbxAttached?.() !== false &&
+          this.fence.getOutputEpoch() === epoch &&
+          this.fence.issueAccess(options.principalId)?.owner === "ai",
+        (generation, prepared) => {
+          // Only an acknowledged draft can use the usual cross-generation
+          // call-ID checks. Keep unknown and committed calls fenced.
+          if (prepared) {
+            const prior = this.submittedToolCallIds.get(prepared.callId);
+            if (prior && prior.generation < generation)
+              prior.preparedTask = prepared.taskRef;
+          }
+          this.toolConnection = new AbortController();
+          this.readyConnectionGeneration = generation;
+        },
+        this.revoke,
+      );
+      recovery.signal.addEventListener("abort", this.revoke, { once: true });
+    }
     // UV-NATIVE-002 review r3: no caller of this route ever called
     // `connect()` -- every test that worked did so only because it (or a
     // test-only factory) happened to call it externally, masking that the
@@ -436,6 +495,12 @@ export class NativeVoiceCallRoute {
         // Never opened. Nothing queued could ever be sent on this
         // transport; discard rather than holding caller audio forever.
         this.pendingInboundAudio.length = 0;
+        if (
+          this.recovery &&
+          !this.recovery.pending &&
+          !this.readyConnectionGeneration
+        )
+          this.close();
       },
     );
   }
@@ -453,16 +518,22 @@ export class NativeVoiceCallRoute {
    * finished `connect()` yet, or whose transport has since gone away
    * (`NativeVoiceEndedEvent` without this route itself being `close()`d,
    * e.g. a provider-side disconnect) -- a frame arriving in either window
-   * is queued instead, never dropped and never allowed to throw out of
-   * this method.
+   * is queued only at initial startup. Recovery discards gap audio so
+   * no pre-restoration speech can become a new confirmation.
    */
   handleInboundAudio(chunk: Uint8Array): void {
-    if (this.closed) return;
+    if (this.closed || this.recovery?.pending) return;
     const frameSeq = ++this.inboundFrameSeq;
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
     if (this.duplexSession.isConnected()) {
-      this.duplexSession.sendAudioFrame(chunk);
+      try {
+        this.duplexSession.sendAudioFrame(chunk);
+      } catch {
+        // A send failure can synchronously end this generation.
+        return;
+      }
+      if (this.closed || this.recovery?.pending) return;
     } else if (!this.duplexSession.isTerminated()) {
       this.pendingInboundAudio.push({ seq: frameSeq, chunk });
       while (
@@ -602,7 +673,11 @@ export class NativeVoiceCallRoute {
    * makes both call sites safe no-ops except the one where the provider
    * is genuinely ready to receive audio. */
   private flushPendingInboundAudio(): void {
-    if (this.closed || this.duplexSession.isTerminated()) {
+    if (
+      this.closed ||
+      this.recovery?.pending ||
+      this.duplexSession.isTerminated()
+    ) {
       this.pendingInboundAudio.length = 0;
       return;
     }
@@ -612,6 +687,7 @@ export class NativeVoiceCallRoute {
       this.pendingInboundAudio.length,
     );
     for (const { chunk } of frames) {
+      if (!this.isConnected()) break;
       try {
         this.duplexSession.sendAudioFrame(chunk);
       } catch {
@@ -623,7 +699,11 @@ export class NativeVoiceCallRoute {
   }
 
   isConnected(): boolean {
-    return this.duplexSession.isConnected();
+    return (
+      !this.closed &&
+      !this.recovery?.pending &&
+      this.duplexSession.isConnected()
+    );
   }
 
   /**
@@ -667,10 +747,13 @@ export class NativeVoiceCallRoute {
       trustedBoundaryMs !== null &&
       trustedBoundaryMs !== undefined
     ) {
-      this.duplexSession.truncate(itemId, trustedBoundaryMs).then(
-        () => this.cancelActiveResponse(responseId),
-        () => this.cancelActiveResponse(responseId),
-      );
+      const connection = this.toolConnection.signal;
+      const cancel = () => {
+        if (!connection.aborted) this.cancelActiveResponse(responseId);
+      };
+      this.duplexSession
+        .truncate(itemId, trustedBoundaryMs)
+        .then(cancel, cancel);
       return;
     }
     if (!alreadyCleared) this.fence.localClear();
@@ -771,10 +854,15 @@ export class NativeVoiceCallRoute {
         confirm = resolve;
       },
     );
+    const connection = this.toolConnection.signal;
     const turn: NativeInputTurn = {
       cancel,
       begin: Promise.resolve()
-        .then(() => begin(this.options.sessionId, occurredAt, cancel.signal))
+        .then(() =>
+          connection.aborted
+            ? undefined
+            : begin(this.options.sessionId, occurredAt, cancel.signal),
+        )
         .catch(() => undefined),
       snapshot,
       confirm,
@@ -869,6 +957,11 @@ export class NativeVoiceCallRoute {
   }
 
   private handleDuplexEvent(event: NativeVoiceDuplexEvent): void {
+    if (this.closed) return;
+    if (this.recovery?.pending) {
+      this.recovery.handleEvent(event);
+      return;
+    }
     switch (event.kind) {
       case "session_ready": {
         // A ready frame can arrive before reconnect() resumes. Retire the
@@ -1034,26 +1127,17 @@ export class NativeVoiceCallRoute {
         )
           this.resetAfterReconnect();
         return;
-      case "ended":
-        this.clearRecentOutput();
-        this.retireToolConnection();
-        this.clearConfirmationReadback();
-        this.retireNativeInput();
-        this.supersededUnboundEndSeqs.length = 0;
-        this.inSpeech = false;
-        this.silentSinceSpeechMs = 0;
-        // Disconnection safety net: never leave this route's own output
-        // owner claiming a generation the (now gone) transport can no
-        // longer honor. Any audio still queued for the (now gone)
-        // transport can never be delivered either -- `isConnected()` is
-        // already `false` from here on (no reconnect is attempted on this
-        // path), so holding it would only grow unbounded for the rest of
-        // the call.
-        if (!this.abortPendingNativeOutput()) this.fence.localClear();
-        this.activeResponseId = null;
-        this.activeItemId = null;
-        this.pendingInboundAudio.length = 0;
+      case "ended": {
+        const previous = this.readyConnectionGeneration;
+        if (this.recovery) {
+          if (event.reason === "closed_by_caller" || !previous)
+            return this.close();
+          this.recovery.schedule(previous);
+          if (this.closed) return;
+        }
+        this.retireConnection();
         return;
+      }
       default:
         return;
     }
@@ -1084,27 +1168,37 @@ export class NativeVoiceCallRoute {
   }
 
   private resetAfterReconnect(): void {
-    this.clearRecentOutput();
-    this.retireToolConnection();
+    this.retireConnection(false);
     this.toolConnection = new AbortController();
+  }
+
+  private retireConnection(flush = true): void {
+    this.clearRecentOutput();
+    this.toolConnection.abort();
+    this.activeToolExecutions = 0;
+    this.responseTriggerPending = false;
+    // An abandoned read or mutation can ignore its abort forever. Its
+    // callbacks keep their aborted signal. Only call-id replay protection
+    // survives, never the old scheduler barrier or confirmation evidence.
+    this.toolMutationTail = Promise.resolve();
+    this.activeReadPromises.clear();
     this.readyConnectionGeneration = 0;
     this.responseConnectionGeneration = undefined;
     this.activeResponseId = null;
     this.activeItemId = null;
+    this.confirmedSentAudioMs = 0;
     this.clearConfirmationReadback();
+    this.suppressProviderAudioForReadback = false;
+    this.confirmationSilenceMs = Infinity;
+    this.recentCallerUtteranceRefs.length = 0;
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;
+    this.seenInputItems.clear();
+    this.inputCorrelationLost = false;
     this.inSpeech = false;
     this.silentSinceSpeechMs = 0;
-    this.abortPendingNativeOutput();
-  }
-
-  private retireToolConnection(): void {
-    this.toolConnection.abort();
-    this.activeToolExecutions = 0;
-    this.responseTriggerPending = false;
-    // Preserve session-wide replay protection and the mutation barrier.
-    // Old promises can settle but must not drive the replacement socket.
+    this.pendingInboundAudio.length = 0;
+    this.abortPendingNativeOutput(flush);
   }
 
   private providerGeneration(): number {
@@ -1245,7 +1339,6 @@ export class NativeVoiceCallRoute {
       !callId ||
       callId.length > 155 ||
       callId.trim() !== callId ||
-      this.submittedToolCallIds.has(callId) ||
       (this.duplexSession.getConnectionGeneration &&
         !isolatedDecision &&
         (!this.activeResponseId ||
@@ -1262,7 +1355,23 @@ export class NativeVoiceCallRoute {
       responseId.length > 0 &&
       responseId.length <= 160 &&
       responseId.trim() === responseId;
-    this.submittedToolCallIds.add(callId);
+    // A replacement socket can reuse a persisted prepare's ID for an
+    // explicitly restored draft or a distinct new target. Pending calls,
+    // decisions and same-generation replays stay fenced.
+    const prior = this.submittedToolCallIds.get(callId);
+    if (
+      prior &&
+      (!prior.preparedTask ||
+        prior.generation >= providerConnectionGeneration ||
+        !this.recovery?.tasks.canReusePrepareId(
+          event.proposal,
+          prior.preparedTask,
+        ))
+    )
+      return;
+    this.submittedToolCallIds.set(callId, {
+      generation: providerConnectionGeneration,
+    });
 
     const decision = this.claimConfirmation(event);
     const confirming =
@@ -1325,7 +1434,18 @@ export class NativeVoiceCallRoute {
             ? AbortSignal.any([decision.signal, event.confirmationSignal])
             : decision.signal
           : undefined;
+      let waitingForHandoff = false;
       const toolMeta: NativeVoiceToolCallMeta = {
+        onDispatch: () =>
+          this.recovery?.trackPreparation(
+            event.proposal,
+            callId,
+            providerConnectionGeneration,
+          ),
+        checkSession: (session) => {
+          this.recovery?.checkToolSession(session);
+          waitingForHandoff = session.conversationMode === "handoff_wait";
+        },
         providerConnectionGeneration,
         isConnectionCurrent,
         ...(hasWireResponse ? { providerResponseId: responseId } : {}),
@@ -1346,7 +1466,9 @@ export class NativeVoiceCallRoute {
       };
       let result: VoiceToolExecutionResult;
       try {
-        result = await executeFn(event.proposal, callId, signal, toolMeta);
+        result =
+          this.recovery?.tasks.rejection(event.proposal, callId) ??
+          (await executeFn(event.proposal, callId, signal, toolMeta));
       } catch (err) {
         if (
           confirming &&
@@ -1390,11 +1512,38 @@ export class NativeVoiceCallRoute {
         result.outcome !== "pending"
       )
         return;
+      if (this.recovery) {
+        try {
+          const changed = this.recovery.recordToolResult(
+            event.proposal,
+            callId,
+            result,
+            waitingForHandoff,
+          );
+          if (changed) {
+            await this.recovery.persistTask(changed, signal);
+            if (!isConnectionCurrent()) return;
+            if (
+              changed.status === "prepared" &&
+              event.proposal.name !== "resolve_location" &&
+              event.proposal.name !== "cancel_handoff"
+            )
+              this.submittedToolCallIds.set(callId, {
+                generation: providerConnectionGeneration,
+                preparedTask: changed.taskRef,
+              });
+          }
+        } catch {
+          this.close();
+          return;
+        }
+      }
       try {
         this.duplexSession.submitToolResult?.(callId, result);
       } catch {
         // Ignore if session closed while waiting for tool execution.
       }
+      if (!isConnectionCurrent()) return;
       if (decision && decision === this.confirmationDecision) {
         this.retireConfirmationInput();
         if (confirming && result.outcome === "ok")
@@ -1474,7 +1623,8 @@ export class NativeVoiceCallRoute {
           if (this.activeReadbackCancel === readbackCancel) {
             this.activeReadbackCancel = undefined;
           }
-          this.suppressProviderAudioForReadback = false;
+          if (!connection.aborted)
+            this.suppressProviderAudioForReadback = false;
         }
         if (!isConnectionCurrent()) return;
         if (completed) {
@@ -1575,12 +1725,14 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  private abortPendingNativeOutput(): boolean {
+  private abortPendingNativeOutput(forceClear = false): boolean {
     const pending = this.pendingNativeOutput;
     this.pendingNativeOutput = undefined;
     pending?.cancellation.abort();
-    if (!pending?.outboundStarted) return false;
-    this.fence.localClear();
+    if (!pending?.outboundStarted && !forceClear) return false;
+    // A missing or transferred PBX leg cannot confirm discarding old audio.
+    if (this.fence.localClear().result === "unknown" && this.recovery?.pending)
+      this.close();
     return true;
   }
 
@@ -1743,16 +1895,13 @@ export class NativeVoiceCallRoute {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.clearRecentOutput();
-    this.retireToolConnection();
-    this.clearConfirmationReadback();
-    this.retireNativeInput();
-    this.supersededUnboundEndSeqs.length = 0;
-    this.inSpeech = false;
-    this.silentSinceSpeechMs = 0;
-    if (!this.abortPendingNativeOutput()) this.fence.localClear();
-    this.pendingInboundAudio.length = 0;
+    this.options.providerRecovery?.signal.removeEventListener(
+      "abort",
+      this.revoke,
+    );
     this.unsubscribe();
+    this.recovery?.cancel();
+    if (!this.toolConnection.signal.aborted) this.retireConnection();
     this.duplexSession.terminate("closed_by_caller");
   }
 }
@@ -1804,61 +1953,33 @@ export function composeNativeVoiceRoute(
   return { enabled: true, reason: "" };
 }
 
-/**
- * The minimal event source this bridge drives itself from -- the same
- * structural-port decoupling `NativePbxAudioPort` above already uses, so
- * this module stays independent of `../pbx/pbx-gateway.ts`'s concrete
- * `PbxGateway` class even though that class is the only thing that
- * satisfies this interface in production today. `on`'s signature is
- * intentionally loose (an `EventEmitter` subclass satisfies it structurally
- * without a cast), matching every other `*.on("event", (payload) => ...)`
- * consumer already in this worker (e.g. `PbxGateway`'s own constructor
- * subscribing to `StasisCallController`).
- */
+interface NativeBridgeEvents {
+  "media.ready": { sessionId: string };
+  /** The controller verifies and consumes MEDIA_START once per leg, just
+   * before ExternalMediaSocket reports ready. Its actual format can differ
+   * from the requested codec. */
+  "media.started": { sessionId: string; format: string };
+  /** ARI bridge membership can succeed before or after the media handshake. */
+  "call.media_attached": { sessionId?: string };
+  "audio.inbound": { sessionId: string; chunk: Uint8Array };
+  "media.closed": { sessionId: string; reason?: string };
+  // Stasis may reject or end a channel before it has an admitted session.
+  "call.ended": { sessionId?: string };
+  "call.rejected": { sessionId?: string };
+}
+
 export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
-  on(
-    event: "media.ready",
-    listener: (payload: { sessionId: string }) => void,
+  /** PbxGateway's live carrier index is cleared before it forwards call.ended. */
+  readonly controller?: {
+    getHandoffCarrierChannel(sessionId: string): string | undefined;
+  };
+  on<K extends keyof NativeBridgeEvents>(
+    event: K,
+    listener: (payload: NativeBridgeEvents[K]) => void,
   ): unknown;
-  /** The carrier's own VERIFIED `MEDIA_START` greeting
-   * (`../pbx/external-media-protocol.ts`'s `parseMediaStartFrame`,
-   * forwarded by `PbxGateway` from `StasisCallController`'s own
-   * `media.started`) -- the only source of truth for this leg's actual
-   * negotiated codec. Never inferred from whatever format this worker
-   * itself REQUESTED (`PbxGatewayConfig.negotiatedFormat`): Asterisk can
-   * accept a request for one codec and announce another
-   * (`094752-pbx-media-start-codec-config-mismatch.json`). Always fires,
-   * for a given session, strictly before that same session's own
-   * `media.ready` (both derive from the same `MEDIA_START` text frame;
-   * `StasisCallController.handleExternalMediaTextFrame` emits this
-   * synchronously before returning the result `ExternalMediaSocket`
-   * acts on to fire `onReady`). */
-  on(
-    event: "media.started",
-    listener: (payload: { sessionId: string; format: string }) => void,
-  ): unknown;
-  /** The ARI bridge-attach confirmation (`StasisCallController`'s own
-   * `call.media_attached`, forwarded by `PbxGateway`) -- NOT the same
-   * thing as `media.ready`. A chan_websocket `MEDIA_START` handshake
-   * (`media.ready`) can complete, and inbound audio can already be
-   * arriving, before this leg is actually confirmed attached to the
-   * call's ARI bridge, and a failed attach never fires this at all for
-   * that session (`092415-native-pbx-bridge-attach-event-order.json`).
-   * Dispatching caller audio to a provider (and the provider's own audio
-   * back to the carrier) before BOTH this and `media.ready` have fired
-   * for the same session would do so for a leg that may never actually
-   * be live. */
-  on(
-    event: "call.media_attached",
-    listener: (payload: { sessionId?: string }) => void,
-  ): unknown;
-  on(
-    event: "audio.inbound",
-    listener: (payload: { sessionId: string; chunk: Uint8Array }) => void,
-  ): unknown;
-  on(
-    event: "media.closed",
-    listener: (payload: { sessionId: string; reason?: string }) => void,
+  off<K extends keyof NativeBridgeEvents>(
+    event: K,
+    listener: (payload: NativeBridgeEvents[K]) => void,
   ): unknown;
 }
 
@@ -1881,7 +2002,11 @@ export interface NativeVoiceCallBridgeOptions {
     meta?: NativeConfirmationReadbackMeta,
   ) => Promise<boolean>;
   /** Authorizes creation of the native route after the opening consent turn. */
-  beforeAttach?: (sessionId: string) => Promise<void | "blocked"> | undefined;
+  beforeAttach?: (
+    sessionId: string,
+    bind?: (session: GetSessionResult["session"]) => void,
+  ) => Promise<void | "blocked"> | undefined;
+  providerRecovery?: NativeProviderRecoveryOptions;
   /** Builds this call's own native duplex session. Absent -- the
    * production default in every environment today, since no verified
    * native-voice provider account or real network transport exists yet
@@ -1922,21 +2047,28 @@ const MAX_PENDING_ATTACH_AUDIO_FRAMES = 200;
 export function createPbxNativeAttachGate(
   api: Pick<VoiceApiClient, "getSession">,
   recordingNotice?: (sessionId: string) => Promise<void> | undefined,
-): (sessionId: string) => Promise<void | "blocked"> {
-  return async (sessionId) => {
+): (
+  sessionId: string,
+  bind?: (session: GetSessionResult["session"]) => void,
+) => Promise<void | "blocked"> {
+  return async (sessionId, bind) => {
     const ownsMedia = async () => {
       const signal = AbortSignal.timeout(6_000);
       const session = await api
         .getSession(sessionId, signal)
         .then((result) => result.session)
         .catch(() => undefined);
-      return (
+      if (
         !signal.aborted &&
         session?.voiceSessionId === sessionId &&
         session.controlOwner === "ai" &&
         session.dialogState !== "closed" &&
         session.mediaState !== "ended"
-      );
+      ) {
+        bind?.({ ...session });
+        return true;
+      }
+      return false;
     };
     if (!(await ownsMedia())) return "blocked";
     const notice = recordingNotice?.(sessionId);
@@ -1964,32 +2096,18 @@ const NOOP_NATIVE_VOICE_CALL_BRIDGE: NativeVoiceCallBridge = {
   close: () => {},
 };
 
-/** This bridge's own bookkeeping for a session that has shown at least one
- * of the two signals route creation is gated on, but not yet both. */
+/** Per-leg state from the first signal through construction of the route. */
 interface PendingAttach {
+  mediaStarted?: boolean;
   mediaReady: boolean;
   bridgeAttached: boolean;
-  beforeAttachPending?: boolean;
-  beforeAttachCompleted?: boolean;
+  attaching?: boolean;
+  binding?: GetSessionResult["session"];
   bufferedAudio: Uint8Array[];
 }
 
-/**
- * The real worker execution-entry wiring UV-NATIVE-002's own acceptance
- * names ("將原生音訊接至 worker 的執行入口，保留逐字稿旁路"): bridges a real
- * PBX call leg's own `media.ready`/`media.started`/`call.media_attached`/
- * `audio.inbound`/`media.closed` events (`../pbx/pbx-gateway.ts`'s
- * `PbxGateway`, the actual ARI/ExternalMedia entry point -- never a
- * test-only direct `NativeVoiceCallRoute` construction) onto a per-session
- * `NativeVoiceCallRoute`, created only once BOTH `media.ready` and
- * `call.media_attached` confirm this exact leg (`PendingAttach` above).
- * The existing ASR/TTS `VoiceSessionComposer` path (`./session-
- * composer.ts`) is entirely untouched by this function and remains the
- * only route reached by every session this bridge does not attach one for
- * -- which, in every environment this worker runs in today, is every
- * session, since `createDuplexSession` has no production implementation
- * yet (see this option's own doc).
- */
+/** Attach one native route after both PBX readiness signals and the opening
+ * gate. Either carrier termination or media loss ends the attachment. */
 export function attachNativeVoiceCallBridge(
   source: NativeVoiceCallBridgeSource,
   options: NativeVoiceCallBridgeOptions,
@@ -2002,14 +2120,49 @@ export function attachNativeVoiceCallBridge(
   const expectedCarrierFormat = options.expectedCarrierFormat ?? "ulaw";
   const routes = new Map<string, NativeVoiceCallRoute>();
   const pending = new Map<string, PendingAttach>();
-  // A session whose VERIFIED carrier format disagreed with this route's
-  // own native profile -- permanently never gets a route, regardless of
-  // which order `media.ready`/`call.media_attached` arrive in afterward.
   const blocked = new Set<string>();
+  const unsubscribe: (() => void)[] = [];
+  let closed = false;
 
-  function cleanupSession(sessionId: string): void {
+  function listen<K extends keyof NativeBridgeEvents>(
+    event: K,
+    listener: (payload: NativeBridgeEvents[K]) => void,
+  ) {
+    source.on(event, listener);
+    unsubscribe.push(() => source.off(event, listener));
+  }
+
+  function discardPending(sessionId: string) {
+    const state = pending.get(sessionId);
+    if (!state) return;
     pending.delete(sessionId);
-    blocked.delete(sessionId);
+    state.bufferedAudio.length = 0;
+    delete state.binding;
+  }
+
+  function carrierAttached(sessionId: string): boolean {
+    // Stasis removes the carrier before awaiting ARI cleanup and emitting
+    // call.ended. A pending gate or retry can finish during that interval.
+    return (
+      !source.controller ||
+      !!source.controller.getHandoffCarrierChannel(sessionId)
+    );
+  }
+
+  function endSession({ sessionId }: { sessionId?: string }) {
+    if (closed || typeof sessionId !== "string" || !sessionId.trim()) return;
+    // Invalidate the gate and detach before close() can synchronously emit
+    // more events. A channel id alone cannot identify the voice session.
+    discardPending(sessionId);
+    const route = routes.get(sessionId);
+    routes.delete(sessionId);
+    // A closed socket can precede the ARI teardown. Keep the id blocked
+    // while the carrier is still attached. Once removed, the controller
+    // rejects replayed attachments without retaining every historical id.
+    // Event-only sources have no live index, so keep their fence until close.
+    if (carrierAttached(sessionId)) blocked.add(sessionId);
+    else blocked.delete(sessionId);
+    route?.close();
   }
 
   function getPending(sessionId: string): PendingAttach {
@@ -2021,50 +2174,60 @@ export function attachNativeVoiceCallBridge(
     return state;
   }
 
-  // The actual UV-NATIVE-002 review r3 fix
-  // (`092415-native-pbx-bridge-attach-event-order.json`): a
-  // `NativeVoiceCallRoute` -- and the real provider dispatch it starts --
-  // is only ever created once BOTH the chan_websocket handshake
-  // (`media.ready`) AND the ARI bridge-attach confirmation
-  // (`call.media_attached`) have fired for this exact session, in either
-  // order. Any inbound audio that arrived in the gap between the first
-  // signal and the second is replayed into the route, in order, the
-  // instant it is actually created -- never dropped, and never forwarded
-  // to a provider for a leg that may still fail to attach.
+  // ARI attachment and the media handshake may arrive in either order.
+  // Reserve the attempt before invoking callbacks, including synchronous ones.
   function tryCreateRoute(sessionId: string): void {
-    if (routes.has(sessionId) || blocked.has(sessionId)) return;
     const state = pending.get(sessionId);
+    if (!state?.mediaReady || !state.bridgeAttached || state.attaching) return;
+    if (!carrierAttached(sessionId)) return discardPending(sessionId);
+    state.attaching = true;
+    const openingTurn = options.beforeAttach?.(sessionId, (session) => {
+      if (pending.get(sessionId) === state) state.binding = session;
+    });
+    if (!openingTurn) return finishAttach(sessionId, state);
+    // Audio received before or during consent is never business input.
+    state.bufferedAudio.length = 0;
+    void openingTurn.then(
+      (decision) => finishAttach(sessionId, state, decision),
+      () => finishAttach(sessionId, state, "blocked"),
+    );
+  }
+
+  function finishAttach(
+    sessionId: string,
+    state: PendingAttach,
+    decision?: void | "blocked",
+  ): void {
+    if (pending.get(sessionId) !== state) return;
+    if (!carrierAttached(sessionId)) return discardPending(sessionId);
     if (
-      !state ||
-      !state.mediaReady ||
-      !state.bridgeAttached ||
-      state.beforeAttachPending
-    )
+      decision === "blocked" ||
+      (options.providerRecovery &&
+        (!state.binding || options.providerRecovery.signal.aborted))
+    ) {
+      discardPending(sessionId);
+      blocked.add(sessionId);
       return;
-    if (!state.beforeAttachCompleted) {
-      const openingTurn = options.beforeAttach?.(sessionId);
-      if (openingTurn) {
-        state.beforeAttachPending = true;
-        state.bufferedAudio.length = 0;
-        const finish = (decision?: void | "blocked") => {
-          if (pending.get(sessionId) !== state) return;
-          if (decision === "blocked") {
-            pending.delete(sessionId);
-            blocked.add(sessionId);
-            return;
-          }
-          state.beforeAttachPending = false;
-          state.beforeAttachCompleted = true;
-          tryCreateRoute(sessionId);
-        };
-        void openingTurn.then(finish, () => finish());
-        return;
-      }
     }
-    pending.delete(sessionId);
     const route = new NativeVoiceCallRoute({
       sessionId,
-      scopeId: options.scopeId ? options.scopeId(sessionId) : sessionId,
+      scopeId:
+        options.scopeId?.(sessionId) ??
+        state.binding?.resourceScopeId ??
+        sessionId,
+      ...(options.providerRecovery && state.binding
+        ? {
+            providerRecovery: {
+              ...options.providerRecovery,
+              binding: state.binding,
+              // This route is registered only after BOTH PBX signals for this leg.
+              isPbxAttached: (): boolean =>
+                !closed &&
+                carrierAttached(sessionId) &&
+                routes.get(sessionId) === route,
+            },
+          }
+        : {}),
       principalId,
       pbx: source,
       ...(options.outputAuthority
@@ -2115,40 +2278,49 @@ export function attachNativeVoiceCallBridge(
         : {}),
       createDuplexSession: (fence) => createDuplexSession(sessionId, fence),
     });
+    if (pending.get(sessionId) !== state) return route.close();
+    pending.delete(sessionId);
     routes.set(sessionId, route);
     for (const chunk of state.bufferedAudio) route.handleInboundAudio(chunk);
+    state.bufferedAudio.length = 0;
   }
 
-  source.on("media.started", ({ sessionId, format }) => {
-    if (routes.has(sessionId) || blocked.has(sessionId)) return;
+  listen("media.started", ({ sessionId, format }) => {
+    if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
     if (format !== expectedCarrierFormat) {
       // Never attach a route that would decode this leg's real,
       // verified codec as the wrong one -- the existing ASR/TTS path
       // stays the only route for this session instead (UV-NATIVE-002:
       // "不符 native profile 走原 fallback").
       blocked.add(sessionId);
-      pending.delete(sessionId);
+      discardPending(sessionId);
+      return;
     }
+    getPending(sessionId).mediaStarted = true;
   });
 
-  source.on("media.ready", ({ sessionId }) => {
+  listen("media.ready", ({ sessionId }) => {
     // A late/duplicate `media.ready` for an id this bridge already
     // attached (e.g. a replayed event) must never discard and replace a
     // still-live route -- the same "never silently overwrite a live
     // attachment" posture `MediaWorkerServer.admitSession` already
     // enforces for its own session map.
-    if (routes.has(sessionId) || blocked.has(sessionId)) return;
+    if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
+    // A replay of ready alone cannot recreate a consumed PBX handshake.
+    if (source.controller && !pending.get(sessionId)?.mediaStarted) return;
     getPending(sessionId).mediaReady = true;
     tryCreateRoute(sessionId);
   });
 
-  source.on("call.media_attached", ({ sessionId }) => {
-    if (!sessionId || routes.has(sessionId) || blocked.has(sessionId)) return;
+  listen("call.media_attached", ({ sessionId }) => {
+    if (closed || !sessionId || routes.has(sessionId) || blocked.has(sessionId))
+      return;
+    if (!carrierAttached(sessionId)) return;
     getPending(sessionId).bridgeAttached = true;
     tryCreateRoute(sessionId);
   });
 
-  source.on("audio.inbound", ({ sessionId, chunk }) => {
+  listen("audio.inbound", ({ sessionId, chunk }) => {
     const route = routes.get(sessionId);
     if (route) {
       route.handleInboundAudio(chunk);
@@ -2159,27 +2331,26 @@ export function attachNativeVoiceCallBridge(
     // blocked/unknown session's audio is simply never forwarded, exactly
     // as if this bridge had never attached to it.
     const state = pending.get(sessionId);
-    if (!state || state.beforeAttachPending) return;
+    if (!state || state.attaching) return;
     state.bufferedAudio.push(chunk);
     while (state.bufferedAudio.length > MAX_PENDING_ATTACH_AUDIO_FRAMES) {
       state.bufferedAudio.shift();
     }
   });
 
-  source.on("media.closed", ({ sessionId }) => {
-    cleanupSession(sessionId);
-    const route = routes.get(sessionId);
-    if (!route) return;
-    routes.delete(sessionId);
-    route.close();
-  });
+  listen("media.closed", endSession);
+  listen("call.ended", endSession);
+  listen("call.rejected", endSession);
 
   return {
     get: (sessionId) => routes.get(sessionId),
     close: () => {
+      if (closed) return;
+      closed = true;
+      for (const remove of unsubscribe) remove();
+      for (const sessionId of pending.keys()) discardPending(sessionId);
       for (const route of routes.values()) route.close();
       routes.clear();
-      pending.clear();
       blocked.clear();
     },
   };
