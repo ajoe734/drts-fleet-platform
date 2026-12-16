@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[2]
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
 INTEG = (ROOT / ".github/workflows/ci-integ.yml").read_text()
 DEPLOY = (ROOT / ".github/workflows/deploy-dev.yml").read_text()
+# Read from the bus, which approves this environment, so the two cannot differ.
+UI_E2E_ENVIRONMENT = re.search(
+    r'^UI_E2E_ENVIRONMENT = "(.+)"$',
+    (ROOT / "tools/development-orchestrator/github_bus.py").read_text(), re.MULTILINE).group(1)
 
 
 def step_block(job: str, name: str) -> str:
@@ -146,6 +150,20 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             with self.subTest(draft=draft):
                 self.assertEqual(
                     expression(name, {"github.event.pull_request.draft": draft}), expected)
+
+    def test_only_ui_e2e_jobs_wait_for_review_approval_and_only_on_pull_requests(self) -> None:
+        ui_jobs = re.findall(r"^  (ui-[\w-]+):$", INTEG, re.MULTILINE)
+        self.assertEqual(len(ui_jobs), 4)
+        self.assertEqual(INTEG.count("ui-e2e-after-approval' ||"), len(ui_jobs))
+        for job in ui_jobs:
+            environment = scalar(job_block(INTEG, job), "environment", 4)
+            for event, expected in (("pull_request", UI_E2E_ENVIRONMENT),
+                                    ("push", ""), ("workflow_dispatch", "")):
+                with self.subTest(job=job, event=event):
+                    self.assertEqual(expression(environment, {"github.event_name": event}), expected)
+            # The required check must not pass while these jobs are waiting.
+            self.assertIn(job, job_block(INTEG, "e2e").split("runs-on:", 1)[0])
+        self.assertIn("e2e", job_block(INTEG, "ci-integ").split("runs-on:", 1)[0])
 
     def test_required_names_and_environment_distinct_suites_remain(self) -> None:
         for job, name in (("commit-trailers", "Commit trailers"),
