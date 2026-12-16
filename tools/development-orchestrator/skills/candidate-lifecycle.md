@@ -14,7 +14,7 @@ reference it at handoff; use the lifecycle below without extra transitions.
 
 1. The owner works on its task branch and may push checkpoint commits. Checkpoints are recoverability evidence, not review candidates. Open the PR as a draft (`gh pr create --draft --base dev`): a draft runs only the checkpoint part of `ci-integ`, reported as `ci-integ (draft checkpoint)`, which is not candidate evidence.
 2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`. The GitHub bus then marks the draft ready, which starts the full CI. Do not run `gh pr ready` yourself, and do not wait for the full CI before handoff.
-3. The reviewer checks that exact SHA. Reviewers do not edit, commit, push, amend, rebase, or change the candidate branch. Approval records `REVIEWED_SHA`, which must exactly equal `CANDIDATE_SHA`.
+3. The reviewer checks that exact SHA. Reviewers do not edit, commit, push, amend, rebase, or change the candidate branch. Approval records `REVIEWED_SHA`, which must exactly equal `CANDIDATE_SHA`. On a PR the `ui-*-e2e` jobs wait for this approval and the GitHub bus then releases them, so `ci-integ` is still pending during review. Do not wait for it, and do not approve the environment yourself.
 4. The GitHub bus records CI and merge only when the PR head is the same candidate SHA. A later push invalidates review/CI evidence and returns the task to `in_progress`.
 5. A merged task with `required_acceptance` enters `acceptance`; record each required key through `record-acceptance`. Tasks with no outstanding acceptance evidence become `done` automatically after the same-SHA merge.
 

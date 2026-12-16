@@ -63,7 +63,77 @@ export const voiceLocationCluesSchema = z
   .strict();
 export type VoiceLocationClues = z.infer<typeof voiceLocationCluesSchema>;
 
-export const voiceLocationClueUpdateSchema = z.union([
+function isArgumentObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// Derive both the model's field list and the narrow empty-placeholder exception
+// from the strict branches. Never strip an unknown key or an active optional.
+function variantFields(tag: string, branches: readonly z.ZodObject[]) {
+  const variants = new Map<
+    string,
+    { required: string[]; optional: string[] }
+  >();
+  const known = new Set<string>();
+  for (const branch of branches) {
+    const shape = branch.shape;
+    const literal = shape[tag];
+    if (!(literal instanceof z.ZodLiteral) || typeof literal.value !== "string")
+      throw new Error("Expected a literal voice tool discriminator");
+    const required: string[] = [];
+    const optional: string[] = [];
+    for (const [key, schema] of Object.entries(shape)) {
+      known.add(key);
+      (schema instanceof z.ZodOptional ? optional : required).push(key);
+    }
+    // The three set variants have identical keys, with different value types.
+    variants.set(literal.value, { required, optional });
+  }
+  const rules = new Map(
+    Array.from(
+      variants,
+      ([name, { required, optional }]) =>
+        [
+          name,
+          `${name} required ${required.join(", ")}.` +
+            (optional.length ? ` Optional ${optional.join(", ")}.` : ""),
+        ] as const,
+    ),
+  );
+  const description = `Use only the listed fields for each ${tag}. ${[...rules.values()].join(" ")}`;
+  return {
+    parameter: {
+      type: "string",
+      enum: [...variants.keys()],
+      description,
+    },
+    guidance(input: unknown) {
+      const name = isArgumentObject(input) && input[tag];
+      return (typeof name === "string" && rules.get(name)) || description;
+    },
+    normalize(input: unknown) {
+      if (!isArgumentObject(input)) return input;
+      const name = input[tag];
+      const active = typeof name === "string" && variants.get(name);
+      if (!active) return input;
+      const result = { ...input };
+      for (const [key, value] of Object.entries(input)) {
+        if (
+          known.has(key) &&
+          !active.required.includes(key) &&
+          !active.optional.includes(key) &&
+          (value === "" ||
+            value === null ||
+            (Array.isArray(value) && !value.length))
+        )
+          delete result[key];
+      }
+      return result;
+    },
+  };
+}
+
+const clueUpdates = z.union([
   z
     .object({
       op: z.literal("set"),
@@ -92,6 +162,11 @@ export const voiceLocationClueUpdateSchema = z.union([
     })
     .strict(),
 ]);
+const updateFields = variantFields("op", clueUpdates.options);
+export const voiceLocationClueUpdateSchema = z.preprocess(
+  updateFields.normalize,
+  clueUpdates,
+);
 export type VoiceLocationClueUpdate = z.infer<
   typeof voiceLocationClueUpdateSchema
 >;
@@ -138,13 +213,19 @@ const resolveLocationSelectArgsSchema = z
   })
   .strict();
 
-export const resolveLocationArgsSchema = z.discriminatedUnion("mode", [
+const locationModes = z.discriminatedUnion("mode", [
   resolveLocationSearchArgsSchema,
   resolveLocationRefineArgsSchema,
   resolveLocationSelectArgsSchema,
 ]);
 
-export const bookingTimingSchema = z.discriminatedUnion("mode", [
+const locationFields = variantFields("mode", locationModes.options);
+export const resolveLocationArgsSchema = z.preprocess(
+  locationFields.normalize,
+  locationModes,
+);
+
+const timingModes = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("on_demand") }).strict(),
   z
     .object({
@@ -154,6 +235,12 @@ export const bookingTimingSchema = z.discriminatedUnion("mode", [
     })
     .strict(),
 ]);
+
+const timingFields = variantFields("mode", timingModes.options);
+export const bookingTimingSchema = z.preprocess(
+  timingFields.normalize,
+  timingModes,
+);
 
 export const structuredBookingCapabilitySchema = z.enum([
   "wheelchair",
@@ -195,6 +282,9 @@ export const verificationTargetSchema = z.discriminatedUnion("kind", [
     .strict(),
 ]);
 
+const targetFields = variantFields("kind", verificationTargetSchema.options);
+const verificationCode = z.string().trim().min(1).max(32);
+
 export const confirmationDecisionSchema = z.enum([
   "confirm",
   "reject",
@@ -216,13 +306,13 @@ export const voiceAgentToolArgsSchemas = {
     .object({
       purpose: verificationPurposeSchema,
       method: verificationMethodSchema,
-      target: verificationTargetSchema,
+      target: z.preprocess(targetFields.normalize, verificationTargetSchema),
     })
     .strict(),
   complete_identity_verification: z
     .object({
       challenge_ref: opaqueRef,
-      code: z.string().trim().min(1).max(32),
+      code: verificationCode,
     })
     .strict(),
   list_bookings: z
@@ -506,16 +596,61 @@ export interface VoiceAgentToolSpec {
   readonly parametersJsonSchema: Readonly<Record<string, unknown>>;
 }
 
+// Use the common function declaration vocabulary. Bounds are after Zod trim,
+// and datetime syntax includes offsets that JSON Schema date-time can exclude.
+function textParameter(schema: z.ZodString) {
+  return {
+    type: "string",
+    description: `${schema.minLength}-${schema.maxLength} UTF-16 units after trimming.`,
+  };
+}
+
+const REF = textParameter(opaqueRef);
+const SHORT = textParameter(nonEmptyShort);
+const TEXT = textParameter(nonEmptyText);
+const OFFSET_TIME = {
+  type: "string",
+  description:
+    "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00).",
+};
+const POSITIVE_INTEGER = {
+  type: "integer",
+  description: "1-9007199254740991.",
+};
+const REFINE_RULE =
+  "refine requires at least one entry in clue_updates or reject_candidate_refs. Send clue_updates even when empty.";
+const UPDATE_VALUE = `For locality, landmark or entrance_description use a string. For road_names or mobility_constraints use an array of 1-8 strings. Each string must have ${SHORT.description} For relation use one of ${voiceLocationRelationSchema.options.join(", ")}.`;
+const PHONE_RULE = "After trimming, optional + followed by 8-15 ASCII digits.";
+const CHANGE_RULE = "Supply at least one listed change.";
+const CASE_RULE = "At least one of case_ref or hint is required.";
+const APPEND_RULE = "append requires case_ref. It is optional for create.";
+
 const TIMING_JSON_SCHEMA = {
   type: "object",
   properties: {
-    mode: { type: "string", enum: ["on_demand", "scheduled"] },
-    pickup_at: { type: "string" },
-    time_zone: { type: "string" },
+    mode: timingFields.parameter,
+    pickup_at: OFFSET_TIME,
+    time_zone: SHORT,
   },
   required: ["mode"],
   additionalProperties: false,
 } as const;
+
+const BOOKING_FIELDS = {
+  pickup_location_ref: REF,
+  dropoff_location_ref: REF,
+  pickup_point_ref: REF,
+  timing: TIMING_JSON_SCHEMA,
+  passenger_count: { type: "integer", description: "1-8." },
+  luggage_count: { type: "integer", description: "0-8." },
+  luggage_size: { type: "string", enum: ["standard", "oversized"] },
+  required_capabilities: {
+    type: "array",
+    description: "0-4 items.",
+    items: { type: "string", enum: structuredBookingCapabilitySchema.options },
+  },
+  passenger_instructions: TEXT,
+};
 
 export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   Record<VoiceAgentToolName, VoiceAgentToolSpec>
@@ -531,33 +666,45 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        mode: { type: "string", enum: ["search", "refine", "select"] },
-        field: { type: "string", enum: ["pickup", "dropoff"] },
-        task_ref: { type: "string" },
-        location_task_ref: { type: "string" },
-        expected_resolution_version: { type: "integer" },
-        description: { type: "string" },
+        mode: {
+          ...locationFields.parameter,
+          description: `${locationFields.parameter.description} ${REFINE_RULE}`,
+        },
+        field: { type: "string", enum: voiceLocationFieldSchema.options },
+        task_ref: REF,
+        location_task_ref: REF,
+        expected_resolution_version: POSITIVE_INTEGER,
+        description: TEXT,
         clues: {
           type: "object",
           properties: {
-            locality: { type: "string" },
-            road_names: { type: "array", items: { type: "string" } },
-            landmark: { type: "string" },
+            locality: SHORT,
+            road_names: {
+              type: "array",
+              description: "1-6 items.",
+              items: SHORT,
+            },
+            landmark: SHORT,
             relation: {
               type: "string",
-              enum: ["near", "beside", "opposite", "behind", "at_entrance"],
+              enum: voiceLocationRelationSchema.options,
             },
-            entrance_description: { type: "string" },
-            mobility_constraints: { type: "array", items: { type: "string" } },
+            entrance_description: SHORT,
+            mobility_constraints: {
+              type: "array",
+              description: "1-8 items.",
+              items: SHORT,
+            },
           },
           additionalProperties: false,
         },
         clue_updates: {
           type: "array",
+          description: "0-12 items.",
           items: {
             type: "object",
             properties: {
-              op: { type: "string", enum: ["set", "remove"] },
+              op: updateFields.parameter,
               field: {
                 type: "string",
                 enum: [
@@ -569,16 +716,20 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
                   "mobility_constraints",
                 ],
               },
-              value: {},
-              clue_ref: { type: "string" },
+              value: { description: UPDATE_VALUE },
+              clue_ref: REF,
             },
             required: ["op"],
             additionalProperties: false,
           },
         },
-        reject_candidate_refs: { type: "array", items: { type: "string" } },
-        candidate_ref: { type: "string" },
-        pickup_point_ref: { type: "string" },
+        reject_candidate_refs: {
+          type: "array",
+          description: "1-10 items.",
+          items: REF,
+        },
+        candidate_ref: REF,
+        pickup_point_ref: REF,
       },
       required: ["mode", "field"],
       additionalProperties: false,
@@ -595,7 +746,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
+        query: TEXT,
       },
       required: ["query"],
       additionalProperties: false,
@@ -614,23 +765,18 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
       properties: {
         purpose: {
           type: "string",
-          enum: [
-            "booking_access",
-            "case_access",
-            "refund_access",
-            "callback_contact",
-          ],
+          enum: verificationPurposeSchema.options,
         },
         method: {
           type: "string",
-          enum: ["sms_otp", "voice_otp", "callback_otp", "agent_assisted"],
+          enum: verificationMethodSchema.options,
         },
         target: {
           type: "object",
           properties: {
-            kind: { type: "string", enum: ["contact_ref", "claimed_contact"] },
-            contact_ref: { type: "string" },
-            phone: { type: "string" },
+            kind: targetFields.parameter,
+            contact_ref: REF,
+            phone: { type: "string", description: PHONE_RULE },
           },
           required: ["kind"],
           additionalProperties: false,
@@ -651,8 +797,8 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        challenge_ref: { type: "string" },
-        code: { type: "string" },
+        challenge_ref: REF,
+        code: textParameter(verificationCode),
       },
       required: ["challenge_ref", "code"],
       additionalProperties: false,
@@ -669,10 +815,10 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        from: { type: "string" },
-        to: { type: "string" },
-        status: { type: "string" },
-        hint: { type: "string" },
+        from: OFFSET_TIME,
+        to: OFFSET_TIME,
+        status: SHORT,
+        hint: TEXT,
       },
       additionalProperties: false,
     },
@@ -688,7 +834,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        booking_ref: { type: "string" },
+        booking_ref: REF,
       },
       required: ["booking_ref"],
       additionalProperties: false,
@@ -705,22 +851,11 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: { type: "string" },
-        pickup_location_ref: { type: "string" },
-        dropoff_location_ref: { type: "string" },
-        pickup_point_ref: { type: "string" },
-        timing: TIMING_JSON_SCHEMA,
-        passenger_count: { type: "integer" },
-        luggage_count: { type: "integer" },
-        luggage_size: { type: "string", enum: ["standard", "oversized"] },
-        required_capabilities: {
-          type: "array",
-          items: { type: "string", enum: ["wheelchair", "child_seat"] },
-        },
-        product_preference: { type: "string" },
-        passenger_instructions: { type: "string" },
-        booker_contact_ref: { type: "string" },
-        passenger_contact_ref: { type: "string" },
+        task_ref: REF,
+        ...BOOKING_FIELDS,
+        product_preference: SHORT,
+        booker_contact_ref: REF,
+        passenger_contact_ref: REF,
       },
       required: [
         "pickup_location_ref",
@@ -742,24 +877,12 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: { type: "string" },
-        booking_ref: { type: "string" },
+        task_ref: REF,
+        booking_ref: REF,
         changes: {
           type: "object",
-          properties: {
-            pickup_location_ref: { type: "string" },
-            dropoff_location_ref: { type: "string" },
-            pickup_point_ref: { type: "string" },
-            timing: TIMING_JSON_SCHEMA,
-            passenger_count: { type: "integer" },
-            luggage_count: { type: "integer" },
-            luggage_size: { type: "string", enum: ["standard", "oversized"] },
-            required_capabilities: {
-              type: "array",
-              items: { type: "string", enum: ["wheelchair", "child_seat"] },
-            },
-            passenger_instructions: { type: "string" },
-          },
+          description: CHANGE_RULE,
+          properties: BOOKING_FIELDS,
           additionalProperties: false,
         },
       },
@@ -778,9 +901,9 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: { type: "string" },
-        booking_ref: { type: "string" },
-        reason: { type: "string" },
+        task_ref: REF,
+        booking_ref: REF,
+        reason: TEXT,
       },
       required: ["booking_ref"],
       additionalProperties: false,
@@ -797,7 +920,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        proposal_ref: { type: "string" },
+        proposal_ref: REF,
       },
       required: ["proposal_ref"],
       additionalProperties: false,
@@ -814,10 +937,10 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        proposal_ref: { type: "string" },
+        proposal_ref: REF,
         decision: {
           type: "string",
-          enum: ["confirm", "reject", "correct", "unclear"],
+          enum: confirmationDecisionSchema.options,
         },
       },
       required: ["proposal_ref", "decision"],
@@ -835,7 +958,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        operation_ref: { type: "string" },
+        operation_ref: REF,
       },
       required: ["operation_ref"],
       additionalProperties: false,
@@ -852,16 +975,20 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: { type: "string" },
-        mode: { type: "string", enum: ["create", "append"] },
+        task_ref: REF,
+        mode: {
+          type: "string",
+          enum: ["create", "append"],
+          description: APPEND_RULE,
+        },
         category: {
           type: "string",
           enum: ["complaint", "lost_property", "general_inquiry"],
         },
-        booking_ref: { type: "string" },
-        case_ref: { type: "string" },
-        description: { type: "string" },
-        contact_ref: { type: "string" },
+        booking_ref: REF,
+        case_ref: REF,
+        description: textParameter(nonEmptyLongText),
+        contact_ref: REF,
       },
       required: ["mode", "category", "description"],
       additionalProperties: false,
@@ -878,8 +1005,8 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        case_ref: { type: "string" },
-        hint: { type: "string" },
+        case_ref: { ...REF, description: `${REF.description} ${CASE_RULE}` },
+        hint: TEXT,
       },
       additionalProperties: false,
     },
@@ -895,10 +1022,10 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: { type: "string" },
-        booking_ref: { type: "string" },
-        reason: { type: "string" },
-        requested_amount_minor: { type: "integer" },
+        task_ref: REF,
+        booking_ref: REF,
+        reason: TEXT,
+        requested_amount_minor: POSITIVE_INTEGER,
       },
       required: ["booking_ref", "reason"],
       additionalProperties: false,
@@ -919,8 +1046,8 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
           type: "string",
           enum: ["customer_request", "assistant_judgment"],
         },
-        reason_summary: { type: "string", minLength: 1, maxLength: 600 },
-        customer_goal: { type: "string", minLength: 1, maxLength: 600 },
+        reason_summary: TEXT,
+        customer_goal: TEXT,
       },
       required: ["initiated_by", "reason_summary", "customer_goal"],
       additionalProperties: false,
@@ -937,7 +1064,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        handoff_ref: { type: "string" },
+        handoff_ref: REF,
       },
       required: ["handoff_ref"],
       additionalProperties: false,
@@ -954,7 +1081,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        handoff_ref: { type: "string" },
+        handoff_ref: REF,
       },
       required: ["handoff_ref"],
       additionalProperties: false,
@@ -971,11 +1098,11 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     parametersJsonSchema: {
       type: "object",
       properties: {
-        task_ref: { type: "string" },
-        contact_ref: { type: "string" },
-        callback_window: { type: "string" },
-        pending_goal: { type: "string" },
-        replace_handoff_ref: { type: "string" },
+        task_ref: REF,
+        contact_ref: REF,
+        callback_window: SHORT,
+        pending_goal: TEXT,
+        replace_handoff_ref: REF,
       },
       required: ["contact_ref", "callback_window", "pending_goal"],
       additionalProperties: false,
@@ -1011,6 +1138,80 @@ export function buildProviderToolCatalog(options?: {
       parameters: spec.parametersJsonSchema,
     };
   });
+}
+
+// Guidance uses only registry text and allowlisted discriminators. A Zod issue
+// can contain arbitrary argument keys, values or paths and must stay off wire.
+function argumentGuidance(
+  name: VoiceAgentToolName,
+  args: Record<string, unknown>,
+) {
+  const schema = VOICE_AGENT_TOOL_REGISTRY[name].parametersJsonSchema;
+  const required = schema.required as readonly string[] | undefined;
+  const fields = required?.length ? `Required ${required.join(", ")}.` : "";
+  switch (name) {
+    case "resolve_location":
+      return [
+        locationFields.guidance(args),
+        "field must be pickup or dropoff. Never invent coordinates.",
+        args.mode === "refine"
+          ? `${REFINE_RULE} ${updateFields.parameter.description} ${UPDATE_VALUE}`
+          : "",
+      ]
+        .join(" ")
+        .trim();
+    case "prepare_booking":
+    case "prepare_booking_change": {
+      const change = name === "prepare_booking_change";
+      const source = change ? args.changes : args;
+      const timing = isArgumentObject(source) && source.timing;
+      return [
+        fields,
+        change ? CHANGE_RULE : "",
+        `${change ? "changes.timing (if used)" : "timing"} — ${timingFields.guidance(timing)}`,
+        isArgumentObject(timing) && timing.mode === "on_demand"
+          ? "Omit pickup_at and time_zone."
+          : `pickup_at — ${OFFSET_TIME.description} time_zone — ${SHORT.description}`,
+        "passenger_count 1-8, luggage_count 0-8.",
+      ].join(" ");
+    }
+    case "list_bookings":
+      return `Optional from, to, status, hint. For from and to use ${OFFSET_TIME.description}`;
+    case "begin_identity_verification":
+      return `${fields} target — ${targetFields.guidance(args.target)} phone — ${PHONE_RULE}`;
+    case "complete_identity_verification":
+      return `${fields} code — ${textParameter(verificationCode).description}`;
+    case "prepare_customer_case":
+      return `${fields} ${APPEND_RULE}`;
+    case "get_customer_case":
+      return CASE_RULE;
+    case "prepare_refund":
+      return `${fields} requested_amount_minor must be a positive safe integer if provided.`;
+    case "respond_to_confirmation":
+      return `${fields} Use one decision from ${confirmationDecisionSchema.options.join(", ")}.`;
+    default:
+      return fields;
+  }
+}
+
+/** Both native transports use the same strict execution contract. Invalid
+ * envelopes and undeclared names cannot be correlated to a declared tool. */
+export function parseVoiceProviderToolCall(name: unknown, args: unknown) {
+  const parsed = voiceAgentToolCallSchema.safeParse({ name, args });
+  if (parsed.success) return parsed;
+  const tool = VOICE_AGENT_TOOL_NAMES.find((candidate) => candidate === name);
+  const feedback =
+    tool && isArgumentObject(args)
+      ? {
+          tool,
+          outcome: "invalid_input",
+          error_code: "INVALID_TOOL_ARGUMENTS",
+          error_message: `Use only declared fields. Omit unused fields. ${argumentGuidance(tool, args)}`,
+          retryable: true,
+          data: {},
+        }
+      : undefined;
+  return { success: false, feedback } as const;
 }
 
 /** Authenticated media-worker metadata; never populated from model tool args.

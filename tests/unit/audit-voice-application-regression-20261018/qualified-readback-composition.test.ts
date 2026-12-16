@@ -160,22 +160,37 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
           },
         ];
       } else if (sql.includes("INSERT INTO voice.intent")) {
-        const existing = intents.find((item) => item.operation_ref === args[2]);
+        const [
+          voiceSessionId,
+          action,
+          taskRef,
+          operationRef,
+          effect,
+          targetResourceType,
+          targetResourceRef,
+          status,
+        ] = args;
+        const existing = intents.find(
+          (item) =>
+            operationRef != null &&
+            item.voice_session_id === voiceSessionId &&
+            item.operation_ref === operationRef,
+        );
         if (existing) {
           rows = [existing];
         } else {
           const row = {
             intent_id: `intent-${intents.length + 1}`,
-            voice_session_id: args[0],
-            task_ref: args[1] ?? `task-${intents.length + 1}`,
-            operation_ref: args[2] ?? `op-${intents.length + 1}`,
-            action: args[3] ?? "create_owned_order",
-            effect: args[4] ?? "create_booking",
-            target_resource_type: args[5] ?? null,
-            target_resource_ref: args[6] ?? null,
+            voice_session_id: voiceSessionId,
+            action,
+            task_ref: taskRef,
+            operation_ref: operationRef,
+            effect,
+            target_resource_type: targetResourceType,
+            target_resource_ref: targetResourceRef,
             current_draft_version: 0,
             bound_order_id: null,
-            status: "collecting",
+            status,
             created_at: NOW,
             updated_at: NOW,
           };
@@ -205,6 +220,10 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
         } else if (sql.includes("location_ref = $2")) {
           rows = locationTasks.filter(
             (t) => t.voice_session_id === args[0] && t.location_ref === args[1],
+          );
+        } else if (sql.includes("task_ref = $2")) {
+          rows = locationTasks.filter(
+            (t) => t.voice_session_id === args[0] && t.task_ref === args[1],
           );
         } else {
           rows = locationTasks;
@@ -534,7 +553,12 @@ async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
   const searchDropoff = await h.ports.executeToolCall(
     {
       name: "resolve_location",
-      args: { mode: "search", field: "dropoff", description: "Taipei" },
+      args: {
+        mode: "search",
+        field: "dropoff",
+        description: "Taipei",
+        task_ref: String(searchPickup.data.task_ref),
+      },
     },
     h.context,
   );
@@ -558,6 +582,7 @@ async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
     h.context,
   );
   return {
+    taskRef: String(searchPickup.data.task_ref),
     pickupLocationRef: String(selectPickup.data.location_ref),
     dropoffLocationRef: String(selectDropoff.data.location_ref),
   };
@@ -566,13 +591,14 @@ async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
 describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composition (19-tool architecture)", () => {
   it("F1: resolved provider locations feed prepare_booking and present_confirmation, preserving durable contacts and proposals", async () => {
     const h = await harness();
-    const { pickupLocationRef, dropoffLocationRef } =
+    const { taskRef, pickupLocationRef, dropoffLocationRef } =
       await resolveBothLocations(h);
 
     const prepared = await h.ports.executeToolCall(
       {
         name: "prepare_booking",
         args: {
+          task_ref: taskRef,
           pickup_location_ref: pickupLocationRef,
           dropoff_location_ref: dropoffLocationRef,
           timing: { mode: "on_demand" },
@@ -674,13 +700,14 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composi
 
   it("A2 durable luggage and special capability requirements are preserved on the prepared booking proposal", async () => {
     const h = await harness();
-    const { pickupLocationRef, dropoffLocationRef } =
+    const { taskRef, pickupLocationRef, dropoffLocationRef } =
       await resolveBothLocations(h);
 
     const prepared = await h.ports.executeToolCall(
       {
         name: "prepare_booking",
         args: {
+          task_ref: taskRef,
           pickup_location_ref: pickupLocationRef,
           dropoff_location_ref: dropoffLocationRef,
           timing: { mode: "on_demand" },
@@ -808,7 +835,12 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composi
     const searchDropoff = await exec({
       toolCall: {
         name: "resolve_location",
-        args: { mode: "search", field: "dropoff", description: "Taipei" },
+        args: {
+          mode: "search",
+          field: "dropoff",
+          description: "Taipei",
+          task_ref: String(searchPickup.data.task_ref),
+        },
       },
       trustedContext: makeTrustedContext(),
     });
@@ -836,6 +868,7 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composi
       toolCall: {
         name: "prepare_booking",
         args: {
+          task_ref: String(searchPickup.data.task_ref),
           pickup_location_ref: String(selectPickup.data.location_ref),
           dropoff_location_ref: String(selectDropoff.data.location_ref),
           timing: { mode: "on_demand" },

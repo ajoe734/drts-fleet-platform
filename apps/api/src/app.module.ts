@@ -52,6 +52,7 @@ import { PlatformAdminAssistantModule } from "./modules/platform-admin-assistant
 import { PlatformPresenceModule } from "./modules/platform-presence/platform-presence.module";
 import { PlatformEarningsModule } from "./modules/platform-earnings/platform-earnings.module";
 import { ProductRuleModule } from "./modules/product-rule/product-rule.module";
+import { SubsidyRuleModule } from "./modules/subsidy-rule/subsidy-rule.module";
 import { RegulatoryRegistryModule } from "./modules/regulatory-registry/regulatory-registry.module";
 import { ReportingModule } from "./modules/reporting/reporting.module";
 import { ReportingFilingModule } from "./modules/reporting-filing/reporting-filing.module";
@@ -98,6 +99,7 @@ import { PassengerAppModule } from "./modules/passenger-app/passenger-app.module
     TenantPartnerModule,
     RegulatoryRegistryModule,
     ProductRuleModule,
+    SubsidyRuleModule,
     AuditNotificationModule,
     CallcenterModule,
     CertificateSupportModule,

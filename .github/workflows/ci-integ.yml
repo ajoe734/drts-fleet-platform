@@ -1923,9 +1923,18 @@ jobs:
 
   # This suite is independent from the API lifecycle exercised above. Running
   # it in a second runner removes a serialized 39-route tail from every CI run.
+  #
+  # The four ui-*-e2e jobs use over half of a full run's runner minutes. On a
+  # PR they wait, without holding a runner, until the environment
+  # `ui-e2e-after-approval` is approved; the GitHub bus does that once the
+  # reviewer has approved this exact SHA. `ci-integ` needs `e2e`, so the
+  # required check stays pending until they pass. The name is empty for pushes
+  # to dev and dispatches, which means no environment and no wait.
+  # See docs/ops/branch-strategy.md section 11.6.
   ui-route-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     services:
@@ -2224,6 +2233,7 @@ jobs:
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -2400,6 +2410,7 @@ jobs:
   ui-bureau-acceptance-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -2515,6 +2526,7 @@ jobs:
   ui-airport-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

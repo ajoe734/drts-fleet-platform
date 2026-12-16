@@ -32,33 +32,34 @@ async function flush() {
 }
 
 function createFakeSdk() {
+  const messaging = {} as ReturnType<DriverPushRegistrationSDK["getMessaging"]>;
   return {
     AuthorizationStatus,
-    getMessaging: vi.fn<DriverPushRegistrationSDK["getMessaging"]>(
-      () => ({ fake: "messaging" }) as never,
-    ),
-    getToken: vi.fn<DriverPushRegistrationSDK["getToken"]>(
-      async () => "fake-fcm-token",
-    ),
-    deleteToken: vi.fn<DriverPushRegistrationSDK["deleteToken"]>(
-      async () => undefined,
-    ),
-    onTokenRefresh: vi.fn<DriverPushRegistrationSDK["onTokenRefresh"]>(
-      () => vi.fn(),
-    ),
-    hasPermission: vi.fn<DriverPushRegistrationSDK["hasPermission"]>(
-      async () => AuthorizationStatus.AUTHORIZED,
-    ),
-    requestPermission: vi.fn<DriverPushRegistrationSDK["requestPermission"]>(
-      async () => AuthorizationStatus.AUTHORIZED,
-    ),
-    isDeviceRegisteredForRemoteMessages: vi.fn<
-      DriverPushRegistrationSDK["isDeviceRegisteredForRemoteMessages"]
-    >(() => true),
-    registerDeviceForRemoteMessages: vi.fn<
-      DriverPushRegistrationSDK["registerDeviceForRemoteMessages"]
-    >(async () => undefined),
-  };
+    getMessaging: vi
+      .fn<DriverPushRegistrationSDK["getMessaging"]>()
+      .mockReturnValue(messaging),
+    getToken: vi
+      .fn<DriverPushRegistrationSDK["getToken"]>()
+      .mockResolvedValue("fake-fcm-token"),
+    deleteToken: vi
+      .fn<DriverPushRegistrationSDK["deleteToken"]>()
+      .mockResolvedValue(undefined),
+    onTokenRefresh: vi
+      .fn<DriverPushRegistrationSDK["onTokenRefresh"]>()
+      .mockReturnValue(vi.fn()),
+    hasPermission: vi
+      .fn<DriverPushRegistrationSDK["hasPermission"]>()
+      .mockResolvedValue(AuthorizationStatus.AUTHORIZED),
+    requestPermission: vi
+      .fn<DriverPushRegistrationSDK["requestPermission"]>()
+      .mockResolvedValue(AuthorizationStatus.AUTHORIZED),
+    isDeviceRegisteredForRemoteMessages: vi
+      .fn<DriverPushRegistrationSDK["isDeviceRegisteredForRemoteMessages"]>()
+      .mockReturnValue(true),
+    registerDeviceForRemoteMessages: vi
+      .fn<DriverPushRegistrationSDK["registerDeviceForRemoteMessages"]>()
+      .mockResolvedValue(undefined),
+  } satisfies DriverPushRegistrationSDK;
 }
 
 async function loadDriverPush() {
@@ -116,7 +117,7 @@ describe("createDriverPushRegistration: disabled by default", () => {
 describe("createDriverPushRegistration: production registration", () => {
   it("registers and returns an FCM token once permission is granted on iOS", async () => {
     const sdk = createFakeSdk();
-    sdk.isDeviceRegisteredForRemoteMessages = vi.fn(() => false);
+    sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(false);
     const registration = createDriverPushRegistration({
       platform: "ios",
       nativeConfigured: true,
@@ -133,7 +134,7 @@ describe("createDriverPushRegistration: production registration", () => {
 
   it("does not re-register for remote messages on iOS when already registered", async () => {
     const sdk = createFakeSdk();
-    sdk.isDeviceRegisteredForRemoteMessages = vi.fn(() => true);
+    sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(true);
     const registration = createDriverPushRegistration({
       platform: "ios",
       nativeConfigured: true,
@@ -146,7 +147,7 @@ describe("createDriverPushRegistration: production registration", () => {
 
   it("returns permission_denied and never fetches a token when permission is refused", async () => {
     const sdk = createFakeSdk();
-    sdk.requestPermission = vi.fn(async () => AuthorizationStatus.DENIED);
+    sdk.requestPermission.mockResolvedValue(AuthorizationStatus.DENIED);
     const registration = createDriverPushRegistration({
       platform: "ios",
       nativeConfigured: true,
@@ -226,9 +227,7 @@ describe("createDriverPushRegistration: production registration", () => {
 
   it("resolves registration_failed instead of throwing when getToken rejects", async () => {
     const sdk = createFakeSdk();
-    sdk.getToken = vi.fn(async () => {
-      throw new Error("provider unavailable");
-    });
+    sdk.getToken.mockRejectedValueOnce(new Error("provider unavailable"));
     const registration = createDriverPushRegistration({
       platform: "ios",
       nativeConfigured: true,
@@ -254,9 +253,9 @@ describe("createDriverPushRegistration: token updates and cleanup", () => {
     await flush();
 
     expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(1);
-    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1] as () => void;
+    const refreshCallback = sdk.onTokenRefresh.mock.calls[0][1];
     sdk.getToken.mockResolvedValueOnce("refreshed-fcm-token");
-    refreshCallback();
+    refreshCallback("refreshed-fcm-token");
     await flush();
 
     expect(listener).toHaveBeenCalledWith("refreshed-fcm-token");
@@ -265,7 +264,7 @@ describe("createDriverPushRegistration: token updates and cleanup", () => {
   it("removes the native listener once the last subscriber unsubscribes", async () => {
     const sdk = createFakeSdk();
     const removeNativeListener = vi.fn();
-    sdk.onTokenRefresh = vi.fn(() => removeNativeListener);
+    sdk.onTokenRefresh.mockReturnValue(removeNativeListener);
     const registration = createDriverPushRegistration({
       platform: "android",
       nativeConfigured: true,
@@ -282,7 +281,7 @@ describe("createDriverPushRegistration: token updates and cleanup", () => {
   it("deletes the provider token and clears native listeners on unregister", async () => {
     const sdk = createFakeSdk();
     const removeNativeListener = vi.fn();
-    sdk.onTokenRefresh = vi.fn(() => removeNativeListener);
+    sdk.onTokenRefresh.mockReturnValue(removeNativeListener);
     const registration = createDriverPushRegistration({
       platform: "ios",
       nativeConfigured: true,
@@ -294,6 +293,34 @@ describe("createDriverPushRegistration: token updates and cleanup", () => {
     await registration.unregister();
 
     expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+    expect(removeNativeListener).toHaveBeenCalledTimes(1);
+  });
+
+  it("still deletes the provider token on a second registration's unregister even though an earlier generation's established-token marker is stale", async () => {
+    const sdk = createFakeSdk();
+    const registration = createDriverPushRegistration({
+      platform: "ios",
+      nativeConfigured: true,
+      loadSDK: async () => sdk,
+    });
+
+    registration.onTokenChanged(vi.fn());
+    await flush();
+    await expect(registration.register()).resolves.toEqual({
+      status: "registered",
+      token: "fake-fcm-token",
+    });
+    await registration.unregister();
+    expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+
+    const removeNativeListener = vi.fn();
+    sdk.onTokenRefresh.mockReturnValue(removeNativeListener);
+    registration.onTokenChanged(vi.fn());
+    await flush();
+
+    await registration.unregister();
+
+    expect(sdk.deleteToken).toHaveBeenCalledTimes(2);
     expect(removeNativeListener).toHaveBeenCalledTimes(1);
   });
 

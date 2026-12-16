@@ -690,6 +690,144 @@ export function buildRouteStateReceipt({
   };
 }
 
+export const ROUTE_STATE_ROLES = ["viewer", "exporter"];
+export const ROUTE_STATE_LOCALES = ["zh", "en"];
+
+// §3.2 full denominator: 2 public paths × 2 locales (anonymous) + 9
+// authenticated paths × 2 roles × 2 locales = 40 expected route-state
+// receipts, derived from ALL_MATRIX_PATHS itself so a future change to the
+// manual's path catalog changes this denominator too instead of drifting.
+export const EXPECTED_ROUTE_STATE_RECEIPTS = ALL_MATRIX_PATHS.flatMap(
+  (entry) =>
+    entry.auth === "public"
+      ? ROUTE_STATE_LOCALES.map((locale) => ({
+          label: `anonymous:matrix:route-state:${entry.key}:${locale}`,
+          routeKey: entry.key,
+          path: entry.path,
+          role: "anonymous",
+          locale,
+        }))
+      : ROUTE_STATE_ROLES.flatMap((role) =>
+          ROUTE_STATE_LOCALES.map((locale) => ({
+            label: `${role}:matrix:route-state:${entry.key}:${locale}`,
+            routeKey: entry.key,
+            path: entry.path,
+            role,
+            locale,
+          })),
+        ),
+);
+
+function extractAllChecks(sourceResults) {
+  if (sourceResults == null) return [];
+  if (typeof sourceResults.getChecks === "function")
+    return sourceResults.getChecks();
+  if (Array.isArray(sourceResults)) return sourceResults;
+  return [];
+}
+
+// §3.2 full-set completeness gate. Every other route-state helper above only
+// shapes and binds ONE receipt; nothing previously checked that the same run
+// actually produced every expected route × role × locale receipt exactly
+// once, correctly tagged. A dropped receipt masked by an unrelated duplicate
+// keeps the raw total at 40, so this checks each expected label's count and
+// tagged fields individually instead of trusting the aggregate total alone.
+// This is a denominator check only: it never changes an individual receipt's
+// own fail/pending/not-applicable status, so legitimate pending/fail/
+// not-applicable receipts still count as present once correctly tagged.
+export function verifyRouteStateReceiptSet(sourceResults) {
+  const allChecks = extractAllChecks(sourceResults);
+  const routeStateChecks = allChecks.filter(
+    (entry) =>
+      entry &&
+      typeof entry.check === "string" &&
+      ROUTE_STATE_RECEIPT_LABEL_PATTERN.test(entry.check),
+  );
+  const byLabel = new Map();
+  for (const entry of routeStateChecks) {
+    const bucket = byLabel.get(entry.check) ?? [];
+    bucket.push(entry);
+    byLabel.set(entry.check, bucket);
+  }
+  const missingLabels = [];
+  const duplicateLabels = [];
+  const malformedReceipts = [];
+  const mismatchedFields = [];
+  for (const expected of EXPECTED_ROUTE_STATE_RECEIPTS) {
+    const matches = byLabel.get(expected.label) ?? [];
+    if (matches.length === 0) {
+      missingLabels.push(expected.label);
+      continue;
+    }
+    if (matches.length > 1) {
+      duplicateLabels.push({ label: expected.label, count: matches.length });
+    }
+    for (const entry of matches) {
+      const hasReceiptShape =
+        entry.path !== undefined &&
+        entry.role !== undefined &&
+        entry.locale !== undefined &&
+        entry.routeKey !== undefined;
+      if (!hasReceiptShape) {
+        malformedReceipts.push({
+          label: expected.label,
+          reason: sanitizeSafeReason(
+            entry.reason,
+            "receipt-missing-required-fields",
+          ),
+        });
+        continue;
+      }
+      if (
+        entry.path !== expected.path ||
+        entry.role !== expected.role ||
+        entry.locale !== expected.locale ||
+        entry.routeKey !== expected.routeKey
+      ) {
+        mismatchedFields.push({
+          label: expected.label,
+          expected: {
+            path: expected.path,
+            role: expected.role,
+            locale: expected.locale,
+            routeKey: expected.routeKey,
+          },
+          actual: {
+            path: entry.path,
+            role: entry.role,
+            locale: entry.locale,
+            routeKey: entry.routeKey,
+          },
+        });
+      }
+    }
+  }
+  const expectedLabelSet = new Set(
+    EXPECTED_ROUTE_STATE_RECEIPTS.map((entry) => entry.label),
+  );
+  const unexpectedLabels = [...byLabel.keys()].filter(
+    (label) => !expectedLabelSet.has(label),
+  );
+  const ok =
+    missingLabels.length === 0 &&
+    duplicateLabels.length === 0 &&
+    malformedReceipts.length === 0 &&
+    mismatchedFields.length === 0 &&
+    unexpectedLabels.length === 0;
+  return {
+    status: ok ? "verified" : "fail",
+    ...(ok ? {} : { reason: "route-state-receipt-set-incomplete" }),
+    expectedCount: EXPECTED_ROUTE_STATE_RECEIPTS.length,
+    actualDistinctLabelCount: byLabel.size,
+    actualReceiptCount: routeStateChecks.length,
+    missingLabels,
+    duplicateLabels,
+    malformedReceipts,
+    mismatchedFields,
+    unexpectedLabels,
+  };
+}
+
 // #3-#11 "normal" applicable state: the page loads under the bound session and
 // the bilingual heading renders for the given locale (reuses shared-dev-locale.mjs
 // language(), which already asserts <html lang> and route/query preservation).
@@ -1653,7 +1791,10 @@ export async function redirectUriBounce(page, cfg, path) {
   );
   const expected = `/login?redirect_uri=${encodeURIComponent(path)}`;
   const location = new URL(probe.headers()["location"] ?? "", cfg.origin);
-  check(location.origin === cfg.origin, "redirect-bounce-cross-origin-location");
+  check(
+    location.origin === cfg.origin,
+    "redirect-bounce-cross-origin-location",
+  );
   check(
     `${location.pathname}${location.search}` === expected,
     "redirect-bounce-uri-mismatch",

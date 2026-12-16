@@ -253,6 +253,12 @@
       "amended_at": "2026-12-14",
       "scope": "Append V0148__voice_geo_call_budget.sql to voice_callback_allocations and this amendment. Preserve all prior allocations and amendments.",
       "reason": "PR #3931 adds a shared Google Destinations budget per CRM call. Register V0148 after V0147 so the migration allocation checks cover the new schema change."
+    },
+    {
+      "amended_by_task_id": "ADMIN-SUBSIDY-RULES-20261211",
+      "amended_at": "2026-12-15",
+      "scope": "Reserve V0150__subsidy_rules.sql under public_fare_management_allocations for platform pricing administration.",
+      "reason": "V0148 was the highest migration on dev at 421322ca8. PR #4034 uses V0149 for voice handoff. V0150 was the next free version across dev and open PRs."
     }
   ],
   "voice_application_allocations": [
@@ -933,6 +939,20 @@
         "Filing metadata records actual operator evidence; simulations never write official authority.",
         "Schedule splits one covered published interval; historical published rows and immutable quote snapshots remain available.",
         "Tariff mutation, audit and command receipt commit or roll back together; receipt retry returns current row without replaying interval changes."
+      ]
+    },
+    {
+      "task_id": "ADMIN-SUBSIDY-RULES-20261211",
+      "version": "V0150",
+      "migration_filename": "V0150__subsidy_rules.sql",
+      "domain": "platform_discount_reimbursement",
+      "target_schema": "billing",
+      "primary_tables": ["billing.subsidy_rules"],
+      "referenced_tables": ["admin.audit_logs"],
+      "table_invariants": [
+        "Only platform-funded passenger discount reimbursement to drivers is supported. No seed rows.",
+        "Drafts are editable and deletable. Published versions are immutable and have disjoint half-open effective periods.",
+        "Publication requires the authenticated actor and a nonblank reason. Version and audit commit atomically."
       ]
     }
   ],

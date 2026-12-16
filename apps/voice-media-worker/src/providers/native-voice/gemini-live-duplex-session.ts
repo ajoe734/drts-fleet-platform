@@ -1,7 +1,6 @@
 import {
   buildProviderToolCatalog,
-  VOICE_AGENT_TOOL_NAMES,
-  voiceAgentToolCallSchema,
+  parseVoiceProviderToolCall,
   VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
@@ -129,8 +128,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     } finally {
       if (this.connectAbort === abortController) {
         this.connectAbort = null;
-      }
-      if (this.pendingConnect) {
         this.pendingConnect = null;
       }
     }
@@ -571,11 +568,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       // Validate before adding the generation prefix, which would hide
       // leading whitespace from the route's opaque ID check.
       const validId =
-        typeof id === "string" && id.length > 0 && id.trim() === id;
-      const result = voiceAgentToolCallSchema.safeParse({
-        name: call?.name,
-        args: call?.args ?? {},
-      });
+        typeof id === "string" &&
+        id.length > 0 &&
+        id.trim() === id &&
+        `${connection.generation}:${id}`.length <= 155;
+      const result = parseVoiceProviderToolCall(call?.name, call?.args ?? {});
       if (!validId || !result.success) {
         this.emit({
           kind: "error",
@@ -584,45 +581,21 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         });
         if (
           !result.success &&
+          result.feedback &&
           validId &&
-          typeof call?.name === "string" &&
-          (VOICE_AGENT_TOOL_NAMES as readonly string[]).includes(call.name) &&
-          asObject(call.args ?? {}) !== null &&
+          this.connection === connection &&
+          !this.isolatedInstructions &&
           !this.toolCalls.has(id) &&
           this.toolCalls.size < MAX_TOOL_CALLS
         ) {
           this.toolCalls.set(id, null);
-          const detail =
-            result.error.issues
-              .map((issue) =>
-                issue.path.length
-                  ? `${issue.path.map(String).join(".")}: ${issue.message}`
-                  : issue.message,
-              )
-              .join("; ")
-              .slice(0, 400) || "Invalid tool arguments.";
-          try {
-            this.send({
-              toolResponse: {
-                functionResponses: [
-                  {
-                    id,
-                    name: call.name,
-                    response: {
-                      tool: call.name,
-                      outcome: "invalid_input",
-                      error_code: "INVALID_TOOL_ARGUMENTS",
-                      error_message: detail,
-                      retryable: true,
-                      data: {},
-                    },
-                  },
-                ],
-              },
-            });
-          } catch {
-            // Best-effort recovery feedback when connection drops mid-turn.
-          }
+          this.send({
+            toolResponse: {
+              functionResponses: [
+                { id, name: result.feedback.tool, response: result.feedback },
+              ],
+            },
+          });
         }
         continue;
       }
