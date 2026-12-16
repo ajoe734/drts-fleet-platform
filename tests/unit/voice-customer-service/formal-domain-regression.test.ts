@@ -404,6 +404,7 @@ describe("formal preparation keeps changes behind confirmation", () => {
         }),
         locationEvidenceRefs: ["loc-pickup", "loc-dropoff"],
       }),
+      undefined,
     );
     expect(h.ownedMobility.createVoiceOrder).not.toHaveBeenCalled();
   });
@@ -468,6 +469,7 @@ describe("formal preparation keeps changes behind confirmation", () => {
           expectedAggregateVersion: 3,
         }),
       }),
+      undefined,
     );
     expect(h.orders.get(ORDER)).toEqual(before);
     expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
@@ -605,6 +607,7 @@ describe("formal refund preparation", () => {
             policyAutoMaxMinor: 500,
           }),
         }),
+        undefined,
       );
       if (effect === "submit_refund_review")
         expect(result.data.authoritative_readback).toContain("送出審核申請");
@@ -650,6 +653,7 @@ describe("formal refund preparation", () => {
           policyAutoMaxMinor: 500,
         }),
       }),
+      undefined,
     );
   });
 });

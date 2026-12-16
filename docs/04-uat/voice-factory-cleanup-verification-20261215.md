@@ -33,6 +33,8 @@
 下表「既有正式測試」指已追讀原始碼確認覆蓋的位置；只有本輪實際跑過的命令才計入本輪 pass，不能把 PG 檔案存在當成已重新驗收。
 
 > **2026-12-15 對照表更正（Claude 複核）：** 逐案核對 78 個舊案例後，更正 5 組、共 9 個案例的說法：book 533、843；change 279／309／484、407／564、689；refund 843（與 change 407／564 同組）。另補列漏掉的 refund 605。更正後仍待處理的有兩類：沒有承接的缺口（book 533 的轉人工建議；改單、取消、退款的 payload 雜湊重驗），以及正式程式有檢查但缺測試（缺少需求基線的改單；取消已完成的訂單）。這四項已列為[工作規格](../03-runbooks/project-remediation-work-items-20261215.md) V15–V18。撰寫規格時另外重現一個缺陷：改單在確認時不檢查訂單狀態，會改到已完成的訂單，一併列入 V18。其餘列內容未變更。
+>
+> **2026-12-16 合併 dev 後補充（Claude 複核）：** #4043 在 `tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts` 新增的來電號碼案例也使用已刪除的建單 factory，已改走正式 `VoiceDomainToolPorts` 的準備與確認。舊 factory 在準備時就拒絕沒有號碼的來電者，正式程式在確認時才回 `IDENTITY_REQUIRED`，與下表 565 的說明一致；真 PG 由 `r03-caller-number-admission.integration.test.ts` 驗證。
 
 ### A. 原 book.test.ts
 
