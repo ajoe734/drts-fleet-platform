@@ -4,14 +4,50 @@ import { join } from "node:path";
 import { authorizeBudget, callCost, cases, profile } from "./policy.mjs";
 
 // The initial Bookworm repair followed a build failure before job creation.
-// Every subsequent run must have a verifiable receipt, including failed calls.
+// Every subsequent run must have a verifiable receipt, including failed calls,
+// unless GitHub's own job/step conclusions prove gcloud never ran for it.
 const buildFailure = {
   id: 49442290474,
   sha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
 };
 
-export function priorSpend(env, runs, receiptFor) {
+const JOB_NAME = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+const CREATE_STEP_NAME = "Create a private one-task job from the image digest";
+const EXECUTE_STEP_NAME = "Run both calls without retry";
+
+// A run without a receipt artifact is zero-cost only when GitHub's own job
+// data proves the job never reached job creation/execution: the whole job
+// was skipped (branch guard or fork PR did not match), or an earlier step
+// (such as the budget gate) failed and both the create and execute steps
+// were consequently skipped. Missing job data, missing steps, or any other
+// conclusion on either step stays fail closed.
+function hasNoSpendEvidence(jobs) {
+  if (!Array.isArray(jobs)) return false;
+  const job = jobs.find((j) => j?.name === JOB_NAME);
+  if (!job) return false;
+  if (job.conclusion === "skipped") return true;
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  const create = steps.find((s) => s?.name === CREATE_STEP_NAME);
+  const execute = steps.find((s) => s?.name === EXECUTE_STEP_NAME);
+  return (
+    !!create &&
+    !!execute &&
+    create.conclusion === "skipped" &&
+    execute.conclusion === "skipped"
+  );
+}
+
+export function priorSpend(env, runs, receiptFor, jobsFor) {
   const number = Number(env.GITHUB_RUN_NUMBER);
+  // Accept any owner prefix for this task's branch suffix instead of a
+  // literal match against the current branch, so a handoff to a new owner
+  // does not invalidate the history of runs filed from the prior owner's
+  // branch of the same task.
+  const headRef = /^([a-z0-9]+)\/([a-z0-9-]+)$/.exec(
+    String(env.GITHUB_HEAD_REF),
+  );
+  if (!headRef) throw Error("budget_history_invalid");
+  const branchPattern = new RegExp(`^[a-z0-9]+/${headRef[2]}$`);
   const history = runs
     .filter((r) => r.number < number)
     .sort((a, b) => a.number - b.number);
@@ -23,7 +59,7 @@ export function priorSpend(env, runs, receiptFor) {
       run.attempt !== 1 ||
       run.status !== "completed" ||
       run.event !== "pull_request" ||
-      run.headBranch !== env.GITHUB_HEAD_REF ||
+      !branchPattern.test(run.headBranch) ||
       !Number.isSafeInteger(run.databaseId) ||
       !/^[a-f0-9]{40}$/.test(run.headSha)
     )
@@ -36,6 +72,11 @@ export function priorSpend(env, runs, receiptFor) {
     )
       continue;
     const receipt = receiptFor(run);
+    if (receipt == null) {
+      if (!hasNoSpendEvidence(jobsFor(run)))
+        throw Error("budget_receipt_invalid");
+      continue;
+    }
     if (
       receipt.sim_channel !== "full_booking" ||
       receipt.run_id !== String(run.databaseId) ||
@@ -80,7 +121,7 @@ export function checkHistory(env) {
       "number,databaseId,attempt,status,event,headBranch,headSha,conclusion",
     ),
   );
-  return priorSpend(env, runs, (run) => {
+  const receiptFor = (run) => {
     const dir = mkdtempSync(join(env.RUNNER_TEMP, "voice-cost-"));
     try {
       gh(
@@ -93,8 +134,23 @@ export function checkHistory(env) {
         dir,
       );
       return JSON.parse(readFileSync(join(dir, "receipt.json"), "utf8"));
+    } catch {
+      return null;
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  };
+  const jobsFor = (run) => {
+    try {
+      return JSON.parse(
+        gh(
+          "api",
+          `repos/${env.GITHUB_REPOSITORY}/actions/runs/${run.databaseId}/jobs`,
+        ),
+      ).jobs;
+    } catch {
+      return null;
+    }
+  };
+  return priorSpend(env, runs, receiptFor, jobsFor);
 }

@@ -18,6 +18,7 @@ import {
   phrases,
   authorizeBudget,
   callCost,
+  cases,
   nextTurn,
   answerQuestion,
   usageSample,
@@ -382,11 +383,11 @@ test("measured usage covers every socket and Geo, including calls that fail", ()
     assert.throws(() => callCost({ ...paid, ...change }));
 });
 
-test("history charges failed calls by measured usage and refuses gaps or unverified receipts", () => {
+test("history charges failed calls by measured usage, accepts any owner prefix for the task branch, and refuses gaps or unverified receipts", () => {
   const env = {
     GITHUB_RUN_NUMBER: "4",
     GITHUB_RUN_ATTEMPT: "1",
-    GITHUB_HEAD_REF: "task",
+    GITHUB_HEAD_REF: "claude2/task",
   };
   const run = {
     number: 1,
@@ -395,11 +396,23 @@ test("history charges failed calls by measured usage and refuses gaps or unverif
     attempt: 1,
     status: "completed",
     event: "pull_request",
-    headBranch: "task",
+    headBranch: "codex/task",
     conclusion: "failure",
   };
-  const boot = { ...run, number: 2, databaseId: 2, headSha: "a".repeat(40) };
-  const paid = { ...run, number: 3, databaseId: 3, headSha: "b".repeat(40) };
+  const boot = {
+    ...run,
+    number: 2,
+    databaseId: 2,
+    headSha: "a".repeat(40),
+    headBranch: "gemini/task",
+  };
+  const paid = {
+    ...run,
+    number: 3,
+    databaseId: 3,
+    headSha: "b".repeat(40),
+    headBranch: "claude2/task",
+  };
   const history = [paid, boot, run];
   const receipt = (r) => ({
     sim_channel: "full_booking",
@@ -451,8 +464,244 @@ test("history charges failed calls by measured usage and refuses gaps or unverif
     [run, boot, { ...paid, attempt: 2 }],
     [run, boot, { ...paid, status: "queued" }],
     [run, boot, { ...paid, headBranch: "other" }],
+    [run, boot, { ...paid, headBranch: "claude2/other-task" }],
   ])
     assert.throws(() => priorSpend(env, bad, receipt));
+});
+
+test("a run with no receipt counts as zero spend only when GitHub job data proves gcloud never ran, otherwise it fails closed", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "2",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const run = {
+    number: 1,
+    databaseId: 999,
+    headSha: "c".repeat(40),
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "codex/task",
+    conclusion: "skipped",
+  };
+  const history = [run];
+  const receiptFor = () => null;
+  const jobName = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+  const createStep = "Create a private one-task job from the image digest";
+  const executeStep = "Run both calls without retry";
+  // Whole job skipped (branch guard or fork PR mismatch) -> zero cost.
+  assert.equal(
+    priorSpend(env, history, receiptFor, () => [
+      { name: jobName, conclusion: "skipped", steps: [] },
+    ]),
+    0,
+  );
+  // An earlier step (the budget gate) failed first, so both the job-create
+  // and job-execute steps were skipped before any gcloud call -> zero cost.
+  assert.equal(
+    priorSpend(env, history, receiptFor, () => [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [
+          { name: createStep, conclusion: "skipped" },
+          { name: executeStep, conclusion: "skipped" },
+        ],
+      },
+    ]),
+    0,
+  );
+  for (const jobs of [
+    null,
+    [],
+    [{ name: "some other job", conclusion: "skipped", steps: [] }],
+    [{ name: jobName, conclusion: "failure", steps: [] }],
+    [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [{ name: createStep, conclusion: "skipped" }],
+      },
+    ],
+    [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [
+          { name: createStep, conclusion: "success" },
+          { name: executeStep, conclusion: "failure" },
+        ],
+      },
+    ],
+  ])
+    assert.throws(() => priorSpend(env, history, receiptFor, () => jobs));
+});
+
+test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-skipped and a step-skipped run) prices only the runs that actually called gcloud", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "9",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
+  };
+  const codexBranch = "codex/voice-e2e-live-provider-001-dev-4";
+  const claude2Branch = "claude2/voice-e2e-live-provider-001-dev-4";
+  const base = { attempt: 1, status: "completed", event: "pull_request" };
+  const history = [
+    {
+      ...base,
+      number: 1,
+      databaseId: 49442290474,
+      headSha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 2,
+      databaseId: 49445262508,
+      headSha: "02efbbe6df537bee06421b4052ecfeb580c511e8",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 3,
+      databaseId: 49450363819,
+      headSha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 4,
+      databaseId: 49520633316,
+      headSha: "5c47e8f1820e49e7547274d8a216127bde0d5339",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 5,
+      databaseId: 49530499165,
+      headSha: "cd53fc9c2362e7fab07ba340b0c69034ad4d7107",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 6,
+      databaseId: 49551311968,
+      headSha: "67b48b43c60c03f5812c67f03bba98f2d043d86a",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 7,
+      databaseId: 49679720491,
+      headSha: "9c2105d95be7de2b7354b593637523bfb7a5fe31",
+      headBranch: claude2Branch,
+      conclusion: "skipped",
+    },
+    {
+      ...base,
+      number: 8,
+      databaseId: 49689432532,
+      headSha: "7466417ce11ed12e8c9b0367bb2f4a77e3d192ef",
+      headBranch: claude2Branch,
+      conclusion: "failure",
+    },
+  ];
+  const receiptedRuns = new Set([2, 3, 4, 5, 6]);
+  const receiptFor = (run) => {
+    if (!receiptedRuns.has(run.number)) return null;
+    const billed = run.number === 2;
+    return {
+      sim_channel: "full_booking",
+      run_id: String(run.databaseId),
+      candidate_sha: run.headSha,
+      stage: "finished",
+      calls: cases.map((scenario, i) => ({
+        ...profile,
+        scenario,
+        candidate_sha: run.headSha,
+        geo_micros: billed && i === 0 ? 55 : 0,
+        connections: billed && i === 0 ? 1 : 0,
+        usage:
+          billed && i === 0
+            ? [
+                {
+                  socket: 1,
+                  ...usageSample({
+                    promptTokenCount: 100,
+                    totalTokenCount: 120,
+                  }),
+                },
+              ]
+            : [],
+      })),
+    };
+  };
+  const jobName = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+  const createStep = "Create a private one-task job from the image digest";
+  const executeStep = "Run both calls without retry";
+  const jobsFor = (run) => {
+    if (run.number === 7)
+      return [{ name: jobName, conclusion: "skipped", steps: [] }];
+    if (run.number === 8)
+      return [
+        {
+          name: jobName,
+          conclusion: "failure",
+          steps: [
+            {
+              name: "Check immutable head, approved target and cumulative budget before authentication",
+              conclusion: "failure",
+            },
+            { name: createStep, conclusion: "skipped" },
+            { name: executeStep, conclusion: "skipped" },
+          ],
+        },
+      ];
+    assert.fail("jobsFor should only be consulted for runs without a receipt");
+  };
+  assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
+  // Run 7's job data alone no longer shows the whole-job skip.
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 7 ? [] : jobsFor(run),
+    ),
+  );
+  // Run 8's execute step is missing from the job data entirely.
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 8
+        ? [
+            {
+              name: jobName,
+              conclusion: "failure",
+              steps: [{ name: createStep, conclusion: "skipped" }],
+            },
+          ]
+        : jobsFor(run),
+    ),
+  );
+  // The job API call itself failed for run 7 (no data to prove zero cost).
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 7 ? null : jobsFor(run),
+    ),
+  );
+  // Same 8 runs, but the current branch's task suffix no longer matches.
+  assert.throws(() =>
+    priorSpend(
+      { ...env, GITHUB_HEAD_REF: "claude2/other-task" },
+      history,
+      receiptFor,
+      jobsFor,
+    ),
+  );
 });
 
 test("RTP identity covers headers, WAV identity covers decoded audio and detects packet loss", () => {
