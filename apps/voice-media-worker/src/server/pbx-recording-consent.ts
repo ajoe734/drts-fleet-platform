@@ -15,6 +15,10 @@ import type { PbxPlaybackFence } from "../pbx/external-media-socket";
 import type { PbxCarrierDtmfEvent } from "../pbx/stasis-call-controller";
 import type { PbxHandoffCallbackPort } from "../handoff/pbx-handoff-worker";
 import type { VoiceApiClient } from "./voice-api-client";
+import type {
+  RecordingConsentDecision,
+  RecordingConsentNoticeWindow,
+} from "./native-voice-route";
 
 const MAX_NOTICE_BYTES = 1024 * 1024;
 const MAX_PENDING_DTMF = 16;
@@ -32,6 +36,30 @@ type RecordingNoticeApi = Pick<
   VoiceApiClient,
   "getSession" | "recordPbxRecordingEvidence" | "recordPbxRecordedDisclosure"
 >;
+
+/** VOICE-R03-NATURAL-RECORDING-CONSENT-20261210: opens the scope-limited
+ * decision channel (`native-voice-route.ts`'s
+ * `createRecordingConsentConfirmationSlot`) for one notice window. Bound to
+ * `createDuplexSession` by the caller (`server.ts`) so this module stays
+ * ignorant of the duplex session/output-fence machinery -- only the
+ * DTMF-shaped `runNoticeConsent` race below needs to know about it. */
+export type SpokenRecordingConsentFactory = (
+  window: RecordingConsentNoticeWindow,
+  signal: AbortSignal,
+) => {
+  feedAudio: (chunk: Uint8Array) => void;
+  result: Promise<RecordingConsentDecision | undefined>;
+};
+
+interface RecordingConsentWinnerIdentity {
+  readonly sourceEventId: string;
+  readonly occurredAt: string;
+  readonly asteriskId?: string | undefined;
+}
+
+type ConsentWinner =
+  | { kind: "dtmf"; input: PbxCarrierDtmfEvent }
+  | { kind: "speech"; outcome: RecordingConsentDecision };
 
 async function readApprovedAudio(
   directory: string,
@@ -131,6 +159,7 @@ export function attachPbxRecordingConsent(
   gateway: PbxGateway,
   api: RecordingNoticeApi,
   directory: string,
+  speechConsent?: SpokenRecordingConsentFactory,
 ): (sessionId: string) => Promise<void> | undefined {
   const formats = new Map<string, NoticeMedia>();
   const attempts = new Map<
@@ -155,6 +184,7 @@ export function attachPbxRecordingConsent(
       media,
       current,
       control.signal,
+      speechConsent,
     ).catch(() => {
       if (!control.signal.aborted)
         console.warn(
@@ -196,6 +226,7 @@ async function runNoticeConsent(
     ReturnType<PbxGateway["controller"]["recordingNoticeContext"]>
   >,
   signal: AbortSignal,
+  speechConsent?: SpokenRecordingConsentFactory,
 ): Promise<void> {
   const { sessionId, optimalFrameSize } = media;
   const { notice, capability, carrierChannelId, carrierLegId } = current;
@@ -319,22 +350,65 @@ async function runNoticeConsent(
     )
       return;
 
-    const answer =
-      firstAnswer ??
-      (await new Promise<PbxCarrierDtmfEvent | undefined>((resolve) => {
-        const cancel = () => finish();
-        const timer = setTimeout(cancel, ANSWER_TIMEOUT_MS).unref();
-        function finish(input?: PbxCarrierDtmfEvent) {
-          notify = undefined;
-          clearTimeout(timer);
-          signal.removeEventListener("abort", cancel);
-          resolve(input);
+    // VOICE-R03-NATURAL-RECORDING-CONSENT-20261210: a spoken reply races the
+    // same DTMF answer above -- never in place of it (the DTMF path above is
+    // untouched). Only armed once a DTMF answer has not already latched from
+    // the retained prefix, and only for the carrier codec this bridge's
+    // native route can actually decode (`native-voice-route.ts`: "there is
+    // no alaw decode path").
+    const speechCancel = new AbortController();
+    const spokenConsent =
+      !firstAnswer && speechConsent && media.format === "ulaw"
+        ? speechConsent(
+            {
+              sessionId,
+              carrierLegId,
+              noticeSourceEventId,
+              noticeAudio: audio,
+              noticeFrameSize: optimalFrameSize,
+              noticeSequence: watermark + 1,
+            },
+            AbortSignal.any([
+              signal,
+              speechCancel.signal,
+              AbortSignal.timeout(ANSWER_TIMEOUT_MS),
+            ]),
+          )
+        : undefined;
+    const onSpokenAudio = spokenConsent
+      ? (input: { sessionId: string; chunk: Uint8Array }) => {
+          if (input.sessionId === sessionId) spokenConsent.feedAudio(input.chunk);
         }
-        signal.addEventListener("abort", cancel, { once: true });
-        notify = finish;
-      }));
+      : undefined;
+    if (onSpokenAudio) gateway.on("audio.inbound", onSpokenAudio);
+    let winner: ConsentWinner | undefined;
+    try {
+      winner = firstAnswer
+        ? { kind: "dtmf", input: firstAnswer }
+        : await new Promise<ConsentWinner | undefined>((resolve) => {
+            const cancel = () => finish(undefined);
+            const timer = setTimeout(cancel, ANSWER_TIMEOUT_MS).unref();
+            function finish(value: ConsentWinner | undefined) {
+              notify = undefined;
+              clearTimeout(timer);
+              signal.removeEventListener("abort", cancel);
+              resolve(value);
+            }
+            signal.addEventListener("abort", cancel, { once: true });
+            notify = (input) => finish({ kind: "dtmf", input });
+            void spokenConsent?.result.then((outcome) => {
+              if (outcome) finish({ kind: "speech", outcome });
+            });
+          });
+    } finally {
+      if (onSpokenAudio) gateway.off("audio.inbound", onSpokenAudio);
+      // Whichever side won (or neither did), the losing side's connection
+      // must never outlive this decision -- zero new connections once the
+      // call has already moved past the consent window.
+      speechCancel.abort();
+    }
     if (
-      !answer ||
+      !winner ||
       signal.aborted ||
       !gateway.isRecordingNoticeCurrent(sessionId, fence)
     )
@@ -343,26 +417,49 @@ async function runNoticeConsent(
       signal,
       AbortSignal.timeout(ACTIVATION_TIMEOUT_MS),
     ]);
-    const consent = await api.recordPbxRecordingEvidence(
-      sessionId,
-      capability.token,
-      {
-        sourceEventId: answer.sourceEventId,
-        occurredAt: answer.occurredAt,
-        sequence: watermark + 2,
-        mediaEpoch: 0,
-        eventType: "recording_consent_received",
-        payload: {
-          noticeSourceEventId,
-          digit: answer.digit,
-          durationMs: answer.durationMs,
-          asteriskId: answer.asteriskId,
-          timingSource: "provider",
-          replay: false,
-        },
-      },
-      activationSignal,
-    );
+    const consent =
+      winner.kind === "dtmf"
+        ? await api.recordPbxRecordingEvidence(
+            sessionId,
+            capability.token,
+            {
+              sourceEventId: winner.input.sourceEventId,
+              occurredAt: winner.input.occurredAt,
+              sequence: watermark + 2,
+              mediaEpoch: 0,
+              eventType: "recording_consent_received",
+              payload: {
+                noticeSourceEventId,
+                digit: winner.input.digit,
+                durationMs: winner.input.durationMs,
+                asteriskId: winner.input.asteriskId,
+                timingSource: "provider",
+                replay: false,
+              },
+            },
+            activationSignal,
+          )
+        : await createNaturalRecordingConsentRecorder(api)(
+            {
+              voiceSessionId: sessionId,
+              capabilityToken: capability.token,
+              purpose: "recording_disclosure",
+              noticeSourceEventId,
+              granted: winner.outcome.granted,
+              sequence: watermark + 2,
+              mediaEpoch: 0,
+              utterance: winner.outcome.utterance,
+            },
+            activationSignal,
+          );
+    const winnerIdentity: RecordingConsentWinnerIdentity =
+      winner.kind === "dtmf"
+        ? winner.input
+        : {
+            sourceEventId: `speech-consent:${winner.outcome.utterance.evidenceRef}`,
+            occurredAt: winner.outcome.utterance.capturedAt,
+            asteriskId: boundary.asteriskId,
+          };
     if (
       notice.pairedDisclosure &&
       consent.gap === false &&
@@ -377,7 +474,7 @@ async function runNoticeConsent(
         directory,
         media,
         current,
-        answer,
+        winnerIdentity,
         consent,
         signal,
       );
@@ -402,7 +499,7 @@ async function playRecordedDisclosure(
   current: NonNullable<
     ReturnType<PbxGateway["controller"]["recordingNoticeContext"]>
   >,
-  consent: PbxCarrierDtmfEvent,
+  consent: RecordingConsentWinnerIdentity,
   appliedConsent: Awaited<
     ReturnType<VoiceApiClient["recordPbxRecordingEvidence"]>
   >,

@@ -13,9 +13,46 @@ const STALE_GENERATION_ERROR_CODES = new Set([
   "STALE_GENERATION",
   "VOICE_GENERATION_STALE",
 ]);
+// Distinct failure mode from STALE_GENERATION_ERROR_CODES: the underlying
+// booking/confirmation PROPOSAL itself expired, independent of whether the
+// connection generation is stale. Conflating the two let an unrelated
+// expired-proposal rejection masquerade as proof of generation fencing, or
+// vice versa -- see the `proposal_revalidated` emission below.
+const EXPIRED_PROPOSAL_ERROR_CODES = new Set(["PROPOSAL_EXPIRED"]);
+const HEX_DIGEST_RE = /^[0-9a-f]{64}$/;
+const isHexDigest = (value) =>
+  typeof value === "string" && HEX_DIGEST_RE.test(value);
+// native-provider-observation.ts's emit() always stamps the connection's
+// own fixed `provider` on every wire row -- these four are the ONLY wire
+// event types validateEvidenceEvent's public EVENT_TYPES allowlist also
+// recognizes (argument_delta/arguments_complete/tool_result_sent carry a
+// call_id_sha256 worth projecting via correlation_sha256;
+// provider_disconnected projects via its connection_sha256). This is a
+// SEPARATE projection from `evaluationEvents` (full wire fidelity, never
+// written to timeline.json) -- never reuses `recordEvent`, which would
+// double-push the same row into evaluationEvents.
+const ALLOWLISTED_WIRE_TIMELINE_TYPES = new Set([
+  "argument_delta",
+  "arguments_complete",
+  "tool_result_sent",
+  "provider_disconnected",
+]);
 
+// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a): a genuine
+// PROPOSAL_EXPIRED rejection's own response body carries NO receipt
+// (voice-confirmation.service.ts returns `data: {}`), and the retry that
+// follows it uses a brand-new providerCallId -- so receipt_sha256 and
+// call_id_sha256 can never correlate a rejection to its own later retry.
+// api-observer-proxy.mjs's projectToolExecutionRequest hashes the REQUEST's
+// own stable proposal_ref/task_ref/operation_ref into proposal_ref_sha256
+// -- preferred here whenever present, since it survives the retry; falls
+// back to receipt/call-id only for observations that never carried one
+// (e.g. a genuine stale-generation rejection on a mutating operation that
+// DOES report a receipt).
 function proposalCorrelationHash(obs) {
-  return obs.receipt_sha256 ?? obs.call_id_sha256 ?? null;
+  return (
+    obs.proposal_ref_sha256 ?? obs.receipt_sha256 ?? obs.call_id_sha256 ?? null
+  );
 }
 
 /**
@@ -45,11 +82,39 @@ function proposalCorrelationHash(obs) {
 export function createLiveObservationBridge({
   startedAtMs = Date.now(),
   now = () => Date.now(),
+  // The real run's expected wire-level provider name ("openai" or
+  // "gemini_vertex" -- see hosted-native-websocket.ts's
+  // HostedNativeVoiceTarget), supplied by job-runner.mjs from the same
+  // VOICE_NATIVE_PROVIDER the candidate worker was actually started with.
+  // `null` (tests that never assert cross-provider contamination) disables
+  // this check -- it never rejects on a mismatch it was not told to expect.
+  expectedWireProvider = null,
 } = {}) {
   const timeline = [];
   const apiObservations = [];
+  // Every event scenario-evaluator.mjs/same-turn-results.mjs ever see, in
+  // TRUE chronological (call) order -- both the validated/allowlist-stripped
+  // `timeline` entries AND the raw provider-wire entries. Array POSITION is
+  // itself an ordering signal those evaluators rely on (see
+  // scenario-evaluator.mjs's `violatesOrder`), so this must never be
+  // reconstructed by concatenating `timeline` and the wire-only events as
+  // two separate blocks after the fact -- that would silently destroy the
+  // real interleaving between e.g. a wire `arguments_complete` and the
+  // bridge's own `tool_dispatched` marker for the SAME call. Never written
+  // to timeline.json; job-runner.mjs reads this (not `timeline`) as the
+  // `events` input to evaluateAllCases.
+  const evaluationEvents = [];
   const mediaAudioSummaries = {};
   const caseState = new Map();
+  // Binds each real connection_sha256 to the case whose beginCase() was
+  // active when that connection's OWN provider_connected was observed --
+  // set exactly once per connection, at open time, and never reassigned.
+  // A later wire event (notably a delayed provider_disconnected delivered
+  // asynchronously over IPC after endCase() moved activeCaseId to a
+  // DIFFERENT case) is attributed to the case that actually opened the
+  // connection, never to whichever case merely happens to be active when
+  // it arrives.
+  const connectionCaseId = new Map();
   let activeCaseId = null;
   let workerStarted = false;
   let firstFormalSessionConnectionHash = null;
@@ -67,6 +132,7 @@ export function createLiveObservationBridge({
         rawEvent.elapsed_ms !== undefined ? rawEvent.elapsed_ms : elapsedMs(),
     });
     timeline.push(validated);
+    evaluationEvents.push(validated);
     return validated;
   }
 
@@ -92,6 +158,20 @@ export function createLiveObservationBridge({
         proposalRevalidatedEmitted: false,
         staleGenRejectedEmitted: false,
         staleRejectedProposalHash: null,
+        expiredProposalRejectedEmitted: false,
+        expiredRejectedProposalHash: null,
+        providerConnectCount: 0,
+        providerDisconnectedOnce: false,
+        completedReceiptedOperationObserved: false,
+        testHarnessFaultDisconnectEmitted: false,
+        reconnectEmitted: false,
+        // Every real connection_sha256 this case has genuinely seen its OWN
+        // provider_connected for -- a Set, not a single "last" value, so a
+        // THIRD (or later) connection re-observing an EARLIER one's id
+        // (never possible on the real wire, but never trusted either) is
+        // still recognized as already-seen rather than compared only
+        // against the single most recent connection.
+        seenProviderConnections: new Set(),
       };
       caseState.set(caseId, state);
     }
@@ -223,10 +303,72 @@ export function createLiveObservationBridge({
             : {}),
         });
 
+        // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a):
+        // VoiceBookingController.executeToolCall (apps/api) returns
+        // toApiSuccessEnvelope -- NestJS's default POST status, HTTP 201 --
+        // for EVERY VoiceToolExecutionResult, including a genuinely
+        // rejected one (`{ outcome: "rejected", error_code:
+        // "PROPOSAL_EXPIRED", data: {} }`, see voice-confirmation.service.ts
+        // :1750-1757). A real STALE_GENERATION/PROPOSAL_EXPIRED rejection
+        // can therefore arrive at is2xx===true, so these two outcomes must
+        // be recognized from `error_code` ALONE, independent of
+        // status_code, and checked BEFORE (never inside the `else` of) the
+        // success branch below -- otherwise a 201 rejection is missed
+        // entirely, and a LATER 201 rejection of the SAME kind can be
+        // mistaken for the genuine success that proves revalidation.
+        const isStaleGenRejection =
+          targetCaseId === "VA-R06" &&
+          typeof taggedObs.error_code === "string" &&
+          STALE_GENERATION_ERROR_CODES.has(taggedObs.error_code);
+        const isExpiredProposalRejection =
+          targetCaseId === "VA-R06" &&
+          typeof taggedObs.error_code === "string" &&
+          EXPIRED_PROPOSAL_ERROR_CODES.has(taggedObs.error_code);
+
+        if (isStaleGenRejection) {
+          if (!state.staleGenRejectedEmitted) {
+            state.staleGenRejectedEmitted = true;
+            state.staleRejectedProposalHash =
+              proposalCorrelationHash(taggedObs);
+            recordEvent({
+              case_id: targetCaseId,
+              event_type: "stale_generation_rejected",
+              ...(corr ? { correlation_sha256: corr } : {}),
+              generation: taggedObs.generation ?? 1,
+            });
+          }
+          return;
+        }
+        if (isExpiredProposalRejection) {
+          // Expired-proposal rejection is tracked purely as internal state
+          // (no public timeline event_type exists for it, and no VA-R06
+          // subcheck currently requires one): it exists only to gate a
+          // later genuine `proposal_revalidated`, exactly like
+          // `staleRejectedProposalHash` gates the stale-generation path.
+          if (!state.expiredProposalRejectedEmitted) {
+            state.expiredProposalRejectedEmitted = true;
+            state.expiredRejectedProposalHash =
+              proposalCorrelationHash(taggedObs);
+          }
+          return;
+        }
+
         if (is2xx) {
           state.lastToolCompletedAtMs = currentMs;
           state.lastToolCallIdHash =
             taggedObs.call_id_sha256 ?? taggedObs.session_sha256 ?? null;
+
+          // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]:
+          // VA-R06's own fixture (`cases-86.json`'s "fixture_active_task_
+          // and_completed_receipt_before_drop") requires "一筆工作已完成"
+          // before the test-harness fault disconnect is isolated-precondition
+          // -eligible -- a genuine 2xx dispatch carrying its own stable
+          // `receipt_sha256` is exactly that "job completed" evidence (see
+          // `triggerTestHarnessFaultDisconnect` below). Tracked for every
+          // case harmlessly; only ever consumed for VA-R06.
+          if (isHexDigest(taggedObs.receipt_sha256)) {
+            state.completedReceiptedOperationObserved = true;
+          }
 
           if (
             targetCaseId === "VA-R05" &&
@@ -267,18 +409,27 @@ export function createLiveObservationBridge({
 
           if (
             targetCaseId === "VA-R06" &&
+            taggedObs.outcome !== "rejected" &&
+            !taggedObs.error_code &&
             typeof taggedObs.generation === "number" &&
             taggedObs.generation >= 2 &&
             !state.proposalRevalidatedEmitted &&
-            // A later 2xx success only proves the EXPIRED PROPOSAL was
-            // revalidated when it names the same proposal/operation that
-            // was actually rejected for a stale generation. An unrelated
-            // generation>=2 success (different operation, or no prior
-            // stale rejection at all) must stay unverified.
-            state.staleGenRejectedEmitted &&
-            state.staleRejectedProposalHash !== null &&
-            proposalCorrelationHash(taggedObs) ===
-              state.staleRejectedProposalHash
+            // A later genuine (non-rejected, error-code-free) 2xx success
+            // only proves a PROPOSAL was revalidated when it names the same
+            // proposal/operation that was actually rejected earlier --
+            // independently, by EITHER a genuine stale-generation rejection
+            // OR a genuine expired-proposal rejection (two distinct
+            // failure modes; see EXPIRED_PROPOSAL_ERROR_CODES above). An
+            // unrelated generation>=2 success (different operation, or no
+            // prior rejection of either kind) must stay unverified.
+            ((state.staleGenRejectedEmitted &&
+              state.staleRejectedProposalHash !== null &&
+              proposalCorrelationHash(taggedObs) ===
+                state.staleRejectedProposalHash) ||
+              (state.expiredProposalRejectedEmitted &&
+                state.expiredRejectedProposalHash !== null &&
+                proposalCorrelationHash(taggedObs) ===
+                  state.expiredRejectedProposalHash))
           ) {
             state.proposalRevalidatedEmitted = true;
             recordEvent({
@@ -288,20 +439,6 @@ export function createLiveObservationBridge({
               generation: taggedObs.generation,
             });
           }
-        } else if (
-          targetCaseId === "VA-R06" &&
-          typeof taggedObs.error_code === "string" &&
-          STALE_GENERATION_ERROR_CODES.has(taggedObs.error_code) &&
-          !state.staleGenRejectedEmitted
-        ) {
-          state.staleGenRejectedEmitted = true;
-          state.staleRejectedProposalHash = proposalCorrelationHash(taggedObs);
-          recordEvent({
-            case_id: targetCaseId,
-            event_type: "stale_generation_rejected",
-            ...(corr ? { correlation_sha256: corr } : {}),
-            generation: taggedObs.generation ?? 1,
-          });
         }
         return;
       }
@@ -356,6 +493,16 @@ export function createLiveObservationBridge({
       if (
         taggedObs.kind === "dialogue_snapshot" &&
         is2xx &&
+        // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](c):
+        // voice-api-client.ts's persistDialogueSnapshot (the pre-disconnect
+        // SAVE) is always POST; getDialogueSnapshotRestoration (the post-
+        // disconnect/attach authoritative RESTORE) is always GET. Only a
+        // GET genuinely witnessed AFTER this case's own provider_disconnected
+        // is the authoritative snapshot restore `snapshot_loaded` claims --
+        // a pre-disconnect POST save (or a GET with no disconnect yet) must
+        // never satisfy it.
+        taggedObs.http_method === "GET" &&
+        state.providerDisconnectedOnce &&
         !state.snapshotLoadedEmitted
       ) {
         state.snapshotLoadedEmitted = true;
@@ -379,6 +526,160 @@ export function createLiveObservationBridge({
         generation: observation.generation,
       });
       apiObservations.push(observation);
+    },
+
+    // Real wire-level observation forwarded via IPC from
+    // provider-wire-observer.mjs's opt-in subscribeNativeProviderObservation
+    // hook (job-runner.mjs), never fabricated. Full wire fidelity
+    // (call_id_sha256/connection_sha256/sequence/provider_turn_sha256/
+    // tool_name) is required by scenario-evaluator.mjs (VA-R01) and
+    // same-turn-results.mjs (VA-R03), but validateEvidenceEvent's public
+    // timeline allowlist strips exactly those fields -- so these are kept
+    // on a SEPARATE internal channel (returned by getState() but never
+    // written to the public timeline.json artifact).
+    onProviderWireObservation(event) {
+      if (!event || typeof event !== "object") return;
+      // A wire event claiming a provider other than the one THIS run's
+      // worker was actually started with can never be genuine evidence for
+      // any case -- native-provider-observation.ts's `provider` is fixed
+      // per connection at construction (createNativeProviderProjection's
+      // own closure) and is never forwarded across a different run.
+      if (
+        expectedWireProvider !== null &&
+        typeof event.provider === "string" &&
+        event.provider.length > 0 &&
+        event.provider !== expectedWireProvider
+      ) {
+        return;
+      }
+
+      const hasConnection = isHexDigest(event.connection_sha256);
+      let targetCaseId;
+      if (hasConnection && connectionCaseId.has(event.connection_sha256)) {
+        // Already bound to the case that opened it -- authoritative
+        // regardless of which case is active NOW (see connectionCaseId
+        // above: a delayed disconnect for an EARLIER case's connection
+        // must never be attributed to a LATER case merely because it is
+        // the one currently active when the async IPC delivery arrives).
+        targetCaseId = connectionCaseId.get(event.connection_sha256);
+      } else if (hasConnection && event.event_type === "provider_connected") {
+        if (!activeCaseId) return;
+        connectionCaseId.set(event.connection_sha256, activeCaseId);
+        targetCaseId = activeCaseId;
+      } else if (!hasConnection) {
+        // Connection-less wire rows (never emitted by the real adapter,
+        // but defensively handled) fall back to whatever case is active.
+        targetCaseId = activeCaseId;
+      } else {
+        // A connection never opened under any case's watch cannot be
+        // genuinely attributed to one -- never guess via activeCaseId.
+        return;
+      }
+      if (!targetCaseId) return;
+
+      const state = ensureCase(targetCaseId);
+      evaluationEvents.push({ ...event, case_id: targetCaseId });
+      if (ALLOWLISTED_WIRE_TIMELINE_TYPES.has(event.event_type)) {
+        const corr = isHexDigest(event.call_id_sha256)
+          ? event.call_id_sha256
+          : isHexDigest(event.connection_sha256)
+            ? event.connection_sha256
+            : undefined;
+        timeline.push(
+          validateEvidenceEvent({
+            case_id: targetCaseId,
+            event_type: event.event_type,
+            elapsed_ms: elapsedMs(),
+            ...(corr ? { correlation_sha256: corr } : {}),
+          }),
+        );
+      }
+
+      // `session_reconnected` has no wire-level equivalent of its own --
+      // native-provider-observation.ts only ever hands out a NEW
+      // connection_sha256 together with provider_connected on reconnect.
+      // Genuinely derived (never fabricated): only fires on a SECOND,
+      // DIFFERENT real connection for this case that arrives after this
+      // case already saw a genuine provider_disconnected.
+      if (event.event_type === "provider_connected" && hasConnection) {
+        if (!state.seenProviderConnections.has(event.connection_sha256)) {
+          state.seenProviderConnections.add(event.connection_sha256);
+          state.providerConnectCount += 1;
+          if (state.providerDisconnectedOnce && !state.reconnectEmitted) {
+            state.reconnectEmitted = true;
+            recordEvent({
+              case_id: targetCaseId,
+              event_type: "session_reconnected",
+              correlation_sha256: event.connection_sha256,
+              generation: state.providerConnectCount,
+            });
+          }
+        }
+      } else if (event.event_type === "provider_disconnected") {
+        state.providerDisconnectedOnce = true;
+      }
+    },
+
+    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]: VA-R06's
+    // own case definition (`cases-86.json#VA-R06.reproducible_inputs.
+    // turns_or_steps[0]`) names step 1's `actor_or_layer` as
+    // `"test_harness_fault"` with `modality: "ws_disconnect"` -- the
+    // isolated synthetic Job causing this ONE disconnect is the case's own
+    // design, not a fabricated wire observation `onProviderWireObservation`
+    // (above) would refuse to invent. This method is the D1_contract_unit
+    // (offline, VM-safe) half of that step: a precondition-gated,
+    // single-fire marker on this harness's own tracked case state --
+    // `isolated receipt + expired-proposal` per the fixture's
+    // `fixture_active_task_and_completed_receipt_before_drop` +
+    // `"於一筆工作已完成、另一筆工作待確認且 proposal 逾時時切斷 provider
+    // WebSocket"`. It contains NO socket, network, or `apps/voice-media-
+    // worker` reference whatsoever -- by construction it can never obtain
+    // or close any real (or loopback) connection; it only ever pushes the
+    // same allowlisted `provider_disconnected` timeline/evaluation marker
+    // that a genuine wire observation would have produced, through the
+    // SAME `recordEvent` path, so `scenario-evaluator.mjs`'s existing
+    // `reconnected`/`snapshotLoaded`/`proposalRevalidated`/`staleRejected`/
+    // `oldOperationNotRedone` subchecks keep depending exclusively on
+    // genuinely-observed events arriving AFTER this marker via
+    // `onProviderWireObservation`/`onApiObservation` -- this method never
+    // synthesizes any of those, so "恢復完全由正式產品流程處理" holds by
+    // construction. The companion network-level capability that would make
+    // a REAL hosted provider connection actually drop (so a live run's own
+    // `native-provider-recovery.ts` has something genuine to reconnect
+    // from) is a separate, not-yet-built seam outside this task's
+    // `write_scopes` -- `cases-86.json#VA-R06.full_acceptance_owner` and
+    // `required_environment.native_voice_provider: "live_native_voice_
+    // provider"` already name that as the D2_formal_composition_live_
+    // provider-level acceptance this harness's VM-only, D1_contract_unit
+    // scope was never meant to satisfy (see docs/04-uat/voice-d2-live-
+    // provider-harness.md §7.3).
+    triggerTestHarnessFaultDisconnect(caseId) {
+      if (caseId !== "VA-R06") {
+        return { triggered: false, reason: "unsupported_case" };
+      }
+      const state = caseState.get(caseId);
+      if (!state) {
+        return { triggered: false, reason: "case_not_started" };
+      }
+      if (state.providerDisconnectedOnce) {
+        return { triggered: false, reason: "already_triggered" };
+      }
+      if (
+        !state.completedReceiptedOperationObserved ||
+        !state.expiredProposalRejectedEmitted
+      ) {
+        return { triggered: false, reason: "preconditions_not_met" };
+      }
+      state.providerDisconnectedOnce = true;
+      state.testHarnessFaultDisconnectEmitted = true;
+      recordEvent({
+        case_id: caseId,
+        event_type: "provider_disconnected",
+      });
+      return {
+        triggered: true,
+        reason: "isolated_receipt_and_expired_proposal_precondition_met",
+      };
     },
 
     onAriOutboundAudio({ caseId, connectionId, rms }) {
@@ -534,6 +835,7 @@ export function createLiveObservationBridge({
       return {
         timeline: [...timeline],
         apiObservations: [...apiObservations],
+        evaluationEvents: [...evaluationEvents],
         mediaAudioSummaries: { ...mediaAudioSummaries },
       };
     },

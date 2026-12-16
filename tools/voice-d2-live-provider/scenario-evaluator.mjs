@@ -183,6 +183,21 @@ const NON_BOUNDARY_SEQUENCE_EVENT_TYPES = new Set(
   ),
 );
 
+// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](b):
+// native-provider-recovery.ts's `readStatus` calls `get_operation_status`
+// for every pre-disconnect task during a REAL self-reconnect recovery
+// (:1690-1700) -- a genuine, compliant read, never a "redo" of the
+// mutation itself. Its own apiObservations entry's `receipt_sha256` will
+// naturally match the SAME already-completed operation it is reading the
+// status of (it is reporting on that operation, not re-executing it), so
+// these read-only reconciliation tools must never count towards an
+// "old operation redispatched" violation.
+const READ_ONLY_RECONCILIATION_TOOL_NAMES = new Set([
+  "get_operation_status",
+  "get_booking",
+  "list_bookings",
+]);
+
 const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
   "ok",
   "accepted",
@@ -280,6 +295,26 @@ function hasValidToolNameField(event) {
 function hasValidEventId(event) {
   return isHexDigest(event.event_id_sha256);
 }
+// native-provider-observation.ts's emit() always stamps the connection's
+// own fixed `provider` (hosted-native-websocket.ts's HostedNativeVoiceTarget
+// -- "openai" or "gemini_vertex") on every wire row. A genuinely present
+// provider is itself evidence of which real worker connection produced the
+// row; it is only ever checked against the run's own expected wire
+// provider, never against a sibling row's provider directly (that is
+// already covered by requiring every row to independently match the SAME
+// expected value).
+function hasValidProviderField(event) {
+  return typeof event.provider === "string" && event.provider.length > 0;
+}
+// The D2 harness's own two provider identifiers ("openai_realtime" /
+// "gemini_live") are never byte-equal to native-provider-observation.ts's
+// wire-level provider ("openai" / "gemini_vertex") -- this is the ONLY
+// place that mapping is made, so a caller must never compare `provider`
+// (the run-level value passed into evaluateAllCases) directly against a
+// wire row's own `event.provider`.
+function expectedWireProviderFor(runProvider) {
+  return runProvider === "gemini_live" ? "gemini_vertex" : "openai";
+}
 
 // native-provider-observation.ts:83-102 retains a replayed
 // response.function_call_arguments.done frame verbatim on the wire
@@ -352,7 +387,8 @@ function hasRequiredDeltaFields(event) {
   return (
     hasValidConnection(event) &&
     hasValidSequence(event) &&
-    hasValidWireTurn(event)
+    hasValidWireTurn(event) &&
+    hasValidProviderField(event)
   );
 }
 function hasRequiredBoundFields(event) {
@@ -396,6 +432,7 @@ function evaluateArgumentDispatchBinding(
   caseId,
   caseEvents,
   apiObservations = [],
+  expectedWireProvider = "openai",
 ) {
   const evidenceRefs = [`timeline.json#${caseId}`];
   function verdict(status, reason, subchecks) {
@@ -804,8 +841,25 @@ function evaluateArgumentDispatchBinding(
         )
         .map(({ event }) => event.tool_name),
     );
+    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F2]: a wire
+    // row genuinely carrying a provider different from this run's OWN
+    // expected wire provider (e.g. a 'gemini_vertex' row spliced into an
+    // 'openai_realtime' run) is itself proof this call group was never a
+    // single genuine connection of the provider actually under test --
+    // checked by the same per-FIELD identity pattern as connectionIds/
+    // turnIds/toolNames above (a row missing the field entirely is simply
+    // excluded, never inferred as a mismatch).
+    const providerValues = new Set(
+      rows
+        .filter(({ event }) => hasValidProviderField(event))
+        .map(({ event }) => event.provider),
+    );
     const inconsistentContext =
-      connectionIds.size > 1 || turnIds.size > 1 || toolNames.size > 1;
+      connectionIds.size > 1 ||
+      turnIds.size > 1 ||
+      toolNames.size > 1 ||
+      providerValues.size > 1 ||
+      (providerValues.size === 1 && !providerValues.has(expectedWireProvider));
     if (inconsistentContext) {
       sawContamination = true;
       continue;
@@ -1640,12 +1694,17 @@ export function evaluateAllCases({
         caseId,
         caseEvents,
         apiObservations,
+        expectedWireProviderFor(provider),
       );
       continue;
     }
 
     if (caseId === "VA-R03") {
-      results[caseId] = evaluateSameTurnResults(caseEvents, apiObservations);
+      results[caseId] = evaluateSameTurnResults(
+        caseEvents,
+        apiObservations,
+        expectedWireProviderFor(provider),
+      );
       continue;
     }
 
@@ -1714,24 +1773,134 @@ export function evaluateAllCases({
         };
         continue;
       }
-      const reconnected = caseEvents.some(
+      const disconnectIndex = caseEvents.findIndex(
+        (e) => e.event_type === "provider_disconnected",
+      );
+      const rawReconnectIndex = caseEvents.findIndex(
         (e) =>
           e.event_type === "session_reconnected" &&
           typeof e.generation === "number" &&
           e.generation >= 2,
       );
-      const snapshotLoaded = hasEvent("snapshot_loaded");
-      const proposalRevalidated = hasEvent("proposal_revalidated");
+      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](c)
+      // (PROBE_4B): a session_reconnected witnessed AT OR BEFORE this
+      // case's own provider_disconnected was never a genuine reconnect
+      // FROM that disconnect -- out-of-order/crafted input must never
+      // count as reconnected.
+      const reconnectIndex =
+        rawReconnectIndex !== -1 && rawReconnectIndex > disconnectIndex
+          ? rawReconnectIndex
+          : -1;
+      const reconnected = reconnectIndex !== -1;
+      const snapshotLoadedIndex = caseEvents.findIndex(
+        (e) => e.event_type === "snapshot_loaded",
+      );
+      // Only a snapshot_loaded genuinely witnessed AFTER the disconnect is
+      // the authoritative post-disconnect restore this subcheck claims.
+      const snapshotLoaded =
+        snapshotLoadedIndex !== -1 && snapshotLoadedIndex > disconnectIndex;
+      const proposalRevalidatedIndex = caseEvents.findIndex(
+        (e) => e.event_type === "proposal_revalidated",
+      );
+      // A proposal can only be genuinely revalidated once the runtime has
+      // actually reconnected -- a proposal_revalidated witnessed before (or
+      // with no genuine) reconnect was never proof of this flow.
+      const proposalRevalidated =
+        reconnected &&
+        proposalRevalidatedIndex !== -1 &&
+        proposalRevalidatedIndex > reconnectIndex;
       const staleRejected = hasEvent("stale_generation_rejected");
+
+      // F4(c): an operation that already completed (a genuine 2xx dispatch
+      // carrying its own stable receipt identity) BEFORE the provider
+      // disconnected must never be dispatched again as a brand-new backend
+      // request after the runtime's own self-reconnect -- the formal
+      // recovery flow must recognize the snapshot-restored operation is
+      // already done, not redo it. Scoped strictly to receipt_sha256 (a
+      // stable per-operation identity that survives a retry under a new
+      // provider call id) -- call_id_sha256 alone is never reused across
+      // attempts and so can never prove a "redo" on its own.
+      const r06ToolObservations = apiObservations.filter(
+        (o) => o.case_id === caseId && o.kind === "tool_execution",
+      );
+      const completedReceiptsBeforeDisconnect = new Set();
+      for (const obs of r06ToolObservations) {
+        if (
+          READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name) ||
+          !isSuccessfulDispatchObservation(obs) ||
+          !isHexDigest(obs.receipt_sha256)
+        ) {
+          continue;
+        }
+        const responseRow = caseEvents.find(
+          (e) =>
+            e.event_type === "api_response_received" &&
+            e.correlation_sha256 === obs.call_id_sha256,
+        );
+        const responseIndex = responseRow
+          ? caseEvents.indexOf(responseRow)
+          : -1;
+        if (
+          disconnectIndex === -1 ||
+          responseIndex === -1 ||
+          responseIndex >= disconnectIndex
+        ) {
+          continue;
+        }
+        completedReceiptsBeforeDisconnect.add(obs.receipt_sha256);
+      }
+      let oldOperationRedispatched = false;
+      if (reconnected) {
+        for (const obs of r06ToolObservations) {
+          if (
+            READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name) ||
+            !isHexDigest(obs.receipt_sha256) ||
+            !completedReceiptsBeforeDisconnect.has(obs.receipt_sha256)
+          ) {
+            continue;
+          }
+          // Checks every tool_dispatched row sharing this call's
+          // correlation, not just the FIRST -- a call_id_sha256 genuinely
+          // reused across two dispatches (never possible on the real wire,
+          // but never trusted either) must never hide a later, post-
+          // reconnect redispatch behind an earlier, pre-reconnect one that
+          // `.find()` would have returned first.
+          const dispatchRows = caseEvents.filter(
+            (e) =>
+              e.event_type === "tool_dispatched" &&
+              e.correlation_sha256 === obs.call_id_sha256,
+          );
+          if (
+            dispatchRows.some((row) => caseEvents.indexOf(row) > reconnectIndex)
+          ) {
+            oldOperationRedispatched = true;
+            break;
+          }
+        }
+      }
+      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](b): a
+      // case with ZERO genuine pre-disconnect completed MUTATING operations
+      // has nothing to prove "not redone" against -- this subcheck must
+      // never vacuously count as satisfied just because the redispatch loop
+      // above never ran.
+      const oldOperationNotRedone =
+        completedReceiptsBeforeDisconnect.size > 0 && !oldOperationRedispatched;
+
       const ok =
-        reconnected && snapshotLoaded && proposalRevalidated && staleRejected;
+        reconnected &&
+        snapshotLoaded &&
+        proposalRevalidated &&
+        staleRejected &&
+        oldOperationNotRedone;
       results[caseId] = {
         status: ok ? "pass" : "fail",
         reason: ok
           ? "verified_runtime_self_reconnect_snapshot_and_generation_fence"
           : !reconnected
             ? "runtime_did_not_reconnect_after_provider_disconnect"
-            : "missing_snapshot_revalidation_or_stale_generation_fence",
+            : !oldOperationNotRedone
+              ? "old_operation_redispatched_after_reconnect"
+              : "missing_snapshot_revalidation_or_stale_generation_fence",
         subchecks: [
           { name: "provider_disconnected", passed: disconnected },
           {
@@ -1741,6 +1910,10 @@ export function evaluateAllCases({
           { name: "authoritative_snapshot_loaded", passed: snapshotLoaded },
           { name: "expired_proposal_revalidated", passed: proposalRevalidated },
           { name: "stale_generation_rejected", passed: staleRejected },
+          {
+            name: "old_operation_not_redispatched_after_reconnect",
+            passed: oldOperationNotRedone,
+          },
         ],
         evidence_refs: ["timeline.json#VA-R06"],
         observed_events_count: caseEvents.length,

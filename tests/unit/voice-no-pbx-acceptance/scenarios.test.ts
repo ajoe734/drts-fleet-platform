@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   computeVoiceToolRegistryHash,
   VOICE_TOOL_CONTRACT_VERSION,
@@ -16,10 +17,8 @@ import {
   VoiceLocationService,
   createVoiceConversationalGeoPort,
 } from "../../../apps/api/src/modules/geo/voice-location.service";
-import {
-  InMemoryVoiceConfirmationSlotStore,
-  createVoiceConfirmationPort,
-} from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import type { VoiceVerifiedExecutionContext } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 
@@ -159,8 +158,8 @@ describe("no PBX scenario additions — D1 contract only", () => {
   it("VA-C07 rejects each forged field at the real gateway and preserves another session's armed slot", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(epoch);
-    const store = new InMemoryVoiceConfirmationSlotStore();
     const [sessionA, sessionB] = c07.session_refs!;
+    const nowIso = new Date(epoch).toISOString();
     const proposal: PreparedProposal = {
       proposalRef: c07.proposal_ref!,
       proposalVersion: 1,
@@ -177,35 +176,332 @@ describe("no PBX scenario additions — D1 contract only", () => {
       confirmationPurpose: "create_booking",
       expiresAt: new Date(epoch + 600000).toISOString(),
     };
-    for (const session of [sessionA!, sessionB!]) store.seedSession(session);
-    store.seedProposal(sessionB!, proposal, proposal.expiresAt);
-    store.seedUtteranceEvidence({
-      evidenceRef: "fixture-utterance",
-      voiceSessionId: sessionB!,
-      callerLegId: "fixture-leg",
-      inputItemId: "fixture-item",
-      inputSequence: 10,
-      startedAfterPlaybackSeq: 5,
-      echoFiltered: true,
-      capturedAt: new Date(epoch).toISOString(),
+    type Row = Record<string, unknown>;
+    let sessions = new Map<string, Row>();
+    for (const sid of [sessionA!, sessionB!]) {
+      sessions.set(sid, {
+        voice_session_id: sid,
+        call_id: `call_${sid}`,
+        provider_account_id: "fixture-acct",
+        provider_call_id: "fixture-call",
+        resource_scope_id: "fixture-scope",
+        line_binding_id: "fixture-line",
+        route_profile_id: "fixture-profile",
+        route_profile_version: 1,
+        dialog_state: "confirming",
+        media_state: "active",
+        control_owner: "ai",
+        lease_epoch: 1,
+        session_version: 1,
+        commit_status: "none",
+        recording_state: "none",
+        confirmation_state: "none",
+        outcome: null,
+        input_epoch: 1,
+        pending_input: false,
+        last_resolved_input_epoch: 1,
+        last_applied_control_sequence: 10,
+        dialogue_snapshot_fence_version: 1,
+        dialogue_snapshot_history_unavailable_floor: 0,
+        conversation_mode: "active",
+        active_confirmation_id: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+    }
+    const intentId = `intent_${proposal.proposalRef}`;
+    const proposalId = `prop_id_${proposal.proposalRef}`;
+    let intents = new Map<string, Row>([
+      [
+        intentId,
+        {
+          intent_id: intentId,
+          voice_session_id: sessionB!,
+          action: proposal.effect,
+          task_ref: proposal.taskRef,
+          operation_ref: proposal.operationRef,
+          effect: proposal.effect,
+          target_resource_type: "order",
+          target_resource_ref: null,
+          bound_order_id: null,
+          status: "drafting",
+          current_draft_version: 0,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+      ],
+    ]);
+    let proposals = new Map<string, Row>([
+      [
+        proposal.proposalRef,
+        {
+          proposal_id: proposalId,
+          proposal_ref: proposal.proposalRef,
+          voice_session_id: sessionB!,
+          intent_id: intentId,
+          task_ref: proposal.taskRef,
+          operation_ref: proposal.operationRef,
+          proposal_version: proposal.proposalVersion,
+          effect: proposal.effect,
+          resource_refs: proposal.resourceRefs,
+          payload: {},
+          payload_hash: proposal.payloadHash,
+          resource_versions: proposal.resourceVersions,
+          policy_version: proposal.policyVersion,
+          identity_grant_ref: null,
+          location_evidence_refs: proposal.locationEvidenceRefs,
+          amount_minor: null,
+          currency: null,
+          amount_basis: null,
+          authoritative_readback: proposal.authoritativeReadback,
+          readback_version: proposal.readbackVersion,
+          confirmation_purpose: proposal.confirmationPurpose,
+          status: "prepared",
+          expires_at: proposal.expiresAt,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+      ],
+    ]);
+    let confirmations: Row[] = [];
+    let receipts = new Map<string, Row>();
+    let txSnapshot: {
+      sessions: Map<string, Row>;
+      intents: Map<string, Row>;
+      proposals: Map<string, Row>;
+      confirmations: Row[];
+      receipts: Map<string, Row>;
+    } | null = null;
+    const sqlResult = (command: string, rows: Row[]) => ({
+      command,
+      rowCount: rows.length,
+      oid: 0,
+      fields: [],
+      rows,
     });
-    const port = createVoiceConfirmationPort({ store, now: () => Date.now() });
-    const presented = await port.presentConfirmation(
-      { proposal_ref: proposal.proposalRef },
-      context(sessionB),
+    const client = {
+      async query(sql: string, values: readonly unknown[] = []) {
+        const trimmed = sql.trim();
+        if (trimmed === "BEGIN") {
+          txSnapshot = structuredClone({
+            sessions,
+            intents,
+            proposals,
+            confirmations,
+            receipts,
+          });
+          return sqlResult("BEGIN", []);
+        }
+        if (trimmed === "COMMIT") {
+          txSnapshot = null;
+          return sqlResult("COMMIT", []);
+        }
+        if (trimmed === "ROLLBACK") {
+          if (txSnapshot) {
+            sessions = txSnapshot.sessions;
+            intents = txSnapshot.intents;
+            proposals = txSnapshot.proposals;
+            confirmations = txSnapshot.confirmations;
+            receipts = txSnapshot.receipts;
+            txSnapshot = null;
+          }
+          return sqlResult("ROLLBACK", []);
+        }
+        if (
+          sql.includes(
+            "FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+          )
+        ) {
+          const s = sessions.get(String(values[0]));
+          return sqlResult("SELECT", s ? [{ voice_session_id: s.voice_session_id }] : []);
+        }
+        if (
+          sql.includes("FROM voice.session WHERE voice_session_id = $1") &&
+          !sql.includes("UPDATE voice.confirmation")
+        ) {
+          const s = sessions.get(String(values[0]));
+          return sqlResult("SELECT", s ? [s] : []);
+        }
+        if (sql.includes("FROM voice.intent WHERE intent_id = $1")) {
+          const i = intents.get(String(values[0]));
+          return sqlResult("SELECT", i ? [i] : []);
+        }
+        if (sql.includes("FROM voice.proposal WHERE proposal_ref = $1")) {
+          const p = proposals.get(String(values[0]));
+          return sqlResult("SELECT", p ? [p] : []);
+        }
+        if (
+          sql.includes("FROM voice.intent AS i") &&
+          sql.includes("i.operation_ref = $2")
+        ) {
+          const sid = String(values[0]);
+          const opRef = String(values[1]);
+          const r = receipts.get(`${sid}:${opRef}`);
+          return sqlResult("SELECT", r ? [r] : []);
+        }
+        if (
+          sql.includes("UPDATE voice.confirmation") &&
+          sql.includes("SET state = 'invalidated'") &&
+          sql.includes("WHERE voice_session_id = $1")
+        ) {
+          for (const c of confirmations) {
+            if (
+              c.voice_session_id === values[0] &&
+              (c.state === "readback_playing" || c.state === "awaiting_answer")
+            ) {
+              c.state = "invalidated";
+            }
+          }
+          return sqlResult("UPDATE", []);
+        }
+        if (sql.includes("INSERT INTO voice.confirmation")) {
+          const row: Row = {
+            confirmation_id: values[0],
+            voice_session_id: values[1],
+            intent_id: values[2],
+            draft_version: values[3],
+            action: values[4],
+            confirmation_method: "speech_llm",
+            snapshot_hash: values[5],
+            readback_playback_id: values[6],
+            readback_completed_event_id: null,
+            input_epoch: values[7],
+            media_epoch: 0,
+            control_sequence: values[8],
+            lease_epoch: values[9],
+            recording_checkpoint_id: null,
+            evidence: JSON.parse(String(values[10])),
+            state: "readback_playing",
+            consumed_command_id: null,
+            confirmed_at: null,
+            expires_at: values[11],
+            proposal_id: values[12],
+            confirmation_purpose: values[13],
+            playback_generation: values[14],
+            armed_after_playback_seq: null,
+            created_at: nowIso,
+          };
+          confirmations.push(row);
+          return sqlResult("INSERT", [row]);
+        }
+        if (
+          sql.includes("UPDATE voice.confirmation") &&
+          sql.includes("SET state = 'awaiting_answer'")
+        ) {
+          const c = confirmations.find(
+            (row) =>
+              row.confirmation_id === values[0] &&
+              row.voice_session_id === values[1] &&
+              row.state === "readback_playing",
+          );
+          if (!c) return sqlResult("UPDATE", []);
+          const s = sessions.get(String(values[1]));
+          c.state = "awaiting_answer";
+          c.armed_after_playback_seq = Number(values[2]);
+          c.playback_generation = Number(values[3]);
+          c.evidence = {
+            ...(c.evidence as Row),
+            armedAtInputEpoch: s?.input_epoch ?? 1,
+          };
+          return sqlResult("UPDATE", [{ confirmation_id: c.confirmation_id }]);
+        }
+        if (
+          sql.includes("UPDATE voice.confirmation") &&
+          sql.includes("SET state = 'consumed'")
+        ) {
+          const c = confirmations.find((row) => row.confirmation_id === values[0]);
+          if (c) {
+            c.state = "consumed";
+            c.decision = "confirm";
+            c.confirmed_at = values[2];
+          }
+          return sqlResult("UPDATE", []);
+        }
+        if (
+          sql.includes("SELECT confirmation_id") &&
+          sql.includes("FROM voice.confirmation") &&
+          sql.includes("proposal_id = $2")
+        ) {
+          const c = confirmations
+            .filter(
+              (row) =>
+                row.voice_session_id === values[0] &&
+                row.proposal_id === values[1],
+            )
+            .at(-1);
+          return sqlResult(
+            "SELECT",
+            c ? [{ confirmation_id: c.confirmation_id }] : [],
+          );
+        }
+        if (
+          sql.includes("FROM voice.confirmation") &&
+          sql.includes("state IN ('readback_playing', 'awaiting_answer', 'accepted')")
+        ) {
+          const active = confirmations
+            .filter(
+              (row) =>
+                row.voice_session_id === values[0] &&
+                ["readback_playing", "awaiting_answer", "accepted"].includes(
+                  String(row.state),
+                ),
+            )
+            .at(-1);
+          return sqlResult("SELECT", active ? [active] : []);
+        }
+        if (sql.includes("UPDATE voice.proposal SET status = $2")) {
+          for (const p of proposals.values()) {
+            if (p.proposal_id === values[0]) p.status = String(values[1]);
+          }
+          return sqlResult("UPDATE", []);
+        }
+        if (sql.includes("UPDATE voice.session")) {
+          const s = sessions.get(String(values[0]));
+          if (s) {
+            const stateMatch = sql.match(/confirmation_state = '([a-z_]+)'/);
+            if (stateMatch) s.confirmation_state = stateMatch[1];
+            if (sql.includes("active_confirmation_id = NULL")) {
+              s.active_confirmation_id = null;
+            } else if (sql.includes("active_confirmation_id = $2")) {
+              s.active_confirmation_id = values[1];
+            }
+            s.session_version = Number(s.session_version) + 1;
+          }
+          return sqlResult("UPDATE", []);
+        }
+        return sqlResult("SELECT", []);
+      },
+      release: () => {},
+    };
+    const repository = new VoiceBookingRepository({
+      isEnabled: () => true,
+      query: client.query.bind(client),
+      connect: async () => client,
+    } as never);
+    const service = new VoiceConfirmationService(
+      repository,
+      {} as never,
+      {} as never,
     );
-    expect(presented.outcome).toBe("ok");
-    await port.markPlaybackCompleted({
+    const presented = await service.presentProposalConfirmation({
       voiceSessionId: sessionB!,
       proposalRef: proposal.proposalRef,
-      readbackPlaybackId: String(presented.data.readback_playback_id),
-      playbackGeneration: 1,
-      armedAfterPlaybackSeq: 5,
+      trustedContext: context(sessionB).trusted,
     });
+    expect(presented.ok).toBe(true);
+    if (!presented.ok) throw new Error("expected presentProposalConfirmation to succeed");
+    expect(
+      await service.markProposalReadbackCompleted({
+        voiceSessionId: sessionB!,
+        confirmationId: presented.confirmationId,
+        playbackSequence: 5,
+        playbackGeneration: 1,
+      }),
+    ).toBe(true);
     const before = structuredClone({
-      proposals: store.proposals,
-      slots: store.slotsByProposal,
-      receipts: store.receipts,
+      proposals,
+      confirmations,
+      receipts,
     });
     const execute = vi.fn(
       async (): Promise<VoiceOperationReceiptView> => ({
@@ -220,10 +516,6 @@ describe("no PBX scenario additions — D1 contract only", () => {
         updatedAt: new Date(epoch).toISOString(),
       }),
     );
-    const handler = {
-      effect: "create_booking" as const,
-      executeConfirmedEffect: execute,
-    };
     const authenticate = vi.fn();
     const findSessionById = vi.fn();
     const dispatch = vi.fn();
@@ -263,36 +555,94 @@ describe("no PBX scenario additions — D1 contract only", () => {
     expect(authenticate).not.toHaveBeenCalled();
     expect(findSessionById).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
-    expect(
-      await port.presentConfirmation(
-        { proposal_ref: proposal.proposalRef },
-        context(sessionA),
-      ),
-    ).toMatchObject({
-      outcome: "rejected",
-      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    const sessionATrusted = (sid: string) => ({
+      ...context(sid).trusted,
+      confirmationUtterance: {
+        requestId: randomUUID(),
+        providerResponseId: "fixture-response",
+        providerItemId: "fixture-item",
+        providerCallId: "fixture-call",
+        sourceUtteranceRef: "fixture-utterance",
+        callerLegId: sid,
+        confirmationId: presented.confirmationId,
+        startedAfterPlaybackSeq: 5,
+        playbackGeneration: 1,
+        echoFiltered: true,
+      },
     });
     expect(
-      await port.respondToConfirmation(response, context(sessionA), handler),
+      await service.presentProposalConfirmation({
+        voiceSessionId: sessionA!,
+        proposalRef: proposal.proposalRef,
+        trustedContext: context(sessionA).trusted,
+      }),
     ).toMatchObject({
-      outcome: "rejected",
-      error_code: "RESOURCE_NOT_ACCESSIBLE",
+      ok: false,
+      errorCode: "RESOURCE_NOT_ACCESSIBLE",
+    });
+    expect(
+      await service.respondToProposalConfirmation({
+        voiceSessionId: sessionA!,
+        proposalRef: response.proposal_ref,
+        decision: response.decision,
+        trustedContext: sessionATrusted(sessionA!),
+        onConfirmed: async () => execute(),
+      }),
+    ).toMatchObject({
+      ok: false,
+      errorCode: "RESOURCE_NOT_ACCESSIBLE",
     });
     expect(execute).not.toHaveBeenCalled();
     expect({
-      proposals: store.proposals,
-      slots: store.slotsByProposal,
-      receipts: store.receipts,
+      proposals,
+      confirmations,
+      receipts,
     }).toEqual(before);
     // Legitimate owner can still consume once after all rejected calls.
-    expect(
-      (await port.respondToConfirmation(response, context(sessionB), handler))
-        .outcome,
-    ).toBe("ok");
-    expect(
-      (await port.respondToConfirmation(response, context(sessionB), handler))
-        .data.idempotent_replay,
-    ).toBe(true);
+    const onConfirmed = async () => {
+      const receipt = await execute();
+      receipts.set(`${sessionB!}:${proposal.operationRef}`, {
+        intent_id: intentId,
+        task_ref: proposal.taskRef,
+        operation_ref: proposal.operationRef,
+        action: proposal.effect,
+        effect: proposal.effect,
+        target_resource_type: receipt.resourceType,
+        target_resource_ref: receipt.resourceRef,
+        bound_order_id: receipt.resourceRef,
+        intent_status: "committed",
+        intent_updated_at: receipt.updatedAt,
+        command_id: "fixture-cmd",
+        brand_id: null,
+        call_id: `call_${sessionB!}`,
+        receipt_status: "succeeded",
+        order_id: receipt.resourceRef,
+        result_version: receipt.receiptVersion,
+        error_code: null,
+        receipt_updated_at: receipt.updatedAt,
+      });
+      return receipt;
+    };
+    const first = await service.respondToProposalConfirmation({
+      voiceSessionId: sessionB!,
+      proposalRef: response.proposal_ref,
+      decision: response.decision,
+      trustedContext: sessionATrusted(sessionB!),
+      onConfirmed,
+    });
+    expect(first).toMatchObject({ ok: true, status: "accepted" });
+    const replay = await service.respondToProposalConfirmation({
+      voiceSessionId: sessionB!,
+      proposalRef: response.proposal_ref,
+      decision: response.decision,
+      trustedContext: sessionATrusted(sessionB!),
+      onConfirmed,
+    });
+    expect(replay).toMatchObject({
+      ok: true,
+      status: "accepted",
+      idempotentReplay: true,
+    });
     expect(execute).toHaveBeenCalledTimes(1);
     record("VA-C07", "schema-session", {
       rejected_response_fields: c07.forbidden_response_fields,
@@ -301,10 +651,10 @@ describe("no PBX scenario additions — D1 contract only", () => {
       schema_rejected_before_auth_repository_dispatch: true,
       cross_session_error: "RESOURCE_NOT_ACCESSIBLE",
       proposal_status_after_rejections: before.proposals.get(
-        `${sessionB}:${proposal.proposalRef}`,
+        proposal.proposalRef,
       )?.status,
-      slot_state_after_rejections: before.slots.get(
-        `${sessionB}:${proposal.proposalRef}`,
+      slot_state_after_rejections: before.confirmations.find(
+        (c) => c.confirmation_id === presented.confirmationId,
       )?.state,
       memory_state_unchanged_after_rejections: true,
       effect_calls_after_rejections: 0,

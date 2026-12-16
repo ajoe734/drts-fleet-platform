@@ -1606,7 +1606,7 @@ export async function replayCase(
           assert(
             "recording evidence cannot confirm later booking",
             (o.output as VoiceToolExecutionResult).error_code,
-            "CONFIRMATION_NOT_ARMED",
+            "CONFIRMATION_SOURCE_AMBIGUOUS",
           );
           assert("wrong-purpose consent has no effect", conf.effects.length, 0);
         } else await respond("confirm");
