@@ -189,6 +189,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * between reconnects) prevented from being sent immediately -- flushed as
    * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
    * acceptance: "晚到收據保留"). */
+  private applicationEventsPaused = false;
   private readonly pendingApplicationEvents: DurableApplicationEvent[] = [];
   /** Proposed calls and already answered argument errors, keyed to
    * the `connectGeneration` active when it was proposed. `submitToolResult`
@@ -421,6 +422,15 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
+    this.confirmation = undefined;
+    this.argumentRecovery = "idle";
+    this.correctionAttempted = false;
+    this.utteranceRefs.length = 0;
+    this.pendingUtteranceStarts.clear();
+    // Event IDs (including session.created) belong to one socket. Response
+    // and submitted call replay fences remain session-wide.
+    this.seenEventIds.length = 0;
+    this.seenEventIdSet.clear();
     if (previous) {
       try {
         previous.close(1000, "reconnecting");
@@ -524,12 +534,16 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           return;
         }
         this.transport = transport;
-        settle();
-        this.sendClientEvent({
-          type: "session.update",
-          session: this.sessionConfig,
-        });
-        this.flushPendingApplicationEvents();
+        try {
+          this.sendClientEvent({
+            type: "session.update",
+            session: this.sessionConfig,
+          });
+          this.flushPendingApplicationEvents();
+          settle();
+        } catch {
+          settle(new Error("Realtime setup failed"));
+        }
       });
 
       transport.addEventListener("error", (event) => {
@@ -791,6 +805,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     });
   }
 
+  setApplicationEventsPaused(paused: boolean): void {
+    this.applicationEventsPaused = paused;
+    if (paused) this.pendingApplicationEvents.length = 0;
+  }
+
   /** Unlike `submitToolResult`, never generation-fenced: a durable
    * application event (an operation receipt, etc.) is a session-level fact
    * that must still reach the conversation after a reconnect, not a
@@ -801,6 +820,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * (VCS-OPENAI-001 acceptance: "晚到收據保留"). */
   appendApplicationEvent(event: DurableApplicationEvent): void {
     this.assertNotTerminated();
+    if (this.applicationEventsPaused) return;
     if (!this.transport) {
       this.pendingApplicationEvents.push(event);
       return;
@@ -860,7 +880,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
 
   async truncate(itemId: string, audioEndMs: number) {
     this.assertNotTerminated();
+    const transport = this.transport;
     const record = await this.bridge.handleBargeIn(itemId, audioEndMs);
+    if (this.transport !== transport) return record;
     this.sendClientEvent({
       type: "conversation.item.truncate",
       item_id: itemId,
@@ -922,7 +944,13 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     const withId: OpenAiRealtimeGaClientEvent = event.event_id
       ? event
       : { ...event, event_id: `cevt_${++this.clientEventSeq}` };
-    this.transport.send(JSON.stringify(withId));
+    const transport = this.transport;
+    try {
+      transport.send(JSON.stringify(withId));
+    } catch (error) {
+      this.failEstablishedTransport(transport, "Realtime send failed");
+      throw error;
+    }
   }
 
   private emit(event: NativeVoiceDuplexEvent): void {
@@ -1122,7 +1150,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           id.length > 0 &&
           id.trim() === id &&
           id.length <= 155;
-        if (this.pendingToolCalls.has(id)) {
+        const existingCall = this.pendingToolCalls.get(id);
+        if (
+          existingCall &&
+          (isolated || existingCall.generation === this.connectGeneration)
+        ) {
           if (isolated) pending.ambiguous = true;
           return;
         }
