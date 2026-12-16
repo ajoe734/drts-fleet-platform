@@ -2190,13 +2190,31 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           intents.some((i) => i.taskRef === row.taskRef)
         )
           return false;
+        // A still-draft intent's latest proposal still owns its evidence
+        // even after respond_to_confirmation(decision:"correct") invalidates
+        // that one proposal version -- the task itself has not been
+        // abandoned, it is waiting on a corrected re-prepare under its own
+        // task_ref. Excluding every invalidated row here would let an
+        // omitted-task_ref retry mint a second, duplicate draft over the
+        // same stop instead of being forced back onto the original task_ref.
         const { rows: liveClaims } = await tx.query<{ claimed: boolean }>(
           `SELECT EXISTS (
-             SELECT 1 FROM voice.proposal
-             WHERE voice_session_id = $1
-               AND task_ref <> $2
-               AND status NOT IN ('invalidated', 'expired')
-               AND location_evidence_refs ? $3
+             SELECT 1 FROM voice.proposal p
+             JOIN voice.intent vi ON vi.intent_id = p.intent_id
+             WHERE p.voice_session_id = $1
+               AND p.task_ref <> $2
+               AND p.location_evidence_refs ? $3
+               AND (
+                 p.status NOT IN ('invalidated', 'expired')
+                 OR (
+                   vi.status IN ('drafting', 'collecting', 'qualified')
+                   AND p.proposal_version = (
+                     SELECT MAX(p2.proposal_version) FROM voice.proposal p2
+                     WHERE p2.intent_id = p.intent_id
+                       AND p2.operation_ref = p.operation_ref
+                   )
+                 )
+               )
            ) AS claimed`,
           [sid, excludeTaskRef, locationRef],
         );
@@ -2206,7 +2224,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         tool === "prepare_booking" &&
         owners.length === 2 &&
         owners[0]!.taskRef !== owners[1]!.taskRef &&
-        owners.every((row) => row.taskRef !== taskRef);
+        owners.every((row) => row.taskRef !== taskRef) &&
+        // An explicit task_ref may only merge in someone else's unbound
+        // placeholders when it is itself either brand new (task_ref
+        // omitted) or the D3 correction shape (already prepared, with its
+        // own active proposal) -- never an invented/hijacked/explicit
+        // task_ref that never earned that shape.
+        (!stops?.task_ref ||
+          (!!task?.operationRef && !!task?.activeProposalRef));
+      if (unboundSelectedStops && stops?.task_ref) {
+        // Even in the D3 shape, this task_ref must never have resolved a
+        // stop directly under its own task_ref -- otherwise an explicit
+        // task_ref that already owns its own prepared draft's stops could
+        // have those stops silently overwritten by an unrelated pair of
+        // fresh placeholders.
+        const { rows: ownLocationTaskRows } = await tx.query<{
+          location_task_ref: string;
+        }>(
+          `SELECT location_task_ref FROM voice.location_task
+           WHERE voice_session_id = $1 AND task_ref = $2 LIMIT 1`,
+          [sid, taskRef],
+        );
+        if (ownLocationTaskRows.length > 0) unboundSelectedStops = false;
+      }
       if (unboundSelectedStops) {
         for (const row of owners) {
           if (!(await unboundSelectedStopOwner(row, taskRef))) {
@@ -2218,7 +2258,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (
         !sameTask &&
         !orphanSeededStops &&
-        !unboundSelectedStops &&
         (tool !== "prepare_booking" ||
           (task
             ? !task.operationRef || !task.activeProposalRef
@@ -2257,7 +2296,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           proposal: VoiceProposalRecord,
         ): Promise<boolean> => {
           const borrowsFromOther = owners.some(
-            (row) => row.taskRef === otherTaskRef,
+            (row) =>
+              row.taskRef === otherTaskRef ||
+              (row.locationRef != null &&
+                proposal.locationEvidenceRefs.includes(row.locationRef)),
           );
           if (
             borrowsFromOther &&
