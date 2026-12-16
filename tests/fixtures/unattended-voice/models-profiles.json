@@ -82,7 +82,7 @@
       {
         "type": "function",
         "name": "resolve_location",
-        "description": "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates.",
+        "description": "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates. search and refine only return candidates in data.candidates; they never set data.location_ref. To obtain location_ref, call mode=select with the same location_task_ref, expected_resolution_version equal to the response's resolution_version, and a candidate_ref taken from data.candidates. Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Call select directly, without a separate disambiguation question, only when data.candidates has exactly one entry that already matches what the caller described.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -91,7 +91,10 @@
               "enum": ["search", "refine", "select"],
               "description": "Use only the listed fields for each mode. search required mode, field, description. Optional task_ref, clues. refine required mode, field, location_task_ref, expected_resolution_version, description, clue_updates. Optional reject_candidate_refs. select required mode, field, location_task_ref, expected_resolution_version, candidate_ref. Optional pickup_point_ref. refine requires at least one entry in clue_updates or reject_candidate_refs. Send clue_updates even when empty."
             },
-            "field": { "type": "string", "enum": ["pickup", "dropoff"] },
+            "field": {
+              "type": "string",
+              "enum": ["pickup", "dropoff"]
+            },
             "task_ref": {
               "type": "string",
               "description": "1-160 UTF-16 units after trimming."
@@ -344,11 +347,11 @@
             },
             "pickup_location_ref": {
               "type": "string",
-              "description": "1-160 UTF-16 units after trimming."
+              "description": "1-160 UTF-16 units after trimming. Must be the location_ref returned by a successful resolve_location select call. A candidate_ref, location_task_ref, or address text is never valid here."
             },
             "dropoff_location_ref": {
               "type": "string",
-              "description": "1-160 UTF-16 units after trimming."
+              "description": "1-160 UTF-16 units after trimming. Must be the location_ref returned by a successful resolve_location select call. A candidate_ref, location_task_ref, or address text is never valid here."
             },
             "pickup_point_ref": {
               "type": "string",
@@ -374,8 +377,14 @@
               "required": ["mode"],
               "additionalProperties": false
             },
-            "passenger_count": { "type": "integer", "description": "1-8." },
-            "luggage_count": { "type": "integer", "description": "0-8." },
+            "passenger_count": {
+              "type": "integer",
+              "description": "1-8."
+            },
+            "luggage_count": {
+              "type": "integer",
+              "description": "0-8."
+            },
             "luggage_size": {
               "type": "string",
               "enum": ["standard", "oversized"]
@@ -435,11 +444,11 @@
               "properties": {
                 "pickup_location_ref": {
                   "type": "string",
-                  "description": "1-160 UTF-16 units after trimming."
+                  "description": "1-160 UTF-16 units after trimming. Must be the location_ref returned by a successful resolve_location select call. A candidate_ref, location_task_ref, or address text is never valid here."
                 },
                 "dropoff_location_ref": {
                   "type": "string",
-                  "description": "1-160 UTF-16 units after trimming."
+                  "description": "1-160 UTF-16 units after trimming. Must be the location_ref returned by a successful resolve_location select call. A candidate_ref, location_task_ref, or address text is never valid here."
                 },
                 "pickup_point_ref": {
                   "type": "string",
@@ -465,8 +474,14 @@
                   "required": ["mode"],
                   "additionalProperties": false
                 },
-                "passenger_count": { "type": "integer", "description": "1-8." },
-                "luggage_count": { "type": "integer", "description": "0-8." },
+                "passenger_count": {
+                  "type": "integer",
+                  "description": "1-8."
+                },
+                "luggage_count": {
+                  "type": "integer",
+                  "description": "0-8."
+                },
                 "luggage_size": {
                   "type": "string",
                   "enum": ["standard", "oversized"]
