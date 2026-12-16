@@ -1,0 +1,198 @@
+# Staged deadlines, resource ownership and abnormal cleanup for COMPOSE
+
+`VOICE-E2E-COMPOSE-001-DEV-2` under `VOICE-E2E-COMPOSE-001`
+([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
+§4.2: "凍結介面與 profile，串唯一測試入口、readiness、資源隔離、teardown"). The
+original card keeps its own delivery, its single `run.mjs` entry point and
+external hosted acceptance; this card only adds an independently verifiable,
+offline-tested control module for the part of that job that is generic across
+every cross-module resource COMPOSE will eventually acquire: a bounded
+per-stage deadline, a bounded overall deadline, reverse-order cleanup on
+partial failure, idempotent cancellation, and run-to-run isolation. It never
+starts Asterisk, PJSIP, SIP, a provider session, PostgreSQL, Docker or a
+browser, never defines a second smoke/case selection or a second entry point,
+and never changes `smoke-plan.mjs`, `asterisk/readiness.mjs`,
+`scenario/timeline.mjs`, `api-db/`, the original card or its candidate.
+
+## Scope: cross-module resources, not the single-call timeline
+
+Reading the existing leaves first makes the boundary concrete:
+
+- [`scenario/timeline.mjs`](../scenario/timeline.mjs) is a pure event reducer
+  for **one call's** SIP/bridge/RTP/session/tool/receipt/handoff timeline. Its
+  `TEARDOWN_STEPS` (`sip_bye_or_hangup` → `release_bridge_and_external_media`
+  → `close_provider_session` → `release_db_scope`) describe the order a real
+  call winds down _inside_ a single already-acquired session.
+- [`asterisk/readiness.mjs`](../asterisk/readiness.mjs) judges one already
+  -captured execution record's build/pre-start/in-call/post-hangup evidence
+  against pinned values; it never acquires or releases anything itself.
+- [`api-db/postgres-run.ts`](../api-db/postgres-run.ts)'s
+  `withVoiceAudioDatabase` is the reference for what _one_ resource's own
+  acquire/cleanup discipline looks like: a per-run database, an identity pin
+  (`requestedOid`) checked before cleanup is ever allowed to run, and a
+  `finally` that tears the database down regardless of how `use()` exits.
+
+None of the above composes _across_ resource kinds, and none of them bounds
+how long the whole set of acquisitions may take before the run gives up and
+unwinds what it already has. That composition — "COMPOSE" in the execution
+plan's own sense — is this module's only job: `lifecycle.mjs` takes an
+ordered list of **stages** (one per cross-module resource: a database, a PBX
+channel/bridge/ExternalMedia set, a provider session, ...) and runs their
+`acquire`/`release` functions under the deadline and cleanup contract below.
+It does not know what a database or a PBX channel is; `run.mjs` supplies that
+by wrapping the leaves above as stages.
+
+## The contract
+
+```js
+import {
+  runLifecycle,
+  createManualScheduler,
+  createLifecycleCancellation,
+} from "./lifecycle.mjs";
+
+const result = await runLifecycle({
+  runId, // non-empty string, unique per invocation
+  stages, // [{ id, acquire(ctx), release(resource, info), timeoutMs }, ...]
+  scheduler, // { now(), setTimer(delayMs, cb), clearTimer(token) }
+  overallTimeoutMs, // positive integer bound on the whole run
+  cancellation, // optional createLifecycleCancellation(); caller can cancel() mid-run
+  onStageSettled, // optional (report) => void|Promise, called after each stage settles
+});
+```
+
+- **Stages run strictly in order.** Each stage's deadline is
+  `min(now + stage.timeoutMs, overallDeadlineMs)` — a stage can never overrun
+  the run's own overall budget even if its own `timeoutMs` is larger, and a
+  stage reached after the overall deadline has already elapsed is skipped
+  (`overall_deadline_elapsed`) without ever calling `acquire`.
+- **The first failure wins.** Once a stage times out, is rejected by its own
+  `acquire`, or is cancelled, every later stage is reported `skipped` and
+  never attempted. `result.firstFailure` is fixed at that point and is never
+  replaced by a later cleanup failure or by the failing stage's own
+  late-arriving settlement.
+- **Reverse-order cleanup on failure.** Everything already in
+  `result.stages` as `acquired` is released via its own `stage.release` in
+  the reverse of acquisition order. One resource's `release` throwing never
+  stops the rest — each release is attempted and recorded independently
+  (`result.cleanup`: `released` | `release_failed`).
+- **Late arrivals are never leaked, and never resume the run.** A stage's
+  `acquire` call is never abandoned just because it lost the race to its own
+  deadline or to cancellation — this module always waits for it (however
+  late) and, if it produced a resource, releases it too
+  (`result.lateArrivals`: `late_released` | `late_release_failed` |
+  `late_failed`). A late arrival can only ever add a `lateArrivals` entry; it
+  never starts the next stage and never touches `firstFailure`.
+- **Cancellation and dispose are idempotent.** `cancellation.cancel()` called
+  twice, or called after the run has already finished, notifies listeners at
+  most once and never re-triggers cleanup. On a `ready` run, `result.dispose()`
+  is the normal-teardown path (same reverse-order release); calling it twice
+  returns the same settled report instead of releasing twice.
+- **Isolation is structural, not a checked invariant.** `runLifecycle` keeps
+  its acquired stack only in its own call's closure. Two concurrent calls —
+  even sharing one `scheduler` — cannot observe or release each other's
+  resources, because there is no module-level mutable state for either run to
+  reach into.
+
+## Controlled clock, not real time
+
+`createManualScheduler(startMs)` only advances when a test calls
+`advance(ms)`; `setTimer`/`clearTimer` never touch a real timer. This is the
+only scheduler this module defines — tests drive every deadline and race
+explicitly, and this module never starts a service, Docker, SIP session or
+browser to produce one. A hosted `run.mjs` supplies its own scheduler
+implementing the same `now`/`setTimer`/`clearTimer` contract (e.g. a thin
+wrapper over real timers); `runLifecycle` never assumes which one it is
+given.
+
+`onStageSettled(report)` is the only seam from which a caller can act
+between two stages — `runLifecycle` otherwise never yields control between
+them. `run.mjs` can use it for progress evidence; the offline tests use it to
+advance the manual scheduler at an exact point between two stages (see "a
+stage reached after the overall deadline already elapsed" in
+`lifecycle.test.mjs`).
+
+## Reuse boundary
+
+- `lifecycle.mjs` never redefines the smoke selection or any module's
+  readiness judgment. `lifecycle.test.mjs` proves this two ways: it calls the
+  real `loadSmokePlan()` / `SMOKE_STEP_IDS` from
+  [`compose/smoke-plan.mjs`](./smoke-plan.mjs) directly and checks the ten
+  selections and their order are unchanged after importing this module, and
+  it wires a stage whose `acquire` calls the real `buildSmokePlan`/
+  `judgeReadiness` (from [`asterisk/readiness.mjs`](../asterisk/readiness.mjs))
+  to demonstrate that missing or forged readiness evidence stops the run at
+  that stage — `lifecycle.mjs` supplies the "stop and clean up" behavior
+  generically; the readiness judgment itself always comes from the
+  already-merged module that owns it.
+- `api-db/postgres-run.ts`'s `withVoiceAudioDatabase` already shows the
+  single-resource acquire/cleanup shape (identity pin, verified teardown);
+  `run.mjs` is expected to wrap it (and the Asterisk channel/bridge/
+  ExternalMedia lifecycle, and the provider session) as one stage apiece,
+  rather than this module reimplementing any of them.
+
+## How `VOICE-E2E-COMPOSE-001` wires this in
+
+Per the execution plan, COMPOSE's job is to "串唯一測試入口、readiness、資源隔離、
+teardown" behind the one `run.mjs` entry point. With this card merged,
+`run.mjs` is expected to:
+
+1. Build one `stage` per cross-module resource it needs for a run (API-DB via
+   `withVoiceAudioDatabase`-style acquire/release, the Asterisk/PBX
+   channel+bridge+ExternalMedia lifecycle gated on `judgeReadiness`, the
+   provider session, ...), each with its own bounded `timeoutMs`.
+2. Call `runLifecycle({ runId, stages, scheduler, overallTimeoutMs })` with a
+   real scheduler (wrapping real timers) and a bounded overall deadline for
+   the whole acquisition phase.
+3. On `status: "ready"`, drive the actual call through
+   [`scenario/timeline.mjs`](../scenario/timeline.mjs)'s `applyEvent`/
+   `runTimeline` using `result.resources`, then call `result.dispose()` for
+   normal teardown once the call's own `TEARDOWN_STEPS` have completed.
+4. On `status: "failed"` or `"cancelled"`, report `result.firstFailure`,
+   `result.cleanup` and `result.lateArrivals` as this run's evidence; no
+   further stage or call is attempted.
+
+Real resource acquisition, the real scheduler, and the hosted run itself
+remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
+composition module and its interface.
+
+## Offline verification
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/lifecycle.test.mjs"
+timeout 90s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 15s node --check "$d/lifecycle.mjs"
+timeout 15s node --check "$d/lifecycle.test.mjs"
+timeout 30s node_modules/.bin/prettier --check "$d"
+timeout 60s node_modules/.bin/eslint "$d" --max-warnings=0
+git diff --check origin/dev...HEAD
+```
+
+18 `node --test` cases in `lifecycle.test.mjs` cover: normal completion with
+idempotent `dispose()`; a plain `acquire` rejection stopping the next stage
+and cleaning up in reverse order; the minimal counterexample from this card's
+brief (stage A acquired, stage B times out and only resolves afterward while
+A's own cleanup simultaneously fails — stage C never starts, the recorded
+failure stays B's timeout, and B's late resource is still reclaimed); a late
+arrival that itself fails; mid-stage cancellation with a repeated, idempotent
+`cancel()`; one resource's cleanup failure not blocking the rest; two
+concurrent runs sharing one scheduler never touching each other's resources;
+direct reuse of the real `smoke-plan`/`asterisk readiness` contracts as a
+stage gate (missing or forged evidence stops the run); `loadSmokePlan()`'s
+ten selections and order unchanged after importing this module; the overall
+deadline bounding a stage's longer own timeout; and a stage reached after the
+overall deadline already elapsed being skipped without ever starting. Running
+`lifecycle.test.mjs` together with the full `tests/e2e/voice-audio/*/*.test.mjs`
+suite (273 cases) confirms no interference with `smoke-plan.test.mjs`'s own
+ten-selection assertions or any other existing suite. Prettier and ESLint
+(`--max-warnings=0`) both ran directly in this worktree and passed, with no
+dependency-link workaround needed.
+
+| Acceptance                                                                                                                                               | Implementation                                                                                                                                    | Pending evidence                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Direct reuse of merged smoke-plan/readiness contracts; missing version/readiness evidence forbids proceeding                                             | Tests wire real `buildSmokePlan`/`judgeReadiness` as a stage's `acquire`; a rejection there stops the run before the next stage                   | —                                                                                 |
+| Staged and overall deadlines both bounded; timeout/cancel never starts the next stage; late return never overwrites the first failure                    | `stageDeadlineMs = min(now+stage.timeoutMs, overallDeadlineMs)`; `firstFailure` set once; `lateHandled` never calls `recordFailure`               | —                                                                                 |
+| Partial-failure cleanup in reverse acquisition order; repeated cancel never double-releases; no cross-run cleanup                                        | `cleanupStack` reverse iteration; `createLifecycleCancellation`'s idempotent `cancel()`; `createDisposer`'s cached promise; no module-level state | —                                                                                 |
+| Time-bounded offline tests for normal completion, partial failure, timeout, cancel, cleanup failure, cross-run isolation; ten smoke selections unchanged | 18 cases above, all pure/offline against a manual scheduler; combined run with the full existing suite                                            | —                                                                                 |
+| No new entry point, registry or workflow; no hosted-pass claim; merges after same-candidate CI and independent review                                    | Only `lifecycle.mjs`/`lifecycle.test.mjs`/`README.md` added; no CLI, no workflow wiring, no claim of a hosted run in this document                | Claude's independent review, GitHub CI and dev merge on the handoff candidate SHA |

@@ -239,6 +239,9 @@ export interface NativeAudioDuplexSession {
     signal: AbortSignal,
   ): void;
   submitToolResult?(callId: string, result: VoiceToolExecutionResult): void;
+  /** A main-route recovery rebuilds context from the API. Do not flush
+   * application events queued on the abandoned connection into its replacement. */
+  setApplicationEventsPaused?(paused: boolean): void;
   appendApplicationEvent?(event: DurableApplicationEvent): void;
   /** Rejects (without sending anything) a `responseId` that is not the
    * currently active response -- including when omitted and no response is

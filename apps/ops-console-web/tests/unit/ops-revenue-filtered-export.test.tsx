@@ -1,13 +1,38 @@
+// @vitest-environment jsdom
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { ApiClient } from "@drts/api-client";
 import type {
   DriverTaskRecord,
   MoneyAmount,
   OwnedOrderRecord,
 } from "@drts/contracts";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import RevenuePage from "../../app/revenue/page";
+import { buildRevenueExport } from "../../app/revenue/revenue-export";
 import {
   buildRevenueInsights,
   resolveRevenueFilters,
 } from "../../lib/ops-analytics";
+
+vi.mock("../../lib/api-client.server", () => ({
+  getServerOpsClient: async () =>
+    new ApiClient({ baseUrl: "https://ops.test" }),
+}));
+vi.mock("../../lib/server-locale", () => ({
+  getServerLocale: async () => "en",
+}));
+vi.mock("../../components/ops-assistant", () => ({
+  PublishAssistantScope: () => null,
+}));
+vi.mock("../../components/revenue-auto-refresh", () => ({
+  RevenueAutoRefresh: () => null,
+}));
 
 // Revenue periods use the host's local midnight. Only serialize after choosing the local time.
 const reference = new Date("2026-10-15T12:00:00");
@@ -185,6 +210,14 @@ describe("Ops revenue population for the selected filters", () => {
       const tasks = rows.map(({ id, completedAt, fare }) =>
         task(id, { vehicleId: id, completedAt, fare }),
       );
+      const view = buildRevenueExport(
+        orders,
+        tasks,
+        resolveRevenueFilters({ period }),
+        reference,
+      );
+      expect(view.query).toMatchObject({ period, startMs, endMs });
+      expect(view.integrity.rowCount).toBe(2);
 
       expect(insights(orders, tasks, { period })).toMatchObject({
         completedTrips: 2,
@@ -349,3 +382,198 @@ function order(
     ...overrides,
   };
 }
+
+describe("Ops revenue download from the rendered page", () => {
+  const filters = {
+    period: "today",
+    serviceBucket: "standard_taxi",
+    vehicleId: "A & B",
+  } as const;
+  const orders = [
+    order("zero", { tenantId: "tenant-a", quotedFare: twd(9900) }),
+    order("quote", { tenantId: "tenant-b", quotedFare: twd(3400) }),
+    order("excluded"),
+    order("additional"),
+  ];
+  const csv = "tenantId,fare\r\n租戶甲,0.00\r\n租戶乙,34.00";
+  const createUrl = vi.fn<(file: Blob) => string>(() => "blob:revenue");
+  const revokeUrl = vi.fn();
+  const initialCreate = URL.createObjectURL;
+  const initialRevoke = URL.revokeObjectURL;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(reference);
+    vi.stubEnv("NEXT_PUBLIC_API_URL", "/control-plane-proxy");
+    URL.createObjectURL = createUrl;
+    URL.revokeObjectURL = revokeUrl;
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    URL.createObjectURL = initialCreate;
+    URL.revokeObjectURL = initialRevoke;
+    vi.clearAllMocks();
+  });
+
+  async function openPage(
+    options: {
+      descriptor?: "denied" | "failed";
+      downloadStatus?: number;
+      fare?: MoneyAmount | null;
+      taskFailure?: boolean;
+    } = {},
+  ) {
+    const tasks = [
+      task("zero", { vehicleId: filters.vehicleId, fare: twd(0) }),
+      task("quote", { vehicleId: filters.vehicleId, fare: null }),
+      task("excluded", { vehicleId: "C", fare: twd(12300) }),
+    ];
+    if ("fare" in options)
+      tasks.push(
+        task("additional", {
+          vehicleId: filters.vehicleId,
+          fare: options.fare,
+        }),
+      );
+    const transport = vi.fn<
+      (path: string, init?: RequestInit) => Promise<Response>
+    >(async (path) => {
+      const url = new URL(path, "https://ops.test");
+      switch (url.pathname) {
+        case "/api/orders":
+          return Response.json({ data: { items: orders } });
+        case "/api/driver/tasks":
+          return options.taskFailure
+            ? new Response(null, { status: 503 })
+            : Response.json({ data: { items: tasks } });
+        case "/api/ops/revenue/export/descriptor":
+          if (options.descriptor === "failed")
+            return new Response(null, { status: 502 });
+          return Response.json({
+            data: {
+              action: "export",
+              enabled: !options.descriptor,
+              risk_level: "medium",
+              ...(options.descriptor
+                ? { disabled_reason_code: "ops_revenue_role_required" }
+                : {}),
+            },
+          });
+        case "/control-plane-proxy/ops/revenue/export":
+          if (options.downloadStatus)
+            return new Response(null, { status: options.downloadStatus });
+          return new Response(csv, {
+            headers: { "Content-Type": "text/csv; charset=utf-8" },
+          });
+        default:
+          return Response.json({ data: { items: [] } });
+      }
+    });
+    vi.stubGlobal("fetch", transport);
+    render(
+      await RevenuePage({
+        searchParams: Promise.resolve({
+          ...filters,
+          tab: "channel",
+          vehicleId: [" A & B ", "C"],
+          tenantId: "ignored",
+        }),
+      }),
+    );
+    const button = screen.getByRole("button", {
+      name: "Export",
+    }) as HTMLButtonElement;
+    return { button, transport, tasks };
+  }
+
+  it(
+    "downloads the API bytes and passes the exact normalized selection through the Ops proxy",
+    { timeout: 15000 },
+    async () => {
+      const click = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => {});
+      const { button, transport, tasks } = await openPage();
+      expect(button.disabled).toBe(false);
+      expect(screen.getByText("2 / 2")).toBeTruthy();
+      expect(screen.getAllByText("$34").length).toBeGreaterThanOrEqual(2);
+      fireEvent.click(button);
+      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+      const [path, init] = transport.mock.calls.at(-1)!;
+      const url = new URL(path, "https://ops.test");
+      expect(url.pathname).toBe("/control-plane-proxy/ops/revenue/export");
+      const { query } = buildRevenueExport(orders, tasks, filters, reference);
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        ...filters,
+        referenceMs: String(reference.getTime()),
+        startMs: String(query.startMs),
+        endMs: String(query.endMs),
+        snapshot: query.snapshot,
+      });
+      expect(init).toMatchObject({
+        method: "GET",
+        cache: "no-store",
+        redirect: "error",
+      });
+      expect(await createUrl.mock.calls[0]![0].text()).toBe(csv);
+      expect(click.mock.instances[0]).toMatchObject({
+        download: "ops-revenue-today.csv",
+        href: "blob:revenue",
+      });
+      expect(revokeUrl).toHaveBeenCalledWith("blob:revenue");
+    },
+  );
+
+  it.each([
+    { descriptor: "denied" },
+    { descriptor: "failed" },
+    { taskFailure: true },
+  ] as const)(
+    "disables the export when permission or data is unavailable %j",
+    async (options) => {
+      const { button, transport } = await openPage(options);
+      expect(button.disabled).toBe(true);
+      expect(button.parentElement?.title).toMatch(
+        "descriptor" in options && options.descriptor === "denied"
+          ? /finance reviewer/
+          : /unavailable/,
+      );
+      fireEvent.click(button);
+      expect(
+        transport.mock.calls.some(([path]) => path.includes("/export?")),
+      ).toBe(false);
+    },
+  );
+
+  it.each([null, { currency: "USD", amountMinor: 1200 }])(
+    "withholds monetary totals for incomplete or mixed fares %j",
+    async (fare) => {
+      const { button } = await openPage({ fare });
+      expect(button.disabled).toBe(false);
+      expect(screen.getByText("3 / 3")).toBeTruthy();
+      expect(
+        screen.getByText(/Mixed currencies or missing fares/),
+      ).toBeTruthy();
+      expect(screen.queryByText(/\$(34|46)/)).toBeNull();
+    },
+  );
+
+  it.each([
+    [403, /finance reviewer/],
+    [409, /Trip details have changed/],
+    [502, /unavailable/],
+  ] as const)(
+    "surfaces a failed download (%i) without saving an error response",
+    async (downloadStatus, message) => {
+      const { button } = await openPage({ downloadStatus });
+      fireEvent.click(button);
+      expect((await screen.findByRole("alert")).textContent).toMatch(message);
+      expect(createUrl).not.toHaveBeenCalled();
+    },
+  );
+});

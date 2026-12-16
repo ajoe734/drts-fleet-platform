@@ -2,10 +2,12 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   Optional,
   Param,
   Post,
+  Query,
   StreamableFile,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
@@ -49,6 +51,39 @@ export class ReportingFilingController {
       );
     }
     return normalizedTenantId;
+  }
+
+  @Get("ops/revenue/export/descriptor")
+  @RequireRealms("ops")
+  @Header("Cache-Control", "private, no-store")
+  getOpsRevenueExportDescriptor(
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    return toApiSuccessEnvelope(
+      this.reportingFilingService.getOpsRevenueExportDescriptor(identity),
+      requestId,
+    );
+  }
+
+  @Get("ops/revenue/export")
+  @RequireRealms("ops")
+  @Throttle(REPORT_JOBS_RATE_LIMIT)
+  @Header("Cache-Control", "private, no-store")
+  async downloadOpsRevenueExport(
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Query() query: Record<string, unknown>,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const artifact = await this.reportingFilingService.downloadOpsRevenueExport(
+      identity,
+      query,
+      requestId,
+    );
+    return new StreamableFile(artifact.buffer, {
+      type: artifact.contentType,
+      disposition: `attachment; filename="${artifact.fileName}"`,
+    });
   }
 
   @Post("reports/jobs")

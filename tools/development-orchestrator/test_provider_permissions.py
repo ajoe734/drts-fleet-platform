@@ -182,7 +182,12 @@ class ProviderPermissionsTest(unittest.TestCase):
     def test_pnpm_add_test_dependencies_and_verify_is_auto_allowed(self) -> None:
         command = "pnpm add -D vitest @testing-library/react 2>&1 | tail -20 && pnpm exec vitest --version"
 
-        self.assertEqual(permission_broker.classify_command(command), "allow")
+        # A checkout with no linked node_modules. The suite's own directory may
+        # be a worktree whose links lead to the canonical checkout, where the
+        # same command needs review.
+        with tempfile.TemporaryDirectory() as checkout:
+            with mock.patch.object(permission_broker, "_HOOK_CWD", Path(checkout)):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
 
     def test_other_pnpm_add_still_requires_review(self) -> None:
         command = "pnpm add -D tsup 2>&1 | tail -20"

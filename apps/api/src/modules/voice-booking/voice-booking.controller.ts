@@ -26,6 +26,7 @@ import {
 } from "../../common/api-envelope";
 import {
   OpenRoute,
+  VoiceCapabilityRoute,
   RequireRealms,
   RequireScopes,
   CurrentIdentity,
@@ -59,6 +60,7 @@ import { VoiceBookingRepository } from "./voice-booking.repository";
 import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import {
   VoicePbxAdmissionService,
+  type PbxTrustedCallAdmission,
   type VoicePbxCallAuthorityOperation,
 } from "./voice-pbx-admission.service";
 import {
@@ -83,10 +85,7 @@ import { VoiceConfirmationService } from "./voice-confirmation.service";
 import { VoiceContactService } from "./voice-contact.service";
 import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceSessionRepository } from "./voice-session.repository";
-import {
-  VoiceDomainToolPorts,
-  type VoicePickupHints,
-} from "./voice-domain-tool-ports";
+import { VoiceDomainToolPorts } from "./voice-domain-tool-ports";
 import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-places.service";
 import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
@@ -477,8 +476,8 @@ export class VoiceBookingController {
     private readonly voiceBookingDraftService?: VoiceBookingDraftService,
     @Optional()
     private readonly voiceConfirmationService?: VoiceConfirmationService,
-    @Optional()
-    private readonly frequentPlaces?: CallcenterFrequentPlacesService,
+    // Preserve the positional constructor slot for existing callers.
+    @Optional() _frequentPlaces?: CallcenterFrequentPlacesService,
     @Optional()
     private readonly voicePbxAdmissionService?: VoicePbxAdmissionService,
     /** UV-RAG-002: forwarded into `VoiceDomainToolPorts` for the
@@ -506,18 +505,6 @@ export class VoiceBookingController {
     @Optional()
     private readonly voiceCallbackService?: VoiceCallbackService,
   ) {}
-
-  /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
-   * caller ID, used only to order address candidates. */
-  private pickupHints(): VoicePickupHints | undefined {
-    const places = this.frequentPlaces;
-    const sessions = this.voiceSessionRepository;
-    if (!places || !sessions) return undefined;
-    return async (voiceSessionId) =>
-      places.forPhoneBestEffort(
-        await sessions.findAssertedCallerPhone(voiceSessionId),
-      );
-  }
 
   /**
    * `voiceCapabilityService`/`voiceCapabilityGuard`/`voiceSessionService`/
@@ -774,7 +761,7 @@ export class VoiceBookingController {
   async admitPbxCall(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Body()
-    body: { providerAccountId: string; dnis: string; providerCallId: string },
+    body: PbxTrustedCallAdmission,
     @Headers("x-request-id") requestId?: string,
     @Headers("idempotency-key") idempotencyKey?: string,
   ) {
@@ -788,6 +775,9 @@ export class VoiceBookingController {
         providerAccountId: body.providerAccountId,
         dnis: body.dnis,
         providerCallId: body.providerCallId,
+        ...(typeof body.assertedCallerPhone === "string"
+          ? { assertedCallerPhone: body.assertedCallerPhone }
+          : {}),
       },
       idempotencyKey,
     );
@@ -1746,6 +1736,7 @@ export class VoiceBookingController {
   }
   @Post("sessions/:sessionId/recording-checkpoints")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async createRecordingCheckpoint(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1939,6 +1930,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/input-resolutions")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async resolveInput(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -1994,6 +1986,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/events")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async recordControlEvent(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2092,6 +2085,7 @@ export class VoiceBookingController {
 
   @Post("recording-confirmation-evidence/query")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async readPbxRecordingConfirmation(
     @Headers("authorization") credential: string,
     @Body()
@@ -2550,6 +2544,7 @@ export class VoiceBookingController {
     "sessions/:sessionId/pbx-booking-receipts/:confirmationId",
   ])
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async readPbxBookingReceipt(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string | undefined,
@@ -2597,21 +2592,25 @@ export class VoiceBookingController {
     );
     if (confirmationId === undefined) {
       assertVoiceCapabilityScope(claims, "order_read_bound");
-      const session = await repository.findSessionById(sessionId);
-      if (
-        !session ||
-        session.resourceScopeId !== claims.resourceScopeId ||
-        session.routeProfileVersion !== claims.routeProfileVersion ||
-        session.leaseEpoch !== claims.leaseEpoch ||
-        session.controlOwner !== "ai" ||
-        session.dialogState === "closed"
-      ) {
-        throw new ApiRequestError(
-          403,
-          "VOICE_SCOPE_FORBIDDEN",
-          "The current booking receipt is unavailable.",
-        );
-      }
+    }
+    // Both aliases must fence a superseded reader before any receipt lookup,
+    // including a retry for a specific confirmation after a lost response.
+    const session = await repository.findSessionById(sessionId);
+    if (
+      !session ||
+      session.resourceScopeId !== claims.resourceScopeId ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      session.leaseEpoch !== claims.leaseEpoch ||
+      (confirmationId === undefined &&
+        (session.controlOwner !== "ai" || session.dialogState === "closed"))
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_FORBIDDEN",
+        "The current booking receipt is unavailable.",
+      );
+    }
+    if (confirmationId === undefined) {
       const commands = this.requireVoiceApplicationDependency(
         this.voiceBookingCommandService,
         "voiceBookingCommandService",
@@ -2790,6 +2789,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/tool-executions")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async executeToolCall(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -2869,7 +2869,10 @@ export class VoiceBookingController {
                   : {}),
               }
             : undefined,
-          this.pickupHints(),
+          // SD §4.1(5): phone-wide pickup history has no order or tenant
+          // scope. Ranking before the top-three cutoff exposes addresses
+          // in questions. Use only this call's location clues.
+          undefined,
           this.passengerKnowledgeRetrievalService && this.voicePolicyService
             ? {
                 retrieval: this.passengerKnowledgeRetrievalService,
@@ -2917,6 +2920,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/confirmations/:confirmationId/readback-completed")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async markConfirmationReadbackCompleted(
     @Param("sessionId") sessionId: string,
     @Param("confirmationId") confirmationId: string,
@@ -3079,6 +3083,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async persistDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3147,6 +3152,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/dialogue-snapshot/resolve")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async resolveDialogueSnapshotOutcome(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -3199,6 +3205,7 @@ export class VoiceBookingController {
    */
   @Get("sessions/:sessionId/dialogue-snapshot")
   @OpenRoute()
+  @VoiceCapabilityRoute()
   async getDialogueSnapshot(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,

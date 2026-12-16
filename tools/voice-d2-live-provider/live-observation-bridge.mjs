@@ -3,12 +3,20 @@ import { hashOpaqueId } from "./budget-and-privacy.mjs";
 
 const AUDIBLE_RMS_THRESHOLD = 0.01;
 const HANDOFF_POLL_MIN_SPAN_MS = 2_000;
-const STALE_ERROR_CODES = new Set([
+// VA-R06 honesty boundary: a stale CONNECTION GENERATION rejection (the
+// runtime retried with a superseded providerConnectionGeneration) is a
+// distinct failure mode from a stale PROPOSAL (the underlying booking/
+// confirmation offer itself expired). Conflating them let an unrelated
+// expired-proposal rejection count as proof of generation-fencing. Only
+// these codes may ever satisfy `stale_generation_rejected`.
+const STALE_GENERATION_ERROR_CODES = new Set([
   "STALE_GENERATION",
   "VOICE_GENERATION_STALE",
-  "PROPOSAL_EXPIRED",
-  "VOICE_PROPOSAL_EXPIRED",
 ]);
+
+function proposalCorrelationHash(obs) {
+  return obs.receipt_sha256 ?? obs.call_id_sha256 ?? null;
+}
 
 /**
  * Pure, socket-free translator bridging genuine worker/API/ARI boundary
@@ -83,6 +91,7 @@ export function createLiveObservationBridge({
         snapshotLoadedEmitted: false,
         proposalRevalidatedEmitted: false,
         staleGenRejectedEmitted: false,
+        staleRejectedProposalHash: null,
       };
       caseState.set(caseId, state);
     }
@@ -260,7 +269,16 @@ export function createLiveObservationBridge({
             targetCaseId === "VA-R06" &&
             typeof taggedObs.generation === "number" &&
             taggedObs.generation >= 2 &&
-            !state.proposalRevalidatedEmitted
+            !state.proposalRevalidatedEmitted &&
+            // A later 2xx success only proves the EXPIRED PROPOSAL was
+            // revalidated when it names the same proposal/operation that
+            // was actually rejected for a stale generation. An unrelated
+            // generation>=2 success (different operation, or no prior
+            // stale rejection at all) must stay unverified.
+            state.staleGenRejectedEmitted &&
+            state.staleRejectedProposalHash !== null &&
+            proposalCorrelationHash(taggedObs) ===
+              state.staleRejectedProposalHash
           ) {
             state.proposalRevalidatedEmitted = true;
             recordEvent({
@@ -272,12 +290,12 @@ export function createLiveObservationBridge({
           }
         } else if (
           targetCaseId === "VA-R06" &&
-          (taggedObs.status_code === 409 ||
-            (typeof taggedObs.error_code === "string" &&
-              STALE_ERROR_CODES.has(taggedObs.error_code))) &&
+          typeof taggedObs.error_code === "string" &&
+          STALE_GENERATION_ERROR_CODES.has(taggedObs.error_code) &&
           !state.staleGenRejectedEmitted
         ) {
           state.staleGenRejectedEmitted = true;
+          state.staleRejectedProposalHash = proposalCorrelationHash(taggedObs);
           recordEvent({
             case_id: targetCaseId,
             event_type: "stale_generation_rejected",
