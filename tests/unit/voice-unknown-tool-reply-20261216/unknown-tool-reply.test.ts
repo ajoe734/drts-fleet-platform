@@ -589,6 +589,76 @@ describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: Gemini Live unknown and malformed t
       session.terminate();
     }
   });
+
+  it("replies once per connection generation when the same unknown wire id is reused after reconnect", async () => {
+    const { session, wires, wire } = await createGemini();
+    try {
+      const gen1Before = wire.sent.length;
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            { id: "reused-gem-id", name: "unknown_tool", args: {} },
+            { id: "reused-gem-id", name: "unknown_tool", args: {} },
+          ],
+        },
+      });
+      expect(geminiToolResponses(wire, gen1Before)).toHaveLength(1);
+
+      const reconnected = session.reconnect();
+      const fresh = wires.at(-1)!;
+      fresh.open();
+      fresh.message({ setupComplete: { sessionId: "gem-sess-reused" } });
+      await reconnected;
+
+      const gen2Before = fresh.sent.length;
+      fresh.message({
+        toolCall: {
+          functionCalls: [
+            { id: "reused-gem-id", name: "unknown_tool", args: {} },
+            { id: "reused-gem-id", name: "unknown_tool", args: {} },
+          ],
+        },
+      });
+      expect(geminiToolResponses(fresh, gen2Before)).toHaveLength(1);
+      expect(geminiToolResponses(wire, gen1Before)).toHaveLength(1);
+    } finally {
+      session.terminate();
+    }
+  });
+
+  it("does not leak an unhandled exception when wire send throws during an unknown-tool reply", async () => {
+    const { session, wire, events } = await createGemini();
+    try {
+      wire.send = () => {
+        throw new Error("socket write EPIPE");
+      };
+      expect(() =>
+        wire.message({
+          toolCall: {
+            functionCalls: [
+              { id: "gem-send-fail", name: "unknown_tool", args: {} },
+            ],
+          },
+        }),
+      ).not.toThrow();
+
+      expect(session.isConnected()).toBe(false);
+      expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+      expect(
+        events.filter(
+          (e) =>
+            e.kind === "error" && e.code === "voice_native_transport_error",
+        ),
+      ).toHaveLength(1);
+      expect(
+        events.filter(
+          (e) => e.kind === "ended" && e.reason === "transport_error",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      session.terminate();
+    }
+  });
 });
 
 describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: OpenAI Realtime unknown and malformed tool calls", () => {
@@ -1073,6 +1143,140 @@ describe("VOICE-UNKNOWN-TOOL-REPLY-20261216: OpenAI Realtime unknown and malform
       expect(
         wire.sentJson().filter((f) => f.type === "response.create"),
       ).toHaveLength(2);
+    } finally {
+      session.terminate();
+    }
+  });
+
+  it("scopes pendingToolCalls deduplication to connectGeneration so a reused call_id replies once on the new connection", async () => {
+    const { session, wires, wire, events, emitServer } = await createOpenAi();
+    try {
+      emitServer(wire, {
+        type: "response.created",
+        response: { id: "resp_g1", status: "in_progress" },
+      });
+      emitServer(wire, {
+        type: "response.function_call_arguments.done",
+        response_id: "resp_g1",
+        item_id: "item_g1_1",
+        output_index: 0,
+        call_id: "reused_unknown",
+        name: "unknown_tool",
+        arguments: "{}",
+      });
+      emitServer(wire, {
+        type: "response.function_call_arguments.done",
+        response_id: "resp_g1",
+        item_id: "item_g1_2",
+        output_index: 0,
+        call_id: "reused_unknown",
+        name: "unknown_tool",
+        arguments: "{}",
+      });
+      expect(openAiOutputs(wire)).toHaveLength(1);
+
+      const reconnectPromise = session.reconnect();
+      const fresh = wires.at(-1)!;
+      fresh.open();
+      await reconnectPromise;
+      emitServer(fresh, {
+        type: "session.created",
+        session: { type: "realtime", id: "oai-sess-reused" },
+      });
+      emitServer(fresh, {
+        type: "response.created",
+        response: { id: "resp_g2", status: "in_progress" },
+      });
+      emitServer(fresh, {
+        type: "response.function_call_arguments.done",
+        response_id: "resp_g2",
+        item_id: "item_g2_1",
+        output_index: 0,
+        call_id: "reused_unknown",
+        name: "unknown_tool",
+        arguments: "{}",
+      });
+      emitServer(fresh, {
+        type: "response.function_call_arguments.done",
+        response_id: "resp_g2",
+        item_id: "item_g2_2",
+        output_index: 0,
+        call_id: "reused_unknown",
+        name: "unknown_tool",
+        arguments: "{}",
+      });
+
+      const freshOutputs = openAiOutputs(fresh);
+      expect(freshOutputs).toHaveLength(1);
+      expect((freshOutputs[0]!.item as { call_id: string }).call_id).toBe(
+        "reused_unknown",
+      );
+      expect(
+        JSON.parse((freshOutputs[0]!.item as { output: string }).output),
+      ).toMatchObject({
+        tool: "unknown",
+        error_code: "UNKNOWN_TOOL",
+      });
+      expect(openAiOutputs(wire)).toHaveLength(1);
+
+      session.submitToolResult("reused_unknown", {
+        tool: "list_bookings",
+        outcome: "ok",
+        data: {},
+        correlation_ref: "corr-reused-g2",
+      });
+      expect(openAiOutputs(fresh)).toHaveLength(1);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          kind: "diagnostic",
+          code: "stale_response_ignored",
+          detail: expect.objectContaining({
+            reason: "duplicate_tool_result",
+            callId: "reused_unknown",
+          }),
+        }),
+      );
+    } finally {
+      session.terminate();
+    }
+  });
+
+  it("contains sendClientEvent failure during unknown-tool reply without leaking an unhandled exception", async () => {
+    const { session, wire, events, emitServer } = await createOpenAi();
+    try {
+      emitServer(wire, {
+        type: "response.created",
+        response: { id: "resp_send_fail", status: "in_progress" },
+      });
+      wire.send = () => {
+        throw new Error("socket write EPIPE");
+      };
+
+      expect(() =>
+        emitServer(wire, {
+          type: "response.function_call_arguments.done",
+          response_id: "resp_send_fail",
+          item_id: "item_sf",
+          output_index: 0,
+          call_id: "call_sf",
+          name: "unknown_tool",
+          arguments: "{}",
+        }),
+      ).not.toThrow();
+
+      expect(session.isConnected()).toBe(false);
+      expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+      expect(
+        events.filter(
+          (e) =>
+            e.kind === "error" && e.code === "voice_native_transport_error",
+        ),
+      ).toHaveLength(1);
+      expect(
+        events.filter(
+          (e) => e.kind === "ended" && e.reason === "transport_error",
+        ),
+      ).toHaveLength(1);
     } finally {
       session.terminate();
     }
