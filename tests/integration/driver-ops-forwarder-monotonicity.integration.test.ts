@@ -131,6 +131,22 @@ describe.skipIf(!process.env.DATABASE_URL)(
       return id;
     }
 
+    async function nextTimestampAfter(
+      repo: ForwarderRepository,
+      mirrorOrderId: string,
+      offsetMs = 5_000,
+    ): Promise<string> {
+      const current = await repo.findOrderByMirrorId(mirrorOrderId);
+      const currentMs =
+        current && typeof current.updatedAt === "string"
+          ? Date.parse(current.updatedAt)
+          : Number.NaN;
+      const baseMs = Number.isFinite(currentMs)
+        ? Math.max(Date.now(), currentMs)
+        : Date.now();
+      return new Date(baseMs + offsetMs).toISOString();
+    }
+
     afterEach(async () => {
       const db = databases[0];
       try {
@@ -759,7 +775,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             status: "broadcasted",
             offerEpoch: 1,
             candidateDriverIds: [driverA],
-            updatedAt: "2026-12-15T00:00:01.000Z",
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
           }),
         ],
       });
@@ -862,7 +878,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             offerEpoch: 2,
             candidateDriverIds: [driverA],
             acceptRelayClaims: null,
-            updatedAt: "2026-12-15T00:00:02.000Z",
+            updatedAt: await nextTimestampAfter(repoB, directOrderId),
           }),
         ],
       });
@@ -893,7 +909,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             externalOrderId: `ext-${legacyOrderId}`,
             status: "broadcasted",
             candidateDriverIds: [driverA],
-            updatedAt: "2026-12-15T00:00:01.000Z",
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
           }),
         ],
       });
@@ -940,7 +956,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             candidateDriverIds: [driverA],
             driverActionAudits: [legacyAudit1],
             acceptRelayClaims: null,
-            updatedAt: "2026-12-15T00:00:02.000Z",
+            updatedAt: await nextTimestampAfter(repoA, legacyOrderId),
           }),
         ],
       });
@@ -968,7 +984,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
               offerEpoch: 1,
               candidateDriverIds: [driverA],
               driverActionAudits: [],
-              updatedAt: "2026-12-15T00:00:03.000Z",
+              updatedAt: await nextTimestampAfter(repoB, legacyOrderId),
             }),
           ],
         }),
@@ -984,7 +1000,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             status: "broadcasted",
             offerEpoch: 1,
             candidateDriverIds: [driverA, driverB],
-            updatedAt: "2026-12-15T00:00:10.000Z",
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
           }),
         ],
       });
@@ -1051,7 +1067,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             candidateDriverIds: [driverA],
             driverActionAudits: [rejectAuditB],
             acceptRelayClaims: null,
-            updatedAt: "2026-12-15T00:00:11.000Z",
+            updatedAt: await nextTimestampAfter(repoB, raceOrderId),
           }),
         ],
       });
@@ -1084,7 +1100,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             status: "broadcasted",
             offerEpoch: 1,
             candidateDriverIds: [driverA],
-            updatedAt: "2026-12-15T00:01:00.000Z",
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
           }),
         ],
       });
@@ -1106,6 +1122,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
           true,
         );
         expect(locked?.mirrorOrderId).toBe(dispatchedOrderId);
+        const lockedMs =
+          locked && typeof locked.updatedAt === "string"
+            ? Date.parse(locked.updatedAt)
+            : Number.NaN;
+        const dispatchedAt = new Date(
+          (Number.isFinite(lockedMs)
+            ? Math.max(Date.now(), lockedMs)
+            : Date.now()) + 1_000,
+        ).toISOString();
         return repoA.markAcceptRelayDispatched(
           {
             mirrorOrderId: dispatchedOrderId,
@@ -1113,7 +1138,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             driverId: driverA,
             instanceId: "inst-pg-1",
             claimId: "claim-r15c-1",
-            dispatchedAt: "2026-12-15T00:01:01.000Z",
+            dispatchedAt,
           },
           executor,
         );
@@ -1145,7 +1170,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
                   actionName: "reject_forwarded_order",
                 }),
               ],
-              updatedAt: "2026-12-15T00:01:02.000Z",
+              updatedAt: await nextTimestampAfter(repoB, dispatchedOrderId),
             }),
           ],
         }),

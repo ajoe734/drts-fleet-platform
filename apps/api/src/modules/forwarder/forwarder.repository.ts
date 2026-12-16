@@ -630,6 +630,7 @@ export class ForwarderRepository {
     if (!this.isEnabled()) {
       return "acquired";
     }
+    const nowMs = Date.now();
     const claim: ForwardedOrderAcceptRelayClaim = {
       offerEpoch: input.offerEpoch,
       driverId: input.driverId,
@@ -638,10 +639,10 @@ export class ForwarderRepository {
       claimId: input.claimId,
       state: "claimed",
       dispatchedAt: null,
-      claimedAt: new Date().toISOString(),
+      claimedAt: new Date(nowMs).toISOString(),
     };
     const staleBefore = new Date(
-      Date.now() - ACCEPT_RELAY_CLAIM_STALE_AFTER_MS,
+      nowMs - ACCEPT_RELAY_CLAIM_STALE_AFTER_MS,
     ).toISOString();
     const result = await this.databaseService!.query(
       `

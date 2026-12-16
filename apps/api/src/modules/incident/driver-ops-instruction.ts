@@ -10,7 +10,6 @@ import type {
   ResourceActionDescriptor,
   UnifiedDriverTaskView,
 } from "@drts/contracts";
-import { DRIVER_MATCHING_SUPPRESSION_REASONS } from "@drts/contracts";
 
 /**
  * Maps internal identity actorType values (e.g. `driver_user`) onto the
@@ -70,8 +69,27 @@ export interface PersistedSuppressionRowInput {
   record?: unknown;
 }
 
+// Keep runtime-free of `@drts/contracts` so lightweight CommonJS loaders
+// (e.g. `createUiModuleLoader` in clean CI where `@drts/contracts/dist` is
+// not prebuilt) can transpile `incident.repository.ts` transitively while
+// TypeScript still enforces exact exhaustiveness against the contract type.
+const KNOWN_PUBLIC_SUPPRESSION_REASON_MAP: Record<
+  DriverMatchingSuppressionReason,
+  true
+> = {
+  shift_offline: true,
+  platform_offline: true,
+  platform_reauth_required: true,
+  driver_cert_invalid: true,
+  vehicle_ineligible: true,
+  incident_hold: true,
+  manual_ops_hold: true,
+  external_platform_suspension: true,
+  compliance_hold: true,
+};
+
 const KNOWN_PUBLIC_SUPPRESSION_REASONS = new Set<string>(
-  DRIVER_MATCHING_SUPPRESSION_REASONS,
+  Object.keys(KNOWN_PUBLIC_SUPPRESSION_REASON_MAP),
 );
 
 function toIsoStringOrNull(value: unknown): string | null {
@@ -329,8 +347,7 @@ export function parsePersistedSuppressionRow(
           : true;
 
   const effectiveStart =
-    toIsoStringOrNull(raw?.effectiveStart) ??
-    toIsoStringOrNull(raw?.startsAt);
+    toIsoStringOrNull(raw?.effectiveStart) ?? toIsoStringOrNull(raw?.startsAt);
 
   const updatedAt =
     toIsoStringOrNull(input.updated_at) ??
@@ -341,9 +358,7 @@ export function parsePersistedSuppressionRow(
     expiresAt;
 
   const createdAt =
-    toIsoStringOrNull(raw?.createdAt) ??
-    effectiveStart ??
-    updatedAt;
+    toIsoStringOrNull(raw?.createdAt) ?? effectiveStart ?? updatedAt;
 
   return {
     sourceKey,
@@ -514,7 +529,8 @@ function applyDriverWriteScopeToDescriptor(
   return {
     ...descriptor,
     enabled: false,
-    disabledReasonCode: descriptor.disabledReasonCode ?? "DRIVER_WRITE_FORBIDDEN",
+    disabledReasonCode:
+      descriptor.disabledReasonCode ?? "DRIVER_WRITE_FORBIDDEN",
   };
 }
 
@@ -812,7 +828,10 @@ export function deriveDriverOpsInstructions(
   return Array.from(byId.values());
 }
 
-const OWNED_TASK_ACTION_RISK: Record<DriverTaskAction, ResourceActionDescriptor["riskLevel"]> = {
+const OWNED_TASK_ACTION_RISK: Record<
+  DriverTaskAction,
+  ResourceActionDescriptor["riskLevel"]
+> = {
   accept: "low",
   reject: "medium",
   depart: "low",
@@ -821,7 +840,10 @@ const OWNED_TASK_ACTION_RISK: Record<DriverTaskAction, ResourceActionDescriptor[
   complete: "medium",
 };
 
-const FORWARDED_ALLOWED_ACTIONS = new Set<DriverTaskAction>(["accept", "reject"]);
+const FORWARDED_ALLOWED_ACTIONS = new Set<DriverTaskAction>([
+  "accept",
+  "reject",
+]);
 
 /**
  * Builds backend-authoritative `ResourceActionDescriptor[]` for a task view.
@@ -879,7 +901,8 @@ export function buildTaskAvailableActions(
       ) {
         enabled = false;
         disabledReasonCode =
-          options?.platformBlockedReasonCode ?? "PLATFORM_CANNOT_RECEIVE_ORDERS";
+          options?.platformBlockedReasonCode ??
+          "PLATFORM_CANNOT_RECEIVE_ORDERS";
       } else if (enabled && task.requiresManualFallback) {
         enabled = false;
         disabledReasonCode = "MANUAL_FALLBACK_PENDING";
@@ -928,7 +951,10 @@ export function buildOwnedTaskRecordAvailableActions(
     // Forwarded mirror tasks never expose owned lifecycle actions directly.
     return [];
   }
-  const allowedByStatus: Record<DriverTaskRecord["status"], DriverTaskAction[]> = {
+  const allowedByStatus: Record<
+    DriverTaskRecord["status"],
+    DriverTaskAction[]
+  > = {
     pending_acceptance: ["accept", "reject"],
     accepted: ["depart"],
     enroute_pickup: ["arrived_pickup"],
