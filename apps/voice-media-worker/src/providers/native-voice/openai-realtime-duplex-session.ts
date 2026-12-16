@@ -189,6 +189,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * between reconnects) prevented from being sent immediately -- flushed as
    * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
    * acceptance: "晚到收據保留"). */
+  private applicationEventsPaused = false;
   private readonly pendingApplicationEvents: DurableApplicationEvent[] = [];
   /** Proposed calls and already answered argument errors, keyed to
    * the `connectGeneration` active when it was proposed. `submitToolResult`
@@ -247,6 +248,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private sessionId: string | undefined;
   private sessionReady = false;
   private activeResponseId: string | null = null;
+  private interruptedResponseId: string | null = null;
   // A valid proposal delegates response.create to the route's batch drain.
   // An invalid-only turn has no such drain. Allow one correction until the
   // next caller utterance or a successful proposal, never during confirmation.
@@ -421,6 +423,16 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
+    this.interruptedResponseId = null;
+    this.confirmation = undefined;
+    this.argumentRecovery = "idle";
+    this.correctionAttempted = false;
+    this.utteranceRefs.length = 0;
+    this.pendingUtteranceStarts.clear();
+    // Event IDs (including session.created) belong to one socket. Response
+    // and submitted call replay fences remain session-wide.
+    this.seenEventIds.length = 0;
+    this.seenEventIdSet.clear();
     if (previous) {
       try {
         previous.close(1000, "reconnecting");
@@ -524,12 +536,16 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           return;
         }
         this.transport = transport;
-        settle();
-        this.sendClientEvent({
-          type: "session.update",
-          session: this.sessionConfig,
-        });
-        this.flushPendingApplicationEvents();
+        try {
+          this.sendClientEvent({
+            type: "session.update",
+            session: this.sessionConfig,
+          });
+          this.flushPendingApplicationEvents();
+          settle();
+        } catch {
+          settle(new Error("Realtime setup failed"));
+        }
       });
 
       transport.addEventListener("error", (event) => {
@@ -560,6 +576,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           // provider, so an unfinished speech-boundary pairing from this
           // transport can never be finalized against the next one's items.
           this.activeResponseId = null;
+          this.interruptedResponseId = null;
           this.pendingUtteranceStarts.clear();
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
@@ -603,6 +620,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     // an established-transport error must not let its response survive
     // into the next connect()'s fresh session either.
     this.activeResponseId = null;
+    this.interruptedResponseId = null;
     this.pendingUtteranceStarts.clear();
     try {
       transport.close(1000, "transport_error");
@@ -791,6 +809,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     });
   }
 
+  setApplicationEventsPaused(paused: boolean): void {
+    this.applicationEventsPaused = paused;
+    if (paused) this.pendingApplicationEvents.length = 0;
+  }
+
   /** Unlike `submitToolResult`, never generation-fenced: a durable
    * application event (an operation receipt, etc.) is a session-level fact
    * that must still reach the conversation after a reconnect, not a
@@ -801,6 +824,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * (VCS-OPENAI-001 acceptance: "晚到收據保留"). */
   appendApplicationEvent(event: DurableApplicationEvent): void {
     this.assertNotTerminated();
+    if (this.applicationEventsPaused) return;
     if (!this.transport) {
       this.pendingApplicationEvents.push(event);
       return;
@@ -855,12 +879,15 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       );
     }
     this.argumentRecovery = "suppressed";
+    this.interruptedResponseId = target;
     this.sendClientEvent({ type: "response.cancel", response_id: target });
   }
 
   async truncate(itemId: string, audioEndMs: number) {
     this.assertNotTerminated();
+    const transport = this.transport;
     const record = await this.bridge.handleBargeIn(itemId, audioEndMs);
+    if (this.transport !== transport) return record;
     this.sendClientEvent({
       type: "conversation.item.truncate",
       item_id: itemId,
@@ -878,6 +905,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
+    this.interruptedResponseId = null;
     this.cancelPendingTransport();
     if (transport) {
       try {
@@ -922,7 +950,13 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     const withId: OpenAiRealtimeGaClientEvent = event.event_id
       ? event
       : { ...event, event_id: `cevt_${++this.clientEventSeq}` };
-    this.transport.send(JSON.stringify(withId));
+    const transport = this.transport;
+    try {
+      transport.send(JSON.stringify(withId));
+    } catch (error) {
+      this.failEstablishedTransport(transport, "Realtime send failed");
+      throw error;
+    }
   }
 
   private emit(event: NativeVoiceDuplexEvent): void {
@@ -1084,6 +1118,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         }
         this.argumentRecovery = "idle";
         this.activeResponseId = responseId;
+        this.interruptedResponseId = null;
         this.knownResponseIds.add(responseId);
         this.emit({ kind: "response_started", responseId });
         return;
@@ -1122,7 +1157,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           id.length > 0 &&
           id.trim() === id &&
           id.length <= 155;
-        if (this.pendingToolCalls.has(id)) {
+        const existingCall = this.pendingToolCalls.get(id);
+        if (
+          existingCall &&
+          (isolated || existingCall.generation === this.connectGeneration)
+        ) {
           if (isolated) pending.ambiguous = true;
           return;
         }
@@ -1146,7 +1185,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             feedback &&
             validId &&
             !isolated &&
-            this.activeResponseId === event.response_id
+            this.activeResponseId === event.response_id &&
+            this.interruptedResponseId !== event.response_id
           ) {
             this.trackPendingToolCall(id, true);
             if (this.argumentRecovery === "idle")
@@ -1214,6 +1254,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           return;
         }
         this.activeResponseId = null;
+        this.interruptedResponseId = null;
         const pending = this.confirmation;
         if (pending && pending.responseId === responseId) {
           this.confirmation = undefined;
@@ -1288,6 +1329,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       case "input_audio_buffer.speech_started":
         this.argumentRecovery = "suppressed";
         this.correctionAttempted = false;
+        if (this.activeResponseId) {
+          this.interruptedResponseId = this.activeResponseId;
+        }
         // Always track/emit causal speech-boundary events even when input
         // transcripts are disabled so utterance correlation and barge-in
         // never depend on ASR text.

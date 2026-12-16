@@ -528,6 +528,14 @@ async function main(
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
+        ...(voiceApiClient
+          ? {
+              providerRecovery: {
+                api: voiceApiClient,
+                signal: hostedAccessAbortController.signal,
+              },
+            }
+          : {}),
         ...(nativeOutput ? { outputAuthority: nativeOutput } : {}),
         ...(bookingReadbackPlayer
           ? { playReadback: bookingReadbackPlayer }

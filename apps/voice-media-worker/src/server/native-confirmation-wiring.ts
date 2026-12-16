@@ -111,6 +111,7 @@ export function createNativeToolCallExecutor(
     };
     const { session } = await voiceApiClient.getSession(sessionId, signal);
     requireCurrentConnection();
+    meta?.checkSession?.(session);
     const scopes: VoiceCapabilityScope[] = [
       "session_execute",
       scopeForVoiceTool(toolCall.name),
@@ -148,6 +149,7 @@ export function createNativeToolCallExecutor(
       ? AbortSignal.any([signal, meta!.confirmationSignal!])
       : signal;
     try {
+      meta?.onDispatch?.();
       return await voiceApiClient.executeToolCall(
         sessionId,
         capability.token,
@@ -596,7 +598,9 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
     });
 
     try {
-      await duplexSession.connect();
+      // Abort must reach finally even if the isolated socket never opens.
+      // terminate() there also settles the outstanding connect attempt.
+      await Promise.race([duplexSession.connect(), readyPromise]);
       if (signal.aborted) return false;
       if (!duplexSession.isConnected()) {
         await readyPromise;

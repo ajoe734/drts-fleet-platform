@@ -622,6 +622,10 @@ const UPDATE_VALUE = `For locality, landmark or entrance_description use a strin
 const PHONE_RULE = "After trimming, optional + followed by 8-15 ASCII digits.";
 const CHANGE_RULE = "Supply at least one listed change.";
 const CASE_RULE = "At least one of case_ref or hint is required.";
+const LOCATION_REF_RULE =
+  "Must be the location_ref returned by a successful resolve_location select call. A candidate_ref, location_task_ref, or address text is never valid here.";
+const RESOLVE_LOCATION_SELECT_GUIDANCE =
+  "search and refine only return candidates in data.candidates; they never set data.location_ref. To obtain location_ref, call mode=select with the same location_task_ref, expected_resolution_version equal to the response's resolution_version, and a candidate_ref taken from data.candidates. Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Call select directly, without a separate disambiguation question, only when data.candidates has exactly one entry that already matches what the caller described.";
 const APPEND_RULE = "append requires case_ref. It is optional for create.";
 
 const TIMING_JSON_SCHEMA = {
@@ -635,9 +639,14 @@ const TIMING_JSON_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const LOCATION_REF_PARAMETER = {
+  ...REF,
+  description: `${REF.description} ${LOCATION_REF_RULE}`,
+};
+
 const BOOKING_FIELDS = {
-  pickup_location_ref: REF,
-  dropoff_location_ref: REF,
+  pickup_location_ref: LOCATION_REF_PARAMETER,
+  dropoff_location_ref: LOCATION_REF_PARAMETER,
   pickup_point_ref: REF,
   timing: TIMING_JSON_SCHEMA,
   passenger_count: { type: "integer", description: "1-8." },
@@ -657,8 +666,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   resolve_location: {
     name: "resolve_location",
     argSchema: voiceAgentToolArgsSchemas.resolve_location,
-    description:
-      "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates.",
+    description: `Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates. ${RESOLVE_LOCATION_SELECT_GUIDANCE}`,
     executionMode: "read",
     allowedInHandoffWait: true,
     concurrency: "serialized_state",
@@ -1167,6 +1175,7 @@ function argumentGuidance(
       return [
         fields,
         change ? CHANGE_RULE : "",
+        `${change ? "changes.pickup_location_ref/dropoff_location_ref" : "pickup_location_ref/dropoff_location_ref"} — ${LOCATION_REF_RULE}`,
         `${change ? "changes.timing (if used)" : "timing"} — ${timingFields.guidance(timing)}`,
         isArgumentObject(timing) && timing.mode === "on_demand"
           ? "Omit pickup_at and time_zone."
@@ -1193,24 +1202,43 @@ function argumentGuidance(
   }
 }
 
-/** Both native transports use the same strict execution contract. Invalid
- * envelopes and undeclared names cannot be correlated to a declared tool. */
+const UNKNOWN_TOOL_ERROR_MESSAGE = `Tool does not exist. Use only declared tools: ${VOICE_AGENT_TOOL_NAMES.join(", ")}.`;
+
+/** Both native transports use the same strict execution contract. Every
+ * rejected call produces fixed, safe feedback derived solely from the
+ * declared catalog so the provider is never left waiting in silence. */
 export function parseVoiceProviderToolCall(name: unknown, args: unknown) {
   const parsed = voiceAgentToolCallSchema.safeParse({ name, args });
   if (parsed.success) return parsed;
   const tool = VOICE_AGENT_TOOL_NAMES.find((candidate) => candidate === name);
-  const feedback =
-    tool && isArgumentObject(args)
-      ? {
-          tool,
-          outcome: "invalid_input",
-          error_code: "INVALID_TOOL_ARGUMENTS",
-          error_message: `Use only declared fields. Omit unused fields. ${argumentGuidance(tool, args)}`,
-          retryable: true,
-          data: {},
-        }
-      : undefined;
-  return { success: false, feedback } as const;
+  if (tool) {
+    const objectArgs = isArgumentObject(args);
+    const error_message = objectArgs
+      ? `Use only declared fields. Omit unused fields. ${argumentGuidance(tool, args)}`
+      : `Arguments must be a JSON object. Use only declared fields. Omit unused fields. ${argumentGuidance(tool, {})}`;
+    return {
+      success: false,
+      feedback: {
+        tool,
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+        error_message,
+        retryable: true,
+        data: {},
+      },
+    } as const;
+  }
+  return {
+    success: false,
+    feedback: {
+      tool: "unknown",
+      outcome: "invalid_input",
+      error_code: "UNKNOWN_TOOL",
+      error_message: UNKNOWN_TOOL_ERROR_MESSAGE,
+      retryable: false,
+      data: {},
+    },
+  } as const;
 }
 
 /** Authenticated media-worker metadata; never populated from model tool args.

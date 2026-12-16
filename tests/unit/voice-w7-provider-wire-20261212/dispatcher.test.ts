@@ -86,6 +86,10 @@ it("requires complete, schema-valid OpenAI arguments before the first dispatch a
       expected.map((reply) => ({ type: "function_call_output", ...reply })),
     );
   };
+  const malformedJson = {
+    call_id: "bad-json",
+    output: { outcome: "invalid_input", error_code: "INVALID_TOOL_ARGUMENTS" },
+  };
   const rejection = {
     call_id: "bad-schema",
     output: { outcome: "invalid_input", error_code: "INVALID_TOOL_ARGUMENTS" },
@@ -100,12 +104,12 @@ it("requires complete, schema-valid OpenAI arguments before the first dispatch a
   expect(dispatches).toEqual([]);
   socket.frame({ ...done("bad-json"), arguments: '{"query":' });
   await tick();
-  expectReplies();
+  expectReplies(malformedJson);
   const invalid = done("bad-schema", "search_service_knowledge", { query: 34 });
   socket.frame(invalid);
   await tick();
   expect(dispatches).toEqual([]);
-  expectReplies(rejection);
+  expectReplies(malformedJson, rejection);
   socket.frame({ ...invalid, event_id: "replayed-bad-schema" });
   socket.frame({ ...delta, event_id: "second-fragment", delta: 'question"}' });
   await tick();
@@ -128,13 +132,13 @@ it("requires complete, schema-valid OpenAI arguments before the first dispatch a
   expect(
     events.filter((e) => e.event_id_sha256 === digest(complete.event_id)),
   ).toHaveLength(2);
-  expectReplies(rejection);
+  expectReplies(malformedJson, rejection);
   await release("first-call");
   expect(events.at(-1)?.event_type).toBe("tool_result_sent");
-  expectReplies(rejection, success);
+  expectReplies(malformedJson, rejection, success);
   socket.frame({ ...complete, event_id: "replayed-after-output" });
   await tick();
-  expectReplies(rejection, success);
+  expectReplies(malformedJson, rejection, success);
   finish();
   await tick();
   expect(events.slice(-2).map((e) => e.event_type)).toEqual([
@@ -144,7 +148,7 @@ it("requires complete, schema-valid OpenAI arguments before the first dispatch a
   expect(dispatches).toEqual([
     { call: "first-call", afterSequence: observed.sequence },
   ]);
-  expectReplies(rejection, success);
+  expectReplies(malformedJson, rejection, success);
   expect(events.filter((e) => e.event_type === "response_create")).toHaveLength(
     1,
   );
