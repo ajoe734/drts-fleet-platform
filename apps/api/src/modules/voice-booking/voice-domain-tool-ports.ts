@@ -1930,6 +1930,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "Cannot bind the proposal to an unsubmitted action in this session.",
         trusted.executionRef,
       );
+    // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: when prepare_booking's
+    // pickup/dropoff stops do not already share one still-unbound task, the
+    // caller retrying the identical prepare_booking call (as happened in
+    // hosted run 49733750833) only ever gets the same rejection again. Name
+    // the one concrete step the current worker can actually carry out --
+    // no passenger input, address, phone, internal ref or exception detail.
+    const taskBindingConflict = () =>
+      this.rejected(
+        tool,
+        "RESOURCE_NOT_ACCESSIBLE",
+        "These two locations do not belong to the same unsubmitted booking. Call resolve_location to search and select again for the location that needs correcting, then retry prepare_booking with its new location_ref. If you already have a prepare_booking result, pass that result's task_ref instead.",
+        trusted.executionRef,
+        {},
+        ["resolve_location"],
+      );
     const matchesIntent = (intent: VoiceIntentRecord, operationRef: string) =>
       intent.voiceSessionId === sid &&
       intent.taskRef === taskRef &&
@@ -2190,6 +2205,114 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         !stops?.task_ref &&
         owners.length > 0 &&
         owners.every((row) => !intents.some((i) => i.taskRef === row.taskRef));
+      // VOICE-PREPARE-BOOKING-TASK-BINDING-20261216: a caller that omits
+      // task_ref on resolve_location(search) gets a brand-new task per
+      // call, so pickup and dropoff each still land on their own
+      // still-collecting, still-unbound task. prepare_booking omitting
+      // task_ref then mints yet another task neither stop belongs to; and a
+      // caller correcting one stop before confirmation re-sends the
+      // *explicit* task_ref prepare_booking already returned, while the
+      // other, untouched stop still physically belongs to its own original
+      // placeholder task (location_task.task_ref is never rewritten). Let
+      // either shape merge through only when *neither* owner already
+      // belongs to this call's own task (a partial match -- one owner
+      // already this task's own, the other borrowed from some unrelated
+      // task -- must still fall through to the existing checks below; VA-R06
+      // AD's "mixed" case depends on that) and each owner is still a fresh,
+      // unbound booking placeholder (no intent, no operation, no active
+      // proposal of its own) that the live snapshot already recorded, whose
+      // selected location is not claimed -- as of right now in the
+      // database, not a possibly-stale snapshot, and excluding this call's
+      // own task's current proposal -- by any other task's still-live
+      // proposal. Two owners that already share one task need no merge and
+      // are rejected here on purpose: that pair must be prepared under its
+      // own task_ref instead, never re-split onto a third. Never by
+      // relaxing version/expiry/scope/session checks, which stay enforced
+      // by `owners` (selectedStopOwners) above.
+      const unboundSelectedStopOwner = async (
+        row: (typeof owners)[number],
+        excludeTaskRef: string,
+      ) => {
+        const locationRef = row.locationRef;
+        const ownerTask = tasks.find((t) => t.taskRef === row.taskRef);
+        if (
+          !locationRef ||
+          !ownerTask ||
+          ownerTask.kind !== "booking" ||
+          ownerTask.status !== "collecting" ||
+          ownerTask.operationRef ||
+          ownerTask.activeProposalRef ||
+          !restored?.snapshot.content.locationTaskRefs?.includes(
+            row.locationTaskRef,
+          ) ||
+          intents.some((i) => i.taskRef === row.taskRef)
+        )
+          return false;
+        // A still-draft intent's latest proposal still owns its evidence
+        // even after respond_to_confirmation(decision:"correct") invalidates
+        // that one proposal version -- the task itself has not been
+        // abandoned, it is waiting on a corrected re-prepare under its own
+        // task_ref. Excluding every invalidated row here would let an
+        // omitted-task_ref retry mint a second, duplicate draft over the
+        // same stop instead of being forced back onto the original task_ref.
+        const { rows: liveClaims } = await tx.query<{ claimed: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM voice.proposal p
+             JOIN voice.intent vi ON vi.intent_id = p.intent_id
+             WHERE p.voice_session_id = $1
+               AND p.task_ref <> $2
+               AND p.location_evidence_refs ? $3
+               AND (
+                 p.status NOT IN ('invalidated', 'expired')
+                 OR (
+                   vi.status IN ('drafting', 'collecting', 'qualified')
+                   AND p.proposal_version = (
+                     SELECT MAX(p2.proposal_version) FROM voice.proposal p2
+                     WHERE p2.intent_id = p.intent_id
+                       AND p2.operation_ref = p.operation_ref
+                   )
+                 )
+               )
+           ) AS claimed`,
+          [sid, excludeTaskRef, locationRef],
+        );
+        return !liveClaims[0]?.claimed;
+      };
+      let unboundSelectedStops =
+        tool === "prepare_booking" &&
+        owners.length === 2 &&
+        owners[0]!.taskRef !== owners[1]!.taskRef &&
+        owners.every((row) => row.taskRef !== taskRef) &&
+        // An explicit task_ref may only merge in someone else's unbound
+        // placeholders when it is itself either brand new (task_ref
+        // omitted) or the D3 correction shape (already prepared, with its
+        // own active proposal) -- never an invented/hijacked/explicit
+        // task_ref that never earned that shape.
+        (!stops?.task_ref ||
+          (!!task?.operationRef && !!task?.activeProposalRef));
+      if (unboundSelectedStops && stops?.task_ref) {
+        // Even in the D3 shape, this task_ref must never have resolved a
+        // stop directly under its own task_ref -- otherwise an explicit
+        // task_ref that already owns its own prepared draft's stops could
+        // have those stops silently overwritten by an unrelated pair of
+        // fresh placeholders.
+        const { rows: ownLocationTaskRows } = await tx.query<{
+          location_task_ref: string;
+        }>(
+          `SELECT location_task_ref FROM voice.location_task
+           WHERE voice_session_id = $1 AND task_ref = $2 LIMIT 1`,
+          [sid, taskRef],
+        );
+        if (ownLocationTaskRows.length > 0) unboundSelectedStops = false;
+      }
+      if (unboundSelectedStops) {
+        for (const row of owners) {
+          if (!(await unboundSelectedStopOwner(row, taskRef))) {
+            unboundSelectedStops = false;
+            break;
+          }
+        }
+      }
       if (
         !sameTask &&
         !orphanSeededStops &&
@@ -2231,7 +2354,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           proposal: VoiceProposalRecord,
         ): Promise<boolean> => {
           const borrowsFromOther = owners.some(
-            (row) => row.taskRef === otherTaskRef,
+            (row) =>
+              row.taskRef === otherTaskRef ||
+              (row.locationRef != null &&
+                proposal.locationEvidenceRefs.includes(row.locationRef)),
           );
           if (
             borrowsFromOther &&
@@ -2416,9 +2542,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         if (
           !sameTask &&
           !orphanSeededStops &&
+          !unboundSelectedStops &&
           !owners.some((row) => compared.has(row.taskRef))
         )
-          return conflict();
+          return taskBindingConflict();
       }
       const directGen1Edit = directGen1NoSnapshot && matches.length > 0;
       if (
@@ -2635,8 +2762,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           active.proposalId !== prior.proposalId) ||
         prior.payload.rebook ||
         // A distinct departure which reused a stop can renew the proven
-        // journey, but cannot borrow different selections or time.
+        // journey, but cannot borrow different selections or time -- unless
+        // this call's owners were just proven (above) to still be this
+        // task's own, still-unbound placeholders, in which case this is a
+        // pre-confirmation correction of this very booking's own stops, not
+        // a borrow from another trip.
         (!sameTask &&
+          !unboundSelectedStops &&
           (prior.locationEvidenceRefs.length !==
             details.locationEvidenceRefs.length ||
             prior.locationEvidenceRefs.some(
