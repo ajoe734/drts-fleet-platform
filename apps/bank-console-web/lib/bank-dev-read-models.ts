@@ -69,6 +69,13 @@ type ApiSettlementStatementRecord = {
     issuerAuthorizationRef?: string;
     cardholder_ref_masked?: string;
     cardholderRefMasked?: string;
+    disputed?: boolean;
+    dispute_issue_id?: string | null;
+    disputeIssueId?: string | null;
+    dispute_status?: string | null;
+    disputeStatus?: string | null;
+    dispute_summary?: string | null;
+    disputeSummary?: string | null;
   }>;
   totals?: {
     trip_count?: number;
@@ -120,14 +127,32 @@ type ApiSettlementStatementRecord = {
     kind?: "settlement_statement";
     manifest_hash?: string;
     manifestHash?: string;
-  };
+    available?: boolean;
+    content_type?: string | null;
+    contentType?: string | null;
+    filename?: string | null;
+    signed_at?: string | null;
+    signedAt?: string | null;
+    expires_at?: string | null;
+    expiresAt?: string | null;
+    expired?: boolean;
+  } | null;
   artifactRef?: {
     artifact_id?: string;
     artifactId?: string;
     kind?: "settlement_statement";
     manifest_hash?: string;
     manifestHash?: string;
-  };
+    available?: boolean;
+    content_type?: string | null;
+    contentType?: string | null;
+    filename?: string | null;
+    signed_at?: string | null;
+    signedAt?: string | null;
+    expires_at?: string | null;
+    expiresAt?: string | null;
+    expired?: boolean;
+  } | null;
   generated_at?: string;
   generatedAt?: string;
   issued_at?: string;
@@ -154,6 +179,11 @@ export type BankStatement = {
   totalIssuerPayableAmount: number;
   totalTrips: number;
   signedArtifactHref: string;
+  artifactAvailable: boolean;
+  artifactContentType: string | null;
+  artifactFilename: string | null;
+  artifactManifestHash: string | null;
+  artifactExpiresAt: string | null;
   artifactExpired: boolean;
   trips: Array<{
     tripId: string;
@@ -169,6 +199,9 @@ export type BankStatement = {
     artifactDownloadHref: string;
     disputeHref: string;
     disputed: boolean;
+    disputeIssueId: string | null;
+    disputeStatus: string | null;
+    disputeSummary: string | null;
   }>;
 };
 
@@ -577,25 +610,34 @@ async function loadCoreBankData(
       "api/tenant/service-programs",
       tenantId,
       actorId,
+      role,
     ),
     bankApiGetList<TenantProgramUsageRecord>(
       "api/tenant/program-usage",
       tenantId,
       actorId,
+      role,
     ),
     bankApiGetList<OwnedOrderRecord>(
       "api/tenant/orders?serviceProduct=credit_card_airport_transfer",
       tenantId,
       actorId,
+      role,
     ),
-    bankApiGetList<unknown>("api/tenant/contracts", tenantId, actorId),
+    bankApiGetList<unknown>("api/tenant/contracts", tenantId, actorId, role),
     bankApiGetList<ApiSettlementStatementRecord>(
       "api/tenant/settlement-statements",
       tenantId,
       actorId,
+      role,
     ),
     includeAudit
-      ? bankApiGetList<AuditLogRecord>("api/tenant/audit", tenantId, actorId)
+      ? bankApiGetList<AuditLogRecord>(
+          "api/tenant/audit",
+          tenantId,
+          actorId,
+          role,
+        )
       : Promise.resolve([] as AuditLogRecord[]),
   ]);
 
@@ -664,11 +706,50 @@ export function mapStatementsFromApi(
     const tripCount =
       totals?.trip_count ?? totals?.tripCount ?? statement.lines?.length ?? 0;
 
-    const artifactRef = statement.artifact_ref ?? statement.artifactRef;
+    const rawArtifactRef = statement.artifact_ref ?? statement.artifactRef;
+    const artifactRef =
+      rawArtifactRef && typeof rawArtifactRef === "object"
+        ? rawArtifactRef
+        : null;
     const artifactId =
       artifactRef?.artifact_id ?? artifactRef?.artifactId ?? statementNo;
+    const artifactManifestHash =
+      artifactRef?.manifest_hash ?? artifactRef?.manifestHash ?? null;
 
     const lines = statement.lines ?? [];
+    const rawContentType =
+      artifactRef?.content_type ?? artifactRef?.contentType ?? null;
+    const parsedContentType =
+      typeof rawContentType === "string" && rawContentType.trim().length > 0
+        ? rawContentType.trim()
+        : null;
+    const rawFilename = artifactRef?.filename ?? null;
+    const parsedFilename =
+      typeof rawFilename === "string" && rawFilename.trim().length > 0
+        ? rawFilename.trim()
+        : null;
+    const hasConfirmedPdfContentType =
+      parsedContentType !== null &&
+      parsedContentType.toLowerCase().split(";")[0]?.trim() ===
+        "application/pdf";
+    const hasConfirmedPdfFilename =
+      parsedFilename !== null &&
+      parsedFilename.toLowerCase().endsWith(".pdf");
+    const artifactAvailable =
+      artifactRef?.available === true &&
+      hasConfirmedPdfContentType &&
+      hasConfirmedPdfFilename;
+    const artifactContentType = artifactAvailable ? parsedContentType : null;
+    const artifactFilename = artifactAvailable ? parsedFilename : null;
+    const artifactExpiresAt =
+      artifactRef?.expires_at ?? artifactRef?.expiresAt ?? null;
+    const parsedArtifactExpiresAt = artifactExpiresAt
+      ? Date.parse(artifactExpiresAt)
+      : Number.NaN;
+    const artifactExpired =
+      artifactRef?.expired === true ||
+      (!Number.isNaN(parsedArtifactExpiresAt) &&
+        parsedArtifactExpiresAt <= Date.now());
     const trips = lines.map((line) => {
       const tripId = line.trip_id ?? line.tripId ?? "trip";
       const tripDate = line.completed_at ?? line.completedAt ?? issuedAt;
@@ -677,6 +758,15 @@ export function mapStatementsFromApi(
       const benefitRef = line.benefit_reference ?? line.benefitReference;
       const cardholderRef =
         line.cardholder_ref_masked ?? line.cardholderRefMasked;
+      const disputeIssueId =
+        line.dispute_issue_id ?? line.disputeIssueId ?? null;
+      const disputeStatus = line.dispute_status ?? line.disputeStatus ?? null;
+      const disputeSummary =
+        line.dispute_summary ?? line.disputeSummary ?? null;
+      const disputed =
+        line.disputed !== undefined
+          ? Boolean(line.disputed)
+          : Boolean(disputeIssueId && disputeStatus !== "resolved");
 
       return {
         tripId,
@@ -691,7 +781,10 @@ export function mapStatementsFromApi(
         cardReferenceMasked: "••••",
         artifactDownloadHref: `/artifacts/trips/${tripId}.pdf`,
         disputeHref: `/statements/${period}?dispute=${tripId}`,
-        disputed: false,
+        disputed,
+        disputeIssueId,
+        disputeStatus,
+        disputeSummary,
       };
     });
 
@@ -710,7 +803,12 @@ export function mapStatementsFromApi(
       ),
       totalTrips: tripCount,
       signedArtifactHref: `/artifacts/statements/${artifactId}.pdf`,
-      artifactExpired: statement.status === "due",
+      artifactAvailable,
+      artifactContentType,
+      artifactFilename,
+      artifactManifestHash,
+      artifactExpiresAt,
+      artifactExpired,
       trips,
     };
   });
@@ -817,11 +915,13 @@ export async function loadBankStatementsData(
         "api/tenant/program-usage",
         tenantId,
         actorId,
+        role,
       ),
       bankApiGetList<ApiSettlementStatementRecord>(
         "api/tenant/settlement-statements",
         tenantId,
         actorId,
+        role,
       ),
     ]);
     const failures: string[] = [];
@@ -894,6 +994,7 @@ export async function loadBankProgramsData(
       "api/tenant/service-programs",
       tenantId,
       actorId,
+      role,
     ).then((records) =>
       records.map(normalizeBankProgramRecord<TenantServiceProgramRecord>),
     ),
@@ -901,6 +1002,7 @@ export async function loadBankProgramsData(
       "api/tenant/program-usage",
       tenantId,
       actorId,
+      role,
     ).then((records) =>
       records.map(normalizeBankProgramRecord<TenantProgramUsageRecord>),
     ),

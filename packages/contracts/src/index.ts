@@ -7,6 +7,7 @@ import type {
   BookingQualification,
 } from "./booking-requirements";
 export * from "./booking-requirements";
+export * from "./subsidy-rule";
 import type { PassengerServiceSelection } from "./passenger-app";
 import { PLATFORM_CODES } from "./platform-codes";
 import type { PlatformCode } from "./platform-codes";
@@ -612,6 +613,7 @@ export interface ServiceAreaAdminMutationResponse {
 
 export const OWNED_ORDER_SPATIAL_AUDIT_REASONS = [
   "booking_creation",
+  "booking_update",
   "legacy_backfill",
 ] as const;
 export type OwnedOrderSpatialAuditReason =
@@ -648,6 +650,8 @@ export interface OwnedOrderSpatialAuditSnapshot {
   snapshotVersion: 1;
   capturedAt: string;
   capturedReason: OwnedOrderSpatialAuditReason;
+  /** Immutable prior route evidence, oldest first; absent on legacy records. */
+  previousSnapshots?: OwnedOrderSpatialAuditSnapshot[];
   actorId: string | null;
   actorType: AuditLogRecord["actorType"];
   surface: GeoResolutionSurface;
@@ -3458,6 +3462,7 @@ export interface CreateTenantBookingCommand {
   vehiclePreference?: string;
   signoffRequired?: boolean;
   benefitReference?: string;
+  /** Required for airport creation or a material airport route update; optional for other products. */
   direction?: "pickup" | "dropoff";
   flightNo?: string;
   terminal?: string;
@@ -3493,6 +3498,7 @@ export interface UpdateTenantBookingCommand {
   vehiclePreference?: string | null;
   signoffRequired?: boolean;
   benefitReference?: string | null;
+  /** Required for airport creation or a material airport route update; optional for other products. */
   direction?: "pickup" | "dropoff";
   flightNo?: string | null;
   terminal?: string | null;
@@ -8088,6 +8094,7 @@ export * from "./platform-codes";
 export * from "./platform-adapter-registry";
 export * from "./iam-policy-catalog";
 export * from "./ui-runtime";
+export * from "./ops-revenue-export";
 export * from "./phase1-delta-supply-eligibility";
 export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";

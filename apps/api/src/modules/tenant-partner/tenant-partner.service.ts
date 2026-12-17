@@ -7,6 +7,8 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 
+import * as jwt from "jsonwebtoken";
+
 import {
   HttpStatus,
   Inject,
@@ -146,6 +148,8 @@ import type {
   PartnerNotificationFailureReason,
   PartnerPassengerNotificationTestWirePayload,
   PartnerPassengerNotificationWirePayload,
+  PlatformTenantModule,
+  ReportJobRecord,
 } from "@drts/contracts";
 import {
   PLATFORM_CURRENCY,
@@ -237,6 +241,7 @@ import {
   ReferenceTokenEligibilityAdapter,
 } from "./reference-token-eligibility.adapter";
 import { computeEndpointFingerprint } from "./partner-notification-fingerprint";
+import { IdempotencyRepository } from "../../common/idempotency";
 import {
   IdentityRepository,
   type TenantOidcProof,
@@ -306,6 +311,27 @@ const DEFAULT_TENANT_SERVICE_PROGRAM_ID = "tenant-program-enterprise-dispatch";
 function isStrictAuthEnvironment(): boolean {
   const environment = detectAuthEnvironment(process.env);
   return environment === "production" || environment === "staging";
+}
+
+function partnerIssuerSessionKeyEnvVar(entrySlug: string): string {
+  const normalized = entrySlug
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `PARTNER_ISSUER_SESSION_KEY_${normalized}`;
+}
+
+/**
+ * Per-entry shared secret used to verify a bank-issuer-signed embed session
+ * (HS256 JWS). Configured only as an env var (never persisted or returned to
+ * any client), mirroring the PARTNER_INGRESS_KEY_* bootstrap convention.
+ */
+function resolvePartnerIssuerSessionSigningKey(
+  entrySlug: string,
+): string | null {
+  const value = process.env[partnerIssuerSessionKeyEnvVar(entrySlug)]?.trim();
+  return value ? value : null;
 }
 
 function cloneReferralRevenueShareRuleSeed(): ReferralRevenueShareRule[] {
@@ -452,6 +478,12 @@ type PartnerEligibilityExecutionResult = {
 };
 
 type OrderFeedProvider = () => OwnedOrderRecord[];
+
+type ReportJobsReadinessProvider = (tenantId: string) => ReportJobRecord[];
+
+type TenantModulesReadinessProvider = (
+  tenantId: string,
+) => PlatformTenantModule[];
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -1426,6 +1458,11 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
 
   private orderFeedProvider: OrderFeedProvider = () => [];
 
+  private reportJobsReadinessProvider: ReportJobsReadinessProvider = () => [];
+
+  private tenantModulesReadinessProvider: TenantModulesReadinessProvider =
+    () => [];
+
   private userRoles = USER_ROLE_SEED.map((userRole) =>
     this.cloneUserRole(userRole),
   );
@@ -1533,6 +1570,9 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
     @Optional()
     @Inject(FleetPartnerRepository)
     private readonly fleetPartnerRepository?: FleetPartnerRepository,
+    @Optional()
+    @Inject(IdempotencyRepository)
+    private readonly idempotencyRepository: IdempotencyRepository = new IdempotencyRepository(),
   ) {
     this.securityEventsService =
       securityEventsService instanceof SecurityEventsService
@@ -1857,6 +1897,22 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
 
   registerOrderFeedProvider(provider: OrderFeedProvider) {
     this.orderFeedProvider = provider;
+  }
+
+  registerReportJobsProvider(provider: ReportJobsReadinessProvider) {
+    this.reportJobsReadinessProvider = provider;
+  }
+
+  registerTenantModulesProvider(provider: TenantModulesReadinessProvider) {
+    this.tenantModulesReadinessProvider = provider;
+  }
+
+  listReportJobsForReadiness(tenantId: string): ReportJobRecord[] {
+    return this.reportJobsReadinessProvider(tenantId);
+  }
+
+  listTenantModulesForReadiness(tenantId: string): PlatformTenantModule[] {
+    return this.tenantModulesReadinessProvider(tenantId);
   }
 
   isPersistenceEnabled() {
@@ -6788,7 +6844,15 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
             },
             requestId,
           );
-    const partnerUserRef = command.partnerUserRef?.trim();
+    let partnerUserRef = command.partnerUserRef?.trim() ?? "";
+    if (options?.allowInternalBootstrap) {
+      partnerUserRef = await this.resolveVerifiedEmbedPartnerUserRef(
+        bootstrap.partnerEntry,
+        partnerUserRef,
+        command.issuerSession,
+        requestId,
+      );
+    }
     if (!partnerUserRef) {
       throw new ApiRequestError(
         HttpStatus.BAD_REQUEST,
@@ -6850,6 +6914,137 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         ],
       },
     };
+  }
+
+  /**
+   * Resolves the authoritative partnerUserRef for an internal-bootstrap
+   * (no-apiKey) embed handoff. In strict (production/staging) environments
+   * this requires a valid bank-issuer-signed embed session bound to this
+   * entrySlug, with signature, expiry, and single-use (jti) enforced here --
+   * the raw query-string partnerUserRef supplied by the browser is never
+   * trusted on its own. Outside strict environments, when no issuerSession is
+   * presented, the legacy demo/dev bootstrap (bare partnerUserRef) remains
+   * available and is recorded as such for auditability.
+   */
+  private async resolveVerifiedEmbedPartnerUserRef(
+    entry: PartnerChannelEntryRecord,
+    rawPartnerUserRef: string,
+    issuerSession: string | undefined,
+    requestId: string | undefined,
+  ): Promise<string> {
+    const strict = isStrictAuthEnvironment();
+    const trimmedSession = issuerSession?.trim();
+
+    if (!trimmedSession) {
+      if (strict) {
+        this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
+          reason: "issuer_session_required",
+        });
+        throw new ApiRequestError(
+          HttpStatus.UNAUTHORIZED,
+          "PARTNER_ISSUER_SESSION_REQUIRED",
+          "A bank-issuer-signed embed session is required to bootstrap an embedded partner session in this environment.",
+          { entrySlug: entry.entrySlug },
+        );
+      }
+      this.recordPartnerIngressAttempt(entry, requestId, "accepted", {
+        reason: "issuer_session_demo_bootstrap",
+        partnerUserRef: rawPartnerUserRef || null,
+      });
+      return rawPartnerUserRef;
+    }
+
+    const signingKey = resolvePartnerIssuerSessionSigningKey(entry.entrySlug);
+    if (!signingKey) {
+      this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
+        reason: "issuer_session_key_not_configured",
+      });
+      throw new ApiRequestError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        "PARTNER_ISSUER_KEY_NOT_CONFIGURED",
+        "Issuer-signed embed session verification is not configured for this partner entry.",
+        {
+          entrySlug: entry.entrySlug,
+          requiredEnv: partnerIssuerSessionKeyEnvVar(entry.entrySlug),
+        },
+      );
+    }
+
+    let decoded: jwt.JwtPayload;
+    try {
+      decoded = jwt.verify(trimmedSession, signingKey, {
+        algorithms: ["HS256"],
+      }) as jwt.JwtPayload;
+    } catch (error) {
+      const expired = error instanceof jwt.TokenExpiredError;
+      this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
+        reason: expired ? "issuer_session_expired" : "issuer_session_invalid",
+      });
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        expired
+          ? "PARTNER_ISSUER_SESSION_EXPIRED"
+          : "PARTNER_ISSUER_SESSION_INVALID",
+        expired
+          ? "The bank-issuer-signed embed session has expired."
+          : "The bank-issuer-signed embed session is invalid.",
+        { entrySlug: entry.entrySlug },
+      );
+    }
+
+    const claimedEntrySlug =
+      typeof decoded.entrySlug === "string" ? decoded.entrySlug.trim() : "";
+    const claimedPartnerUserRef =
+      typeof decoded.partnerUserRef === "string"
+        ? decoded.partnerUserRef.trim()
+        : "";
+    const jti = typeof decoded.jti === "string" ? decoded.jti.trim() : "";
+
+    if (!claimedPartnerUserRef || !jti || claimedEntrySlug !== entry.entrySlug) {
+      this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
+        reason: "issuer_session_invalid",
+      });
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        "PARTNER_ISSUER_SESSION_INVALID",
+        "The bank-issuer-signed embed session is invalid.",
+        { entrySlug: entry.entrySlug },
+      );
+    }
+
+    const { inserted } = await this.idempotencyRepository.createProcessing({
+      scope: `partner_issuer_embed_session:${entry.entrySlug}`,
+      idempotencyKey: jti,
+      actorId: claimedPartnerUserRef,
+      requestPath: "partner/ingress/handoff",
+      payloadHash: createHash("sha256").update(trimmedSession).digest("hex"),
+    });
+
+    if (!inserted) {
+      this.recordPartnerIngressAttempt(entry, requestId, "rejected", {
+        reason: "issuer_session_replayed",
+      });
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        "PARTNER_ISSUER_SESSION_REPLAYED",
+        "The bank-issuer-signed embed session has already been used.",
+        { entrySlug: entry.entrySlug },
+      );
+    }
+
+    await this.idempotencyRepository.complete({
+      scope: `partner_issuer_embed_session:${entry.entrySlug}`,
+      idempotencyKey: jti,
+      statusCode: 200,
+      responseBody: { consumedAt: new Date().toISOString() },
+    });
+
+    this.recordPartnerIngressAttempt(entry, requestId, "accepted", {
+      reason: "issuer_session_verified",
+      partnerUserRef: claimedPartnerUserRef,
+    });
+
+    return claimedPartnerUserRef;
   }
 
   async issueReferralEmbedHandoffArtifact(

@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { verifyCallbackContact } from "../voice-r03-callback-recipient-20261210/verified-callback";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -23,6 +25,7 @@ import {
 } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
@@ -185,7 +188,6 @@ function createConversationalHarness() {
     },
   ];
   const applicationEvents: Array<Record<string, unknown>> = [];
-  const callbacks: Array<Record<string, unknown>> = [];
   const cases = new Map<
     string,
     { caseNo: string; description: string; notes: string[] }
@@ -193,19 +195,6 @@ function createConversationalHarness() {
   const orders = new Map<string, OwnedOrderRecord>([[ORDER_ID, createOrder()]]);
 
   const identityGrants = new Map<string, Record<string, unknown>>([
-    [
-      "grant_cb_1",
-      {
-        grantId: "grant_cb_1",
-        grantRef: "grant_cb_1",
-        voiceSessionId: SESSION_ID,
-        purpose: "callback_contact",
-        contactRef: "contact_verified_1",
-        maskedDestination: "0912-***-678",
-        status: "verified",
-        createdAt: new Date().toISOString(),
-      },
-    ],
     [
       "grant_refund_1",
       {
@@ -248,6 +237,8 @@ function createConversationalHarness() {
     findResourceScopeById: vi.fn(async (id: string) =>
       id === SCOPE_ID
         ? {
+            scopeId: SCOPE_ID,
+            version: 1,
             resourceScopeId: SCOPE_ID,
             status: "active",
             brandId: "brand-taipei-taxi",
@@ -684,7 +675,7 @@ function createConversationalHarness() {
         proposal.status = "accepted";
         const confirmationId = String(proposal.confirmationId);
         const executionResult = input.onConfirmed
-          ? await input.onConfirmed({}, proposal, confirmationId)
+          ? await input.onConfirmed(fakeTx, proposal, confirmationId)
           : undefined;
         return {
           ok: true as const,
@@ -703,6 +694,30 @@ function createConversationalHarness() {
     authenticate: vi.fn(async () => createClaims()),
   } as unknown as VoiceCapabilityGuard;
 
+  // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: create_booking now runs the
+  // formal `qualifyResolved` core (and fails closed instead of silently
+  // skipping dispatch enqueue when `tx`/`commands` are unavailable), so
+  // this harness needs a working transaction executor, command service,
+  // and a resource-scope lookup that actually matches
+  // `VoiceResourceScopeRecord`/the strict ordinary-taxi runtime-mapping
+  // schema. This is a dedicated fixture for the draft service only -- the
+  // pre-existing `repository.findResourceScopeById` mock (used elsewhere in
+  // this file for its own, differently-shaped purpose) is untouched.
+  const fakeTx = { query: vi.fn(async () => ({ rows: [] })) };
+  const commandsService = { enqueue: vi.fn(async () => undefined) };
+  const draftsRepository = {
+    findSessionById: repository.findSessionById,
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: SCOPE_ID,
+      status: "active",
+      version: 1,
+      runtimeMapping: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      },
+    })),
+  };
+
   const domainPorts = new VoiceDomainToolPorts(
     handoffPorts,
     geoService,
@@ -717,8 +732,10 @@ function createConversationalHarness() {
       } as never,
       contacts: {} as never,
       repository,
-      drafts: {
-        areas: {
+      drafts: new VoiceBookingDraftService(
+        draftsRepository as never,
+        { resolve: vi.fn() } as never,
+        {
           evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
             decision: "serviceable" as const,
             serviceProductType: cmd.serviceProductType,
@@ -750,10 +767,22 @@ function createConversationalHarness() {
             reasonCodes: [],
             reasonMessages: [],
           })),
-        },
-      } as never,
+        } as never,
+        {
+          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
+          getRuntimeServiceProductByType: vi.fn((type: string) => ({
+            active: true,
+            timing: type === "taxi_reservation" ? "reservation" : "realtime",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+          assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+        } as never,
+      ),
       confirmation: confirmation as never,
       credential: "test-confirmation-credential",
+      commands: commandsService as never,
     },
     undefined,
     {
@@ -865,13 +894,6 @@ function createConversationalHarness() {
           amountMinor: 150,
         })),
       } as never,
-      callbacks: {
-        createCallback: vi.fn(async (cmd: Record<string, unknown>) => {
-          const task = { taskId: `cb_${callbacks.length + 1}`, ...cmd };
-          callbacks.push(task);
-          return { task };
-        }),
-      } as never,
       handoffService: handoffService as never,
     },
   );
@@ -898,9 +920,50 @@ function createConversationalHarness() {
     handoffService,
     proposals,
     links,
-    callbacks,
     cases,
     applicationEvents,
+    // Carry the current turn (including handoff_wait) into the durable
+    // callback stack. All three calls pass through gateway scope checks.
+    async prepareCallback(
+      args: Omit<
+        Extract<VoiceAgentToolCall, { name: "prepare_callback" }>["args"],
+        "contact_ref"
+      >,
+    ) {
+      const callback = await createCallbackFixture({
+        claims: createClaims(),
+        callId: CALL_ID,
+      });
+      callback.session.conversation_mode = String(
+        sessionState.conversationMode,
+      );
+      callback.session.dialog_state = String(sessionState.dialogState);
+      callback.session.session_version = Number(sessionState.version);
+      const callbackGateway = new VoiceToolGatewayService(
+        guard,
+        callback.repository,
+        new VoiceBookingAuthorizationService(callback.repository),
+        callback.ports,
+        {
+          headers: { authorization: "Bearer test-voice-capability-token" },
+          deadline: Date.now() + 10_000,
+          signal: new AbortController().signal,
+        },
+      );
+      const execute = (toolCall: VoiceAgentToolCall) =>
+        callbackGateway.executeToolCall({
+          toolCall,
+          trustedContext: createTrustedContext({
+            executionRef: randomUUID(),
+            sessionVersion: Number(sessionState.version),
+          }),
+        });
+      const contact_ref = await verifyCallbackContact(execute);
+      return execute({
+        name: "prepare_callback",
+        args: { ...args, contact_ref },
+      });
+    },
     runTool: async (
       name: VoiceAgentToolCall["name"],
       args: Record<string, unknown>,
@@ -1092,6 +1155,18 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
     const scheduledPickupAt = new Date(
       Date.now() + 2 * 3_600_000,
     ).toISOString();
+    // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: create_booking's confirm
+    // effect now runs the same formal qualification core as `qualify()`
+    // (`qualifyResolved` -> `validateBookingRequirements`), which has
+    // always required verified vehicle capability / human handling for a
+    // `required_capabilities` request (SD §6.4) -- previously
+    // create_booking bypassed that validation entirely, so this exact
+    // request (old behavior: accepted and silently booked ordinary_taxi
+    // despite the wheelchair request) would now be rejected with
+    // `BOOKING_REQUIREMENTS_UNSUPPORTED`. Dropped here since this test
+    // exercises multi-task confirmation-slot handling, not capability
+    // policy; wheelchair-request rejection has its own regression in
+    // tests/unit/voice-r03-qualification-20261210/.
     const prop2 = await h.runTool("prepare_booking", {
       task_ref: "task_trip_2",
       pickup_location_ref: drop1Selected.data.location_ref,
@@ -1102,7 +1177,6 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
         time_zone: "Asia/Taipei",
       },
       passenger_count: 2,
-      required_capabilities: ["wheelchair"],
     });
     expect(prop2.outcome).toBe("ok");
     expect(prop1.data.proposal_ref).not.toBe(prop2.data.proposal_ref);
@@ -1246,9 +1320,8 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
     });
     expect(caseAppend.outcome).toBe("ok");
 
-    const callbackPrep = await h.runTool("prepare_callback", {
+    const callbackPrep = await h.prepareCallback({
       task_ref: "task_cb_1",
-      contact_ref: "contact_verified_1",
       callback_window: "今天下午三點後",
       pending_goal: "確認遺失物協尋結果",
     });
@@ -1276,9 +1349,8 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
       booking_ref: ORDER_ID,
     });
     expect(waitBooking.outcome).toBe("ok");
-    const waitCb = await h.runTool("prepare_callback", {
+    const waitCb = await h.prepareCallback({
       task_ref: "task_cb_wait",
-      contact_ref: "contact_verified_1",
       callback_window: "兩小時內",
       pending_goal: "等待太久改約回撥",
       replace_handoff_ref: handoffRef,

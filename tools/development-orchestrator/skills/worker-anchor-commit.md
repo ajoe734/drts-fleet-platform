@@ -55,9 +55,15 @@ Working tree is **not** a staging area for design intent. Stash is **not** an al
    ```
 
 6. Push the anchor — do not leave it local only:
+
    ```bash
    git push -u origin <lane>/<task-id-kebab>
    ```
+
+   **Rework after a reviewer reopen is different: push once per round.** The PR is already ready for review, so every push starts the full CI. Read all the findings first, keep this round's anchors as local commits, and push after every finding is fixed and the related local tests pass. Push earlier only when:
+   - you are about to yield or end the session, so the work is not left on this machine only; or
+   - what remains can only be checked in hosted CI (for example PostgreSQL or browser tests) and everything that can be checked locally is done.
+
 7. Continue the task. Subsequent anchors on the same branch are allowed and encouraged. When the implementation is ready, apply [AI Collaboration Guide §0.7](../../../AI_COLLABORATION_GUIDE.md#07-交付品質與退修規範), run the required checks, push the final SHA, then hand off that exact SHA with its verification evidence as the candidate.
 
 ## Rules

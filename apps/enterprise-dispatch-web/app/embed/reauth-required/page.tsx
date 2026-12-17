@@ -1,5 +1,6 @@
-import { EnterpriseEmbedStatePage } from "@/components/enterprise-state-page";
+import { EmbedGate } from "@/components/ent-embed-screens";
+import { getServerLocale } from "@/lib/server-locale";
 
-export default function EmbedReauthRequiredPage() {
-  return <EnterpriseEmbedStatePage kind="reauth-required" />;
+export default async function EmbedStatePage() {
+  return <EmbedGate locale={await getServerLocale()} kind="reauth-required" />;
 }

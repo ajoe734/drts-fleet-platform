@@ -1,4 +1,8 @@
-import { defineConfig } from "@playwright/test";
+import { defineConfig, type ReporterDescription } from "@playwright/test";
+import {
+  apiOrigin,
+  routeApiServer,
+} from "./playwright.deterministic-route-suite.config";
 
 const localPartnerBookingBaseURL = "http://localhost:3007";
 const partnerBookingBaseURL =
@@ -10,6 +14,62 @@ const shouldStartLocalPartnerBooking =
   partnerBookingBaseURL === "http://127.0.0.1:3007";
 const skipLocalPartnerBookingWebServer =
   process.env.PARTNER_BOOKING_SKIP_WEBSERVER === "1";
+const useLocalWebServers =
+  shouldStartLocalPartnerBooking && !skipLocalPartnerBookingWebServer;
+const healthyBaseURL = shouldStartLocalPartnerBooking
+  ? "http://127.0.0.1:3007"
+  : partnerBookingBaseURL;
+
+// The bundled map mock lacks the card entry and uses legacy insurance and
+// travel subtypes. Localization needs a host backed by the tenant registry.
+const useRouteRegistry = process.env.PARTNER_BOOKING_ROUTE_REGISTRY === "1";
+if (useRouteRegistry) {
+  const database = URL.parse(process.env.DATABASE_URL ?? "");
+  if (
+    !useLocalWebServers ||
+    !database ||
+    !["localhost", "127.0.0.1"].includes(database.hostname) ||
+    database.pathname !== "/drts_route_suite"
+  ) {
+    throw new Error(
+      "Partner route registry requires local servers and the seeded route database",
+    );
+  }
+}
+const registryBaseURL = "http://127.0.0.1:3307";
+const registryServers = useRouteRegistry
+  ? [
+      routeApiServer,
+      {
+        command: `cd apps/partner-booking-web && AUTH_MODE=test DRTS_API_URL=${apiOrigin} NEXT_PUBLIC_API_URL=/control-plane-proxy DRTS_NEXT_DIST_DIR=.next-registry pnpm exec next dev --webpack --hostname 127.0.0.1 --port 3307`,
+        url: registryBaseURL,
+        reuseExistingServer: false,
+        timeout: 300_000,
+      },
+    ]
+  : [];
+const localizationProject = {
+  name: "partner-booking-localization",
+  testDir: "./tests/tenant-localization",
+  testMatch: /tenant-localization\.spec\.ts$/,
+  grep: /partner booking localization smoke/,
+  fullyParallel: false,
+  use: {
+    baseURL: useRouteRegistry ? registryBaseURL : healthyBaseURL,
+    viewport: { width: 1440, height: 960 },
+  },
+};
+
+const reporters: ReporterDescription[] = [
+  ["list"],
+  ["html", { open: "never" }],
+];
+if (useRouteRegistry) {
+  reporters.push([
+    "json",
+    { outputFile: ".artifacts/partner-booking-results.json" },
+  ]);
+}
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -17,7 +77,7 @@ export default defineConfig({
   fullyParallel: true,
   retries: 0,
   workers: 1,
-  reporter: [["list"], ["html", { open: "never" }]],
+  reporter: reporters,
   use: {
     baseURL: partnerBookingBaseURL,
     trace: "retain-on-failure",
@@ -25,11 +85,7 @@ export default defineConfig({
   projects: [
     {
       name: "healthy",
-      use: {
-        baseURL: shouldStartLocalPartnerBooking
-          ? "http://127.0.0.1:3007"
-          : partnerBookingBaseURL,
-      },
+      use: { baseURL: healthyBaseURL },
     },
     {
       name: "outage",
@@ -40,8 +96,9 @@ export default defineConfig({
             partnerBookingBaseURL),
       },
     },
+    ...(useRouteRegistry || !useLocalWebServers ? [localizationProject] : []),
   ],
-  ...(shouldStartLocalPartnerBooking && !skipLocalPartnerBookingWebServer
+  ...(useLocalWebServers
     ? {
         webServer: [
           {
@@ -65,6 +122,7 @@ export default defineConfig({
             reuseExistingServer: !process.env.CI,
             timeout: 120_000,
           },
+          ...registryServers,
         ],
       }
     : {}),

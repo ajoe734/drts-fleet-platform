@@ -98,7 +98,8 @@ describe("VCS-GEMINI-001: Gemini Live reuses the single VCS-CONTRACT-001 tool re
       const setupMessage = socket.sent[0] as {
         setup: { tools: [{ functionDeclarations: unknown[] }] };
       };
-      const declared = setupMessage.setup.tools[0]!.functionDeclarations as Array<{
+      const declared = setupMessage.setup.tools[0]!
+        .functionDeclarations as Array<{
         name: string;
         description: string;
         parametersJsonSchema: unknown;
@@ -268,20 +269,171 @@ describe("VCS-GEMINI-001: generation-fenced call IDs and tool-result replay", ()
     }
   });
 
-  it("rejects a late tool result after the turn already completed, even for a call never explicitly cancelled", async () => {
+  it("keeps a pending tool call answerable across serverContent.turnComplete so async tool execution can reply with toolResponse, then retires it on subsequent turn completion", async () => {
     const { session, sockets, events } = createGeminiSession();
     try {
       const socket = await connectAndReady(session, sockets);
       socket.message(
-        toolCallMessage("late-1", "present_confirmation", {
+        toolCallMessage("async-turn-1", "present_confirmation", {
           proposal_ref: "prop-1",
         }),
       );
-      const proposal = events.find((event) => event.kind === "tool_proposal")!;
+      const firstProposal = events.find(
+        (event) => event.kind === "tool_proposal",
+      )!;
+      // Gemini Live commonly emits turnComplete: true immediately after functionCalls
+      // while waiting asynchronously for toolResponse.
+      socket.message({ serverContent: { turnComplete: true } });
+
+      session.sendToolResponse(firstProposal.callId, { status: "succeeded" });
+      expect(socket.sent.at(-1)).toEqual({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "async-turn-1",
+              name: "present_confirmation",
+              response: { status: "succeeded" },
+            },
+          ],
+        },
+      });
+      // Submit-exactly-once remains enforced after reply.
+      expect(() =>
+        session.sendToolResponse(firstProposal.callId, { status: "succeeded" }),
+      ).toThrow("no longer active");
+
+      // Unanswered tool call from Turn 1 becomes stale once a subsequent Turn 2 completes.
+      socket.message(
+        toolCallMessage("stale-turn-2", "present_confirmation", {
+          proposal_ref: "prop-2",
+        }),
+      );
+      const secondProposal = events
+        .filter((event) => event.kind === "tool_proposal")
+        .at(-1)!;
+      socket.message({ serverContent: { turnComplete: true } });
       socket.message({ serverContent: { turnComplete: true } });
       expect(() =>
-        session.sendToolResponse(proposal.callId, { status: "succeeded" }),
+        session.sendToolResponse(secondProposal.callId, {
+          status: "succeeded",
+        }),
       ).toThrow("no longer active");
+    } finally {
+      session.terminate();
+    }
+  });
+
+  it("emits voice_tool_proposal_invalid and replies once with fixed error toolResponse for invalid args, non-object args, and undeclared tools without executing them", async () => {
+    const { session, sockets, events } = createGeminiSession();
+    try {
+      const socket = await connectAndReady(session, sockets);
+      const sentCountBefore = socket.sent.length;
+      socket.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "bad-args-1",
+              name: "resolve_location",
+              args: { unexpected_key: "nope" },
+            },
+            {
+              id: "malformed-non-object",
+              name: "list_bookings",
+              args: [],
+            },
+            {
+              id: "undeclared-1",
+              name: "create_booking_receipt",
+              args: {},
+            },
+          ],
+        },
+      });
+
+      expect(events.filter((event) => event.kind === "tool_proposal")).toEqual(
+        [],
+      );
+      expect(events.filter((event) => event.kind === "error")).toHaveLength(3);
+      expect(() =>
+        session.sendToolResponse("1:bad-args-1", { ok: true }),
+      ).toThrow("no longer active");
+      expect(() =>
+        session.sendToolResponse("1:malformed-non-object", { ok: true }),
+      ).toThrow("no longer active");
+      expect(() =>
+        session.sendToolResponse("1:undeclared-1", { ok: true }),
+      ).toThrow("no longer active");
+
+      // Declared tools receive INVALID_TOOL_ARGUMENTS; undeclared tools receive
+      // fixed UNKNOWN_TOOL feedback so Gemini Live does not wait in silence.
+      // Only Gemini's wire `functionResponses[0].name` matches FunctionCall.name;
+      // `response`, events, and logs never carry the unknown tool name or args.
+      const toolResponses = socket.sent.slice(sentCountBefore);
+      expect(toolResponses).toHaveLength(3);
+      expect(toolResponses[0]).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "bad-args-1",
+              name: "resolve_location",
+              response: {
+                tool: "resolve_location",
+                outcome: "invalid_input",
+                error_code: "INVALID_TOOL_ARGUMENTS",
+                retryable: true,
+                data: {},
+              },
+            },
+          ],
+        },
+      });
+      expect(toolResponses[1]).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "malformed-non-object",
+              name: "list_bookings",
+              response: {
+                tool: "list_bookings",
+                outcome: "invalid_input",
+                error_code: "INVALID_TOOL_ARGUMENTS",
+                retryable: true,
+                data: {},
+              },
+            },
+          ],
+        },
+      });
+      expect(toolResponses[2]).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "undeclared-1",
+              name: "create_booking_receipt",
+              response: {
+                tool: "unknown",
+                outcome: "invalid_input",
+                error_code: "UNKNOWN_TOOL",
+                retryable: false,
+                data: {},
+              },
+            },
+          ],
+        },
+      });
+      const unknownResponse = (
+        toolResponses[2] as {
+          toolResponse: {
+            functionResponses: [{ response: { error_message: string } }];
+          };
+        }
+      ).toolResponse.functionResponses[0].response;
+      for (const toolName of VOICE_AGENT_TOOL_NAMES) {
+        expect(unknownResponse.error_message).toContain(toolName);
+      }
+      expect(JSON.stringify(unknownResponse)).not.toMatch(
+        /create_booking_receipt|unexpected_key|nope/,
+      );
     } finally {
       session.terminate();
     }
@@ -311,7 +463,9 @@ describe("VCS-GEMINI-001: no fabricated provider capabilities", () => {
       expect(() => session.requestResponse()).toThrow(
         "voice activity detection",
       );
-      expect(() => session.clearInput()).toThrow("already received streamed input");
+      expect(() => session.clearInput()).toThrow(
+        "already received streamed input",
+      );
     } finally {
       session.terminate();
     }
@@ -342,9 +496,7 @@ describe("VCS-GEMINI-001: audio bridging smoke coverage shared with the registry
           turnComplete: true,
         },
       });
-      const audioOutput = events.find(
-        (event) => event.kind === "audio_output",
-      );
+      const audioOutput = events.find((event) => event.kind === "audio_output");
       expect(audioOutput).toMatchObject({
         sequence: 1,
         audio: pcm16ToMuLaw(Int16Array.of(600)),

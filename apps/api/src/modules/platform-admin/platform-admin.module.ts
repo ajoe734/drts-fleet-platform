@@ -1,4 +1,4 @@
-import { Module } from "@nestjs/common";
+import { Module, OnModuleInit } from "@nestjs/common";
 
 import { DatabaseModule } from "../../common/db";
 import { IdempotencyModule } from "../../common/idempotency";
@@ -6,6 +6,7 @@ import { AccidentInvestigationModule } from "../accident-investigation/accident-
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
 import { IdentityModule } from "../identity/identity.module";
 import { TenantPartnerModule } from "../tenant-partner/tenant-partner.module";
+import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
 import { VehicleEvidenceModule } from "../vehicle-evidence/vehicle-evidence.module";
 import { PlatformAdminComplianceController } from "./platform-admin-compliance.controller";
 import { PlatformAdminComplianceService } from "./platform-admin-compliance.service";
@@ -49,4 +50,17 @@ import { PlatformNoticesController } from "./platform-notices.controller";
     PlatformTenantGovernanceService,
   ],
 })
-export class PlatformAdminModule {}
+export class PlatformAdminModule implements OnModuleInit {
+  constructor(
+    private readonly tenantsService: TenantsService,
+    private readonly tenantPartnerService: TenantPartnerService,
+  ) {}
+
+  onModuleInit() {
+    this.tenantPartnerService.registerTenantModulesProvider(
+      (tenantId) =>
+        this.tenantsService.list().find((tenant) => tenant.id === tenantId)
+          ?.enabledModules ?? [],
+    );
+  }
+}

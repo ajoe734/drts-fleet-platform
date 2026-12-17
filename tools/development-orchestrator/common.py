@@ -184,7 +184,7 @@ def _strip_js_comments(text: str) -> str:
     return "".join(result)
 
 
-def load_json(path: Path, default: Any | None = None) -> Any:
+def load_json(path: Path, default: Any | None = None, *, strict_document: bool = False) -> Any:
     if not path.exists():
         return deepcopy(default)
     last_error: json.JSONDecodeError | None = None
@@ -198,7 +198,7 @@ def load_json(path: Path, default: Any | None = None) -> Any:
             try:
                 return json.loads(sanitized)
             except json.JSONDecodeError as exc:
-                if exc.msg != "Extra data":
+                if strict_document or exc.msg != "Extra data":
                     raise
                 decoder = json.JSONDecoder()
                 payload, end = decoder.raw_decode(sanitized)
@@ -210,6 +210,8 @@ def load_json(path: Path, default: Any | None = None) -> Any:
     for attempt in range(3):
         text = path.read_text(encoding="utf-8").strip()
         if not text:
+            if strict_document:
+                raise ValueError("Empty JSON document")
             return deepcopy(default)
         try:
             return parse_text(text)
@@ -223,8 +225,15 @@ def load_json(path: Path, default: Any | None = None) -> Any:
     return deepcopy(default)
 
 
+def _dump_json(payload: Any, *, indent: int | None = None) -> str:
+    text = json.dumps(payload, indent=indent, ensure_ascii=False)
+    # UTF-8 rejects only surrogates. Escape them after JSON has quoted literal
+    # backslashes so a filesystem byte 0xff stays distinct from the text \udcff.
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 def _json_text(payload: Any) -> str:
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return _dump_json(payload, indent=2) + "\n"
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -309,7 +318,7 @@ def relpath(path: Path) -> str:
         return str(path)
 
 
-def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+def load_config(config_path: str | Path | None = None, *, strict_document: bool = False) -> dict[str, Any]:
     config_file = resolve_path(config_path) if config_path else DEFAULT_CONFIG_PATH
     if config_file is None:
         raise RuntimeError("Unable to resolve orchestrator config path")
@@ -324,9 +333,14 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
             f"(status root: {ROOT}). Pass --config, or export ORCH_STATUS_ROOT "
             "to the checkout that owns .orchestrator/."
         )
-    config = load_json(config_file, default={})
+    config = load_json(config_file, default={}, strict_document=strict_document)
+    if strict_document and not isinstance(config, dict):
+        raise ValueError("Expected configuration object")
     if LOCAL_CONFIG_PATH.exists():
-        config = deep_merge(config, load_json(LOCAL_CONFIG_PATH, default={}))
+        overlay = load_json(LOCAL_CONFIG_PATH, default={}, strict_document=strict_document)
+        if strict_document and not isinstance(overlay, dict):
+            raise ValueError("Expected configuration object")
+        config = deep_merge(config, overlay)
     return config
 
 
@@ -723,7 +737,7 @@ def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
         **entry,
     }
     log_path = config_path(config, "activity_log")
-    encoded_payload = json.dumps(payload, ensure_ascii=False)
+    encoded_payload = _dump_json(payload)
     with hold_jsonl_lock(log_path):
         # Rotation and append must share the same lock. Otherwise a rotator can
         # replace the file while another process appends, producing NUL-padded

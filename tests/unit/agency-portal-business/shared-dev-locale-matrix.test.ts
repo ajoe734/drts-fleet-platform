@@ -76,6 +76,8 @@ const localeProbePath =
   "../../e2e/agency-portal-business/shared-dev-locale.mjs";
 const tripRecordProbePath =
   "../../e2e/agency-portal-business/shared-dev-trip-record.mjs";
+const accessAuditProbePath =
+  "../../e2e/agency-portal-business/shared-dev-access-audit.mjs";
 
 const TITLE_KEY_TO_TRANSLATION_KEY = {
   loginTitle: "login.title",
@@ -304,10 +306,37 @@ type RealProbe = (
     record: RealRecordFn,
   ) => Promise<void>,
 ) => Promise<void>;
+type ExpectedRouteStateReceipt = {
+  label: string;
+  routeKey: string;
+  path: string;
+  role: string;
+  locale: Locale;
+};
+type RouteStateReceiptSetResult = {
+  status: "verified" | "fail";
+  reason?: string;
+  expectedCount: number;
+  actualDistinctLabelCount: number;
+  actualReceiptCount: number;
+  missingLabels: string[];
+  duplicateLabels: Array<{ label: string; count: number }>;
+  malformedReceipts: Array<{ label: string; reason: string }>;
+  mismatchedFields: Array<{
+    label: string;
+    expected: Record<string, unknown>;
+    actual: Record<string, unknown>;
+  }>;
+  unexpectedLabels: string[];
+};
+type VerifyRouteStateReceiptSet = (
+  sourceResults: unknown,
+) => RouteStateReceiptSetResult;
 
 const {
   ALL_MATRIX_PATHS,
   AUTHENTICATED_PATHS,
+  EXPECTED_ROUTE_STATE_RECEIPTS,
   MATRIX_COPY,
   MISSING_RECORD_ID,
   REDIRECT_URI_BOUNCE_CHECKS,
@@ -334,9 +363,11 @@ const {
   tripExportsRouteStateReceipt,
   tripRecordDetailErrorState,
   tripRecordDetailRouteStateReceipt,
+  verifyRouteStateReceiptSet,
 } = (await import(matrixProbePath)) as {
   ALL_MATRIX_PATHS: AllMatrixPathEntry[];
   AUTHENTICATED_PATHS: PathEntry[];
+  EXPECTED_ROUTE_STATE_RECEIPTS: ExpectedRouteStateReceipt[];
   MATRIX_COPY: Record<Locale, MatrixCopyEntry>;
   MISSING_RECORD_ID: string;
   REDIRECT_URI_BOUNCE_CHECKS: string[];
@@ -365,15 +396,37 @@ const {
   tripExportsRouteStateReceipt: TripExportsRouteStateReceipt;
   tripRecordDetailErrorState: TripRecordDetailErrorState;
   tripRecordDetailRouteStateReceipt: TripRecordDetailRouteStateReceipt;
+  verifyRouteStateReceiptSet: VerifyRouteStateReceiptSet;
 };
 
-const { main: runLocaleProbeMain } = (await import(localeProbePath)) as {
-  main: () => Promise<void>;
-};
+const { main: runLocaleProbeMain, verifyViewerTripExportsForbidden } =
+  (await import(localeProbePath)) as {
+    main: () => Promise<void>;
+    verifyViewerTripExportsForbidden: (
+      page: unknown,
+      cfg: Record<string, unknown>,
+      locale: Locale,
+      expectImpl?: unknown,
+    ) => Promise<Record<string, unknown>>;
+  };
 
-const { probe, cloudHeaders } = (await import(tripRecordProbePath)) as {
+const {
+  probe,
+  cloudHeaders,
+  save: saveLocaleProbeReceipt,
+} = (await import(tripRecordProbePath)) as {
   probe: RealProbe;
   cloudHeaders: () => Record<string, string>;
+  save: (name: string, value: unknown) => void;
+};
+
+const { findSensitiveReceiptLeaks, hasSensitiveStringPattern } = (await import(
+  accessAuditProbePath
+)) as {
+  findSensitiveReceiptLeaks: (
+    value: unknown,
+  ) => Array<{ path: string; kind: string }>;
+  hasSensitiveStringPattern: (value: unknown) => boolean;
 };
 
 function createPassingSourceMap(labels: string[]) {
@@ -3455,6 +3508,25 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
         error: "pending",
         permission: "verified",
       });
+
+      // Both role logins fail offline (no real credentials), so none of the
+      // 36 authenticated route-state receipts exist in this run; the §3.2
+      // full-set completeness gate added at the end of main() must locate
+      // that gap instead of only counting how many route-state receipts
+      // happened to be produced, and it must never claim the denominator is
+      // satisfied on a run this incomplete.
+      const completenessCheck = byCheck.get(
+        "matrix:route-state-receipt-completeness",
+      )!;
+      expect(completenessCheck.status).toBe("fail");
+      expect(completenessCheck.missingLabels).toHaveLength(36);
+      expect(
+        (completenessCheck.missingLabels as string[]).every(
+          (label) =>
+            label.startsWith("viewer:") || label.startsWith("exporter:"),
+        ),
+      ).toBe(true);
+      expect(completenessCheck.duplicateLabels).toEqual([]);
     } finally {
       process.chdir(originalCwd);
       for (const [key, value] of Object.entries(savedEnv)) {
@@ -3463,6 +3535,305 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
       }
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("verifyRouteStateReceiptSet §3.2 full-set completeness gate", () => {
+  // Minimal always-valid routeStates (all 4 required states "not-applicable")
+  // built through the real buildRouteStateReceipt(), so these fixtures carry
+  // genuine receipt shape without needing a page/browser stub. Individual
+  // route content (empty/error/permission correctness per path) is already
+  // covered by the other describe blocks in this file; this block tests only
+  // whether the SET of 40 receipts a run produced is complete, unique and
+  // correctly tagged.
+  function syntheticState(
+    path: string,
+    locale: Locale,
+    routeState: RouteStateName,
+  ) {
+    return {
+      path,
+      locale,
+      routeState,
+      status: "not-applicable" as const,
+      reason: "synthetic-completeness-fixture",
+      sourceRef: "test-fixture",
+    };
+  }
+
+  function toRecordedStatus(factsStatus: string | undefined): string {
+    return factsStatus === "fail"
+      ? "fail"
+      : factsStatus === "pending"
+        ? "pending"
+        : "pass";
+  }
+
+  function buildFullSyntheticChecks(): Array<Record<string, unknown>> {
+    return EXPECTED_ROUTE_STATE_RECEIPTS.map((expected) => {
+      const receipt = buildRouteStateReceipt({
+        routeKey: expected.routeKey,
+        path: expected.path,
+        locale: expected.locale,
+        role: expected.role,
+        routeStates: {
+          normal: syntheticState(expected.path, expected.locale, "normal"),
+          empty: syntheticState(expected.path, expected.locale, "empty"),
+          error: syntheticState(expected.path, expected.locale, "error"),
+          permission: syntheticState(
+            expected.path,
+            expected.locale,
+            "permission",
+          ),
+        },
+      });
+      return {
+        check: expected.label,
+        ...receipt,
+        status: toRecordedStatus(receipt.status),
+      };
+    });
+  }
+
+  it("confirms the official §3.2 denominator: 2 public paths × 2 locales + 9 authenticated paths × 2 roles × 2 locales = 40", () => {
+    expect(EXPECTED_ROUTE_STATE_RECEIPTS).toHaveLength(40);
+    expect(
+      new Set(EXPECTED_ROUTE_STATE_RECEIPTS.map((e) => e.label)).size,
+    ).toBe(40);
+  });
+
+  it("verifies a complete, uniquely-tagged 40-receipt set as the full denominator, without upgrading or downgrading any individual receipt", () => {
+    const checks = buildFullSyntheticChecks();
+    expect(checks).toHaveLength(40);
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("verified");
+    expect(result.expectedCount).toBe(40);
+    expect(result.actualReceiptCount).toBe(40);
+    expect(result.actualDistinctLabelCount).toBe(40);
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([]);
+    expect(result.malformedReceipts).toEqual([]);
+    expect(result.mismatchedFields).toEqual([]);
+    expect(result.unexpectedLabels).toEqual([]);
+  });
+
+  it("catches a dropped exporter-locale receipt masked by a duplicate of another receipt, which a bare total-count === 40 check would miss", () => {
+    const checks = buildFullSyntheticChecks();
+    const droppedLabel = "exporter:matrix:route-state:drivers:zh";
+    const withoutDropped = checks.filter((c) => c.check !== droppedLabel);
+    const duplicateSource = withoutDropped.find(
+      (c) => c.check === "exporter:matrix:route-state:vehicles:zh",
+    )!;
+    const broken = [...withoutDropped, { ...duplicateSource }];
+
+    // The gap this task closes: a naive aggregate count check alone would
+    // accept this broken set because the raw total never moved off 40.
+    expect(broken).toHaveLength(40);
+
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.actualReceiptCount).toBe(40);
+    expect(result.missingLabels).toEqual([droppedLabel]);
+    expect(result.duplicateLabels).toEqual([
+      { label: "exporter:matrix:route-state:vehicles:zh", count: 2 },
+    ]);
+  });
+
+  it("flags a duplicate receipt even when nothing else is missing", () => {
+    const checks = buildFullSyntheticChecks();
+    const dup = checks.find(
+      (c) => c.check === "viewer:matrix:route-state:home:en",
+    )!;
+    const broken = [...checks, { ...dup }];
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.actualReceiptCount).toBe(41);
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([
+      { label: "viewer:matrix:route-state:home:en", count: 2 },
+    ]);
+  });
+
+  it("locates a receipt recorded under the right label but tagged with the wrong role", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "viewer:matrix:route-state:operations:zh",
+    );
+    const broken = checks.map((c, i) =>
+      i === idx ? { ...c, role: "exporter" } : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([]);
+    expect(result.mismatchedFields).toEqual([
+      {
+        label: "viewer:matrix:route-state:operations:zh",
+        expected: {
+          path: "/reports/operations",
+          role: "viewer",
+          locale: "zh",
+          routeKey: "operations",
+        },
+        actual: {
+          path: "/reports/operations",
+          role: "exporter",
+          locale: "zh",
+          routeKey: "operations",
+        },
+      },
+    ]);
+  });
+
+  it("locates a receipt recorded under the right label but tagged with a mismatched locale", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "anonymous:matrix:route-state:invite:en",
+    );
+    const broken = checks.map((c, i) =>
+      i === idx ? { ...c, locale: "zh" } : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.mismatchedFields).toEqual([
+      {
+        label: "anonymous:matrix:route-state:invite:en",
+        expected: {
+          path: "/invite",
+          role: "anonymous",
+          locale: "en",
+          routeKey: "invite",
+        },
+        actual: {
+          path: "/invite",
+          role: "anonymous",
+          locale: "zh",
+          routeKey: "invite",
+        },
+      },
+    ]);
+  });
+
+  it("locates a receipt recorded under the right label but tagged with a mismatched path/routeKey", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "exporter:matrix:route-state:tripRecords:en",
+    );
+    const broken = checks.map((c, i) =>
+      i === idx
+        ? { ...c, path: "/qualifications/vehicles", routeKey: "vehicles" }
+        : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.mismatchedFields).toEqual([
+      {
+        label: "exporter:matrix:route-state:tripRecords:en",
+        expected: {
+          path: "/trip-records",
+          role: "exporter",
+          locale: "en",
+          routeKey: "tripRecords",
+        },
+        actual: {
+          path: "/qualifications/vehicles",
+          role: "exporter",
+          locale: "en",
+          routeKey: "vehicles",
+        },
+      },
+    ]);
+  });
+
+  it("flags an entire disabled role as 18 missing labels instead of a silent pass", () => {
+    const checks = buildFullSyntheticChecks().filter(
+      (c) => !String(c.check).startsWith("exporter:"),
+    );
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toHaveLength(18);
+    expect(
+      result.missingLabels.every((label) => label.startsWith("exporter:")),
+    ).toBe(true);
+    expect(result.duplicateLabels).toEqual([]);
+  });
+
+  it("locates a receipt that is missing a required route state instead of silently matching", () => {
+    const checks = buildFullSyntheticChecks();
+    const idx = checks.findIndex(
+      (c) => c.check === "viewer:matrix:route-state:complaints:en",
+    );
+    // Reproduces exactly what probe()'s own catch block writes when
+    // buildRouteStateReceipt() throws on a missing required state: only
+    // {check, status, reason} survive, with no path/role/locale/routeKey.
+    const broken = checks.map((c, i) =>
+      i === idx
+        ? {
+            check: c.check,
+            status: "fail",
+            reason: "invalid-route-state-permission",
+          }
+        : c,
+    );
+    const result = verifyRouteStateReceiptSet(broken);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.malformedReceipts).toEqual([
+      {
+        label: "viewer:matrix:route-state:complaints:en",
+        reason: "invalid-route-state-permission",
+      },
+    ]);
+  });
+
+  it("flags an unexpected route-state label outside the official 11-path catalog", () => {
+    const checks = buildFullSyntheticChecks();
+    checks.push({
+      check: "admin:matrix:route-state:home:en",
+      path: "/",
+      role: "admin",
+      locale: "en",
+      routeKey: "home",
+      status: "pass",
+    });
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("fail");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.unexpectedLabels).toEqual([
+      "admin:matrix:route-state:home:en",
+    ]);
+  });
+
+  it("passes the completeness gate without upgrading or downgrading any individual receipt's own fail/pending/not-applicable status", () => {
+    const checks = buildFullSyntheticChecks();
+    const pendingIdx = checks.findIndex(
+      (c) => c.check === "anonymous:matrix:route-state:login:zh",
+    );
+    // A real login receipt is legitimately "pending" (real OAuth error
+    // round-trip is tracked separately, per §3.7) even on an otherwise
+    // complete run; the completeness gate must not treat that as a gap.
+    checks[pendingIdx] = {
+      ...checks[pendingIdx],
+      status: "pending",
+      receiptStatus: "mixed-pending",
+    };
+    const failIdx = checks.findIndex(
+      (c) => c.check === "viewer:matrix:route-state:tripRecords:zh",
+    );
+    checks[failIdx] = {
+      ...checks[failIdx],
+      status: "fail",
+      receiptStatus: "mixed-fail",
+    };
+
+    const result = verifyRouteStateReceiptSet(checks);
+    expect(result.status).toBe("verified");
+    expect(result.missingLabels).toEqual([]);
+    expect(result.duplicateLabels).toEqual([]);
+    // The completeness gate is read-only: it never mutates or re-derives any
+    // individual receipt's own fail/pending/not-applicable status.
+    expect(checks[pendingIdx]!.status).toBe("pending");
+    expect(checks[failIdx]!.status).toBe("fail");
   });
 });
 
@@ -3767,5 +4138,1833 @@ describe("inviteTokenPreservedAcrossLocale", () => {
       loginAttempted: false,
       status: "verified",
     });
+  });
+});
+
+describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", () => {
+  async function replayLocaleWithAuditBundle(
+    bundle: Record<string, unknown> | null,
+  ) {
+    const originalCwd = process.cwd();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const gitDir = resolve(
+      originalCwd,
+      execFileSync("git", ["rev-parse", "--git-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-audit-"));
+    const savedEnv: Record<string, string | undefined> = {};
+    const fixture = {
+      agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+      recordId: "mtr_fixture_audit",
+      orderId: "order_fixture_audit",
+      tripId: "trip_fixture_audit",
+      serviceDate: "2026-11-20",
+    };
+
+    let bundlePath: string | undefined;
+    if (bundle) {
+      bundlePath = join(tmpDir, "locale-audit-bundle.json");
+      const hydrated = JSON.parse(
+        JSON.stringify(bundle).replaceAll("__HEAD_SHA__", headSha),
+      ) as Record<string, unknown>;
+      writeFileSync(bundlePath, JSON.stringify(hydrated));
+    }
+
+    const nextEnv: Record<string, string | undefined> = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_SHA: headSha,
+      EXPECTED_DEFINITION_SHA: headSha,
+      EXPECTED_RUNTIME_SHA: headSha,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+      GITHUB_RUN_ID: "9990004",
+      GITHUB_RUN_ATTEMPT: "1",
+      GIT_DIR: gitDir,
+      OPS_DEV_TEST_INVITEE_EMAIL: undefined,
+      OPS_DEV_AGENCY_VIEWER_PASSWORD: undefined,
+      OPS_DEV_AGENCY_EXPORTER_PASSWORD: undefined,
+      AGENCY_ID_TOKEN: undefined,
+      AGENCY_ACCESS_AUDIT_EVIDENCE_PATH: bundlePath,
+    };
+
+    mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), { recursive: true });
+    writeFileSync(
+      join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+      JSON.stringify({
+        definitionSha: headSha,
+        runtimeSha: headSha,
+        services: { agency: { origin: CFG.origin } },
+      }),
+    );
+
+    for (const [k, v] of Object.entries(nextEnv)) {
+      savedEnv[k] = process.env[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+
+    const createPassingPublicPage = () => {
+      let currentUrl = new URL(CFG.origin);
+      let activeLocale: Locale = "zh";
+      return {
+        url: () => currentUrl.toString(),
+        goto: async (target: string) => {
+          const requested = new URL(target);
+          currentUrl =
+            requested.pathname !== "/login" && requested.pathname !== "/invite"
+              ? new URL(
+                  `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                  CFG.origin,
+                )
+              : requested;
+          return {
+            status: () => 200,
+            headers: () => ({ "x-drts-candidate-sha": headSha }),
+          };
+        },
+        reload: async () => ({
+          status: () => 200,
+          headers: () => ({ "x-drts-candidate-sha": headSha }),
+        }),
+        request: {
+          get: async (target: string) => {
+            const requested = new URL(target);
+            if (
+              requested.pathname !== "/login" &&
+              requested.pathname !== "/invite"
+            ) {
+              return {
+                status: () => 307,
+                headers: () => ({
+                  location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                }),
+              };
+            }
+            return { status: () => 200, headers: () => ({}) };
+          },
+        },
+        setViewportSize: async () => {},
+        waitForTimeout: async () => {},
+        keyboard: { press: async () => {} },
+        evaluate: async () => true,
+        context: () => ({
+          addCookies: async (
+            cookies: Array<{ name: string; value: string }>,
+          ) => {
+            if (cookies.some((c) => c.name === "drts-locale-v2")) {
+              activeLocale = "zh";
+            }
+          },
+        }),
+        locator: (selector: string) => {
+          if (selector === "html") {
+            return {
+              __attr: () => toHtmlLang(activeLocale),
+              getAttribute: async (attr: string) =>
+                attr === "lang" ? toHtmlLang(activeLocale) : null,
+            };
+          }
+          if (selector === "main") {
+            return {
+              getByRole: (role: string) => {
+                if (role !== "alert") return { __count: () => 0 };
+                if (currentUrl.pathname === "/invite") {
+                  return {
+                    __text: () =>
+                      activeLocale === "zh"
+                        ? "邀請連結無效。請向平台管理者確認。"
+                        : "Invalid invitation link. Please contact the platform administrator.",
+                  };
+                }
+                return { __text: () => null };
+              },
+            };
+          }
+          return {};
+        },
+        getByRole: (
+          role: string,
+          opts?: { name?: string | RegExp; exact?: boolean },
+        ) => {
+          const name = opts?.name;
+          if (role === "button") {
+            if (
+              name === "切換語言至 English" ||
+              name === "Switch language to Traditional Chinese"
+            ) {
+              return {
+                click: async () => {
+                  activeLocale = name === "切換語言至 English" ? "en" : "zh";
+                },
+              };
+            }
+            return {
+              focus: async () => {},
+              evaluate: async () => ({
+                focused: true,
+                visible: true,
+                inViewport: true,
+              }),
+            };
+          }
+          if (role === "heading") {
+            const expectedHeading =
+              currentUrl.pathname === "/login"
+                ? MATRIX_COPY[activeLocale].loginTitle
+                : MATRIX_COPY[activeLocale].inviteTitle;
+            return { __matches: name === expectedHeading };
+          }
+          if (role === "link") {
+            if (currentUrl.pathname === "/login") {
+              const redirectUri =
+                currentUrl.searchParams.get("redirect_uri") ?? "/";
+              return {
+                getAttribute: async () =>
+                  `/api/auth/agency/login?redirect_uri=${encodeURIComponent(redirectUri)}`,
+              };
+            }
+            if (currentUrl.pathname === "/invite") {
+              const token = currentUrl.searchParams.get("token");
+              return {
+                getAttribute: async () =>
+                  token ? `/api/auth/agency/login?token=${token}` : null,
+              };
+            }
+            return { getAttribute: async () => null };
+          }
+          return {};
+        },
+      };
+    };
+
+    launchMock.mockImplementationOnce(async () => ({
+      newContext: async () => ({
+        setDefaultTimeout: () => {},
+        setDefaultNavigationTimeout: () => {},
+        newPage: async () => createPassingPublicPage(),
+        close: async () => {},
+      }),
+      close: async () => {},
+    }));
+
+    let caughtError: Error | null = null;
+    try {
+      process.chdir(tmpDir);
+      try {
+        await runLocaleProbeMain();
+      } catch (err) {
+        caughtError = err as Error;
+      }
+      const serialized = JSON.parse(
+        readFileSync(
+          join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+          "utf8",
+        ),
+      ) as {
+        status: string;
+        checks: Array<Record<string, unknown>>;
+      };
+      return {
+        caughtError,
+        serialized,
+        auditCheck: serialized.checks.find(
+          (entry) => entry.check === "matrix:platform-admin-audit-chain",
+        ),
+      };
+    } finally {
+      process.chdir(originalCwd);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  it("evaluates matrix:platform-admin-audit-chain via the shared verifier (pending when observed operations are empty even with same-SHA bundle, fail on cross-SHA/stale-window, and records actual viewer/exporter ops on formal main() run)", async () => {
+    const failedChecks = (res: {
+      serialized: { checks: Array<Record<string, unknown>> };
+    }) =>
+      res.serialized.checks
+        .filter((c) => c.status === "fail")
+        .map((c) => c.check);
+
+    const withoutEvidence = await replayLocaleWithAuditBundle(null);
+    expect(failedChecks(withoutEvidence)).toEqual([
+      "viewer:locale-normal-ui-login",
+      "exporter:locale-normal-ui-login",
+      "matrix:route-state-receipt-completeness",
+    ]);
+    expect(withoutEvidence.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "pending",
+      reason: "no-observed-operations-to-correlate",
+    });
+
+    const crossVersion = await replayLocaleWithAuditBundle({
+      window: {
+        startedAt: "2026-11-20T04:00:00.000Z",
+        finishedAt: "2026-11-20T04:01:00.000Z",
+      },
+      roleBindings: {
+        viewer: {
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-viewer",
+          membershipId: "m-viewer",
+          sessionId: "s-viewer",
+          roles: ["agency_viewer"],
+        },
+      },
+      operations: [
+        {
+          operationKey: "viewer:export_create",
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          action: "export_create",
+          resourceType: "trip_record_export",
+          expectedOutcome: "denied",
+          expectedReasonCode: "AUTH_SCOPE_DENIED",
+          denialLayer: "guard",
+          expectedResourceId: null,
+          expectedFilter: {},
+          httpStatus: 403,
+          requestId: "req-locale-cross",
+          requestIdProvenance: "confirmed-x-request-id",
+          observedAt: "2026-11-20T04:00:10.000Z",
+        },
+      ],
+      auditEvidence: {
+        runtimeSha: "0".repeat(40),
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        records: [],
+      },
+      persistenceEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        jobs: [],
+      },
+    });
+    expect(crossVersion.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(failedChecks(crossVersion)).toContain(
+      "matrix:platform-admin-audit-chain",
+    );
+    expect(crossVersion.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "fail",
+      reason: "audit-evidence-runtime-sha-mismatch",
+    });
+
+    // When both logins fail (operations: []), an old same-SHA bundle from
+    // 11/20 MUST NOT grant pass (fails on stale window when window is given,
+    // or stays pending when no window mismatch exists).
+    const staleSameShaBundle = await replayLocaleWithAuditBundle({
+      window: {
+        startedAt: "2026-11-20T04:00:00.000Z",
+        finishedAt: "2026-11-20T04:01:00.000Z",
+      },
+      roleBindings: {
+        viewer: {
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-viewer",
+          membershipId: "m-viewer",
+          sessionId: "s-viewer",
+          roles: ["agency_viewer"],
+        },
+        exporter: {
+          role: "exporter",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-exporter",
+          membershipId: "m-exporter",
+          sessionId: "s-exporter",
+          roles: ["agency_exporter"],
+        },
+      },
+      operations: [
+        {
+          operationKey: "viewer:export_create",
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          action: "export_create",
+          resourceType: "trip_record_export",
+          expectedOutcome: "denied",
+          expectedReasonCode: "AUTH_SCOPE_DENIED",
+          denialLayer: "guard",
+          expectedResourceId: null,
+          expectedFilter: {},
+          httpStatus: 403,
+          requestId: "req-locale-viewer-create",
+          requestIdProvenance: "confirmed-x-request-id",
+          observedAt: "2026-11-20T04:00:10.000Z",
+        },
+      ],
+      auditEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        definitionSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        window: {
+          startedAt: "2026-11-20T04:00:00.000Z",
+          finishedAt: "2026-11-20T04:01:00.000Z",
+        },
+        records: [
+          {
+            access_id: "acc-locale-1",
+            occurred_at: "2026-11-20T04:00:10.500Z",
+            agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principal_id: "p-viewer",
+            membership_id: "m-viewer",
+            session_id: "s-viewer",
+            action: "export_create",
+            resource_type: "trip_record_export",
+            route_key: "agency:trip-records:export:POST",
+            resource_id: null,
+            filter: {},
+            row_count: null,
+            total_count: null,
+            outcome: "denied",
+            reason_code: "AUTH_SCOPE_DENIED",
+            export_manifest_hash: null,
+            request_id: "req-locale-viewer-create",
+            source_ip_prefix: "198.51.100.0/24",
+            user_agent_hash: `sha256:${"0".repeat(64)}`,
+          },
+        ],
+      },
+      persistenceEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        definitionSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        jobs: [],
+      },
+    });
+    expect(staleSameShaBundle.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "fail",
+      reason: "audit-window-does-not-cover-probe",
+      correlatedOperationCount: 0,
+    });
+
+    const emptyObservedSameSha = await replayLocaleWithAuditBundle({
+      window: {
+        startedAt: "2026-11-20T04:00:00.000Z",
+        finishedAt: "2026-11-20T04:01:00.000Z",
+      },
+      roleBindings: {
+        viewer: {
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-viewer",
+          membershipId: "m-viewer",
+          sessionId: "s-viewer",
+          roles: ["agency_viewer"],
+        },
+      },
+      operations: [
+        {
+          operationKey: "viewer:export_create",
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          action: "export_create",
+          resourceType: "trip_record_export",
+          expectedOutcome: "denied",
+          expectedReasonCode: "AUTH_SCOPE_DENIED",
+          denialLayer: "guard",
+          expectedResourceId: null,
+          expectedFilter: {},
+          httpStatus: 403,
+          requestId: "req-locale-viewer-create",
+          requestIdProvenance: "confirmed-x-request-id",
+          observedAt: "2026-11-20T04:00:10.000Z",
+        },
+      ],
+      auditEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        definitionSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        records: [
+          {
+            access_id: "acc-locale-1",
+            occurred_at: "2026-11-20T04:00:10.500Z",
+            agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principal_id: "p-viewer",
+            membership_id: "m-viewer",
+            session_id: "s-viewer",
+            action: "export_create",
+            resource_type: "trip_record_export",
+            route_key: "agency:trip-records:export:POST",
+            resource_id: null,
+            filter: {},
+            row_count: null,
+            total_count: null,
+            outcome: "denied",
+            reason_code: "AUTH_SCOPE_DENIED",
+            export_manifest_hash: null,
+            request_id: "req-locale-viewer-create",
+            source_ip_prefix: "198.51.100.0/24",
+            user_agent_hash: `sha256:${"0".repeat(64)}`,
+          },
+        ],
+      },
+      persistenceEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        definitionSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        jobs: [],
+      },
+    });
+    expect(emptyObservedSameSha.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "pending",
+      reason: "no-observed-operations-to-correlate",
+      correlatedOperationCount: 0,
+      totalOperationCount: 0,
+    });
+  });
+
+  it("collects actual viewer forbidden and exporter 201 zero-count + 400 error operations through formal shared-dev-locale.mjs main() without fabricating reasons", async () => {
+    const runFullLocaleOps = async (withSameShaAuditBundle: boolean) => {
+      const originalCwd = process.cwd();
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        encoding: "utf8",
+      }).trim();
+      const gitDir = resolve(
+        originalCwd,
+        execFileSync("git", ["rev-parse", "--git-dir"], {
+          encoding: "utf8",
+        }).trim(),
+      );
+      const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-full-ops-"));
+      const savedEnv: Record<string, string | undefined> = {};
+      const fixture = {
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        recordId: "mtr_fixture_ops",
+        orderId: "order_fixture_ops",
+        tripId: "trip_fixture_ops",
+        serviceDate: "2026-11-20",
+      };
+      const tripRow = {
+        record_id: fixture.recordId,
+        order_id: fixture.orderId,
+        trip_id: fixture.tripId,
+        order_no_masked: "ORD...01",
+        plate_no_masked: "TDA...08",
+        reserved_at: "2026-11-19T21:01:00.000Z",
+        pickup_at: "2026-11-19T21:01:33.000Z",
+        dropoff_at: "2026-11-19T21:03:21.000Z",
+        route: { source: "driver_gps" },
+        collected_fare_minor: 25000,
+        currency: "TWD",
+        payment_status: "captured",
+        toll_minor: 0,
+        retain_until: "2030-01-01T00:00:00Z",
+      };
+
+      let bundlePath: string | undefined;
+      if (withSameShaAuditBundle) {
+        bundlePath = join(tmpDir, "same-sha-audit-bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: {
+              runtimeSha: headSha,
+              definitionSha: headSha,
+              agencyId: fixture.agencyId,
+              records: [
+                {
+                  access_id: "acc-full-1",
+                  occurred_at: new Date().toISOString(),
+                  agency_id: fixture.agencyId,
+                  principal_id: "p-viewer-ops",
+                  membership_id: "m-viewer-ops",
+                  session_id: "s-viewer-ops",
+                  action: "export_preview",
+                  resource_type: "trip_record_export",
+                  route_key: "agency:trip-records:export:POST",
+                  resource_id: null,
+                  filter: {},
+                  row_count: null,
+                  total_count: null,
+                  outcome: "denied",
+                  reason_code: "AUTH_SCOPE_DENIED",
+                  export_manifest_hash: null,
+                  request_id: null,
+                  source_ip_prefix: "198.51.100.0/24",
+                  user_agent_hash: `sha256:${"0".repeat(64)}`,
+                },
+              ],
+            },
+            persistenceEvidence: null,
+          }),
+        );
+      }
+
+      const nextEnv: Record<string, string | undefined> = {
+        GITHUB_ACTIONS: "true",
+        GITHUB_SHA: headSha,
+        EXPECTED_DEFINITION_SHA: headSha,
+        EXPECTED_RUNTIME_SHA: headSha,
+        DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+        DEV_GCP_REGION: "us-central1",
+        AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+        GITHUB_RUN_ID: "9990005",
+        GITHUB_RUN_ATTEMPT: "1",
+        GIT_DIR: gitDir,
+        OPS_DEV_TEST_INVITEE_EMAIL: "agency-ops@example.invalid",
+        OPS_DEV_AGENCY_VIEWER_PASSWORD: "synth-viewer-password",
+        OPS_DEV_AGENCY_EXPORTER_PASSWORD: "synth-exporter-password",
+        AGENCY_ID_TOKEN: undefined,
+        AGENCY_ACCESS_AUDIT_EVIDENCE_PATH: bundlePath,
+      };
+
+      mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+        JSON.stringify({
+          definitionSha: headSha,
+          runtimeSha: headSha,
+          services: { agency: { origin: CFG.origin } },
+        }),
+      );
+
+      for (const [k, v] of Object.entries(nextEnv)) {
+        savedEnv[k] = process.env[k];
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+
+      const createFullRoleContext = () => {
+        let activeRole: "viewer" | "exporter" = "viewer";
+        let currentUrl = new URL(CFG.origin);
+        let activeLocale: Locale = "zh";
+        let alertText: string | null = null;
+        let previewZeroVisible = false;
+        const resolvers: Array<{
+          predicate: (res: {
+            url: () => string;
+            request: () => { method: () => string };
+          }) => boolean;
+          resolve: (res: unknown) => void;
+        }> = [];
+
+        const emit = (
+          pathname: string,
+          method: string,
+          status: number,
+          payload: Record<string, unknown>,
+        ) => {
+          const res = {
+            url: () => `${CFG.origin}${pathname}`,
+            status: () => status,
+            headers: () => ({}),
+            request: () => ({ method: () => method, headers: () => ({}) }),
+            json: async () => payload,
+          };
+          const idx = resolvers.findIndex((r) => r.predicate(res));
+          if (idx >= 0) {
+            const [entry] = resolvers.splice(idx, 1);
+            entry!.resolve(res);
+          }
+        };
+
+        const headingForPath = (pathname: string, loc: Locale): string => {
+          if (pathname === "/login") return MATRIX_COPY[loc].loginTitle;
+          if (pathname === "/invite") return MATRIX_COPY[loc].inviteTitle;
+          if (pathname === "/") return MATRIX_COPY[loc].home;
+          if (pathname === "/trip-records") return MATRIX_COPY[loc].tripRecords;
+          if (pathname === "/trip-records/exports")
+            return MATRIX_COPY[loc].tripExports;
+          if (pathname.startsWith("/trip-records/"))
+            return loc === "zh" ? "行程紀錄詳情" : "Trip Record Detail";
+          if (pathname === "/reports/operations")
+            return MATRIX_COPY[loc].operations;
+          if (pathname === "/reports/daily-dispatch")
+            return MATRIX_COPY[loc].dailyDispatch;
+          if (pathname === "/reports/complaints")
+            return MATRIX_COPY[loc].complaints;
+          if (pathname === "/qualifications/vehicles")
+            return MATRIX_COPY[loc].vehicles;
+          if (pathname === "/qualifications/drivers")
+            return MATRIX_COPY[loc].drivers;
+          return MATRIX_COPY[loc].home;
+        };
+
+        const page = {
+          url: () => currentUrl.toString(),
+          goto: async (target: string) => {
+            const requested = new URL(target);
+            currentUrl = requested;
+            alertText = null;
+            previewZeroVisible = false;
+            if (requested.pathname === "/reports/operations") {
+              const pFrom = requested.searchParams.get("periodMonthFrom");
+              if (pFrom === "2026-13") {
+                alertText =
+                  activeLocale === "zh"
+                    ? "查詢條件格式不正確：月份請用 YYYY-MM，日期請用 YYYY-MM-DD。"
+                    : "The filter is not valid. Use YYYY-MM for months and YYYY-MM-DD for dates.";
+              }
+            }
+            return {
+              status: () => 200,
+              headers: () => ({ "x-drts-candidate-sha": headSha }),
+            };
+          },
+          reload: async () => ({
+            status: () => 200,
+            headers: () => ({ "x-drts-candidate-sha": headSha }),
+          }),
+          waitForURL: async (cond: string | ((u: URL) => boolean)) => {
+            if (typeof cond === "string") currentUrl = new URL(cond);
+          },
+          waitForResponse: (
+            predicate: (res: {
+              url: () => string;
+              request: () => { method: () => string };
+            }) => boolean,
+          ) =>
+            new Promise((resolveFn) => {
+              resolvers.push({ predicate, resolve: resolveFn });
+            }),
+          waitForTimeout: async () => {},
+          keyboard: { press: async () => {} },
+          evaluate: async () => true,
+          setViewportSize: async () => {},
+          context: () => ({
+            addCookies: async (
+              cookies: Array<{ name: string; value: string }>,
+            ) => {
+              if (cookies.some((c) => c.name === "drts-locale-v2")) {
+                activeLocale = "zh";
+              }
+            },
+          }),
+          request: {
+            get: async (target: string) => {
+              const requested = new URL(target);
+              if (
+                requested.pathname === "/api/agency/trip-records" ||
+                requested.pathname === "/api/agency/reports/operations-summary"
+              ) {
+                if (
+                  requested.searchParams.get("periodMonthFrom") === "2026-13"
+                ) {
+                  return {
+                    status: () => 400,
+                    json: async () => ({
+                      error: { code: "AGENCY_QUERY_INVALID" },
+                    }),
+                  };
+                }
+                if (
+                  requested.searchParams.get("periodMonthFrom") === "2025-01"
+                ) {
+                  return {
+                    status: () => 400,
+                    json: async () => ({
+                      error: { code: "AGENCY_REPORT_WINDOW_TOO_LARGE" },
+                    }),
+                  };
+                }
+                return {
+                  status: () => 200,
+                  json: async () => ({
+                    data: { total: 1, items: [tripRow] },
+                  }),
+                };
+              }
+              if (
+                requested.pathname ===
+                `/api/agency/trip-records/${fixture.recordId}`
+              ) {
+                return {
+                  status: () => 200,
+                  json: async () => ({ data: tripRow }),
+                };
+              }
+              if (
+                requested.pathname.startsWith("/api/agency/trip-records/") &&
+                requested.pathname.includes("missing")
+              ) {
+                return { status: () => 404, json: async () => ({}) };
+              }
+              if (
+                requested.pathname !== "/login" &&
+                requested.pathname !== "/invite" &&
+                !requested.pathname.startsWith("/api/")
+              ) {
+                return {
+                  status: () => 307,
+                  headers: () => ({
+                    location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                  }),
+                };
+              }
+              return {
+                status: () => 200,
+                headers: () => ({}),
+                json: async () => ({ data: { items: [], total: 0 } }),
+              };
+            },
+          },
+          locator: (selector: string) => {
+            if (selector === "html") {
+              return {
+                __attr: () => toHtmlLang(activeLocale),
+                getAttribute: async (attr: string) =>
+                  attr === "lang" ? toHtmlLang(activeLocale) : null,
+              };
+            }
+            if (selector === 'input[type="email"]') {
+              return {
+                fill: async (email: string) => {
+                  activeRole = email.includes("+exporter@")
+                    ? "exporter"
+                    : "viewer";
+                },
+              };
+            }
+            if (selector === 'button[type="submit"]') {
+              return {
+                click: async () => {
+                  if (currentUrl.pathname === "/login") {
+                    currentUrl = new URL(`${CFG.origin}/`);
+                    emit("/api/auth/agency/password-login", "POST", 200, {
+                      data: { ok: true },
+                    });
+                  } else if (currentUrl.pathname === "/trip-records") {
+                    currentUrl.searchParams.set("recordId", fixture.recordId);
+                  } else if (currentUrl.pathname === "/reports/operations") {
+                    currentUrl.searchParams.set("periodMonthFrom", "2025-01");
+                    currentUrl.searchParams.set("periodMonthTo", "2026-11");
+                    alertText =
+                      activeLocale === "zh"
+                        ? "報表期間過長，最多選擇 6 個曆月。"
+                        : "The report period is too long. Choose at most six calendar months.";
+                  }
+                },
+              };
+            }
+            if (selector.startsWith("main a[href=")) {
+              return {
+                click: async () => {
+                  currentUrl = new URL(
+                    `${CFG.origin}/trip-records/${fixture.recordId}`,
+                  );
+                },
+              };
+            }
+            if (selector === "main tbody tr") {
+              return { __count: () => 1 };
+            }
+            if (selector === "main dt") {
+              return {
+                filter: (opts: { hasText: RegExp }) => ({
+                  locator: () => {
+                    const re = opts.hasText;
+                    let text = "";
+                    if (re.test("Record ID")) text = fixture.recordId;
+                    else if (re.test("Order ID / Trip ID"))
+                      text = `${fixture.orderId} / ${fixture.tripId}`;
+                    else if (re.test("Route Source (Provenance)"))
+                      text = "Driver GPS trajectory";
+                    else if (re.test("Collected Fare") || re.test("實收車資"))
+                      text =
+                        activeLocale === "zh"
+                          ? "250 TWD (已請款)"
+                          : "250 TWD (Captured (collected))";
+                    else if (re.test("Toll") || re.test("通行費"))
+                      text = "0 TWD";
+                    else if (re.test("Reserved Time") || re.test("預約時間"))
+                      text =
+                        activeLocale === "zh"
+                          ? "2026/11/20 05:01:00"
+                          : "11/20/2026, 05:01:00";
+                    else if (re.test("Generated At / Retained Until"))
+                      text = "01/01/2030, 08:00:00";
+                    return { __text: () => text };
+                  },
+                }),
+              };
+            }
+            if (selector === "main") {
+              return {
+                getByRole: (role: string) => {
+                  if (role !== "alert") return { __count: () => 0 };
+                  if (currentUrl.pathname === "/invite") {
+                    const txt =
+                      activeLocale === "zh"
+                        ? "邀請連結無效。請向平台管理者確認。"
+                        : "Invalid invitation link. Please contact the platform administrator.";
+                    return {
+                      __text: () => txt,
+                      __count: () => 1,
+                      all: async () => [{ __text: () => txt }],
+                    };
+                  }
+                  if (
+                    currentUrl.pathname === "/reports/operations" &&
+                    alertText
+                  ) {
+                    const txt = alertText;
+                    return {
+                      __text: () => txt,
+                      __count: () => 2,
+                      all: async () => [
+                        { __text: () => txt },
+                        { __text: () => txt },
+                      ],
+                    };
+                  }
+                  return {
+                    __text: () => alertText,
+                    __count: () => (alertText ? 1 : 0),
+                    all: async () =>
+                      alertText ? [{ __text: () => alertText }] : [],
+                  };
+                },
+                getByText: (txt: string) => ({
+                  __count: () =>
+                    previewZeroVisible &&
+                    txt === MATRIX_COPY[activeLocale].previewCountZero
+                      ? 1
+                      : 0,
+                }),
+              };
+            }
+            return { fill: async () => {}, click: async () => {} };
+          },
+          getByRole: (
+            role: string,
+            opts?: { name?: string | RegExp; exact?: boolean },
+          ) => {
+            const name = opts?.name;
+            if (role === "button") {
+              if (
+                name === "切換語言至 English" ||
+                name === "Switch language to Traditional Chinese"
+              ) {
+                return {
+                  click: async () => {
+                    activeLocale = name === "切換語言至 English" ? "en" : "zh";
+                  },
+                };
+              }
+              if (
+                name === MATRIX_COPY.zh.previewBtn ||
+                name === MATRIX_COPY.en.previewBtn
+              ) {
+                return {
+                  click: async () => {
+                    if (activeRole === "viewer") {
+                      alertText =
+                        MATRIX_COPY[activeLocale].tripExportsForbidden;
+                      emit(
+                        "/api/agency/trip-records/export-jobs/preview",
+                        "POST",
+                        403,
+                        {
+                          error: { code: "AUTH_SCOPE_DENIED" },
+                        },
+                      );
+                    } else if (
+                      currentUrl.searchParams.get("month") === "2099-13"
+                    ) {
+                      alertText = "month must use YYYY-MM.";
+                      emit(
+                        "/api/agency/trip-records/export-jobs/preview",
+                        "POST",
+                        400,
+                        {
+                          error: { code: "AGENCY_QUERY_INVALID" },
+                        },
+                      );
+                    } else {
+                      previewZeroVisible = true;
+                      emit(
+                        "/api/agency/trip-records/export-jobs/preview",
+                        "POST",
+                        201,
+                        {
+                          data: { record_count: 0 },
+                        },
+                      );
+                    }
+                  },
+                };
+              }
+              return {
+                focus: async () => {},
+                evaluate: async () => ({
+                  focused: true,
+                  outlineVisible: true,
+                  inBounds: true,
+                }),
+              };
+            }
+            if (role === "heading") {
+              return {
+                __matches:
+                  name === headingForPath(currentUrl.pathname, activeLocale),
+                waitFor: async () => {},
+              };
+            }
+            if (role === "link") {
+              if (currentUrl.pathname === "/login") {
+                const redirectUri =
+                  currentUrl.searchParams.get("redirect_uri") ?? "/";
+                return {
+                  getAttribute: async () =>
+                    `/api/auth/agency/login?redirect_uri=${encodeURIComponent(redirectUri)}`,
+                };
+              }
+              if (currentUrl.pathname === "/invite") {
+                const token = currentUrl.searchParams.get("token");
+                return {
+                  getAttribute: async () =>
+                    token ? `/api/auth/agency/login?token=${token}` : null,
+                };
+              }
+              return { getAttribute: async () => null };
+            }
+            return {};
+          },
+        };
+
+        return {
+          setDefaultTimeout: () => {},
+          setDefaultNavigationTimeout: () => {},
+          newPage: async () => page,
+          request: {
+            get: async () => {
+              const binding =
+                activeRole === "viewer"
+                  ? {
+                      principal_id: "p-viewer-ops",
+                      membership_id: "m-viewer-ops",
+                      session_id: "s-viewer-ops",
+                      roles: ["agency_viewer"],
+                    }
+                  : {
+                      principal_id: "p-exporter-ops",
+                      membership_id: "m-exporter-ops",
+                      session_id: "s-exporter-ops",
+                      roles: ["agency_exporter"],
+                    };
+              return {
+                status: () => 200,
+                json: async () => ({
+                  data: {
+                    active: true,
+                    identity: {
+                      realm: "agency",
+                      actor_type: "agency_user",
+                      agency_id: fixture.agencyId,
+                      ...binding,
+                    },
+                  },
+                }),
+              };
+            },
+          },
+          close: async () => {},
+        };
+      };
+
+      launchMock.mockImplementationOnce(async () => ({
+        newContext: async () => createFullRoleContext(),
+        close: async () => {},
+      }));
+
+      try {
+        process.chdir(tmpDir);
+        try {
+          await runLocaleProbeMain();
+        } catch {
+          // Other unrelated matrix checks may fail or remain pending; inspect the
+          // actual operations collected into matrix:platform-admin-audit-chain.
+        }
+        const serialized = JSON.parse(
+          readFileSync(
+            join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+            "utf8",
+          ),
+        ) as {
+          checks: Array<Record<string, unknown>>;
+        };
+        return serialized.checks.find(
+          (entry) => entry.check === "matrix:platform-admin-audit-chain",
+        ) as Record<string, unknown>;
+      } finally {
+        process.chdir(originalCwd);
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const withoutBundle = await runFullLocaleOps(false);
+    expect(withoutBundle).toBeDefined();
+    expect(withoutBundle.status).toBe("pending");
+    expect(withoutBundle.reason).toBe(
+      "platform-admin-audit-evidence-not-provided",
+    );
+    expect(withoutBundle.totalOperationCount).toBe(6);
+    expect(withoutBundle.correlatedOperationCount).toBe(0);
+    expect(
+      (withoutBundle.operationResults as Array<Record<string, unknown>>).map(
+        (op) => op.operationKey,
+      ),
+    ).toEqual([
+      "viewer:tripExports-forbidden:zh",
+      "viewer:tripExports-forbidden:en",
+      "exporter:tripExports-empty:zh",
+      "exporter:tripExports-error:zh",
+      "exporter:tripExports-empty:en",
+      "exporter:tripExports-error:en",
+    ]);
+
+    const withUnforwardedBundle = await runFullLocaleOps(true);
+    expect(withUnforwardedBundle).toBeDefined();
+    expect(withUnforwardedBundle.status).toBe("pending");
+    expect(withUnforwardedBundle.reason).toBe(
+      "correlatable-request-id-missing",
+    );
+    expect(withUnforwardedBundle.totalOperationCount).toBe(6);
+    expect(withUnforwardedBundle.correlatedOperationCount).toBe(0);
+    expect(
+      (
+        withUnforwardedBundle.operationResults as Array<Record<string, unknown>>
+      ).map((op) => op.operationKey),
+    ).toEqual([
+      "viewer:tripExports-forbidden:zh",
+      "viewer:tripExports-forbidden:en",
+      "exporter:tripExports-empty:zh",
+      "exporter:tripExports-error:zh",
+      "exporter:tripExports-empty:en",
+      "exporter:tripExports-error:en",
+    ]);
+  });
+
+  const runDirectForbidden = async (
+    payload: Record<string, unknown>,
+    locale: Locale = "en",
+  ) => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/trip-records/exports": {
+          zh: MATRIX_COPY.zh.tripExports,
+          en: MATRIX_COPY.en.tripExports,
+        },
+      },
+      previewButtonBehavior: () => ({
+        kind: "setAlert",
+        text: MATRIX_COPY[locale].tripExportsForbidden,
+        httpStatus: 403,
+        body: payload,
+      }),
+    });
+    return verifyViewerTripExportsForbidden(
+      page,
+      CFG,
+      locale,
+      createExpectImpl(),
+    );
+  };
+
+  const runMainWithViewerPreviewPayload = async (
+    viewerPreviewPayload: Record<string, unknown>,
+  ) => {
+    const originalCwd = process.cwd();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const gitDir = resolve(
+      originalCwd,
+      execFileSync("git", ["rev-parse", "--git-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-f5-"));
+    const savedEnv: Record<string, string | undefined> = {};
+    const fixture = {
+      agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+      recordId: "mtr_fixture_f5",
+      orderId: "order_fixture_f5",
+      tripId: "trip_fixture_f5",
+      serviceDate: "2026-11-20",
+    };
+    const tripRow = {
+      record_id: fixture.recordId,
+      order_id: fixture.orderId,
+      trip_id: fixture.tripId,
+      order_no_masked: "ORD...01",
+      plate_no_masked: "TDA...08",
+      reserved_at: "2026-11-19T21:01:00.000Z",
+      pickup_at: "2026-11-19T21:01:33.000Z",
+      dropoff_at: "2026-11-19T21:03:21.000Z",
+      route: { source: "driver_gps" },
+      collected_fare_minor: 25000,
+      currency: "TWD",
+      payment_status: "captured",
+      toll_minor: 0,
+      retain_until: "2030-01-01T00:00:00Z",
+    };
+    const nextEnv: Record<string, string | undefined> = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_SHA: headSha,
+      EXPECTED_DEFINITION_SHA: headSha,
+      EXPECTED_RUNTIME_SHA: headSha,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+      GITHUB_RUN_ID: "9990006",
+      GITHUB_RUN_ATTEMPT: "1",
+      GIT_DIR: gitDir,
+      OPS_DEV_TEST_INVITEE_EMAIL: "agency-ops@example.invalid",
+      OPS_DEV_AGENCY_VIEWER_PASSWORD: "synth-viewer-password",
+      OPS_DEV_AGENCY_EXPORTER_PASSWORD: "synth-exporter-password",
+      AGENCY_ID_TOKEN: undefined,
+      AGENCY_ACCESS_AUDIT_EVIDENCE_PATH: undefined,
+    };
+    mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+      JSON.stringify({
+        definitionSha: headSha,
+        runtimeSha: headSha,
+        services: { agency: { origin: CFG.origin } },
+      }),
+    );
+    for (const [k, v] of Object.entries(nextEnv)) {
+      savedEnv[k] = process.env[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+
+    const createRoleContext = () => {
+      let activeRole: "viewer" | "exporter" = "viewer";
+      let currentUrl = new URL(CFG.origin);
+      let activeLocale: Locale = "zh";
+      let alertText: string | null = null;
+      let previewZeroVisible = false;
+      const resolvers: Array<{
+        predicate: (res: {
+          url: () => string;
+          request: () => { method: () => string };
+        }) => boolean;
+        resolve: (res: unknown) => void;
+      }> = [];
+      const emit = (
+        pathname: string,
+        method: string,
+        status: number,
+        payload: Record<string, unknown>,
+      ) => {
+        const res = {
+          url: () => `${CFG.origin}${pathname}`,
+          status: () => status,
+          headers: () => ({}),
+          request: () => ({ method: () => method, headers: () => ({}) }),
+          json: async () => payload,
+        };
+        const idx = resolvers.findIndex((r) => r.predicate(res));
+        if (idx >= 0) {
+          const [entry] = resolvers.splice(idx, 1);
+          entry!.resolve(res);
+        }
+      };
+      const headingForPath = (pathname: string, loc: Locale): string => {
+        if (pathname === "/login") return MATRIX_COPY[loc].loginTitle;
+        if (pathname === "/invite") return MATRIX_COPY[loc].inviteTitle;
+        if (pathname === "/") return MATRIX_COPY[loc].home;
+        if (pathname === "/trip-records") return MATRIX_COPY[loc].tripRecords;
+        if (pathname === "/trip-records/exports")
+          return MATRIX_COPY[loc].tripExports;
+        if (pathname.startsWith("/trip-records/"))
+          return loc === "zh" ? "行程紀錄詳情" : "Trip Record Detail";
+        if (pathname === "/reports/operations")
+          return MATRIX_COPY[loc].operations;
+        if (pathname === "/reports/daily-dispatch")
+          return MATRIX_COPY[loc].dailyDispatch;
+        if (pathname === "/reports/complaints")
+          return MATRIX_COPY[loc].complaints;
+        if (pathname === "/qualifications/vehicles")
+          return MATRIX_COPY[loc].vehicles;
+        if (pathname === "/qualifications/drivers")
+          return MATRIX_COPY[loc].drivers;
+        return MATRIX_COPY[loc].home;
+      };
+      const page = {
+        url: () => currentUrl.toString(),
+        goto: async (target: string) => {
+          currentUrl = new URL(target);
+          alertText = null;
+          previewZeroVisible = false;
+          return {
+            status: () => 200,
+            headers: () => ({ "x-drts-candidate-sha": headSha }),
+          };
+        },
+        reload: async () => ({
+          status: () => 200,
+          headers: () => ({ "x-drts-candidate-sha": headSha }),
+        }),
+        waitForURL: async (cond: string | ((u: URL) => boolean)) => {
+          if (typeof cond === "string") currentUrl = new URL(cond);
+        },
+        waitForResponse: (
+          predicate: (res: {
+            url: () => string;
+            request: () => { method: () => string };
+          }) => boolean,
+        ) =>
+          new Promise((resolveFn) => {
+            resolvers.push({ predicate, resolve: resolveFn });
+          }),
+        waitForTimeout: async () => {},
+        keyboard: { press: async () => {} },
+        evaluate: async () => true,
+        setViewportSize: async () => {},
+        context: () => ({ addCookies: async () => {} }),
+        request: {
+          get: async (target: string) => {
+            const requested = new URL(target);
+            if (
+              requested.pathname === "/api/agency/trip-records" ||
+              requested.pathname === "/api/agency/reports/operations-summary"
+            ) {
+              return {
+                status: () => 200,
+                json: async () => ({ data: { total: 1, items: [tripRow] } }),
+              };
+            }
+            if (
+              requested.pathname ===
+              `/api/agency/trip-records/${fixture.recordId}`
+            ) {
+              return {
+                status: () => 200,
+                json: async () => ({ data: tripRow }),
+              };
+            }
+            if (
+              requested.pathname !== "/login" &&
+              requested.pathname !== "/invite" &&
+              !requested.pathname.startsWith("/api/")
+            ) {
+              return {
+                status: () => 307,
+                headers: () => ({
+                  location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                }),
+              };
+            }
+            return {
+              status: () => 200,
+              headers: () => ({}),
+              json: async () => ({ data: { items: [], total: 0 } }),
+            };
+          },
+        },
+        locator: (selector: string) => {
+          if (selector === "html") {
+            return {
+              __attr: () => toHtmlLang(activeLocale),
+              getAttribute: async (attr: string) =>
+                attr === "lang" ? toHtmlLang(activeLocale) : null,
+            };
+          }
+          if (selector === 'input[type="email"]') {
+            return {
+              fill: async (email: string) => {
+                activeRole = email.includes("+exporter@")
+                  ? "exporter"
+                  : "viewer";
+              },
+            };
+          }
+          if (selector === 'button[type="submit"]') {
+            return {
+              click: async () => {
+                if (currentUrl.pathname === "/login") {
+                  currentUrl = new URL(`${CFG.origin}/`);
+                  emit("/api/auth/agency/password-login", "POST", 200, {
+                    data: { ok: true },
+                  });
+                } else if (currentUrl.pathname === "/trip-records") {
+                  currentUrl.searchParams.set("recordId", fixture.recordId);
+                }
+              },
+            };
+          }
+          if (selector.startsWith("main a[href=")) {
+            return {
+              click: async () => {
+                currentUrl = new URL(
+                  `${CFG.origin}/trip-records/${fixture.recordId}`,
+                );
+              },
+            };
+          }
+          if (selector === "main tbody tr") return { __count: () => 1 };
+          if (selector === "main dt") {
+            return {
+              filter: (opts: { hasText: RegExp }) => ({
+                locator: () => {
+                  const re = opts.hasText;
+                  let text = "";
+                  if (re.test("Record ID")) text = fixture.recordId;
+                  else if (re.test("Order ID / Trip ID"))
+                    text = `${fixture.orderId} / ${fixture.tripId}`;
+                  else if (re.test("Route Source (Provenance)"))
+                    text = "Driver GPS trajectory";
+                  else if (re.test("Collected Fare") || re.test("實收車資"))
+                    text =
+                      activeLocale === "zh"
+                        ? "250 TWD (已請款)"
+                        : "250 TWD (Captured (collected))";
+                  else if (re.test("Toll") || re.test("通行費")) text = "0 TWD";
+                  else if (re.test("Reserved Time") || re.test("預約時間"))
+                    text =
+                      activeLocale === "zh"
+                        ? "2026/11/20 05:01:00"
+                        : "11/20/2026, 05:01:00";
+                  else if (re.test("Generated At / Retained Until"))
+                    text = "01/01/2030, 08:00:00";
+                  return { __text: () => text };
+                },
+              }),
+            };
+          }
+          if (selector === "main") {
+            return {
+              getByRole: (r: string) =>
+                r === "alert"
+                  ? {
+                      __text: () => alertText,
+                      __count: () => (alertText ? 1 : 0),
+                    }
+                  : { __count: () => 0 },
+              getByText: (txt: string) => ({
+                __count: () =>
+                  previewZeroVisible &&
+                  txt === MATRIX_COPY[activeLocale].previewCountZero
+                    ? 1
+                    : 0,
+              }),
+            };
+          }
+          return { fill: async () => {}, click: async () => {} };
+        },
+        getByRole: (
+          r: string,
+          opts?: { name?: string | RegExp; exact?: boolean },
+        ) => {
+          const name = opts?.name;
+          if (r === "button") {
+            if (
+              name === "切換語言至 English" ||
+              name === "Switch language to Traditional Chinese"
+            ) {
+              return {
+                click: async () => {
+                  activeLocale = name === "切換語言至 English" ? "en" : "zh";
+                },
+              };
+            }
+            if (
+              name === MATRIX_COPY.zh.previewBtn ||
+              name === MATRIX_COPY.en.previewBtn
+            ) {
+              return {
+                click: async () => {
+                  if (activeRole === "viewer") {
+                    alertText = MATRIX_COPY[activeLocale].tripExportsForbidden;
+                    emit(
+                      "/api/agency/trip-records/export-jobs/preview",
+                      "POST",
+                      403,
+                      viewerPreviewPayload,
+                    );
+                  } else if (
+                    currentUrl.searchParams.get("month") === "2099-13"
+                  ) {
+                    alertText = "month must use YYYY-MM.";
+                    emit(
+                      "/api/agency/trip-records/export-jobs/preview",
+                      "POST",
+                      400,
+                      { error: { code: "AGENCY_QUERY_INVALID" } },
+                    );
+                  } else {
+                    previewZeroVisible = true;
+                    emit(
+                      "/api/agency/trip-records/export-jobs/preview",
+                      "POST",
+                      201,
+                      { data: { record_count: 0 } },
+                    );
+                  }
+                },
+              };
+            }
+            return {
+              focus: async () => {},
+              evaluate: async () => ({
+                focused: true,
+                outlineVisible: true,
+                inBounds: true,
+              }),
+            };
+          }
+          if (r === "heading") {
+            return {
+              __matches:
+                name === headingForPath(currentUrl.pathname, activeLocale),
+              waitFor: async () => {},
+            };
+          }
+          if (r === "link") {
+            return { getAttribute: async () => "/api/auth/agency/login" };
+          }
+          return {};
+        },
+      };
+      return {
+        setDefaultTimeout: () => {},
+        setDefaultNavigationTimeout: () => {},
+        newPage: async () => page,
+        request: {
+          get: async () => ({
+            status: () => 200,
+            json: async () => ({
+              data: {
+                active: true,
+                identity: {
+                  realm: "agency",
+                  actor_type: "agency_user",
+                  agency_id: fixture.agencyId,
+                  principal_id: activeRole === "viewer" ? "p-v-f5" : "p-e-f5",
+                  membership_id: activeRole === "viewer" ? "m-v-f5" : "m-e-f5",
+                  session_id: activeRole === "viewer" ? "s-v-f5" : "s-e-f5",
+                  roles: [
+                    activeRole === "viewer"
+                      ? "agency_viewer"
+                      : "agency_exporter",
+                  ],
+                },
+              },
+            }),
+          }),
+        },
+        close: async () => {},
+      };
+    };
+
+    launchMock.mockImplementationOnce(async () => ({
+      newContext: async () => createRoleContext(),
+      close: async () => {},
+    }));
+
+    try {
+      process.chdir(tmpDir);
+      let caughtError: Error | null = null;
+      try {
+        await runLocaleProbeMain();
+      } catch (err) {
+        caughtError = err as Error;
+      }
+      const serialized = JSON.parse(
+        readFileSync(
+          join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+          "utf8",
+        ),
+      ) as {
+        status: string;
+        checks: Array<Record<string, unknown>>;
+      };
+      return { caughtError, serialized };
+    } finally {
+      process.chdir(originalCwd);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
+
+  it("Round-2 Finding 5: verifyViewerTripExportsForbidden and shared-dev-locale.mjs main() reject BFF CSRF_TOKEN_INVALID and keep missing-code 403 pending", async () => {
+    const apiDenied = await runDirectForbidden({
+      error: { code: "AUTH_SCOPE_DENIED" },
+    });
+    expect(apiDenied).toMatchObject({
+      status: "verified",
+      httpStatus: 403,
+      errorCode: "AUTH_SCOPE_DENIED",
+    });
+
+    const csrfDenied = await runDirectForbidden({
+      error: "CSRF_TOKEN_INVALID",
+    });
+    expect(csrfDenied).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      httpStatus: 403,
+      errorCode: "CSRF_TOKEN_INVALID",
+    });
+
+    const missingCodeDenied = await runDirectForbidden({});
+    expect(missingCodeDenied).toMatchObject({
+      status: "pending",
+      reason: "viewer-refusal-error-code-missing",
+      httpStatus: 403,
+      errorCode: null,
+    });
+
+    const csrfMain = await runMainWithViewerPreviewPayload({
+      error: "CSRF_TOKEN_INVALID",
+    });
+    expect(csrfMain.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(csrfMain.serialized.status).toBe("fail");
+    const csrfCheck = csrfMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(csrfCheck).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      errorCode: "CSRF_TOKEN_INVALID",
+    });
+    const csrfRouteState = csrfMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+    );
+    expect(csrfRouteState?.status).toBe("fail");
+
+    const missingCodeMain = await runMainWithViewerPreviewPayload({});
+    const missingCheck = missingCodeMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(missingCheck).toMatchObject({
+      status: "pending",
+      reason: "viewer-refusal-error-code-missing",
+      errorCode: null,
+    });
+    const missingRouteState = missingCodeMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+    );
+    expect(missingRouteState?.status).toBe("pending");
+
+    const scopeDeniedMain = await runMainWithViewerPreviewPayload({
+      error: { code: "AUTH_SCOPE_DENIED" },
+    });
+    const scopeDeniedCheck = scopeDeniedMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(scopeDeniedCheck).toMatchObject({
+      status: "pass",
+      errorCode: "AUTH_SCOPE_DENIED",
+    });
+    const scopeDeniedRouteState = scopeDeniedMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+    );
+    expect(scopeDeniedRouteState?.status).toBe("pass");
+  });
+
+  it("Round-3 Finding 2: never echoes unknown or email-like error codes into verifyViewerTripExportsForbidden or locale.json", async () => {
+    for (const payload of [
+      { error: "SYNTHETIC_MARKER@example.invalid" },
+      { error: { code: "SYNTHETIC_MARKER@example.invalid" } },
+    ]) {
+      const direct = await runDirectForbidden(payload);
+      expect(direct).toMatchObject({
+        status: "fail",
+        reason: "unexpected-viewer-refusal-error-code",
+        httpStatus: 403,
+        errorCode: null,
+      });
+      expect(findSensitiveReceiptLeaks(direct)).toEqual([]);
+      expect(JSON.stringify(direct)).not.toContain(
+        "SYNTHETIC_MARKER@example.invalid",
+      );
+
+      const mainRun = await runMainWithViewerPreviewPayload(payload);
+      expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(mainRun.serialized.status).toBe("fail");
+      const checkEntry = mainRun.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+      );
+      expect(checkEntry).toMatchObject({
+        status: "fail",
+        reason: "unexpected-viewer-refusal-error-code",
+        errorCode: null,
+      });
+      expect(findSensitiveReceiptLeaks(checkEntry)).toEqual([]);
+      expect(hasSensitiveStringPattern(mainRun.serialized)).toBe(false);
+      expect(JSON.stringify(mainRun.serialized)).not.toContain(
+        "SYNTHETIC_MARKER@example.invalid",
+      );
+    }
+  });
+
+  it("Round-4 Finding 4: rejects contradictory 403 viewer refusal responses that also contain data in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
+    const contradictoryPayload = {
+      error: { code: "AUTH_SCOPE_DENIED" },
+      data: { job_id: "JOB-v", status: "pending", idempotent_replay: false },
+    };
+    await expect(runDirectForbidden(contradictoryPayload)).rejects.toThrow(
+      "api-error-envelope-unexpected-data",
+    );
+
+    const mainRun = await runMainWithViewerPreviewPayload(contradictoryPayload);
+    expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(mainRun.serialized.status).toBe("fail");
+    const checkEntry = mainRun.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(checkEntry).toMatchObject({
+      status: "fail",
+      reason: "api-error-envelope-unexpected-data",
+    });
+    expect(JSON.stringify(mainRun.serialized)).not.toContain("JOB-v");
+  });
+
+  it("Round-5 Finding 6: rejects flat proxy { error: AUTH_SCOPE_DENIED } in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
+    const flatDenied = await runDirectForbidden({ error: "AUTH_SCOPE_DENIED" });
+    expect(flatDenied).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      httpStatus: 403,
+      errorCode: null,
+    });
+
+    const flatMain = await runMainWithViewerPreviewPayload({
+      error: "AUTH_SCOPE_DENIED",
+    });
+    expect(flatMain.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(flatMain.serialized.status).toBe("fail");
+    const checkEntry = flatMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(checkEntry).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      errorCode: null,
+    });
+  });
+
+  it("Round-12 Finding 1B: scopes locale save() sensitive-key exceptions strictly to the three safe matrix entries and blocks arbitrary token/cookieValue/noSessionCookie leaks", () => {
+    const originalCwd = process.cwd();
+    const tmpDir = mkdtempSync(join(tmpdir(), "r12-f1b-"));
+    try {
+      process.chdir(tmpDir);
+      for (const forbiddenField of [
+        "token",
+        "cookieValue",
+        "noSessionCookie",
+      ]) {
+        expect(() =>
+          saveLocaleProbeReceipt("locale", {
+            checks: [
+              {
+                check: "matrix:platform-admin-audit-chain",
+                nested: { [forbiddenField]: "SYNTHETIC_PRIVATE_VALUE" },
+              },
+            ],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+
+        expect(() =>
+          saveLocaleProbeReceipt("trip-record", {
+            checks: [
+              {
+                check: "matrix:invite-token-preserved-across-locale",
+                [forbiddenField]:
+                  forbiddenField === "token"
+                    ? "matrix-harness-placeholder-token"
+                    : forbiddenField === "cookieValue"
+                      ? "fr"
+                      : true,
+                syntheticPlaceholderToken: true,
+              },
+            ],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+      }
+
+      // Wrong value or missing syntheticPlaceholderToken on matching check label still fails
+      expect(() =>
+        saveLocaleProbeReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:invite-token-preserved-across-locale",
+              token: "SYNTHETIC_PRIVATE_VALUE",
+              syntheticPlaceholderToken: true,
+            },
+          ],
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+
+      expect(() =>
+        saveLocaleProbeReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:illegal-locale-cookie-fallback",
+              cookieValue: "en",
+            },
+          ],
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+
+      // Preserves the three legitimate locale-matrix entries
+      expect(() =>
+        saveLocaleProbeReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:illegal-locale-cookie-fallback",
+              path: "/login",
+              cookieValue: "fr",
+              fellBackTo: "zh-Hant",
+              httpStatus: 200,
+            },
+            {
+              check: "matrix:redirect-uri-bounce:tripExports",
+              path: "/trip-records/exports",
+              redirectedTo: "/login?redirect_uri=%2Ftrip-records%2Fexports",
+              noSessionCookie: true,
+            },
+            {
+              check: "matrix:invite-token-preserved-across-locale",
+              token: "matrix-harness-placeholder-token",
+              syntheticPlaceholderToken: true,
+              loginAttempted: false,
+              status: "verified",
+            },
+          ],
+        }),
+      ).not.toThrow();
+
+      const written = JSON.parse(
+        readFileSync(
+          join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+          "utf8",
+        ),
+      ) as { checks: Array<Record<string, unknown>> };
+      expect(written.checks).toHaveLength(3);
+    } finally {
+      process.chdir(originalCwd);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

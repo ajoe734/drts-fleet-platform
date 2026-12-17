@@ -1,6 +1,8 @@
 import Link from "next/link";
-import { getProgramChromeVars } from "@/lib/program-theme";
-import { getTenantProgramTheme } from "@/lib/program-route-context";
+import { getProgramChromeVars, getProgramTheme } from "@/lib/program-theme";
+import { getAirportBank } from "@/lib/airport-site-data";
+import { getPartnerProgramLabel } from "@/lib/partner-booking-form";
+import { loadSiteEntry, programKind, siteEnabled } from "./site/authority";
 import { getServerLocale } from "@/lib/server-locale";
 import { t } from "@/lib/translations";
 
@@ -13,40 +15,39 @@ type PageProps = {
 export default async function ProgramFlowPage({ params }: PageProps) {
   const { tenantSlug } = await params;
   const locale = await getServerLocale();
-  const theme = await getTenantProgramTheme(tenantSlug);
+  const entry = await loadSiteEntry(tenantSlug);
+  const kind = entry && programKind(entry);
+  if (!entry || !kind)
+    return <p role="status">{t("site.closed", undefined, locale)}</p>;
+  const theme = getProgramTheme(kind);
   const issuerName =
-    locale === "zh"
-      ? theme.issuerName
-      : theme.kind === "card"
-        ? theme.issuerLabel + " Bank"
-        : theme.kind === "insurance"
-          ? "Tailspin Insurance"
-          : "AdventureWorks Travel";
-  const programLabel =
-    locale === "zh"
-      ? theme.programLabel
-      : theme.kind === "card"
-        ? "Credit-card airport transfer"
-        : theme.kind === "insurance"
-          ? "Insurance replacement mobility"
-          : "Travel agency group transfer";
+    entry.brandingMetadata?.displayName?.trim() || entry.displayName;
+  const programLabel = getPartnerProgramLabel(
+    entry.businessDispatchSubtype,
+    locale,
+  );
+  const path = "/" + encodeURIComponent(tenantSlug);
   const cards = [
     {
-      href: `/${tenantSlug}`,
+      href: path,
       eyebrow: t("program.selector.website.eyebrow", undefined, locale),
       title: t("program.selector.website.title", undefined, locale),
       body: t("program.selector.website.body", undefined, locale),
     },
     {
-      href: `/${tenantSlug}/program/site`,
+      href: path + "/program/site",
       eyebrow: t("program.selector.funnel.eyebrow", undefined, locale),
       title: t("program.selector.funnel.title", undefined, locale),
-      body: t("program.selector.funnel.body", undefined, locale),
+      body: t(
+        siteEnabled(entry) ? "program.selector.funnel.body" : "site.closed",
+        undefined,
+        locale,
+      ),
     },
-    ...(theme.kind === "card"
+    ...(kind === "card" && getAirportBank(tenantSlug)
       ? [
           {
-            href: `/${tenantSlug}/program/embed`,
+            href: path + "/program/embed",
             eyebrow: t("program.selector.embed.eyebrow", undefined, locale),
             title: t("program.selector.embed.title", undefined, locale),
             body: t("program.selector.embed.body", undefined, locale),

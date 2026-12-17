@@ -16,71 +16,73 @@
 
 ### 2.1 對話、契約、確認與持久化（I01–I18）
 
-| ID | 分類 | Owning task（已 done） | 處置確認 |
+> R03 §8 補充核對基準：`origin/dev@b1722d447e0b1c0f1ab79807790b2eb20c075d12`（2026-12-16）。以下將原以 `done` 結案的列補齊實際 production caller／接線依據；未見於單一入口的新 caller 亦據實註明。
+
+| ID | 分類 | Owning task（已 done） | 處置確認（production caller 依據） |
 | --- | --- | --- | --- |
-| I01 | B | VCS-CONTRACT-001 | schema／registry 已統一；owning task done，reviewer Claude2 approve |
-| I02 | C | VCS-CONTRACT-001 | 固定句確認規則已由新 `VOICE_SPOKEN_REPLY_RULES` 取代；done |
+| I01 | B | VCS-CONTRACT-001 | `voiceAgentToolCallSchema`／contract schema 由 `apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts:16,287`、`apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge.ts:3,45` 與 `native-provider-recovery.ts:5` 直接使用（舊 `VOICE_TOOL_CATALOG` 常數在 production 0 引用） |
+| I02 | C | VCS-CONTRACT-001 | `VOICE_SPOKEN_REPLY_RULES` 定義於 `packages/contracts/src/voice-dialogue.ts:62`，由 `apps/api/src/common/llm-gateway/voice-dialogue-transport.ts:3,75` 引用 |
 | I03 | D | VCS-COMPOSE-001 | **直接確認**：`intent-routing/passenger-input-route.ts` 已不存在（原路徑 `apps/voice-media-worker/src/dialogue/intent-routing/`，整個目錄已刪除，見第 3 節）；`containsProtectedVoiceContent` 已搬到 `apps/voice-media-worker/src/dialogue/reply-guard.ts`，沒有遺留 dangling import |
 | I04 | D | VCS-COMPOSE-001 | **直接確認**：`intent-router.ts`／`VoiceIntentRouter.route` 已不存在，repo 無任何 caller（見第 3 節） |
-| I05 | C | VCS-COMPOSE-001 | `intent-routing-guard.ts`／`capability-registry.ts` 已隨目錄刪除；能力設定改由新 registry 管理，done |
-| I06 | B | VCS-COMPOSE-001 | `dialogue-engine.ts` 責任併入單一 native tool loop；done |
-| I07 | B | VCS-STATE-001 | `dialogue-state.ts` 改多 task/location revision；done |
-| I08 | B | VCS-COMPOSE-001 | `call-turn-coordinator.ts` 改 utterance 因果綁定與多工作；done |
-| I09 | C | VCS-AUDIO-001 | `reply-guard.ts` 改受控關鍵回讀＋授權結果；done |
-| I10 | B | VCS-COMPOSE-001 | `voice-tool-gateway.service.ts` 刪 semantic rewrite，改單一工具執行；done |
-| I11 | B | VCS-COMPOSE-001 | `requestHandoff`／`voice-api-client.ts` 同名方法已改為正式 `executeToolCall`／tool-executions；done |
-| I12 | B | VCS-STATE-001 | `DIALOG_STATE_TRANSITIONS` 已分離通話／工作／轉接；done |
-| I13 | A＋B | VCS-STATE-001 | repository／`dialogue-persist-port.ts` 擴充新 snapshot；done |
-| I14 | B | VCS-ORDERCORE-001 | `promoteQualifiedDialogueDraft`／`findActiveCreateIntent` 改 task/action 選擇；done |
-| I15 | B | VCS-AUTH-001 | `voice-booking-authorization.service.ts`／`voice-order-fence.ts` 改多資源授權；done |
-| I16 | B | VCS-CONFIRM-001 | `voice-confirmation.service.ts` 改 native LLM 語意 decision；done |
-| I17 | B | VCS-STATE-001 | V0082/V0086/V0088 基礎上新增 V0147 多 task/action 基數；done |
-| I18 | B | VCS-STATE-001、VCS-CONFIRM-001 | `voice-evidence.service.ts`／`voice-booking-metrics.service.ts` 跟隨明確 action/proposal；done |
+| I05 | C | VCS-COMPOSE-001 | `intent-routing-guard.ts`／`capability-registry.ts` 已刪除；能力驗證由 `VoiceCapabilityService`（`apps/api/src/common/auth/voice-capability.guard.ts:12`、`voice-booking.controller.ts:37,455,670`、`voice-booking.module.ts:68`）負責 |
+| I06 | B | VCS-COMPOSE-001 | `VoiceDialogueEngine` 由 `apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts:12,61,208`、`dialogue-persist-port.ts:129` 與 `voice-dialogue-provider.ts:19` 使用 |
+| I07 | B | VCS-STATE-001 | `VoiceDialogueState` 由 `apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts:15,209`、`dialogue-engine.ts:5`、`dialogue-persist-port.ts:2` 及 `native-provider-recovery.ts:3` 讀寫 |
+| I08 | B | VCS-COMPOSE-001 | `CallTurnCoordinator` 由 `apps/api/src/modules/voice-booking/voice-booking.controller.ts:2773,3199` 與 `voice-session.service.ts:748,2146` 搭配 `apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts` 運作 |
+| I09 | C | VCS-AUDIO-001 | `apps/voice-media-worker/src/dialogue/reply-guard.ts`（`checkSpokenSurface`／`containsProtectedVoiceContent`）提供關鍵回讀內容保護；`native-voice-route.ts` 執行 readback 音訊輸出控制 |
+| I10 | B | VCS-COMPOSE-001 | `VoiceToolGatewayService` 由 `apps/api/src/modules/voice-booking/voice-booking.controller.ts:81,2774,2842` 呼叫，並由 `call-turn-coordinator.ts:394,1910` 觸發遠端 tool call |
+| I11 | B | VCS-COMPOSE-001 | `executeToolCall` 為單一工具執行入口：`voice-tool-gateway.service.ts:59` → `voice-domain-tool-ports.ts:646`（由 `voice-booking.controller.ts:2790` 暴露） |
+| I12 | B | VCS-STATE-001 | `DIALOG_STATE_TRANSITIONS` 由 `apps/api/src/modules/voice-booking/voice-session.service.ts:129,1084,1097` 執行狀態轉移檢查 |
+| I13 | A＋B | VCS-STATE-001 | `VoiceDialoguePersistPort` 由 `apps/api/src/modules/voice-booking/voice-booking.controller.ts:1921`、`voice-session.service.ts:2465` 與 `apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts:23,238,498` 接線 |
+| I14 | B | VCS-ORDERCORE-001 | 核對結果：`promoteQualifiedDialogueDraft` 僅定義於 `voice-booking.repository.ts:1252`（無非測試外部 caller）；正式建單提案與 task 選擇由 `VoiceDomainToolPorts.savePreparedProposal`（`voice-domain-tool-ports.ts:1894`）呼叫 `repository.createOrGetTaskIntent`／`createProposal` |
+| I15 | B | VCS-AUTH-001 | `VoiceBookingAuthorizationService` 由 `voice-booking.controller.ts:60,463`、`voice-domain-tool-ports.ts:1281,3110,3327,4854` 與 `callcenter.service.ts:30` 呼叫 |
+| I16 | B | VCS-CONFIRM-001 | `VoiceConfirmationService` 由 `voice-booking.controller.ts:84,478`、`voice-booking.module.ts:17,137` 與 `voice-domain-tool-ports.ts:624,4009` 注入並執行確認交易；test-only `createVoiceConfirmationPort` 處置見 §9 |
+| I17 | B | VCS-STATE-001 | V0147 多 task／多資源連結表由 `voice-booking.repository.ts:1479`、`voice-domain-tool-ports.ts`（`upsertCallResourceLink`）、`voice-booking-authorization.service.ts:310` 與 `callcenter.service.ts:889` 讀寫 |
+| I18 | B | VCS-STATE-001、VCS-CONFIRM-001 | `VoiceEvidenceService`／`VoiceBookingMetricsService` 由 `voice-booking.controller.ts:42,105,450,492`、`voice-booking.module.ts:63,172`、`voice-confirmation.service.ts:218` 與 `voice-command-runner.service.ts:169` 呼叫 |
 
 ### 2.2 原生語音、PBX、知識與地理（N01–N19）
 
-| ID | 分類 | Owning task（已 done） | 處置確認 |
+| ID | 分類 | Owning task（已 done） | 處置確認（production caller 依據） |
 | --- | --- | --- | --- |
-| N01 | B | VCS-TRANSPORT-001 | `server.ts` `main()` 已接 `createRuntimeHostedNativeVoiceAccess`／`hostedAccess`，不再只靠 options 注入；done（對應稽核 F01 的修正，由 `VCS-COMPOSE-001` #3684 併入） |
-| N02 | B | VCS-OPENAI-001 | `dialogue-provider-composition.ts` factory／config 邊界重用；done |
-| N03 | B＋D | VCS-AUDIO-001 | `NativeVoiceCallRoute` 已有 `outputAuthority`／`suppressProviderAudioForReadback` 門控分支，非無條件丟音訊；**本次對該分支僅直接讀碼確認其存在且非全面丟棄**，完整正確性以 owning task 的 review/acceptance 證據為準 |
-| N04 | B | VCS-OPENAI-001 | `duplex-transport.ts` 補 tool result／application event 關聯；done |
-| N05 | B＋D | VCS-OPENAI-001 | **直接確認**：`shared-gate-bridge.ts` 已無 `DRTS_REALTIME_TOOLS` 常數定義，僅保留一行歷史說明註解（見第 3 節），catalog 已由 registry 生成 |
-| N06 | B | VCS-OPENAI-001 | `openai-realtime-duplex-session.ts` 補 function_call_output 回送；done |
-| N07 | A＋B／E | VCS-GEMINI-001 | `gemini-live-duplex-session.ts` `sendToolResponse` 正式選用；done |
-| N08 | A＋B | VCS-TRANSPORT-001 | `hosted-native-websocket.ts`／`comparison-collector.ts` 產品接線；done |
-| N09 | B | VCS-HANDOFF-001 | `voice-handoff.service.ts` 拆 enqueue／takeover；done |
-| N10 | B | VCS-PBX-001 | `pbx-handoff-worker.ts` 改等待時點；done |
-| N11 | A＋B | VCS-PBX-001 | `pbx-gateway.ts` 補 takeover 重綁與 media ack；done |
-| N12 | A＋B | VCS-COMPOSE-001 | PBX endpoints（`voice-booking.controller.ts`）均為 `sessions/:sessionId/handoffs/:handoffId/pbx-*` 具名子路徑（見第 3 節），非被廢止的通用 `sessions/:sessionId/handoffs` 入口；done |
-| N13 | A＋B | VCS-HANDOFF-001 | `voice-handoff-queue.service.ts` 增 cancel-vs-takeover；done |
-| N14 | A＋B | VCS-RECORDING-001 | `pbx-recording-source.ts` 錄音來源／checkpoint 重用；done |
-| N15 | A＋B／E | VCS-RECORDING-001 | `recording-adapter-factory.ts` 物件存放／journal 整合；done |
-| N16 | A＋B | VCS-AUTH-001 | `voice-capability.service.ts` 增新 tool/action scope；done |
-| N17 | A＋B | VCS-RAG-001 | `voice-passenger-knowledge/` RAG 重用，無前置分類；done |
-| N18 | A＋C／D | VCS-LANGUAGE-001 | **直接確認**：`language-router.ts` 已無 `class VoiceLanguageRouter`，數字選語 class／exports 已清除；現有 `replyLanguagesFromEnv`／`resolveReplyLanguage`／`evaluateLanguageCapabilityEvidence` 是 coordinator 實際使用的自然偏好與分層能力記錄（檔內註解已標明 F14 殘留：heuristic 無正式 caller，詳見第 6 節） |
-| N19 | A＋B | VCS-GEO-001 | `voice-location.service.ts`／`geo.service.ts` 加 task/revision、typed 更正；done |
+| N01 | B | VCS-TRANSPORT-001 | `apps/voice-media-worker/src/server.ts` `main()` 呼叫 `createRuntimeHostedNativeVoiceAccess`（來自 `dialogue-provider-composition.ts`），不再只靠 options 注入 |
+| N02 | B | VCS-OPENAI-001 | `dialogue-provider-composition.ts` 由 `apps/voice-media-worker/src/server.ts:15,134,658` 與 `native-voice-route.ts:1917` 呼叫建立 provider session |
+| N03 | B＋D | VCS-AUDIO-001 | `NativeVoiceCallRoute`（`apps/voice-media-worker/src/server/native-voice-route.ts`）具 `suppressProviderAudioForReadback` 門控分支，由 `server.ts` 接線呼叫 |
+| N04 | B | VCS-OPENAI-001 | `duplex-transport.ts` 由 `dialogue-provider-composition.ts:23`、`openai-realtime-duplex-session.ts`、`gemini-live-duplex-session.ts:17` 與 `hosted-native-websocket.ts:1` 使用 |
+| N05 | B＋D | VCS-OPENAI-001 | **直接確認**：`shared-gate-bridge.ts` 已無 `DRTS_REALTIME_TOOLS` 常數定義，僅保留一行歷史說明註解（見第 3 節），catalog 已由 contract schema 生成 |
+| N06 | B | VCS-OPENAI-001 | `OpenAiRealtimeDuplexSession` 由 `apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:10,108,140` 具現化使用 |
+| N07 | A＋B／E | VCS-GEMINI-001 | `GeminiLiveDuplexSession` 由 `apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:13,342` 具現化使用 |
+| N08 | A＋B | VCS-TRANSPORT-001 | `hosted-native-websocket.ts`／`comparison-collector.ts` 由 `dialogue-provider-composition.ts:19` 與 `native-network-transport.ts:5` 接線 |
+| N09 | B | VCS-HANDOFF-001 | `VoiceHandoffService.enqueueWaitingHandoff` 由 `voice-handoff-tool-ports.ts:54`（`VoiceHandoffToolPorts.executeHandoffTool` → `VoiceDomainToolPorts.executeToolCall:669`）呼叫；舊 `createVoiceHandoffCoordinationPort` 已於 §9 刪除 |
+| N10 | B | VCS-PBX-001 | `PbxHandoffWorker` 由 `apps/voice-media-worker/src/server.ts:27,561` 啟動與管理 |
+| N11 | A＋B | VCS-PBX-001 | `PbxGateway` 由 `apps/voice-media-worker/src/server.ts:26,126,244`、`pbx-handoff-worker.ts:14` 與 `pbx-recording-source.ts:41` 呼叫 |
+| N12 | A＋B | VCS-COMPOSE-001 | PBX endpoints（`voice-booking.controller.ts`）均為 `sessions/:sessionId/handoffs/:handoffId/pbx-*` 具名子路徑（見第 3 節），非被廢止的通用 `sessions/:sessionId/handoffs` 入口 |
+| N13 | A＋B | VCS-HANDOFF-001 | `VoiceHandoffQueueService` 由 `voice-handoff.service.ts`、`callcenter.controller.ts:41`、`callcenter.service.ts:35,135` 與 `callcenter-assist.service.ts:10,214` 呼叫 |
+| N14 | A＋B | VCS-RECORDING-001 | `pbx-recording-source.ts` 由 `apps/voice-media-worker/src/server.ts:17,281` 與 `pbx-gateway.ts:183,241` 使用 |
+| N15 | A＋B／E | VCS-RECORDING-001 | `recording-adapter-factory.ts` 由 `apps/voice-media-worker/src/server.ts:16,28` 使用 |
+| N16 | A＋B | VCS-AUTH-001 | `VoiceCapabilityService` 由 `voice-booking-command-access.ts:10,180`、`voice-booking.controller.ts:37,455` 與 `voice-pbx-admission.service.ts` 驗證 capability token／scopes |
+| N17 | A＋B | VCS-RAG-001 | `PassengerKnowledgeRetrievalService` 由 `voice-booking.controller.ts:97,488` 與 `voice-domain-tool-ports.ts:39,630` 透過 `search_service_knowledge` 呼叫 |
+| N18 | A＋C／D | VCS-LANGUAGE-001 | **直接確認**：`language-router.ts` 已無 `class VoiceLanguageRouter`，數字選語 class／exports 已清除；現有 `replyLanguagesFromEnv`／`resolveReplyLanguage`／`evaluateLanguageCapabilityEvidence` 由 `apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts` 直接呼叫 |
+| N19 | A＋B | VCS-GEO-001 | `VoiceLocationService`／`GeoService` 由 `voice-booking.controller.ts:91,496`、`voice-booking-draft.service.ts:15,70` 與 `voice-domain-tool-ports.ts:864` 透過 `resolve_location` 呼叫 |
 
 ### 2.3 訂單、驗證、客服與金流（D01–D13、U01–U03）
 
-| ID | 分類 | Owning task（已 done） | 處置確認 |
+| ID | 分類 | Owning task（已 done） | 處置確認（production caller 依據） |
 | --- | --- | --- | --- |
-| D01 | B | VCS-COMPOSE-001 | `voice-domain-tool-ports.ts` 擴目標工具；done |
+| D01 | B | VCS-COMPOSE-001 | `VoiceDomainToolPorts` 由 `voice-booking.module.ts:93`、`voice-booking.controller.ts:88,483,2777` 注入 `VoiceToolGatewayService` 作為唯一正式工具執行入口 |
 | D02 | C／D | VCS-CHANGE-001 | **直接確認**：`voice-operation-policy.service.ts` 已不存在，repo 無 `VoiceOperationPolicyService`／`mockActiveOrders` 的實際程式引用（僅 1 處確認性註解＋1 處 fixture 說明文字，見第 3 節），取消已走 `cancelOwnedOrder` 真交易 |
-| D03 | A＋B | VCS-ORDERCORE-001 | `owned-mobility.service.ts` `cancelOwnedOrder` 已含 voice grant／proposal／fee/version；done |
-| D04 | B | VCS-BOOK-001 | `voice-booking-draft.service.ts` 依產品接 scheduled；done |
-| D05 | A＋B | VCS-BOOK-001 | `passenger-booking.service.ts` 新增 voice adapter；done |
-| D06 | A＋B | VCS-QUERY-001 | `getRideList`／`getRide`／`assertRideOwner` 建 voice/代理 grant；done |
-| D07 | A＋B／E | VCS-BOOK-001 | `multi-taxi.service.ts` voice line→product mapping；done |
-| D08 | B | VCS-ORDERCORE-001 | `updateTenantBooking` 抽唯讀 preview；done |
-| D09 | A＋B | VCS-CASE-001 | `complaint.service.ts` 補 voice source／prepare/confirm/append；done |
-| D10 | A＋B | VCS-COMPOSE-001 | `callcenter.controller.ts` transfer-to-complaint 改多資源關聯（與 F12 多單修正同批，見第 6 節） |
-| D11 | A＋B／E | VCS-REFUND-001 | `payment-refund.service.ts` 補受限政策退款 command／review effect；done（另見第 6 節 F11 殘留） |
-| D12 | A＋B | VCS-AUTH-001 | `passenger-otp.service.ts` 補 voice 用途與 resource grant；done（另見第 6 節 F04 殘留） |
-| D13 | A＋B | VCS-CALLBACK-001 | `voice-callback.service.ts`／`.controller.ts` 改用 `createCallbackDurable`；done |
-| U01 | B | VCS-UI-001 | `ai-assist.ts`／`ai-assist-panel.tsx` 擴多 task/action/receipt；done |
-| U02 | B | VCS-UI-001 | `callcenter/page.tsx` 改多資源工作列表；done（搭配 `voice-call-resources.ts` F12 修正，見第 6 節） |
-| U03 | B | VCS-UI-001 | `voice-callbacks/page.tsx`／`api-client` 擴多任務關聯；done |
+| D03 | A＋B | VCS-ORDERCORE-001 | `OwnedMobilityService.cancelOwnedOrder` 由 `voice-domain-tool-ports.ts:4994` 與 `owned-mobility.controller.ts:165,915` 呼叫 |
+| D04 | B | VCS-BOOK-001 | `VoiceBookingDraftService` 由 `voice-booking.controller.ts:83,476`、`voice-booking.module.ts:23,136` 與 `voice-domain-tool-ports.ts:4253,4707`（`qualifyResolved`）呼叫 |
+| D05 | A＋B | VCS-BOOK-001 | `OwnedMobilityService.createVoiceOrder`（`owned-mobility.service.ts:4762`）由 `voice-domain-tool-ports.ts:4375` 正式建單；`PassengerBookingService` 保留給乘客端 `passenger-app/booking/` 端點 |
+| D06 | A＋B | VCS-QUERY-001 | `PassengerBookingService.getRideList`／`getRide`／`assertRideOwner` 僅由 `apps/api/src/modules/passenger-app/booking/passenger-booking.controller.ts:106,126` 等乘客端呼叫；語音查詢由 `voice-domain-tool-ports.ts:1670,1706` 經 `VoiceBookingAuthorizationService`＋`OwnedMobilityService.getOrderForRead` 執行（舊 `voice-booking-query-tools.ts` 已於 §9 刪除） |
+| D07 | A＋B／E | VCS-BOOK-001 | `MultiTaxiService` 由 `multi-taxi.controller.ts:48,55` 與 `agency-portal.service.ts:31,232` 呼叫；語音線別→產品對應透過 `VoiceDomainToolPorts`＋`VoiceBookingDraftService` 執行 |
+| D08 | B | VCS-ORDERCORE-001 | `OwnedMobilityService.updateTenantBooking`／`previewTenantBookingFare` 由 `owned-mobility.controller.ts:347,356`、`tenant-partner.controller.ts:1664` 與 `tenant-console-web`／`enterprise-dispatch-web` 呼叫 |
+| D09 | A＋B | VCS-CASE-001 | `ComplaintService.createComplaintCase` 等客訴方法由 `voice-domain-tool-ports.ts:5157,5305`、`complaint.controller.ts:33,54` 與 `callcenter.controller.ts:490` 呼叫 |
+| D10 | A＋B | VCS-COMPOSE-001 | `callcenter.controller.ts:479,487,505` 提供 `transferToComplaint` 多資源關聯端點，並由 `apps/ops-console-web/app/callcenter/page.tsx:610` 呼叫 |
+| D11 | A＋B／E | VCS-REFUND-001 | `PaymentRefundService`（`evaluateVoiceRefundEligibility`／`executeVoicePolicyRefund`）由 `voice-domain-tool-ports.ts:3668,5257` 與 `voice-booking.controller.ts:94,502` 呼叫；舊 `voice-refund-tools.ts` 已於 §9 刪除 |
+| D12 | A＋B | VCS-AUTH-001 | `PassengerOtpService` 由 `voice-domain-tool-ports.ts:1087,1250`（`begin_identity_verification`／`complete_identity_verification`）、`voice-booking.controller.ts` 與 `passenger-otp.controller.ts` 呼叫 |
+| D13 | A＋B | VCS-CALLBACK-001 | `VoiceCallbackService.createCallbackDurable` 由 `voice-domain-tool-ports.ts:5433` 與 `voice-callback.controller.ts:142` 呼叫；舊 `voice-callback-tools.ts` 已於 §9 刪除 |
+| U01 | B | VCS-UI-001 | `apps/ops-console-web/app/callcenter/ai-assist-panel.tsx:65,78,89` 由 `apps/ops-console-web/app/callcenter/page.tsx:76,3184` 掛載渲染 |
+| U02 | B | VCS-UI-001 | `voice-call-resources` 由 `apps/api/src/modules/callcenter/callcenter.service.ts:39` 與 `callcenter-assist.service.ts:9` 匯入組合多資源投影 |
+| U03 | B | VCS-UI-001 | `apps/ops-console-web/app/callcenter/page.tsx:61,2074` 呼叫／連結 `voice-callbacks` 多任務關聯畫面 |
 
 **小結：** 53 項中標示 D／部分 D（I03、I04、N03 部分、N05 部分、N18 部分、D02）的移除責任，本次在審查 SHA 均直接確認舊檔案／舊 class／舊常數已不存在且無殘留 production caller；其餘 A／B／C／E 類已由對應 owning task 的 `done` 狀態與 reviewer 核准覆蓋交付閉合。19 工具（`resolve_location` 至 `present_confirmation` 等）的 owner 對照表（執行任務文件第 7 節）亦全數對應到上述已 done 任務，沒有漏分工。
 
@@ -165,3 +167,45 @@ npx vitest run tests/unit/voice-native-sip-gcp/
 ## 8. 結論
 
 53 項盤點的移除/清理責任已逐項確認落地，全 repo reference 掃描確認沒有殘留多入口（含對既有防回歸測試盲區的手動補充驗證），VA-A03 判讀為 `passed`。第 6 節列出的殘留產品缺口（F02、F04、既有防回歸測試盲區）不屬本任務清理範圍，已轉交對應 owner／Supervisor，不阻擋本次凍結候選 F；详见 [release-candidate.md](../04-uat/voice-customer-service-release-candidate.md) 的凍結規則與後續 F2 條件。
+
+## 9. R03 §8 — 14 個 voice-booking test-only factory 逐項核對與處置
+
+- 任務：`VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211`（owner `Gemini2`，reviewer `Claude`）。
+- 核對基準 SHA：`origin/dev@522aed85f59ecd8604d5c1d7769cadb5ba3674a3`（承接 `b1722d447e0b1c0f1ab79807790b2eb20c075d12`；經 `tests/unit/voice-r03-tool-factory-cleanup-20261211/factory-callers.test.ts` 掃描 Git index 全部 TS/JS 原始檔與全 repo `rg` 複核）。
+- 單一正式入口：`VoiceBookingController` → `VoiceToolGatewayService` → `VoiceDomainToolPorts.executeToolCall`（handoff 工具委派至 `VoiceHandoffToolPorts.executeHandoffTool`）。
+- 本階段處置：14 個 factory 於 `origin/dev@522aed85f59ecd8604d5c1d7769cadb5ba3674a3` 均確認 **0 個 production caller**。其中 **13 個已完成刪除**（6 個檔案整檔刪除：`voice-booking-create-tools.ts`、`voice-booking-change-tools.ts`、`voice-booking-query-tools.ts`、`voice-callback-tools.ts`、`voice-identity-tool-ports.ts`、`voice-refund-tools.ts`；2 個留存檔移除 test-only factory：`voice-handoff-tool-ports.ts` 移除 `createVoiceHandoffCoordinationPort`、`voice-confirmation.service.ts` 移除 `createVoiceConfirmationPort` 與其僅測試用 store／helper 區塊），並將相關測試改寫為經 `VoiceDomainToolPorts.executeToolCall`／`VoiceConfirmationService`／`VoiceHandoffToolPorts` 驗證（純舊 factory 行為的測試移除）；1 個（`createVoiceStatePersistencePort`）依驗收規則保留為 DBQA 測試用 primitive。
+
+| # | Factory 名稱 | 定義位置 | Production caller 核對 | 處置與引用邊界 | 核對 SHA |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `createVoiceBookingCreateToolPort` | `voice-booking-create-tools.ts`（原位於 `apps/api/src/modules/voice-booking/`，已整檔刪除） | 0（排除 `tests/`、`*.test.ts`、`*.spec.ts`） | **已刪除（整檔刪除）**：`tests/unit/voice-customer-service/book.test.ts` 與 `tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts` 均已改寫至 `VoiceDomainToolPorts.executeToolCall`，並整檔刪除 `voice-booking-create-tools.ts` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 2 | `createVoiceBookingCreateEffectHandler` | `voice-booking-create-tools.ts`（已整檔刪除） | 0 | **已刪除（整檔刪除）**：隨 `voice-booking-create-tools.ts` 整檔刪除；`book.test.ts` 建單測試已改經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 3 | `createVoiceBookingChangeToolPort` | `voice-booking-change-tools.ts`（原位於 `apps/api/src/modules/voice-booking/`，已整檔刪除） | 0 | **已刪除（整檔刪除）**：刪除 `voice-booking-change-tools.ts`；`change.test.ts` 已改經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 4 | `createVoiceBookingChangeEffectHandler` | `voice-booking-change-tools.ts`（已整檔刪除） | 0 | **已刪除（整檔刪除）**：隨 `voice-booking-change-tools.ts` 一併刪除；`change.test.ts` 已改經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 5 | `createVoiceBookingCancellationEffectHandler` | `voice-booking-change-tools.ts`（已整檔刪除） | 0 | **已刪除（整檔刪除）**：隨 `voice-booking-change-tools.ts` 一併刪除；`change.test.ts` 取消／費用漂移測試已改經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 6 | `createVoiceBookingQueryToolPort` | `voice-booking-query-tools.ts`（原位於 `apps/api/src/modules/voice-booking/`，已整檔刪除） | 0（僅測試引用；原 `voice-booking-change-tools.ts` 引用已隨該檔刪除） | **已刪除（整檔刪除）**：刪除 `voice-booking-query-tools.ts`；`query.test.ts` 查詢與讀取失敗測試已改經 `VoiceDomainToolPorts.executeToolCall`（移除僅舊 factory 實作的 `status`/`from`/`to` 過濾測試） | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 7 | `createVoiceCallbackToolPort` | `voice-callback-tools.ts`（原位於 `apps/api/src/modules/voice-booking/`，已整檔刪除） | 0 | **已刪除（整檔刪除）**：刪除 `voice-callback-tools.ts`；`callback.test.ts` 已改經 `createCallbackFixture`＋`VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 8 | `createVoiceCallbackEffectHandler` | `voice-callback-tools.ts`（已整檔刪除） | 0 | **已刪除（整檔刪除）**：隨 `voice-callback-tools.ts` 一併刪除；`callback.test.ts` 已改經 `VoiceDomainToolPorts.executeToolCall` 驗證單筆 DB 交易與 `TOO_LATE_CONNECTING` fail-closed | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 9 | `createVoiceIdentityToolPort` | `voice-identity-tool-ports.ts`（原位於 `apps/api/src/modules/voice-booking/`，已整檔刪除） | 0 | **已刪除（整檔刪除）**：刪除 `voice-identity-tool-ports.ts`；`auth.test.ts` 保留 `VoiceBookingAuthorizationService` 與 `VoiceContactService` 測試並改寫 OTP 驗證經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 10 | `createVoiceRefundToolPort` | `voice-refund-tools.ts`（原位於 `apps/api/src/modules/voice-booking/`，已整檔刪除） | 0 | **已刪除（整檔刪除）**：刪除 `voice-refund-tools.ts`；`refund.test.ts` `prepare_refund` 測試已改經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 11 | `createVoiceRefundAutoEffectHandler` | `voice-refund-tools.ts`（已整檔刪除） | 0 | **已刪除（整檔刪除）**：隨 `voice-refund-tools.ts` 一併刪除；`refund.test.ts` `respond_to_confirmation` 退款測試已改經 `VoiceDomainToolPorts.executeToolCall` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 12 | `createVoiceHandoffCoordinationPort` | `apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts` | 0 | **已刪除**：自 `voice-handoff-tool-ports.ts` 移除（保留正式 `VoiceHandoffToolPorts`、`HandoffExecutionContext`、`toPublicHandoffStatus`）；`handoff.test.ts` 與 `callback.test.ts` 已改經 `VoiceDomainToolPorts.executeToolCall`／`VoiceHandoffService.cancelHandoff` | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 13 | `createVoiceConfirmationPort` | `apps/api/src/modules/voice-booking/voice-confirmation.service.ts` | 0 | **已刪除**：自 `voice-confirmation.service.ts` 移除 `createVoiceConfirmationPort` 與其僅測試用 `InMemoryVoiceConfirmationSlotStore`／`VoiceConfirmationSlotStore`／`StoredConfirmationProposal`／`assertValidConfirmationUtteranceEvidence`（保留正式 `VoiceConfirmationService`）；`confirm.test.ts`、`w7-dryrun-replay-precheck.test.ts`、`tests/unit/voice-no-pbx-acceptance/scenarios.test.ts` 與 `tests/unit/voice-w7-sip-replay-prep/seams.ts` 已改經 `VoiceConfirmationService`／`VoiceDomainToolPorts.executeToolCall`；`tests/unit/voice-w7-sip-replay-prep/replay.ts:1537`（`VA-C11`）已同步為正式 `VoiceConfirmationService.respondToProposalConfirmation`（#3818）回傳之 `CONFIRMATION_SOURCE_AMBIGUOUS`，`replay.test.ts` 55/55 全過 | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+| 14 | `createVoiceStatePersistencePort` | `apps/api/src/modules/voice-booking/voice-booking.repository.ts:3342` | 0 | **保留為 DBQA 測試用 primitive**：依驗收規則保留，`tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts:639` 依賴它建立真實 DBQA schema state port（`tests/unit/voice-customer-service/state.test.ts` 同步保留其單元回歸；`confirm.test.ts` 不再引用） | `522aed85f59ecd8604d5c1d7769cadb5ba3674a3` |
+
+### 9.1 PR #4072 C13 對照與保留邊界
+
+- **與 PR #3984（`codex/project-remediation-20261215`，head `afd2d1879fbc5d1f44a6ff419ca62d198026dab6`，open／CI 綠燈／0 review／未 merge 進 `dev`）比對**：
+  - PR #3984 已刪除上述 6 個獨立 factory 檔案（#1–#11）、清理 `voice-customer-service-ports.ts` 的 6 個舊 port 型別、於 `formal-domain-regression.test.ts` 新增對應回歸與 `it.fails`／`it.todo` 預期失敗（涵蓋 V02／V03／V14）、移除 `channel-partner-portal-web`／`fleet-partner-portal-web`／`language-router.ts` 舊 heuristic 與 fixture，並補齊 39／43 份後續修正與驗收規格（`project-remediation-work-items-20261215.md` 等）；但尚未移除 `createVoiceHandoffCoordinationPort`（#12）與 `createVoiceConfirmationPort`（#13），亦未遷移 `confirm.test.ts`、`handoff.test.ts`、`w7-dryrun-replay-precheck.test.ts`、`tests/unit/voice-no-pbx-acceptance/scenarios.test.ts`、`tests/unit/voice-w7-sip-replay-prep/seams.ts` 與 `tests/unit/voice-w7-sip-replay-prep/replay.ts`。
+  - 本分支嚴守 `VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211` 之 `write_scopes`，**不覆寫既有 PR #3984**，亦**不重複或越權執行** worker composition 清理（`apps/voice-media-worker/src/server.ts`、`apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts`）、退休應用殼移除（`apps/passenger-web`、`apps/concierge-portal-web`、`apps/tenant-portal-web`）或 workspace／lockfile／Playwright／CI workflow 修改（`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`playwright.config.ts`、`.github/workflows/`）。
+- **C13 明確保留項目確認**：
+  - Native duplex 正式工廠：`composeNativeVoiceDuplexSessionFactory`（`apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:394`、`apps/voice-media-worker/src/server.ts:324`）未變動。
+  - 正式收據 mapper：`mapOperationReceiptRow`（`apps/api/src/modules/voice-booking/voice-booking.repository.ts:3211`）未變動。
+  - 權限與能力驗證邊界：`VoiceBookingAuthorizationService`、`VoiceCapabilityService` 與退休 404 契約均未變動。
+  - DBQA 測試用 primitive：`createVoiceStatePersistencePort`（`apps/api/src/modules/voice-booking/voice-booking.repository.ts:3342`）及 `tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts` 完整保留；所有舊測試行為已先遷移至 `VoiceDomainToolPorts.executeToolCall`／`VoiceConfirmationService`／`VoiceHandoffToolPorts` 才刪除影子入口。
+
+### 9.2 離線驗證與交接證據（§0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| R03 §8（14 個 test-only factory 清理與 `VA-C11` 回放同步） | 刪除 6 檔＋2 留存檔移除 `createVoiceHandoffCoordinationPort`／`createVoiceConfirmationPort`；遷移 11 測試檔至正式入口並同步 `tests/unit/voice-w7-sip-replay-prep/replay.ts:1537` | `replay.test.ts` 於舊斷言 `CONFIRMATION_NOT_ARMED` 失敗（53/55，僅 `VA-C11` 2 assertions 失敗）→ 同步正式 `VoiceConfirmationService.respondToProposalConfirmation`（#3818）之 `CONFIRMATION_SOURCE_AMBIGUOUS` 後 55/55 通過 | `pnpm exec vitest run tests/unit/voice-w7-sip-replay-prep/replay.test.ts`（55/55 passed, exit 0）；受影響 unit tests 67 files / 818 passed（exit 0）；`factory-callers.test.ts`（12/12 passed, 13 `missingDefinitions`, exit 0）；`@drts/api` typecheck（先建置 `@drts/contracts`／`@drts/control-plane-auth`）與兩個測試子專案 tsconfig typecheck（exit 0）；ESLint `--max-warnings=0`（exit 0）；`rg` 確認 `apps/` 與 `packages/` 零殘留 import；`check_commit_trailers.py` 與 `check_canonical_consistency.py --ci`（exit 0） | 本 VM 依 `AGENTS.md` 不啟動 dev server、PG、Docker、瀏覽器或 `pnpm install`；完整 hosted CI（含整合／E2E／build）於 handoff 後由 GitHub bus 轉正式 PR 觸發 |
+| PR #4072 C13（不重複清理／保留保護邊界） | `docs/03-runbooks/voice-customer-service-cleanup-evidence.md` §9.1；`apps/api/src/modules/voice-booking/voice-booking.repository.ts`；未碰 worker／退休 apps／CI | 比對 PR #3984 `afd2d1879fbc5d1f44a6ff419ca62d198026dab6`，確認保留 `composeNativeVoiceDuplexSessionFactory`、`mapOperationReceiptRow`、權限／404 與 `createVoiceStatePersistencePort` | `git diff --name-status b1722d447..HEAD`（全數落於 `write_scopes`）；`rg` 確認保留 symbol 完整存在；`check_canonical_consistency.py --ci`（0 findings, exit 0） | 退休 apps、worker composition 與 PR #3984 本身之合併／審查由各自 owner 與 C13 後續切分處理 |

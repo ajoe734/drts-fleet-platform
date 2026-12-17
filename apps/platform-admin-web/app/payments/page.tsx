@@ -22,6 +22,7 @@ import {
 } from "@drts/contracts";
 import type {
   DriverStatementRecord,
+  PlatformAdminTenantRecord,
   ReconciliationIssueRecord,
   ReimbursementBatchRecord,
   SettlementMatrixRecord,
@@ -41,7 +42,6 @@ import {
 } from "@drts/ui-web";
 import type { CanvasTableColumn, CanvasTheme, CanvasTone } from "@drts/ui-web";
 
-const DEMO_TENANT_ID = "tenant-demo-001";
 const DEFAULT_FINANCE_ACTOR_ID = "finance.console";
 const REOPEN_WARN_THRESHOLD = 5;
 const PLATFORM_THEME = buildCanvasTheme({
@@ -99,8 +99,10 @@ type PaymentsTabId = "matrix" | "invoices" | "statements" | "recon";
 type ActiveModal =
   | { kind: "create" }
   | { kind: "assign"; issueId: string }
+  | { kind: "comment"; issueId: string }
   | { kind: "resolve"; issueId: string }
-  | { kind: "reopen"; issueId: string };
+  | { kind: "reopen"; issueId: string }
+  | { kind: "generateStatement" };
 
 function formatMoney(
   amount?: { amountMinor: number; currency: string } | null,
@@ -175,6 +177,27 @@ function summarizeChannelMix(
     )
     .map(([channelKey, count]) => `${labelForChannel(channelKey)} × ${count}`)
     .join(", ");
+}
+
+function toCsvCell(value: string | number) {
+  const text = String(value);
+  if (/[",\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+function downloadCsv(filename: string, header: string[], rows: string[][]) {
+  const csv = [header, ...rows]
+    .map((row) => row.map(toCsvCell).join(","))
+    .join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
 }
 
 function parseArtifactIds(value: string) {
@@ -365,6 +388,9 @@ export default function PaymentsPage() {
   );
   const [invoices, setInvoices] = useState<TenantInvoiceRecord[]>([]);
   const [statements, setStatements] = useState<DriverStatementRecord[]>([]);
+  const [platformTenants, setPlatformTenants] = useState<
+    PlatformAdminTenantRecord[]
+  >([]);
   const [reimbursements, setReimbursements] = useState<
     ReimbursementBatchRecord[]
   >([]);
@@ -387,6 +413,12 @@ export default function PaymentsPage() {
   const [issueComments, setIssueComments] = useState<Record<string, string>>(
     {},
   );
+  const [issueCommentMessages, setIssueCommentMessages] = useState<
+    Record<string, string>
+  >({});
+  const [issueCommentArtifactIds, setIssueCommentArtifactIds] = useState<
+    Record<string, string>
+  >({});
   const [issueResolutionSummaries, setIssueResolutionSummaries] = useState<
     Record<string, string>
   >({});
@@ -402,6 +434,12 @@ export default function PaymentsPage() {
   const [issueReopenArtifactIds, setIssueReopenArtifactIds] = useState<
     Record<string, string>
   >({});
+  const [statementGenerateDraft, setStatementGenerateDraft] = useState({
+    periodMonth: "",
+    driverId: "",
+  });
+  const [statementGeneratePending, setStatementGeneratePending] =
+    useState(false);
   const [newIssue, setNewIssue] = useState({
     issueType:
       "partner_sponsor_mismatch" as ReconciliationIssueRecord["issueType"],
@@ -409,7 +447,7 @@ export default function PaymentsPage() {
     channelKey: "partner_airport",
     summary: "",
     orderId: "",
-    tenantId: DEMO_TENANT_ID,
+    tenantId: "",
     partnerId: "",
     partnerProgramId: "",
     sponsorReference: "",
@@ -430,18 +468,21 @@ export default function PaymentsPage() {
         reimbursementRecords,
         issueRecords,
         settlementMatrixRecords,
+        tenantRecords,
       ] = await Promise.all([
         client.listPlatformInvoices(),
         client.listDriverStatements(),
         client.listReimbursementBatches(),
         client.listReconciliationIssues(),
         client.listSettlementMatrix(),
+        client.listPlatformTenants(),
       ]);
       setInvoices(invoiceRecords ?? []);
       setStatements(statementRecords ?? []);
       setReimbursements(reimbursementRecords ?? []);
       setReconciliationIssues(issueRecords ?? []);
       setSettlementMatrix(settlementMatrixRecords ?? []);
+      setPlatformTenants(tenantRecords ?? []);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -635,6 +676,68 @@ export default function PaymentsPage() {
     }
   }
 
+  async function handleAddIssueComment(issue: ReconciliationIssueRecord) {
+    const message = issueCommentMessages[issue.issueId]?.trim() || "";
+    if (!message) {
+      setError(t("payments.reconciliation.commentRequired"));
+      return;
+    }
+    const artifactIds = parseArtifactIds(
+      issueCommentArtifactIds[issue.issueId] ?? "",
+    );
+
+    setIssueActionId(issue.issueId);
+    setError(null);
+    try {
+      await client.addReconciliationIssueComment(issue.issueId, {
+        actorId: financeActorId.trim() || DEFAULT_FINANCE_ACTOR_ID,
+        message,
+        artifactIds,
+      });
+      setIssueCommentMessages((current) => ({
+        ...current,
+        [issue.issueId]: "",
+      }));
+      setIssueCommentArtifactIds((current) => ({
+        ...current,
+        [issue.issueId]: "",
+      }));
+      setActiveModal(null);
+      await loadFinance();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIssueActionId(null);
+    }
+  }
+
+  async function handleGenerateStatements(event: React.FormEvent) {
+    event.preventDefault();
+    const periodMonth = statementGenerateDraft.periodMonth.trim();
+    if (!periodMonth) {
+      setError(t("payments.page.periodMonthRequired"));
+      return;
+    }
+
+    const driverId = statementGenerateDraft.driverId.trim();
+
+    setStatementGeneratePending(true);
+    setError(null);
+    try {
+      await client.generateDriverStatements({
+        periodMonth,
+        ...(driverId ? { driverId } : {}),
+      });
+      setStatementGenerateDraft({ periodMonth: "", driverId: "" });
+      setActiveModal(null);
+      await loadFinance();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStatementGeneratePending(false);
+    }
+  }
+
   const filteredInvoices =
     invoiceFilter === "all"
       ? invoices
@@ -723,6 +826,124 @@ export default function PaymentsPage() {
       statement.lines.map((line) => line.channelKey),
       describeMatrixChannel,
     );
+
+  function handleExportPayments() {
+    const today = new Date().toISOString().slice(0, 10);
+    if (activeTab === "matrix") {
+      downloadCsv(
+        `payments-matrix-${today}.csv`,
+        [
+          t("payments.matrix.col.channel"),
+          t("payments.matrix.col.payer"),
+          t("payments.matrix.col.sponsor"),
+          t("payments.matrix.col.invoice"),
+          t("payments.matrix.col.receipt"),
+          t("payments.matrix.col.payout"),
+          t("payments.matrix.col.discount"),
+          t("payments.matrix.col.reconciliation"),
+          t("payments.matrix.col.ledger"),
+        ],
+        sortedMatrix.map((row) => [
+          describeMatrixChannel(row.channelKey),
+          describeMatrixField("payer", row, row.payerType),
+          describeMatrixField("sponsor", row, row.sponsorType),
+          describeMatrixField("invoiceOwner", row, row.invoiceOwner),
+          describeMatrixField("receipt", row, row.receiptOwner),
+          describeMatrixField("payout", row, row.driverPayoutAuthority),
+          describeMatrixField("discount", row, row.discountFundingSource),
+          describeMatrixField("reconciliation", row, row.reconciliationPath),
+          describeLedgerMode(row.localLedgerMode),
+        ]),
+      );
+      return;
+    }
+    if (activeTab === "invoices") {
+      downloadCsv(
+        `payments-invoices-${today}.csv`,
+        [
+          t("payments.col.invoice"),
+          t("payments.col.tenant"),
+          t("payments.col.channelMix"),
+          t("payments.col.amount"),
+          t("payments.col.status"),
+          getPlatformLabel(locale, "pricingSnapshot"),
+          t("payments.col.period"),
+        ],
+        filteredInvoices.map((invoice) => [
+          invoice.invoiceId,
+          invoice.tenantId,
+          describeInvoiceChannelMix(invoice),
+          formatMoney(invoice.amount),
+          formatPlatformCodeLabel(locale, invoice.status),
+          invoice.pricingVersionSnapshot,
+          `${formatDateTime(invoice.periodStart)} - ${formatDateTime(invoice.periodEnd)}`,
+        ]),
+      );
+      return;
+    }
+    if (activeTab === "statements") {
+      downloadCsv(
+        `payments-statements-${today}.csv`,
+        [
+          t("payments.col.statement"),
+          t("payments.col.driver"),
+          t("payments.col.channelMix"),
+          t("payments.col.period"),
+          getPlatformLabel(locale, "feePlan"),
+          getPlatformLabel(locale, "gross"),
+          getPlatformLabel(locale, "serviceFee"),
+          getPlatformLabel(locale, "subsidy"),
+          t("payments.col.net"),
+          getPlatformLabel(locale, "payout"),
+        ],
+        statements.map((statement) => [
+          statement.receiptNo,
+          statement.driverId,
+          describeStatementChannelMix(statement),
+          statement.periodMonth,
+          statement.feePlanVersion,
+          formatMoney(statement.grossEarning),
+          formatMoney(statement.serviceFee),
+          formatMoney(statement.subsidy),
+          formatMoney(statement.netAmount),
+          formatPlatformCodeLabel(locale, statement.payoutStatus),
+        ]),
+      );
+      return;
+    }
+    downloadCsv(
+      `payments-reconciliation-${today}.csv`,
+      [
+        t("payments.reconciliation.col.issue"),
+        t("payments.reconciliation.col.source"),
+        t("payments.reconciliation.col.type"),
+        t("payments.reconciliation.col.tenant"),
+        t("payments.reconciliation.col.externalOrder"),
+        t("payments.reconciliation.col.owner"),
+        t("payments.reconciliation.col.status"),
+        t("payments.reconciliation.col.updated"),
+      ],
+      sortedIssues.map((issue) => [
+        issue.issueId,
+        formatPlatformCodeLabel(locale, issue.source),
+        issue.issueType,
+        issue.tenantId ?? "",
+        issue.externalOrderId ?? issue.mirrorOrderId ?? issue.orderId ?? "",
+        issue.ownerId ?? "",
+        formatPlatformCodeLabel(locale, issue.status),
+        formatDateTime(issue.updatedAt),
+      ]),
+    );
+  }
+
+  const exportDisabled =
+    activeTab === "matrix"
+      ? sortedMatrix.length === 0
+      : activeTab === "invoices"
+        ? filteredInvoices.length === 0
+        : activeTab === "statements"
+          ? statements.length === 0
+          : sortedIssues.length === 0;
 
   const loadingLabel = t("payments.loading");
   const openIssueLabel = t("payments.reconciliation.open");
@@ -818,6 +1039,18 @@ export default function PaymentsPage() {
       w: 184,
       r: (issue) => (
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+          <CanvasBtn
+            theme={theme}
+            size="xs"
+            variant="secondary"
+            icon="more"
+            disabled={issueActionId === issue.issueId}
+            onClick={() =>
+              setActiveModal({ kind: "comment", issueId: issue.issueId })
+            }
+          >
+            {t("payments.reconciliation.addComment")}
+          </CanvasBtn>
           {issue.status === "resolved" ? (
             <CanvasBtn
               theme={theme}
@@ -1718,7 +1951,21 @@ export default function PaymentsPage() {
         activeTab={activeTabNode}
         actions={
           <>
-            <CanvasBtn theme={theme} icon="reports" disabled>
+            {activeTab === "statements" ? (
+              <CanvasBtn
+                theme={theme}
+                icon="plus"
+                onClick={() => setActiveModal({ kind: "generateStatement" })}
+              >
+                {t("payments.generateStatements")}
+              </CanvasBtn>
+            ) : null}
+            <CanvasBtn
+              theme={theme}
+              icon="reports"
+              disabled={exportDisabled}
+              onClick={handleExportPayments}
+            >
               {t("payments.page.export")}
             </CanvasBtn>
             <CanvasBtn
@@ -1944,7 +2191,8 @@ export default function PaymentsPage() {
                     }}
                   >
                     <CanvasField theme={theme} label={t("payments.col.tenant")}>
-                      <input
+                      <select
+                        aria-label={t("payments.col.tenant")}
                         value={newIssue.tenantId}
                         onChange={(event) =>
                           setNewIssue((current) => ({
@@ -1952,8 +2200,17 @@ export default function PaymentsPage() {
                             tenantId: event.target.value,
                           }))
                         }
-                        style={nativeControlStyle(theme, { mono: true })}
-                      />
+                        style={nativeControlStyle(theme)}
+                      >
+                        <option value="">
+                          {t("payments.reconciliation.tenantUnspecified")}
+                        </option>
+                        {platformTenants.map((tenant) => (
+                          <option key={tenant.id} value={tenant.id}>
+                            {`${tenant.name} (${tenant.code})`}
+                          </option>
+                        ))}
+                      </select>
                     </CanvasField>
                     <CanvasField
                       theme={theme}
@@ -2332,6 +2589,171 @@ export default function PaymentsPage() {
                       })}
                     >
                       {t("payments.reconciliation.reopen")}
+                    </button>
+                  </div>
+                </form>
+              </CanvasCard>
+            ) : null}
+
+            {modalIssue && activeModal.kind === "comment" ? (
+              <CanvasCard
+                theme={theme}
+                title={t("payments.reconciliation.addComment")}
+                subtitle={modalIssue.issueId}
+                actions={closeModalButton}
+              >
+                {modalIssue.comments.length > 0 ? (
+                  <div style={{ display: "grid", gap: 6, marginBottom: 14 }}>
+                    {modalIssue.comments.map((comment) => (
+                      <div
+                        key={comment.commentId}
+                        style={{ fontSize: 12, color: theme.textMuted }}
+                      >
+                        <span style={{ color: theme.text, fontWeight: 600 }}>
+                          {comment.actorId}
+                        </span>{" "}
+                        · {formatDateTime(comment.createdAt)}
+                        <div>{comment.message}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleAddIssueComment(modalIssue);
+                  }}
+                  style={{ display: "grid", gap: 2 }}
+                >
+                  <CanvasField
+                    theme={theme}
+                    label={t("payments.reconciliation.comment")}
+                    required
+                  >
+                    <textarea
+                      aria-label={t("payments.reconciliation.comment")}
+                      value={issueCommentMessages[modalIssue.issueId] ?? ""}
+                      onChange={(event) =>
+                        setIssueCommentMessages((current) => ({
+                          ...current,
+                          [modalIssue.issueId]: event.target.value,
+                        }))
+                      }
+                      style={nativeTextAreaStyle(theme)}
+                    />
+                  </CanvasField>
+                  <CanvasField
+                    theme={theme}
+                    label={t("payments.reconciliation.artifactIds")}
+                  >
+                    <input
+                      value={issueCommentArtifactIds[modalIssue.issueId] ?? ""}
+                      onChange={(event) =>
+                        setIssueCommentArtifactIds((current) => ({
+                          ...current,
+                          [modalIssue.issueId]: event.target.value,
+                        }))
+                      }
+                      style={nativeControlStyle(theme, { mono: true })}
+                    />
+                  </CanvasField>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "flex-end",
+                      gap: 8,
+                      marginTop: 6,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal(null)}
+                      style={nativeSubmitStyle(theme)}
+                    >
+                      {cancelLabel}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={issueActionId === modalIssue.issueId}
+                      style={nativeSubmitStyle(theme, {
+                        primary: true,
+                        disabled: issueActionId === modalIssue.issueId,
+                      })}
+                    >
+                      {t("payments.reconciliation.addComment")}
+                    </button>
+                  </div>
+                </form>
+              </CanvasCard>
+            ) : null}
+
+            {activeModal.kind === "generateStatement" ? (
+              <CanvasCard
+                theme={theme}
+                title={t("payments.generateStatements")}
+                actions={closeModalButton}
+              >
+                <form
+                  onSubmit={(event) => void handleGenerateStatements(event)}
+                  style={{ display: "grid", gap: 2 }}
+                >
+                  <CanvasField
+                    theme={theme}
+                    label={t("payments.form.periodMonth")}
+                    required
+                  >
+                    <input
+                      aria-label={t("payments.form.periodMonth")}
+                      value={statementGenerateDraft.periodMonth}
+                      onChange={(event) =>
+                        setStatementGenerateDraft((current) => ({
+                          ...current,
+                          periodMonth: event.target.value,
+                        }))
+                      }
+                      placeholder="2026-12"
+                      style={nativeControlStyle(theme, { mono: true })}
+                    />
+                  </CanvasField>
+                  <CanvasField theme={theme} label={t("payments.col.driver")}>
+                    <input
+                      aria-label={t("payments.col.driver")}
+                      value={statementGenerateDraft.driverId}
+                      onChange={(event) =>
+                        setStatementGenerateDraft((current) => ({
+                          ...current,
+                          driverId: event.target.value,
+                        }))
+                      }
+                      style={nativeControlStyle(theme, { mono: true })}
+                    />
+                  </CanvasField>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "flex-end",
+                      gap: 8,
+                      marginTop: 6,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal(null)}
+                      style={nativeSubmitStyle(theme)}
+                    >
+                      {cancelLabel}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={statementGeneratePending}
+                      style={nativeSubmitStyle(theme, {
+                        primary: true,
+                        disabled: statementGeneratePending,
+                      })}
+                    >
+                      {statementGeneratePending
+                        ? t("payments.generating")
+                        : t("payments.generateStatements")}
                     </button>
                   </div>
                 </form>

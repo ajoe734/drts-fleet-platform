@@ -56,8 +56,10 @@ import {
   attachNativeVoiceCallBridge,
   composeNativeVoiceRoute,
   createPbxNativeAttachGate,
+  createRecordingConsentConfirmationSlot,
   type NativeVoiceOutputAuthority,
   type NativeVoiceReadbackPlayer,
+  type RecordingConsentNoticeWindow,
 } from "./server/native-voice-route";
 import type { VoiceMediaOutputFence } from "./media/output-fence";
 import type {
@@ -256,10 +258,57 @@ async function main(
         : undefined,
     voiceApiClient,
   );
+  // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
+  // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
+  // events onto a per-session `NativeVoiceCallRoute` (see
+  // ./server/native-voice-route.ts's own doc). `options.
+  // nativeVoiceDuplexSessionFactory` is `undefined` in every real
+  // invocation of `main()` today, but (VOICE-LLM-REDESIGN-20261207 F01)
+  // `composeNativeVoiceDuplexSessionFactory` below falls back to the
+  // `hostedAccess` it builds from `createRuntimeHostedNativeVoiceAccess`, so
+  // `attachNativeVoiceCallBridge` only returns its no-op bridge when neither
+  // an injected factory nor a configured hosted provider account
+  // (`VOICE_NATIVE_ROUTE_ENABLED`/`VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED`
+  // plus the matching provider key) is present -- the existing ASR/TTS
+  // `VoiceSessionComposer` path above is the fallback route whenever that
+  // native composition is unavailable, not unconditionally. Computed before
+  // `recordingNotice` below (VOICE-R03-NATURAL-RECORDING-CONSENT-20261210)
+  // so the same factory can also open the scope-limited speech-consent slot
+  // during the notice/DTMF window -- never a general business duplex, just
+  // the same already-authorized provider account used earlier.
+  const nativeVoiceRouteDecision = composeNativeVoiceRoute();
+  const hostedAccessAbortController = new AbortController();
+  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
+    process.env,
+    hostedAccessAbortController.signal,
+  );
+  const nativeVoiceDuplexSessionFactory =
+    options.nativeVoiceDuplexSessionFactory ??
+    composeNativeVoiceDuplexSessionFactory({
+      ...(options.nativeVoiceTransportFactory
+        ? { transportFactory: options.nativeVoiceTransportFactory }
+        : hostedAccess
+          ? { hostedAccess }
+          : {}),
+    });
   const noticeDirectory = process.env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim();
+  const speechRecordingConsent =
+    nativeVoiceRouteDecision.enabled && nativeVoiceDuplexSessionFactory
+      ? (window: RecordingConsentNoticeWindow, signal: AbortSignal) =>
+          createRecordingConsentConfirmationSlot(
+            nativeVoiceDuplexSessionFactory,
+            window,
+            signal,
+          )
+      : undefined;
   const recordingNotice =
     pbxGateway && voiceApiClient && noticeDirectory
-      ? attachPbxRecordingConsent(pbxGateway, voiceApiClient, noticeDirectory)
+      ? attachPbxRecordingConsent(
+          pbxGateway,
+          voiceApiClient,
+          noticeDirectory,
+          speechRecordingConsent,
+        )
       : undefined;
   const beforeNativeAttach = voiceApiClient
     ? createPbxNativeAttachGate(voiceApiClient, recordingNotice)
@@ -299,35 +348,6 @@ async function main(
     recordingContinuation,
   );
 
-  // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
-  // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
-  // events onto a per-session `NativeVoiceCallRoute` (see
-  // ./server/native-voice-route.ts's own doc). `options.
-  // nativeVoiceDuplexSessionFactory` is `undefined` in every real
-  // invocation of `main()` today, but (VOICE-LLM-REDESIGN-20261207 F01)
-  // `composeNativeVoiceDuplexSessionFactory` below falls back to the
-  // `hostedAccess` it builds from `createRuntimeHostedNativeVoiceAccess`, so
-  // `attachNativeVoiceCallBridge` only returns its no-op bridge when neither
-  // an injected factory nor a configured hosted provider account
-  // (`VOICE_NATIVE_ROUTE_ENABLED`/`VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED`
-  // plus the matching provider key) is present -- the existing ASR/TTS
-  // `VoiceSessionComposer` path above is the fallback route whenever that
-  // native composition is unavailable, not unconditionally.
-  const nativeVoiceRouteDecision = composeNativeVoiceRoute();
-  const hostedAccessAbortController = new AbortController();
-  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
-    process.env,
-    hostedAccessAbortController.signal,
-  );
-  const nativeVoiceDuplexSessionFactory =
-    options.nativeVoiceDuplexSessionFactory ??
-    composeNativeVoiceDuplexSessionFactory({
-      ...(options.nativeVoiceTransportFactory
-        ? { transportFactory: options.nativeVoiceTransportFactory }
-        : hostedAccess
-          ? { hostedAccess }
-          : {}),
-    });
   const recordingConfirmationLedger =
     options.recordingConfirmationLedger ??
     (voiceApiClient
@@ -528,6 +548,14 @@ async function main(
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
+        ...(voiceApiClient
+          ? {
+              providerRecovery: {
+                api: voiceApiClient,
+                signal: hostedAccessAbortController.signal,
+              },
+            }
+          : {}),
         ...(nativeOutput ? { outputAuthority: nativeOutput } : {}),
         ...(bookingReadbackPlayer
           ? { playReadback: bookingReadbackPlayer }
