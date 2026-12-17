@@ -422,6 +422,17 @@ describe.skipIf(!connectionString)(
         h.rawFixture.request,
       );
       expect(accepted.status).toBe("pending");
+      const before = await h.state();
+      expect(before).toMatchObject({
+        session: {
+          dialogState: "committing",
+          commitStatus: "pending",
+          sessionVersion: 2,
+          activeConfirmationId: h.confirmationId,
+        },
+        ticket: { state: "accepted" },
+        rows: [],
+      });
 
       await pool.query(
         "ALTER TABLE voice.handoff ADD CONSTRAINT injected_failure CHECK (state <> 'queued') NOT VALID",
@@ -432,28 +443,28 @@ describe.skipIf(!connectionString)(
           error_code: "CAPABILITY_UNAVAILABLE",
           data: { status: "unavailable" },
         });
-        expect(await h.state()).toMatchObject({
-          session: { dialogState: "confirming", sessionVersion: 1 },
-          ticket: { state: "accepted" },
-          rows: [],
-        });
+        expect(await h.state()).toEqual(before);
       } finally {
         await pool.query(
           "ALTER TABLE voice.handoff DROP CONSTRAINT injected_failure",
         );
       }
 
-      expect(await h.request()).toMatchObject({
+      const queued = await h.request();
+      expect(queued).toMatchObject({
         outcome: "ok",
-        data: { status: "queued" },
+        data: { status: "queued", handoff_version: 3 },
       });
       expect(await h.state()).toMatchObject({
         session: {
           dialogState: "handoff_wait",
           conversationMode: "handoff_wait",
-          sessionVersion: 2,
+          commitStatus: "pending",
+          sessionVersion: 3,
+          activeConfirmationId: null,
         },
         ticket: { state: "accepted" },
+        rows: [{ handoff_id: queued.data.handoff_ref }],
       });
     });
   },
