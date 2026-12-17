@@ -1331,28 +1331,6 @@ export class NativeVoiceCallRoute {
       !!event.confirmationRequestId &&
       event.confirmationRequestId === this.confirmationDecision?.requestId &&
       event.isConfirmationCurrent?.() === true;
-    // VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217: Gemini's isolated
-    // judgment runs on a separate child connection
-    // (GeminiLiveDuplexSession.requestConfirmationDecision) while the same
-    // caller audio keeps streaming into the main session too (there is no
-    // Gemini Live wire message to suspend the main session's own response
-    // generation the way OpenAI's `beginConfirmationInput` session.update
-    // does -- see that module's doc comment). If the main model races ahead
-    // and calls respond_to_confirmation(confirm) itself before the isolated
-    // judgment resolves, it carries no confirmationRequestId. Preserve the
-    // isolated decision -- only it can ever carry worker-verified evidence
-    // -- instead of letting claimConfirmation's normal mismatch handling
-    // retire it, and never execute this proposal as a real confirm.
-    const preemptsIsolatedConfirmation =
-      !isolatedDecision &&
-      this.duplexSession.candidateId === "gemini_live" &&
-      event.proposal.name === "respond_to_confirmation" &&
-      event.proposal.args.decision === "confirm" &&
-      !event.confirmationRequestId &&
-      !!this.confirmationDecision &&
-      !this.confirmationDecision.claimed &&
-      event.proposal.args.proposal_ref ===
-        this.confirmationDecision.readback.proposalRef;
     const providerConnectionGeneration = this.providerGeneration();
     if (
       connection.aborted ||
@@ -1396,6 +1374,41 @@ export class NativeVoiceCallRoute {
       generation: providerConnectionGeneration,
     });
 
+    // VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217: Gemini's isolated
+    // judgment runs on a separate child connection
+    // (GeminiLiveDuplexSession.requestConfirmationDecision) while the same
+    // caller audio keeps streaming into the main session too (there is no
+    // Gemini Live wire message to suspend the main session's own response
+    // generation the way OpenAI's `beginConfirmationInput` session.update
+    // does -- see that module's doc comment). While a confirmation readback
+    // is armed for this proposal_ref (pre-speech, collecting callerSegment,
+    // or pending/claimed isolated confirmationDecision), a main-session
+    // confirm without confirmationRequestId must never retire the confirmation
+    // input or reach executeToolCall.
+    let preemptsIsolatedConfirmation = false;
+    if (
+      !isolatedDecision &&
+      this.duplexSession.candidateId === "gemini_live" &&
+      event.proposal.name === "respond_to_confirmation" &&
+      event.proposal.args.decision === "confirm" &&
+      !event.confirmationRequestId
+    ) {
+      this.expireStaleReadback();
+      const proposalRef = event.proposal.args.proposal_ref;
+      const hasActiveReadback =
+        this.completedReadback?.proposalRef === proposalRef;
+      const hasActiveCallerSegment =
+        !!this.callerSegment &&
+        !this.callerSegment.signal.aborted &&
+        this.completedReadback?.proposalRef === proposalRef;
+      const hasActiveDecision =
+        !!this.confirmationDecision &&
+        !this.confirmationDecision.signal.aborted &&
+        this.confirmationDecision.readback.proposalRef === proposalRef;
+      preemptsIsolatedConfirmation =
+        hasActiveReadback || hasActiveCallerSegment || hasActiveDecision;
+    }
+
     const decision = preemptsIsolatedConfirmation
       ? undefined
       : this.claimConfirmation(event);
@@ -1433,16 +1446,16 @@ export class NativeVoiceCallRoute {
     const runOne = async () => {
       if (!isConnectionCurrent()) return;
       if (preemptsIsolatedConfirmation) {
-        // Fixed, non-PII reply: the isolated decision is still the one
-        // that will reach the API, delivered to the main model as a
-        // conversation message (GeminiLiveDuplexSession.evaluation.submit's
-        // own `[CONFIRMATION_RESULT]` turn), never through this call.
+        // Fixed, non-PII reply: wait for the caller's response and the
+        // worker-verified isolated confirmation judgment; never retire the
+        // armed readback, collecting callerSegment, or in-flight isolated
+        // decision, and never call executeToolCall.
         const result: VoiceToolExecutionResult = {
           tool: "respond_to_confirmation",
           outcome: "rejected",
           error_code: "CONFIRMATION_NOT_ARMED",
           error_message:
-            "The confirmation decision is being evaluated on an isolated channel and will be delivered as a conversation message; do not call respond_to_confirmation again for this proposal.",
+            "Wait for the caller's spoken response; the confirmation result will be delivered automatically on an isolated channel. Do not call respond_to_confirmation again and do not replay the confirmation summary.",
           retryable: false,
           data: {},
           correlation_ref: callId,
@@ -1748,7 +1761,13 @@ export class NativeVoiceCallRoute {
         }
       });
 
-    if (isMutation) {
+    if (preemptsIsolatedConfirmation) {
+      // Pure non-mutating short-circuit: do not block behind an in-flight
+      // isolated executeToolCall mutation (F2), so the main Gemini session
+      // receives its toolResponse immediately before [CONFIRMATION_RESULT]
+      // is relayed.
+      void settle(Promise.resolve().then(runOne));
+    } else if (isMutation) {
       // Snapshot prior in-flight reads before advancing toolMutationTail so a
       // read queued after this mutation cannot deadlock the mutation barrier.
       const priorReads = [...this.activeReadPromises];

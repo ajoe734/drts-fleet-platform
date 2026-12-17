@@ -6,116 +6,115 @@ Hosted run `49964927767` (candidate `4fc871a1e3`, already includes #4070): both 
 `prepare_booking` and `present_confirmation`, the confirmation summary fully played
 (`playback markers=1`), and the caller answered after playback ended. Both calls' only
 `respond_to_confirmation` reaching the API carried empty `sourceUtteranceRefs` and was rejected
-`CONFIRMATION_SOURCE_AMBIGUOUS` -- 0 orders.
+`CONFIRMATION_SOURCE_AMBIGUOUS` -- 0 orders; receipt showed `connections=1`.
 
 - `apps/voice-media-worker/src/server/native-voice-route.ts` only attaches `confirmationUtterance`
   evidence to `respond_to_confirmation` when the proposal's `confirmationRequestId` matches the
-  pending isolated judgment opened by `requestConfirmationDecision` (`claimConfirmation`,
-  `enqueueToolProposal`).
+  pending isolated judgment opened by `requestConfirmationDecision` (`claimConfirmation` lines
+  `1284-1309`, `enqueueToolProposal` lines `1319-1792`, `isolatedDecision` at lines `1328-1333`).
 - For Gemini Live, the isolated judgment runs on a **separate child connection**
   (`GeminiLiveDuplexSession.requestConfirmationDecision`,
   `apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:248-360`) with
   its own tool catalog restricted to `respond_to_confirmation`. The _main_ dialogue connection is
-  untouched: `handleInboundAudio` always forwards caller audio to it too
-  (`native-voice-route.ts:530-536`, unconditional), and Gemini's own server-side VAD on that
-  connection can independently decide to call `respond_to_confirmation` itself, using its full
-  (non-isolated) tool catalog, with no evidence attached.
-- Unlike the OpenAI Realtime path -- which implements `beginConfirmationInput`
-  (`openai-realtime-duplex-session.ts:672-707`) to turn off the main session's own
-  `turn_detection.create_response` for the duration of the isolated input, via `session.update` --
-  `GeminiLiveDuplexSession` has no equivalent. The Gemini Live `BidiGenerateContent` wire protocol
-  has no session-update message after `setup` is sent once at connection start (no grep hit for
-  any Gemini analogue of `session.update` in this codebase, and the Live API's `setup` message is
-  documented as a one-time handshake); `realtimeInputConfig.automaticActivityDetection.disabled`
-  can only be set at `setup` time, never toggled mid-connection. Implementing an OpenAI-equivalent
-  `beginConfirmationInput` for Gemini's main connection is therefore not feasible without a wire
-  capability this provider does not expose -- see "Design tradeoff" below.
-- Before this fix, any main-session `respond_to_confirmation` proposal that did not match the
-  pending isolated decision's `requestId` -- including the main session's own self-triggered call,
-  whose `confirmationRequestId` is always `undefined` -- made `claimConfirmation` call
-  `retireConfirmationInput()` unconditionally. That aborts `ConfirmationDecision.cancel`, which is
-  the same `AbortSignal` passed into `GeminiLiveDuplexSession.requestConfirmationDecision`'s
-  `signal` parameter, so the isolated child connection's `close()` fires and the child socket is
-  torn down (`gemini-live-duplex-session.ts:273-283`) before it can ever deliver its own,
-  worker-verified result. The main session's own call then proceeds through `executeToolCall` with
-  `sourceUtteranceRefs: []` (no `decision`/evidence survives the retirement), which the real API
-  correctly rejects as `CONFIRMATION_SOURCE_AMBIGUOUS` -- but by then the one judgment that could
-  ever have carried evidence is gone, so every subsequent attempt also fails. Hence 0 orders on
-  both calls.
+  untouched: `handleInboundAudio` (`native-voice-route.ts:525-656`) always forwards caller audio
+  to it (`lines 530-536`, unconditional), while locally assessing VAD/echo (`line 562`
+  `expireStaleReadback`, `lines 594-652` `callerSegment` collection) and only calling
+  `requestConfirmationDecision()` (`lines 653-655`, `1240-1282`) after `confirmationSilenceMs >=
+turnGapMs` (300ms).
+- Gemini's own server-side VAD on the main connection can independently decide to call
+  `respond_to_confirmation(confirm)` itself without `confirmationRequestId` in **three** race
+  windows (plus the original pending-unclaimed window):
+  1. **Post-readback pre-speech (Supervisor F4)**: readback just armed `completedReadback`, caller
+     has not spoken yet (`callerSegment` is `undefined`, `confirmationDecision` is `undefined`).
+     Previously, `claimConfirmation` fell into `retireConfirmationInput()`, sent empty
+     `sourceUtteranceRefs` to `executeToolCall`, and returned `CONFIRMATION_SOURCE_AMBIGUOUS`
+     (which prompts the model to replay the summary, risking a loop).
+  2. **Collecting phase (F1, `connections=1` race in hosted run `49964927767`)**: caller speech
+     started `this.callerSegment` (`native-voice-route.ts:594-652`), but `<300ms` of silence has
+     elapsed so `requestConfirmationDecision()` (`line 654`) has not opened socket 2 yet and
+     `this.confirmationDecision` is still `undefined`. Previously, `enqueueToolProposal` required
+     `!!this.confirmationDecision`, so `claimConfirmation` (`line 1296` `!decision`) called
+     `retireConfirmationInput()` (`line 1304`, `lines 1231-1238`), aborting and clearing
+     `this.callerSegment` before socket 2 ever opened (`connections=1`).
+  3. **Pending unclaimed OR claimed in-flight isolated decision (F2)**: once `sockets[1]` opens,
+     `this.confirmationDecision` exists (`claimed: false`); when the isolated child emits
+     `respond_to_confirmation(confirm)`, `claimConfirmation` sets `decision.claimed = true`
+     (`line 1307`) synchronously while the isolated `executeToolCall` HTTP call is still in
+     flight (retired only at `lines 1607-1610`). Previously (`9b2812141c16`),
+     `!this.confirmationDecision.claimed` excluded claimed in-flight decisions, so a racing
+     main-session `confirm` entered `claimConfirmation` -> `retireConfirmationInput()` -> aborted
+     `decision.cancel` (`confirmationSignal` / `isConfirmationCurrent`, `lines 1428-1440` &
+     `1474-1495`) -> triggered `GeminiLiveDuplexSession.requestConfirmationDecision`'s abort
+     listener (`gemini-live-duplex-session.ts:273-283`), closing the child socket before
+     `submitToolResult` could relay `[CONFIRMATION_RESULT]` (`gemini-live-duplex-session.ts:318-336`).
 
-## Design Tradeoff: why not an OpenAI-equivalent `beginConfirmationInput` for Gemini
+## Design Tradeoffs
 
-The task's first preference was parity with OpenAI: suspend the main session's own response
-generation for the duration of the isolated input, so the main model never gets a chance to call
-`respond_to_confirmation` itself. This is infeasible for Gemini Live as currently integrated:
-
-- OpenAI's realtime `session.update` can change `turn_detection.create_response` on a _live_
-  connection without restarting it. Gemini Live's `BidiGenerateContentSetup` message
-  (`gemini-live-duplex-session.ts`'s `sendSetup`) is sent exactly once per connection, and nothing
-  in this adapter (or the wire messages it already handles: `realtimeInput`, `clientContent`,
-  `toolResponse`) reconfigures `automaticActivityDetection` afterward. The isolated-judgment
-  design already in this codebase (a dedicated child `GeminiLiveDuplexSession` with
-  `automaticActivityDetection.disabled` set only at that child's own `setup`) exists precisely
-  _because_ the main connection's activity detection cannot be toggled per-utterance.
-- Tearing down and reconnecting the main connection to flip that one setting would drop the live
-  call's own session state (conversation history, any in-flight turn) for the whole duration of
-  every confirmation -- a materially worse user-facing regression than the bug being fixed.
-
-Given that, this fix instead implements the behavior the task brief specifies as the required
-fallback: the main session's own `respond_to_confirmation(confirm)` call, while an isolated
-judgment is pending, is answered with a fixed, non-PII result
-(`CONFIRMATION_NOT_ARMED`, `retryable: false`) and is **never** forwarded to `executeToolCall`
-(no real API call, so no additional `CONFIRMATION_SOURCE_AMBIGUOUS` noise and nothing to leak).
-The isolated judgment is left completely untouched and eventually delivers its own
-worker-verified `respond_to_confirmation` call, exactly as `present_confirmation`/
-`requestConfirmationDecision` already intended. The isolated judgment also already relays its
-result to the main session as a `[CONFIRMATION_RESULT]` conversation message
-(`gemini-live-duplex-session.ts:318-336`, pre-existing, unchanged) once it resolves, so the main
-model is told the outcome without needing to call the tool itself.
+1. **Why not an OpenAI-equivalent `beginConfirmationInput` for Gemini**:
+   - OpenAI's realtime `session.update` (`openai-realtime-duplex-session.ts:672-707`) toggles
+     `turn_detection.create_response` on a _live_ connection without restarting it. Gemini Live's
+     `BidiGenerateContentSetup` (`gemini-live-duplex-session.ts` `sendSetup`) is a one-time
+     handshake per connection; nothing in `BidiGenerateContent` (`realtimeInput`, `clientContent`,
+     `toolResponse`) reconfigures `automaticActivityDetection` mid-connection.
+   - Reconnecting the main socket per confirmation would drop live conversation history and any
+     in-flight turn.
+   - Gating `sendAudioFrame` (`native-voice-route.ts:530-536`) would violate unconditional
+     carrier forwarding, drop caller `reject`/`correct` utterances from the main dialogue, and
+     still would not cover F4 (pre-speech before any speech frame) or the first speech frame.
+2. **Main-session `reject` / `correct` / `unclear` during pending confirmation (Supervisor F4)**:
+   - Deliberately kept **unchanged** (NOT short-circuited or deferred): `reject`, `correct`, and
+     `unclear` are safe-fail non-committing actions, Acceptance #5 requires keeping their paths
+     unchanged, and caller cancellation/correction must succeed immediately both while an
+     isolated judgment is pending and after an isolated child fails or times out.
+3. **Non-blocking short-circuit scheduling (`native-voice-route.ts:1764-1769`)**:
+   - Because `preemptsIsolatedConfirmation` is a pure read-only short-circuit (never calls
+     `executeToolCall` and never touches confirmation state), it runs via
+     `settle(Promise.resolve().then(runOne))` instead of queuing behind `this.toolMutationTail`.
+     During F2 (claimed in-flight isolated `executeToolCall`), the main Gemini session therefore
+     receives its `CONFIRMATION_NOT_ARMED` `toolResponse` immediately before
+     `[CONFIRMATION_RESULT]` is relayed.
 
 ## Changes Made (within `write_scopes`)
 
-`apps/voice-media-worker/src/server/native-voice-route.ts` (`enqueueToolProposal`):
+`apps/voice-media-worker/src/server/native-voice-route.ts` (`enqueueToolProposal`, lines `1319-1792`):
 
-- Added `preemptsIsolatedConfirmation`: true only when Gemini Live's main-session connection
-  proposes `respond_to_confirmation(confirm)` for the exact `proposal_ref` of an unclaimed,
-  in-flight isolated decision, with no `confirmationRequestId` (i.e. not itself the isolated
-  channel's own correlated event).
-- When true, `claimConfirmation` (and its unconditional `retireConfirmationInput()` on mismatch)
-  is skipped entirely for that proposal -- the isolated decision, its child connection, and the
-  caller's recorded utterance segment all survive untouched.
-- `runOne` short-circuits before any real tool execution: it calls
-  `this.duplexSession.submitToolResult` directly with the fixed `CONFIRMATION_NOT_ARMED` result
-  and returns, so `executeToolCall` is never invoked for this proposal.
-- `reject`/`correct`/`unclear` decisions from the main session, and any main-session `confirm`
-  when no isolated decision is pending or it is already claimed, are unaffected -- they fall
-  through to the pre-existing `claimConfirmation` path exactly as before this fix.
-- No change to `gemini-live-duplex-session.ts` or `duplex-transport.ts` was needed: the `tradeoff`
-  above explains why `beginConfirmationInput` is not implemented for Gemini, and the existing
-  `[CONFIRMATION_RESULT]` relay already covers informing the main model of the isolated outcome.
-
-New test: `tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts`,
-wiring the real `NativeVoiceCallRoute` + real `GeminiLiveDuplexSession` over an in-memory `Wire`
-transport double (same level as `voice-r03-confirm-utterance-evidence-20261210/confirmation-providers.test.ts`),
-driving `present_confirmation` -> readback completion -> real local-VAD caller speech ->
-isolated-judgment child connection -> main-session race, end to end.
+- Evaluated `preemptsIsolatedConfirmation` (`lines 1388-1410`) **after** the connection,
+  `callId`, `activeResponseId`, and `submittedToolCallIds` replay guards (`lines 1335-1375`) so
+  rejected/stale/replayed events have zero side effects.
+- When Gemini Live's main session proposes `respond_to_confirmation(confirm)` without
+  `confirmationRequestId`, calls `this.expireStaleReadback()` (`line 1396`) first and matches
+  any active confirmation stage for that `proposal_ref`:
+  - `hasActiveReadback`: `this.completedReadback?.proposalRef === proposalRef` (Supervisor F4)
+  - `hasActiveCallerSegment`: `!this.callerSegment.signal.aborted && this.completedReadback?.proposalRef === proposalRef` (F1)
+  - `hasActiveDecision`: `!this.confirmationDecision.signal.aborted && this.confirmationDecision.readback.proposalRef === proposalRef`, regardless of `claimed` (F2 + pending)
+- When `preemptsIsolatedConfirmation` is `true`:
+  - Skips `claimConfirmation` (`lines 1412-1414`), preserving armed readback, `callerSegment`, and
+    pending/in-flight `confirmationDecision` untouched.
+  - Short-circuits `runOne` (`lines 1448-1469`) with fixed, non-PII `CONFIRMATION_NOT_ARMED`
+    (`retryable: false`) instructing the model to wait for the caller's spoken response and not
+    resend `respond_to_confirmation` or replay the summary; never calls `executeToolCall`.
+  - Schedules `runOne` off `toolMutationTail` (`lines 1764-1769`) so F2 replies immediately.
+- `reject`/`correct`/`unclear`, unarmed `confirm`, mismatched `proposal_ref`, and OpenAI Realtime
+  (`candidateId !== "gemini_live"`) fall through to `claimConfirmation` unchanged.
 
 ## Verification Matrix (§0.7)
 
-| Finding / 驗收項                                                                                     | 原始碼依據與修改位置                                                                                                                              | 舊版重現 → 修正版結果                                                                                                                                                                                                     | 命令、退出碼、執行版本與證據位置                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 未驗項與具體限制                                                                                |
-| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| 主對話自觸發 confirm 搶先隔離判斷，取消 child 連線、空證據送 API                                     | `native-voice-route.ts` (`claimConfirmation`, `enqueueToolProposal`); `gemini-live-duplex-session.ts` (`requestConfirmationDecision`'s `close()`) | Base `eb22694ea`: `main-session-preempt.test.ts` "preserves the isolated judgment..." 1 failed (`isolated.closed` became `true`) / 2 passed (reject/no-pending cases already behaved correctly) → fix applied: 3/3 passed | `git diff -- apps/voice-media-worker/src/server/native-voice-route.ts > /tmp/voice-gemini-preempt-fix.diff && git apply -R /tmp/...diff` then `pnpm exec vitest run tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts` (exit 1, 1/3 failed) → `git apply /tmp/...diff` then same command (exit 0, 3/3 passed)                                                                                                                                                                                                                                    | 真實通話驗證由 `VOICE-E2E-LIVE-PROVIDER-001-DEV-4` 下一次付費實測執行；本機不連真實 Gemini Live |
-| 主對話的 confirm 收到固定、非 PII 的結果，不送真 API                                                 | `native-voice-route.ts` `runOne` 短路分支                                                                                                         | 修正後：`confirmCalls` 不含該 callId（`executeToolCall` 從未被呼叫），`primary.sent` 末筆為固定 `CONFIRMATION_NOT_ARMED` `toolResponse`，內容不含 proposal_ref 或讀back 摘要文字                                          | 同上測試檔第一案例內的斷言（3/3 passed）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | 無                                                                                              |
-| 隔離判斷之後仍帶可信證據送到 API 並被接受                                                            | `native-voice-route.ts` `claimConfirmation` 對 `isolatedDecision` 的既有判斷（未改動）                                                            | 修正後：child 之後送出的 `respond_to_confirmation` 的 `meta.confirmationUtterance` 已定義、`sourceUtteranceRefs` 長度 1，模擬 API 回傳 `ok`                                                                               | 同上測試檔第一案例內的斷言（3/3 passed）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | 無                                                                                              |
-| 安全邊界：reject/correct/unclear 路徑不變，主對話 confirm 永遠不能直接通過（無隔離判斷時仍走原路徑） | `native-voice-route.ts`（本次改動刻意不涉及這兩類）                                                                                               | 修正前後行為一致：reject 案例仍會 retire 隔離判斷並正常執行；無隔離判斷時的 confirm 仍走空證據的 `executeToolCall` 並被模擬拒絕                                                                                           | `main-session-preempt.test.ts` 第二、三案例（3/3 passed，兩版行為相同，未隨修正改變）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 無                                                                                              |
-| 播放中插話仍使確認失效、延遲／重播舊判斷仍被拒、OpenAI Realtime 路徑不變                             | 本次改動不觸及這些路徑（`preemptsIsolatedConfirmation` 僅限 `candidateId === "gemini_live"`）                                                     | 既有通過的回歸套件覆蓋這些情境，未因本次改動而變化                                                                                                                                                                        | `tests/unit/voice-r03-confirm-utterance-evidence-20261210`（含 `confirmation-providers.test.ts` OpenAI/Gemini 關聯測試）、`voice-llm-redesign-20261207/f02-confirmation-readback-wiring.test.ts`、`voice-agent-tool-schema-parity-20261215/providers.test.ts`、`voice-unknown-tool-reply-20261216/unknown-tool-reply.test.ts`、`voice-w7-provider-turn-20261212`、`voice-customer-service/gemini.test.ts`：10 檔 322 passed (exit 0)                                                                                                                                              | 不另加鏡像測試；上述套件已覆蓋這些既有斷言                                                      |
-| 型別／Lint／格式                                                                                     | `apps/voice-media-worker` 全域、新測試檔                                                                                                          | 修正前後皆乾淨                                                                                                                                                                                                            | `pnpm --filter @drts/voice-media-worker tsc -p tsconfig.json --noEmit`（exit 0）；`eslint src/server/native-voice-route.ts src/providers/native-voice/gemini-live-duplex-session.ts src/providers/native-voice/duplex-transport.ts --max-warnings=0`（exit 0）；`eslint tests/unit/voice-gemini-confirmation-preempt-20261217 --max-warnings=0`（exit 0）；`prettier --check`（exit 0，一次 `--write` 修正格式後）；根目錄 `tsc -p tsconfig.json --noEmit` 對新測試檔案無新增錯誤（exit 0；其餘既有無關檔案錯誤為此環境既有 canonical node_modules symlink 缺口，與本次改動無關） | 完整 monorepo CI 於 push／handoff 後由 hosted CI 執行                                           |
+| Finding / 驗收項                                                                         | 原始碼依據與修改位置                                                                                                                                                           | 舊版重現 → 修正版結果                                                                                                                                                                                                                          | 命令、退出碼、執行版本與證據位置                                                                                                                                                                                                                                                                                                                                                                                             | 未驗項與具體限制                                                                                |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| F1 / F3(a): 收集期搶先（`connections=1` 競態，hosted run `49964927767`）                 | `native-voice-route.ts` `handleInboundAudio` (`525-656`)、`enqueueToolProposal` (`1388-1414`)、`retireConfirmationInput` (`1231-1238`)                                         | Base `eb22694ea` & PR #4080 `9b2812141c16`：皆 fail（`confirmCalls` length `1 != 0`，`callerSegment` 被退修，`sockets=1`）→ 修正版：`13/13` passed（`sockets` 開出 `2` 條連線並完成隔離確認）                                                  | `eb22694ea` detached `/tmp` worktree `vitest run` (exit 1, 4 failed / 9 passed); `9b2812141c16` `vitest run` (exit 1, 3 failed / 10 passed); 修正版 `vitest run tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts` (exit 0, 13/13 passed)                                                                                                                                                   | 真實通話驗證由 `VOICE-E2E-LIVE-PROVIDER-001-DEV-4` 下一次付費實測執行；本機不連真實 Gemini Live |
+| F2 / F3(b): 已 `claimed` 執行中的隔離判斷被主對話 `confirm` 中止                         | `native-voice-route.ts` `claimConfirmation` (`1284-1309`, `claimed=true` at `1307`)、`enqueueToolProposal` (`1404-1409`, `1764-1769`)；`gemini-live-duplex-session.ts:273-283` | Base `eb22694ea` & PR #4080 `9b2812141c16`：皆 fail（主對話阻塞於 `toolMutationTail` 且 `primary.sent.at(-1)` 非 `CONFIRMATION_NOT_ARMED`，child 被 abort）→ 修正版：即時回固定非 PII 結果且 child 存活並送出 `[CONFIRMATION_RESULT]`          | 同上 `vitest run` 命令（`eb22694ea` 與 `9b2812141c16` 皆重現失敗；修正版通過）                                                                                                                                                                                                                                                                                                                                               | 同上                                                                                            |
+| Supervisor F4: 播完摘要、來電者尚未開口前主對話搶先送 `confirm`                          | `native-voice-route.ts` `enqueueToolProposal` (`1396-1409`, `1448-1469`)                                                                                                       | Base `eb22694ea` & PR #4080 `9b2812141c16`：皆 fail（主對話 `confirm` 送到 `executeToolCall` 得 `CONFIRMATION_SOURCE_AMBIGUOUS`）→ 修正版：短路回固定非 PII 結果（含 wait / not replay 指引）且 `completedReadback` 保留至後續語音開啟隔離確認 | 同上 `vitest run` 命令（`eb22694ea` 與 `9b2812141c16` 皆重現失敗；修正版通過）                                                                                                                                                                                                                                                                                                                                               | 同上                                                                                            |
+| F3(c) + Supervisor F4: `reject` / `correct` / `unclear` 不變、隔離失敗後 `reject` 仍可用 | `native-voice-route.ts` `enqueueToolProposal`（非 `confirm` 不進短路）                                                                                                         | `eb22694ea`、`9b2812141c16`、修正版皆維持通過（4 tests：`reject`、`correct`、`unclear` 及 isolated child close 後 `reject`）                                                                                                                   | `tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts`（`13/13` passed, exit 0）                                                                                                                                                                                                                                                                                                               | 無                                                                                              |
+| F3(d): 安全邊界反向（未武裝 `confirm`、`proposal_ref` 不符、純回音、播放前語音）         | `native-voice-route.ts` `claimConfirmation`、`handleInboundAudio`、`present_confirmation` 清理                                                                                 | 全部在 Gemini 正式路線被拒或無證據（`sockets=1` 或 `sourceUtteranceRefs=[]` → `CONFIRMATION_SOURCE_AMBIGUOUS`）                                                                                                                                | `tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts`（2 tests 涵蓋 d1/d2a/d2b/d3/d4，passed, exit 0）                                                                                                                                                                                                                                                                                        | 無                                                                                              |
+| F3(e): 播放中插話失效                                                                    | `native-voice-route.ts` `handleBargeIn`、`activeReadbackCancel`                                                                                                                | 播放中非回音插話中止播放並送 `confirmation_readback_interrupted`，後續語音不開隔離連線，主對話 `confirm` 被拒 `CONFIRMATION_SOURCE_AMBIGUOUS`                                                                                                  | `tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts`（`F3(e)` passed, exit 0）                                                                                                                                                                                                                                                                                                               | 無                                                                                              |
+| F3(f): 延遲／新發言取代之舊判斷與重播拒收                                                | `native-voice-route.ts` `handleInboundAudio` (`593` 新 onset 淘汰)、`submittedToolCallIds`、接受後清理                                                                         | 新語音 onset 立即關閉舊 child、忽略晚到工具呼叫並由新 child #2 成功；已接受之隔離呼叫重播與事後主對話 `confirm` 皆不重覆接受                                                                                                                   | `tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts`（`F3(f)` passed, exit 0）                                                                                                                                                                                                                                                                                                               | 無                                                                                              |
+| F3(g) + 受影響回歸套件 + `gemini_isolated_confirmation_accepted_and_merged`              | `NativeVoiceCallRoute` + `OpenAiRealtimeDuplexSession`、`preemptsIsolatedConfirmation` 限 `gemini_live`                                                                        | OpenAI `beginConfirmationInput`（`create_response: false`/`true`）、自動搶先拒收與關聯隔離通過皆不變；所有受影響回歸套件全數通過                                                                                                               | `tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts` (`F3(g)`) + 10 檔 332 tests (`voice-r03-confirm-utterance-evidence-20261210`、`f02-confirmation-readback-wiring.test.ts`、`voice-unknown-tool-reply-20261216`、`voice-agent-tool-schema-parity-20261215/providers.test.ts`、`voice-w7-provider-turn-20261212`、`voice-customer-service/gemini.test.ts`)：10 files / 332 passed (exit 0) | 同 SHA 獨立審查（`Codex2`）、hosted CI 與合併於 handoff 後執行                                  |
+| 型別 / Lint / 格式                                                                       | `apps/voice-media-worker` 全域與 `tests/unit/voice-gemini-confirmation-preempt-20261217`                                                                                       | 修正後全部乾淨                                                                                                                                                                                                                                 | `pnpm --filter @drts/voice-media-worker exec tsc -p tsconfig.json --noEmit` (exit 0); `eslint src/server/native-voice-route.ts src/providers/native-voice/gemini-live-duplex-session.ts src/providers/native-voice/duplex-transport.ts --max-warnings=0` (exit 0); `eslint tests/unit/voice-gemini-confirmation-preempt-20261217 --max-warnings=0` (exit 0); `prettier --check` (exit 0)                                     | 完整 monorepo CI 於 handoff 後執行                                                              |
 
 ## Coordination Notes
 
 - No live or paid calls were placed; no workflow dispatched manually; no shared-dev deployment
   touched. Real-call verification is `VOICE-E2E-LIVE-PROVIDER-001-DEV-4`'s next paid run.
-- `packages/contracts` was rebuilt locally (`pnpm --filter @drts/contracts build`) only to unblock
-  `apps/voice-media-worker`'s own `tsc --noEmit` (stale `dist/` in this worktree); no contracts
-  source was touched -- `voiceToolExecutionResultSchema`'s existing `outcome`/`error_code` enums
-  already cover the fixed result used here (`rejected` / `CONFIRMATION_NOT_ARMED`).
+- `packages/contracts` was built locally (`pnpm --filter @drts/contracts build`) into gitignored
+  `packages/contracts/dist/` so `@drts/voice-media-worker`'s `tsc --noEmit` resolves the worktree's
+  own `@drts/contracts` declarations; no contracts source was modified.
