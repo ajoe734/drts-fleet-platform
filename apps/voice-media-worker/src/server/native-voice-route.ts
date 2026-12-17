@@ -1331,6 +1331,28 @@ export class NativeVoiceCallRoute {
       !!event.confirmationRequestId &&
       event.confirmationRequestId === this.confirmationDecision?.requestId &&
       event.isConfirmationCurrent?.() === true;
+    // VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217: Gemini's isolated
+    // judgment runs on a separate child connection
+    // (GeminiLiveDuplexSession.requestConfirmationDecision) while the same
+    // caller audio keeps streaming into the main session too (there is no
+    // Gemini Live wire message to suspend the main session's own response
+    // generation the way OpenAI's `beginConfirmationInput` session.update
+    // does -- see that module's doc comment). If the main model races ahead
+    // and calls respond_to_confirmation(confirm) itself before the isolated
+    // judgment resolves, it carries no confirmationRequestId. Preserve the
+    // isolated decision -- only it can ever carry worker-verified evidence
+    // -- instead of letting claimConfirmation's normal mismatch handling
+    // retire it, and never execute this proposal as a real confirm.
+    const preemptsIsolatedConfirmation =
+      !isolatedDecision &&
+      this.duplexSession.candidateId === "gemini_live" &&
+      event.proposal.name === "respond_to_confirmation" &&
+      event.proposal.args.decision === "confirm" &&
+      !event.confirmationRequestId &&
+      !!this.confirmationDecision &&
+      !this.confirmationDecision.claimed &&
+      event.proposal.args.proposal_ref ===
+        this.confirmationDecision.readback.proposalRef;
     const providerConnectionGeneration = this.providerGeneration();
     if (
       connection.aborted ||
@@ -1374,7 +1396,9 @@ export class NativeVoiceCallRoute {
       generation: providerConnectionGeneration,
     });
 
-    const decision = this.claimConfirmation(event);
+    const decision = preemptsIsolatedConfirmation
+      ? undefined
+      : this.claimConfirmation(event);
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
@@ -1408,6 +1432,28 @@ export class NativeVoiceCallRoute {
 
     const runOne = async () => {
       if (!isConnectionCurrent()) return;
+      if (preemptsIsolatedConfirmation) {
+        // Fixed, non-PII reply: the isolated decision is still the one
+        // that will reach the API, delivered to the main model as a
+        // conversation message (GeminiLiveDuplexSession.evaluation.submit's
+        // own `[CONFIRMATION_RESULT]` turn), never through this call.
+        const result: VoiceToolExecutionResult = {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "CONFIRMATION_NOT_ARMED",
+          error_message:
+            "The confirmation decision is being evaluated on an isolated channel and will be delivered as a conversation message; do not call respond_to_confirmation again for this proposal.",
+          retryable: false,
+          data: {},
+          correlation_ref: callId,
+        };
+        try {
+          this.duplexSession.submitToolResult?.(callId, result);
+        } catch {
+          // Session may have closed while this short-circuit result was pending.
+        }
+        return;
+      }
       const timeout = AbortSignal.timeout(10_000);
       const signal = localDecision
         ? timeout
@@ -2280,70 +2326,72 @@ export function createRecordingConsentConfirmationSlot(
       AbortSignal.timeout(RECORDING_CONSENT_DECISION_TIMEOUT_MS),
     ]);
     let settled = false;
-    const unsubscribe = duplexSession.onEvent((event: NativeVoiceDuplexEvent) => {
-      if (settled || closed) return;
-      if (
-        event.kind === "response_terminal" ||
-        event.kind === "cancelled" ||
-        event.kind === "error" ||
-        event.kind === "ended"
-      ) {
-        // The provider concluded this turn (or the connection itself
-        // ended) without ever producing a decisive `respond_to_confirmation`
-        // tool call -- re-arm immediately rather than holding `dispatching`
-        // until the full decision timeout, which would consume almost the
-        // entire outer answer window for a reply that is never coming.
+    const unsubscribe = duplexSession.onEvent(
+      (event: NativeVoiceDuplexEvent) => {
+        if (settled || closed) return;
+        if (
+          event.kind === "response_terminal" ||
+          event.kind === "cancelled" ||
+          event.kind === "error" ||
+          event.kind === "ended"
+        ) {
+          // The provider concluded this turn (or the connection itself
+          // ended) without ever producing a decisive `respond_to_confirmation`
+          // tool call -- re-arm immediately rather than holding `dispatching`
+          // until the full decision timeout, which would consume almost the
+          // entire outer answer window for a reply that is never coming.
+          cancel.abort();
+          return;
+        }
+        if (event.kind !== "tool_proposal") return;
+        const proposal: NativeVoiceToolProposalEvent = event;
+        if (
+          proposal.proposal.name !== "respond_to_confirmation" ||
+          proposal.confirmationRequestId !== requestId ||
+          proposal.proposal.args.proposal_ref !== proposalRef ||
+          proposal.isConfirmationCurrent?.() === false ||
+          !proposal.responseId ||
+          !proposal.itemId ||
+          !proposal.callId
+        )
+          return;
+        settled = true;
+        try {
+          // Must run while `requestSignal` (and so the provider's isolated
+          // evaluation, e.g. `GeminiLiveDuplexSession`'s child connection) is
+          // still active -- `cancel.abort()` synchronously tears that down,
+          // so it can only happen after the result is already sent.
+          duplexSession.submitToolResult?.(proposal.callId, {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: {},
+            correlation_ref: proposal.callId,
+          });
+        } catch {
+          // Ignore if the transport already closed.
+        }
         cancel.abort();
-        return;
-      }
-      if (event.kind !== "tool_proposal") return;
-      const proposal: NativeVoiceToolProposalEvent = event;
-      if (
-        proposal.proposal.name !== "respond_to_confirmation" ||
-        proposal.confirmationRequestId !== requestId ||
-        proposal.proposal.args.proposal_ref !== proposalRef ||
-        proposal.isConfirmationCurrent?.() === false ||
-        !proposal.responseId ||
-        !proposal.itemId ||
-        !proposal.callId
-      )
-        return;
-      settled = true;
-      try {
-        // Must run while `requestSignal` (and so the provider's isolated
-        // evaluation, e.g. `GeminiLiveDuplexSession`'s child connection) is
-        // still active -- `cancel.abort()` synchronously tears that down,
-        // so it can only happen after the result is already sent.
-        duplexSession.submitToolResult?.(proposal.callId, {
-          tool: "respond_to_confirmation",
-          outcome: "ok",
-          data: {},
-          correlation_ref: proposal.callId,
-        });
-      } catch {
-        // Ignore if the transport already closed.
-      }
-      cancel.abort();
-      const decision = proposal.proposal.args.decision;
-      if (decision === "confirm" || decision === "reject") {
-        const utterance: VoiceUtteranceEvidence = {
-          evidenceRef: `rc_${requestId}`,
-          voiceSessionId: window.sessionId,
-          callerLegId: window.carrierLegId,
-          inputItemId: proposal.itemId,
-          providerResponseId: proposal.responseId,
-          providerCallId: proposal.callId,
-          inputSequence: ++inputSequence,
-          startedAfterPlaybackSeq: window.noticeSequence,
-          echoFiltered: true,
-          capturedAt: new Date().toISOString(),
-        };
-        closeSlot({ granted: decision === "confirm", utterance });
-      } else {
-        // unclear/correct: never decisive. Re-arm for another attempt.
-        dispatching = false;
-      }
-    });
+        const decision = proposal.proposal.args.decision;
+        if (decision === "confirm" || decision === "reject") {
+          const utterance: VoiceUtteranceEvidence = {
+            evidenceRef: `rc_${requestId}`,
+            voiceSessionId: window.sessionId,
+            callerLegId: window.carrierLegId,
+            inputItemId: proposal.itemId,
+            providerResponseId: proposal.responseId,
+            providerCallId: proposal.callId,
+            inputSequence: ++inputSequence,
+            startedAfterPlaybackSeq: window.noticeSequence,
+            echoFiltered: true,
+            capturedAt: new Date().toISOString(),
+          };
+          closeSlot({ granted: decision === "confirm", utterance });
+        } else {
+          // unclear/correct: never decisive. Re-arm for another attempt.
+          dispatching = false;
+        }
+      },
+    );
     unsubscribeEvents = unsubscribe;
     requestSignal.addEventListener(
       "abort",
@@ -2382,8 +2430,7 @@ export function createRecordingConsentConfirmationSlot(
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
     const turnGapMs =
-      duplexSession.inputSilenceDurationMs ??
-      DEFAULT_INPUT_SILENCE_DURATION_MS;
+      duplexSession.inputSilenceDurationMs ?? DEFAULT_INPUT_SILENCE_DURATION_MS;
     const startsUtterance = confirmationSilenceMs >= turnGapMs;
     confirmationSilenceMs = assessment.speechCandidate
       ? 0
