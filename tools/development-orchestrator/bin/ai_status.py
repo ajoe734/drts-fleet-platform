@@ -71,6 +71,11 @@ CURRENT_WORK_FILE = ROOT / "current-work.md"
 DASHBOARD_DIR = ROOT / "tools" / "development-orchestrator" / "dashboard"
 
 KNOWN_AGENTS = {
+    "Antigravity2": {
+        "capability_lane": ["spec-review", "acceptance", "api-implementation", "critique"],
+        "default_branch": "feat/antigravity2-review",
+        "target_workload": 0,
+    },
     "Claude": {
         "capability_lane": ["governance-review", "architecture-arbitration", "control-plane"],
         "default_branch": "feat/claude-governance-review",
@@ -114,6 +119,8 @@ KNOWN_AGENTS = {
 }
 
 AGENT_ALIASES = {
+    "agy2": "Antigravity2",
+    "antigravity2": "Antigravity2",
     "copilot": "Copilot",
     "copilot host": "Copilot",
     "copilot_host": "Copilot",
