@@ -1338,7 +1338,8 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     } if isinstance(checks, list) else set()
     if str(data.get("state") or "").upper() == "OPEN" and observed_run_ids:
         head = str(data.get("headRefOid") or "")
-        if not re.fullmatch(r"[0-9a-f]{40}", head):
+        target_branch = data.get("headRefName")
+        if not re.fullmatch(r"[0-9a-f]{40}", head) or not isinstance(target_branch, str) or not target_branch.strip():
             data["workflowRunLookupFailed"] = True
             return data
         try:
@@ -1350,9 +1351,13 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
                 raise GitHubBusError("GitHub did not return workflow run metadata")
             runs = [run for page in pages for run in page["workflow_runs"]]
-            known_ids = {run["id"] for run in runs if isinstance(run, dict) and isinstance(run.get("id"), int)}
+            known_ids = {
+                run["id"] for run in runs
+                if isinstance(run, dict) and isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)
+            }
             missing_run_ids = observed_run_ids - known_ids
-            data["workflowRuns"] = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
+            all_runs = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
+            data["workflowRuns"] = all_runs
             # The fetch above can succeed (a well-formed JSON list) while the
             # run data itself is unusable as evidence: a run id this
             # observation's own checks reference reports a `head_sha` foreign
@@ -1372,6 +1377,34 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
                 latest_workflow_checks(data)
             except (ValueError, TypeError):
                 data["workflowRunLookupFailed"] = True
+            else:
+                # Drop CheckRuns belonging to foreign branches (e.g. a sibling
+                # PR sharing the same head commit) once target-branch
+                # provenance is verified.
+                foreign_run_ids = {
+                    run["id"] for run in all_runs
+                    if isinstance(run, dict)
+                    and isinstance(run.get("id"), int)
+                    and not isinstance(run.get("id"), bool)
+                    and run.get("head_sha") == head
+                    and isinstance(run.get("head_branch"), str)
+                    and run["head_branch"]
+                    and run["head_branch"] != target_branch
+                }
+                if foreign_run_ids and isinstance(data.get("statusCheckRollup"), list):
+                    data["statusCheckRollup"] = [
+                        check for check in data["statusCheckRollup"]
+                        if not isinstance(check, dict) or action_run_id(check) not in foreign_run_ids
+                    ]
+            # Filter workflowRuns to same-head, target-branch runs regardless
+            # of validation outcome so foreign runs never leak downstream,
+            # while preserving all same-branch runs for failed_run_id recovery.
+            data["workflowRuns"] = [
+                run for run in all_runs
+                if isinstance(run, dict)
+                and run.get("head_sha") == head
+                and run.get("head_branch") == target_branch
+            ]
         except GitHubBusOffline:
             # Connectivity/global-outage signals are not this PR's problem
             # to isolate; let the caller apply the usual backoff.
@@ -1403,6 +1436,9 @@ def latest_workflow_checks(
     rows = observation["workflowRuns"]
     if not isinstance(rows, list):
         raise ValueError("Invalid workflow run provenance")
+    target_branch = observation.get("headRefName")
+    if not isinstance(target_branch, str) or not target_branch.strip():
+        raise ValueError("Missing target branch")
     observed_ids = {action_run_id(check) for check in checks if isinstance(check, dict)} - {None}
     # A draft-checkpoint run is a different, lesser kind of evidence than a
     # genuine full-CI run even when both share the same workflow file and
@@ -1433,22 +1469,29 @@ def latest_workflow_checks(
         observed_ids.add(required_run_id)
     by_id: dict[int, dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int) or isinstance(row.get("id"), bool):
             raise ValueError("Invalid workflow run identity")
         if row["id"] in by_id and row != by_id[row["id"]]:
             raise ValueError("Conflicting workflow run snapshots")
         by_id[row["id"]] = row
     contexts: dict[int, tuple[Any, ...]] = {}
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    foreign_branch_run_ids: set[int] = set()
     for run_id in observed_ids:
         run = by_id.get(run_id)
         if not run or not run.get("head_sha") or run.get("head_sha") != observation.get("headRefOid"):
             raise ValueError("Missing or foreign-head workflow run")
-        if observation.get("headRefName") and run.get("head_branch") != observation["headRefName"]:
-            raise ValueError("Foreign-branch workflow run")
+        run_branch = run.get("head_branch")
+        if not isinstance(run_branch, str) or not run_branch.strip():
+            raise ValueError("Incomplete workflow context")
+        if run_branch != target_branch:
+            if run_id == required_run_id:
+                raise ValueError("Foreign-branch workflow run")
+            foreign_branch_run_ids.add(run_id)
+            continue
         created = _parse_iso(run.get("created_at"))
         prs = run.get("pull_requests")
-        if not created or not run.get("workflow_id") or not run.get("event") or not run.get("head_branch") or not isinstance(prs, list):
+        if not created or not run.get("workflow_id") or not run.get("event") or not isinstance(prs, list):
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
@@ -1461,13 +1504,16 @@ def latest_workflow_checks(
     observed_workflow_ids = {context[0] for context in latest}
     pr_number = observation.get("number")
     for run_id, run in by_id.items():
-        if run_id in observed_ids or run.get("head_sha") != observation.get("headRefOid"):
+        if (
+            run_id in observed_ids
+            or run.get("head_sha") != observation.get("headRefOid")
+            or run.get("head_branch") != target_branch
+        ):
             continue
         prs = run.get("pull_requests")
         is_pr_run = (
             isinstance(pr_number, int)
             and run.get("event") == "pull_request"
-            and run.get("head_branch") == observation.get("headRefName")
             and isinstance(prs, list)
             and any(isinstance(pr, dict) and pr.get("number") == pr_number for pr in prs)
         )
@@ -1487,10 +1533,13 @@ def latest_workflow_checks(
             continue
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
+    if foreign_branch_run_ids and not latest:
+        raise ValueError("Foreign-branch workflow run")
     retained = [
         check for check in checks
-        if not isinstance(check, dict) or action_run_id(check) is None
-        or latest[contexts[action_run_id(check)]]["id"] == action_run_id(check)
+        if not isinstance(check, dict)
+        or (run_id := action_run_id(check)) is None
+        or (run_id in contexts and latest[contexts[run_id]]["id"] == run_id)
     ]
     return retained, list(latest.values())
 
@@ -1830,7 +1879,7 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # (DEV-FIX-1992273A4B060926 F1).
         observation["workflowRunLookupFailed"] = True
         return "running", ""
-    if not checks:
+    if not checks and not observation.get("workflowRuns"):
         return "queued", ""
     details_url = ""
     preferred_match = ""
@@ -1934,6 +1983,8 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # The board stores one run. Never attribute an unlinked failure or
         # failures from distinct workflows to an arbitrary visible job.
         return "failure", next(iter(failures.values())) if len(failures) == 1 else ""
+    if not checks:
+        return ("running" if workflow_runs else "queued"), ""
     if draft_only:
         # Nothing failed, but the only evidence for the ci-integ workflow
         # itself is still the draft-checkpoint shortcut -- that is never
@@ -2154,9 +2205,15 @@ def release_ui_e2e(
         task.get("status") == "integrating" and task.get("reviewed_sha") != task.get("candidate_sha")
     ):
         return False
+    task_branch = str(task.get("candidate_branch") or "").strip()
+    obs_branch = str(observation.get("headRefName") or "").strip()
+    if task_branch and obs_branch and obs_branch != task_branch:
+        return False
+    target_branch = task_branch or obs_branch
     for run in observation.get("workflowRuns") or []:
         if (
             run.get("head_sha") != task.get("candidate_sha")
+            or (target_branch and run.get("head_branch") != target_branch)
             or run.get("event") != "pull_request"
             or not str(run.get("path") or "").startswith(UI_E2E_WORKFLOW)
             or str(run.get("status") or "").lower() == "completed"
