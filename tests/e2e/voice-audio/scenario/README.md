@@ -75,3 +75,90 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
 ## 接回原卡
 
 `VOICE-E2E-SCENARIO-001` 在選定 UA 後，由 COMPOSE 接上播放與事件來源。依實際 assistant 音訊、回讀結束和 caller leg 證據選分支，使用 `beginWait` 與 `applyEvent` 檢查時序，再由 evidence v2 驗證真實 artifacts。缺素材或觀測時保留缺口，不送文字、預期工具或成功紀錄。這裡沒有執行 UA、PBX、RTP、provider、DB 或瀏覽器，沒有產生 D2 通話證據。真實通話、完整語料與外部驗收保留在原卡。
+
+---
+
+## DEV-3：離線事後檢核、PR #4072 C04 確認停止點與介面說明
+
+`VOICE-E2E-SCENARIO-001-DEV-3` 基於 `origin/dev` 的 `6e0cfa54cfa875d0094af11a4021126b7990c092` 交付離線事後檢核模組 [`verification.mjs`](./verification.mjs) 與單元測試 [`verification.test.mjs`](./verification.test.mjs)，僅計元件 **D1**。原卡 `VOICE-E2E-SCENARIO-001` 仍保留其既有交付、`depends_on: ["VOICE-E2E-CORPUS-001", "VOICE-E2E-SIP-UA-SPIKE-001"]` 與授權 hosted 驗收，本子卡不改動原卡或其候選、不重複 [`timeline.mjs`](./timeline.mjs) 與 [`execution.mjs`](./execution.mjs) 的既有符號，亦不啟動任何 SIP UA、PBX、DB、Docker 或產品服務。
+
+### Scenario 三模組分工（DEV-1 / DEV-2 / DEV-3）
+
+| 模組                                     | 來源子卡                       | 職責與邊界                                                                                                                                            | 嚴禁事項                                                           |
+| ---------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| [`timeline.mjs`](./timeline.mjs)         | `VOICE-E2E-SCENARIO-001-DEV`   | 離線編譯 `cases-86.json`（`compileCase`、`compileAllCases`）、單調時鐘 `createMonotonicClock`、純事件 reducer `applyEvent`/`runTimeline`、`beginWait` | 不寫入評分標籤或預期結果、不讀牆鐘或 sleep                         |
+| [`execution.mjs`](./execution.mjs)       | `VOICE-E2E-SCENARIO-001-DEV-2` | 事件驅動播放迴圈 `executeCase`；依實際 `playback()` 快照、提案世代與租約期限送出 `play` 指令                                                          | 不讀取 `expected_tools`、不注入文字或工具、不回傳業務成敗判決      |
+| [`verification.mjs`](./verification.mjs) | `VOICE-E2E-SCENARIO-001-DEV-3` | 串接 `execution.mjs` 與 `timeline.mjs` 的純事後檢核、反注入防線、PR #4072 C04 確認停止點、回讀更正與交接/租約/撤回判定                                | 不修改輸入事件或 fixture、不觸發工具、不把模擬席位計為 D3 真人服務 |
+
+### `verification.mjs` 模組介面與契約
+
+[`verification.mjs`](./verification.mjs) 僅匯入 `./timeline.mjs`（`REJECTIONS`、`createTimelineState`、`runTimeline`）、`./execution.mjs`（`executeCase`）及 `../evidence/format.mjs`（`fixtureFor`）：
+
+1. **列舉與常數（`Object.freeze`）**
+   - `VERIFICATION_STATUSES`：`["pass", "fail"]`。
+   - `CONFIRMATION_MODES`：`{ CONFIRM: "confirm", REJECT: "reject", BARGE_IN_BEFORE_PROPOSAL: "barge_in_before_proposal" }`。區分 PR #4072 **C04**（`B01` 正向確認與 `B01-reject` 提案覆誦後拒絕）與案例 **`VA-C04`**（回讀播放期間 1150 ms 插話且不應進入 proposal）。
+   - `HANDOFF_OUTCOMES`：`{ WAIT: "handoff_wait", CONNECTED: "connected", NO_ANSWER: "no_answer", WITHDRAWN: "withdrawn", LEASE_EXPIRED: "lease_expired" }`。
+   - `HANDOFF_ENDPOINTS`：`{ AGENT_SIMULATOR: "agent_simulator", ISOLATED_AGENT_UA: "isolated_agent_ua", CONSENTED_HUMAN_AGENT: "consented_human_agent" }`。
+   - `VERIFICATION_REASONS`：固定 snake_case 失敗碼（涵蓋注入違規、工具缺漏/未關/越界失敗、未到確認階段 `stopped_before_confirmation_stage`、舊 proposal 未失效 `old_proposal_not_invalidated`、交接缺接聽/缺橋接 ACK/非隔離通道/租約未到期/未撤回，以及 `simulated_agent_cannot_count_as_human_service`）。
+2. **`detectForbiddenInjections({ events, commands, sideEffects })`**
+   - 必須在 `runTimeline` 之前檢查，攔截文字注入（`text_injected`、`textInjection`）、oracle/harness 工具注入（`oracle_tool_call`、`forcedByHarness`、`injected`）、偽造成功/同意注入（`synthetic_success`、`injected_confirmation`、`injectedConsent`）、`play` 指令夾帶非媒體鍵值（`expected_tools`、`text`、`toolName`、`forceSuccess` 等）以及預建訂單（`preExistingOrders > 0`、`prebuiltOrder`）。
+3. **`compareExpectedTools({ caseId, callIdHash, events, executionResult, fixtureRow, ... })`**
+   - 只讀 `fixtureRow ?? fixtureFor(caseId)` 的 `expected_tools` 與 `allowed_error_codes`，在通話事後比對已接受的 `tool_call_started`／`tool_call_completed`：檢查覆蓋率（允許重複工具與與執行順序無關之集合比對）、意外工具、未關閉工具、`rejectedToolEvents` 與未列入 `allowed_error_codes` 的失敗。
+4. **`verifyConfirmationStopPoint({ mode, ... })` 與 `verifyC04StopPoints({ confirmCall, rejectCall })`**
+   - 依 `git show ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`（PR #4072 C04 規格）檢核：
+     - `confirm`：須經過有效 `proposal_presented`、明確 `confirmation_decided(confirm)`、單一綁定同版本 `receipt_committed`（及選用 `sideEffects` 與工具因果順序）。
+     - `reject`：須實際到達 `proposal_presented` 與明確 `confirmation_decided(reject)`，且零 `receipt_committed`、零訂單/派單副作用。
+     - **未到確認階段獨立標失敗**：無論 `mode` 為 `confirm` 或 `reject`，只要 `stageReached` 停在 `no_call`、`before_session_ready`、`before_proposal`、`proposal_presented_without_decision` 或 `corrected_without_final_decision`，即使零訂單／零收據，仍設 `stoppedBeforeConfirmation: true` 並輸出 `stopped_before_confirmation_stage` 與對應缺口。
+     - `verifyC04StopPoints` 要求正向確認與負向拒絕兩通各自獨立且不得共用 `callIdHash`（`reused_call_id_across_c04_runs`）。
+5. **`verifyProposalLifecycle({ callIdHash, events, executionResult, proposalIdHash, expectCorrection, expectedFinalDecision, ... })`**
+   - 檢核回讀後更正（`decision: "correct"`）、必須升版並更換 `playbackIdHash`／`playbackGeneration`、`oldProposalInvalidated`、禁止舊版或已到期提案產生收據，並彙整被 `timeline.mjs` 攔截的過時嘗試。
+6. **`verifyHandoffLifecycle({ callIdHash, attemptIdHash, events, executionResult, expectedOutcome, agentEndpoint, callerChannelIdHash, claimHumanService, executionMode, strictNoRejections })`**
+   - 檢核 `handoff_wait`、隔離 `agentChannelIdHash` 接聽（`handoff_connected`）、同通話/attempt/lease/owner/channel 且 `answeredAtMs < mediaAckAtMs < deadlineMs` 的橋接 `handoff_media_ack`、到期無人接聽 `no_answer`、撤回 `withdrawn` 與 `lease_expired`。
+   - 離線或模擬端（`agent_simulator`、`isolated_agent_ua`）永遠輸出 `humanServiceCredit: { countsAsHumanService: false, d3HumanAgentSatisfied: false, evidenceLevel: "D1_offline_contract" }`；若試圖宣告為真人服務（`claimHumanService: true`）則直接失敗。
+7. **`verifyScenarioRun(options)` 與 `executeAndVerifyCase(executionOptions, verificationOptions)`**
+   - `executeAndVerifyCase` 以唯讀 tap 包裝 `executionOptions.source` 側錄實際觀察事件後轉交 `executeCase`（絕不把 `verificationOptions` 或 `expected_tools` 傳入 `executeCase`），執行完成後才呼叫 `verifyScenarioRun` 輸出 `{ execution, recordedEvents, verification }`。
+
+### 與 COMPOSE 及原卡接線位置
+
+未來在 `VOICE-E2E-SCENARIO-001`（於 `VOICE-E2E-CORPUS-001` 與 `VOICE-E2E-SIP-UA-SPIKE-001` 解阻後）及 `VOICE-E2E-COMPOSE-001` 的 `run.mjs` 整線順序如下，各層維持單一責任：
+
+```js
+import { runLifecycle } from "../compose/lifecycle.mjs";
+import { validateBundle } from "../evidence/validate.mjs";
+import {
+  executeAndVerifyCase,
+  verifyC04StopPoints,
+} from "../scenario/verification.mjs";
+
+// 1. COMPOSE runLifecycle({ runId, stages, scheduler, overallTimeoutMs }) 取得隔離資源（DB、Asterisk/UA、Provider）
+// 2. 使用 execution.mjs / verification.mjs 執行並側錄事件（executeCase 不接觸 expected_tools）：
+//    const { execution, recordedEvents, verification } = await executeAndVerifyCase(
+//      { caseId, playbackIndex, callIdHash, source, clock, timeoutMs, send, signal },
+//      { tools: { fixtureRow }, confirmation, proposal, handoff, requireCleanTeardown: true },
+//    );
+// 3. C04 成對檢核時於兩通各自獨立結束後呼叫 verifyC04StopPoints({ confirmCall, rejectCall })
+// 4. 結束後由 COMPOSE 呼叫 result.dispose() 逆序清理，並由 evidence/validate.mjs 的 validateBundle 驗證真實 hosted artifacts。
+```
+
+### DEV-3 正反例覆蓋與離線驗證證據
+
+以下所有檢核均於 `origin/dev` 基準 `6e0cfa54cfa875d0094af11a4021126b7990c092` 下以 Node.js `v22.23.2`、限時離線命令重跑，使用單調時鐘與離線事件流（無 sleep、無 SIP UA/PBX/DB/Docker/瀏覽器）。
+
+| Finding／驗收項                                                        | 原始碼依據與修改位置                                                                                                 | 舊版重現 → 修正版結果                                                                                                                                                                                                              | 命令、退出碼、執行版本與證據位置                                                                                                                                           | 未驗項與具體限制                                                        |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `expected_tools` 純事後比對與反注入守衛                                | [`verification.mjs`](./verification.mjs) `detectForbiddenInjections`、`compareExpectedTools`、`executeAndVerifyCase` | 基準無 `verification.mjs`；修正版對 `VA-B01`/`VA-C03`/`VA-A01`/`VA-R05` 正例全過，注入文字/工具/成功/預建訂單與缺漏/未關/被拒/越界失敗全攔截，改寫 `expected_tools` 不影響 `executeCase` 指令                                      | `timeout 30s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/verification.test.mjs`（exit 0，13/13 pass，0 fail/skip）；Node `v22.23.2`                    | 僅離線 D1 契約驗證；真實 LLM 工具呼叫做證留待原卡與 hosted provider run |
+| PR #4072 C04 確認停止點（正向確認、覆誦後拒絕、未到確認失敗）          | [`verification.mjs`](./verification.mjs) `verifyConfirmationStopPoint`、`verifyC04StopPoints`                        | 基準無離線 C04 停止點判定；修正版驗過 B01 正向確認、B01-reject 提案覆誦後拒絕、`VA-C04` 1150 ms 插話；未到提案（`before_proposal`）或未到決定（`proposal_presented_without_decision`）即使零訂單亦獨立標 fail                      | 同上 `verification.test.mjs` 第 5–8 案（exit 0）；依 `git show ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md` 對讀 | 不在本地啟動 `voice-full-booking-sim.yml`、真 PG 或真實 provider        |
+| 回讀後更正與舊 proposal 失效                                           | [`verification.mjs`](./verification.mjs) `verifyProposalLifecycle` 與 `timeline.mjs` `applyEvent`                    | 修正版串接 `executeAndVerifyCase` 跑完 `VA-C03` v1→`correct`→v2 確認與收據，v1 過時確認與收據均被 `STALE_GENERATION`/`RECEIPT_WITHOUT_CONFIRMATION` 攔截；重用 `playbackIdHash` 與恰好到期邊界皆失敗                               | 同上 `verification.test.mjs` 第 9–10 案（exit 0）                                                                                                                          | 語音原檔仍受限於 CORPUS 真人/合成覆蓋缺口；待原卡整合真實 RTP/provider  |
+| 交接等待、隔離 agent UA 接聽、橋接 ACK、租約、無人接聽、撤回與模擬界線 | [`verification.mjs`](./verification.mjs) `verifyHandoffLifecycle`、`verifyScenarioRun`                               | 修正版驗過 `handoff_wait`、`VA-H08` 隔離 UA 接聽+ACK、`no_answer`、`lease_expired`、接聽前後 `withdrawn`、缺 ACK/同通道/錯綁定/重複 ACK/到期 ACK 拒絕，且 `claimHumanService` 於模擬端必定失敗並保持 `countsAsHumanService: false` | 同上 `verification.test.mjs` 第 11–13 案（exit 0）；含既有情境與關聯模組回歸共 `71/71` 及 `369/369` 全過（exit 0）                                                         | 雙向 PSTN/真人工席位語音（D3 `evt_h08_two_way`）保留原卡外部驗收        |
+| 靜態語法、格式、Lint 與同 SHA 獨立審查／CI                             | `tests/e2e/voice-audio/scenario/{verification.mjs,verification.test.mjs,README.md}`                                  | 新增檔案經語法、Prettier、ESLint（`--max-warnings=0`）、trailer 與 scope 分類檢查皆通過                                                                                                                                            | `node --check`、`eslint --max-warnings=0`、`prettier --check`、`git diff --check`、`check_commit_trailers.py`（均 exit 0）                                                 | 同 SHA 獨立審查（`Gemini`）與 hosted CI 待交接後由既有 review/bus 收錄  |
+
+```sh
+timeout 15s node --check tests/e2e/voice-audio/scenario/verification.mjs
+timeout 15s node --check tests/e2e/voice-audio/scenario/verification.test.mjs
+timeout 30s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/verification.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/scenario/*.test.mjs
+timeout 90s node --test tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs
+timeout 60s ./node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0
+timeout 30s ./node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario
+git diff --check origin/dev...HEAD
+```
