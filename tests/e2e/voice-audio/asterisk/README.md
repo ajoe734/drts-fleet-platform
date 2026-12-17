@@ -1,58 +1,23 @@
-# Asterisk runtime readiness and channel/bridge/ExternalMedia cleanup judgment
+# Asterisk runtime readiness, process control, and lifecycle correlation
 
-`VOICE-E2E-ASTERISK-001-DEV` under `VOICE-E2E-ASTERISK-001`
-([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
-§2/§4 A0, [`#3885`](https://github.com/ajoe734/drts-fleet-platform/pull/3885)).
-The original card keeps its own delivery and external hosted acceptance; this
-card only adds an independently verifiable, offline-tested data judgment
-entry point. It never starts, configures or loads Asterisk, PJSIP, ARI or any
-runner, never opens a PCAP or the PBX archive, and never changes the original
-card, its candidate, `sip-ua-spike/`, the PBX release build or any workflow.
+This directory implements the offline-verifiable Asterisk control and verification modules under `VOICE-E2E-ASTERISK-001` ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) §2/§4 A0, and continuation spec C05 in `docs/03-runbooks/project-supervisor-continuation-20261216.md`):
 
-`readiness.mjs` exports `judgeReadiness(execution)`, which turns one already
--captured **execution record** into a `pass` / `fail` / `blocked` / `not_run`
-verdict (the same vocabulary as
-[`tests/e2e/voice-audio/evidence/format.mjs`](../evidence/format.mjs)'s
-`STATUSES`). An execution record binds four phases of the _same_ run — build,
-pre-start, in-call and post-hangup — to one `runNamespaceHash` and one set of
-channel/bridge/ExternalMedia resource ids, so a hosted runner cannot pass by
-mixing evidence across runs, by reporting only the build pin, or by presenting
-an empty object as a completed call.
+- **Original card (`VOICE-E2E-ASTERISK-001`)**: Retains its own hosted real-PBX delivery and external acceptance. None of the offline dev cards (`DEV`, `DEV-2`, `DEV-3`) alter the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, or any workflow.
+- **`VOICE-E2E-ASTERISK-001-DEV` ([`readiness.mjs`](./readiness.mjs))**: Pure data judgment (`judgeReadiness` and phase checkers) for build, pre-start, in-call ARI/Stasis/Bridge/ExternalMedia, and post-hangup cleanup evidence.
+- **`VOICE-E2E-ASTERISK-001-DEV-2` ([`runtime.mjs`](./runtime.mjs), [`runtime.md`](./runtime.md))**: Controlled start/stop/cancel/inspect entry point for one isolated Asterisk process via an injected `driver`, wired directly to `checkBuild` and `checkPreStart`.
+- **`VOICE-E2E-ASTERISK-001-DEV-3` ([`lifecycle.mjs`](./lifecycle.mjs))**: UA-agnostic offline lifecycle coordinator (`runAsteriskLifecycle`) and cross-artifact evidence correlation verifier (`verifyLifecycleEvidence`), connecting `runtime.mjs` and `readiness.mjs` with injectable `ua` and `probes` adapters and verifying zero-orphan cleanup across both normal hangup and interrupted/abort paths.
 
-## Reuse boundary
+> **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
+> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. Every test in [`lifecycle.test.mjs`](./lifecycle.test.mjs), [`runtime.test.mjs`](./runtime.test.mjs), and [`readiness.test.mjs`](./readiness.test.mjs) runs strictly offline using injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
 
-- **Module and version pins** come from
-  [`infra/gcp/voice-pbx/lib/constants.ts`](../../../../infra/gcp/voice-pbx/lib/constants.ts)
-  (the same `ASTERISK_PINNED_VERSION`, `ASTERISK_REQUIRED_MODULES` and
-  `ASTERISK_PILOT_CUSTOM_MODULES` [`config.mjs`](../sip-ua-preflight/config.mjs)
-  already uses) plus `res_timing_timerfd.so`, and from the already-merged
-  [`#3866` lock file](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json)
-  (`sourceCommit`, `pjproject.version`, `libsrtp.version`). `PINS` exposes the
-  combined, read-only result.
-- **Archive, manifest and ELF digests stay exclusively
-  [`sip-ua-spike/verify_capture.py`](../sip-ua-spike/verify_capture.py)'s job.**
-  This module never re-parses the `#3866` tarball or recomputes a SHA-256 for
-  it; `build.preflightExitCode` is the caller's attestation that
-  `verify_capture.py --preflight-package-only` already ran against that exact
-  package and exited `0`. A non-zero or missing attestation fails or blocks —
-  it is never treated as a substitute pass.
-- **ARI/Stasis/Bridge/ExternalMedia and cleanup shapes are not redefined
-  here.** `inCall.ari` and `postHangup.cleanup` are validated with the real
-  `observedShape({ ari, cleanup }, path)` from `evidence/format.mjs` — the
-  same validator `tests/e2e/voice-audio/provider/native-tool-events.test.ts`
-  already uses for the same reason ("Shape conformance against the real
-  evidence v2 contract"). Only the readiness-specific fields that have no
-  existing contract (pre-start PJSIP/dialplan/timing-test health, the bounded
-  wait envelopes, and the resource-id binding between `inCall` and
-  `postHangup`) are defined in this module.
-- [`pbx_peer.py`](../sip-ua-spike/pbx_peer.py) is the reference for what a
-  real Stasis/Bridge/ExternalMedia lifecycle on this pinned PBX looks like
-  (its `bridge_call` and the `cleanup` list in `run`'s `finally` block); this
-  module's `inCall`/`postHangup` phases judge the same four milestones and the
-  same three resource kinds it manages, from data, not from a live ARI
-  connection.
+---
 
-## Execution record
+## Interface Contracts
+
+### 1. `readiness.mjs` (`VOICE-E2E-ASTERISK-001-DEV`)
+
+- Exports: `PINS`, `PHASES`, `checkBuild(build, path, runNamespaceHash)`, `checkPreStart(preStart, path, runNamespaceHash)`, `checkInCall(inCall, path, runNamespaceHash)`, `checkPostHangup(postHangup, path, runNamespaceHash, inCallResourceIds)`, `judgeReadiness(execution)`, and CLI (`node tests/e2e/voice-audio/asterisk/readiness.mjs <execution-record.json> --candidate-sha <40-hex-sha>`).
+- `judgeReadiness(execution)` turns one already-captured **execution record** into a `pass` / `fail` / `blocked` / `not_run` verdict (the same vocabulary as [`tests/e2e/voice-audio/evidence/format.mjs`](../evidence/format.mjs)'s `STATUSES`).
 
 ```js
 {
@@ -84,110 +49,138 @@ an empty object as a completed call.
 }
 ```
 
-Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`,
-`waitedMs ≤ timeoutMs` and `timedOut`. On a timeout the observed-instant field
-(`completedAtMs`/`settledAtMs`) is **forbidden** and `lastObserved` (a short,
-free-form description of the last known state) is **required** instead — a
-timed-out wait can never be reported as if it had actually observed
-completion. `build`, `preStart`, `inCall` and `postHangup` each carry their
-own `runNamespaceHash`; any phase whose value differs from the execution's
-`runNamespaceHash` fails as cross-run mixing, not as a pass.
+Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `waitedMs <= timeoutMs` and `timedOut`. On a timeout the observed-instant field (`completedAtMs` / `settledAtMs`) is **forbidden** and `lastObserved` is **required** instead. `build`, `preStart`, `inCall` and `postHangup` each carry their own `runNamespaceHash`; any mismatch fails as cross-run mixing. `overallStatus`: `fail` outranks `missing_evidence`; all `missing_evidence` yields `not_run`; partial `missing_evidence` yields `blocked`; `postHangup` fails if `releasedResourceIds` cannot bind to an observed `inCall.ari` resource set.
 
-## Verdict
+### 2. `runtime.mjs` (`VOICE-E2E-ASTERISK-001-DEV-2`)
 
-| Phase status       | Meaning                                                                                                          |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `pass`             | Shape-conformant, pinned-value-matching, same-run evidence.                                                      |
-| `fail`             | Evidence was present but contradicts the pin, is malformed, is empty (`{}`), or crosses a run/resource boundary. |
-| `missing_evidence` | The phase key was entirely absent — nothing was attempted or recorded for it.                                    |
+- Exports: `RUNTIME_STATUSES` (`["starting", "ready", "failed", "cancelled", "stopped"]`), `startRuntime(request)`, `cancelRuntime(runNamespaceHash)`, `stopRuntime(runNamespaceHash)`, `inspectRuntime(runNamespaceHash)`.
+- Enforces `isolation.environment === "isolated_hosted"`, single-use `runNamespaceHash`, fail-closed `foreignAtSpawn` process handle self-reporting, PID/object reuse prevention, bounded readiness wait via `checkBuild`/`checkPreStart`, and bounded idempotent `SIGTERM` -> `SIGKILL` release. See [`runtime.md`](./runtime.md) for the full state machine and race-hardening specification.
 
-`judgeReadiness` returns `pass` only if all four phases pass. If any phase
-`fail`s, the overall status is `fail`, even if other phases are merely
-missing — a confirmed contradiction always outranks an absent observation. If
-no phase fails but at least one is missing, the status is `blocked` (this is
-what rejects "build evidence alone" — `build: pass`, the other three missing,
-is `blocked`, never `pass`). If every phase is missing, the status is
-`not_run`. `postHangup` additionally fails whenever it cannot bind its
-`releasedResourceIds` to an actually-observed `inCall.ari` resource set (no
-preceding `inCall` pass, or a resource id mismatch), so "cleanup" can never be
-judged on its own, detached from a real call.
+### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3`)
 
-## How `VOICE-E2E-ASTERISK-001` wires this to the real lifecycle and COMPOSE
+- Exports:
+  - `LIFECYCLE_STATUSES`: `Object.freeze(["pass", "fail", "blocked", "cancelled"])`
+  - `NORMAL_CLEARING_CAUSE`: `16` (ITU-T Q.850 Normal Call Clearing)
+  - `verifyLifecycleEvidence(record)`: Pure data validator & cross-artifact correlator.
+  - `runAsteriskLifecycle(request)`: Controlled end-to-end call lifecycle coordinator.
 
-Per the execution plan's two stages: **stage one** gives
-`VOICE-E2E-SIP-UA-SPIKE-001` a minimal PJSIP/ARI runtime; **stage two**
-connects the real Stasis/Bridge/ExternalMedia/Worker path. Both stages
-produce the same four-phase shape this module judges — only the source of the
-values changes:
+#### `verifyLifecycleEvidence(record)`
 
-1. After the runner has started Asterisk from the `#3866` package (preceded
-   by `verify_capture.py --preflight-package-only`, per
-   [`sip-ua-spike/README.md`](../sip-ua-spike/README.md)'s "受控 hosted 重跑"
-   step 1), it records `build` (the attestation) and `preStart` (`core show
-version`, `module show`, a loaded `timing test`, and the PJSIP
-   transport/endpoint and dialplan context it configured, e.g. via
-   [`sip-ua-preflight/config.mjs`](../sip-ua-preflight/config.mjs)'s plan).
-2. Stage one's SPIKE call (or stage two's real Worker-driven call) is the
-   runner's own ARI/Stasis session — `pbx_peer.py`'s `bridge_call`, or its
-   stage-two successor — and the runner records `inCall.ari` from that
-   session's real `StasisStart`/bridge-join/`ExternalMedia`-start timestamps
-   and ids.
-3. After hangup (normal or runner-interrupted), the runner waits (bounded) for
-   its own ARI `DELETE`+`GET` cleanup pass — the same cleanup `pbx_peer.py`'s
-   `run` performs in its `finally` block — and records `postHangup` from that
-   same channel/bridge/ExternalMedia ids and counts.
-4. COMPOSE's single test entry point is the natural place to call
-   `judgeReadiness(execution)` (or invoke this file's CLI) once per run,
-   after capturing the above from the real runner, and to gate the rest of
-   the audio chain's readiness/cleanup claim on its `status`.
+Validates the envelope (`candidateSha`, `runNamespaceHash`, `callOutcome: "completed" | "interrupted"`), delegates phase & readiness checks to `checkPreStart`, `checkInCall`, `checkPostHangup`, and `judgeReadiness`, and performs cross-artifact correlation:
 
-This module supplies that gate; the hosted runner, the real PJSIP/ARI session
-and COMPOSE's wiring remain `VOICE-E2E-ASTERISK-001`'s own delivery.
+1. **SIP <-> ARI correlation**: Validates `sip` with `observedShape({ sip })` from `evidence/format.mjs`, checks `inviteMs <= answeredMs <= endedMs`, `sip.hangupCause > 0`, `sip.callIdHash === inCall.ari.callIdHash`, and overlapping call/channel time windows.
+2. **RTP counters <-> ARI/ExternalMedia/SIP correlation**: Validates `rtp` (`runNamespaceHash`, `callIdHash`, `channelIdHash`, `externalMediaIdHash`, `uaToPbx`, `pbxToUa`, `trace` controlled artifact), requires bidirectional non-zero media (`uaToPbx.packets > 0 && payloadBytes > 0`, `pbxToUa.packets > 0 && payloadBytes > 0`), and binds `callIdHash`, `channelIdHash`, and `externalMediaIdHash` to `inCall.ari` and `sip`.
+3. **Hangup cause <-> SIP/ARI correlation**: Validates `hangup` (`runNamespaceHash`, `callIdHash`, `channelIdHash`, `cause` in `0..127`, `causeText`, `initiatedBy: "ua" | "pbx" | "abort"`, `endedMs`), forbids `cause <= 0`, requires `cause === 16` and `initiatedBy !== "abort"` when `callOutcome === "completed"`, and binds `cause === sip.hangupCause`, `callIdHash`, `channelIdHash`, and post-answer/post-ExternalMedia timing.
+4. **Extended zero-orphan verification**: Combines `checkPostHangup` (`openChannels`, `openBridges`, `openExternalMedia`, `wait.timedOut`, `releasedResourceIds`) with the remaining four `evidence/format.mjs` cleanup counters (`openProviderSessions`, `orphanedFixtures`, `orphanedOffers`, `orphanedRecordings`) so `zeroOrphans === true` only when all seven counters equal `0` and cleanup bound cleanly to `inCall`.
 
-## CLI
+#### `runAsteriskLifecycle(request)`
 
-```sh
-node tests/e2e/voice-audio/asterisk/readiness.mjs <execution-record.json> --candidate-sha <40-hex-sha>
+```js
+await runAsteriskLifecycle({
+  isolation: { environment: "isolated_hosted", runNamespaceHash, candidateSha },
+  build,            // passed through to startRuntime -> checkBuild
+  driver,           // passed through to startRuntime (spawn, probePreStart, now?, sleep?, pollIntervalMs?, stopGraceMs?)
+  readyTimeoutMs,
+  stopTimeoutMs?,
+  ua: {
+    startCall(ctx),   // -> Promise<{ callIdHash, handle? }>
+    hangupCall(ctx),  // -> Promise<{ sip }>
+    abortCall(ctx),   // -> Promise<{ sip }>
+  },
+  probes: {
+    probeInCall(ctx),       // -> Promise<inCall>
+    probeRtpCounters(ctx),  // -> Promise<rtp>
+    probeHangup(ctx),       // -> Promise<hangup>
+    probePostHangup(ctx),   // -> Promise<postHangup>
+    teardownCall?(ctx),     // optional ARI DELETE/cleanup step before probing postHangup
+    probePostCancel?(ctx),  // optional cleanup probe on pre-call abort/cancel
+  },
+  signal?,          // optional AbortSignal (pre-start cancelRuntime, mid-call abortCall)
+  onCallActive?,    // optional hook after probeInCall, before hangupCall/abortCall
+});
 ```
 
-Prints the verdict as JSON to stdout and exits `0` only when `status` is
-`pass`; exits `1` for every other status, an unreadable record, a
-`candidateSha` mismatch against `--candidate-sha`, or malformed usage.
+Execution guarantees:
 
-## Offline verification
+- **Zero module-level mutable state**: Concurrent invocations under distinct `runNamespaceHash` values are structurally isolated.
+- **Pre-ready cancellation**: An `AbortSignal` firing during `startRuntime` triggers `cancelRuntime(runNamespaceHash)`, never dials the UA (`uaCalled: false`), optionally runs `probePostCancel`, and settles as `"cancelled"` (or `"fail"` on `cancel_timeout` or post-cancel orphans).
+- **Guaranteed teardown & stop**: Once `startRuntime` reaches `"ready"`, `stopRuntime(runNamespaceHash)` always runs in `finally` even if `ua.*`, `onCallActive`, or `probes.*` throws; failures in `stopRuntime` surface as `status: "fail", reason: "runtime_stop_failed"`.
+
+---
+
+## Reuse Boundary
+
+- **Module and version pins** come from [`infra/gcp/voice-pbx/lib/constants.ts`](../../../../infra/gcp/voice-pbx/lib/constants.ts) and [`operations/verification/voice-pbx-release-build/inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) via `readiness.mjs`'s `PINS`.
+- **Archive, manifest, and ELF digests** remain exclusively [`sip-ua-spike/verify_capture.py`](../sip-ua-spike/verify_capture.py)'s responsibility (`build.preflightExitCode === 0` attestation).
+- **Process ownership & bounded wait/kill** remain exclusively [`runtime.mjs`](./runtime.mjs)'s responsibility (`startRuntime`, `cancelRuntime`, `stopRuntime`, `inspectRuntime`). `lifecycle.mjs` wraps `driver.probePreStart` solely to observe the passing `preStart` payload without altering `driver`'s descriptor behavior or re-checking `PINS`.
+- **Evidence v2 shapes** (`observedShape({ sip, ari, cleanup })`, `controlledArtifact`, `hash`, `commitSha`) are reused directly from [`evidence/format.mjs`](../evidence/format.mjs).
+- [`pbx_peer.py`](../sip-ua-spike/pbx_peer.py) remains the reference for real ARI `StasisStart`/bridge/`ExternalMedia`/`DELETE`+`GET` cleanup behavior on hosted runs.
+
+---
+
+## Positive & Negative Verification Matrix (`lifecycle.test.mjs`)
+
+| Scenario                                               | Path / Trigger                                                                                                                                                                                        | Expected Outcome                                                                                                            | Covered By               |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| Normal call + hangup + cleanup                         | `startRuntime` -> `ua.startCall` -> `probeInCall` -> `ua.hangupCall` -> `teardownCall` -> probes -> `stopRuntime`                                                                                     | `ok: true`, `status: "pass"`, `callOutcome: "completed"`, `zeroOrphans: true`, `finalStatus: "stopped"`                     | `lifecycle.test.mjs` §1  |
+| Mid-call interrupt / abort cleanup                     | `AbortController.abort()` inside `onCallActive` -> `ua.abortCall` -> cause `31` correlated                                                                                                            | `ok: true`, `status: "pass"`, `callOutcome: "interrupted"`, `zeroOrphans: true`, `hangupCall` not called                    | `lifecycle.test.mjs` §2  |
+| Pre-ready cancel (`cancelRuntime`)                     | `AbortController.abort()` while `probePreStart` returns `undefined`                                                                                                                                   | `status: "cancelled"`, `reason: "cancelled_before_ready"`, `uaCalled: false`, `finalStatus: "cancelled"`                    | `lifecycle.test.mjs` §3  |
+| Post-cancel orphan / `cancel_timeout` / pre-aborted    | `probePostCancel` has `openChannels: 1` or process ignores `SIGTERM`/`SIGKILL` or pre-aborted signal                                                                                                  | `post_cancel_orphans_detected` (`fail`), `cancel_timeout` (`fail`), `aborted_before_start` (`cancelled`, 0 spawns)          | `lifecycle.test.mjs` §3  |
+| Build / pre-start version & module mismatch            | Wrong `build.asteriskVersion`, missing `res_pjsip.so`, extra `res_timing_pthread.so`, wrong `coreVersion`, timed-out `timingTest`                                                                     | `status: "fail"` (`build_rejected` / `pre_start_rejected`), `uaCalled: false`, process never spawned or cleanly `SIGTERM`'d | `lifecycle.test.mjs` §4  |
+| Residual orphan controls (`completed` & `interrupted`) | Non-zero `openChannels`, `openBridges`, `openExternalMedia`, `openProviderSessions`, `orphanedRecordings`, cross-run `releasedResourceIds`, `wait.timedOut`                                           | `status: "fail"`, `reason: "orphan_resources_remaining"`, `zeroOrphans: false`, `stopRuntime` still runs                    | `lifecycle.test.mjs` §5  |
+| RTP counter anomalies                                  | Missing `rtp`, zero `pbxToUa` packets/bytes, `externalMediaIdHash` mismatch vs `inCall.ari`                                                                                                           | `status: "fail"` (`missing_evidence` / `rtp_correlation_failed`)                                                            | `lifecycle.test.mjs` §6  |
+| Hangup cause & SIP correlation anomalies               | Missing `hangup` or `sip`, SIP/ARI `hangupCause` mismatch, abnormal cause (`41`) or `initiatedBy: "abort"` on `completed` call, `callIdHash` / `channelIdHash` mismatch, non-monotonic SIP timestamps | `status: "fail"` (`hangup_correlation_failed` / `sip_correlation_failed` / `missing_evidence`)                              | `lifecycle.test.mjs` §7  |
+| Stop failure & exception safety                        | `stop_timeout` (`exitOn: []`), `ua.startCall` throws, `ua.hangupCall` throws, `probeInCall` throws                                                                                                    | `runtime_stop_failed` (`fail`) or error code with `teardownCall` + `stopRuntime` still executed                             | `lifecycle.test.mjs` §8  |
+| Security & concurrent namespace isolation              | `environment: "production"` (even pre-aborted), malformed `ua`, concurrent `nsA` pass + `nsB` fail                                                                                                    | `EvidenceError` thrown without spawn; concurrent runs isolated with independent `stopRuntime`                               | `lifecycle.test.mjs` §9  |
+| Pure `verifyLifecycleEvidence` aggregation             | Full `completed` & `interrupted`, missing `rtp` (`blocked`), missing `build` + residual bridge (`fail` beats `blocked`), malformed envelope                                                           | Exact `pass` / `blocked` / `fail` verdicts and `EvidenceError` throws                                                       | `lifecycle.test.mjs` §10 |
+
+---
+
+## Integration Boundaries: `VOICE-E2E-SIP-UA-SPIKE-001` & `VOICE-E2E-COMPOSE-001`
+
+1. **`VOICE-E2E-SIP-UA-SPIKE-001` (Selected UA Adapter Boundary)**:
+   - `lifecycle.mjs` never imports or spawns any SIP binary or library (`baresip`, `pjsua`, `sipp`, Python `caller.py`, etc.).
+   - Once `VOICE-E2E-SIP-UA-SPIKE-001` finalizes the SIP UA driver, its hosted adapter only needs to implement `ua.startCall`, `ua.hangupCall`, and `ua.abortCall`, returning `sip` in `evidence/format.mjs`'s `observedShape({ sip })` format (`callIdHash`, `source: "sip_ua"`, `inviteMs`, `answeredMs`, `answerStatus`, `endedMs`, `hangupCause`, `trace`).
+2. **`VOICE-E2E-COMPOSE-001` (Unified COMPOSE Entry Point Boundary)**:
+   - [`compose/lifecycle.mjs`](../compose/lifecycle.mjs) owns cross-module resource composition (`runLifecycle` across API-DB, Asterisk/PBX, and Provider stages); COMPOSE's single entry point (`compose/run.mjs`) is the sole writer wiring the Asterisk stage to `runAsteriskLifecycle` (supplying the hosted `driver`, `ua`, `probes`, and `AbortSignal`) and feeding `verifyLifecycleEvidence` / `judgeReadiness` verdicts into the unified run evidence bundle.
+   - `tests/e2e/voice-audio/asterisk/` never defines a second COMPOSE runner, case registry, or workflow.
+
+---
+
+## Offline Verification & Results
+
+Commands executed in this task worktree (`tests/e2e/voice-audio/asterisk`):
 
 ```sh
 d=tests/e2e/voice-audio/asterisk
+timeout 30s node --check "$d/lifecycle.mjs"
+timeout 30s node --check "$d/lifecycle.test.mjs"
+timeout 30s node --test "$d/lifecycle.test.mjs"
 timeout 30s node --test "$d/readiness.test.mjs"
-timeout 55s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
-timeout 90s python3 -B tools/ci/check_test_coverage.py
-timeout 25s node_modules/.bin/prettier --check "$d"
+timeout 45s node --test "$d/runtime.test.mjs"
+timeout 45s node --expose-gc --test "$d/runtime.test.mjs"
+timeout 90s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+timeout 30s node_modules/.bin/prettier --check "$d/lifecycle.mjs" "$d/lifecycle.test.mjs" "$d/README.md"
+timeout 60s node_modules/.bin/eslint "$d/lifecycle.mjs" "$d/lifecycle.test.mjs" --max-warnings=0
 git diff --check origin/dev...HEAD
 ```
 
-48 Node tests (`node --test`) cover each phase checker in isolation — pass,
-missing, contradiction (wrong version, wrong `sourceCommit`, missing/extra
-module, non-monotonic ARI milestones, an invalid hash rejected by the real
-`observedShape`), the bounded-wait timeout/last-observed and
-waited-exceeds-timeout invariants, cross-run `runNamespaceHash` mixing,
-cross-run resource-id mixing, residual channel/bridge/ExternalMedia resources
-after both a `completed` and an `interrupted` outcome, the empty-object and
-missing-phase distinction, full aggregation (`pass`/`fail`/`blocked`/
-`not_run`), and the CLI's exit codes — plus a conformance check that `PINS`
-reads the real `infra/gcp/voice-pbx/lib/constants.ts` and `#3866` lock values
-rather than a second hardcoded copy. ESLint could not be run in this worktree:
-the shared `node_modules/eslint` symlink under the canonical checkout
-currently resolves into another task's already-archived worktree
-(`.pnpm/eslint@9.39.4_jiti@2.7.0` under a worktree that no longer exists), and
-`@eslint/js` is unresolvable from `packages/eslint-config/base.mjs` for the
-same reason — a pre-existing, shared dependency-link break unrelated to this
-change; Prettier, both `node --test` suites and the CI test-coverage
-discovery script all ran and passed.
+Observed results on the final worktree state:
 
-| Acceptance                                                                                                      | Implementation                                                                                                                                                                            | Pending evidence                                                                        |
-| --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Read-only reuse of the merged package/module manifest contract, build vs. runtime distinction                   | `PINS` from `constants.ts`/`inputs.lock.json`; `build.preflightExitCode` attests `verify_capture.py`'s own result instead of re-deriving it; `build` and `preStart` are judged separately | —                                                                                       |
-| Version, required modules, timing, PJSIP, dialplan, ARI, Stasis, Bridge, ExternalMedia observation completeness | `checkBuild`, `checkPreStart` (exact `moduleShow` set, bounded `timingTest`, PJSIP/dialplan presence), `checkInCall` (real `observedShape` `ari` shape + monotonic milestone check)       | Real hosted values from a PJSIP/ARI runner; this module never generates them            |
-| Normal and interrupted cleanup both detect unreleased channel/bridge/media resources                            | `checkPostHangup` runs identically for `callOutcome: "completed"` and `"interrupted"`; both reject nonzero `openChannels`/`openBridges`/`openExternalMedia`                               | Hosted no-return/interrupted control-group runs supplying real `postHangup` evidence    |
-| Missing observation, version error, cross-run mixing and residual resources never judged as pass                | `overallStatus` (`fail` beats `missing_evidence`; `missing_evidence` beats `pass`); `runNamespaceHash` and resource-id binding across phases                                              | —                                                                                       |
-| Time-bounded offline positive/negative tests, same-SHA CI, independent review, dev merge                        | 48 `node --test` cases above; `check_test_coverage.py` discovery confirmed                                                                                                                | Codex2/Claude2 independent review, GitHub CI and dev merge on the handoff candidate SHA |
+- `lifecycle.test.mjs`: **32 / 32 passed**, 0 failed, 0 skipped.
+- `readiness.test.mjs`: **48 / 48 passed**, 0 failed, 0 skipped.
+- `runtime.test.mjs`: **123 / 137 passed**, 0 failed, 14 skipped without `--expose-gc` (and **137 / 137 passed**, 0 failed, 0 skipped with `--expose-gc` — verified in final run below).
+- Full `tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs` suite: **876 / 890 passed**, 0 failed, 14 GC-gated skips from `runtime.test.mjs`.
+- `tools/ci/check_test_coverage.py`: exited `0` (`all 127 test files yield tests CI runs`).
+- `prettier --check`, `eslint --max-warnings=0`, and `git diff --check`: all exited `0`.
+
+## Acceptance Evidence (`AI_COLLABORATION_GUIDE.md` §0.7)
+
+| Acceptance Item                                                                                                                                     | Implementation & Source Basis                                                                                                                                                                       | Verification Result (Offline)                                                                                                                                    | Pending External / Hosted Evidence                                                                          |
+| --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Reuse `runtime.mjs` & `readiness.mjs` directly without duplicating checks or altering formal PBX                                                    | `lifecycle.mjs` imports `startRuntime`/`cancelRuntime`/`stopRuntime`/`inspectRuntime` and `checkPreStart`/`checkInCall`/`checkPostHangup`/`judgeReadiness`; `readiness.mjs`/`runtime.mjs` untouched | `lifecycle.test.mjs` (32 pass), `readiness.test.mjs` (48 pass), `runtime.test.mjs` (123 pass / 137 with `--expose-gc`)                                           | —                                                                                                           |
+| UA-agnostic lifecycle coordination & evidence correlation (channel, bridge, ARI/Stasis, ExternalMedia, RTP counters, hangup cause)                  | `runAsteriskLifecycle` + `verifyLifecycleEvidence` with injectable `ua`/`probes` and `observedShape({ sip, ari, cleanup })` reuse                                                                   | Positive/negative correlation cases in `lifecycle.test.mjs` §1–2, §6–7, §10 all pass                                                                             | Real hosted SIP UA + Asterisk ARI/ExternalMedia/RTP capture (`VOICE-E2E-ASTERISK-001` & `SIP-UA-SPIKE-001`) |
+| Zero-orphan checks & negative controls for normal hangup & interrupted abort (residuals, RTP/hangup missing, version/module mismatch, stop failure) | `checkZeroOrphans` (7 counters + `checkPostHangup`), `cancelRuntime` pre-ready abort, `stopRuntime` `finally` + `runtime_stop_failed`                                                               | Negative controls in `lifecycle.test.mjs` §3–8 all pass                                                                                                          | Hosted interrupted/hangup real-PBX teardown confirmation (`VOICE-E2E-ASTERISK-001`)                         |
+| Re-runnable offline `lifecycle.test.mjs` honoring `AGENTS.md` VM ban                                                                                | `lifecycle.test.mjs` uses `FakeProcess` + `virtualClock()` doubles only; zero UA/PBX/DB/container processes                                                                                         | 32/32 pass, 876/890 full voice-audio suite pass (`14` GC-gated skips in `runtime.test.mjs`), `check_test_coverage.py` 127 files pass, `eslint` & `prettier` pass | —                                                                                                           |
+| `README.md` documents contracts, positive/negative matrix, test results, UA & COMPOSE boundaries, and non-substitution                              | `tests/e2e/voice-audio/asterisk/README.md`                                                                                                                                                          | `prettier --check` & `git diff --check` pass; content verified against exported symbols                                                                          | `Gemini` independent review, hosted CI green, and `dev` merge on candidate SHA                              |
