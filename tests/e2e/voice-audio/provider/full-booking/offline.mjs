@@ -26,6 +26,11 @@ import {
   pardonLimit,
 } from "./policy.mjs";
 import { priorSpend } from "./prior-spend.mjs";
+import {
+  README_PATH,
+  needsIsolatedCall,
+  checkChangeScope,
+} from "./change-scope.mjs";
 import { geocode } from "./maps.mjs";
 import { capture, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
 import { checkClips, intelligible } from "./caller.mjs";
@@ -1939,4 +1944,82 @@ test("the synthetic SIP From is a dialable, obviously-fake caller, never written
     const source = readFileSync(new URL(path, import.meta.url), "utf8");
     assert.ok(!source.includes(SYNTHETIC_CALLER_NUMBER), path);
   }
+});
+
+test("a synchronize push that only touches the README skips the isolated call, anything else still runs it", () => {
+  const before = "a".repeat(40);
+  const synchronize = { action: "synchronize", before };
+  assert.equal(
+    needsIsolatedCall(synchronize, {
+      status: "ahead",
+      files: [README_PATH],
+    }),
+    false,
+  );
+  for (const compare of [
+    { status: "ahead", files: [README_PATH, "other.mjs"] },
+    { status: "ahead", files: ["other.mjs"] },
+    { status: "ahead", files: [] },
+    { status: "ahead", files: null },
+    { status: "behind", files: [README_PATH] },
+    { status: "diverging", files: [README_PATH] },
+    { status: "identical", files: [README_PATH] },
+    null,
+  ])
+    assert.equal(needsIsolatedCall(synchronize, compare), true);
+});
+
+test("the before/after diff only governs a synchronize push; opened, reopened and an unusable before all fail open", () => {
+  const compare = { status: "ahead", files: [README_PATH] };
+  for (const action of ["opened", "reopened", undefined, ""])
+    assert.equal(
+      needsIsolatedCall({ action, before: "a".repeat(40) }, compare),
+      true,
+    );
+  for (const before of [
+    "0".repeat(40),
+    "",
+    undefined,
+    "not-a-sha",
+    "a".repeat(39),
+    "A".repeat(40),
+  ])
+    assert.equal(
+      needsIsolatedCall({ action: "synchronize", before }, compare),
+      true,
+    );
+});
+
+test("checkChangeScope only calls the GitHub comparison for a synchronize push with a usable before, and fails open otherwise", () => {
+  let calls = 0;
+  const compareFn = (repository, before, head) => {
+    calls += 1;
+    assert.equal(repository, "ajoe734/drts-fleet-platform");
+    assert.equal(before, "a".repeat(40));
+    assert.equal(head, "b".repeat(40));
+    return { status: "ahead", files: [README_PATH] };
+  };
+  const env = {
+    GITHUB_REPOSITORY: "ajoe734/drts-fleet-platform",
+    GITHUB_EVENT_ACTION: "synchronize",
+    GITHUB_EVENT_BEFORE: "a".repeat(40),
+    CANDIDATE_SHA: "b".repeat(40),
+  };
+  assert.equal(checkChangeScope(env, compareFn), false);
+  assert.equal(calls, 1);
+  for (const bad of [
+    { ...env, GITHUB_EVENT_ACTION: "opened" },
+    { ...env, GITHUB_EVENT_BEFORE: "0".repeat(40) },
+    { ...env, GITHUB_EVENT_BEFORE: "not-a-sha" },
+  ])
+    assert.equal(
+      checkChangeScope(bad, () => {
+        throw Error("must not compare");
+      }),
+      true,
+    );
+  assert.equal(
+    checkChangeScope({ ...env }, () => null),
+    true,
+  );
 });
