@@ -64,7 +64,7 @@ const PROPOSAL_REF = "prop_gemini_preempt_1";
 
 interface ConfirmCallRecord {
   callId: string;
-  meta?: NativeVoiceToolCallMeta;
+  meta?: NativeVoiceToolCallMeta | undefined;
   decision: string;
   proposalRef: string;
 }
