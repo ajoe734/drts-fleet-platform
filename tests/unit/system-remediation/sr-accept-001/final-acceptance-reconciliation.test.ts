@@ -119,7 +119,7 @@ function extractSection(markdown: string, headingPrefix: string): string {
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i += 1) {
     const m = lines[i]?.match(/^(#+)\s/);
-    if (m && m[1].length <= headingLevel) {
+    if (m?.[1] && m[1].length <= headingLevel) {
       end = i;
       break;
     }
