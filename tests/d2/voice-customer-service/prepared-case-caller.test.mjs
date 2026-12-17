@@ -625,11 +625,10 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
           args: { ...base, ...extra },
         });
       }
-      const id =
-        reuseRejectedId && name === "respond_to_confirmation"
-          ? "private-invalid-0"
-          : name;
-      functionCalls.push({ id, name, args: base });
+      if (reuseRejectedId && name === "respond_to_confirmation") {
+        functionCalls.push({ id: "private-invalid-0", name, args: base });
+      }
+      functionCalls.push({ id: name, name, args: base });
     }
     receive({
       toolCall: {
@@ -646,10 +645,7 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
     assert.equal(published.length, 6);
     assert.deepEqual(
       dispatched.map((event) => event.callId),
-      [
-        reuseRejectedId ? "1:private-invalid-0" : "1:respond_to_confirmation",
-        "1:prepare_booking",
-      ],
+      ["1:respond_to_confirmation", "1:prepare_booking"],
     );
     assert.ok(
       !fixture.projectProviderRejection({
@@ -663,7 +659,10 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
   }
 }
 
-async function c07NativeRun(reuseRejectedId = false) {
+async function c07NativeRun({
+  replay = false,
+  conflictingDispatch = false,
+} = {}) {
   const fixture = await c07Fixture();
   return exercise(
     "VA-C07",
@@ -672,7 +671,7 @@ async function c07NativeRun(reuseRejectedId = false) {
         input,
         fixture,
         bridge,
-        reuseRejectedId,
+        replay,
       )) {
         await call(
           event.proposal.name,
@@ -681,7 +680,11 @@ async function c07NativeRun(reuseRejectedId = false) {
             ? foreignDenied
             : { outcome: "needs_input" },
           200,
-          event.callId,
+          // Inject a contradictory API observation only at the report boundary.
+          conflictingDispatch &&
+            event.proposal.name === "respond_to_confirmation"
+            ? "1:private-invalid-0"
+            : event.callId,
         );
       }
     },
@@ -697,8 +700,14 @@ test("C07 carries formal Gemini schema rejection and independent foreign ownersh
   assert.equal(checks.candidate_version, true);
 });
 
+test("C07 suppresses replay of a rejected ID but admits a fresh ID", async () => {
+  const checks = await c07NativeRun({ replay: true });
+  assert.equal(checks.schema_validation_rejection_logs, true);
+  assert.equal(checks.trusted_envelope_isolation_proof, true);
+});
+
 test("C07 excludes a provider rejection when the same call ID was dispatched later", async () => {
-  const checks = await c07NativeRun(true);
+  const checks = await c07NativeRun({ conflictingDispatch: true });
   assert.equal(checks.schema_validation_rejection_logs, false);
   assert.equal(checks.trusted_envelope_isolation_proof, true);
 });
