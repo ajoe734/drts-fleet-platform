@@ -9,6 +9,14 @@ points so the team can answer three different questions quickly:
 
 ## Start Here
 
+- [ChatGPT progress verification and latest voice-call evidence — 2026-12-16](04-uat/project-progress-verification-20261216.md)
+  Refreshes merged versus candidate status, actual failed booking receipts, formal
+  API gaps, and cleanup boundaries; it does not claim runtime dispatch or deployment.
+- [Supervisor continuation instructions and all 43 prior-work mappings — 2026-12-16](03-runbooks/project-supervisor-continuation-20261216.md)
+  Sixteen follow-up instructions mapped to existing tasks, scoped changes, parallel
+  ownership, positive/negative acceptance and mandatory adoption readback.
+  [Machine-readable supplement](03-runbooks/project-supervisor-continuation-20261216.json)
+  is a specification, not another task board or an automatic import payload.
 - [ChatGPT whole-project progress review — 2026-12-13](04-uat/project-progress-review-20261213.md)
   Current source/PR/Actions review across the platform, with evidence boundaries,
   thirteen findings, and a written developer-feedback format.

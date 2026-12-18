@@ -1,5 +1,7 @@
 # Voice E2E Audio Simulation：實作任務拆解與平行執行計畫
 
+> **2026-12-16 接續更新：** 本文件保留原基線與歷史證據；目前進度及已合併替代關係以[最新複核](../04-uat/project-progress-verification-20261216.md)為準。Supervisor沿原任務採納[接續指令與讀回要求](project-supervisor-continuation-20261216.md)，不要將以下歷史open/缺件重報為現況，也不要重建原任務。
+
 - 初稿：2026-12-12；**2026-12-13（Asia/Taipei）校正**，保留原 15 個任務 ID。
 - 校正者：ChatGPT；以 dev **`a9fe501a14bc84e17fd06f0c7728892095e9c16d`**、canonical manifest、程式與 PR 讀回，區分「已見交付」與「剩餘驗收」。本次沒有執行 runtime。
 - 狀態：**部分 leaf 已合併，SIP spike 尚 open，CI 部分交付；下一個里程碑是一條正式語音叫車閉環**。
