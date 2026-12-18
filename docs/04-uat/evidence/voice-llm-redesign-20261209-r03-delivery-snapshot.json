@@ -1,0 +1,134 @@
+{
+  "verification_id": "VOICE-LLM-VERIFY-20261209-R03",
+  "verifier": "ChatGPT (OpenAI, primary reviewer)",
+  "cutoff_taipei": "2026-12-09T21:10:58+08:00",
+  "evidence_class": "read_only_source_and_hosted_logs_plus_bounded_production_helpers_probe",
+  "product": {
+    "deep_review_sha": "f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5",
+    "latest_dev_sha": "4f2bae1be87d5a7aac64e8a7a7e8983dfe5b22a5",
+    "latest_dev_increment_pr": 3692,
+    "increment_candidate_sha": "73a34adee9bab087fc5d2dcb931a6ddf21ab7aa8",
+    "changed_file_blob_matches": [
+      {
+        "path": ".github/workflows/deploy-dev.yml",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "apps/voice-media-worker/src/server.ts",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "apps/voice-media-worker/src/server/native-voice-route.ts",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "apps/voice-media-worker/src/server/workload-identity-token-source.ts",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "tests/unit/voice-llm-redesign-20261207/dual-native-provider-wiring.test.ts",
+        "blobMatchesMerge": true
+      },
+      {
+        "path": "tests/unit/voice-media-worker-dev-deploy-20261208/deploy-dev-voice-media-worker.test.ts",
+        "blobMatchesMerge": true
+      }
+    ],
+    "frozen_document_baseline_f2": "7d9ce081a90d29c5b3683b668270a64cee49ed98"
+  },
+  "ci": {
+    "review_base_run": 48294017370,
+    "status": "completed",
+    "conclusion": "success",
+    "jobs": {
+      "success": 24,
+      "skipped": 10
+    },
+    "pg_job": 148271484274,
+    "dbqa": {
+      "passed": 5,
+      "skipped": 0,
+      "artifact": 16280795849
+    },
+    "candidate_pr3692_ci": 48300574689,
+    "candidate_pr3692_integration": 48300574931,
+    "candidate_conclusion": "success"
+  },
+  "f2_product_equivalent_dbqa": {
+    "pr": 3688,
+    "head": "0831d52db54b3509f71f9bd084944bf42933e2d2",
+    "ci_checkout": "b7c4698fa877facc6e85df415d5e8ed342e71a72",
+    "merge": "5056634db60ea6c0bb3e7d5a14dcf9ad19aac359",
+    "product_path_delta_from_f2": [],
+    "run": 48230547413,
+    "job": 148053860424,
+    "passed": 5,
+    "skipped": 0,
+    "artifact": 16248673968,
+    "independent_reviewer_signoff": "not_obtained_in_read_GitHub_evidence"
+  },
+  "completed_deployment": {
+    "source": "1d5d388ed7948cd9e50d0e9e3d63af2310b9d160",
+    "run": 48286809903,
+    "overall_conclusion": "failure",
+    "deploy_services_job": 148246476836,
+    "deploy_services_conclusion": "success",
+    "api_revision": "drts-dev-api-00354-6rs",
+    "worker_revision": "drts-dev-voice-media-worker-00008-dfq",
+    "native_route_enabled": false,
+    "native_hosted_transport_enabled": false,
+    "internal_key_secret_mount_observed": true,
+    "sms_verification_enabled": true,
+    "passenger_otp_steps_passed": true,
+    "voice_otp_journey_verified": false,
+    "psp_provider": "fake",
+    "booking_result_delivery": "simulation",
+    "operational_acceptance_job": 148251475780,
+    "observed_failure": "audit table export_complaint_case_view locator not visible"
+  },
+  "latest_deployment": {
+    "source": "4f2bae1be87d5a7aac64e8a7a7e8983dfe5b22a5",
+    "run": 48308100487,
+    "status": "queued",
+    "conclusion": null,
+    "native_enablement_result": "not_yet_observed"
+  },
+  "formal_acceptance": {
+    "task_ids": 33,
+    "finding_ids": 14,
+    "allocated_cases": 86,
+    "real_human_audio_count_in_repo": 0,
+    "min_planned_holdout_samples": 130,
+    "full_voice_telephony_language_service_acceptance": "not_verified",
+    "live_machine_task_board": "not_read",
+    "artifact_zip_contents": "not_downloaded"
+  },
+  "local_verification": {
+    "node": "v24.22.3",
+    "probe_source_sha": "f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5",
+    "probe_timeout_seconds": 20,
+    "probe_exit_code": 0,
+    "primary_rerun_matches_json": true,
+    "probe_inputs_native_factory_pbx_api": "hypothetical_true_not_live_resources",
+    "source_links_checked": 42,
+    "relative_links_checked": 97,
+    "classification_files": 8211,
+    "r01_r02_probe_bytes_preserved": true,
+    "product_changes_authored": 0,
+    "servers_started": 0
+  },
+  "limitations": [
+    "Domain defects are source-traced findings, not local PostgreSQL or phone reproductions.",
+    "Hosted CI logs prove the actual suites ran; suite coverage is discussed separately in the report.",
+    "No live provider/PBX/PSP, deployment activation, or formal board mutations were performed.",
+    "PR merge, module tests, and task done reports do not establish full service acceptance."
+  ]
+}

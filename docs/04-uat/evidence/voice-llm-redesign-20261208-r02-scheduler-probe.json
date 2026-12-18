@@ -1,0 +1,317 @@
+{
+  "subject": "apps/voice-media-worker/src/server/native-voice-route.ts",
+  "sha": "56aa5fa16f571559016e13d3b6448fb303658cfc",
+  "source_sha256": "e91d5c008884b6a3fd4bc4ab18c5f33689f5793ccc7c1ddbeacae63a5e0338e5",
+  "runtime": "v24.22.3",
+  "evidence_kind": "production_class_probe_with_mocked_io",
+  "original_probe": "docs/04-uat/evidence/voice-llm-redesign-20261208-scheduler-probe.mjs (unchanged)",
+  "interpretation": "R02 finite scheduler re-verification only. Not Node 22 project CI, live-provider, PBX or PSTN acceptance.",
+  "passed": true,
+  "scenarios": [
+    {
+      "name": "RRM",
+      "calls": [
+        [
+          "R",
+          "R0"
+        ],
+        [
+          "R",
+          "R1"
+        ],
+        [
+          "M",
+          "M2"
+        ]
+      ],
+      "events": [
+        "start:R0",
+        "start:R1",
+        "end:R0",
+        "end:R1",
+        "start:M2",
+        "end:M2"
+      ],
+      "submitted": [
+        {
+          "callId": "R0",
+          "outcome": "ok"
+        },
+        {
+          "callId": "R1",
+          "outcome": "ok"
+        },
+        {
+          "callId": "M2",
+          "outcome": "ok"
+        }
+      ],
+      "responses": 1,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    },
+    {
+      "name": "MR",
+      "calls": [
+        [
+          "M",
+          "M0"
+        ],
+        [
+          "R",
+          "R1"
+        ]
+      ],
+      "events": [
+        "start:M0",
+        "end:M0",
+        "start:R1",
+        "end:R1"
+      ],
+      "submitted": [
+        {
+          "callId": "M0",
+          "outcome": "ok"
+        },
+        {
+          "callId": "R1",
+          "outcome": "ok"
+        }
+      ],
+      "responses": 1,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    },
+    {
+      "name": "RMR",
+      "calls": [
+        [
+          "R",
+          "R0"
+        ],
+        [
+          "M",
+          "M1"
+        ],
+        [
+          "R",
+          "R2"
+        ]
+      ],
+      "events": [
+        "start:R0",
+        "end:R0",
+        "start:M1",
+        "end:M1",
+        "start:R2",
+        "end:R2"
+      ],
+      "submitted": [
+        {
+          "callId": "R0",
+          "outcome": "ok"
+        },
+        {
+          "callId": "M1",
+          "outcome": "ok"
+        },
+        {
+          "callId": "R2",
+          "outcome": "ok"
+        }
+      ],
+      "responses": 1,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    },
+    {
+      "name": "RMRM",
+      "calls": [
+        [
+          "R",
+          "R0"
+        ],
+        [
+          "M",
+          "M1"
+        ],
+        [
+          "R",
+          "R2"
+        ],
+        [
+          "M",
+          "M3"
+        ]
+      ],
+      "events": [
+        "start:R0",
+        "end:R0",
+        "start:M1",
+        "end:M1",
+        "start:R2",
+        "end:R2",
+        "start:M3",
+        "end:M3"
+      ],
+      "submitted": [
+        {
+          "callId": "R0",
+          "outcome": "ok"
+        },
+        {
+          "callId": "M1",
+          "outcome": "ok"
+        },
+        {
+          "callId": "R2",
+          "outcome": "ok"
+        },
+        {
+          "callId": "M3",
+          "outcome": "ok"
+        }
+      ],
+      "responses": 1,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    },
+    {
+      "name": "duplicate-call-id",
+      "calls": [
+        [
+          "M",
+          "dup-m"
+        ],
+        [
+          "M",
+          "dup-m"
+        ],
+        [
+          "R",
+          "dup-r"
+        ],
+        [
+          "R",
+          "dup-r"
+        ]
+      ],
+      "events": [
+        "start:dup-m",
+        "end:dup-m",
+        "start:dup-r",
+        "end:dup-r"
+      ],
+      "submitted": [
+        {
+          "callId": "dup-m",
+          "outcome": "ok"
+        },
+        {
+          "callId": "dup-r",
+          "outcome": "ok"
+        }
+      ],
+      "responses": 1,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    },
+    {
+      "name": "mutation-error-then-read",
+      "calls": [
+        [
+          "M",
+          "M0"
+        ],
+        [
+          "R",
+          "R1"
+        ]
+      ],
+      "events": [
+        "start:M0",
+        "throw:M0",
+        "start:R1",
+        "end:R1"
+      ],
+      "submitted": [
+        {
+          "callId": "M0",
+          "outcome": "unavailable"
+        },
+        {
+          "callId": "R1",
+          "outcome": "ok"
+        }
+      ],
+      "responses": 1,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    },
+    {
+      "name": "close-in-flight",
+      "calls": [
+        [
+          "M",
+          "M0"
+        ],
+        [
+          "R",
+          "R1"
+        ]
+      ],
+      "events": [
+        "start:M0",
+        "end:M0",
+        "start:R1",
+        "end:R1"
+      ],
+      "submitted": [],
+      "responses": 0,
+      "pending": 0,
+      "checks": {
+        "submitted_order_and_outcome": true,
+        "one_response_after_batch_or_none_when_closed": true,
+        "no_pending_executions": true,
+        "mutation_barriers": true
+      },
+      "passed": true
+    }
+  ]
+}
