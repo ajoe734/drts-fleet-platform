@@ -23,6 +23,7 @@ import type {
   ActionReceipt,
   CrossAppResourceLink,
   DriverMatchingSuppression,
+  DriverOpsInstruction,
   EmptyStateEnvelope,
   RefreshTier,
   ResourceActionDescriptor,
@@ -4217,6 +4218,11 @@ export interface DriverTaskRecord extends Partial<DriverDeclaredSurnameSnapshot>
   proof: CompletionProofBundle | null;
   complianceGates?: ComplianceGateRecord[];
   forwardedStatus?: string | null;
+  availableActions?: ResourceActionDescriptor[];
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
+  actionReceipt?: ActionReceipt;
+  refresh?: UiRefreshMetadata;
 }
 
 /** Normal partner read projection only; never persisted into the owned order. */
@@ -4379,6 +4385,24 @@ export interface UnifiedDriverTaskView {
   orderSummary?: DriverTaskOrderSummary | null;
   deadlineAt: string | null;
   updatedAt: string;
+  availableActions?: ResourceActionDescriptor[];
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
+  refresh?: UiRefreshMetadata;
+}
+
+export interface DriverTaskListResponse {
+  items: DriverTaskRecord[];
+  refresh?: UiRefreshMetadata;
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
+}
+
+export interface UnifiedDriverTaskListResponse {
+  items: UnifiedDriverTaskView[];
+  refresh?: UiRefreshMetadata;
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
 }
 
 export type OpsDispatchStreamEventType =
@@ -4655,6 +4679,8 @@ export interface DriverRegistryRecord {
   retiredAt: string | null;
   profileUpdatedAt: string | null;
   deviceBindings: DriverDeviceBindingSummary[];
+  matchingSuppression?: DriverMatchingSuppression | null;
+  matchingSuppressions?: DriverMatchingSuppression[];
 }
 
 export interface UpdateVehicleComplianceCommand {
@@ -7065,6 +7091,18 @@ export interface ForwardedOrderManualFallbackRecord {
   notes: string | null;
 }
 
+export interface ForwardedOrderDriverActionAuditBinding {
+  auditId: string;
+  requestId: string;
+  actionName: string;
+  driverId: string;
+  offerEpoch: number;
+  action: Extract<DriverTaskAction, "accept" | "reject">;
+  actorType?: AuditLogRecord["actorType"];
+  tenantId?: string | null;
+  createdAt?: string;
+}
+
 export interface ForwardedOrderRecord {
   mirrorOrderId: string;
   platformCode: PlatformCode;
@@ -7081,6 +7119,8 @@ export interface ForwardedOrderRecord {
   lastSyncError: ForwarderSyncErrorRecord | null;
   manualFallback: ForwardedOrderManualFallbackRecord;
   reconciliationJob: ReconciliationJobRecord | null;
+  offerEpoch?: number;
+  driverActionAudits?: ForwardedOrderDriverActionAuditBinding[];
   createdAt: string;
   updatedAt: string;
 }
@@ -7108,6 +7148,7 @@ export interface ForwardedDriverActionResponse {
   driverMessage: string;
   taskView: UnifiedDriverTaskView | null;
   managementCorrelationIds: ForwardedDriverActionCorrelationIds;
+  actionReceipt?: ActionReceipt;
 }
 
 export interface AdapterHealthRecord {
@@ -7369,6 +7410,8 @@ export interface IncidentRecord {
   serviceRecoveryActions: ServiceRecoveryActionRecord[];
   availableActions?: ResourceActionDescriptor[];
   matchingSuppression?: DriverMatchingSuppression | null;
+  opsInstructions?: DriverOpsInstruction[];
+  actionReceipt?: ActionReceipt;
   createdAt: string;
   updatedAt: string;
 }
@@ -7535,6 +7578,8 @@ export interface DriverProfileRecord {
   bankAccount: DriverProfileBankAccount | null;
   deviceBindings: DriverDeviceBindingSummary[];
   updatedAt: string;
+  actionReceipt?: ActionReceipt;
+  refresh?: UiRefreshMetadata;
 }
 
 export interface CreateDriverProfileCommand {

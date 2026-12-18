@@ -1,0 +1,659 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  ForwardedOrderDriverActionAuditBinding,
+  ForwardedOrderRecord,
+} from "@drts/contracts";
+
+import type { BootstrapRequestIdentity } from "../../apps/api/src/common/auth";
+import { DatabaseService } from "../../apps/api/src/common/db";
+import { OpsDispatchEventsService } from "../../apps/api/src/common/ops-dispatch-events.service";
+import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { DriverProfileService } from "../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { ForwarderController } from "../../apps/api/src/modules/forwarder/forwarder.controller";
+import { ForwarderRepository } from "../../apps/api/src/modules/forwarder/forwarder.repository";
+import { ForwarderService } from "../../apps/api/src/modules/forwarder/forwarder.service";
+import { SandboxAdapter } from "../../apps/api/src/modules/forwarder/sandbox.adapter";
+import { FORWARDER_SANDBOX_FIXTURES } from "../../apps/api/src/modules/forwarder/sandbox.fixtures";
+import { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
+
+function driverIdentity(driverId: string): BootstrapRequestIdentity {
+  return {
+    authMode: "bootstrap_headers",
+    actorType: "driver_user",
+    actorId: driverId,
+    realm: "driver",
+    tenantId: null,
+    roleFamilies: ["driver"],
+    roles: ["driver"],
+    scopes: ["dispatch:read", "driver:read", "driver:write"],
+    requestId: null,
+  };
+}
+
+function buildOrderFixture(
+  overrides: Partial<ForwardedOrderRecord> & {
+    mirrorOrderId: string;
+    externalOrderId: string;
+    updatedAt: string;
+  },
+): ForwardedOrderRecord {
+  const { mirrorOrderId, externalOrderId, updatedAt, ...rest } = overrides;
+  return {
+    mirrorOrderId,
+    platformCode: "forwarder_sandbox",
+    externalOrderId,
+    orderDomain: "forwarded",
+    dispatchSemantics: "forwarder_broadcast",
+    status: "broadcasted",
+    candidateDriverIds: ["drv-demo-001", "drv-demo-004"],
+    acceptedDriverId: null,
+    lastNativeStatus: null,
+    payload: {
+      serviceBucket: "business_dispatch",
+      pickupAddress: "Taichung Station",
+    },
+    authoritativeSnapshot: {
+      serviceBucket: "business_dispatch",
+    },
+    financeContext: {
+      fareAuthority: "external_platform",
+      settlementAuthority: "external_platform",
+      driverPayoutAuthority: "external_platform",
+      localLedgerMode: "shadow_only",
+    },
+    lastSyncError: null,
+    manualFallback: {
+      required: false,
+      reason: null,
+      requestedAt: null,
+      requestedBy: null,
+      notes: null,
+    },
+    reconciliationJob: null,
+    createdAt: "2026-12-14T00:00:00.000Z",
+    updatedAt,
+    ...rest,
+  };
+}
+
+function buildAuditBinding(
+  overrides: Partial<ForwardedOrderDriverActionAuditBinding> = {},
+): ForwardedOrderDriverActionAuditBinding {
+  return {
+    auditId: `aud-${randomUUID()}`,
+    requestId: "same-request",
+    actionName: "relay_driver_accept",
+    driverId: "drv-demo-001",
+    offerEpoch: 1,
+    action: "accept",
+    actorType: "ops_user",
+    tenantId: null,
+    createdAt: "2026-12-14T00:01:00.000Z",
+    ...overrides,
+  };
+}
+
+// R11-C real-PG dual-connection verification against migrated
+// ops.phase1_forwarded_orders (V0012). Executed in hosted CI `ci-integ`
+// where DATABASE_URL is migrated; skipped locally when DATABASE_URL is unset
+// per AGENTS.md VM restriction.
+describe.skipIf(!process.env.DATABASE_URL)(
+  "ForwarderRepository SQL monotonicity & dual-instance R11-C against real PostgreSQL",
+  () => {
+    const databases: DatabaseService[] = [];
+    const createdMirrorOrderIds: string[] = [];
+
+    function createDualConnections() {
+      const dbA = new DatabaseService();
+      const dbB = new DatabaseService();
+      databases.push(dbA, dbB);
+      return {
+        dbA,
+        dbB,
+        repoA: new ForwarderRepository(dbA),
+        repoB: new ForwarderRepository(dbB),
+      };
+    }
+
+    function trackOrderId(prefix: string) {
+      const id = `${prefix}-${randomUUID()}`;
+      createdMirrorOrderIds.push(id);
+      return id;
+    }
+
+    afterEach(async () => {
+      const db = databases[0];
+      try {
+        if (db && createdMirrorOrderIds.length > 0) {
+          await db.query(
+            "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = ANY($1::text[])",
+            [createdMirrorOrderIds],
+          );
+        }
+      } finally {
+        createdMirrorOrderIds.length = 0;
+        await Promise.all(
+          databases.splice(0).map((database) => database.onModuleDestroy()),
+        );
+      }
+    });
+
+    it("enforces timestamp, effective offerEpoch, and driverActionAudits monotonicity across two independent PG connections", async () => {
+      const { repoA, repoB } = createDualConnections();
+      const mirrorOrderId = trackOrderId("FWD-pg-r11c-sql");
+      const externalOrderId = `ext-${mirrorOrderId}`;
+      const audit1 = buildAuditBinding({
+        auditId: "aud-pg-r1",
+        requestId: "req-pg-1",
+        driverId: "drv-demo-001",
+        offerEpoch: 1,
+        action: "accept",
+      });
+      const audit2 = buildAuditBinding({
+        auditId: "aud-pg-r2",
+        requestId: "req-pg-2",
+        driverId: "drv-demo-004",
+        offerEpoch: 2,
+        action: "reject",
+        actionName: "reject_forwarded_order",
+      });
+
+      // 1) Legacy records without offerEpoch or driverActionAudits can be inserted & updated across connections
+      const legacyOrderId = trackOrderId("FWD-pg-r11c-legacy");
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: legacyOrderId,
+            externalOrderId: `ext-${legacyOrderId}`,
+            status: "received",
+            updatedAt: "2026-12-14T00:00:01.000Z",
+          }),
+        ],
+      });
+      await repoB.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: legacyOrderId,
+            externalOrderId: `ext-${legacyOrderId}`,
+            status: "broadcasted",
+            updatedAt: "2026-12-14T00:00:02.000Z",
+          }),
+        ],
+      });
+      const legacyLoaded = await repoA.findOrderByIdentity(
+        "forwarder_sandbox",
+        `ext-${legacyOrderId}`,
+      );
+      expect(legacyLoaded?.status).toBe("broadcasted");
+
+      // 2) Establish epoch-2 row with [audit1, audit2] via repoA
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId,
+            externalOrderId,
+            status: "accept_pending",
+            acceptedDriverId: "drv-demo-001",
+            offerEpoch: 2,
+            driverActionAudits: [audit1, audit2],
+            updatedAt: "2026-12-14T00:02:00.000Z",
+          }),
+        ],
+      });
+
+      // 3) Same-round idempotent write succeeds via repoB
+      await repoB.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId,
+            externalOrderId,
+            status: "confirmed_by_platform",
+            acceptedDriverId: "drv-demo-001",
+            offerEpoch: 2,
+            driverActionAudits: [audit1, audit2],
+            updatedAt: "2026-12-14T00:02:01.000Z",
+          }),
+        ],
+      });
+
+      // 4) Timestamp regression is rejected even with valid epoch/audits
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "broadcasted",
+              offerEpoch: 2,
+              driverActionAudits: [audit1, audit2],
+              updatedAt: "2026-12-14T00:01:59.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      // 5) offerEpoch regression (2 -> 1 and 2 -> omitted) is rejected EVEN WITH strictly newer updatedAt
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "lost_race",
+              offerEpoch: 1,
+              driverActionAudits: [audit1, audit2],
+              updatedAt: "2026-12-14T00:02:10.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "lost_race",
+              driverActionAudits: [audit1],
+              updatedAt: "2026-12-14T00:02:11.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      // 6) Dropping any established driverActionAudits binding is rejected EVEN WITH higher offerEpoch & newer updatedAt
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "broadcasted",
+              offerEpoch: 3,
+              driverActionAudits: [audit1],
+              updatedAt: "2026-12-14T00:02:12.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "broadcasted",
+              offerEpoch: 3,
+              driverActionAudits: [],
+              updatedAt: "2026-12-14T00:02:13.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      // 7) Conflicting overwrite of auditId/requestId/actionName (or duplicate conflicting entry) is rejected
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "confirmed_by_platform",
+              offerEpoch: 2,
+              driverActionAudits: [
+                audit1,
+                { ...audit2, auditId: "aud-pg-hijack" },
+              ],
+              updatedAt: "2026-12-14T00:02:14.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId,
+              externalOrderId,
+              status: "confirmed_by_platform",
+              offerEpoch: 2,
+              driverActionAudits: [
+                audit1,
+                audit2,
+                { ...audit2, requestId: "req-pg-conflict" },
+              ],
+              updatedAt: "2026-12-14T00:02:15.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      // 8) Valid addition of a new epoch-3 audit succeeds
+      const audit3 = buildAuditBinding({
+        auditId: "aud-pg-r3",
+        requestId: "same-request",
+        driverId: "drv-demo-001",
+        offerEpoch: 3,
+        action: "accept",
+      });
+      await repoB.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId,
+            externalOrderId,
+            status: "accept_pending",
+            acceptedDriverId: "drv-demo-001",
+            offerEpoch: 3,
+            driverActionAudits: [audit1, audit2, audit3],
+            updatedAt: "2026-12-14T00:03:00.000Z",
+          }),
+        ],
+      });
+
+      const persistedFinal = await repoA.findOrderByIdentity(
+        "forwarder_sandbox",
+        externalOrderId,
+      );
+      expect(persistedFinal?.offerEpoch).toBe(3);
+      expect(persistedFinal?.driverActionAudits?.map((a) => a.auditId)).toEqual([
+        "aud-pg-r1",
+        "aud-pg-r2",
+        "aud-pg-r3",
+      ]);
+
+      // 9) Implicit offerEpoch stored ONLY inside driverActionAudits (top-level offerEpoch omitted)
+      //    still blocks an incoming lower explicit offerEpoch=1 with newer updatedAt
+      const implicitEpochOrderId = trackOrderId("FWD-pg-r11c-implicit");
+      await repoA.persistChanges({
+        forwardedOrders: [
+          buildOrderFixture({
+            mirrorOrderId: implicitEpochOrderId,
+            externalOrderId: `ext-${implicitEpochOrderId}`,
+            status: "accept_pending",
+            driverActionAudits: [
+              buildAuditBinding({
+                auditId: "aud-implicit-2",
+                offerEpoch: 2,
+              }),
+            ],
+            updatedAt: "2026-12-14T00:04:00.000Z",
+          }),
+        ],
+      });
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            buildOrderFixture({
+              mirrorOrderId: implicitEpochOrderId,
+              externalOrderId: `ext-${implicitEpochOrderId}`,
+              status: "broadcasted",
+              offerEpoch: 1,
+              driverActionAudits: [
+                buildAuditBinding({
+                  auditId: "aud-implicit-2",
+                  offerEpoch: 2,
+                }),
+              ],
+              updatedAt: "2026-12-14T00:04:10.000Z",
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+    });
+
+    it("prevents stale-instance lost_race sync and direct concurrent epoch-1 write from regressing epoch 2->1->2 or colliding same-request audits on real PG", async () => {
+      const { repoA, repoB } = createDualConnections();
+      const sharedAuditService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        new OpsDispatchEventsService(new EventEmitter() as never),
+        sharedAuditService,
+        new DriverProfileService(sharedAuditService),
+      );
+      const createInstance = async (
+        repo: ForwarderRepository,
+        auditService: AuditNotificationService = sharedAuditService,
+      ) => {
+        const sandboxAdapter = new SandboxAdapter();
+        const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+        const forwarderService = new ForwarderService(
+          regulatoryRegistryService,
+          auditService,
+          [sandboxAdapter],
+          repo,
+        );
+        await forwarderService.onModuleInit();
+        const controller = new ForwarderController(
+          forwarderService,
+          auditService,
+          regulatoryRegistryService,
+        );
+        return { forwarderService, controller, acceptSpy };
+      };
+
+      const driverA = "drv-demo-001";
+      const driverB = "drv-demo-004";
+      const extOrderId = `r11c-real-pg-${randomUUID()}`;
+
+      // Round 1 on inst1 (conn A)
+      const inst1 = await createInstance(repoA);
+      const ingested = await inst1.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: extOrderId,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-r11c-pg-ing",
+      );
+      createdMirrorOrderIds.push(ingested.mirrorOrderId);
+
+      await inst1.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r11c-pg-bcast-1",
+      );
+      const round1Accept = await inst1.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "same-request",
+      );
+      const round1AuditId = round1Accept.data.actionReceipt!.auditId;
+
+      // Both inst2 (conn A) and stale instEmptyAudit (conn B) load Round 1 state
+      const inst2 = await createInstance(repoA, sharedAuditService);
+      const instEmptyAudit = await createInstance(
+        repoB,
+        new AuditNotificationService(),
+      );
+
+      // inst2 advances to Round 2 and driverA accepts with colliding "same-request"
+      await inst2.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        "req-r11c-pg-lost-r2",
+      );
+      await inst2.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r11c-pg-bcast-2",
+      );
+      const round2Accept = await inst2.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "same-request",
+      );
+      const round2AuditId = round2Accept.data.actionReceipt!.auditId;
+      expect(round2AuditId).not.toBe(round1AuditId);
+
+      // Stale instEmptyAudit calls syncNativeStatus(lost_race) on conn B
+      await instEmptyAudit.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        "req-r11c-pg-stale-sync",
+      );
+
+      const durableAfterStaleSync = await repoB.findOrderByIdentity(
+        "forwarder_sandbox",
+        extOrderId,
+      );
+      expect(durableAfterStaleSync?.offerEpoch).toBe(2);
+      expect(
+        durableAfterStaleSync?.driverActionAudits?.some(
+          (entry) =>
+            entry.auditId === round2AuditId && entry.offerEpoch === 2,
+        ),
+      ).toBe(true);
+
+      // Even if a concurrent writer on conn B bypasses readback with a stale epoch-1 draft
+      // carrying a strictly newer updatedAt, real PG SQL WHERE rejects it with rowCount=0 -> throw.
+      const filteredAudits = durableAfterStaleSync!.driverActionAudits?.filter(
+        (entry) => entry.offerEpoch === 1,
+      );
+      await expect(
+        repoB.persistChanges({
+          forwardedOrders: [
+            {
+              ...durableAfterStaleSync!,
+              status: "lost_race",
+              offerEpoch: 1,
+              ...(filteredAudits ? { driverActionAudits: filteredAudits } : {}),
+              updatedAt: "2099-01-01T00:00:00.000Z",
+            },
+          ],
+        }),
+      ).rejects.toThrow(/did not apply/);
+
+      // Fresh inst3 reloads on conn B and reads Round 2 receipt, then broadcasts Round 3 -> epoch 3
+      const inst3 = await createInstance(repoB, new AuditNotificationService());
+      const retryOnInst3 = await inst3.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "retry-r11c-pg-inst3",
+      );
+      expect(retryOnInst3.data.outcome).toBe("lost_race");
+      expect(retryOnInst3.data.actionReceipt?.auditId).toBe(round2AuditId);
+
+      await inst3.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r11c-pg-bcast-3",
+      );
+      const durableAfterBcast3 = await repoA.findOrderByIdentity(
+        "forwarder_sandbox",
+        extOrderId,
+      );
+      expect(durableAfterBcast3?.offerEpoch).toBe(3);
+
+      const round3Accept = await inst3.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "same-request",
+      );
+      const round3AuditId = round3Accept.data.actionReceipt!.auditId;
+      expect(round3AuditId).not.toBe(round1AuditId);
+      expect(round3AuditId).not.toBe(round2AuditId);
+      expect(inst3.acceptSpy).toHaveBeenCalledTimes(1);
+
+      // Verify rejectForwardedOrder audit persistence and same-round coalescing on real PG
+      const extOrderIdCoalesce = `r11c-real-pg-coal-${randomUUID()}`;
+      const inst4 = await createInstance(repoA);
+      const coalOrder = await inst4.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: extOrderIdCoalesce,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-r11c-pg-coal-ing",
+      );
+      createdMirrorOrderIds.push(coalOrder.mirrorOrderId);
+      await inst4.forwarderService.broadcastOrder(
+        coalOrder.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r11c-pg-coal-bcast",
+      );
+      const rejectRes = await inst4.controller.rejectForwardedOrder(
+        coalOrder.mirrorOrderId,
+        driverIdentity(driverA),
+        { reason: "unavailable" },
+        "req-r11c-pg-coal-rej",
+      );
+      expect(rejectRes.data.outcome).toBe("rejected");
+      expect(rejectRes.data.actionReceipt?.auditId).toBeDefined();
+
+      let releaseCoal!: () => void;
+      const coalGate = new Promise<void>((resolve) => {
+        releaseCoal = resolve;
+      });
+      let enteredCoal!: () => void;
+      const enteredCoalPromise = new Promise<void>((resolve) => {
+        enteredCoal = resolve;
+      });
+      const inst5 = await createInstance(repoB, new AuditNotificationService());
+      inst5.acceptSpy.mockImplementationOnce(async () => {
+        enteredCoal();
+        await coalGate;
+        return {
+          acknowledged: true,
+          platformCode: "forwarder_sandbox",
+          externalOrderId: extOrderIdCoalesce,
+          detail: "ok",
+        };
+      });
+      const coalP1 = inst5.controller.acceptForwardedOrder(
+        coalOrder.mirrorOrderId,
+        driverIdentity(driverB),
+        {},
+        "req-r11c-pg-coal-1",
+      );
+      await enteredCoalPromise;
+      const coalP2 = inst5.controller.acceptForwardedOrder(
+        coalOrder.mirrorOrderId,
+        driverIdentity(driverB),
+        {},
+        "req-r11c-pg-coal-2",
+      );
+      releaseCoal();
+      const [coalR1, coalR2] = await Promise.all([coalP1, coalP2]);
+      expect(inst5.acceptSpy).toHaveBeenCalledTimes(1);
+      expect(coalR2.data.actionReceipt?.auditId).toBe(
+        coalR1.data.actionReceipt?.auditId,
+      );
+      expect(coalR2.data.actionReceipt?.requestId).toBe("req-r11c-pg-coal-1");
+      const persistedCoal = await repoA.findOrderByIdentity(
+        "forwarder_sandbox",
+        extOrderIdCoalesce,
+      );
+      expect(
+        persistedCoal?.driverActionAudits?.some(
+          (entry) =>
+            entry.driverId === driverA &&
+            entry.action === "reject" &&
+            entry.auditId === rejectRes.data.actionReceipt?.auditId,
+        ),
+      ).toBe(true);
+      expect(
+        persistedCoal?.driverActionAudits?.some(
+          (entry) =>
+            entry.driverId === driverB &&
+            entry.action === "accept" &&
+            entry.auditId === coalR1.data.actionReceipt?.auditId,
+        ),
+      ).toBe(true);
+    });
+  },
+);

@@ -9,19 +9,27 @@ vi.mock("expo-secure-store", () => ({
 import * as SecureStore from "expo-secure-store";
 
 import {
+  __resetDriverSosOutboxForTests,
   buildDriverSosSubmitCommand,
   applyDriverSosAttachmentSyncResult,
   applyDriverSosDutyReadback,
+  clearStoredDriverSosActiveCase,
+  clearStoredDriverSosActiveCaseOfOtherDriver,
   createDriverSosActiveCase,
   formatSosDescription,
+  getDriverSosLogoutGeneration,
   getSituationLabel,
   isDriverSosStatusTerminal,
   mapSituationToDriverSosEventType,
   markDriverSosCaseFailed,
   markDriverSosCaseSubmitted,
+  markStoredDriverSosSessionLost,
+  noteDriverSosSessionCleared,
   queueDriverSosSupplement,
   loadDriverSosActiveCase,
+  mergeSameDriverSosCases,
   saveDriverSosActiveCase,
+  setDriverSosOutboxSession,
   type DriverSosAttachmentDraft,
 } from "@/lib/driver-sos-outbox";
 
@@ -32,6 +40,7 @@ describe("driver-sos-outbox", () => {
   });
 
   afterEach(() => {
+    __resetDriverSosOutboxForTests();
     vi.useRealTimers();
   });
 
@@ -643,6 +652,639 @@ describe("driver-sos-outbox", () => {
       } finally {
         vi.unstubAllGlobals();
       }
+    });
+  });
+
+  describe("R4-B2 outbox write/clear session coordination", () => {
+    function newCase() {
+      return createDriverSosActiveCase({
+        situation: "passenger_conflict",
+        description: "乘客衝突",
+        offlineAtTrigger: false,
+        location: null,
+        orderId: null,
+        taskId: null,
+      });
+    }
+
+    function deliveredCopyOf(activeCase: ReturnType<typeof newCase>) {
+      return markDriverSosCaseSubmitted(activeCase, {
+        event: {
+          status: "submitted",
+          dutyAcknowledgement: {
+            acknowledgedAt: null,
+            acknowledgedByActorId: null,
+          },
+        } as any,
+        receipt: {
+          sosEventId: "sos-1",
+          incidentId: "INC-1",
+          clientEventId: activeCase.clientEventId,
+          eventNo: "SOS-20261126-001",
+          duplicate: false,
+          serverReceivedAt: "2026-07-20T09:00:00.000Z",
+          fleetReportConfirmedAt: "2026-07-20T09:00:00.000Z",
+        },
+      });
+    }
+
+    function deferredPromise<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    it("prevents delayed saveDriverSosActiveCase from overwriting next driver's case or resurrecting cleared storage after logout", async () => {
+      const store = new Map<string, string>();
+      const delayedWrite = deferredPromise<void>();
+      let pauseFirstReceipt = true;
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (pauseFirstReceipt && value.includes("SOS-A")) {
+            pauseFirstReceipt = false;
+            await delayedWrite.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      setDriverSosOutboxSession("drv-a", { sessionEpoch: 1, resetEpoch: true });
+      const caseA = deliveredCopyOf({
+        ...newCase(),
+        ownerDriverId: "drv-a",
+        eventNo: "SOS-A",
+      });
+      caseA.receipt = {
+        ...caseA.receipt!,
+        eventNo: "SOS-A",
+      };
+
+      const writeAPromise = saveDriverSosActiveCase(caseA, {
+        ownerDriverId: "drv-a",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      // Let readStoredCase finish so writeAPromise is paused inside setItemAsync
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Explicit logout + driver B sign-in + driver B save
+      setDriverSosOutboxSession(null, { sessionEpoch: 2, resetEpoch: true });
+      noteDriverSosSessionCleared({
+        explicitLogout: true,
+        keptUndeliveredSos: false,
+      });
+      await clearStoredDriverSosActiveCase();
+      setDriverSosOutboxSession("drv-b", { sessionEpoch: 3, resetEpoch: true });
+      const caseB = {
+        ...newCase(),
+        ownerDriverId: "drv-b",
+        eventNo: "SOS-B",
+      };
+      await expect(
+        saveDriverSosActiveCase(caseB, {
+          ownerDriverId: "drv-b",
+          sessionEpoch: 3,
+          logoutGeneration: 1,
+        }),
+      ).resolves.toBe(true);
+      expect(store.get("drts.driver.sos.activeCase")).toContain("SOS-B");
+
+      // Release suspended A write -> must reconcile back to B and return false
+      delayedWrite.resolve();
+      await expect(writeAPromise).resolves.toBe(false);
+      expect(store.get("drts.driver.sos.activeCase")).toContain("SOS-B");
+      expect(store.get("drts.driver.sos.activeCase")).not.toContain("SOS-A");
+
+      // Also test logout without subsequent driver B: storage stays deleted
+      const delayedWrite2 = deferredPromise<void>();
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (value.includes("SOS-B2")) {
+            await delayedWrite2.promise;
+          }
+          store.set(key, value);
+        },
+      );
+      const caseB2 = {
+        ...newCase(),
+        ownerDriverId: "drv-b",
+        eventNo: "SOS-B2",
+      };
+      const writeB2Promise = saveDriverSosActiveCase(caseB2, {
+        ownerDriverId: "drv-b",
+        sessionEpoch: 3,
+        logoutGeneration: 1,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      setDriverSosOutboxSession(null, { sessionEpoch: 4, resetEpoch: true });
+      noteDriverSosSessionCleared({
+        explicitLogout: true,
+        keptUndeliveredSos: false,
+      });
+      await clearStoredDriverSosActiveCase();
+      delayedWrite2.resolve();
+      await expect(writeB2Promise).resolves.toBe(false);
+      expect(store.get("drts.driver.sos.activeCase")).toBeUndefined();
+    });
+
+    it("prevents delayed markStoredDriverSosSessionLost and getItemAsync from overwriting after logout/switch", async () => {
+      const store = new Map<string, string>();
+      const delayedMark = deferredPromise<void>();
+      const delayedRead = deferredPromise<string | null>();
+
+      setDriverSosOutboxSession("drv-a", { sessionEpoch: 1, resetEpoch: true });
+      const pendingA = { ...newCase(), ownerDriverId: "drv-a" };
+      store.set("drts.driver.sos.activeCase", JSON.stringify(pendingA));
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (value.includes("sessionLostAt")) {
+            await delayedMark.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      const markPromise = markStoredDriverSosSessionLost(
+        "2026-12-14T05:00:00.000Z",
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      noteDriverSosSessionCleared({
+        explicitLogout: true,
+        keptUndeliveredSos: false,
+      });
+      await clearStoredDriverSosActiveCase();
+
+      delayedMark.resolve();
+      await markPromise;
+      expect(store.get("drts.driver.sos.activeCase")).toBeUndefined();
+
+      // Delayed getItemAsync during saveDriverSosActiveCase across switch never calls setItemAsync
+      vi.mocked(SecureStore.getItemAsync).mockImplementationOnce(
+        () => delayedRead.promise,
+      );
+      vi.mocked(SecureStore.setItemAsync).mockClear();
+      setDriverSosOutboxSession("drv-a", { sessionEpoch: 5, resetEpoch: true });
+      const pendingSave = saveDriverSosActiveCase(
+        { ...newCase(), ownerDriverId: "drv-a" },
+        {
+          ownerDriverId: "drv-a",
+          sessionEpoch: 5,
+          logoutGeneration: getDriverSosLogoutGeneration(),
+        },
+      );
+      await Promise.resolve();
+      setDriverSosOutboxSession("drv-b", { sessionEpoch: 6, resetEpoch: true });
+      await clearStoredDriverSosActiveCaseOfOtherDriver("drv-b");
+      delayedRead.resolve(null);
+      await expect(pendingSave).resolves.toBe(false);
+      expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+    });
+
+    it("merges same-case concurrent receipt and duty-readback writes without dropping receipt or duty progress (R5-C)", async () => {
+      const store = new Map<string, string>();
+      const delayedReceiptWrite = deferredPromise<void>();
+      let pauseFirstReceipt = true;
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (pauseFirstReceipt && value.includes("SOS-SAME-1")) {
+            pauseFirstReceipt = false;
+            await delayedReceiptWrite.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      setDriverSosOutboxSession("drv-same", {
+        sessionEpoch: 1,
+        resetEpoch: true,
+      });
+      const baseCase = {
+        ...newCase(),
+        ownerDriverId: "drv-same",
+        attachments: [
+          {
+            id: "att-1",
+            uri: "file:///tmp/photo.jpg",
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            fileSize: 123,
+            addedAt: "2026-07-20T09:00:00.000Z",
+            uploadState: "local" as const,
+            serverAttachmentId: null,
+            scanStatus: null,
+            lastError: null,
+          },
+        ],
+      };
+      const receiptCase = deliveredCopyOf(baseCase);
+      receiptCase.receipt = {
+        ...receiptCase.receipt!,
+        eventNo: "SOS-SAME-1",
+      };
+      receiptCase.eventNo = "SOS-SAME-1";
+
+      // Start receipt save (pauses on SecureStore.setItemAsync)
+      const receiptSavePromise = saveDriverSosActiveCase(receiptCase, {
+        ownerDriverId: "drv-same",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Concurrent same-case duty readback write finishes first
+      const dutyAckCase = {
+        ...receiptCase,
+        status: "acknowledged" as const,
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-07-20T09:05:00.000Z",
+          acknowledgedByActorId: "ops-duty-1",
+        },
+      };
+      const dutySaveOk = await saveDriverSosActiveCase(dutyAckCase, {
+        ownerDriverId: "drv-same",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      expect(dutySaveOk).toBe(true);
+
+      // Now release the delayed initial receipt write -> must return true and preserve BOTH receipt & duty acknowledgement & attachment
+      delayedReceiptWrite.resolve();
+      await expect(receiptSavePromise).resolves.toBe(true);
+
+      const finalStored = JSON.parse(
+        store.get("drts.driver.sos.activeCase")!,
+      ) as ReturnType<typeof deliveredCopyOf>;
+      expect(finalStored.clientEventId).toBe(baseCase.clientEventId);
+      expect(finalStored.receipt?.eventNo).toBe("SOS-SAME-1");
+      expect(finalStored.status).toBe("acknowledged");
+      expect(finalStored.dutyAcknowledgement.acknowledgedByActorId).toBe(
+        "ops-duty-1",
+      );
+      expect(finalStored.attachments).toHaveLength(1);
+    });
+
+    it("monotonically preserves confirmed attachment serverAttachmentId/scanStatus and duty ack in reverse write order (R6-D)", async () => {
+      const createDeferred = <T,>() => {
+        let resolve!: (value: T | PromiseLike<T>) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+      const store = new Map<string, string>();
+      const delayedDutyWrite = createDeferred<void>();
+      const dutyWriteReached = createDeferred<void>();
+      let pauseFirstDuty = true;
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (pauseFirstDuty && value.includes("ops-duty-r6d")) {
+            pauseFirstDuty = false;
+            dutyWriteReached.resolve();
+            await delayedDutyWrite.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      setDriverSosOutboxSession("drv-same", {
+        sessionEpoch: 1,
+        resetEpoch: true,
+      });
+
+      const baseCase = {
+        ...deliveredCopyOf(newCase()),
+        ownerDriverId: "drv-same",
+        attachments: [
+          {
+            id: "att-1",
+            uri: "file:///tmp/photo.jpg",
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            fileSize: 123,
+            addedAt: "2026-07-20T09:00:00.000Z",
+            uploadState: "local" as const,
+            serverAttachmentId: null,
+            scanStatus: null,
+            lastError: null,
+          },
+        ],
+      };
+
+      // Stale duty write starts first while attachment is still "local" and pauses at SecureStore.setItemAsync
+      const staleDutyCase = {
+        ...baseCase,
+        status: "acknowledged" as const,
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-07-20T09:05:00.000Z",
+          acknowledgedByActorId: "ops-duty-r6d",
+        },
+      };
+      const dutySavePromise = saveDriverSosActiveCase(staleDutyCase, {
+        ownerDriverId: "drv-same",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      await dutyWriteReached.promise;
+
+      // Attachment confirm finishes while duty write is paused
+      const confirmedCase = {
+        ...baseCase,
+        attachments: [
+          {
+            ...baseCase.attachments[0]!,
+            uploadState: "confirmed" as const,
+            serverAttachmentId: "att-r6d-1",
+            scanStatus: "pending" as const,
+            lastError: null,
+          },
+        ],
+      };
+      await expect(
+        saveDriverSosActiveCase(confirmedCase, {
+          ownerDriverId: "drv-same",
+          sessionEpoch: 1,
+          logoutGeneration: 0,
+        }),
+      ).resolves.toBe(true);
+
+      // Release delayed stale duty write -> must NOT regress attachments[0] back to local/null
+      delayedDutyWrite.resolve();
+      await expect(dutySavePromise).resolves.toBe(true);
+
+      const finalStored = JSON.parse(
+        store.get("drts.driver.sos.activeCase")!,
+      ) as ReturnType<typeof deliveredCopyOf>;
+      expect(finalStored.status).toBe("acknowledged");
+      expect(finalStored.dutyAcknowledgement.acknowledgedByActorId).toBe(
+        "ops-duty-r6d",
+      );
+      expect(finalStored.attachments[0]).toMatchObject({
+        id: "att-1",
+        uploadState: "confirmed",
+        serverAttachmentId: "att-r6d-1",
+        scanStatus: "pending",
+        lastError: null,
+      });
+    });
+
+    it("preserves attachment_pending syncState across both write orders for unavailable/pending/error attachments and terminal scanStatus monotonicity (R7-D)", async () => {
+      const store = new Map<string, string>();
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          store.set(key, value);
+        },
+      );
+      setDriverSosOutboxSession("drv-r7d", { sessionEpoch: 1, resetEpoch: true });
+
+      const base = {
+        ...deliveredCopyOf(newCase()),
+        ownerDriverId: "drv-r7d",
+        attachments: [
+          {
+            id: "att-r7d",
+            uri: "file:///tmp/photo.jpg",
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            fileSize: 123,
+            addedAt: "2026-07-20T09:00:00.000Z",
+            uploadState: "local" as const,
+            serverAttachmentId: null,
+            scanStatus: null,
+            lastError: null,
+          },
+        ],
+      };
+
+      const dutySubmitted = {
+        ...base,
+        syncState: "submitted" as const,
+        status: "acknowledged" as const,
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-07-20T09:05:00.000Z",
+          acknowledgedByActorId: "ops-duty-r7d",
+        },
+      };
+
+      for (const scanStatus of ["unavailable", "pending", "error"] as const) {
+        const attachmentPending = {
+          ...base,
+          syncState: "attachment_pending" as const,
+          lastError: "SOS 已送達；部分附件仍等待儲存或掃描服務。",
+          attachments: [
+            {
+              ...base.attachments[0]!,
+              uploadState: "confirmed" as const,
+              serverAttachmentId: `att-${scanStatus}`,
+              scanStatus,
+              lastError: `scan_${scanStatus}`,
+            },
+          ],
+        };
+
+        // Order 1: attachment_pending (base) merged with delayed duty submitted (incoming)
+        const mergedReverse = mergeSameDriverSosCases(
+          attachmentPending,
+          dutySubmitted,
+        );
+        expect(mergedReverse.syncState).toBe("attachment_pending");
+        expect(mergedReverse.attachments[0]).toMatchObject({
+          uploadState: "confirmed",
+          serverAttachmentId: `att-${scanStatus}`,
+          scanStatus,
+        });
+        expect(mergedReverse.dutyAcknowledgement.acknowledgedByActorId).toBe(
+          "ops-duty-r7d",
+        );
+
+        // Order 2: duty submitted (base) merged with attachment_pending (incoming)
+        const mergedForward = mergeSameDriverSosCases(
+          dutySubmitted,
+          attachmentPending,
+        );
+        expect(mergedForward.syncState).toBe("attachment_pending");
+        expect(mergedForward.attachments[0]).toMatchObject({
+          uploadState: "confirmed",
+          serverAttachmentId: `att-${scanStatus}`,
+          scanStatus,
+        });
+      }
+
+      // Terminal scanStatus "clean" / "infected" outranks "unavailable" / "error" / "pending"
+      const cleanCase = {
+        ...base,
+        syncState: "complete" as const,
+        attachments: [
+          {
+            ...base.attachments[0]!,
+            uploadState: "confirmed" as const,
+            serverAttachmentId: "att-clean",
+            scanStatus: "clean" as const,
+            lastError: null,
+          },
+        ],
+      };
+      const staleUnavailableCase = {
+        ...base,
+        syncState: "attachment_pending" as const,
+        attachments: [
+          {
+            ...base.attachments[0]!,
+            uploadState: "confirmed" as const,
+            serverAttachmentId: "att-clean",
+            scanStatus: "unavailable" as const,
+            lastError: "scan_unavailable",
+          },
+        ],
+      };
+      const mergedTerminal = mergeSameDriverSosCases(
+        cleanCase,
+        staleUnavailableCase,
+      );
+      expect(mergedTerminal.syncState).toBe("complete");
+      expect(mergedTerminal.attachments[0]?.scanStatus).toBe("clean");
+
+      // Supplement pending preservation across stale complete/submitted merge
+      const withPendingSupplement = {
+        ...base,
+        syncState: "attachment_pending" as const,
+        attachments: [],
+        supplements: [
+          {
+            id: "sup-1",
+            note: "",
+            createdAt: "2026-07-20T09:02:00.000Z",
+            state: "attachment_pending" as const,
+            lastError: "scan_unavailable",
+            attachments: [
+              {
+                ...base.attachments[0]!,
+                id: "sup-att-1",
+                uploadState: "confirmed" as const,
+                serverAttachmentId: "srv-sup-1",
+                scanStatus: "unavailable" as const,
+                lastError: "scan_unavailable",
+              },
+            ],
+          },
+        ],
+      };
+      const mergedSup = mergeSameDriverSosCases(
+        withPendingSupplement,
+        { ...dutySubmitted, attachments: [] },
+      );
+      expect(mergedSup.syncState).toBe("attachment_pending");
+      expect(mergedSup.supplements[0]?.state).toBe("attachment_pending");
+    });
+
+    it("marks submitted cases with unuploaded primary attachments as attachment_pending and preserves terminal cases (R8-D)", () => {
+      const caseWithLocal = createDriverSosActiveCase({
+        situation: "passenger_conflict",
+        description: "乘客衝突",
+        attachments: [createAttachment("att-r8d-local")],
+        offlineAtTrigger: false,
+        location: null,
+        orderId: null,
+        taskId: null,
+      });
+
+      const submittedPending = markDriverSosCaseSubmitted(caseWithLocal, {
+        event: {
+          status: "submitted",
+          dutyAcknowledgement: {
+            acknowledgedAt: null,
+            acknowledgedByActorId: null,
+          },
+        } as any,
+        receipt: {
+          sosEventId: "sos-r8d-1",
+          incidentId: "INC-R8D-1",
+          clientEventId: caseWithLocal.clientEventId,
+          eventNo: "SOS-R8D-1",
+          duplicate: false,
+          serverReceivedAt: "2026-12-14T08:40:00.000Z",
+          fleetReportConfirmedAt: "2026-12-14T08:40:00.000Z",
+        },
+      });
+      expect(submittedPending.syncState).toBe("attachment_pending");
+
+      const submittedClosed = markDriverSosCaseSubmitted(caseWithLocal, {
+        event: {
+          status: "closed",
+          dutyAcknowledgement: {
+            acknowledgedAt: null,
+            acknowledgedByActorId: null,
+          },
+        } as any,
+        receipt: {
+          sosEventId: "sos-r8d-closed",
+          incidentId: "INC-R8D-2",
+          clientEventId: caseWithLocal.clientEventId,
+          eventNo: "SOS-R8D-2",
+          duplicate: false,
+          serverReceivedAt: "2026-12-14T08:40:00.000Z",
+          fleetReportConfirmedAt: "2026-12-14T08:40:00.000Z",
+        },
+      });
+      expect(submittedClosed.syncState).toBe("submitted");
+
+      const legacySubmittedLocal = {
+        ...submittedPending,
+        syncState: "submitted" as const,
+      };
+      const mergedLegacy = mergeSameDriverSosCases(
+        legacySubmittedLocal,
+        legacySubmittedLocal,
+      );
+      expect(mergedLegacy.syncState).toBe("attachment_pending");
+
+      const mergedClosed = mergeSameDriverSosCases(
+        submittedClosed,
+        submittedClosed,
+      );
+      expect(mergedClosed.syncState).toBe("submitted");
     });
   });
 });

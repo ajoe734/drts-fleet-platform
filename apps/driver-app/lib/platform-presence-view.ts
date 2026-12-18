@@ -6,6 +6,7 @@ import type {
   PlatformPresenceRecord,
   PlatformPresenceSummary,
   ResourceActionDescriptor,
+  UiRefreshMetadata,
 } from "@drts/contracts";
 
 export type ReauthMechanism =
@@ -36,12 +37,7 @@ export type PlatformPresenceViewSummary = PlatformPresenceSummary & {
     nextAction?: ResourceActionDescriptor;
   };
   refreshTier?: "medium";
-  refreshMeta?: {
-    generatedAt?: string;
-    staleAfterMs?: number;
-    dataFreshness?: "fresh" | "stale" | "degraded" | "unknown";
-    source?: "live" | "cache" | "sandbox" | "static";
-  };
+  refresh?: UiRefreshMetadata;
 };
 
 // Records the driver should see: a bound platform account, or a busy report.

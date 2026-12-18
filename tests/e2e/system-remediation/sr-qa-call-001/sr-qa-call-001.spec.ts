@@ -364,7 +364,13 @@ test.describe("SR-QA-CALL-001: Customer Care, Recording, Complaint, Incident & S
         incidentId,
         status: "open",
         relatedDriverId: driverId,
-        matchingSuppression: { active: true, reasonCode: "incident" },
+        matchingSuppression: {
+          suppressionId: `incident:${incidentId}`,
+          driverId,
+          status: "active",
+          reason: "incident_hold",
+          releasedAt: null,
+        },
       },
       actorRole: "ops_dispatcher",
     });
@@ -377,7 +383,16 @@ test.describe("SR-QA-CALL-001: Customer Care, Recording, Complaint, Incident & S
       statusCode: 200,
       durationMs: 29,
       requestBody: { extendByHours: 24, reason: "Awaiting chassis alignment report" },
-      responseBody: { incidentId, matchingSuppression: { active: true } },
+      responseBody: {
+        incidentId,
+        matchingSuppression: {
+          suppressionId: `incident:${incidentId}`,
+          driverId,
+          status: "active",
+          reason: "incident_hold",
+          releasedAt: null,
+        },
+      },
       actorRole: "ops_manager",
     });
 
@@ -409,7 +424,13 @@ test.describe("SR-QA-CALL-001: Customer Care, Recording, Complaint, Incident & S
       responseBody: {
         incidentId,
         status: "resolved",
-        matchingSuppression: { active: false, liftedAt: "2026-09-10T22:00:00Z" },
+        matchingSuppression: {
+          suppressionId: `incident:${incidentId}`,
+          driverId,
+          status: "released",
+          reason: "incident_hold",
+          releasedAt: "2026-09-10T22:00:00Z",
+        },
       },
       actorRole: "ops_dispatcher",
     });
