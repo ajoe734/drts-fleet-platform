@@ -1,0 +1,437 @@
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { stripVTControlCharacters } from "node:util";
+import { startSipAriBridge } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
+import {
+  classifyVoiceApiEndpoint,
+  startApiObserverProxy,
+} from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
+import workerProfile from "../worker-profile.ts";
+import nativeEvents from "../native-tool-events.ts";
+import { profile, maxCallMs } from "./policy.mjs";
+import { providerDiagnostics } from "./provider-trace.mjs";
+import db from "./database.ts";
+import { converse, until, verdict } from "./conversation.mjs";
+import { dial, readbackSpeech } from "./media.mjs";
+
+const { checkWorkerProfileConsistency } = workerProfile;
+const { createNativeToolEvidenceCollector } = nativeEvents;
+const { effects, publicState, readSlot } = db;
+const require = createRequire(import.meta.url);
+const api = "http://127.0.0.1:13001";
+const worker = "http://127.0.0.1:13002";
+const common = {
+  PATH: process.env.PATH,
+  NODE_ENV: "production",
+  DRTS_ENV: "development",
+};
+
+export function workloadAudience(run) {
+  return "https://voice-api.invalid/" + run.runId;
+}
+
+// A fresh environment for each isolated database. Keep the worker on
+// Google identity. No internal key or signing material goes to the worker.
+export function apiEnvironment({ run, fixture, report, principal, audience }) {
+  const secret = () => randomBytes(48).toString("hex");
+  return {
+    ...common,
+    APP_ENV: common.DRTS_ENV,
+    API_HOST: "127.0.0.1",
+    API_PORT: "13001",
+    DATABASE_URL: run.connectionString,
+    DRTS_CANDIDATE_SHA: report.candidate_sha,
+    AUTH_MODE: "explicit",
+    JWT_SECRET: secret(),
+    COOKIE_SECRET: secret(),
+    CSRF_SECRET: secret(),
+    SESSION_SECRET: secret(),
+    DRTS_INTERNAL_KEY: secret(),
+    PASSENGER_SUBJECT_PEPPER: secret(),
+    PASSENGER_RIDE_TOKEN_PEPPER: secret(),
+    VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION: run.runId,
+    VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+    VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
+    VOICE_PBX_ROUTE_PROFILE_VERSION: String(fixture.routeProfileVersion),
+    VOICE_BACKGROUND_RUNNER_ENABLED: "true",
+    MAP_PROVIDER_BACKEND: "google",
+    MAP_PROVIDER_MODE: "external",
+    MAP_PROVIDER_NAME: "google",
+    GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+    GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+    GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
+    SYNTHETIC_STOPS: JSON.stringify({
+      pickup: fixture.pickup,
+      dropoff: fixture.dropoff,
+    }),
+    WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
+      {
+        principalId: "voice-media-worker",
+        serviceAccountEmail: principal,
+        allowedTokenAudiences: [audience],
+        routeScopes: ["GET /callcenter/voice/*", "POST /callcenter/voice/*"],
+        scopes: ["voice:capability:issue"],
+      },
+    ]),
+  };
+}
+
+// Check the exact child environment with the same validator as main.ts.
+// Never parse stderr for issue details. Even issue text can contain values.
+export function checkApiAuth(env, diagnostics) {
+  const { valid, issues } = auth.buildAuthStartupConfigReport(env);
+  if (valid) return;
+  diagnostics.codes.push("AUTH_CONFIGURATION_ERROR");
+  diagnostics.issues = issues.map(({ code, control }) => ({ code, control }));
+  throw Error("AuthConfigurationError");
+}
+
+function errorCode(value) {
+  return typeof value === "string" && /^[A-Z][A-Z_]{1,63}$/.test(value)
+    ? value
+    : undefined;
+}
+
+function recordCode({ codes }, code) {
+  if (code && !codes.includes(code)) codes.push(code);
+}
+
+// Parse complete lines, never a possibly truncated token from a stream chunk.
+// Only the reason field is variable. Ignore subsequent route and log text.
+export function observeChild(stream, diagnostics) {
+  return createInterface({ input: stream, crlfDelay: Infinity }).on(
+    "line",
+    (line) => {
+      const reason =
+        /(?:^|\[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED\]\s+)reason=(\S+)/.exec(
+          stripVTControlCharacters(line),
+        )?.[1];
+      recordCode(diagnostics, errorCode(reason));
+      for (const name of [
+        "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED",
+        "VOICE_PBX_ADMISSION_DENIED",
+        "VOICE_PBX_INVALID_ACTOR",
+        "MODULE_NOT_FOUND",
+        "EADDRINUSE",
+      ]) {
+        if (line.includes(name)) recordCode(diagnostics, name);
+      }
+      if (line.includes("UnknownDependenciesException"))
+        recordCode(diagnostics, "UNKNOWN_DEPENDENCIES_EXCEPTION");
+      if (line.includes("AuthConfigurationError"))
+        recordCode(diagnostics, "AUTH_CONFIGURATION_ERROR");
+    },
+  );
+}
+
+function launch(main, preload, env, abort, report) {
+  const proc = spawn(
+    process.execPath,
+    ["--import", fileURLToPath(new URL(preload, import.meta.url)), main],
+    {
+      env,
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    },
+  );
+  for (const stream of [proc.stdout, proc.stderr])
+    observeChild(stream, report.diagnostics);
+  proc.once("error", () => abort.abort());
+  proc.once("exit", () => abort.abort());
+  return proc;
+}
+
+async function closeChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = once(proc, "exit");
+  const kill = setTimeout(() => proc.kill("SIGKILL"), 11000);
+  proc.kill("SIGTERM");
+  try {
+    await exited;
+  } finally {
+    clearTimeout(kill);
+  }
+}
+
+async function healthy(url, signal, sha) {
+  await until(
+    AbortSignal.any([signal, AbortSignal.timeout(45000)]),
+    async () => {
+      try {
+        const response = await fetch(url, {
+          signal: AbortSignal.timeout(1200),
+        });
+        await response.body?.cancel();
+        return (
+          response.status === 200 &&
+          (!sha || response.headers.get("x-drts-candidate-sha") === sha)
+        );
+      } catch {
+        return false;
+      }
+    },
+  );
+}
+
+// VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
+// at the loopback ingress. Do not change credentials, bodies or outcomes.
+export function ingressOptions(live, report, upstream = fetch) {
+  return {
+    upstreamBaseUrl: api,
+    expectedCandidateSha: report.candidate_sha,
+    async fetchImpl(url, init) {
+      if (url.origin !== api || !url.pathname.startsWith("/callcenter/voice/"))
+        throw Error("origin");
+      const match =
+        /^\/callcenter\/voice\/sessions\/([^/]+)\/confirmations\/([^/]+)\/readback-completed$/.exec(
+          url.pathname,
+        );
+      const response = await upstream(
+        api + "/api" + url.pathname + url.search,
+        {
+          ...init,
+          signal: AbortSignal.timeout(12000),
+        },
+      );
+      if (match && response.ok) {
+        const ack = (await response.clone().json()).data;
+        if (
+          ack?.armed === true &&
+          (ack.confirmation_id ?? ack.confirmationId) === match[2]
+        ) {
+          live.armed = {
+            session: match[1],
+            confirmation: match[2],
+            sequence: ack.playback_sequence ?? ack.playbackSequence,
+            generation: ack.playback_generation ?? ack.playbackGeneration,
+          };
+        }
+      }
+      if (!response.ok) {
+        const route = url.pathname.endsWith("/call-authority/verify")
+          ? "verify"
+          : url.pathname.endsWith("/pbx-carrier-recovery")
+            ? "recovery"
+            : url.pathname.endsWith("/capabilities")
+              ? "capability"
+              : classifyVoiceApiEndpoint(init.method, url.pathname).kind;
+        // D2 only projects error codes for tool calls. Keep each failure
+        // attached to its own response, even for concurrent recovery calls.
+        const body = await response
+          .clone()
+          .json()
+          .catch(() => null);
+        const error_code = errorCode(body?.error?.code);
+        recordCode(report.diagnostics, error_code);
+        report.failures.push({ route, status: response.status, error_code });
+      }
+      return response;
+    },
+    onObservation(obs) {
+      const {
+        kind,
+        status_code,
+        session_sha256,
+        tool_name,
+        outcome,
+        error_code,
+      } = obs;
+      report.api.push({
+        kind,
+        status_code,
+        session_sha256,
+        tool_name,
+        outcome,
+        call_id_sha256: obs.call_id_sha256,
+        error_code: errorCode(error_code),
+      });
+    },
+  };
+}
+
+export async function exercise({ run, fixture, clips, report, principal }) {
+  const abort = new AbortController();
+  const { signal } = abort;
+  const config = {
+    ariUsername: "booking",
+    ariPassword: randomUUID(),
+    stasisAppName: "drts-voice",
+    carrierEndpointName: fixture.providerAccountId,
+    dnis: fixture.dnis,
+  };
+  const audience = workloadAudience(run);
+  const live = { completed: 0 };
+  const collector = createNativeToolEvidenceCollector();
+  const trace = [];
+  let apiChild, media, bridge, proxy, tts, clock;
+  let completed = false;
+  try {
+    report.stage = "api_boot";
+    const apiEnv = apiEnvironment({
+      run,
+      fixture,
+      report,
+      principal,
+      audience,
+    });
+    checkApiAuth(apiEnv, report.diagnostics);
+    apiChild = launch(
+      "apps/api/dist/main.js",
+      "api-preload.mjs",
+      apiEnv,
+      abort,
+      report,
+    );
+    apiChild.on("message", (message) => {
+      if (message?.handoff_failure)
+        report.diagnostics.handoff_failure ??= message.handoff_failure;
+    });
+    await healthy(api + "/api/health", signal, report.candidate_sha);
+    if (Object.values(await effects(run)).some((n) => n !== 0))
+      throw Error("dirty_fixture");
+    report.stage = "bridge";
+    proxy = await startApiObserverProxy(ingressOptions(live, report));
+    bridge = await startSipAriBridge(config);
+    bridge.ariServer.core.on("observation", (obs) => {
+      if (obs.kind === "carrier_stasis_start") {
+        live.channel = obs.channel_id;
+        report.channel_sha256 = hashOpaqueId(live.channel);
+      }
+    });
+    bridge.ariServer.core.on("media_ws_connected", (event) => {
+      live.connection = event.connectionId;
+      live.mediaSession = event.sessionId;
+    });
+    const {
+      wavToMuLawCarrierFrames,
+    } = require("../../../../../apps/voice-media-worker/dist/server/native-booking-output.js");
+    tts = await readbackSpeech((bytes) => {
+      const frames = wavToMuLawCarrierFrames(bytes);
+      if (!frames?.length) throw Error("readback_format");
+      live.readback = Buffer.concat(frames);
+    });
+    const env = {
+      ...common,
+      VOICE_MEDIA_PORT: "13002",
+      VOICE_API_BASE_URL: proxy.baseUrl,
+      VOICE_API_WORKLOAD_AUDIENCE: audience,
+      VOICE_PBX_ARI_HTTP_BASE_URL: bridge.ariServer.httpBaseUrl,
+      VOICE_PBX_ARI_WS_BASE_URL: bridge.ariServer.wsBaseUrl,
+      VOICE_PBX_ARI_USERNAME: config.ariUsername,
+      VOICE_PBX_ARI_PASSWORD: config.ariPassword,
+      VOICE_PBX_STASIS_APP_NAME: config.stasisAppName,
+      VOICE_PBX_CARRIER_ENDPOINT_NAME: config.carrierEndpointName,
+      VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+      VOICE_NATIVE_ROUTE_ENABLED: "true",
+      VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+      VOICE_NATIVE_PROVIDER: profile.provider,
+      VOICE_NATIVE_GEMINI_PROJECT: profile.project,
+      VOICE_NATIVE_GEMINI_LOCATION: profile.region,
+      VOICE_NATIVE_GEMINI_MODEL_ID: profile.model,
+      VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+      VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+      VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud_tts",
+      VOICE_CONFIRMATION_TTS_URL: tts.endpoint,
+      VOICE_CONFIRMATION_TTS_ACCESS_TOKEN: randomUUID(),
+    };
+    report.stage = "worker_profile";
+    const checked = checkWorkerProfileConsistency(profile, env);
+    // Gemini protocol is not exposed by the profile. The socket observer
+    // verifies the exact production endpoint before opening the connection.
+    if (!checked.consistent && checked.reason !== "protocol_unconfirmed")
+      throw Error("profile");
+    report.stage = "worker_boot";
+    media = launch(
+      "apps/voice-media-worker/dist/server.js",
+      "provider-observation.mjs",
+      env,
+      abort,
+      report,
+    );
+    const started = Date.now();
+    media.on("message", (msg) => {
+      if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
+      if (msg.trace) trace.push(msg);
+      if (msg.socket)
+        report.connections = Math.max(report.connections, msg.socket);
+      if (msg.event)
+        collector.observe(msg.event, () => Math.max(0, Date.now() - started));
+      if (msg.ready && msg.socket === 1) {
+        live.ready = true;
+        report.protocol_observed = true;
+      }
+      if (msg.complete && msg.socket === 1) live.completed++;
+      if (msg.usage) report.usage.push({ socket: msg.socket, ...msg.usage });
+      if (msg.stop) {
+        report.budget_stop = true;
+        abort.abort();
+      }
+    });
+    await healthy(worker + "/ready", signal);
+    await until(AbortSignal.any([signal, AbortSignal.timeout(10000)]), () =>
+      bridge.isAriConnected(),
+    );
+    report.stage = "invite";
+    const callStart = Date.now();
+    clock = setTimeout(() => {
+      abort.abort();
+      media.kill("SIGKILL");
+    }, maxCallMs);
+    try {
+      await dial({
+        bridge,
+        dnis: fixture.dnis,
+        report,
+        dialogue: ({ rx, queue }) =>
+          converse({
+            run,
+            fixture,
+            clips,
+            bridge,
+            live,
+            report,
+            rx,
+            queue,
+            signal,
+          }),
+      });
+      completed = !signal.aborted;
+    } finally {
+      report.elapsed_ms = Date.now() - callStart;
+    }
+  } finally {
+    try {
+      await closeChild(media);
+      if (media?.exitCode === 78) report.budget_stop = true;
+    } finally {
+      clearTimeout(clock);
+      try {
+        await Promise.all([bridge?.close(), tts?.close(), proxy?.close()]);
+      } finally {
+        await closeChild(apiChild);
+      }
+    }
+    report.tools = collector.events;
+    report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
+    report.collector_errors =
+      collector.failures.length +
+      Number(!!report.diagnostics.tool_trace_incomplete);
+    report.api_sha_match =
+      proxy?.getShaStatus().last_observed_api_sha === report.candidate_sha &&
+      !proxy?.getShaStatus().sha_mismatch_detected;
+    report.counts = await effects(run);
+    if (live.channel)
+      report.final_session = publicState(
+        await readSlot(run, fixture, live.channel, live.armed?.confirmation),
+      );
+  }
+  report.stage = "verdict";
+  if (!completed || !report.api_sha_match || !verdict(report))
+    throw Error("verdict");
+  report.stage = "cleanup";
+}
