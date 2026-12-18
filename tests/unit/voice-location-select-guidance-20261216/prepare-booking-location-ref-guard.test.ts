@@ -30,6 +30,7 @@ import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booki
 import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 
 const SESSION_ID = "44444444-4444-4444-4444-444444444444";
 const SCOPE_ID = "55555555-5555-5555-5555-555555555555";
@@ -208,11 +209,27 @@ describe("prepare_booking rejects an unresolved pickup/dropoff_location_ref", ()
 describe("prepare_booking_change rejects an unresolved pickup/dropoff_location_ref", () => {
   function changeHarness(orderStatus: string = "created") {
     const { repository } = bookingRepositoryDouble();
+    const vehicleEligibility = new VehicleEligibilityService({} as never);
     const ownedMobility = {
       getOrderForRead: vi.fn(async () => ({
         orderId: "order-1",
         status: orderStatus,
         aggregateVersion: 1,
+        serviceBucket: "standard_taxi",
+        serviceProductCode: "taxi_realtime",
+        runtimeProfileCode: "ordinary_taxi",
+        luggageCount: 0,
+        bookingRequirements: {
+          passengerCount: 1,
+          luggageCount: 0,
+          luggageSize: "standard",
+          requiredCapabilities: [],
+          bookerContact: { name: "Fixture", phone: "0900000000" },
+          passengerContact: { name: "Fixture", phone: "0900000000" },
+          driverContactRole: "passenger",
+          policyVersion: "fixture-v1",
+          validationReference: "fixture-ref",
+        },
       })),
     } as unknown as OwnedMobilityService;
     return {
@@ -224,7 +241,11 @@ describe("prepare_booking_change rejects an unresolved pickup/dropoff_location_r
         confirmation: {} as never,
         credential: "test-cred",
       },
-      domain: { ownedMobility },
+      domain: {
+        ownedMobility,
+        vehicleEligibility,
+        vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
+      },
     };
   }
 

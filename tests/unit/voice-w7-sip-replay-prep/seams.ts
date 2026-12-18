@@ -14,7 +14,10 @@ import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcent
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
-import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  type VoiceApplicationEventRecord,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 import type { PaymentRefundRepository } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.repository";
@@ -141,7 +144,9 @@ export function confirmationSeam() {
         return sqlResult("ROLLBACK", []);
       }
       if (
-        sql.includes("FROM voice.session WHERE voice_session_id = $1 FOR UPDATE")
+        sql.includes(
+          "FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+        )
       ) {
         const s = sessions.get(String(values[0]));
         return sqlResult(
@@ -254,7 +259,9 @@ export function confirmationSeam() {
         sql.includes("UPDATE voice.confirmation") &&
         sql.includes("SET state = 'consumed'")
       ) {
-        const c = confirmations.find((row) => row.confirmation_id === values[0]);
+        const c = confirmations.find(
+          (row) => row.confirmation_id === values[0],
+        );
         if (c) {
           c.state = "consumed";
           c.decision = "confirm";
@@ -335,24 +342,24 @@ export function confirmationSeam() {
   const toSlotView = (row: Row): VoiceConfirmationSlot => ({
     slotId: String(row.confirmation_id),
     voiceSessionId: String(row.voice_session_id),
-    operationRef:
-      [...proposals.values()].find((p) => p.proposal_id === row.proposal_id)
-        ?.operation_ref
-        ? String(
-            [...proposals.values()].find(
-              (p) => p.proposal_id === row.proposal_id,
-            )!.operation_ref,
-          )
-        : "",
-    proposalRef:
-      [...proposals.values()].find((p) => p.proposal_id === row.proposal_id)
-        ?.proposal_ref
-        ? String(
-            [...proposals.values()].find(
-              (p) => p.proposal_id === row.proposal_id,
-            )!.proposal_ref,
-          )
-        : "",
+    operationRef: [...proposals.values()].find(
+      (p) => p.proposal_id === row.proposal_id,
+    )?.operation_ref
+      ? String(
+          [...proposals.values()].find(
+            (p) => p.proposal_id === row.proposal_id,
+          )!.operation_ref,
+        )
+      : "",
+    proposalRef: [...proposals.values()].find(
+      (p) => p.proposal_id === row.proposal_id,
+    )?.proposal_ref
+      ? String(
+          [...proposals.values()].find(
+            (p) => p.proposal_id === row.proposal_id,
+          )!.proposal_ref,
+        )
+      : "",
     proposalVersion: Number(
       [...proposals.values()].find((p) => p.proposal_id === row.proposal_id)
         ?.proposal_version ?? 1,
@@ -461,7 +468,10 @@ export function confirmationSeam() {
       };
     },
     seedUtteranceEvidence(evidence: VoiceUtteranceEvidence) {
-      evidences.set(`${evidence.voiceSessionId}:${evidence.evidenceRef}`, evidence);
+      evidences.set(
+        `${evidence.voiceSessionId}:${evidence.evidenceRef}`,
+        evidence,
+      );
     },
     async getActiveSlot(
       voiceSessionId: string,
@@ -769,7 +779,43 @@ export function domainSeam(verified: boolean) {
   };
   const intents = new Map<string, Record<string, unknown>>();
   const receipts = new Map<string, Record<string, unknown>>();
+  const events: VoiceApplicationEventRecord[] = [];
+  const journal: Pick<
+    VoiceBookingRepository,
+    "appendApplicationEvent" | "listApplicationEvents"
+  > = {
+    async appendApplicationEvent(input) {
+      const existing = events.find((e) => e.eventRef === input.eventRef);
+      if (existing) return structuredClone(existing);
+      const event = {
+        ...structuredClone(input),
+        applicationEventId: `synthetic-event-${events.length + 1}`,
+        eventSequence:
+          events.filter((e) => e.voiceSessionId === input.voiceSessionId)
+            .length + 1,
+        taskRef: input.taskRef ?? null,
+        operationRef: input.operationRef ?? null,
+        handoffRef: input.handoffRef ?? null,
+        resourceVersion: input.resourceVersion ?? null,
+        causationRef: input.causationRef ?? null,
+        occurredAt: new Date(input.occurredAt).toISOString(),
+        createdAt: new Date().toISOString(),
+      };
+      events.push(event);
+      return structuredClone(event);
+    },
+    async listApplicationEvents(voiceSessionId, afterSequence = 0) {
+      return structuredClone(
+        events.filter(
+          (e) =>
+            e.voiceSessionId === voiceSessionId &&
+            e.eventSequence > afterSequence,
+        ),
+      );
+    },
+  };
   const repository = {
+    ...journal,
     findSessionById: async () => ({ ...session }),
     findResourceScopeById: async (
       scopeId: string,

@@ -1416,7 +1416,7 @@ export class VoiceBookingRepository {
     ).query<VoiceIntentRow>(
       `SELECT * FROM voice.intent
        WHERE voice_session_id = $1
-       ORDER BY updated_at DESC, created_at DESC`,
+       ORDER BY updated_at DESC, created_at DESC${executor ? " FOR SHARE" : ""}`,
       [voiceSessionId],
     );
     return result.rows.map(mapIntentRow);
@@ -1511,6 +1511,8 @@ export class VoiceBookingRepository {
     voiceSessionId: string,
     resourceType?: VoiceCallResourceLinkRecord["resourceType"],
     executor?: VoiceQueryExecutor,
+    // A caller can also supply a read-only snapshot for recording readback.
+    forShare = false,
   ): Promise<VoiceCallResourceLinkRecord[]> {
     if (!this.isEnabled()) {
       return [];
@@ -1520,13 +1522,13 @@ export class VoiceBookingRepository {
       ? await db.query<QueryResultRow>(
           `SELECT * FROM voice.call_resource_link
            WHERE voice_session_id = $1 AND resource_type = $2
-           ORDER BY created_at DESC`,
+           ORDER BY created_at DESC${forShare ? " FOR SHARE" : ""}`,
           [voiceSessionId, resourceType],
         )
       : await db.query<QueryResultRow>(
           `SELECT * FROM voice.call_resource_link
            WHERE voice_session_id = $1
-           ORDER BY created_at DESC`,
+           ORDER BY created_at DESC${forShare ? " FOR SHARE" : ""}`,
           [voiceSessionId],
         );
     return res.rows.map((row) => ({
@@ -1807,14 +1809,14 @@ export class VoiceBookingRepository {
           `SELECT * FROM voice.identity_grant
            WHERE voice_session_id = $1 AND purpose = $2
              AND revoked_at IS NULL AND expires_at > now()
-           ORDER BY created_at DESC`,
+           ORDER BY created_at DESC${executor ? " FOR SHARE" : ""}`,
           [voiceSessionId, purpose],
         )
       : await db.query<QueryResultRow>(
           `SELECT * FROM voice.identity_grant
            WHERE voice_session_id = $1
              AND revoked_at IS NULL AND expires_at > now()
-           ORDER BY created_at DESC`,
+           ORDER BY created_at DESC${executor ? " FOR SHARE" : ""}`,
           [voiceSessionId],
         );
     return res.rows.map(mapIdentityGrantRow);
@@ -1909,24 +1911,29 @@ export class VoiceBookingRepository {
       boundOrderId?: string | null;
       targetResourceRef?: string | null;
       status?: string;
+      expectedUnboundStatus?: "drafting" | "collecting";
     },
     executor?: VoiceQueryExecutor,
   ): Promise<void> {
     if (!this.isEnabled()) return;
-    await (executor ?? this.requireDatabase()).query(
+    const result = await (executor ?? this.requireDatabase()).query(
       `UPDATE voice.intent
        SET bound_order_id = COALESCE($2, bound_order_id),
            target_resource_ref = COALESCE($3, target_resource_ref),
            status = COALESCE($4, status),
            updated_at = now()
-       WHERE intent_id = $1`,
+       WHERE intent_id = $1
+         AND ($5::text IS NULL OR (status = $5 AND bound_order_id IS NULL))`,
       [
         input.intentId,
         input.boundOrderId ?? null,
         input.targetResourceRef ?? null,
         input.status ?? "committed",
+        input.expectedUnboundStatus ?? null,
       ],
     );
+    if (input.expectedUnboundStatus && result.rowCount !== 1)
+      throw new Error("Voice intent no longer unbound at expected status");
   }
 
   async upsertLocationTask(
@@ -2052,6 +2059,9 @@ export class VoiceBookingRepository {
       occurredAt: string;
     },
     executor?: VoiceQueryExecutor,
+    // Run after waiting for the session lock, before allocating the next
+    // sequence. The event itself remains plain serializable data.
+    verifyUnderSessionLock?: (tx: VoiceQueryExecutor) => Promise<void>,
   ): Promise<VoiceApplicationEventRecord> {
     const run = async (
       exec: VoiceQueryExecutor,
@@ -2061,6 +2071,7 @@ export class VoiceBookingRepository {
           `SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE`,
           [input.voiceSessionId],
         );
+        await verifyUnderSessionLock?.(exec);
         try {
           const res = await exec.query<QueryResultRow>(
             `INSERT INTO voice.application_event (
@@ -2208,6 +2219,20 @@ export class VoiceBookingRepository {
     return row ? mapConfirmationRow(row) : null;
   }
 
+  async findConsumedProposalConfirmation(
+    voiceSessionId: string,
+    proposalId: string,
+    executor: VoiceQueryExecutor,
+  ): Promise<VoiceConfirmationRecord | null> {
+    const result = await executor.query<VoiceConfirmationRow>(
+      `SELECT * FROM voice.confirmation
+       WHERE voice_session_id = $1 AND proposal_id = $2 AND state = 'consumed'
+       ORDER BY created_at DESC LIMIT 1`,
+      [voiceSessionId, proposalId],
+    );
+    return result.rows[0] ? mapConfirmationRow(result.rows[0]) : null;
+  }
+
   async findConfirmationById(
     confirmationId: string,
     executor?: VoiceQueryExecutor,
@@ -2250,7 +2275,7 @@ export class VoiceBookingRepository {
       `
         SELECT * FROM voice.command_receipt
         WHERE brand_id = $1 AND call_id = $2 AND intent_id = $3 AND action = $4
-        LIMIT 1
+        LIMIT 1${executor ? " FOR SHARE" : ""}
       `,
       [brandId, callId, intentId, action],
     );
