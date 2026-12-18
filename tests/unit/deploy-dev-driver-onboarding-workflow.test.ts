@@ -177,6 +177,7 @@ exit 99
       ",",
     ),
   };
+  delete env.DEV_DRIVER_ONBOARDING_CHANNELS;
   delete env.DEV_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED;
   delete env.DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED;
   delete env.DEV_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS;
@@ -444,6 +445,38 @@ assert any(s.get("id") == "api_secrets" for s in steps)
     });
     expect(result.status).toBe(1);
     expect(result.stdout + result.stderr).toContain(expectedError);
+  });
+
+  it("mounts only the onboarding keys with SMTP and signing associations for opt-in email-only dev", () => {
+    const secrets = [
+      ...REQUIRED_BASE_SECRETS,
+      ...SMTP_SECRETS,
+      ...DRIVER_ONBOARDING_SECRETS.filter((s) => !s.includes("-twilio-")),
+    ];
+    const env = {
+      DEV_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED: "true",
+      DEV_DRIVER_ONBOARDING_CHANNELS: "email",
+      DEV_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS: VALID_FINGERPRINT_A,
+      DEV_DRIVER_ONBOARDING_IOS_APP_ID: VALID_IOS_APP_ID,
+    };
+    const { result, outputs } = runResolveApiSecretMountsStep({
+      availableSecrets: secrets,
+      env,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(outputs.api).toContain("DRIVER_ONBOARDING_DELIVERY_KEY=");
+    expect(outputs.api).toContain("DRIVER_ONBOARDING_CODE_PEPPER=");
+    expect(outputs.api).toContain("REMOTE_SMTP_RECIPIENT_ALLOWLIST=");
+    expect(outputs.api).not.toContain("TWILIO_");
+    expect(workflow).toContain(
+      "@DRIVER_ONBOARDING_CHANNELS=${DEV_DRIVER_ONBOARDING_CHANNELS:-dual}",
+    );
+    const invalid = runResolveApiSecretMountsStep({
+      availableSecrets: secrets,
+      env: { ...env, DEV_DRIVER_ONBOARDING_CHANNELS: "emali" },
+    });
+    expect(invalid.result.status).toBe(1);
+    expect(invalid.result.stderr).toContain("must be dual or email");
   });
 
   it.each(DRIVER_ONBOARDING_SECRETS)(
