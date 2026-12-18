@@ -6,6 +6,7 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
+import { driverAcceptanceLockKey } from "../driver-settings/driver-acceptance-lock";
 
 type JsonRecordRow = {
   record: unknown;
@@ -80,6 +81,11 @@ export class ForwarderRepository {
     const writes: Promise<unknown>[] = [];
 
     for (const order of changes.forwardedOrders ?? []) {
+      // Take the driver's transaction lock in the upsert itself, including
+      // when this is an autocommit write. A broadcast reserves no driver.
+      const driverLock = order.acceptedDriverId
+        ? driverAcceptanceLockKey(order.acceptedDriverId)
+        : null;
       writes.push(
         this.databaseService!.query(
           `
@@ -91,9 +97,9 @@ export class ForwarderRepository {
               created_at,
               updated_at,
               record
-            ) VALUES (
-              $1, $2, $3, $4, $5, $6, $7::jsonb
             )
+            SELECT $1, $2, $3, $4, $5, $6, $7::jsonb
+            ${driverLock ? "FROM pg_advisory_xact_lock(hashtextextended($8, 0))" : ""}
             ON CONFLICT (mirror_order_id) DO UPDATE SET
               platform_code = EXCLUDED.platform_code,
               external_order_id = EXCLUDED.external_order_id,
@@ -111,6 +117,7 @@ export class ForwarderRepository {
             order.createdAt,
             order.updatedAt,
             JSON.stringify(order),
+            ...(driverLock ? [driverLock] : []),
           ],
         ).then((result) => {
           // rowCount === 0 only happens when the row already existed and the

@@ -4159,6 +4159,8 @@ export interface DispatchAssignmentRecord {
   driverId: string;
   assignmentType: "metered" | "fixed_price";
   status: DispatchAssignmentStatus;
+  /** Autonomous round persisted before publication. Absent on manual/legacy offers. */
+  assignmentVersion?: number;
   /** Persisted offer deadline; absent legacy offers require reconciliation. */
   acceptanceDeadline?: string | null;
   acceptedAt: string | null;
@@ -7493,11 +7495,20 @@ export interface AttendanceRecord {
 // Driver Settings / Profile
 // ---------------------------------------------------------------------------
 
+// Only owned dispatch currently supports automatic acceptance. Forwarder
+// platform codes must not grant authority over an external provider's offers.
+export type DriverAutoAcceptPreferences = { owned?: boolean };
+
 export interface DriverSettings {
   driverId: string;
   language: string;
   notificationsEnabled: boolean;
+  /** Legacy preference only. Never implies consent on any platform. */
   autoAcceptEnabled: boolean;
+  autoAcceptByPlatform?: DriverAutoAcceptPreferences;
+  /** Server capability. Not writable through settings. */
+  autoAcceptAllowed?: DriverAutoAcceptPreferences;
+  /** Kilometres. Null uses the owned dispatch default of 5 km. */
   maxAcceptRadius: number | null;
   preferredAreas: string[];
   updatedAt: string;
@@ -7507,6 +7518,7 @@ export interface UpdateDriverSettingsCommand {
   language?: string;
   notificationsEnabled?: boolean;
   autoAcceptEnabled?: boolean;
+  autoAcceptByPlatform?: DriverAutoAcceptPreferences;
   maxAcceptRadius?: number | null;
   preferredAreas?: string[];
 }

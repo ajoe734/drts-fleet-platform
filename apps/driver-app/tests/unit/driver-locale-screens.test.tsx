@@ -518,6 +518,55 @@ describe("normal Driver committed bilingual presentation", () => {
     },
   );
 
+  it("hides unavailable auto-accept and sends only explicit owned consent from the real Settings switch", async () => {
+    const unavailable = await mount(Settings);
+    expect(visible(unavailable)).not.toContain("全平台");
+    expect(visible(unavailable)).toContain("5 公里");
+    expect(
+      unavailable.root.findAllByType("Switch" as React.ElementType),
+    ).toHaveLength(1);
+    ports.overrides.set("getDriverSettings", async () => ({
+      ...ports.settings,
+      autoAcceptEnabled: true,
+      autoAcceptAllowed: { owned: true },
+    }));
+    ports.overrides.set("updateDriverSettings", async (_, patch) => ({
+      ...ports.settings,
+      autoAcceptAllowed: { owned: true },
+      ...(patch as object),
+    }));
+    const renderer = await mount(Settings);
+    const control = renderer.root.findAll(
+      (node) =>
+        node.type === "Switch" && node.props.testID === "auto-accept-owned",
+    )[0];
+    expect(control?.props.value).toBe(false);
+    expect(control?.props.disabled).toBe(false);
+    act(() => {
+      const toggle = control!.props.onValueChange;
+      if (typeof toggle !== "function")
+        throw new Error("Missing owned preference handler");
+      toggle(true);
+    });
+    save(renderer);
+    await flush();
+    const updates = ports.requests.filter(
+      (row) => row.method === "updateDriverSettings",
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.args[0]).toBe(ports.settings.driverId);
+    const command = updates[0]!.args[1];
+    expect(command).toMatchObject({ autoAcceptByPlatform: { owned: true } });
+    expect(command).not.toHaveProperty("autoAcceptEnabled");
+    expect(command).not.toHaveProperty("autoAcceptAllowed");
+    act(() => {
+      commitDriverLocale("en", ports.settings.driverId);
+    });
+    expect(visible(renderer)).toContain("DRTS instant rides");
+    expect(visible(renderer)).toContain("5 km");
+    expect(control!.props.value).toBe(true);
+  });
+
   it("keeps the old language during pending/rejected Settings writes, then applies only the successful canonical ACK", async () => {
     const renderer = await mount(Settings);
     const write = deferred<unknown>();
