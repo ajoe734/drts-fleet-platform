@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SubmitReferralPassengerComplaintCommand } from "@drts/contracts";
 import {
   Body,
@@ -5,6 +6,7 @@ import {
   Get,
   Headers,
   HttpStatus,
+  Inject,
   Optional,
   Param,
   Post,
@@ -12,12 +14,14 @@ import {
   Query,
   Res,
   Sse,
+  forwardRef,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import type { MessageEvent } from "@nestjs/common";
 import type { Observable } from "rxjs";
 
 import type {
+  ActionReceipt,
   ApplyManualFareOverrideCommand,
   ApproveExceptionOverrideCommand,
   AssignDispatchCommand,
@@ -30,8 +34,12 @@ import type {
   DriverArrivedPickupCommand,
   DriverCompleteTaskCommand,
   DriverDepartTaskCommand,
+  DriverMatchingSuppression,
+  DriverOpsInstruction,
   DriverRejectTaskCommand,
   DriverStartTaskCommand,
+  DriverTaskRecord,
+  OwnedOrderRecord,
   QueueCheckInCommand,
   QueueCheckOutCommand,
   ReassignDispatchCommand,
@@ -48,6 +56,7 @@ import type {
   TenantBookingListQuery,
 } from "@drts/contracts";
 
+import { toActionReceipt } from "../../common/action-receipt";
 import {
   ApiRequestError,
   toApiListData,
@@ -70,6 +79,17 @@ import {
 } from "../../common/throttling/rate-limit.constants";
 import type { PassthroughResponseLike } from "../../common/idempotency-http";
 import { applyIdempotentResponseHeaders } from "../../common/idempotency-http";
+import { buildUiRefreshMetadata } from "../../common/ui-read-model";
+import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import {
+  buildOwnedTaskRecordAvailableActions,
+  deriveDriverOpsInstructions,
+  hasApplicableActiveMatchingSuppression,
+  hasDriverWriteScope,
+  resolveAuditLogActorType,
+} from "../incident/driver-ops-instruction";
+import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
+import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
 import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
 import { OwnedMobilityService } from "./owned-mobility.service";
 
@@ -84,7 +104,203 @@ export class OwnedMobilityController {
     private readonly idempotencyService: IdempotencyService,
     @Optional()
     private readonly tenantPartnerService?: TenantPartnerService,
+    @Optional()
+    private readonly auditNotificationService?: AuditNotificationService,
+    @Optional()
+    @Inject(forwardRef(() => PlatformPresenceService))
+    private readonly platformPresenceService?: PlatformPresenceService,
+    @Optional()
+    private readonly regulatoryRegistryService?: RegulatoryRegistryService,
   ) {}
+
+  private async resolveDriverOpsContext(
+    driverId: string | undefined,
+    ownedTasks: readonly DriverTaskRecord[],
+    identity: BootstrapRequestIdentity | null,
+  ): Promise<{
+    matchingSuppressions: DriverMatchingSuppression[];
+    opsInstructions: DriverOpsInstruction[];
+  }> {
+    if (!driverId) {
+      return { matchingSuppressions: [], opsInstructions: [] };
+    }
+    const audience: "driver" | "ops" =
+      identity?.realm === "driver" || identity?.actorType === "driver_user"
+        ? "driver"
+        : "ops";
+    const isDriverWriter = hasDriverWriteScope(identity);
+    await this.regulatoryRegistryService?.prepareMatchingSuppressions?.(
+      driverId,
+    );
+    const registrySuppressions =
+      this.regulatoryRegistryService?.getPublicMatchingSuppressions?.(
+        driverId,
+        audience,
+      ) ?? [];
+    const presenceSummary = this.platformPresenceService
+      ? await (audience === "driver"
+          ? this.platformPresenceService.summaryWithBindableCatalog(driverId, {
+              canWrite: isDriverWriter,
+            })
+          : this.platformPresenceService.summaryForNonDriver(driverId))
+      : null;
+
+    const mergedById = new Map<string, DriverMatchingSuppression>();
+    for (const item of registrySuppressions) {
+      mergedById.set(item.suppressionId, item);
+    }
+    for (const item of presenceSummary?.matchingSuppressions ?? []) {
+      if (!mergedById.has(item.suppressionId)) {
+        mergedById.set(item.suppressionId, item);
+      }
+    }
+    const matchingSuppressions = Array.from(mergedById.values());
+    const opsInstructions = deriveDriverOpsInstructions({
+      driverId,
+      suppressions: matchingSuppressions,
+      ...(presenceSummary?.presences
+        ? { presences: presenceSummary.presences }
+        : {}),
+      ...(presenceSummary?.adapterStatuses
+        ? { adapterStatuses: presenceSummary.adapterStatuses }
+        : {}),
+      ownedTasks: ownedTasks.filter((task) =>
+        isDriverIdentityMatching(task.driverId, driverId),
+      ),
+      audience,
+      isDriverWriter,
+    });
+    return { matchingSuppressions, opsInstructions };
+  }
+
+  private async decorateDriverTasksWithAvailableActions(
+    items: DriverTaskRecord[],
+    matchingSuppressions: readonly DriverMatchingSuppression[],
+    identity: BootstrapRequestIdentity | null,
+  ): Promise<DriverTaskRecord[]> {
+    if (items.length === 0) {
+      return items;
+    }
+    const orderIds = Array.from(
+      new Set(items.map((task) => task.orderId).filter(Boolean)),
+    );
+    const ordersById = new Map<string, OwnedOrderRecord>();
+    if (orderIds.length > 0) {
+      if (typeof this.ownedMobilityService.listOrdersForRead === "function") {
+        const orders = await this.ownedMobilityService
+          .listOrdersForRead(orderIds)
+          .catch(() => [] as OwnedOrderRecord[]);
+        for (const order of orders) {
+          ordersById.set(order.orderId, order);
+        }
+      } else if (
+        typeof this.ownedMobilityService.getOrderForRead === "function"
+      ) {
+        await Promise.all(
+          orderIds.map(async (orderId) => {
+            const order = await this.ownedMobilityService
+              .getOrderForRead(orderId)
+              .catch(() => null);
+            if (order) {
+              ordersById.set(order.orderId, order);
+            }
+          }),
+        );
+      }
+    }
+    const isDriverWriter = hasDriverWriteScope(identity);
+    return items.map((task) => {
+      const order = ordersById.get(task.orderId) ?? null;
+      const isSuppressed = hasApplicableActiveMatchingSuppression(
+        matchingSuppressions,
+        {
+          platformCode: task.sourcePlatform ?? "drts",
+          serviceBucket: order?.serviceBucket ?? null,
+          failClosedOnUnknownScope: true,
+        },
+      );
+      return {
+        ...task,
+        availableActions: buildOwnedTaskRecordAvailableActions(task, {
+          isSuppressed,
+          isDriverWriter,
+        }),
+      };
+    });
+  }
+
+  private static readonly OWNED_TASK_AUDIT_ACTION_NAMES: Record<
+    string,
+    readonly string[]
+  > = {
+    driver_accept_task: ["accept_task", "driver_accept_task"],
+    driver_reject_task: ["reject_task", "driver_reject_task"],
+    driver_depart_task: ["depart_task", "depart_waypoint", "driver_depart_task"],
+    driver_arrived_pickup: [
+      "arrive_pickup",
+      "arrive_waypoint",
+      "driver_arrived_pickup",
+    ],
+    driver_start_task: ["start_trip", "driver_start_task"],
+    driver_complete_task: ["complete_trip", "driver_complete_task"],
+    driver_complete_task_proof_pending: ["driver_complete_task_proof_pending"],
+  };
+
+  private resolveDriverActionReceipt(
+    actionName: string,
+    task: DriverTaskRecord,
+    identity: BootstrapRequestIdentity | null,
+    resolvedRequestId: string,
+    message: string,
+    status?: ActionReceipt["status"],
+  ): ActionReceipt | undefined {
+    if (!this.auditNotificationService) {
+      return undefined;
+    }
+    const matchingActionNames =
+      OwnedMobilityController.OWNED_TASK_AUDIT_ACTION_NAMES[actionName] ?? [
+        actionName,
+      ];
+    const existing = this.auditNotificationService
+      .getAuditLogsSnapshot?.()
+      ?.find(
+        (entry) =>
+          entry.requestId === resolvedRequestId &&
+          entry.resourceId === task.taskId &&
+          matchingActionNames.includes(entry.actionName),
+      );
+    const actorType = resolveAuditLogActorType(identity?.actorType);
+    const auditLog =
+      existing ??
+      this.auditNotificationService.recordAuditLog({
+        actorId: identity?.actorId ?? task.driverId,
+        actorType,
+        tenantId: identity?.tenantId ?? null,
+        moduleName: "owned_mobility",
+        actionName,
+        resourceType: "driver_task",
+        resourceId: task.taskId,
+        requestId: resolvedRequestId,
+        newValuesSummary: {
+          orderId: task.orderId,
+          status: task.status,
+        },
+      });
+    return {
+      ...toActionReceipt({
+        auditLog,
+        actionId: resolvedRequestId,
+        ...(status ? { status } : {}),
+        message,
+      }),
+      requestId: auditLog.requestId,
+      actorId: auditLog.actorId,
+      actorType: auditLog.actorType,
+      tenantId: auditLog.tenantId,
+      actionName,
+      createdAt: auditLog.createdAt,
+    };
+  }
 
   private resolveDriverTaskStreamDriverId(
     identity: BootstrapRequestIdentity | null,
@@ -145,6 +361,31 @@ export class OwnedMobilityController {
       }
     }
     return task;
+  }
+
+  private assertNotForwardedMirrorTask(
+    task: Pick<
+      DriverTaskRecord,
+      "taskId" | "orderId" | "driverId" | "sourcePlatform"
+    >,
+    action: string,
+  ): void {
+    const platform = task.sourcePlatform?.trim();
+    if (platform && platform !== "drts") {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "ACTION_NOT_AUTHORIZED",
+        "Forwarded mirror tasks cannot execute owned-dispatch driver actions.",
+        {
+          driverId: task.driverId,
+          taskId: task.taskId,
+          orderId: task.orderId,
+          sourcePlatform: platform,
+          action,
+          disabledReasonCode: "FORWARDED_TASK_OWNED_ACTION_FORBIDDEN",
+        },
+      );
+    }
   }
 
   private resolveOpsDispatchStreamActorId(
@@ -1235,6 +1476,7 @@ export class OwnedMobilityController {
     @Headers("x-request-id") requestId?: string,
     @Query("orderId") orderId?: string,
   ) {
+    const refresh = buildUiRefreshMetadata({ staleAfterMs: 5_000 });
     if (identity?.realm === "driver" || identity?.actorType === "driver_user") {
       const actorId = identity.actorId;
       if (
@@ -1255,11 +1497,52 @@ export class OwnedMobilityController {
       const items = driverId
         ? allTasks.filter((t) => isDriverIdentityMatching(t.driverId, driverId))
         : allTasks;
-      return toApiSuccessEnvelope({ items }, requestId);
+      const context = await this.resolveDriverOpsContext(
+        driverId,
+        items,
+        identity,
+      );
+      const decoratedItems =
+        await this.decorateDriverTasksWithAvailableActions(
+          items,
+          context.matchingSuppressions,
+          identity,
+        );
+      return toApiSuccessEnvelope(
+        {
+          items: decoratedItems,
+          refresh,
+          ...(driverId
+            ? {
+                opsInstructions: context.opsInstructions,
+                matchingSuppressions: context.matchingSuppressions,
+              }
+            : {}),
+        },
+        requestId,
+      );
     }
+    const items =
+      await this.ownedMobilityService.listDriverTasksForRead(orderId);
+    const normalizedDriverId = requestedDriverId?.trim();
+    const context = normalizedDriverId
+      ? await this.resolveDriverOpsContext(normalizedDriverId, items, identity)
+      : null;
+    const decoratedItems = await this.decorateDriverTasksWithAvailableActions(
+      items,
+      context?.matchingSuppressions ?? [],
+      identity,
+    );
     return toApiSuccessEnvelope(
       {
-        items: await this.ownedMobilityService.listDriverTasksForRead(orderId),
+        items: decoratedItems,
+        refresh,
+        ...(context
+          ? {
+              opsInstructions: context.opsInstructions,
+              matchingSuppressions: context.matchingSuppressions,
+            }
+          : {}),
       },
       requestId,
     );
@@ -1295,7 +1578,39 @@ export class OwnedMobilityController {
     @Headers("x-request-id") requestId?: string,
   ) {
     const task = await this.assertDriverTaskAccess(taskId, identity);
-    return toApiSuccessEnvelope(task, requestId);
+    const context = await this.resolveDriverOpsContext(
+      task.driverId,
+      [task],
+      identity,
+    );
+    const order =
+      typeof this.ownedMobilityService.getOrderForRead === "function"
+        ? await this.ownedMobilityService
+            .getOrderForRead(task.orderId)
+            .catch(() => null)
+        : null;
+    const isSuppressed = hasApplicableActiveMatchingSuppression(
+      context.matchingSuppressions,
+      {
+        platformCode: task.sourcePlatform ?? "drts",
+        serviceBucket: order?.serviceBucket ?? null,
+        failClosedOnUnknownScope: true,
+      },
+    );
+    const availableActions = buildOwnedTaskRecordAvailableActions(task, {
+      isSuppressed,
+      isDriverWriter: hasDriverWriteScope(identity),
+    });
+    return toApiSuccessEnvelope(
+      {
+        ...task,
+        availableActions,
+        opsInstructions: context.opsInstructions,
+        matchingSuppressions: context.matchingSuppressions,
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 5_000 }),
+      },
+      requestId,
+    );
   }
 
   @Get("driver/tasks/:taskId/order")
@@ -1334,13 +1649,90 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "accept");
+    if (currentTask.status === "pending_acceptance") {
+      const order =
+        typeof this.ownedMobilityService.getOrderForRead === "function"
+          ? await this.ownedMobilityService
+              .getOrderForRead(currentTask.orderId)
+              .catch(() => null)
+          : null;
+      const context = await this.resolveDriverOpsContext(
+        currentTask.driverId,
+        [currentTask],
+        identity,
+      );
+      const isSuppressed = hasApplicableActiveMatchingSuppression(
+        context.matchingSuppressions,
+        {
+          platformCode: currentTask.sourcePlatform ?? "drts",
+          serviceBucket: order?.serviceBucket ?? null,
+          failClosedOnUnknownScope: true,
+        },
+      );
+      const availableActions = buildOwnedTaskRecordAvailableActions(
+        currentTask,
+        {
+          isSuppressed,
+          isDriverWriter: hasDriverWriteScope(identity),
+        },
+      );
+      const acceptDescriptor = availableActions.find(
+        (item) => item.action === "accept",
+      );
+      if (
+        isSuppressed ||
+        acceptDescriptor?.disabledReasonCode === "MATCHING_SUPPRESSED"
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this task.",
+          {
+            driverId: currentTask.driverId,
+            taskId,
+            disabledReasonCode:
+              acceptDescriptor?.disabledReasonCode ?? "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+      if (!acceptDescriptor || !acceptDescriptor.enabled) {
+        throw new ApiRequestError(
+          HttpStatus.FORBIDDEN,
+          "ACTION_NOT_AUTHORIZED",
+          "Accept action is currently disabled for this task.",
+          {
+            driverId: currentTask.driverId,
+            taskId,
+            action: "accept",
+            disabledReasonCode:
+              acceptDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
+          },
+        );
+      }
+    }
+    const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.acceptDriverTask(
       taskId,
       command,
-      requestId,
+      resolvedRequestId,
     );
-    return toApiSuccessEnvelope(task, requestId);
+    const actionReceipt = this.resolveDriverActionReceipt(
+      "driver_accept_task",
+      task,
+      identity,
+      resolvedRequestId,
+      `Task ${task.taskId} accepted.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...task, actionReceipt } : task,
+      resolvedRequestId,
+    );
   }
 
   @Post("driver/tasks/:taskId/reject")
@@ -1352,13 +1744,29 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "reject");
+    const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.rejectDriverTask(
       taskId,
       command,
-      requestId,
+      resolvedRequestId,
     );
-    return toApiSuccessEnvelope(task, requestId);
+    const actionReceipt = this.resolveDriverActionReceipt(
+      "driver_reject_task",
+      task,
+      identity,
+      resolvedRequestId,
+      `Task ${task.taskId} rejected.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...task, actionReceipt } : task,
+      resolvedRequestId,
+    );
   }
 
   @Post("driver/tasks/:taskId/depart")
@@ -1370,13 +1778,29 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "depart");
+    const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.departDriverTask(
       taskId,
       command,
-      requestId,
+      resolvedRequestId,
     );
-    return toApiSuccessEnvelope(task, requestId);
+    const actionReceipt = this.resolveDriverActionReceipt(
+      "driver_depart_task",
+      task,
+      identity,
+      resolvedRequestId,
+      `Task ${task.taskId} departed.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...task, actionReceipt } : task,
+      resolvedRequestId,
+    );
   }
 
   @Post("driver/tasks/:taskId/update-eta")
@@ -1388,7 +1812,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "update_eta");
     const task = await this.ownedMobilityService.updateDriverTaskEta(
       taskId,
       command.etaMinutes,
@@ -1412,13 +1841,29 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "arrived_pickup");
+    const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.arrivedPickup(
       taskId,
       command,
-      requestId,
+      resolvedRequestId,
     );
-    return toApiSuccessEnvelope(task, requestId);
+    const actionReceipt = this.resolveDriverActionReceipt(
+      "driver_arrived_pickup",
+      task,
+      identity,
+      resolvedRequestId,
+      `Task ${task.taskId} arrived at pickup.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...task, actionReceipt } : task,
+      resolvedRequestId,
+    );
   }
 
   @Post("driver/tasks/:taskId/start")
@@ -1430,13 +1875,29 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "start");
+    const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.startDriverTask(
       taskId,
       command,
-      requestId,
+      resolvedRequestId,
     );
-    return toApiSuccessEnvelope(task, requestId);
+    const actionReceipt = this.resolveDriverActionReceipt(
+      "driver_start_task",
+      task,
+      identity,
+      resolvedRequestId,
+      `Task ${task.taskId} started.`,
+    );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...task, actionReceipt } : task,
+      resolvedRequestId,
+    );
   }
 
   @Post("driver/tasks/:taskId/complete")
@@ -1448,12 +1909,39 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "complete");
+    const resolvedRequestId = requestId?.trim() || randomUUID();
     const completedTask = await this.ownedMobilityService.completeDriverTask(
       taskId,
       command,
-      requestId,
+      resolvedRequestId,
     );
-    return toApiSuccessEnvelope(completedTask, requestId);
+    const actionReceipt =
+      completedTask.status === "proof_pending"
+        ? this.resolveDriverActionReceipt(
+            "driver_complete_task_proof_pending",
+            completedTask,
+            identity,
+            resolvedRequestId,
+            `Task ${completedTask.taskId} awaiting completion proof.`,
+            "accepted",
+          )
+        : this.resolveDriverActionReceipt(
+            "driver_complete_task",
+            completedTask,
+            identity,
+            resolvedRequestId,
+            `Task ${completedTask.taskId} completed.`,
+            "completed",
+          );
+    return toApiSuccessEnvelope(
+      actionReceipt ? { ...completedTask, actionReceipt } : completedTask,
+      resolvedRequestId,
+    );
   }
 }

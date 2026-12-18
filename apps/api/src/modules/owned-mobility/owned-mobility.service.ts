@@ -215,6 +215,7 @@ import {
   type PartnerBookingListScope,
 } from "./owned-mobility.repository";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
+import type { MatchingSuppressionScopeTarget } from "../incident/driver-ops-instruction";
 import { SandboxDispatchGateService } from "../sandbox-dispatch-gate/sandbox-dispatch-gate.service";
 import { VoiceBookingRepository } from "../voice-booking/voice-booking.repository";
 import { resolveVoiceOrderFence } from "../voice-booking/voice-order-fence";
@@ -537,6 +538,7 @@ const DISPATCH_MATCHING_TIMEOUT_DEFAULT_MS = 90_000;
 // reasons keep the existing anti-stranding fallback behaviour.
 const NON_BYPASSABLE_HARD_REASON_CODES: ReadonlySet<string> = new Set([
   "MISSING_AIRPORT_ELIGIBILITY",
+  "INCIDENT_MATCHING_SUPPRESSION",
 ]);
 
 /** In-memory twin of the repository's open-or-recent SQL predicate. */
@@ -7977,6 +7979,7 @@ export class OwnedMobilityService
           await this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
             driverId,
             tx,
+            this.resolveOrderMatchingSuppressionTarget(bundle.order),
           );
           await this.assertAssignmentEligibilityRecheck(
             bundle.order,
@@ -8098,6 +8101,8 @@ export class OwnedMobilityService
         this.afterMaybePromise(
           this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
             driverId,
+            undefined,
+            this.resolveOrderMatchingSuppressionTarget(order),
           ),
           () =>
             this.assertAssignmentEligibilityRecheck(
@@ -9345,12 +9350,50 @@ export class OwnedMobilityService
     return this.applyAcceptDriverTask(taskId, command, requestId);
   }
 
+  private isForwardedMirrorTask(
+    task: Pick<DriverTaskRecord, "sourcePlatform" | "orderId">,
+  ): boolean {
+    const platform = task.sourcePlatform?.trim();
+    return Boolean(
+      (platform && platform !== "drts") ||
+        this.forwarderSourceMap.has(task.orderId),
+    );
+  }
+
+  private assertOwnedDriverTaskActionAllowed(
+    task: Pick<
+      DriverTaskRecord,
+      "taskId" | "orderId" | "driverId" | "sourcePlatform"
+    >,
+    action: string,
+  ): void {
+    if (this.isForwardedMirrorTask(task)) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "ACTION_NOT_AUTHORIZED",
+        "Forwarded mirror tasks cannot execute owned-dispatch driver actions.",
+        {
+          driverId: task.driverId,
+          taskId: task.taskId,
+          orderId: task.orderId,
+          sourcePlatform:
+            task.sourcePlatform ??
+            this.forwarderSourceMap.get(task.orderId) ??
+            null,
+          action,
+          disabledReasonCode: "FORWARDED_TASK_OWNED_ACTION_FORBIDDEN",
+        },
+      );
+    }
+  }
+
   private async applyAcceptDriverTask(
     taskId: string,
     command: DriverAcceptTaskCommand,
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "accept");
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
     const now = new Date().toISOString();
@@ -9413,8 +9456,16 @@ export class OwnedMobilityService
             );
           }
           const lockedTask = bundle.task;
+          this.assertOwnedDriverTaskActionAllowed(lockedTask, "accept");
           this.assertDriverTaskTransition(lockedTask, "accepted");
           const currentOrder = bundle.order;
+          await this.assertDriverAcceptMatchingSuppressionClear(
+            lockedTask.driverId,
+            taskId,
+            currentOrder,
+            tx,
+            lockedTask.sourcePlatform,
+          );
           const updatedTask: DriverTaskRecord = {
             ...lockedTask,
             status: "accepted",
@@ -9485,7 +9536,16 @@ export class OwnedMobilityService
             { taskId },
           );
         }
+        this.assertOwnedDriverTaskActionAllowed(lockedTask, "accept");
         this.assertDriverTaskTransition(lockedTask, "accepted");
+        const currentOrder = this.requireOrder(lockedTask.orderId);
+        await this.assertDriverAcceptMatchingSuppressionClear(
+          lockedTask.driverId,
+          taskId,
+          currentOrder,
+          tx,
+          lockedTask.sourcePlatform,
+        );
 
         const updatedTask: DriverTaskRecord = {
           ...lockedTask,
@@ -9549,26 +9609,72 @@ export class OwnedMobilityService
       this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
       this.assertDriverTaskTransition(task, "accepted");
-      task.status = "accepted";
-      task.acceptedAt = command.acceptedAt;
-      assignment.status = "accepted";
-      assignment.acceptedAt = command.acceptedAt;
-      assignment.updatedAt = now;
-      order.status = "driver_accepted";
-      order.updatedAt = now;
-      const traceLog = this.appendTrace(order.orderId, "driver.accepted", {
-        taskId,
-        assignmentId: assignment.assignmentId,
-      });
-      await this.persistChangesRequired(
-        {
-          orders: [order],
-          dispatchAssignments: [assignment],
-          driverTasks: [task],
-          dispatchTraceLogs: [traceLog],
-        },
-        "accept_driver_task",
+      const finalizeInMemoryAccept = () => {
+        const latestTask = this.requireTask(taskId);
+        const latestAssignment = this.requireAssignment(
+          latestTask.assignmentId,
+        );
+        const latestOrder = this.requireOrder(latestTask.orderId);
+        this.assertDriverTaskTransition(latestTask, "accepted");
+        if (
+          latestTask.status === "accepted" &&
+          latestAssignment.status === "accepted"
+        ) {
+          return;
+        }
+        if (latestAssignment.status !== "assigned") {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
+            "This offer is no longer awaiting driver acceptance.",
+            {
+              assignmentId: latestAssignment.assignmentId,
+              status: latestAssignment.status,
+            },
+          );
+        }
+        latestTask.status = "accepted";
+        latestTask.acceptedAt = command.acceptedAt;
+        latestAssignment.status = "accepted";
+        latestAssignment.acceptedAt = command.acceptedAt;
+        latestAssignment.updatedAt = now;
+        latestOrder.status = "driver_accepted";
+        latestOrder.updatedAt = now;
+        const traceLog = this.appendTrace(
+          latestOrder.orderId,
+          "driver.accepted",
+          {
+            taskId,
+            assignmentId: latestAssignment.assignmentId,
+          },
+        );
+        return this.persistChangesRequired(
+          {
+            orders: [latestOrder],
+            dispatchAssignments: [latestAssignment],
+            driverTasks: [latestTask],
+            dispatchTraceLogs: [traceLog],
+          },
+          "accept_driver_task",
+        );
+      };
+      const maybeSuppressionPromise = this.afterMaybePromise(
+        this.assertDriverAcceptMatchingSuppressionClear(
+          task.driverId,
+          taskId,
+          order,
+          undefined,
+          task.sourcePlatform,
+        ),
+        finalizeInMemoryAccept,
       );
+      if (
+        maybeSuppressionPromise &&
+        typeof (maybeSuppressionPromise as PromiseLike<unknown>).then ===
+          "function"
+      ) {
+        await maybeSuppressionPromise;
+      }
     }
     await this.recordAudit(
       {
@@ -9607,6 +9713,7 @@ export class OwnedMobilityService
       );
     }
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "reject");
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
     const now = new Date().toISOString();
@@ -9664,6 +9771,7 @@ export class OwnedMobilityService
               { taskId },
             );
           }
+          this.assertOwnedDriverTaskActionAllowed(lockedTask, "reject");
           this.assertDriverTaskTransition(lockedTask, "rejected");
 
           const updatedTask: DriverTaskRecord = {
@@ -9815,6 +9923,7 @@ export class OwnedMobilityService
       );
     }
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "depart");
     const order = this.requireOrder(task.orderId);
     const repository = this.ownedMobilityRepository;
     if (
@@ -9836,6 +9945,7 @@ export class OwnedMobilityService
             { taskId },
           );
         }
+        this.assertOwnedDriverTaskActionAllowed(bundle.task, "depart");
         this.assertDriverTaskTransition(bundle.task, "enroute_pickup");
         const updatedTask = {
           ...this.cloneTask(bundle.task, bundle.order),
@@ -10630,6 +10740,7 @@ export class OwnedMobilityService
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "update_eta");
     const order = this.requireOrder(task.orderId);
 
     const prepare = (
@@ -10719,6 +10830,7 @@ export class OwnedMobilityService
                 { taskId },
               );
             }
+            this.assertOwnedDriverTaskActionAllowed(bundle.task, "update_eta");
             const prepared = prepare(bundle.task, bundle.order);
             prepared.updatedOrder.aggregateVersion =
               await repository.updateOrderWithCas(
@@ -10793,6 +10905,7 @@ export class OwnedMobilityService
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "arrived_pickup");
     if (command.waypointSequence !== undefined) {
       return this.recordOwnedWaypointVisit(
         taskId,
@@ -10877,6 +10990,7 @@ export class OwnedMobilityService
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "start");
     if (this.getOwnedTravelWaypoints(task, this.requireOrder(task.orderId))) {
       return this.recordOwnedWaypointVisit(
         taskId,
@@ -10987,6 +11101,7 @@ export class OwnedMobilityService
     }
 
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "complete");
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
 
@@ -11284,6 +11399,7 @@ export class OwnedMobilityService
     const dispatchJob = { ...params.bundle.dispatchJob };
     const assignment = { ...params.bundle.assignment };
     const task = this.cloneTask(params.bundle.task);
+    this.assertOwnedDriverTaskActionAllowed(task, "complete");
 
     // A terminal replay may return its prior result, but every new completion
     // (including proof_pending writes) must reconcile before changing capacity.
@@ -14674,11 +14790,17 @@ export class OwnedMobilityService
         }
       }
 
+      const suppressionTarget = this.resolveOrderMatchingSuppressionTarget(order);
       if (this.vehicleEligibilityService) {
         this.vehicleEligibilityService.assertDispatchAssignmentEligible(
           order,
           vehicleId,
           driverId,
+          {
+            platformCode: suppressionTarget.platformCode,
+            serviceBucket: suppressionTarget.serviceBucket,
+            failClosedOnUnknownScope: true,
+          },
         );
       } else {
         if (
@@ -14708,6 +14830,10 @@ export class OwnedMobilityService
           !this.regulatoryRegistryService.getDriverAvailability(
             driverId,
             order.serviceBucket,
+            {
+              platformCode: suppressionTarget.platformCode,
+              failClosedOnUnknownScope: true,
+            },
           )
         ) {
           throw new ApiRequestError(
@@ -16761,6 +16887,10 @@ export class OwnedMobilityService
     const operatingAuthorizationId =
       order.operatingAuthorizationId?.trim() || null;
     const hasOperatorContext = Boolean(operatingAuthorizationId);
+    const suppressionTarget = this.resolveOrderMatchingSuppressionTarget(order);
+    const requiresExplicitSuppressionContext =
+      hasOperatorContext || suppressionTarget.platformCode !== "drts";
+    const nowMs = Date.now();
     const candidates = this.vehicleEligibilityService
       ? this.vehicleEligibilityService.listEligibleSupply(
           this.vehicleEligibilityService.resolveServiceProductForOwnedOrder(
@@ -16768,6 +16898,11 @@ export class OwnedMobilityService
           ),
           {
             destination,
+            ...(suppressionTarget.serviceBucket
+              ? { serviceBucketOverride: suppressionTarget.serviceBucket }
+              : {}),
+            platformCode: suppressionTarget.platformCode,
+            failClosedOnUnknownScope: true,
             ...(hasOperatorContext
               ? {
                   operatingAuthorizationId,
@@ -16776,13 +16911,19 @@ export class OwnedMobilityService
               : {}),
           },
         )
-      : hasOperatorContext
+      : requiresExplicitSuppressionContext
         ? this.regulatoryRegistryService.getEligibleCandidates(
             order.serviceBucket,
             destination,
             {
-              operatingAuthorizationId,
-              auditRefusal: true,
+              ...(hasOperatorContext
+                ? {
+                    operatingAuthorizationId,
+                    auditRefusal: true,
+                  }
+                : {}),
+              platformCode: suppressionTarget.platformCode,
+              failClosedOnUnknownScope: true,
             },
           )
         : this.regulatoryRegistryService.getEligibleCandidates(
@@ -16797,6 +16938,13 @@ export class OwnedMobilityService
             order,
             candidate.vehicleId,
             candidate.driverId,
+          ) &&
+          !(
+            this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+              candidate.driverId,
+              nowMs,
+              suppressionTarget,
+            ) ?? false
           ),
       )
       .map((candidate) => ({
@@ -16899,20 +17047,30 @@ export class OwnedMobilityService
     const operatingAuthorizationId =
       order.operatingAuthorizationId?.trim() || null;
     const hasOperatorContext = Boolean(operatingAuthorizationId);
-    const candidates =
-      hasOperatorContext && !includeIneligible
-        ? this.regulatoryRegistryService.getEligibleCandidates(
-            order.serviceBucket,
-            destination,
-            {
-              operatingAuthorizationId,
-              auditRefusal: true,
-            },
-          )
-        : this.regulatoryRegistryService.getEligibleCandidates(
-            order.serviceBucket,
-            destination,
-          );
+    const suppressionTarget = this.resolveOrderMatchingSuppressionTarget(order);
+    const requiresExplicitSuppressionContext =
+      (hasOperatorContext && !includeIneligible) ||
+      suppressionTarget.platformCode !== "drts";
+    const nowMs = Date.now();
+    const candidates = requiresExplicitSuppressionContext
+      ? this.regulatoryRegistryService.getEligibleCandidates(
+          order.serviceBucket,
+          destination,
+          {
+            ...(hasOperatorContext && !includeIneligible
+              ? {
+                  operatingAuthorizationId,
+                  auditRefusal: true,
+                }
+              : {}),
+            platformCode: suppressionTarget.platformCode,
+            failClosedOnUnknownScope: true,
+          },
+        )
+      : this.regulatoryRegistryService.getEligibleCandidates(
+          order.serviceBucket,
+          destination,
+        );
     const sourcePlatform = this.forwarderSourceMap.get(order.orderId) ?? null;
 
     const evaluatedCandidates = await Promise.all(
@@ -16927,6 +17085,13 @@ export class OwnedMobilityService
               order,
               candidate.vehicleId,
               candidate.driverId,
+            ) &&
+            !(
+              this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+                candidate.driverId,
+                nowMs,
+                suppressionTarget,
+              ) ?? false
             ),
         )
         .map(async (candidate) => {
@@ -17040,6 +17205,122 @@ export class OwnedMobilityService
     }
 
     return null;
+  }
+
+  private assertDriverAcceptMatchingSuppressionClear(
+    driverId: string,
+    taskId: string,
+    order: OwnedOrderRecord,
+    executor?: Parameters<
+      RegulatoryRegistryService["assertCurrentMatchingSuppressionClear"]
+    >[1],
+    sourcePlatformFallback?: string | null,
+  ): void | Promise<void> {
+    const registry = this.regulatoryRegistryService as
+      | Partial<RegulatoryRegistryService>
+      | undefined;
+    if (!registry) {
+      return;
+    }
+    const baseTarget = this.resolveOrderMatchingSuppressionTarget(order);
+    const target = {
+      ...baseTarget,
+      platformCode:
+        baseTarget.platformCode ??
+        (sourcePlatformFallback?.trim() ? sourcePlatformFallback.trim() : null),
+    };
+    const mapSuppressionError = (error: unknown): never => {
+      if (
+        error instanceof ApiRequestError &&
+        error.code === "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT"
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this task.",
+          {
+            driverId,
+            taskId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+      throw error;
+    };
+    const assertFallbackClear = () => {
+      if (
+        typeof registry.hasActiveMatchingSuppression === "function" &&
+        registry.hasActiveMatchingSuppression(driverId, Date.now(), target)
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this task.",
+          {
+            driverId,
+            taskId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+    };
+    try {
+      if (typeof registry.assertCurrentMatchingSuppressionClear === "function") {
+        const result = registry.assertCurrentMatchingSuppressionClear(
+          driverId,
+          executor,
+          target,
+        );
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(result).catch(mapSuppressionError);
+        }
+        return;
+      }
+      if (typeof registry.prepareMatchingSuppressions === "function") {
+        const prepared = registry.prepareMatchingSuppressions(driverId);
+        if (
+          prepared &&
+          typeof (prepared as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(prepared).then(assertFallbackClear);
+        }
+      }
+      assertFallbackClear();
+    } catch (error) {
+      mapSuppressionError(error);
+    }
+  }
+
+  private resolveOrderMatchingSuppressionTarget(
+    order: Pick<OwnedOrderRecord, "orderId" | "serviceBucket"> & {
+      orderDomain?: OwnedOrderRecord["orderDomain"] | string | null;
+    },
+  ): MatchingSuppressionScopeTarget & {
+    platformCode: string | null;
+    serviceBucket: OwnedOrderRecord["serviceBucket"] | null;
+    failClosedOnUnknownScope: true;
+  } {
+    const forwardedPlatform =
+      this.forwarderSourceMap.get(order.orderId)?.trim() || null;
+    const normalizedDomain =
+      typeof order.orderDomain === "string"
+        ? order.orderDomain.trim().toLowerCase()
+        : null;
+    const platformCode =
+      forwardedPlatform ?? (normalizedDomain === "owned" ? "drts" : null);
+    const serviceBucket =
+      order.serviceBucket === "standard_taxi" ||
+      order.serviceBucket === "business_dispatch"
+        ? order.serviceBucket
+        : null;
+    return {
+      platformCode,
+      serviceBucket,
+      failClosedOnUnknownScope: true,
+    };
   }
 
   private findLatestTaskForOrder(orderId: string) {

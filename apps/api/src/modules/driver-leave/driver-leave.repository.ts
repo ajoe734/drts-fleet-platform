@@ -614,12 +614,14 @@ export class DriverLeaveRepository {
     executor?: { query: DatabaseService["query"] },
   ): Promise<void> {
     const sourceKey = leaveId;
+    const nowIso = new Date().toISOString();
     const suppressionRecord = {
       driverId,
       reason: "DRIVER_ON_LEAVE",
       leaveId,
       effectiveStart: startTime,
       effectiveEnd: endTime,
+      createdAt: nowIso,
     };
 
     if (this.isEnabled()) {

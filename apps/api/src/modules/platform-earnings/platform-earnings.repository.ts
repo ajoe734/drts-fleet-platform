@@ -141,6 +141,26 @@ export function resolvePlatformEarningsPeriodRange(
   };
 }
 
+// Non-UUID identities the driver-earnings demo/fallback seed recognizes
+// (see PlatformEarningsService's PLATFORM_EARNINGS_SEED/DEMO_DRIVER_ALIASES).
+// ops.phase1_platform_earnings_ledger.driver_id is a strict uuid column, so
+// handing one of these literal strings to Postgres throws 22P02
+// (invalid_text_representation). They are known, verified identities (not
+// arbitrary caller input), so the query binds SQL NULL for $1 instead: the
+// comparison `driver_id = NULL` is valid for a uuid column and simply never
+// matches, yielding zero rows through the normal success path rather than a
+// database error. The service's existing seeded in-memory fallback then
+// supplies this driver's breakdown. Any other identity (including a genuine
+// UUID, or an unrecognized non-UUID string) is passed through unchanged, so
+// real lookups and genuine SQL/connectivity failures are not masked and no
+// identity is ever substituted with another driver's data.
+const KNOWN_DEMO_DRIVER_IDENTITIES: ReadonlySet<string> = new Set([
+  "drv-demo-001",
+  "drv-demo-002",
+  "demo-driver",
+  "driver-demo-001",
+]);
+
 @Injectable()
 export class PlatformEarningsRepository {
   private readonly logger = new Logger(PlatformEarningsRepository.name);
@@ -158,6 +178,11 @@ export class PlatformEarningsRepository {
   ): Promise<PlatformEarningsAggregateItem[]> {
     const range = resolvePlatformEarningsPeriodRange(period, referenceDate);
     if (!this.isEnabled()) return [];
+    const queryDriverId: string | null = KNOWN_DEMO_DRIVER_IDENTITIES.has(
+      driverId,
+    )
+      ? null
+      : driverId;
     try {
       const result = await this.db!.query<PlatformEarningsAggregateRow>(
         `SELECT platform_code,
@@ -171,7 +196,9 @@ export class PlatformEarningsRepository {
          ${range ? "AND period_date >= $2::date AND period_date <= $3::date" : ""}
          GROUP BY platform_code, currency_code
          ORDER BY platform_code`,
-        range ? [driverId, range.startDate, range.endDate] : [driverId],
+        range
+          ? [queryDriverId, range.startDate, range.endDate]
+          : [queryDriverId],
       );
 
       return result.rows.map((row) => ({
