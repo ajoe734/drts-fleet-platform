@@ -3,10 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { HttpStatus, Injectable, OnModuleInit, Optional } from "@nestjs/common";
 
 import type {
+  ActionReceipt,
   AuditLogRecord,
   CreateIncidentCommand,
   CreateIncidentFromDispatchExceptionCommand,
   DriverMatchingSuppression,
+  DriverOpsInstruction,
   ExtendDriverMatchingSuppressionCommand,
   IncidentRecord,
   IncidentStatus,
@@ -17,9 +19,17 @@ import type {
   UpdateIncidentCommand,
 } from "@drts/contracts";
 
+import { toActionReceipt } from "../../common/action-receipt";
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import {
+  deriveDriverOpsInstructions,
+  isPersistedSuppressionActive,
+  mapPersistedSuppressionToPublic,
+  parsePersistedSuppressionRow,
+  type PersistedDriverMatchingSuppression,
+} from "./driver-ops-instruction";
 import {
   IncidentRepository,
   assertSameFleetIncidentReply,
@@ -86,7 +96,7 @@ type PersistSuppressionRecord = {
   incidentId: string;
   driverId: string;
   updatedAt: string;
-  suppression: DriverMatchingSuppression;
+  suppression: PersistedDriverMatchingSuppression;
 };
 
 @Injectable()
@@ -95,7 +105,7 @@ export class IncidentService implements OnModuleInit {
   private incidents: IncidentRecord[] = [];
   private timelines = new Map<string, IncidentTimelineEntry[]>();
   private recoveryActions = new Map<string, ServiceRecoveryActionRecord[]>();
-  private suppressions = new Map<string, DriverMatchingSuppression>();
+  private suppressions = new Map<string, PersistedDriverMatchingSuppression>();
   private complaintLinkOperations = new Map<string, Promise<void>>();
 
   constructor(
@@ -248,7 +258,13 @@ export class IncidentService implements OnModuleInit {
       ),
     ];
 
-    const suppressionWrite = this.maybeActivateSuppression(incident, now);
+    const suppressionWrite = this.maybeActivateSuppression(
+      incident,
+      now,
+      identity,
+      incident.relatedDriverId ? randomUUID() : undefined,
+    );
+    const createAuditId = suppressionWrite?.suppression.auditId ?? randomUUID();
     if (suppressionWrite) {
       timelineEntries.push(
         this.createTimelineEntry(
@@ -261,7 +277,11 @@ export class IncidentService implements OnModuleInit {
       );
     }
 
-    const decorated = this.decorateIncident(incident, identity);
+    const decorated = this.decorateIncident(
+      incident,
+      identity,
+      suppressionWrite?.suppression,
+    );
     const changes = {
       incidents: [decorated],
       timelines: timelineEntries,
@@ -276,11 +296,7 @@ export class IncidentService implements OnModuleInit {
           ...this.incidents.filter((entry) => entry.incidentId !== incidentId),
         ];
         this.timelines.set(incidentId, timelineEntries);
-        if (suppressionWrite)
-          this.suppressions.set(incidentId, {
-            ...suppressionWrite.suppression,
-          });
-        this.recordAudit(
+        const auditLog = this.recordAudit(
           {
             actorId: this.resolveActorId(identity, command.reportedBy),
             actorType: this.resolveAuditActorType(identity, "system"),
@@ -296,18 +312,49 @@ export class IncidentService implements OnModuleInit {
               relatedOrderId: command.relatedOrderId,
               relatedVehicleId: command.relatedVehicleId,
               relatedDriverId: command.relatedDriverId,
-              matchingSuppression: suppressionWrite?.suppression ?? null,
+              matchingSuppression: committed.matchingSuppression ?? null,
             },
           },
           requestId,
+          createAuditId,
         );
+        let returnedIncident = committed;
+        if (suppressionWrite) {
+          const persistedWithAudit: PersistedDriverMatchingSuppression = {
+            ...suppressionWrite.suppression,
+            auditId: auditLog.auditId,
+          };
+          this.suppressions.set(incidentId, persistedWithAudit);
+          if (committed.matchingSuppression) {
+            returnedIncident = {
+              ...committed,
+              matchingSuppression: {
+                ...committed.matchingSuppression,
+                auditId: auditLog.auditId,
+              },
+            };
+          }
+        }
+        const actionReceipt: ActionReceipt = {
+          ...toActionReceipt({
+            auditLog,
+            ...(requestId ? { actionId: requestId } : {}),
+            message: `Incident ${incidentId} created.`,
+          }),
+          requestId: auditLog.requestId,
+          actorId: auditLog.actorId,
+          actorType: auditLog.actorType,
+          tenantId: auditLog.tenantId,
+          actionName: "create_incident",
+          createdAt: auditLog.createdAt,
+        };
 
         this.opsDispatchEventsService?.publishIncidentCreated(
-          committed,
+          returnedIncident,
           requestId,
         );
 
-        return this.cloneIncident(committed);
+        return this.cloneIncident({ ...returnedIncident, actionReceipt });
       },
     };
   }
@@ -503,11 +550,23 @@ export class IncidentService implements OnModuleInit {
       updated.resolutionNote = command.resolutionNote;
     }
 
+    const updateAuditId = randomUUID();
+    const activePersistedSuppression = this.resolvePersistedSuppression(
+      updated,
+      { preferIncident: Boolean(current) },
+    );
     if (
       (updated.status === "resolved" || updated.status === "closed") &&
-      updated.matchingSuppression?.active
+      activePersistedSuppression &&
+      isPersistedSuppressionActive(activePersistedSuppression)
     ) {
-      suppressionWrite = this.liftSuppression(updated, now);
+      suppressionWrite = this.liftSuppression(
+        updated,
+        now,
+        activePersistedSuppression,
+        identity,
+        updateAuditId,
+      );
       timelineEntries.push(
         this.createTimelineEntry(
           incidentId,
@@ -519,7 +578,12 @@ export class IncidentService implements OnModuleInit {
       );
     }
 
-    const decorated = this.decorateIncident(updated, identity);
+    const decorated = this.decorateIncident(
+      updated,
+      identity,
+      suppressionWrite?.suppression ??
+        (current ? activePersistedSuppression : undefined),
+    );
     const changes = {
       incidents: [decorated],
       timelines: timelineEntries,
@@ -538,15 +602,19 @@ export class IncidentService implements OnModuleInit {
           committed,
           ...this.incidents.filter((entry) => entry.incidentId !== incidentId),
         ];
-        if (suppressionWrite)
-          this.suppressions.set(incidentId, {
-            ...suppressionWrite.suppression,
-          });
+        const committedPersisted =
+          suppressionWrite?.suppression ??
+          this.extractPersistedSuppressionFromIncident(committed);
+        if (committedPersisted) {
+          this.suppressions.set(incidentId, { ...committedPersisted });
+        } else if (current) {
+          this.suppressions.delete(incidentId);
+        }
         this.timelines.set(incidentId, [
           ...(this.timelines.get(incidentId) ?? []),
           ...timelineEntries,
         ]);
-        this.recordAudit(
+        const auditLog = this.recordAudit(
           {
             actorId: identity?.actorId ?? null,
             actorType: this.resolveAuditActorType(identity, "ops_user"),
@@ -563,14 +631,28 @@ export class IncidentService implements OnModuleInit {
             },
           },
           requestId,
+          updateAuditId,
         );
+        const actionReceipt: ActionReceipt = {
+          ...toActionReceipt({
+            auditLog,
+            ...(requestId ? { actionId: requestId } : {}),
+            message: `Incident ${incidentId} updated (${committed.status}).`,
+          }),
+          requestId: auditLog.requestId,
+          actorId: auditLog.actorId,
+          actorType: auditLog.actorType,
+          tenantId: auditLog.tenantId,
+          actionName: "update_incident",
+          createdAt: auditLog.createdAt,
+        };
 
         this.opsDispatchEventsService?.publishIncidentUpdated(
           committed,
           requestId,
         );
 
-        return this.cloneIncident(committed);
+        return this.cloneIncident({ ...committed, actionReceipt });
       },
     };
   }
@@ -631,34 +713,38 @@ export class IncidentService implements OnModuleInit {
     incident: IncidentRecord,
     identity: BootstrapRequestIdentity | null,
   ): IncidentRecord {
-    const suppression = incident.matchingSuppression;
-    // Same existing expiry rule, evaluated without mutating another command's
-    // suppression/recovery caches while an authoritative read is outstanding.
-    const matchingSuppression = suppression
-      ? {
-          ...suppression,
-          active:
-            suppression.active &&
-            suppression.liftedAt === null &&
-            new Date(suppression.expiresAt).getTime() > Date.now(),
-        }
+    const persisted = this.extractPersistedSuppressionFromIncident(incident);
+    const canExtend = this.hasRole(identity, "ops_manager");
+    const nowIso = new Date().toISOString();
+    const matchingSuppression = persisted
+      ? mapPersistedSuppressionToPublic(persisted, {
+          audience: "ops",
+          canExtend,
+        })
       : null;
-    const decorated = {
-      ...this.cloneIncident(incident),
+    const opsInstructions = this.deriveOpsInstructionsForIncident(
+      incident,
       matchingSuppression,
-      availableActions: this.buildAvailableActions(
-        matchingSuppression,
-        identity,
-      ),
+      nowIso,
+    );
+    const baseIncident = this.cloneIncident(incident);
+    delete baseIncident.opsInstructions;
+    delete baseIncident.availableActions;
+    const availableActions = this.buildAvailableActions(
+      matchingSuppression,
+      identity,
+    );
+    const decorated: IncidentRecord = {
+      ...baseIncident,
+      matchingSuppression,
+      ...(availableActions.length > 0 ? { availableActions } : {}),
+      ...(opsInstructions.length > 0 ? { opsInstructions } : {}),
     };
     if (
       !this.incidents.some((item) => item.incidentId === incident.incidentId)
     ) {
       this.incidents = [decorated, ...this.incidents];
-      if (incident.matchingSuppression)
-        this.suppressions.set(incident.incidentId, {
-          ...incident.matchingSuppression,
-        });
+      if (persisted) this.suppressions.set(incident.incidentId, persisted);
       this.recoveryActions.set(
         incident.incidentId,
         (incident.serviceRecoveryActions ?? []).map((action) => ({
@@ -1306,11 +1392,20 @@ export class IncidentService implements OnModuleInit {
         },
       );
     }
+    const preferIncidentSuppression = current
+      ? this.resolvePersistedSuppression(incident, { preferIncident: true })
+      : undefined;
     if (incident.relatedComplaintCaseNo === normalizedComplaintCaseNo) {
       return {
         changes: {},
         publish: () =>
-          this.cloneIncident(this.decorateIncident(incident, identity)),
+          this.cloneIncident(
+            this.decorateIncident(
+              incident,
+              identity,
+              preferIncidentSuppression,
+            ),
+          ),
       };
     }
 
@@ -1321,6 +1416,7 @@ export class IncidentService implements OnModuleInit {
         updatedAt: new Date().toISOString(),
       },
       identity,
+      preferIncidentSuppression,
     );
 
     const timelineEntry = this.createTimelineEntry(
@@ -1773,8 +1869,14 @@ export class IncidentService implements OnModuleInit {
     this.assertNonBlank(command.reason, "reason");
 
     const incident = current ?? this.require(incidentId);
-    const activeSuppression = incident.matchingSuppression;
-    if (!incident.relatedDriverId || !activeSuppression?.active) {
+    const activePersisted = this.resolvePersistedSuppression(incident, {
+      preferIncident: Boolean(current),
+    });
+    if (
+      !incident.relatedDriverId ||
+      !activePersisted ||
+      !isPersistedSuppressionActive(activePersisted)
+    ) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
         "MATCHING_SUPPRESSION_NOT_ACTIVE",
@@ -1783,23 +1885,28 @@ export class IncidentService implements OnModuleInit {
       );
     }
 
-    const nextExpiry = this.resolveSuppressionExpiry(
-      activeSuppression,
-      command,
-    );
+    const nextExpiry = this.resolveSuppressionExpiry(activePersisted, command);
     const now = new Date().toISOString();
-    const updatedSuppression: DriverMatchingSuppression = {
-      ...activeSuppression,
+    const extendAuditId = randomUUID();
+    const updatedPersisted: PersistedDriverMatchingSuppression = {
+      ...activePersisted,
       expiresAt: nextExpiry,
+      updatedAt: now,
+      auditId: extendAuditId,
     };
+    const updatedPublic = mapPersistedSuppressionToPublic(updatedPersisted, {
+      audience: "ops",
+      canExtend: true,
+    });
 
     const updated = this.decorateIncident(
       {
         ...incident,
-        matchingSuppression: updatedSuppression,
+        matchingSuppression: updatedPublic,
         updatedAt: now,
       },
       identity,
+      updatedPersisted,
     );
 
     const timelineEntry = this.createTimelineEntry(
@@ -1817,7 +1924,7 @@ export class IncidentService implements OnModuleInit {
           incidentId,
           driverId: incident.relatedDriverId,
           updatedAt: now,
-          suppression: updatedSuppression,
+          suppression: updatedPersisted,
         },
       ],
     };
@@ -1825,7 +1932,7 @@ export class IncidentService implements OnModuleInit {
       changes,
       publish: (actual?: IncidentRecord) => {
         const committed = actual ?? updated;
-        this.suppressions.set(incidentId, { ...updatedSuppression });
+        this.suppressions.set(incidentId, { ...updatedPersisted });
         this.incidents = [
           committed,
           ...this.incidents.filter((entry) => entry.incidentId !== incidentId),
@@ -1834,7 +1941,7 @@ export class IncidentService implements OnModuleInit {
           ...(this.timelines.get(incidentId) ?? []),
           timelineEntry,
         ]);
-        this.recordAudit(
+        const auditLog = this.recordAudit(
           {
             actorId: identity?.actorId ?? null,
             actorType: this.resolveAuditActorType(identity, "ops_user"),
@@ -1849,14 +1956,42 @@ export class IncidentService implements OnModuleInit {
             },
           },
           requestId,
+          extendAuditId,
         );
+        const persistedWithAudit: PersistedDriverMatchingSuppression = {
+          ...updatedPersisted,
+          auditId: auditLog.auditId,
+        };
+        this.suppressions.set(incidentId, persistedWithAudit);
+        const committedWithAudit: IncidentRecord = committed.matchingSuppression
+          ? {
+              ...committed,
+              matchingSuppression: {
+                ...committed.matchingSuppression,
+                auditId: auditLog.auditId,
+              },
+            }
+          : committed;
+        const actionReceipt: ActionReceipt = {
+          ...toActionReceipt({
+            auditLog,
+            ...(requestId ? { actionId: requestId } : {}),
+            message: `Matching suppression extended until ${nextExpiry}.`,
+          }),
+          requestId: auditLog.requestId,
+          actorId: auditLog.actorId,
+          actorType: auditLog.actorType,
+          tenantId: auditLog.tenantId,
+          actionName: "extend_matching_suppression",
+          createdAt: auditLog.createdAt,
+        };
 
         this.opsDispatchEventsService?.publishIncidentUpdated(
-          committed,
+          committedWithAudit,
           requestId,
         );
 
-        return this.cloneIncident(committed);
+        return this.cloneIncident({ ...committedWithAudit, actionReceipt });
       },
     };
   }
@@ -1886,9 +2021,9 @@ export class IncidentService implements OnModuleInit {
     timelineEntries: readonly IncidentTimelineEntry[],
     identity: BootstrapRequestIdentity | null = null,
   ) {
-    const suppression = incident.matchingSuppression;
-    if (suppression) {
-      this.suppressions.set(incident.incidentId, { ...suppression });
+    const persisted = this.extractPersistedSuppressionFromIncident(incident);
+    if (persisted) {
+      this.suppressions.set(incident.incidentId, persisted);
     }
 
     const decorated = this.decorateIncident(
@@ -1930,18 +2065,36 @@ export class IncidentService implements OnModuleInit {
     return this.cloneIncident(decorated);
   }
 
+  listDriverMatchingSuppressions(
+    driverId: string,
+    audience: "driver" | "ops" = "driver",
+    identity: BootstrapRequestIdentity | null = null,
+  ): DriverMatchingSuppression[] {
+    const normalizedDriverId = driverId.trim();
+    if (!normalizedDriverId) return [];
+    const canExtend =
+      audience === "ops" && this.hasRole(identity, "ops_manager");
+    const items: DriverMatchingSuppression[] = [];
+    for (const persisted of this.suppressions.values()) {
+      if (persisted.driverId !== normalizedDriverId) continue;
+      items.push(
+        mapPersistedSuppressionToPublic(persisted, {
+          audience,
+          canExtend,
+        }),
+      );
+    }
+    return items;
+  }
+
   private hydrateSuppressions(
-    suppressions: readonly DriverMatchingSuppression[],
+    suppressions: readonly PersistedDriverMatchingSuppression[],
   ) {
     for (const suppression of suppressions) {
-      if (!suppression.sourceIncidentId) {
+      if (!suppression.sourceKey) {
         continue;
       }
-      this.suppressions.set(suppression.sourceIncidentId, { ...suppression });
-      const incident = this.incidents.find(
-        (candidate) => candidate.incidentId === suppression.sourceIncidentId,
-      );
-      if (!incident?.relatedDriverId) continue;
+      this.suppressions.set(suppression.sourceKey, { ...suppression });
     }
     this.incidents = this.incidents.map((incident) =>
       this.decorateIncident(incident),
@@ -2028,8 +2181,26 @@ export class IncidentService implements OnModuleInit {
         ...action,
       })),
       matchingSuppression: incident.matchingSuppression
-        ? { ...incident.matchingSuppression }
+        ? {
+            ...incident.matchingSuppression,
+            ...(incident.matchingSuppression.releaseAction
+              ? { releaseAction: { ...incident.matchingSuppression.releaseAction } }
+              : {}),
+          }
         : null,
+      ...(incident.opsInstructions
+        ? {
+            opsInstructions: incident.opsInstructions.map((instruction) => ({
+              ...instruction,
+              availableActions: instruction.availableActions.map((action) => ({
+                ...action,
+              })),
+            })),
+          }
+        : {}),
+      ...(incident.actionReceipt
+        ? { actionReceipt: { ...incident.actionReceipt } }
+        : {}),
       ...(incident.availableActions
         ? {
             availableActions: incident.availableActions.map((action) => ({
@@ -2040,19 +2211,74 @@ export class IncidentService implements OnModuleInit {
     };
   }
 
+  private extractPersistedSuppressionFromIncident(
+    incident: IncidentRecord,
+  ): PersistedDriverMatchingSuppression | null {
+    if (!incident.matchingSuppression || !incident.relatedDriverId) {
+      return null;
+    }
+    return parsePersistedSuppressionRow({
+      source_incident_id: incident.incidentId,
+      driver_id: incident.relatedDriverId,
+      record: incident.matchingSuppression,
+    });
+  }
+
+  private resolvePersistedSuppression(
+    incident: IncidentRecord,
+    options?: { preferIncident?: boolean },
+  ): PersistedDriverMatchingSuppression | null {
+    if (options?.preferIncident) {
+      return this.extractPersistedSuppressionFromIncident(incident);
+    }
+    return (
+      this.suppressions.get(incident.incidentId) ??
+      this.extractPersistedSuppressionFromIncident(incident)
+    );
+  }
+
+  private deriveOpsInstructionsForIncident(
+    incident: IncidentRecord,
+    suppression: DriverMatchingSuppression | null,
+    nowIso: string = incident.updatedAt,
+  ): DriverOpsInstruction[] {
+    if (!incident.relatedDriverId || !suppression) {
+      return [];
+    }
+    return deriveDriverOpsInstructions({
+      driverId: incident.relatedDriverId,
+      suppressions: [suppression],
+      audience: "ops",
+      nowIso,
+    });
+  }
+
   private decorateIncident(
     incident: IncidentRecord,
     identity: BootstrapRequestIdentity | null = null,
+    persistedSuppressionOverride?: PersistedDriverMatchingSuppression | null,
   ): IncidentRecord {
     const recoveryActions =
       this.recoveryActions.get(incident.incidentId)?.map((action) => ({
         ...action,
       })) ?? incident.serviceRecoveryActions.map((action) => ({ ...action }));
-    const suppression = this.resolveSuppression(incident);
+    const suppression = this.resolveSuppression(
+      incident,
+      identity,
+      persistedSuppressionOverride,
+    );
+    const opsInstructions = this.deriveOpsInstructionsForIncident(
+      incident,
+      suppression,
+    );
+    const restIncident: IncidentRecord = { ...incident };
+    delete restIncident.opsInstructions;
+    delete restIncident.availableActions;
     return {
-      ...incident,
+      ...restIncident,
       serviceRecoveryActions: recoveryActions,
       matchingSuppression: suppression,
+      ...(opsInstructions.length > 0 ? { opsInstructions } : {}),
       ...(() => {
         const availableActions = this.buildAvailableActions(
           suppression,
@@ -2065,28 +2291,27 @@ export class IncidentService implements OnModuleInit {
 
   private resolveSuppression(
     incident: IncidentRecord,
+    identity: BootstrapRequestIdentity | null = null,
+    persistedSuppressionOverride?: PersistedDriverMatchingSuppression | null,
   ): DriverMatchingSuppression | null {
-    const suppression =
-      incident.matchingSuppression ??
-      this.suppressions.get(incident.incidentId) ??
-      null;
-    if (!suppression) {
+    const persisted =
+      persistedSuppressionOverride !== undefined
+        ? persistedSuppressionOverride
+        : this.resolvePersistedSuppression(incident);
+    if (!persisted) {
       return null;
     }
-
-    const active =
-      suppression.active &&
-      suppression.liftedAt === null &&
-      new Date(suppression.expiresAt).getTime() > Date.now();
-    const next = { ...suppression, active };
-    return next;
+    return mapPersistedSuppressionToPublic(persisted, {
+      audience: "ops",
+      canExtend: this.hasRole(identity, "ops_manager"),
+    });
   }
 
   private buildAvailableActions(
     suppression: DriverMatchingSuppression | null,
     identity: BootstrapRequestIdentity | null,
   ): ResourceActionDescriptor[] {
-    if (!suppression?.active) {
+    if (!suppression || suppression.status !== "active") {
       return [];
     }
 
@@ -2105,52 +2330,76 @@ export class IncidentService implements OnModuleInit {
   private maybeActivateSuppression(
     incident: IncidentRecord,
     nowIso: string,
+    identity: BootstrapRequestIdentity | null = null,
+    auditId?: string,
   ): PersistSuppressionRecord | null {
     if (!incident.relatedDriverId) {
       return null;
     }
 
-    const suppression: DriverMatchingSuppression = {
+    const expiresAt = new Date(
+      new Date(nowIso).getTime() + DRIVER_MATCHING_SUPPRESSION_DEFAULT_TTL_MS,
+    ).toISOString();
+    const persisted: PersistedDriverMatchingSuppression = {
+      sourceKey: incident.incidentId,
+      driverId: incident.relatedDriverId,
       active: true,
       reasonCode: "incident",
-      sourceIncidentId: incident.incidentId,
-      expiresAt: new Date(
-        new Date(nowIso).getTime() + DRIVER_MATCHING_SUPPRESSION_DEFAULT_TTL_MS,
-      ).toISOString(),
+      expiresAt,
       liftedAt: null,
+      updatedAt: nowIso,
+      createdAt: nowIso,
+      createdByActorId: this.resolveActorId(identity, incident.reportedBy),
+      ...(auditId ? { auditId } : {}),
+      reasonMessage: `Matching suppressed due to incident ${incident.incidentId}.`,
     };
-    incident.matchingSuppression = { ...suppression };
+    incident.matchingSuppression = mapPersistedSuppressionToPublic(persisted, {
+      audience: "ops",
+      canExtend: this.hasRole(identity, "ops_manager"),
+    });
     return {
       incidentId: incident.incidentId,
       driverId: incident.relatedDriverId,
       updatedAt: nowIso,
-      suppression,
+      suppression: persisted,
     };
   }
 
   private liftSuppression(
     incident: IncidentRecord,
     nowIso: string,
+    currentPersisted: PersistedDriverMatchingSuppression | null = null,
+    identity: BootstrapRequestIdentity | null = null,
+    auditId?: string,
   ): PersistSuppressionRecord | null {
-    if (!incident.relatedDriverId || !incident.matchingSuppression) {
+    if (!incident.relatedDriverId) {
       return null;
     }
-    const suppression: DriverMatchingSuppression = {
-      ...incident.matchingSuppression,
+    const base = currentPersisted ?? this.resolvePersistedSuppression(incident);
+    if (!base) {
+      return null;
+    }
+    const persisted: PersistedDriverMatchingSuppression = {
+      ...base,
       active: false,
       liftedAt: nowIso,
+      updatedAt: nowIso,
+      ...(auditId ? { auditId } : {}),
     };
-    incident.matchingSuppression = { ...suppression };
+    incident.matchingSuppression = mapPersistedSuppressionToPublic(persisted, {
+      audience: "ops",
+      canExtend: this.hasRole(identity, "ops_manager"),
+    });
     return {
       incidentId: incident.incidentId,
       driverId: incident.relatedDriverId,
       updatedAt: nowIso,
-      suppression,
+      suppression: persisted,
     };
   }
 
   private resolveSuppressionExpiry(
-    suppression: DriverMatchingSuppression,
+    suppression: Pick<PersistedDriverMatchingSuppression, "expiresAt">,
     command: ExtendDriverMatchingSuppressionCommand,
   ) {
     if (command.expiresAt) {
@@ -2279,12 +2528,16 @@ export class IncidentService implements OnModuleInit {
   private recordAudit(
     input: Omit<AuditLogRecord, "auditId" | "createdAt" | "requestId">,
     requestId?: string,
-  ) {
-    const log = { ...input };
+    auditId?: string,
+  ): AuditLogRecord {
+    const log = {
+      ...input,
+      ...(auditId ? { auditId } : {}),
+    };
     if (requestId) {
       (log as { requestId?: string }).requestId = requestId;
     }
-    this.auditNotificationService.recordAuditLog(log);
+    return this.auditNotificationService.recordAuditLog(log);
   }
 
   private assertValidCategory(

@@ -142,11 +142,13 @@ import type {
   DriverRejectTaskCommand,
   DriverStartTaskCommand,
   DriverStatementRecord,
+  DriverTaskListResponse,
   DriverTaskRecord,
   DriverLeaveQueryFilter,
   DriverLeaveRecord,
   DriverQuizAttemptDetail,
   DriverTrainingRecord,
+  UnifiedDriverTaskListResponse,
   UnifiedDriverTaskView,
   EmptyStateEnvelope,
   FleetDriverRosterItem,
@@ -1667,6 +1669,15 @@ export class ApiClient {
     );
   }
 
+  async listDriverTasksWithMeta(filters?: {
+    orderId?: string;
+  }): Promise<DriverTaskListResponse> {
+    const query = filters?.orderId
+      ? `?orderId=${encodeURIComponent(filters.orderId)}`
+      : "";
+    return this.get<DriverTaskListResponse>(`/api/driver/tasks${query}`);
+  }
+
   async listUnifiedDriverTasks(filters?: {
     driverId?: string;
   }): Promise<UnifiedDriverTaskView[]> {
@@ -1677,6 +1688,22 @@ export class ApiClient {
       ? `/api/driver/task-views?${query}`
       : "/api/driver/task-views";
     return this.getList<UnifiedDriverTaskView>(url);
+  }
+
+  async listUnifiedDriverTasksWithMeta(filters?: {
+    driverId?: string;
+  }): Promise<UnifiedDriverTaskListResponse> {
+    const params = new URLSearchParams();
+    if (filters?.driverId) params.set("driverId", filters.driverId);
+    const query = params.toString();
+    const url = query
+      ? `/api/driver/task-views?${query}`
+      : "/api/driver/task-views";
+    return this.get<UnifiedDriverTaskListResponse>(url);
+  }
+
+  async getDriverTask(taskId: string): Promise<DriverTaskRecord> {
+    return this.get<DriverTaskRecord>(`/api/driver/tasks/${taskId}`);
   }
 
   async getUnifiedDriverTask(
@@ -1712,26 +1739,52 @@ export class ApiClient {
     );
   }
 
-  async acceptTask(taskId: string, command: DriverAcceptTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/accept`, { body: command });
-  }
-
-  async rejectTask(taskId: string, command: DriverRejectTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/reject`, { body: command });
-  }
-
-  async departTask(taskId: string, command: DriverDepartTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/depart`, { body: command });
-  }
-
-  async arrivedPickupTask(taskId: string, command: DriverArrivedPickupCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/arrived_pickup`, {
+  async acceptTask(
+    taskId: string,
+    command: DriverAcceptTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/accept`, {
       body: command,
     });
   }
 
-  async startTask(taskId: string, command: DriverStartTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/start`, { body: command });
+  async rejectTask(
+    taskId: string,
+    command: DriverRejectTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/reject`, {
+      body: command,
+    });
+  }
+
+  async departTask(
+    taskId: string,
+    command: DriverDepartTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/depart`, {
+      body: command,
+    });
+  }
+
+  async arrivedPickupTask(
+    taskId: string,
+    command: DriverArrivedPickupCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(
+      `/api/driver/tasks/${taskId}/arrived_pickup`,
+      {
+        body: command,
+      },
+    );
+  }
+
+  async startTask(
+    taskId: string,
+    command: DriverStartTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/start`, {
+      body: command,
+    });
   }
 
   async completeTask(
@@ -1739,10 +1792,13 @@ export class ApiClient {
     command: DriverCompleteTaskCommand,
     options?: RequestOptions,
   ): Promise<DriverTaskRecord> {
-    return this.post(`/api/driver/tasks/${taskId}/complete`, {
-      body: command,
-      ...(options?.headers ? { headers: options.headers } : {}),
-    });
+    return this.post<DriverTaskRecord>(
+      `/api/driver/tasks/${taskId}/complete`,
+      {
+        body: command,
+        ...(options?.headers ? { headers: options.headers } : {}),
+      },
+    );
   }
 
   // ── Phase 2: Safety Operator ──
@@ -3090,17 +3146,25 @@ export class ApiClient {
 
   // ── Platform Earnings ──
 
-  async getPlatformEarningsSummary(): Promise<PlatformEarningsSummary> {
-    return this.get<PlatformEarningsSummary>("/api/platform-earnings/summary");
+  async getPlatformEarningsSummary(): Promise<
+    PlatformEarningsSummary & { refresh?: UiRefreshMetadata }
+  > {
+    return this.get<PlatformEarningsSummary & { refresh?: UiRefreshMetadata }>(
+      "/api/platform-earnings/summary",
+    );
   }
 
   async getPlatformEarningsByPlatform(
     period?: string,
-  ): Promise<PlatformEarningsByPlatformResponse> {
+  ): Promise<
+    PlatformEarningsByPlatformResponse & { refresh?: UiRefreshMetadata }
+  > {
     const url = period
       ? `/api/platform-earnings/by-platform?period=${encodeURIComponent(period)}`
       : "/api/platform-earnings/by-platform";
-    return this.get<PlatformEarningsByPlatformResponse>(url);
+    return this.get<
+      PlatformEarningsByPlatformResponse & { refresh?: UiRefreshMetadata }
+    >(url);
   }
 
   // ── Reporting & Filing ──
@@ -5168,8 +5232,10 @@ export class ApiClient {
     options?: {
       headers?: Record<string, string>;
     },
-  ) {
-    return this.post<SubmitDriverSosEventResult>("/api/driver/sos-events", {
+  ): Promise<SubmitDriverSosEventResult & { actionReceipt?: ActionReceipt }> {
+    return this.post<
+      SubmitDriverSosEventResult & { actionReceipt?: ActionReceipt }
+    >("/api/driver/sos-events", {
       body: command,
       ...(options?.headers ? { headers: options.headers } : {}),
     });

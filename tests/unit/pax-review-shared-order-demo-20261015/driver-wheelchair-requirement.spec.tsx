@@ -456,8 +456,7 @@ function createRequirementHarness(accessible: boolean) {
         });
       if (
         method === "GET" &&
-        (url.pathname === `/api/driver/tasks/${record.taskId}/order` ||
-          url.pathname === `/api/orders/${record.orderId}`)
+        url.pathname === `/api/driver/tasks/${record.taskId}/order`
       )
         return response(owned);
       if (
@@ -527,9 +526,9 @@ function createRequirementHarness(accessible: boolean) {
     completionRequests,
     paths,
     unexpected,
-    // Owned trips read their order through the task; forwarded trips read
-    // /api/orders/<orderId>.
-    async mount(orderPath = `/api/driver/tasks/${record.taskId}/order`) {
+    // Owned trips read their order through /api/driver/tasks/<taskId>/order;
+    // forwarded trips consume /api/driver/task-views without calling /api/orders/<orderId>.
+    async mount(expectedReadPath = `/api/driver/tasks/${record.taskId}/order`) {
       await initializeDriverIdentity();
       let mounted!: Mounted;
       await renderer.act(async () => {
@@ -539,7 +538,7 @@ function createRequirementHarness(accessible: boolean) {
       await waitForState(() =>
         expectTripShows(mounted, { taskId: "task-A", orderId: "order-task-A" }),
       );
-      await waitForState(() => expect(paths).toContain(orderPath));
+      await waitForState(() => expect(paths).toContain(expectedReadPath));
       expect(unexpected).toEqual([]);
       return mounted;
     },
@@ -660,6 +659,40 @@ function completeControl(mounted: Mounted) {
     "actual Trip complete button",
   );
 }
+function completeConfirmModal(mounted: Mounted) {
+  return one(
+    trip(mounted).findAll(
+      (node) => node.type === "Modal" && text(node).includes("確認完成行程"),
+    ),
+    "actual owned completion confirmation modal",
+  );
+}
+async function confirmOwnedCompletion(
+  mounted: Mounted,
+  h: { completionRequests: unknown[] },
+) {
+  await press(completeControl(mounted));
+  await waitForState(() => {
+    const modal = completeConfirmModal(mounted);
+    expect(text(modal)).toContain("確認送出這趟行程的完成資訊嗎？");
+  });
+  expect(h.completionRequests).toEqual([]);
+  const confirmBtn = one(
+    completeConfirmModal(mounted).findAll(
+      (node) => node.type === "NativeButton" && text(node) === "確認完成",
+    ),
+    "actual Trip complete confirm button",
+  );
+  await press(confirmBtn);
+  await waitForState(() => expect(h.completionRequests).toHaveLength(1));
+  await waitForState(() =>
+    expect(
+      trip(mounted).findAll(
+        (node) => node.type === "Modal" && text(node).includes("確認完成行程"),
+      ),
+    ).toHaveLength(0),
+  );
+}
 async function enterFare(mounted: Mounted, label: string, value: string) {
   const field = one(
     trip(mounted).findAll(
@@ -701,8 +734,8 @@ it("normal multi-taxi metered Trip explains the required fare before completing 
   await waitForState(() =>
     expect(completeControl(mounted).props.disabled).toBe(false),
   );
-  await press(completeControl(mounted));
-  await waitForState(() => expect(h.completionRequests).toHaveLength(1));
+  await confirmOwnedCompletion(mounted, h);
+  expect(h.completionRequests).toHaveLength(1);
   expect(h.completionRequests[0]).toMatchObject({
     taskId: h.record.taskId,
     body: {
@@ -717,6 +750,7 @@ it("normal multi-taxi metered Trip explains the required fare before completing 
   });
   expect(h.record.orderId).toBe(h.owned.orderId);
   await waitForState(() => expect(h.record.status).toBe("completed"));
+  expect(text(trip(mounted))).toContain("輪椅需求");
   expect(h.unexpected).toEqual([]);
 });
 
@@ -877,33 +911,64 @@ it("forwarded confirmed Trip warns once in plain Chinese when the platform repor
   h.view.syncIssueSummary =
     "Platform sync failed and is waiting for dispatch follow-up.";
   h.view.allowedActions = ["depart"];
-  const mounted = await h.mount(`/api/orders/${h.record.orderId}`);
-  await waitForState(() =>
-    expect(text(trip(mounted))).toContain("平台同步有問題，請聯絡派車台。"),
-  );
+  const mounted = await h.mount("/api/driver/task-views");
+  await waitForState(() => {
+    const visible = text(trip(mounted));
+    expect(visible).toContain(h.view.platformDisplayName);
+    expect(visible).toContain(h.view.pickupSummary);
+    expect(visible).toContain("平台同步有問題，請聯絡派車台。");
+  });
   const visible = text(trip(mounted));
   expect(visible.split("平台同步有問題").length - 1).toBe(1);
   expect(visible).not.toContain("Platform sync failed");
+  expect(h.paths).toContain("/api/driver/task-views");
+  expect(h.paths).not.toContain(`/api/orders/${h.record.orderId}`);
+  expect(h.paths).not.toContain(`/api/driver/tasks/${h.record.taskId}/order`);
   expect(h.unexpected).toEqual([]);
 });
 
 it("forwarded confirmed Trip shows no sync warning when the platform reports none", async () => {
   const h = forwardedHarness("accepted", "confirmed_by_platform");
   h.view.allowedActions = ["depart"];
-  const mounted = await h.mount(`/api/orders/${h.record.orderId}`);
+  const mounted = await h.mount("/api/driver/task-views");
+  await waitForState(() => {
+    const visible = text(trip(mounted));
+    expect(visible).toContain(h.view.platformDisplayName);
+    expect(visible).toContain(h.view.pickupSummary);
+    expect(visible).toContain(h.view.dropoffSummary);
+  });
   expect(text(trip(mounted))).not.toContain("平台同步有問題");
+  expect(h.paths).toContain("/api/driver/task-views");
+  expect(h.paths).not.toContain(`/api/orders/${h.record.orderId}`);
+  expect(h.paths).not.toContain(`/api/driver/tasks/${h.record.taskId}/order`);
   expect(h.unexpected).toEqual([]);
 });
 
 it("blocked forwarded offer explains itself with fixed Chinese copy, not the raw platform reason", async () => {
   const h = forwardedHarness("pending_acceptance", null);
   h.view.allowedActions = ["reject"];
+  h.view.availableActions = [
+    {
+      action: "accept",
+      enabled: false,
+      riskLevel: "low",
+      disabledReasonCode: "PLATFORM_SYNC_ISSUE",
+    },
+    {
+      action: "reject",
+      enabled: true,
+      riskLevel: "medium",
+    },
+  ];
   h.view.blockingReason =
     "Dispatch must verify platform confirmation before continuing.";
-  const mounted = await h.mount(`/api/orders/${h.record.orderId}`);
-  await waitForState(() =>
-    expect(text(trip(mounted))).toContain("平台同步有問題，請聯絡派車台。"),
-  );
+  const mounted = await h.mount("/api/driver/task-views");
+  await waitForState(() => {
+    const visible = text(trip(mounted));
+    expect(visible).toContain(h.view.platformDisplayName);
+    expect(visible).toContain(h.view.pickupSummary);
+    expect(visible).toContain("平台同步有問題，請聯絡派車台。");
+  });
   const visible = text(trip(mounted));
   expect(visible).not.toContain("Dispatch must verify");
   const accept = one(
@@ -913,6 +978,16 @@ it("blocked forwarded offer explains itself with fixed Chinese copy, not the raw
     "blocked platform accept",
   );
   expect(accept.props.disabled).toBe(true);
+  const reject = one(
+    trip(mounted).findAll(
+      (node) => node.type === "NativeButton" && text(node) === "婉拒平台訂單",
+    ),
+    "allowed platform reject",
+  );
+  expect(reject.props.disabled).not.toBe(true);
+  expect(h.paths).toContain("/api/driver/task-views");
+  expect(h.paths).not.toContain(`/api/orders/${h.record.orderId}`);
+  expect(h.paths).not.toContain(`/api/driver/tasks/${h.record.taskId}/order`);
   expect(h.unexpected).toEqual([]);
 });
 
@@ -928,8 +1003,8 @@ it("normal multi-taxi fixed-price Trip keeps its approved fare when completion f
   await waitForState(() =>
     expect(completeControl(mounted).props.disabled).toBe(false),
   );
-  await press(completeControl(mounted));
-  await waitForState(() => expect(h.completionRequests).toHaveLength(1));
+  await confirmOwnedCompletion(mounted, h);
+  expect(h.completionRequests).toHaveLength(1);
   expect(h.completionRequests[0]?.taskId).toBe(h.record.taskId);
   expect(h.completionRequests[0]?.body).not.toHaveProperty("fare");
   expect(h.completionRequests[0]?.body).not.toHaveProperty(
@@ -939,6 +1014,8 @@ it("normal multi-taxi fixed-price Trip keeps its approved fare when completion f
     currency: PLATFORM_CURRENCY,
     amountMinor: 12000,
   });
+  await waitForState(() => expect(h.record.status).toBe("completed"));
+  expect(text(trip(mounted))).toContain("輪椅需求");
   expect(h.unexpected).toEqual([]);
 });
 
@@ -1287,8 +1364,8 @@ it("normal Trip sends ordered arrival/departure commands for every repeated-plac
   expect(h.record.waypoints[2]!.lat).toBe(h.record.waypoints[0]!.lat);
   expect(h.record.waypoints[2]!.arrivedAt).not.toBeNull();
   expect(h.record.waypoints[3]!.departedAt).toBeNull();
-  await press(completeControl(mounted));
-  await waitForState(() => expect(h.completionRequests).toHaveLength(1));
+  await confirmOwnedCompletion(mounted, h);
+  expect(h.completionRequests).toHaveLength(1);
   expect(h.record.status).toBe("completed");
   expect(h.unexpected).toEqual([]);
 });
