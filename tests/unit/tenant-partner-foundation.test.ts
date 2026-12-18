@@ -252,7 +252,7 @@ describe("tenant partner foundation service", () => {
       partnerProgramId: "program-airport-alpha",
       partnerEntrySlug: "bank-demo-alpha-airport",
       verificationStatus: "eligible",
-      verificationReasonCode: "CARD_PROGRAM_MATCHED",
+      verificationReasonCode: "DEMO_CARD_PROGRAM_MATCHED",
       benefitReference: "benefit-bank_demo_alpha-2468",
       issuerAuthorizationRef: "issuer-auth-bank_demo_alpha-2468",
     });
@@ -288,14 +288,14 @@ describe("tenant partner foundation service", () => {
     // audit traceability; ineligibility is communicated via reasonCode/status.
     expect(rejected).toMatchObject({
       verificationStatus: "ineligible",
-      verificationReasonCode: "CARD_PROGRAM_NOT_ELIGIBLE",
+      verificationReasonCode: "DEMO_CARD_PROGRAM_NOT_ELIGIBLE",
     });
     // Reference-token verifications now derive benefitReference and
     // issuerAuthorizationRef from a hash of the token rather than echoing the
     // raw value back. Assert the eligibility status and the structural prefix.
     expect(acceptedByReference).toMatchObject({
       verificationStatus: "eligible",
-      verificationReasonCode: "REFERENCE_ACCEPTED",
+      verificationReasonCode: "DEMO_REFERENCE_ACCEPTED",
     });
     expect(acceptedByReference.benefitReference).toMatch(/^benefit-/);
     expect(acceptedByReference.issuerAuthorizationRef).toMatch(/^issuer-/);

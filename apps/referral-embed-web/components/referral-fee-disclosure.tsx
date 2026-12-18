@@ -10,6 +10,8 @@ import {
 import type { buildEmbedTheme } from "../lib/embed-presentation";
 import { useTranslation } from "../lib/i18n";
 
+import { referralFeeText } from "../lib/translations";
+
 type Theme = ReturnType<typeof buildEmbedTheme>;
 
 function primaryButton(theme: Theme, disabled: boolean) {
@@ -30,7 +32,7 @@ function primaryButton(theme: Theme, disabled: boolean) {
 }
 
 function ReferralFeeDisclosureContent({ theme }: { theme: Theme }) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   return (
     <div style={{ display: "grid", gap: 10 }}>
       <dl style={{ margin: 0 }}>
@@ -49,7 +51,9 @@ function ReferralFeeDisclosureContent({ theme }: { theme: Theme }) {
               fontSize: 13,
             }}
           >
-            <dt style={{ color: theme.muted }}>{label}</dt>
+            <dt style={{ color: theme.muted }}>
+              {referralFeeText(label, locale)}
+            </dt>
             <dd
               style={{
                 margin: 0,
@@ -58,7 +62,7 @@ function ReferralFeeDisclosureContent({ theme }: { theme: Theme }) {
                 textAlign: "right",
               }}
             >
-              {value}
+              {referralFeeText(value, locale)}
             </dd>
           </div>
         ))}
@@ -75,7 +79,7 @@ function ReferralFeeDisclosureContent({ theme }: { theme: Theme }) {
           lineHeight: 1.6,
         }}
       >
-        {PASSENGER_FREE_CANCELLATION_NOTICE}
+        {referralFeeText(PASSENGER_FREE_CANCELLATION_NOTICE, locale)}
       </p>
       <p style={{ margin: 0, fontSize: 12, color: theme.muted }}>
         {t("fees.support", { phone: PASSENGER_SUPPORT_PHONE })}
@@ -166,7 +170,7 @@ export function ReferralOrderFeeDisclosure({
   disabled: boolean;
   onChange: (value: boolean) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   return (
     <section aria-label={t("fees.order")} style={{ display: "grid", gap: 10 }}>
       <h2
@@ -222,7 +226,7 @@ export function ReferralOrderFeeDisclosure({
         }}
       >
         {PASSENGER_CONFIRMATION_ROWS.map((row) => (
-          <li key={row}>{row}</li>
+          <li key={row}>{referralFeeText(row, locale)}</li>
         ))}
       </ul>
       <p style={{ margin: 0, fontSize: 11.5, color: theme.muted }}>

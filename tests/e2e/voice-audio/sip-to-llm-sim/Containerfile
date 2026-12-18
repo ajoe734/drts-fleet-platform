@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.7
+
+ARG NODE_VERSION=22-bookworm-slim
+FROM node:${NODE_VERSION} AS base
+
+ENV CI=1 \
+    HUSKY=0 \
+    PNPM_HOME=/root/.local/share/pnpm
+ENV PATH=$PNPM_HOME:/node_modules/.bin:$PATH
+
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+
+WORKDIR /workspace
+
+FROM base AS deps
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json ./
+COPY patches/ patches/
+COPY packages/ packages/
+COPY apps/voice-media-worker/package.json apps/voice-media-worker/
+
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
+
+FROM deps AS build
+
+COPY apps/voice-media-worker/ apps/voice-media-worker/
+COPY tsconfig.base.json .
+
+RUN pnpm --filter @drts/contracts build && \
+    pnpm --filter @drts/voice-media-worker build
+
+RUN pnpm --filter @drts/voice-media-worker --prod deploy --legacy --config.allow-unused-patches=true /deploy/worker
+
+FROM node:${NODE_VERSION} AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      espeak-ng \
+      ffmpeg \
+      python3 \
+      python3-pip && \
+    pip3 install --no-cache-dir --break-system-packages edge-tts || true && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV NODE_ENV=production \
+    SIM_WORKER_ENTRYPOINT=/app/worker/dist/server.js
+
+WORKDIR /app
+
+COPY --from=build /deploy/worker/node_modules ./worker/node_modules
+COPY --from=build /deploy/worker/package.json ./worker/package.json
+COPY --from=build /workspace/apps/voice-media-worker/dist ./worker/dist
+
+COPY tools/voice-d2-live-provider/*.mjs ./d2-lib/
+
+COPY tests/e2e/voice-audio/sip-to-llm-sim/ ./sim/
+
+ENTRYPOINT ["node", "/app/sim/run-sip-to-llm-sim.mjs"]

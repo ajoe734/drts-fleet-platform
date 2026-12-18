@@ -70,12 +70,21 @@ afterEach(() => {
 });
 
 describe("Fleet document demo actual controls", () => {
-  it("exposes localized standalone navigation and enforces each preceding step", () => {
+  it("exposes localized standalone navigation only under the demo condition, and enforces each preceding step", () => {
     for (const locale of ["en", "zh"] as const) {
+      // FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: the simulated demo page
+      // must not appear in the production nav by default — only when the
+      // caller (the root layout, outside non-production tiers) explicitly
+      // opts in via `demoEnabled`.
       expect(
         buildFleetPortalNav(locale).find(
           (item) => item.key === "document-demo",
         ),
+      ).toBeUndefined();
+      expect(
+        buildFleetPortalNav(locale, undefined, {
+          demoEnabled: true,
+        }).find((item) => item.key === "document-demo"),
       ).toMatchObject({
         href: "/demo",
         label: expect.stringContaining("SIMULATION"),

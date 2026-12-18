@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       bureau_phones:
-        description: "JSON: eight distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching"
+        description: "JSON: nine distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching/crossAccount"
         required: false
         default: ""
         type: string
@@ -1122,6 +1122,8 @@ jobs:
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-mail-001 -p 'test_*.py' -v
       - name: Verify live invoice mail Python unit tests
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py' -v
+      - name: Verify linked PBX ELF inspector unit tests
+        run: timeout --signal=TERM --kill-after=10s 180s python3 -m unittest discover -s tests/unit/voice-pbx-release-build -p 'test_*.py' -v
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
       - id: filter
@@ -1329,7 +1331,14 @@ jobs:
     needs: [candidate, changes, unit-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: always()
+    # `!cancelled()`, not `always()`: when a newer push cancels this run, an
+    # `always()` job is still scheduled after the cancel and waits for a free
+    # runner. That kept the cancelled run alive in its concurrency group, so
+    # the PR's new run sat "pending" behind it for hours (2026-12-15: three
+    # PRs held this way while ~150 jobs were queued). Any failure upstream
+    # still runs this job; only a cancelled run skips it, and the ci-integ
+    # job below treats a skipped result here as a failure.
+    if: ${{ !cancelled() }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -1594,6 +1603,99 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
+      - name: Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-r03-postgres
+          shopt -s nullglob
+          files=(tests/integration/voice-customer-service/*r03-*.integration.test.ts)
+          shopt -u nullglob
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "VOICE-R03 PostgreSQL gate: no tests/integration/voice-customer-service/*r03-*.integration.test.ts files found" >&2
+            exit 1
+          fi
+          printf '%s\n' "${files[@]}"
+          printf '%s\n' "${files[@]}" > .artifacts/voice-r03-postgres/expected-files.txt
+          pnpm exec vitest run "${files[@]}" \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+
+          expected = [
+              line.strip()
+              for line in Path(".artifacts/voice-r03-postgres/expected-files.txt").read_text().splitlines()
+              if line.strip()
+          ]
+          if not expected:
+              raise SystemExit("VOICE-R03 PostgreSQL gate: expected file list is empty")
+
+          report = json.loads(Path(".artifacts/voice-r03-postgres/postgres-results.json").read_text())
+          total = report.get("numTotalTests", 0)
+          pending = report.get("numPendingTests", 0)
+          if total <= 0 or pending or not report.get("success"):
+              raise SystemExit(
+                  f'VOICE-R03 PostgreSQL gate: total={total}, pending={pending}, success={report.get("success")}'
+              )
+
+          test_results = report.get("testResults")
+          if not isinstance(test_results, list):
+              raise SystemExit("VOICE-R03 PostgreSQL gate: missing testResults array")
+
+          def normalize(name):
+              return name.replace("\\", "/") if isinstance(name, str) else name
+
+          actual_by_file = {}
+          for suite in test_results:
+              if not isinstance(suite, dict):
+                  raise SystemExit("VOICE-R03 PostgreSQL gate: malformed testResults entry")
+              name = normalize(suite.get("name"))
+              matched = [
+                  path for path in expected
+                  if isinstance(name, str) and (name == path or name.endswith("/" + path))
+              ]
+              if len(matched) != 1:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: unexpected or ambiguous suite name {name!r}")
+              if matched[0] in actual_by_file:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: duplicate suite for {matched[0]!r}")
+              actual_by_file[matched[0]] = suite
+
+          missing = sorted(set(expected) - set(actual_by_file))
+          extra = sorted(set(actual_by_file) - set(expected))
+          if missing or extra:
+              raise SystemExit(f"VOICE-R03 PostgreSQL gate: file list mismatch, missing={missing}, extra={extra}")
+
+          for path in expected:
+              suite = actual_by_file[path]
+              cases = suite.get("assertionResults")
+              if not isinstance(cases, list) or not cases:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} ran zero tests")
+              non_passed = [
+                  case.get("status") if isinstance(case, dict) else case
+                  for case in cases
+                  if not isinstance(case, dict) or case.get("status") != "passed"
+              ]
+              if non_passed:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} has non-passed case status {non_passed}")
+
+          summary = ", ".join(
+              f'{path}: {len(actual_by_file[path]["assertionResults"])} passed' for path in expected
+          )
+          print(f"VOICE-R03 PostgreSQL gate: {len(expected)} file(s) executed, zero skipped/pending -- {summary}")
+          PY_GATE
+      - name: Upload VOICE-R03 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-r03-postgres-${{ github.sha }}
+          path: .artifacts/voice-r03-postgres
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
       - name: Run integration tests
@@ -1821,9 +1923,18 @@ jobs:
 
   # This suite is independent from the API lifecycle exercised above. Running
   # it in a second runner removes a serialized 39-route tail from every CI run.
+  #
+  # The four ui-*-e2e jobs use over half of a full run's runner minutes. On a
+  # PR they wait, without holding a runner, until the environment
+  # `ui-e2e-after-approval` is approved; the GitHub bus does that once the
+  # reviewer has approved this exact SHA. `ci-integ` needs `e2e`, so the
+  # required check stays pending until they pass. The name is empty for pushes
+  # to dev and dispatches, which means no environment and no wait.
+  # See docs/ops/branch-strategy.md section 11.6.
   ui-route-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     services:
@@ -1859,6 +1970,9 @@ jobs:
       - name: Build API
         run: pnpm --filter @drts/api build
       - name: Run deterministic 39-route UI suite
+        env:
+          # Keep the map mock for healthy/outage and run localization on the seeded route API.
+          PARTNER_BOOKING_ROUTE_REGISTRY: "1"
         run: |
           PGPASSWORD=postgres psql \
             postgresql://postgres:postgres@localhost:5432/postgres \
@@ -1874,6 +1988,180 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which returned 403 Forbidden during apt-get update in ui-route-e2e
+          # (run 49128276754 / job 151141818605). Isolate only that proven external
+          # source across .list, .sources and mixed source files in this ephemeral
+          # runner while keeping all Ubuntu repositories and APT signature checks intact.
+          sudo python3 - /etc/apt <<'PY_ISOLATE_MS_APT'
+          import re
+          import sys
+          from pathlib import Path
+
+          apt_root = Path(sys.argv[1])
+          if not apt_root.is_dir():
+              sys.exit(f"APT directory not found: {apt_root}")
+
+          target_uri_re = re.compile(
+              r"(?i:https?://packages\.microsoft\.com)/ubuntu/24\.04/prod/?"
+          )
+
+
+          def is_target_uri(token: str) -> bool:
+              return bool(target_uri_re.fullmatch(token))
+
+
+          def disable_list_file(path: Path, *, allow_rename: bool) -> None:
+              original = path.read_text(encoding="utf-8")
+              lines = original.splitlines(keepends=True)
+              matched_indices: set[int] = set()
+              active_count = 0
+
+              for idx, line in enumerate(lines):
+                  code = line.split("#", 1)[0].strip()
+                  if not code:
+                      continue
+                  active_count += 1
+                  if any(is_target_uri(tok) for tok in code.split()):
+                      matched_indices.add(idx)
+
+              if not matched_indices:
+                  return
+
+              if allow_rename and active_count > 0 and len(matched_indices) == active_count:
+                  path.rename(path.with_name(f"{path.name}.disabled"))
+                  return
+
+              updated = [
+                  f"# {line}" if idx in matched_indices else line
+                  for idx, line in enumerate(lines)
+              ]
+              path.write_text("".join(updated), encoding="utf-8")
+
+
+          def disable_sources_file(path: Path) -> None:
+              original = path.read_text(encoding="utf-8")
+              lines = original.splitlines(keepends=True)
+
+              blocks: list[tuple[bool, list[str]]] = []
+              for line in lines:
+                  is_blank = line.strip() == ""
+                  if blocks and blocks[-1][0] == is_blank:
+                      blocks[-1][1].append(line)
+                  else:
+                      blocks.append((is_blank, [line]))
+
+              changed = False
+              non_comment_stanzas = 0
+              fully_disabled_stanzas = 0
+              rebuilt_blocks: list[list[str]] = []
+
+              for is_blank, block in blocks:
+                  if is_blank:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  has_field = any(
+                      not ln.lstrip().startswith("#") and ln.strip() != ""
+                      for ln in block
+                  )
+                  if not has_field:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  non_comment_stanzas += 1
+
+                  entries: list[tuple[str, str | None, list[str]]] = []
+                  last_field_idx: int | None = None
+                  for ln in block:
+                      if ln.lstrip().startswith("#"):
+                          entries.append(("comment", None, [ln]))
+                      elif ln[0] in (" ", "\t") and last_field_idx is not None:
+                          entries[last_field_idx][2].append(ln)
+                      elif ":" in ln:
+                          key = ln.split(":", 1)[0].strip().lower()
+                          last_field_idx = len(entries)
+                          entries.append(("field", key, [ln]))
+                      else:
+                          last_field_idx = None
+                          entries.append(("other", None, [ln]))
+
+                  already_disabled = False
+                  for kind, key, flines in entries:
+                      if kind == "field" and key == "enabled":
+                          val = "".join(flines).split(":", 1)[1].strip().lower()
+                          if val in ("no", "false", "0"):
+                              already_disabled = True
+                  if already_disabled:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  stanza_matched = False
+                  stanza_fully_removed = False
+                  new_entries: list[list[str]] = []
+
+                  for kind, key, flines in entries:
+                      if kind == "field" and key == "uris":
+                          raw_header, raw_value = flines[0].split(":", 1)
+                          combined_value = raw_value + "".join(flines[1:])
+                          uris = combined_value.split()
+                          kept = [u for u in uris if not is_target_uri(u)]
+                          if len(kept) != len(uris):
+                              stanza_matched = True
+                              if not kept:
+                                  stanza_fully_removed = True
+                              else:
+                                  nl = (
+                                      "\r\n"
+                                      if flines[-1].endswith("\r\n")
+                                      else ("\n" if flines[-1].endswith("\n") else "")
+                                  )
+                                  new_entries.append([f"{raw_header}: {' '.join(kept)}{nl}"])
+                                  continue
+                      new_entries.append(flines)
+
+                  if not stanza_matched:
+                      rebuilt_blocks.append(block)
+                      continue
+
+                  changed = True
+                  if stanza_fully_removed:
+                      fully_disabled_stanzas += 1
+                      commented = [
+                          ln if ln.lstrip().startswith("#") else f"# {ln}"
+                          for ln in block
+                      ]
+                      rebuilt_blocks.append(commented)
+                  else:
+                      rebuilt_blocks.append([ln for flines in new_entries for ln in flines])
+
+              if not changed:
+                  return
+
+              if non_comment_stanzas > 0 and fully_disabled_stanzas == non_comment_stanzas:
+                  path.rename(path.with_name(f"{path.name}.disabled"))
+                  return
+
+              path.write_text(
+                  "".join(ln for blk in rebuilt_blocks for ln in blk),
+                  encoding="utf-8",
+              )
+
+
+          sources_list = apt_root / "sources.list"
+          if sources_list.is_file():
+              disable_list_file(sources_list, allow_rename=False)
+
+          sources_dir = apt_root / "sources.list.d"
+          if sources_dir.is_dir():
+              for entry in sorted(sources_dir.iterdir()):
+                  if not entry.is_file():
+                      continue
+                  if entry.suffix == ".list":
+                      disable_list_file(entry, allow_rename=True)
+                  elif entry.suffix == ".sources":
+                      disable_sources_file(entry)
+          PY_ISOLATE_MS_APT
           pnpm exec playwright install --with-deps chromium
           pnpm exec playwright test -c playwright.deterministic-route-suite.config.ts
           pnpm exec playwright test -c playwright.tenant-map-booking.config.ts
@@ -1881,6 +2169,24 @@ jobs:
           pnpm exec playwright test -c playwright.concierge-map-booking.config.ts
           pnpm --filter @drts/passenger-app-web... build
           pnpm exec playwright test -c playwright.passenger-demo.config.ts
+      - name: Verify partner booking localization ran without skips
+        run: |
+          jq -e '
+            [.. | objects | select(.title == "partner booking localization smoke")
+             | .specs[] | .title as $title | .tests[]
+             | select(.projectName == "partner-booking-localization")
+             | {title: $title, status: .results[-1].status}]
+            | ., ((unique_by(.title) | length) >= 6 and all(.status == "passed"))
+          ' .artifacts/partner-booking-results.json
+      - name: Upload partner booking browser results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: partner-booking-browser-${{ github.run_id }}
+          path: .artifacts/partner-booking-results.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
       - name: Upload passenger demonstration browser results
         if: always()
         uses: actions/upload-artifact@v4
@@ -1927,6 +2233,7 @@ jobs:
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -2103,6 +2410,7 @@ jobs:
   ui-bureau-acceptance-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -2161,6 +2469,18 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which can return 403 Forbidden during apt-get update. Isolate only that
+          # unrelated external APT source so Playwright installs Chromium deps from
+          # Ubuntu packages without altering any Ubuntu repository or test step.
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+              sudo mv "$src" "${src}.disabled"
+            fi
+          done
+          if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+            sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
+          fi
           pnpm exec playwright install --with-deps chromium
       - name: Run OTP, cancellation, reliability, aftercare and matching bureau branches
         run: pnpm exec playwright test -c playwright.pax-bureau-acceptance.config.ts
@@ -2206,6 +2526,7 @@ jobs:
   ui-airport-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
+    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -2383,9 +2704,18 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: always()
+    # `!cancelled()`, not `always()`: when a newer push cancels this run, an
+    # `always()` job is still scheduled after the cancel and waits for a free
+    # runner. That kept the cancelled run alive in its concurrency group, so
+    # the PR's new run sat "pending" behind it for hours (2026-12-15: three
+    # PRs held this way while ~150 jobs were queued). Any failure upstream
+    # still runs this job; only a cancelled run skips it, and the ci-integ
+    # job below treats a skipped result here as a failure.
+    if: ${{ !cancelled() }}
     steps:
       - name: Aggregate E2E gates
+        env:
+          E2E_REQUIRED: ${{ needs.changes.outputs.e2e }}
         run: |
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
             echo "E2E skipped for an owner checkpoint draft."
@@ -2395,13 +2725,21 @@ jobs:
           for result in '${{ needs.cross-surface-e2e.result }}' '${{ needs.ui-route-e2e.result }}' '${{ needs.ui-shared-order-e2e.result }}' '${{ needs.ui-airport-shared-order-e2e.result }}' '${{ needs.ui-bureau-acceptance-e2e.result }}'; do
             case "$result" in
               success) ;;
-              skipped) echo "E2E skipped: no changed path can exercise it." ;;
+              skipped)
+                # A skip is a pass only when the classifier said so. Any other
+                # skip means a required suite never ran.
+                [ "$E2E_REQUIRED" = "false" ] || { echo "Required E2E gate was skipped"; exit 1; }
+                echo "E2E skipped: no changed path can exercise it." ;;
               *) echo "Required E2E gate failed: $result"; exit 1 ;;
             esac
           done
 
   # Aggregate job for branch-protection "required check" simplicity.
   ci-integ:
+    # A draft run passes without running the suite, so it must not report under
+    # the required name. When the PR is marked ready on the same commit, that
+    # old pass would satisfy branch protection until the real run's job exists.
+    name: ${{ github.event.pull_request.draft && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -2420,6 +2758,10 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Stays `always()`. ci-integ is a required check on dev, and GitHub
+    # reports a skipped job as a passing check, so `!cancelled()` here would
+    # let a cancelled run satisfy the requirement without any test running.
+    # In a cancelled run this job fails, because `e2e` is not "success".
     if: always()
     steps:
       - name: Aggregate

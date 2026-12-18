@@ -5,9 +5,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from common import config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES as ACTIVE_RUNTIME_STATUSES
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_ARCHIVE_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _git_capture(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -23,6 +26,7 @@ def _git_capture(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> 
         ["git", *args],
         cwd=str(repo_root),
         text=True,
+        errors="surrogateescape",
         capture_output=True,
         check=False,
         timeout=timeout,
@@ -76,11 +80,32 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     raw = supervisor_settings.get("worker_workspace_cleanup")
     settings = dict(raw) if isinstance(raw, dict) else {}
     if isinstance(overrides, dict):
+        # maintain_disk_guard prunes with the original settings immediately
+        # after cleanup. An override may tighten that limit, never waive it.
+        prune_limit = _archive_retention_limit(settings)
         settings.update(overrides)
+        cleanup_limit = _archive_retention_limit(settings)
+        if prune_limit and (not cleanup_limit or cleanup_limit > prune_limit):
+            settings["archive_max_total_bytes"] = prune_limit
     settings.setdefault("enabled", True)
     settings.setdefault("archive_dirty_worktrees", True)
     settings.setdefault("force_remove_dirty_worktrees_after_archive", True)
     settings.setdefault("archive_root", str(Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"))
+    # maintain_disk_guard asks for the original policy again after the sweep.
+    # Keep the writer's location available without overriding that policy.
+    guard = disk_guard_settings(config)
+    if "archive_root" in guard:
+        settings["_disk_guard_archive_root"] = guard["archive_root"]
+    # Pruning runs separately, even when worktree cleanup is disabled.
+    # The checkout owning the status file may differ from the running release.
+    try:
+        settings["_worktree_repo_root"] = str(config_path(config, "status_file").parent)
+    except KeyError:
+        settings["_worktree_repo_root"] = None
+    if overrides is None and "_pending_worktree_archives" in config:
+        # The guard passes only config between its cleanup and prune calls.
+        # Consume this sweep's reservations once, before the next regular cleanup.
+        settings["_reserved_archives"] = config.pop("_pending_worktree_archives")
     settings.setdefault("max_worktrees_removed_per_tick", 200)
     settings.setdefault("worktree_retention_days", 3.0)
     settings.setdefault("remove_dirty_worktrees", False)
@@ -90,7 +115,7 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     # Bound the dirty-worktree archive so it cannot grow without limit and fill
     # the disk (which would trip the disk guard and block ALL dispatch).
     settings.setdefault("archive_retention_days", 1.0)
-    settings.setdefault("archive_max_total_bytes", 2 * 1024 * 1024 * 1024)
+    settings.setdefault("archive_max_total_bytes", DEFAULT_ARCHIVE_MAX_TOTAL_BYTES)
     settings.setdefault("release_interval_seconds", 60.0)
     # `git worktree add` holds its own `locked: initializing` marker only for
     # the duration of the add, which this codebase caps at 90s. Anything still
@@ -146,27 +171,71 @@ def active_worker_workspace_roots(state: dict[str, Any]) -> set[str]:
     return roots
 
 
-def _registered_worktrees(repo_root: Path) -> list[dict[str, Any]]:
-    result = _git_capture(repo_root, ["worktree", "list", "--porcelain"], timeout=30.0)
-    if result.returncode != 0:
-        return []
-    records: list[dict[str, Any]] = []
-    current: dict[str, Any] = {}
-    for line in (result.stdout or "").splitlines():
-        if line.startswith("worktree "):
-            if current:
-                records.append(current)
-            current = {"path": line[len("worktree "):]}
-        elif line.startswith("branch "):
-            current["branch"] = line[len("branch "):]
-        elif line.startswith("HEAD "):
-            current["head"] = line[len("HEAD "):]
-        elif line.startswith("locked"):
-            current["locked"] = True
-            current["locked_reason"] = line[len("locked"):].strip() or None
-    if current:
-        records.append(current)
+def _diagnostic(message: str) -> str:
+    # Only escape at the log/state boundary. Filesystem operations and the
+    # JSON manifest need the original, reversible os.fsdecode spelling.
+    return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _worktree_admin_root(repo_root: Path) -> Path:
+    common = subprocess.check_output(
+        ["git", "rev-parse", "--git-common-dir"], cwd=repo_root, stderr=subprocess.PIPE, timeout=10.0,
+    )
+    return repo_root / os.fsdecode(common.removesuffix(b"\n")) / "worktrees"
+
+
+def worktree_entries(repo_root: Path) -> list[dict[str, str]]:
+    """Read Git's literal fields for both dispatch and cleanup.
+
+    Only NULs delimit fields and records. A path or lock reason can contain
+    newlines and arbitrary filesystem bytes. Flags such as a reasonless lock
+    have an empty value, distinct from an absent field.
+    """
+    result = subprocess.run(
+        ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo_root,
+        capture_output=True, check=True, timeout=30.0,
+    )
+    if result.stderr or not result.stdout.endswith(b"\0\0"):
+        raise OSError(f"incomplete worktree list: {os.fsdecode(result.stderr)[:160]}")
+    entries = []
+    for record in result.stdout[:-2].split(b"\0\0"):
+        entry: dict[str, str] = {}
+        for field in record.split(b"\0"):
+            key, _, value = os.fsdecode(field).partition(" ")
+            if not key or key in entry or (not entry and key != "worktree"):
+                raise ValueError(f"ambiguous worktree field: {field!r}")
+            entry[key] = value
+        if not Path(entry["worktree"]).is_absolute():
+            raise ValueError(f"invalid worktree path: {entry['worktree']!r}")
+        entries.append(entry)
+    return entries
+
+
+def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
+    """Require a complete, unambiguous inventory before recursive removal."""
+    records: dict[Path, str | None] = {}
+    for entry in worktree_entries(repo_root):
+        path = Path(entry["worktree"])
+        if path.resolve() != path or path in records:
+            raise ValueError(f"ambiguous worktree registration: {path!r}")
+        records[path] = entry.get("locked")
+    if repo_root not in records:
+        raise ValueError("worktree list missing canonical checkout")
+    # Git silently omits a linked checkout when it cannot read its gitdir
+    # pointer. Expect one record per admin directory plus the main checkout.
+    admin_root = _worktree_admin_root(repo_root)
+    try:
+        with os.scandir(admin_root) as entries:
+            linked = sum(entry.is_dir() for entry in entries)
+    except FileNotFoundError:
+        linked = 0
+    if len(records) != linked + 1:
+        raise ValueError(f"incomplete worktree list: expected {linked + 1}, got {len(records)}")
     return records
+
+
+def _ancestors(paths: Iterable[Path]) -> set[Path]:
+    return {parent for path in paths for parent in path.parents}
 
 
 GIT_INITIALIZING_LOCK_REASON = "initializing"
@@ -176,19 +245,16 @@ def _worktree_admin_dir(repo_root: Path, worktree: Path) -> Path | None:
     """Locate git's per-worktree admin directory (.git/worktrees/<name>)."""
     pointer = worktree / ".git"
     try:
-        text = pointer.read_text(encoding="utf-8").strip()
+        text = os.fsdecode(pointer.read_bytes()).removesuffix("\n")
     except OSError:
         text = ""
-    if text.startswith("gitdir:"):
-        return Path(text[len("gitdir:"):].strip())
+    if text.startswith("gitdir: "):
+        return worktree / text[len("gitdir: "):]
     # The worktree directory may already be gone while git still lists it.
-    common = _git_capture(repo_root, ["rev-parse", "--git-common-dir"], timeout=10.0)
-    if common.returncode != 0:
+    try:
+        candidate = _worktree_admin_root(repo_root) / worktree.name
+    except (OSError, subprocess.SubprocessError):
         return None
-    root = Path((common.stdout or "").strip())
-    if not root.is_absolute():
-        root = (repo_root / root).resolve()
-    candidate = root / "worktrees" / worktree.name
     return candidate if candidate.is_dir() else None
 
 
@@ -206,7 +272,7 @@ def _initializing_lock_age_seconds(repo_root: Path, worktree: Path) -> float | N
 def _release_dead_initializing_lock(
     repo_root: Path,
     worktree: Path,
-    record: dict[str, Any],
+    reason: str,
     settings: dict[str, Any],
 ) -> tuple[bool, str | None]:
     """Unlock a worktree stranded by an interrupted `git worktree add`.
@@ -221,7 +287,6 @@ def _release_dead_initializing_lock(
 
     Returns (released, detail-for-logging).
     """
-    reason = str(record.get("locked_reason") or "").strip().lower()
     if reason != GIT_INITIALIZING_LOCK_REASON:
         return False, None
     threshold = max(0.0, float(settings.get("initializing_lock_stale_seconds", 3600.0)))
@@ -235,7 +300,7 @@ def _release_dead_initializing_lock(
     return True, f"released dead initializing lock after {age / 3600.0:.1f}h"
 
 
-def _worktree_archive_root(settings: dict[str, Any]) -> Path:
+def _worktree_archive_path(settings: dict[str, Any]) -> Path:
     raw_value = settings.get("archive_root")
     if raw_value:
         root = Path(str(raw_value)).expanduser()
@@ -243,7 +308,109 @@ def _worktree_archive_root(settings: dict[str, Any]) -> Path:
         root = Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"
     if not root.is_absolute():
         root = Path(tempfile.gettempdir()) / root
-    return root.resolve()
+    return root
+
+
+def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) -> Path:
+    root = _worktree_archive_path(settings)
+    # Non-strict resolution can silently collapse "loop/.." to an unrelated
+    # parent. Only the writer may create a missing root, before resolving it.
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    return root.resolve(strict=True)
+
+
+def _archive_locations(path: Path) -> set[Path]:
+    # Veto removal both at the target (including a not-yet-created suffix)
+    # and at links needed to reach it through the configured path.
+    locations = {path.resolve(strict=False)}
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        for part in (current, *current.parents):
+            if part.name == "..":
+                # Traversing x/.. still requires x to exist.
+                locations.add(part.parent.resolve(strict=False))
+            if part.is_symlink():
+                link = part.parent.resolve(strict=True) / part.name
+                if link not in locations:
+                    locations.add(link)
+                    pending.append(link.parent / link.readlink())
+    return locations
+
+
+def _protected_archive_roots(config: dict[str, Any], cleanup_settings: dict[str, Any]) -> set[Path]:
+    # Either sweep can remove a tree holding the other sweep's snapshots.
+    # Include the current caller's overrides as well as both configured roots.
+    roots: set[Path] = set()
+    for settings in (worktree_cleanup_settings(config), disk_guard_settings(config), cleanup_settings):
+        if "archive_root" not in settings:
+            continue
+        try:
+            roots.update(_archive_locations(_worktree_archive_path(settings)))
+        except (OSError, RuntimeError, ValueError):
+            # The writer and pruner handle invalid roots with strict resolution.
+            continue
+    return roots
+
+
+def _archive_retention_limit(settings: dict[str, Any]) -> int:
+    return max(0, int(settings.get("archive_max_total_bytes", DEFAULT_ARCHIVE_MAX_TOTAL_BYTES) or 0))
+
+
+def _archive_size_bytes(path: Path, *, strict: bool) -> int:
+    # Pruning tolerates old files disappearing. Before removing a worktree,
+    # a partial count cannot establish that its snapshot fits.
+    def on_error(exc: OSError) -> None:
+        if strict:
+            raise exc
+
+    total = 0
+    for dirpath, _dirs, files in os.walk(path, onerror=on_error):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError as exc:
+                on_error(exc)
+    return total
+
+
+def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
+    """Enumerate snapshots at each configured level inside the pruning root."""
+    root = _worktree_archive_root(settings)
+    roots = [root]
+    protected = _archive_locations(_worktree_archive_path(settings))
+    if "_disk_guard_archive_root" in settings:
+        guard = {"archive_root": settings["_disk_guard_archive_root"]}
+        protected.update(_archive_locations(_worktree_archive_path(guard)))
+        try:
+            nested = _worktree_archive_root(guard)
+        except FileNotFoundError:
+            pass  # The first guard snapshot has not created its root yet.
+        else:
+            if root in nested.parents:
+                roots.append(nested)
+
+    # Take a fresh inventory after cleanup. A retained checkout can look
+    # exactly like an expired snapshot, including under a grouping directory.
+    repo_root = settings.get("_worktree_repo_root")
+    if not repo_root:
+        return []
+    registered = _registered_worktrees(Path(repo_root).resolve())
+    # Also protect the actual writer's root if an alias became unavailable.
+    protected.update(Path(name).parent for name in settings.get("_reserved_archives", {}))
+    # Precompute membership once, independent of the number of snapshots.
+    protected.update(registered)
+    protected.update(_ancestors(protected))
+    # A directory containing the other root is never a snapshot. Do not
+    # recurse into arbitrary directories (in particular, snapshot payloads).
+    return [
+        child
+        for parent in roots
+        if parent not in registered
+        for child in parent.iterdir()
+        if child not in protected
+    ]
 
 
 def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
@@ -256,33 +423,31 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     snapshots are only a best-effort recovery aid (the real work lives on the
     pushed branches/PRs), so we cap them by age then by total size.
     """
-    root = _worktree_archive_root(settings)
-    if not root.exists():
+    try:
+        children = _archive_snapshot_dirs(settings)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # Neither an unresolvable root nor an uncertain worktree inventory
+        # permits recursive deletion. Continue the rest of the disk guard.
         return {"removed": 0, "freed_bytes": 0}
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
-    max_total_bytes = max(0, int(settings.get("archive_max_total_bytes", 2 * 1024 * 1024 * 1024) or 0))
+    max_total_bytes = _archive_retention_limit(settings)
 
-    def _dir_size(path: Path) -> int:
-        total = 0
-        for dirpath, _dirs, files in os.walk(path):
-            for name in files:
-                try:
-                    total += os.path.getsize(os.path.join(dirpath, name))
-                except OSError:
-                    pass
-        return total
-
+    reserved = settings.get("_reserved_archives", {})
+    reserved_bytes = 0
     entries: list[tuple[Path, float, int]] = []
-    try:
-        children = list(root.iterdir())
-    except OSError:
-        return {"removed": 0, "freed_bytes": 0}
     for child in children:
+        # A just-removed tree must survive this prune even under clock skew
+        # or a retention period shorter than the sweep itself.
+        if str(child) in reserved:
+            reserved_bytes += reserved[str(child)]
+            continue
         try:
-            mtime = child.stat().st_mtime
+            info = child.lstat()
         except OSError:
             continue
-        entries.append((child, mtime, _dir_size(child)))
+        # An alias can point at a whole root or at an unrelated directory.
+        if stat.S_ISDIR(info.st_mode):
+            entries.append((child, info.st_mtime, _archive_size_bytes(child, strict=False)))
 
     removed = 0
     freed = 0
@@ -298,7 +463,7 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
             survivors.append((child, mtime, size))
 
     if max_total_bytes > 0:
-        total = sum(size for _child, _mtime, size in survivors)
+        total = reserved_bytes + sum(size for _child, _mtime, size in survivors)
         survivors.sort(key=lambda item: item[1])  # oldest first
         for child, _mtime, size in survivors:
             if total <= max_total_bytes:
@@ -310,33 +475,56 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     return {"removed": removed, "freed_bytes": freed}
 
 
-def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
-    commands = (
-        ["diff", "--name-only"],
-        ["diff", "--cached", "--name-only"],
-        ["ls-files", "--others", "--exclude-standard"],
+_UNTRACKED_ARGS = ("ls-files", "--others", "--exclude-standard")
+
+
+def _git_archive_paths(worktree: Path, args: tuple[str, ...]) -> list[str]:
+    result = subprocess.run(
+        ["git", *args, "-z"], cwd=worktree, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30.0, check=True,
     )
-    seen: set[str] = set()
-    paths: list[str] = []
-    for args in commands:
-        result = _git_capture(worktree, args, timeout=30.0)
-        if result.returncode != 0:
-            continue
-        for line in (result.stdout or "").splitlines():
-            candidate = line.strip()
-            if not candidate or candidate in seen:
-                continue
-            seen.add(candidate)
-            paths.append(candidate)
+    # Git can warn about unreadable directories and still exit successfully.
+    if args == _UNTRACKED_ARGS and result.stderr:
+        raise OSError(f"git ls-files: {os.fsdecode(result.stderr).strip()}")
+    if result.stdout and not result.stdout.endswith(b"\0"):
+        raise OSError(f"incomplete git {args[0]} -z output")
+    return [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+
+
+def _worktree_changed_paths_for_archive(worktree: Path) -> dict[str, bool]:
+    # Spend the copy budget on untracked files first. Git patches cannot
+    # restore them, even when a staged deletion also lists the same path.
+    paths = dict.fromkeys(_git_archive_paths(worktree, _UNTRACKED_ARGS), True)
+    for args in (("diff", "--name-only"), ("diff", "--cached", "--name-only")):
+        for name in _git_archive_paths(worktree, args):
+            paths.setdefault(name, False)
     return paths
 
 
-def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
-    warnings: list[str] = []
-    archive_root = _worktree_archive_root(settings)
+def _staged_archive_state(worktree: Path) -> bytes:
+    # Include modes and full object IDs so staging different bytes at the
+    # same path is visible without reading a second copy of the patch.
+    return subprocess.check_output(
+        ["git", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"],
+        cwd=worktree, stderr=subprocess.PIPE, timeout=30.0,
+    )
+
+
+def _resolve_archive_path(path: Path) -> Path:
+    # Strict resolution reports link loops even on versions of pathlib that
+    # otherwise return an unresolved path. Older versions raise RuntimeError.
     try:
-        archive_root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:
+        raise OSError(str(exc)) from exc
+
+
+def _archive_dirty_worktree(
+    worktree: Path, settings: dict[str, Any], *, batch: dict[str, int] | None = None,
+) -> tuple[Path | None, list[str]]:
+    try:
+        archive_root = _worktree_archive_root(settings, create=True)
+    except (OSError, RuntimeError, ValueError) as exc:
         return None, [f"archive root unavailable: {exc}"]
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -347,20 +535,70 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     except OSError as exc:
         return None, [f"archive directory unavailable: {exc}"]
 
+    # Only this attempt's directory belongs to us. A failed retry must not
+    # consume the retention budget of earlier, recoverable archives.
+    complete = False
+    try:
+        warnings = _write_worktree_archive(worktree, archive_dir, settings, batch=batch)
+        if warnings:
+            return None, warnings
+        complete = True
+        return archive_dir, warnings
+    finally:
+        if not complete:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+
+
+def _matches_archived_entry(worktree_root: Path, files_root: Path, entry: dict[str, Any]) -> bool:
+    source = worktree_root / entry["path"]
+    if not _resolve_archive_path(source.parent).is_relative_to(worktree_root):
+        return False
+    current = source.lstat()
+    if entry["kind"] == "symlink":
+        return stat.S_ISLNK(current.st_mode) and os.readlink(source) == entry["target"]
+
+    if not stat.S_ISREG(current.st_mode) or current.st_size != entry["size"]:
+        return False
+    destination = files_root / entry["path"]
+    saved = destination.lstat()
+    if saved.st_mode != current.st_mode or saved.st_size != current.st_size:
+        return False
+    # A rewrite can preserve both length and mtime. Compare actual bytes
+    # without buffering the whole file, even when copy limits are disabled.
+    with source.open("rb") as live, destination.open("rb") as copy:
+        while chunk := live.read(128 * 1024):
+            if copy.read(len(chunk)) != chunk:
+                return False
+        return not copy.read(1)
+
+
+def _write_worktree_archive(
+    worktree: Path, archive_dir: Path, settings: dict[str, Any], *, batch: dict[str, int] | None = None,
+) -> list[str]:
+    warnings: list[str] = []
+    # Classify before either patch. A later git add must never turn a
+    # required copy into an optional one. Check the index across the listing
+    # too, since an add can race the very first ls-files.
+    staged = _staged_archive_state(worktree)
+    paths = _worktree_changed_paths_for_archive(worktree)
     snapshots = (
         (["status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
         (["diff", "--binary", "--full-index"], "git-diff.patch"),
         (["diff", "--cached", "--binary", "--full-index"], "git-diff-cached.patch"),
-        (["ls-files", "--others", "--exclude-standard"], "untracked.txt"),
+        (_UNTRACKED_ARGS, "untracked.txt"),
     )
     for args, filename in snapshots:
-        result = _git_capture(worktree, args, timeout=60.0)
+        # A Git text hunk may contain arbitrary bytes and CRLF. Route the
+        # subprocess directly to disk, without buffering a tree-sized patch.
         try:
-            (archive_dir / filename).write_text(result.stdout or result.stderr or "", encoding="utf-8")
-        except OSError as exc:
-            warnings.append(f"{filename}: {exc}")
-        if result.returncode != 0:
-            warnings.append(f"{' '.join(args)} exited {result.returncode}")
+            with (archive_dir / filename).open("xb") as snapshot:
+                subprocess.run(
+                    ["git", *args], cwd=worktree, stdout=snapshot, stderr=subprocess.DEVNULL,
+                    timeout=60.0, check=True,
+                )
+                os.fsync(snapshot.fileno())
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [f"{filename}: {exc}"]
 
     max_files = max(0, int(settings.get("max_copied_files_per_archive", 200)))
     max_file_bytes = max(0, int(settings.get("max_copied_file_bytes", 2 * 1024 * 1024)))
@@ -376,27 +614,34 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     }
     files_root = archive_dir / "files"
 
-    for rel_path in _worktree_changed_paths_for_archive(worktree):
+    worktree_root = _resolve_archive_path(worktree)
+    for rel_path in paths:
         source = worktree / rel_path
-        if not _path_is_within(source.parent, worktree):
+        # Check the parent first so a leaf symlink is archived as a link.
+        try:
+            parent = _resolve_archive_path(source.parent)
+        except (FileNotFoundError, NotADirectoryError):
+            # A tracked deletion can remove the entire directory.
+            manifest["skipped_files"].append({"path": rel_path, "reason": "missing"})
+            continue
+        if not parent.is_relative_to(worktree_root):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
             continue
         if source.is_symlink():
             try:
                 target = os.readlink(source)
             except OSError as exc:
-                target = f"<unreadable: {exc}>"
+                return [f"readlink {rel_path}: {exc}"]
             manifest["copied_files"].append({"path": rel_path, "kind": "symlink", "target": target})
             copied_entries += 1
             continue
         if not source.exists():
             manifest["skipped_files"].append({"path": rel_path, "reason": "missing"})
             continue
-        if source.is_dir():
-            manifest["skipped_files"].append({"path": rel_path, "reason": "directory"})
+        if not source.is_file():
+            manifest["skipped_files"].append({"path": rel_path, "reason": "not_regular_file"})
             continue
-        resolved = source.resolve()
-        if not _path_is_within(resolved, worktree):
+        if not _resolve_archive_path(source).is_relative_to(worktree_root):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
             continue
         if max_files and copied_entries >= max_files:
@@ -405,8 +650,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         try:
             size = source.stat().st_size
         except OSError as exc:
-            manifest["skipped_files"].append({"path": rel_path, "reason": f"stat_failed: {exc}"})
-            continue
+            return [f"stat {rel_path}: {exc}"]
         if max_file_bytes and size > max_file_bytes:
             manifest["skipped_files"].append({"path": rel_path, "reason": f"file_too_large:{size}"})
             continue
@@ -418,72 +662,143 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
         except OSError as exc:
-            manifest["skipped_files"].append({"path": rel_path, "reason": f"copy_failed: {exc}"})
-            continue
+            return [f"copy {rel_path}: {exc}"]
         manifest["copied_files"].append({"path": rel_path, "kind": "file", "size": size})
         copied_entries += 1
         copied_bytes += size
 
+    missed = [entry for entry in manifest["skipped_files"] if paths[entry["path"]]]
+    if missed:
+        return [f"{len(missed)} untracked paths not archived ({missed[0]['reason']})"]
+
     manifest["copied_bytes"] = copied_bytes
+    manifest_path = archive_dir / "manifest.json"
+    manifest_text = json.dumps(manifest, ensure_ascii=True, indent=2) + "\n"
     try:
-        (archive_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        manifest_path.write_text(manifest_text, encoding="utf-8")
     except OSError as exc:
-        warnings.append(f"manifest.json: {exc}")
-    return archive_dir, warnings
+        return [f"manifest.json: {exc}"]
+
+    # The disk guard prunes immediately after cleanup. Count the whole
+    # snapshot, including both patches and metadata, against its own limit.
+    # Older snapshots may be evicted, but not earlier copies from this sweep.
+    retention_limit = _archive_retention_limit(settings)
+    size = 0
+    if retention_limit:
+        size = _archive_size_bytes(archive_dir, strict=True)
+        reserved = sum(batch.values()) if batch else 0
+        if reserved + size > retention_limit:
+            detail = f" plus {reserved} reserved" if reserved else ""
+            return [f"snapshot size {size}{detail} exceeds archive_max_total_bytes {retention_limit}"]
+
+    # Untracked files have no patch to fall back on. Verify both membership
+    # and contents while the caller can still roll back this attempt.
+    archived = {entry["path"]: entry for entry in manifest["copied_files"] if paths[entry["path"]]}
+    if set(_git_archive_paths(worktree, _UNTRACKED_ARGS)) != archived.keys():
+        return ["untracked paths changed during archive"]
+    for name, entry in archived.items():
+        try:
+            if not _matches_archived_entry(worktree_root, files_root, entry):
+                return [f"untracked path differs from archive: {name!r}"]
+        except OSError as exc:
+            return [f"cannot verify untracked path {name!r}: {exc}"]
+    # Symlink targets are recoverable only from this file.
+    if manifest_path.read_text(encoding="utf-8") != manifest_text:
+        return ["manifest.json differs from the recorded archive"]
+    if _staged_archive_state(worktree) != staged:
+        return ["Git index changed during archive"]
+    if batch is not None:
+        batch[str(archive_dir)] = size
+    return warnings
 
 
 def _cleanup_registered_worktree(
     repo_root: Path,
     worktree: Path,
     settings: dict[str, Any],
+    *,
+    batch: dict[str, int] | None = None,
+    ancestors: set[Path] | None = None,
 ) -> dict[str, Any]:
-    status = _git_capture(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
-    if status.returncode != 0:
-        message = (status.stderr or status.stdout or "").strip().replace("\n", " | ")
-        return {"removed": False, "archived": None, "warning": None, "error": message[:240]}
-
+    try:
+        # The sweep shares one inventory. Standalone calls must establish
+        # the same boundary before Git can recursively remove a directory.
+        if ancestors is None:
+            registered = _registered_worktrees(repo_root.resolve())
+            worktree = worktree.resolve()
+            if worktree not in registered:
+                raise ValueError("unknown worktree")
+            ancestors = _ancestors(registered)
+        if worktree in ancestors:
+            raise ValueError("contains another registered worktree")
+        # A surviving directory with a missing .git file is not a missing
+        # checkout. Git might otherwise report the enclosing repo's status.
+        if worktree != repo_root and not stat.S_ISREG((worktree / ".git").lstat().st_mode):
+            raise ValueError("expected a linked worktree .git file")
+        status = _git_capture(
+            worktree, ["-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=all"],
+            timeout=30.0,
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(str(exc))[:240]}
     dirty = bool((status.stdout or "").strip())
-    archive_dir: Path | None = None
-    warnings: list[str] = []
-    if dirty and bool(settings.get("archive_dirty_worktrees", True)):
-        archive_dir, warnings = _archive_dirty_worktree(worktree, settings)
+    # Git can report an empty status and exit zero after failing to read a
+    # directory. Even a non-forced remove can then discard the worktree index.
+    if status.returncode != 0 or (not dirty and status.stderr):
+        message = (status.stderr or status.stdout or "").strip().replace("\n", " | ")
+        return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(message)[:240]}
 
+    archive_dir: Path | None = None
+    if dirty:
+        # The two sweeps can have different policies. Never let one discard
+        # work that the other could not archive, even with removal enabled.
+        if not settings.get("archive_dirty_worktrees", True):
+            return {"removed": False, "archived": None, "skipped": True, "warning": None, "error": None}
+        try:
+            archive_dir, warnings = _archive_dirty_worktree(worktree, settings, batch=batch)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            archive_dir, warnings = None, [str(exc)]
+        if archive_dir is None or warnings:
+            # No removal, even with force enabled. Other worktrees can still be checked.
+            message = " | ".join(warnings[:2]) or "incomplete archive"
+            error = _diagnostic(f"archive: {message}")[:240]
+            return {"removed": False, "archived": None, "warning": None, "error": error}
+
+    return _remove_worktree(repo_root, worktree, settings, archive_dir)
+
+
+def _remove_worktree(
+    repo_root: Path, worktree: Path, settings: dict[str, Any], archive_dir: Path | None,
+) -> dict[str, Any]:
     command = ["worktree", "remove"]
     force_remove = bool(
         settings.get("force_remove_dirty_worktrees_after_archive", True)
         or settings.get("remove_dirty_worktrees", False)
     )
-    if dirty and force_remove:
+    if archive_dir is not None and force_remove:
         command.append("--force")
     command.append(str(worktree))
-    result = _git_capture(repo_root, command, timeout=60.0)
-    if result.returncode != 0:
-        message = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        if warnings:
-            message = f"{message} | archive: {' | '.join(warnings[:2])}"
-        return {
-            "removed": False,
-            "archived": str(archive_dir) if archive_dir else None,
-            "warning": None,
-            "error": message[:240],
-        }
-
-    warning_message = " | ".join(warnings[:2])[:240] if warnings else None
+    error = None
+    try:
+        result = _git_capture(repo_root, command, timeout=60.0)
+        if result.returncode != 0:
+            error = (result.stderr or result.stdout or "git worktree remove failed").strip().replace("\n", " | ")
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = str(exc)
     return {
-        "removed": True,
+        "removed": error is None,
         "archived": str(archive_dir) if archive_dir else None,
-        "warning": warning_message,
-        "error": None,
+        "warning": None,
+        "error": _diagnostic(error)[:240] if error is not None else None,
     }
 
 
 SESSION_CLAIM_FILENAME = ".orchestrator-session"
 
 
-def _protected_worktree(path: Path, repo_root: Path, active_roots: set[str]) -> str | None:
+def _protected_worktree(
+    path: Path, repo_root: Path, active_roots: set[str], archive_roots: set[Path],
+) -> str | None:
     """Why this worktree must not be reclaimed, or None if it may be.
 
     Reclamation used to ask "is this under .artifacts/worktrees/auto?" and skip
@@ -505,6 +820,9 @@ def _protected_worktree(path: Path, repo_root: Path, active_roots: set[str]) -> 
         return "canonical checkout"
     if str(path) in active_roots:
         return "active worker workspace"
+    # Even a clean worktree can contain the only copy under an ignored path.
+    if any(root.is_relative_to(path) for root in archive_roots):
+        return "worktree archive"
     # The supervisor executes from a release worktree. Removing one pulls the
     # code out from under the running process.
     if _path_is_within(path, repo_root / ".artifacts" / "releases"):
@@ -520,9 +838,20 @@ def _protected_worktree(path: Path, repo_root: Path, active_roots: set[str]) -> 
     # answer stays with the thing being protected rather than in a list here
     # that the next location would escape. Removing the file gives the tree
     # back; the sweep needs no further knowledge of who claimed it.
-    if (path / SESSION_CLAIM_FILENAME).exists():
-        return "claimed by a session"
-    return None
+    try:
+        (path / SESSION_CLAIM_FILENAME).lstat()
+    except FileNotFoundError:
+        return None
+    return "claimed by a session"
+
+
+def _worktree_root_stat(path: Path) -> os.stat_result | None:
+    # Git marks even an existing checkout "prunable" on EACCES. Only ENOENT
+    # on the root itself permits removal of a stale registration.
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
 
 
 def _cleanup_registered_worker_worktrees(
@@ -574,27 +903,46 @@ def _cleanup_registered_worker_worktrees(
 
     max_removed = max(0, int(cleanup_settings.get("max_worktrees_removed_per_tick", 200)))
     active_roots = active_worker_workspace_roots(state)
+    archive_roots = _protected_archive_roots(config, cleanup_settings)
+    batch: dict[str, int] | None = {} if respect_retention else None
     checked = removed = skipped = failed = archived = unlocked = 0
     errors: list[str] = []
     warnings: list[str] = []
 
-    for record in sorted(_registered_worktrees(repo_root), key=lambda item: str(item.get("path") or "")):
+    try:
+        records = _registered_worktrees(repo_root)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        # Never prune Git metadata or remove a tree using a partial inventory.
+        return {
+            "checked": 0, "removed": 0, "skipped": 0, "failed": 1, "archived": 0, "unlocked": 0,
+            "errors": [_diagnostic(f"git worktree list: {exc}")[:240]],
+        }
+
+    # Git can remove an entire ignored directory without noticing a second
+    # checkout inside it. Protect parents before lock, age or status checks,
+    # including when a child is itself ineligible for this sweep.
+    ancestors = _ancestors(records)
+    for path, lock_reason in sorted(records.items(), key=lambda item: str(item[0])):
         if max_removed and removed >= max_removed:
             break
-        raw_path = str(record.get("path") or "").strip()
-        if not raw_path:
-            continue
-        path = Path(raw_path).expanduser().resolve()
-        if _protected_worktree(path, repo_root, active_roots) is not None:
+        try:
+            if path in ancestors or _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
+                continue
+            root_stat = _worktree_root_stat(path)
+        except (OSError, RuntimeError) as exc:
+            checked += 1
+            failed += 1
+            if len(errors) < 10:
+                errors.append(f"{path}: {exc}")
             continue
         checked += 1
         # A lock is an explicit ownership signal from Git, so it is respected --
         # except for git's own `initializing` marker, which only ever means "an
         # add is in progress" and outlives the add when the supervisor is killed
         # mid-worktree-add. Reclaim those once they are far too old to be real.
-        if record.get("locked"):
+        if lock_reason is not None:
             released, detail = _release_dead_initializing_lock(
-                repo_root, path, record, cleanup_settings
+                repo_root, path, lock_reason, cleanup_settings
             )
             if released:
                 unlocked += 1
@@ -603,20 +951,22 @@ def _cleanup_registered_worker_worktrees(
             else:
                 skipped += 1
                 if len(warnings) < 10:
-                    reason = str(record.get("locked_reason") or "locked")
-                    warnings.append(f"{path}: skipped locked worktree ({reason})")
+                    warnings.append(f"{path}: skipped locked worktree ({lock_reason or 'locked'})")
                     if detail:
                         warnings[-1] += f" [{detail}]"
                 continue
-        try:
-            stat = path.stat()
-        except OSError:
+        if root_stat is None:
+            # Repository-wide prune can discard an inaccessible or active
+            # sibling's index. Ask Git to drop just this absent checkout.
+            outcome = _remove_worktree(repo_root, path, cleanup_settings, archive_dir=None)
+        elif cutoff is not None and root_stat.st_mtime > cutoff:
             skipped += 1
             continue
-        if cutoff is not None and stat.st_mtime > cutoff:
+        else:
+            outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch, ancestors=ancestors)
+        if outcome.get("skipped"):
             skipped += 1
             continue
-        outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings)
         if outcome.get("removed"):
             removed += 1
             if outcome.get("archived"):
@@ -629,9 +979,6 @@ def _cleanup_registered_worker_worktrees(
         if len(errors) < 10:
             errors.append(f"{path}: {outcome.get('error') or 'cleanup failed'}")
 
-    prune = _git_capture(repo_root, ["worktree", "prune"], timeout=30.0)
-    if prune.returncode != 0 and len(errors) < 10:
-        errors.append(f"git worktree prune: {(prune.stderr or prune.stdout or '').strip()[:240]}")
     result = {
         "checked": checked,
         "removed": removed,
@@ -641,10 +988,13 @@ def _cleanup_registered_worker_worktrees(
         # Surfaced so a reclaim that only ever unlocks (and never removes) is
         # visible in the disk-guard record instead of reading as "did nothing".
         "unlocked": unlocked,
-        "errors": errors,
+        "errors": [_diagnostic(error) for error in errors],
     }
     if warnings:
-        result["warnings"] = warnings
+        result["warnings"] = [_diagnostic(warning) for warning in warnings]
+    if batch:
+        # Only the stale-worktree sweep is immediately followed by pruning.
+        config["_pending_worktree_archives"] = batch
     return result
 
 

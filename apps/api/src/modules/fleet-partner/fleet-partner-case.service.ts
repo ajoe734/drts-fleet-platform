@@ -78,6 +78,50 @@ export interface FleetCaseTimelineEvent {
   actorRealm: "ops" | "tenant" | "system" | "unknown";
   body: string;
   attachments?: FleetCaseTimelineAttachment[] | undefined;
+  // The display projection keeps the original timeline fields available to exports.
+  presentation?:
+    | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
+    | { kind: "complaint_note" }
+    | { kind: "complaint_escalation"; caseNo: string; reason: string }
+    | {
+        kind: "settlement_dispute_created";
+        fleetId: string;
+        statementId: string;
+        actorId: string;
+        reason: string;
+      };
+}
+
+type ResolvedFleetCase = {
+  item: FleetCaseItem;
+  complaint?: ComplaintCaseRecord;
+  incident?: IncidentRecord;
+};
+
+function settlementDisputePresentation(
+  complaint: ComplaintCaseRecord | undefined,
+  note: string,
+): FleetCaseTimelineEvent["presentation"] {
+  const fleetId = complaint?.fleetPartnerId;
+  const statementId = complaint?.relatedStatementId;
+  if (!complaint || !fleetId || !statementId) return undefined;
+
+  // The canonical creation event embeds the submitter between known fields.
+  // Use the stored reason as a whole, including any punctuation it contains.
+  const reason = complaint.description;
+  const prefix = `Fleet ${fleetId} disputed statement ${statementId} (`;
+  const suffix = `): ${reason}`;
+  if (!note.startsWith(prefix) || !note.endsWith(suffix)) return undefined;
+  const actorId = note.slice(prefix.length, -suffix.length);
+  return actorId
+    ? {
+        kind: "settlement_dispute_created",
+        fleetId,
+        statementId,
+        actorId,
+        reason,
+      }
+    : undefined;
 }
 
 export interface FleetCaseAttachmentRecord {
@@ -149,6 +193,23 @@ function formatAttachmentNamesSuffix(
   return attachments.length
     ? ` (附件: ${attachments.map((a) => a.name).join(", ")})`
     : "";
+}
+
+function readComplaintReplyBody(
+  note: string,
+  fleetPartnerId: string,
+  attachments: readonly { name: string }[],
+): string {
+  const prefix = fleetReplyNotePrefix(fleetPartnerId);
+  const suffix = formatAttachmentNamesSuffix(attachments);
+  const end = note.length - suffix.length;
+  if (
+    !note.startsWith(prefix) ||
+    !note.endsWith(suffix) ||
+    end <= prefix.length
+  )
+    return note;
+  return note.slice(prefix.length, end);
 }
 
 /**
@@ -623,9 +684,13 @@ export class FleetPartnerCaseService {
   }
 
   private async resolveCase(caseId: string): Promise<FleetCaseItem> {
+    return (await this.resolveCaseSource(caseId)).item;
+  }
+
+  private async resolveCaseSource(caseId: string): Promise<ResolvedFleetCase> {
     const item = this.cases.get(caseId);
     if (item) {
-      return item;
+      return { item };
     }
 
     // Check if complaintService has this case, preferring the canonical Ops
@@ -661,15 +726,18 @@ export class FleetPartnerCaseService {
         // Deliberately outside the try block above: a real attribution
         // refresh failure here must propagate as itself, not be disguised
         // as "case not found".
-        return this.mapComplaintToFleetCase(complaint);
+        return {
+          item: await this.mapComplaintToFleetCase(complaint),
+          complaint,
+        };
       }
     }
 
     if (this.incidentService) {
       try {
-        return await this.mapIncidentToFleetCase(
-          await this.incidentService.getIncidentForReadback(caseId),
-        );
+        const incident =
+          await this.incidentService.getIncidentForReadback(caseId);
+        return { item: await this.mapIncidentToFleetCase(incident), incident };
       } catch (error) {
         if (!(error instanceof ApiRequestError && error.code === "NOT_FOUND"))
           throw error;
@@ -981,31 +1049,44 @@ export class FleetPartnerCaseService {
     caseId: string,
   ): Promise<FleetCaseTimelineEvent[]> {
     await this.complaintService?.refreshSettlementCases?.();
-    const caseItem = await this.resolveCase(caseId);
+    const {
+      item: caseItem,
+      complaint,
+      incident,
+    } = await this.resolveCaseSource(caseId);
     this.assertFleetScope(caseItem, fleetPartnerId);
 
     if (caseItem.type === "incident" && this.incidentService) {
       const entries = await this.incidentService.getTimelineForReadback(
         caseItem.id,
       );
-      return entries.map((entry) => ({
-        entryId: entry.entryId,
-        caseId: caseItem.id,
-        at: entry.createdAt,
-        tone: isFleetIncidentReplyEntry(entry) ? "accent" : "warn",
-        t: isFleetIncidentReplyEntry(entry) ? "車行回覆" : entry.action,
-        actor: entry.actor,
-        actorRealm: isFleetIncidentReplyEntry(entry) ? "tenant" : "unknown",
-        body: entry.note,
-        ...(isFleetIncidentReplyEntry(entry) &&
-        entry.fleetReply.attachments.length
-          ? {
-              attachments: entry.fleetReply.attachments.map((item) => ({
-                ...item,
-              })),
-            }
-          : {}),
-      }));
+      const escalation = incident
+        ? await this.getComplaintEscalationPresentation(incident)
+        : undefined;
+      return entries.map<FleetCaseTimelineEvent>((entry) => {
+        const reply = isFleetIncidentReplyEntry(entry)
+          ? entry.fleetReply
+          : null;
+        const presentation: FleetCaseTimelineEvent["presentation"] = reply
+          ? { kind: "fleet_reply", body: reply.content }
+          : entry.action === "incident_created"
+            ? escalation
+            : undefined;
+        return {
+          entryId: entry.entryId,
+          caseId: caseItem.id,
+          at: entry.createdAt,
+          tone: reply ? "accent" : "warn",
+          t: reply ? "車行回覆" : entry.action,
+          actor: entry.actor,
+          actorRealm: reply ? "tenant" : "unknown",
+          body: entry.note,
+          ...(reply?.attachments.length
+            ? { attachments: reply.attachments.map((item) => ({ ...item })) }
+            : {}),
+          ...(presentation ? { presentation } : {}),
+        };
+      });
     }
 
     const tl =
@@ -1063,41 +1144,55 @@ export class FleetPartnerCaseService {
               (caseItem.cat === "settlement_dispute" &&
                 entry.action === "case_created"))
           ) {
-            const isFleetReply = entry.note.includes("[車行回覆");
-            // The server-created structured relation is authoritative; the
-            // note text is shown exactly as written.
-            const { body, attachments } = entry.fleetReplyAttachments
+            // Keep the original fields for existing consumers. Only the
+            // server-written relation identifies a current Fleet reply.
+            const hasReplyLabel = entry.note.includes("[車行回覆");
+            const replyAttachments = entry.fleetReplyAttachments;
+            const { body, attachments } = replyAttachments
               ? {
                   body: entry.note,
-                  attachments: entry.fleetReplyAttachments.map(
-                    (attachment) => ({ ...attachment }),
-                  ),
+                  attachments: replyAttachments.map((attachment) => ({
+                    ...attachment,
+                  })),
                 }
               : splitLegacyAttachmentManifest(
                   entry.note,
                   caseItem.fleetPartnerId,
                   verifyAttachment,
                 );
+            const presentation: FleetCaseTimelineEvent["presentation"] =
+              replyAttachments
+                ? {
+                    kind: "fleet_reply",
+                    body: readComplaintReplyBody(
+                      body,
+                      fleetPartnerId,
+                      attachments,
+                    ),
+                    actorLabel: "fleet_manager",
+                  }
+                : entry.action === "case_note_added"
+                  ? { kind: "complaint_note" }
+                  : settlementDisputePresentation(complaint, body);
             tl.push({
               entryId: entry.entryId,
               caseId: caseItem.id,
               at: entry.createdAt,
-              tone: isFleetReply ? "accent" : "warn",
+              tone: hasReplyLabel ? "accent" : "warn",
               t:
                 entry.action === "case_created"
                   ? "對帳爭議已建立"
-                  : isFleetReply
+                  : hasReplyLabel
                     ? "車行回覆"
                     : "評論",
-              // The canonical ComplaintTimelineEntry contract has no
-              // per-note actor field; the case's real current assignee is
-              // the same honest signal already used as this action's audit
-              // actorId (see addComplaintCaseNoteInternal). Project that
-              // instead of inventing a named ops owner.
-              actor: isFleetReply ? "車行負責人" : caseItem.assignee,
-              actorRealm: isFleetReply ? "tenant" : "ops",
+              // Retain the legacy projection for API and JSON consumers.
+              // Canonical notes lack a per-note actor, including when
+              // the legacy attachment manifest can be verified.
+              actor: hasReplyLabel ? "車行負責人" : caseItem.assignee,
+              actorRealm: hasReplyLabel ? "tenant" : "ops",
               body,
               ...(attachments.length ? { attachments } : {}),
+              ...(presentation ? { presentation } : {}),
             });
           }
         }
@@ -1114,6 +1209,36 @@ export class FleetPartnerCaseService {
 
     // Sort chronologically
     return [...tl].sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  private async getComplaintEscalationPresentation(
+    incident: IncidentRecord,
+  ): Promise<FleetCaseTimelineEvent["presentation"]> {
+    const caseNo = incident.relatedComplaintCaseNo;
+    if (!caseNo || !this.complaintService) return undefined;
+
+    const prefix = `Escalated from complaint ${caseNo}: `;
+    if (!incident.description.startsWith(prefix)) return undefined;
+    const reason = incident.description.slice(prefix.length);
+    // If the related complaint cannot be read, retain the Incident timeline
+    // and let the portal display the original description.
+    const events = await this.complaintService
+      .getComplaintTimelineForOps(caseNo)
+      .catch(() => undefined);
+    // A later manual link can carry the same description. Only the
+    // complaint writer's escalation event identifies the originating action.
+    if (
+      events?.some(
+        (event) =>
+          event.caseNo === caseNo &&
+          event.action === "escalated_to_incident" &&
+          event.note ===
+            `Escalated to incident ${incident.incidentId}: ${reason}`,
+      )
+    ) {
+      return { kind: "complaint_escalation", caseNo, reason };
+    }
+    return undefined;
   }
 
   async submitReply(
@@ -1423,6 +1548,7 @@ export class FleetPartnerCaseService {
       actor: `${actorId} (${fleetPartnerId})`,
       actorRealm: "tenant",
       body: content,
+      presentation: { kind: "fleet_reply", body: content },
       ...(resolvedAttachments.length > 0
         ? { attachments: resolvedAttachments }
         : {}),

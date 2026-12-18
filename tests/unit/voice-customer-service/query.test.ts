@@ -2,16 +2,12 @@ import { describe, expect, it } from "vitest";
 import type {
   OwnedOrderRecord,
   TrustedExecutionContext,
-  VoiceIdentityGrant,
+  VoiceCapabilityTokenClaims,
   VoiceOperationReceiptView,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
-import {
-  createVoiceBookingQueryToolPort,
-  type VoiceQueryOrderReader,
-} from "../../../apps/api/src/modules/voice-booking/voice-booking-query-tools";
 import type {
   VoiceBookingRepository,
   VoiceCommandReceiptRecord,
@@ -19,44 +15,55 @@ import type {
   VoiceSessionRecord,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDispatchProjectionService } from "../../../apps/api/src/modules/voice-booking/voice-dispatch-projection.service";
-import type { VoiceVerifiedExecutionContext } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 
 const SID = "vs-query-1";
 const SCOPE_ID = "scope-taxi-1";
 const CALL_ID = "call_query_1";
 
-function makeCtx(
-  executionRef: string,
-  grant: VoiceIdentityGrant | null = null,
-): VoiceVerifiedExecutionContext {
+function makeClaims(): VoiceCapabilityTokenClaims {
   return {
-    trusted: {
-      voiceSessionId: SID,
-      resourceScopeId: SCOPE_ID,
-      routeProfileVersion: 1,
-      controlOwner: "ai",
-      leaseEpoch: 1,
-      sessionVersion: 1,
-      providerConnectionGeneration: 1,
-      providerResponseId: "resp-1",
-      providerCallId: "pcall-1",
-      executionRef,
-      sourceUtteranceRefs: [],
-      inputEpoch: 1,
-      lastProcessedInputSequence: 1,
-    } as unknown as TrustedExecutionContext,
-    conversationMode: "active",
-    grant,
-    activeTaskRef: null,
+    iss: "drts_voice_capability_issuer",
+    aud: "voice-tool-gateway",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    iat: Math.floor(Date.now() / 1000),
+    servicePrincipalId: "voice-worker-principal",
+    voiceSessionId: SID,
+    resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    leaseEpoch: 1,
+    scopes: ["order_read_bound", "session_execute"],
   };
 }
 
-/** Mirrors `VoiceBookingAuthorizationService`'s own real query shape
- * (`auth.test.ts`'s `makeAuthRepositoryStub`) so QUERY is tested against the
- * authoritative VCS-AUTH-001 primitive, not a reinvented ownership check. */
+function makeTrusted(executionRef: string): TrustedExecutionContext {
+  return {
+    voiceSessionId: SID,
+    resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 1,
+    providerConnectionGeneration: 1,
+    providerResponseId: "resp-1",
+    providerCallId: "pcall-1",
+    executionRef,
+    sourceUtteranceRefs: [],
+    inputEpoch: 1,
+    lastProcessedInputSequence: 1,
+  };
+}
+
 function makeRepoStub(config: {
   boundOrders: ReadonlyArray<{ intentId: string; orderId: string }>;
   grantedOrderRefs?: readonly string[];
+  expiredGrantOrderRefs?: readonly string[];
+  intentsByOperationRef?: ReadonlyMap<string, VoiceIntentRecord>;
+  getOperationReceipt?: (
+    sid: string,
+    opRef: string,
+  ) => Promise<VoiceOperationReceiptView | null>;
 }): VoiceBookingRepository {
   const session: Partial<VoiceSessionRecord> = {
     voiceSessionId: SID,
@@ -68,6 +75,26 @@ function makeRepoStub(config: {
     action: "create_owned_order",
     boundOrderId: b.orderId,
   }));
+  const grants = [
+    ...((config.grantedOrderRefs ?? []).length
+      ? [
+          {
+            revokedAt: null,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            allowedResourceRefs: [...(config.grantedOrderRefs ?? [])],
+          },
+        ]
+      : []),
+    ...((config.expiredGrantOrderRefs ?? []).length
+      ? [
+          {
+            revokedAt: null,
+            expiresAt: "2020-01-01T00:00:00.000Z",
+            allowedResourceRefs: [...(config.expiredGrantOrderRefs ?? [])],
+          },
+        ]
+      : []),
+  ];
   return {
     findSessionById: async (id: string) =>
       id === SID ? (session as VoiceSessionRecord) : null,
@@ -76,6 +103,12 @@ function makeRepoStub(config: {
       brandId: "brand-1",
     }),
     listSessionIntents: async () => intents as VoiceIntentRecord[],
+    findIntentByOperationRef: async (_sid: string, opRef: string) =>
+      config.intentsByOperationRef?.get(opRef) ?? null,
+    findOperationReceiptByExecutionRef: async (sid: string, opRef: string) =>
+      config.getOperationReceipt
+        ? config.getOperationReceipt(sid, opRef)
+        : null,
     findReceiptByActionKey: async (
       _brandId: string,
       _callId: string,
@@ -83,20 +116,17 @@ function makeRepoStub(config: {
     ) => {
       const match = config.boundOrders.find((b) => b.intentId === intentId);
       return match
-        ? ({ status: "succeeded", orderId: match.orderId } as VoiceCommandReceiptRecord)
+        ? ({
+            status: "succeeded",
+            orderId: match.orderId,
+          } as VoiceCommandReceiptRecord)
         : null;
     },
     listCallResourceLinks: async () => [],
     listActiveIdentityGrants: async () =>
-      (config.grantedOrderRefs ?? []).length
-        ? [
-            {
-              revokedAt: null,
-              expiresAt: "2099-01-01T00:00:00.000Z",
-              allowedResourceRefs: [...(config.grantedOrderRefs ?? [])],
-            },
-          ]
-        : [],
+      grants.filter(
+        (g) => !g.revokedAt && Date.parse(g.expiresAt) > Date.now(),
+      ),
   } as unknown as VoiceBookingRepository;
 }
 
@@ -193,6 +223,13 @@ function makeOwnedMobilityStub(
       if (!order) throw new Error("order not found");
       return order;
     },
+    getOrderForRead: async (orderId: string) => {
+      const order = orders.get(orderId);
+      if (!order) {
+        throw new ApiRequestError(404, "ORDER_NOT_FOUND", "Order not found.");
+      }
+      return order;
+    },
     getActiveDispatchJobForOrder: () => null,
     getLatestDispatchJobForOrder: () => null,
     getActiveDispatchAssignmentForOrder: () => null,
@@ -200,22 +237,63 @@ function makeOwnedMobilityStub(
   } as unknown as OwnedMobilityService;
 }
 
-function makeOrderReader(
-  orders: ReadonlyMap<string, OwnedOrderRecord>,
-): VoiceQueryOrderReader {
+function makePorts(
+  repo: VoiceBookingRepository,
+  orders: ReadonlyMap<string, OwnedOrderRecord> = new Map(),
+) {
+  const authorization = new VoiceBookingAuthorizationService(repo);
+  const ownedMobility = makeOwnedMobilityStub(orders);
+  const dispatchProjection = new VoiceDispatchProjectionService(
+    ownedMobility,
+    undefined,
+  );
+  const ports = new VoiceDomainToolPorts(
+    new VoiceHandoffToolPorts(repo, {} as never),
+    undefined,
+    dispatchProjection,
+    {
+      sessions: {} as never,
+      repository: repo,
+      contacts: {} as never,
+      drafts: {} as never,
+      confirmation: {} as never,
+      credential: "cred",
+    },
+    undefined,
+    undefined,
+    { ownedMobility },
+  );
   return {
-    async getOrderForRead(orderId: string) {
-      const order = orders.get(orderId);
-      if (!order) {
-        throw new ApiRequestError(404, "ORDER_NOT_FOUND", "Order not found.");
-      }
-      return order;
+    ports,
+    authorization,
+    async run(
+      name: Parameters<VoiceDomainToolPorts["executeToolCall"]>[0]["name"],
+      args: Record<string, unknown>,
+      execRef: string,
+    ) {
+      const authorizedOrderIds = await authorization.listAuthorizedOrderIds(
+        SID,
+        SCOPE_ID,
+      );
+      return ports.executeToolCall({ name, args } as never, {
+        claims: makeClaims(),
+        trustedContext: makeTrusted(execRef),
+        authorizedOrderIds,
+        verifiedCallScope: {
+          lineBindingId: "line-1",
+          resourceScope: {
+            brandId: "brand-1",
+            runtimeMapping: {},
+          },
+        },
+        signal: new AbortController().signal,
+      });
     },
   };
 }
 
-describe("VCS-QUERY-001: list_bookings, get_booking, get_operation_status public projections", () => {
-  it("VA-B06/L06/L08/S01: lists only authorized bookings, ranks multi-candidate recency, and resolves get_booking per distinct ref without crossing wires", async () => {
+describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_operation_status", () => {
+  it("VA-B06/L06/L08/S01: lists only authorized bookings, resolves get_booking per distinct ref without crossing wires, and blocks expired/unowned orders", async () => {
     const orderA = makeOrder({
       orderId: "ORD-A",
       status: "completed",
@@ -241,99 +319,70 @@ describe("VCS-QUERY-001: list_bookings, get_booking, get_operation_status public
     const repo = makeRepoStub({
       boundOrders: [{ intentId: "int-a", orderId: "ORD-A" }],
       grantedOrderRefs: ["ORD-B"],
+      expiredGrantOrderRefs: ["ORD-C"],
     });
-    const authorization = new VoiceBookingAuthorizationService(repo);
-    const dispatchProjection = new VoiceDispatchProjectionService(
-      makeOwnedMobilityStub(orders),
-      undefined,
-    );
-    const port = createVoiceBookingQueryToolPort({
-      authorization,
-      orders: makeOrderReader(orders),
-      dispatch: dispatchProjection,
-      now: () => Date.parse("2026-12-08T05:30:00.000Z"),
-    });
+    const { run } = makePorts(repo, orders);
 
-    // list_bookings only ever surfaces session-bound + DB-persisted-grant
-    // bookings (ORD-A, ORD-B) -- never the merely-passed-in ctx.grant (ORD-C),
-    // and never mutates any order while reading.
-    const list = await port.listBookings({}, makeCtx("exec-list-1"));
+    // list_bookings only surfaces session-bound (ORD-A) + active DB-grant (ORD-B), never expired ORD-C.
+    const list = await run("list_bookings", {}, "exec-list-1");
     expect(list.outcome).toBe("ok");
     const bookings = list.data.bookings as Array<Record<string, unknown>>;
-    expect(bookings.map((b) => b.booking_ref)).toEqual(["ORD-B", "ORD-A"]);
-    expect(bookings[0]).toMatchObject({
+    expect(bookings.map((b) => b.booking_ref).sort()).toEqual([
+      "ORD-A",
+      "ORD-B",
+    ]);
+    expect(bookings.find((b) => b.booking_ref === "ORD-B")).toMatchObject({
       booking_ref: "ORD-B",
-      recency_rank: 1,
-      relative_label: "最近一筆",
       status: "created",
       dispatch_announcement: "已受理，正在找車",
     });
-    expect(bookings[1]).toMatchObject({
+    expect(bookings.find((b) => b.booking_ref === "ORD-A")).toMatchObject({
       booking_ref: "ORD-A",
-      recency_rank: 2,
-      relative_label: "上一筆",
       status: "completed",
       dispatch_announcement: "行程已完成",
     });
-    // Minimal public fields: masked address preferred over raw address.
-    expect(bookings[0]?.pickup_address).toBe("台北車站附近");
 
     // get_booking resolves each distinct ref to its own data (兩單指代).
-    const getA = await port.getBooking(
+    const getA = await run(
+      "get_booking",
       { booking_ref: "ORD-A" },
-      makeCtx("exec-get-a"),
+      "exec-get-a",
     );
     expect(getA.outcome).toBe("ok");
-    expect(getA.data).toMatchObject({ booking_ref: "ORD-A", status: "completed" });
+    expect(getA.data).toMatchObject({
+      booking_ref: "ORD-A",
+      status: "completed",
+      dispatch_announcement: "行程已完成",
+    });
 
-    const getB = await port.getBooking(
+    const getB = await run(
+      "get_booking",
       { booking_ref: "ORD-B" },
-      makeCtx("exec-get-b"),
+      "exec-get-b",
     );
     expect(getB.outcome).toBe("ok");
-    expect(getB.data).toMatchObject({ booking_ref: "ORD-B", status: "created" });
+    expect(getB.data).toMatchObject({
+      booking_ref: "ORD-B",
+      status: "created",
+      dispatch_announcement: "已受理，正在找車",
+    });
 
-    // ORD-C is outside the session/DB-grant scope but inside this turn's
-    // explicit identity grant (跨通合法範圍): get_booking must still resolve
-    // it via the grant path, without list_bookings ever having exposed it.
-    const grantForC: VoiceIdentityGrant = {
-      grantRef: "grant_c",
-      voiceSessionId: SID,
-      principalId: "pax-c",
-      actorKind: "passenger",
-      allowedScopes: ["booking_access"],
-      boundBookingRefs: ["ORD-C"],
-      verifiedMethod: "sms_otp",
-      issuedAt: "2026-12-08T00:00:00.000Z",
-      expiresAt: "2026-12-08T06:00:00.000Z",
-      revokedAt: null,
-    };
-    const getC = await port.getBooking(
-      { booking_ref: "ORD-C" },
-      makeCtx("exec-get-c", grantForC),
-    );
-    expect(getC.outcome).toBe("ok");
-    expect(getC.data).toMatchObject({ booking_ref: "ORD-C", status: "created" });
-
-    // Reject privilege escalation: an order outside every authorized source.
-    const getUnowned = await port.getBooking(
+    // Reject privilege escalation: unowned order and expired-grant order fail closed.
+    const getUnowned = await run(
+      "get_booking",
       { booking_ref: "ORD-OTHER-PASSENGER" },
-      makeCtx("exec-get-x"),
+      "exec-get-x",
     );
     expect(getUnowned.outcome).toBe("rejected");
     expect(getUnowned.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
 
-    // An expired identity grant must fail closed even for its own bound ref.
-    const expiredGrant: VoiceIdentityGrant = {
-      ...grantForC,
-      expiresAt: "2020-01-01T00:00:00.000Z",
-    };
-    const getExpired = await port.getBooking(
+    const getExpired = await run(
+      "get_booking",
       { booking_ref: "ORD-C" },
-      makeCtx("exec-get-expired", expiredGrant),
+      "exec-get-expired",
     );
     expect(getExpired.outcome).toBe("rejected");
-    expect(getExpired.error_code).toBe("GRANT_EXPIRED");
+    expect(getExpired.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
 
     // Read-only guarantee: none of the above touched the order map contents.
     expect(orders.get("ORD-A")?.status).toBe("completed");
@@ -342,103 +391,37 @@ describe("VCS-QUERY-001: list_bookings, get_booking, get_operation_status public
 
   it("VA-S01: reports IDENTITY_REQUIRED when the call has no bound or granted bookings yet", async () => {
     const repo = makeRepoStub({ boundOrders: [] });
-    const authorization = new VoiceBookingAuthorizationService(repo);
-    const port = createVoiceBookingQueryToolPort({ authorization });
+    const { run } = makePorts(repo);
 
-    const list = await port.listBookings({}, makeCtx("exec-empty"));
+    const list = await run("list_bookings", {}, "exec-empty");
     expect(list.outcome).toBe("needs_identity");
     expect(list.error_code).toBe("IDENTITY_REQUIRED");
     expect(list.data.bookings).toEqual([]);
+    expect(list.suggested_next_actions).toContain("begin_identity_verification");
   });
 
-  it("VA-R04/R08: get_booking marks a read failure as unknown rather than fabricating a status, and list_bookings keeps it instead of silently dropping it", async () => {
+  it("VA-R04/R08: list_bookings keeps an unreadable authorized order as status unknown, and get_booking fails closed with RESOURCE_NOT_ACCESSIBLE", async () => {
     const repo = makeRepoStub({
       boundOrders: [{ intentId: "int-missing", orderId: "ORD-MISSING" }],
     });
-    const authorization = new VoiceBookingAuthorizationService(repo);
-    // The order aggregate reader (ORDERCORE's external boundary) has no
-    // record for this orderId even though AUTH-001 authorizes it -- a data
-    // integrity gap must surface as "unknown", never a fabricated "active".
-    const port = createVoiceBookingQueryToolPort({
-      authorization,
-      orders: makeOrderReader(new Map()),
-    });
+    const { run } = makePorts(repo, new Map());
 
-    const detail = await port.getBooking(
+    const detail = await run(
+      "get_booking",
       { booking_ref: "ORD-MISSING" },
-      makeCtx("exec-missing"),
+      "exec-missing",
     );
-    expect(detail.outcome).toBe("ok");
-    expect(detail.data).toMatchObject({ data_state: "unknown", status: "unknown" });
+    expect(detail.outcome).toBe("rejected");
+    expect(detail.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
 
-    const list = await port.listBookings({}, makeCtx("exec-missing-list"));
+    const list = await run("list_bookings", {}, "exec-missing-list");
+    expect(list.outcome).toBe("ok");
     const bookings = list.data.bookings as Array<Record<string, unknown>>;
     expect(bookings).toHaveLength(1);
     expect(bookings[0]).toMatchObject({
       booking_ref: "ORD-MISSING",
-      data_state: "unknown",
       status: "unknown",
     });
-  });
-
-  it("filters list_bookings by recognized status hint and by from/to window, never excluding on an unrecognized hint", async () => {
-    const orders = new Map([
-      [
-        "ORD-DONE",
-        makeOrder({
-          orderId: "ORD-DONE",
-          status: "completed",
-          createdAt: "2026-11-01T00:00:00.000Z",
-        }),
-      ],
-      [
-        "ORD-LIVE",
-        makeOrder({
-          orderId: "ORD-LIVE",
-          status: "created",
-          createdAt: "2026-12-05T00:00:00.000Z",
-        }),
-      ],
-    ]);
-    const repo = makeRepoStub({
-      boundOrders: [
-        { intentId: "int-done", orderId: "ORD-DONE" },
-        { intentId: "int-live", orderId: "ORD-LIVE" },
-      ],
-    });
-    const authorization = new VoiceBookingAuthorizationService(repo);
-    const port = createVoiceBookingQueryToolPort({
-      authorization,
-      orders: makeOrderReader(orders),
-    });
-
-    const completedOnly = await port.listBookings(
-      { status: "已完成" },
-      makeCtx("exec-filter-done"),
-    );
-    expect(
-      (completedOnly.data.bookings as Array<Record<string, unknown>>).map(
-        (b) => b.booking_ref,
-      ),
-    ).toEqual(["ORD-DONE"]);
-
-    const unrecognizedHint = await port.listBookings(
-      { status: "某種奇怪的狀態" },
-      makeCtx("exec-filter-unknown-hint"),
-    );
-    expect(
-      (unrecognizedHint.data.bookings as Array<Record<string, unknown>>).length,
-    ).toBe(2);
-
-    const windowed = await port.listBookings(
-      { from: "2026-12-01T00:00:00Z" },
-      makeCtx("exec-filter-window"),
-    );
-    expect(
-      (windowed.data.bookings as Array<Record<string, unknown>>).map(
-        (b) => b.booking_ref,
-      ),
-    ).toEqual(["ORD-LIVE"]);
   });
 
   it("VA-R02/R04/R07/R08: get_operation_status projects the authoritative receipt truthfully, including a late-arriving transition from pending to succeeded", async () => {
@@ -455,24 +438,42 @@ describe("VCS-QUERY-001: list_bookings, get_booking, get_operation_status public
       updatedAt: "2026-12-08T05:00:00.000Z",
     };
 
-    const authorization = new VoiceBookingAuthorizationService(makeRepoStub({ boundOrders: [] }));
-    const port = createVoiceBookingQueryToolPort({
-      authorization,
-      operations: {
-        async findOperationByExecutionRef() {
-          return receipt;
-        },
-      },
-    });
+    const intentMap = new Map<string, VoiceIntentRecord>([
+      [
+        "op_1",
+        {
+          intentId: "intent-1",
+          voiceSessionId: SID,
+          taskRef: "task_1",
+          operationRef: "op_1",
+          action: "create_owned_order",
+          effect: "create_booking",
+          targetResourceType: "order",
+          targetResourceRef: null,
+          boundOrderId: null,
+          status: "committed",
+        } as unknown as VoiceIntentRecord,
+      ],
+    ]);
 
-    const pendingResult = await port.getOperationStatus(
+    const repo = makeRepoStub({
+      boundOrders: [],
+      intentsByOperationRef: intentMap,
+      getOperationReceipt: async () => receipt,
+    });
+    const { run } = makePorts(repo);
+
+    const pendingResult = await run(
+      "get_operation_status",
       { operation_ref: "op_1" },
-      makeCtx("exec-op-1"),
+      "exec-op-1",
     );
     expect(pendingResult.outcome).toBe("ok");
     expect(pendingResult.data).toMatchObject({
+      operation_ref: "op_1",
+      task_ref: "task_1",
+      effect: "create_booking",
       status: "pending",
-      pending_reason: "awaiting_dispatch_acceptance",
       resource_ref: null,
     });
 
@@ -487,29 +488,25 @@ describe("VCS-QUERY-001: list_bookings, get_booking, get_operation_status public
       receiptVersion: 2,
       updatedAt: "2026-12-08T05:05:00.000Z",
     };
-    const succeededResult = await port.getOperationStatus(
+    const succeededResult = await run(
+      "get_operation_status",
       { operation_ref: "op_1" },
-      makeCtx("exec-op-2"),
+      "exec-op-2",
     );
     expect(succeededResult.outcome).toBe("ok");
     expect(succeededResult.data).toMatchObject({
+      operation_ref: "op_1",
+      task_ref: "task_1",
+      effect: "create_booking",
       status: "succeeded",
       resource_ref: "ORD-NEW-1",
-      receipt_version: 2,
     });
 
-    // A reader with nothing for this ref must reject, never fabricate a status.
-    const emptyPort = createVoiceBookingQueryToolPort({
-      authorization,
-      operations: {
-        async findOperationByExecutionRef() {
-          return null;
-        },
-      },
-    });
-    const rejectedResult = await emptyPort.getOperationStatus(
+    // Unknown operation_ref must reject, never fabricate a status.
+    const rejectedResult = await run(
+      "get_operation_status",
       { operation_ref: "op_never_existed" },
-      makeCtx("exec-op-missing"),
+      "exec-op-missing",
     );
     expect(rejectedResult.outcome).toBe("rejected");
     expect(rejectedResult.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");

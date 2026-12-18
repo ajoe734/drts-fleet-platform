@@ -1,5 +1,9 @@
 import type { TenantInvoiceMailView } from "@drts/contracts";
 import type {
+  OpsRevenueExportDescriptor,
+  OpsRevenueExportQuery,
+} from "@drts/contracts";
+import type {
   VoiceCallbackCreateRequest,
   VoiceContactCorrection,
   VoiceContactRolesView,
@@ -90,6 +94,12 @@ import type {
   CreatePlatformAdminUserCommand,
   CreatePlatformNoticeCommand,
   CreatePlatformPricingRuleCommand,
+  CreateSubsidyDraftCommand,
+  UpdateSubsidyDraftCommand,
+  PublishSubsidyRuleCommand,
+  SubsidyDraft,
+  PublishedSubsidyRule,
+  SubsidyRuleRecord,
   CreatePlatformTenantCommand,
   CreateRegulatoryReportJobCommand,
   CreateReportJobCommand,
@@ -423,7 +433,13 @@ import type {
   UpdateStopPolicyCommand,
   PartnerNotificationDeliveryQuery,
   PartnerNotificationDeliveryRecord,
+  PlatformTenantModule,
 } from "@drts/contracts";
+
+export interface TenantEnabledModulesPayload {
+  tenantId: string;
+  enabledModules: PlatformTenantModule[];
+}
 
 export interface ApiClientConfig {
   baseUrl: string;
@@ -3089,6 +3105,59 @@ export class ApiClient {
 
   // ── Reporting & Filing ──
 
+  async getOpsRevenueExportDescriptor(): Promise<OpsRevenueExportDescriptor> {
+    return this.get<OpsRevenueExportDescriptor>(
+      "/api/ops/revenue/export/descriptor",
+    );
+  }
+
+  async downloadOpsRevenueExport(query: OpsRevenueExportQuery): Promise<Blob> {
+    const params = new URLSearchParams({
+      period: query.period,
+      serviceBucket: query.serviceBucket,
+      vehicleId: query.vehicleId,
+      referenceMs: String(query.referenceMs),
+      startMs: String(query.startMs),
+      endMs: String(query.endMs),
+      snapshot: query.snapshot,
+    });
+    const path = `/api/ops/revenue/export?${params}`;
+    const requestPath = this.pathTransform ? this.pathTransform(path) : path;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    try {
+      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+        method: "GET",
+        cache: "no-store",
+        redirect: "error",
+        headers: {
+          ...this.defaultHeaders,
+          Accept: "text/csv",
+          "X-Request-Id": createRequestToken(),
+        },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        const error = parseApiErrorEnvelope(body);
+        throw new ApiClientError({
+          statusCode: response.status,
+          code: error?.code ?? `HTTP_${response.status}`,
+          message: error?.message ?? "Revenue download failed.",
+          retryable: error?.retryable ?? false,
+          rawBody: body,
+        });
+      }
+      const content = await response.blob();
+      if (content.size === 0 || content.type.split(";")[0] !== "text/csv") {
+        throw new Error("Invalid revenue download.");
+      }
+      return content;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
   async createReportJob(
     command: CreateReportJobCommand,
     options?: RequestOptions,
@@ -3616,6 +3685,15 @@ export class ApiClient {
 
   async getTenantIntegrationReadinessSummary(): Promise<TenantIntegrationReadinessSummary> {
     return this.getTenantIntegrationReadiness();
+  }
+
+  async getTenantEnabledModules(
+    options?: RequestOptions,
+  ): Promise<TenantEnabledModulesPayload> {
+    return this.get<TenantEnabledModulesPayload>(
+      "/api/tenant/modules",
+      options,
+    );
   }
 
   async getNotificationPreferences(): Promise<TenantNotificationPreferences> {
@@ -4555,6 +4633,54 @@ export class ApiClient {
       { body: command, idempotencyKey },
     );
     return decodeManagedFareVersion(result.data);
+  }
+
+  async listSubsidyRules() {
+    return this.getList<SubsidyRuleRecord>("/api/platform-admin/subsidy-rules");
+  }
+
+  async listSubsidyRuleVersions() {
+    return this.getList<PublishedSubsidyRule>(
+      "/api/platform-admin/subsidy-rules/versions",
+    );
+  }
+
+  async createSubsidyDraft(
+    command: CreateSubsidyDraftCommand,
+    idempotencyKey: string,
+  ) {
+    return this.post<SubsidyDraft>("/api/platform-admin/subsidy-rules", {
+      body: command,
+      idempotencyKey,
+    });
+  }
+
+  async updateSubsidyDraft(
+    version: number,
+    command: UpdateSubsidyDraftCommand,
+    idempotencyKey: string,
+  ) {
+    return this.patch<SubsidyDraft>(
+      `/api/platform-admin/subsidy-rules/${version}`,
+      { body: command, idempotencyKey },
+    );
+  }
+
+  async deleteSubsidyDraft(version: number, revision: number) {
+    return this.delete<SubsidyDraft>(
+      `/api/platform-admin/subsidy-rules/${version}?revision=${revision}`,
+    );
+  }
+
+  async publishSubsidyRule(
+    version: number,
+    command: PublishSubsidyRuleCommand,
+    idempotencyKey: string,
+  ) {
+    return this.post<PublishedSubsidyRule>(
+      `/api/platform-admin/subsidy-rules/${version}/publish`,
+      { body: command, idempotencyKey },
+    );
   }
 
   async listPlatformPricingRules(): Promise<PlatformPricingRuleRecord[]> {

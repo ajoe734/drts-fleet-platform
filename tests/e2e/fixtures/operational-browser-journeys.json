@@ -506,7 +506,7 @@
           "requestUrlIncludes": "/artifacts/statements/",
           "requestMethod": "GET",
           "responseKind": "download",
-          "expectedContentTypeIncludes": "text/plain"
+          "expectedContentTypeIncludes": "application/pdf"
         }
       ]
     },

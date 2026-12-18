@@ -1,3 +1,4 @@
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { describe, expect, it, vi } from "vitest";
 import { harness, order, SqlTransport, deferred, tenantId } from "./fixtures";
 const put = (h: ReturnType<typeof harness>, command: Record<string, unknown>) =>
@@ -157,5 +158,121 @@ describe("original Tenant mounted command and SQL-boundary regressions", () => {
     expect(b.service.getOrder(initial.orderId).notes).toBe(
       "first committed notes",
     );
+  });
+});
+
+describe("route update post-commit audit failures preserve committed projection", () => {
+  it.each([false, true])(
+    "keeps the committed route/snapshot when the deferred audit fails (SQL=%s)",
+    async (useSql) => {
+      const initial = order({
+        pickup: { address: "SIM old pickup", lat: 25.033, lng: 121.565 },
+        dropoff: { address: "SIM dropoff", lat: 25.04, lng: 121.55 },
+      });
+      const db = useSql ? new SqlTransport(initial) : undefined;
+      const h = harness(initial, db);
+      Object.defineProperty(h.service, "serviceAreaService", {
+        value: new ServiceAreaService(),
+        configurable: true,
+      });
+      const originalAudit = h.audit.recordAuditLogAsync.bind(h.audit);
+      const failure = new Error(
+        "controlled post-commit spatial audit rejected",
+      );
+      vi.spyOn(h.audit, "recordAuditLogAsync").mockImplementation(
+        async (input) => {
+          if (input.actionName === "order.spatial_audit.snapshot_updated")
+            throw failure;
+          return originalAudit(input);
+        },
+      );
+      await expect(
+        put(h, {
+          pickup: { address: "SIM changed pickup", lat: 25.034, lng: 121.566 },
+        }),
+      ).rejects.toBe(failure);
+      expect(h.service.getOrder(initial.orderId).pickup.address).toBe(
+        "SIM changed pickup",
+      );
+      expect(
+        h.service.getOrder(initial.orderId).spatialAudit?.capturedReason,
+      ).toBe("booking_update");
+      if (db) {
+        expect(db.committed.pickup.address).toBe("SIM changed pickup");
+        expect(db.committed.spatialAudit?.snapshotId).toBe(
+          h.service.getOrder(initial.orderId).spatialAudit?.snapshotId,
+        );
+        expect(db.statements.some((sql) => sql.trim() === "COMMIT")).toBe(true);
+      }
+    },
+  );
+});
+
+describe("strict airport route rejection is atomic through the original SQL repository", () => {
+  it("retains the committed airport order when a direction edit violates its airport endpoint", async () => {
+    const areas = new ServiceAreaService();
+    const context = {
+      actorId: "SIM-unit-operator",
+      actorType: "platform_admin" as const,
+    };
+    const airport = { lat: 25.0797, lng: 121.2342 };
+    const city = { lat: 25.033964, lng: 121.564468 };
+    const geometry = areas
+      .listServiceAreas()
+      .find((area) => area.areaCode === "TAIPEI_CORE")!.geometry;
+    for (const spec of [
+      { areaCode: "SIM_SQL_AIRPORT_CITY", geometry, metadata: {} },
+      {
+        areaCode: "SIM_SQL_AIRPORT_IDENTITY",
+        geometry: {
+          type: "circle" as const,
+          center: airport,
+          radiusMeters: 6500,
+        },
+        metadata: { airportIataCode: "TPE" },
+      },
+    ]) {
+      const created = await areas.createServiceArea(
+        {
+          ...spec,
+          displayName: spec.areaCode,
+          serviceProductTypes: ["credit_card_airport_transfer"],
+          effectiveFrom: "2020-01-01T00:00:00.000Z",
+        },
+        context,
+      );
+      await areas.publishServiceArea(created.record.serviceAreaId, {}, context);
+    }
+    const initial = order({
+      businessDispatchSubtype: "credit_card_airport_transfer",
+      serviceProductCode: "credit_card_airport_transfer",
+      direction: "pickup",
+      flightNo: "SIM-ATOMIC-123",
+      pickup: { address: "SIM airport", ...airport },
+      dropoff: { address: "SIM city", ...city },
+    });
+    const db = new SqlTransport(initial);
+    const h = harness(initial, db);
+    Object.defineProperty(h.service, "serviceAreaService", {
+      value: areas,
+      configurable: true,
+    });
+    const before = h.service.getOrder(initial.orderId);
+    const traceBefore = h.service.listDispatchTrace(initial.orderId);
+    const audit = vi.spyOn(h.audit, "recordAuditLogAsync");
+    await expect(put(h, { direction: "dropoff" })).rejects.toMatchObject({
+      code: "AIRPORT_DROPOFF_REQUIRED",
+    });
+    expect(db.committed).toEqual(initial);
+    expect(h.service.getOrder(initial.orderId)).toEqual(before);
+    expect(h.service.listDispatchTrace(initial.orderId)).toEqual(traceBefore);
+    expect(db.statements.some((sql) => sql.trim() === "ROLLBACK")).toBe(true);
+    expect(
+      audit.mock.calls.some(
+        ([input]) =>
+          input.actionName === "update_booking" ||
+          input.actionName === "order.spatial_audit.snapshot_updated",
+      ),
+    ).toBe(false);
   });
 });

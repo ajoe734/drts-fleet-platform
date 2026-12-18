@@ -24,6 +24,12 @@ import {
   signInOnReviewPage,
 } from "./pax-review-shared-order/rehearsal-passenger";
 import { roleBrowser } from "./pax-bureau-acceptance/role-browser";
+import {
+  observeRatingClick,
+  observeRatingPost,
+  ratingReadback,
+  verifyRatingEvidence,
+} from "./pax-bureau-acceptance/uc11-rating-evidence";
 import { finish as finishExactAssignedTask } from "./pax-review-shared-order/additional-journey";
 import { bookingResponseDiagnostic } from "./pax-review-shared-order/booking-diagnostic";
 import { dispatchResponseDiagnostic } from "./pax-review-shared-order/dispatch-diagnostic";
@@ -1814,20 +1820,79 @@ test(threeRoleJourney, async ({ browser }, info) => {
         });
         await contactSwitch.check();
         await expect(contactSwitch).toBeChecked();
-        await pax
-          .getByRole("button", { name: "送出評分", exact: true })
-          .click();
-        await expect
-          .poll(async () => (await authority(pax, retry)).rating?.score)
-          .toBe(1);
-        const retriedFacts = await recordOrderEvidence(
-          retry,
-          "B-captured-low-rating-case",
-          { pax, ops, driver: mountedDriver },
-          info,
-        );
+        const submit = pax.getByRole("button", {
+          name: "送出評分",
+          exact: true,
+        });
+        const samples = await submit.evaluateHandle(observeRatingClick, retry);
+        let click = null;
+        let confirmation = null;
+        let post, retriedFacts;
+        try {
+          // Only the capture listener sees the click itself. Keep the adjacent
+          // frame separate and never wait for a particular payment label.
+          await info.attach("B-before-rating-click-pax", {
+            body: await pax.screenshot({ fullPage: true }),
+            contentType: "image/png",
+          });
+          const transport = observeRatingPost(pax, retry);
+          try {
+            await submit.click();
+            click = await samples.evaluate((s) => s.atClick());
+            // A visible marker ends sampling even if payment failed.
+            await expect
+              .poll(
+                ratingReadback(
+                  async () => (await authority(pax, retry)).rating?.score,
+                  transport.awaitingResponse,
+                  () =>
+                    samples.evaluate(
+                      (s) => s.firstConfirmation() !== undefined,
+                    ),
+                ),
+              )
+              .toBe(true);
+            confirmation = await samples.evaluate(
+              (s) => s.firstConfirmation() ?? null,
+            );
+            retriedFacts = await recordOrderEvidence(
+              retry,
+              "B-captured-low-rating-case",
+              { pax, ops, driver: mountedDriver },
+              info,
+            );
+          } finally {
+            post = transport.stop();
+            // A click or GET can throw after dispatch. Recover stored samples only.
+            click ??= await samples
+              .evaluate((s) => s.atClick())
+              .catch(() => null);
+            confirmation ??= await samples
+              .evaluate((s) => s.firstConfirmation() ?? null)
+              .catch(() => null);
+            await info.attach("B-rating-submission", {
+              body: JSON.stringify({
+                orderId: retry,
+                click,
+                post,
+                confirmation,
+              }),
+              contentType: "application/json",
+            });
+          }
+        } finally {
+          await samples
+            .evaluate((s) => s.dispose())
+            .finally(() => samples.dispose());
+        }
         assertCompletedFacts(retriedFacts, retry);
         const row = retriedFacts.find((r) => r.complaint_case_no);
+        verifyRatingEvidence(
+          retry,
+          { click, post, confirmation },
+          { first: failedFacts.find((r) => r.payment_id), second: row },
+          info.attachments,
+        );
         expect(row?.attempt_count).toBe(2);
         expect(row?.payment_id).toBe(
           failedFacts.find((r) => r.payment_id)?.payment_id,

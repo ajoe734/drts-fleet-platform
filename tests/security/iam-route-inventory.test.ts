@@ -33,6 +33,8 @@ export interface DiscoveredRoute {
   routePath: string;
   routeLabel: string;
   effectiveOpen: boolean;
+  delegatesVoiceBearer: boolean;
+  takesVoiceCapabilityHeader: boolean;
   effectiveRealms: string[];
   effectiveScopes: string[];
   hasCentralPolicy: boolean;
@@ -223,10 +225,6 @@ export function analyzeSourceFile(
       }
 
       const methodName = member.name.getText(sourceFile);
-      const methodPath = getStringDecoratorArg(routeDecorator);
-      const routePath = normalizeRoutePath(controllerPath, methodPath);
-      const routeLabel = `${relativePath} :: ${controllerName}#${methodName} :: ${httpMethod} ${routePath}`;
-
       const methodRealmsDec = getDecorators(member).find(
         (d) => getDecoratorName(d) === "RequireRealms",
       );
@@ -251,57 +249,77 @@ export function analyzeSourceFile(
         methodScopes.length > 0 ? methodScopes : classScopes;
       const effectiveOpen = isMethodOpen || isClassOpen;
 
-      const centralPolicy = resolveRouteAuthPolicy(httpMethod, routePath);
+      const delegatesVoiceBearer = getDecorators(member).some(
+        (d) => getDecoratorName(d) === "VoiceCapabilityRoute",
+      );
+      const takesVoiceCapabilityHeader = member.parameters.some((parameter) =>
+        getDecorators(parameter).some(
+          (d) =>
+            getDecoratorName(d) === "Headers" &&
+            getStringDecoratorArg(d) === "x-drts-voice-capability",
+        ),
+      );
 
-      const isClassified =
-        effectiveOpen ||
-        effectiveRealms.length > 0 ||
-        effectiveScopes.length > 0 ||
-        Boolean(centralPolicy);
+      // Nest registers each alias independently. An array is not the controller root.
+      const paths = getArrayDecoratorArgs(routeDecorator);
+      if (!paths.length) paths.push(getStringDecoratorArg(routeDecorator));
+      for (const methodPath of paths) {
+        const routePath = normalizeRoutePath(controllerPath, methodPath);
+        const routeLabel = `${relativePath} :: ${controllerName}#${methodName} :: ${httpMethod} ${routePath}`;
+        const centralPolicy = resolveRouteAuthPolicy(httpMethod, routePath);
 
-      routes.push({
-        file: relativePath,
-        controller: controllerName,
-        methodName,
-        httpMethod,
-        routePath,
-        routeLabel,
-        effectiveOpen,
-        effectiveRealms,
-        effectiveScopes,
-        hasCentralPolicy: Boolean(centralPolicy),
-        isClassified,
-      });
+        const isClassified =
+          effectiveOpen ||
+          effectiveRealms.length > 0 ||
+          effectiveScopes.length > 0 ||
+          Boolean(centralPolicy);
 
-      // Scope validation against IAM catalogue
-      const declaredScopes = [...new Set([...classScopes, ...methodScopes])];
-      for (const scope of declaredScopes) {
-        if (!isKnownIamScope(scope)) {
-          unknownScopes.push({
-            file: relativePath,
-            controller: controllerName,
-            methodName,
-            scope,
-            routePath,
-          });
+        routes.push({
+          file: relativePath,
+          controller: controllerName,
+          methodName,
+          httpMethod,
+          routePath,
+          routeLabel,
+          effectiveOpen,
+          delegatesVoiceBearer,
+          takesVoiceCapabilityHeader,
+          effectiveRealms,
+          effectiveScopes,
+          hasCentralPolicy: Boolean(centralPolicy),
+          isClassified,
+        });
+
+        // Scope validation against IAM catalogue
+        const declaredScopes = [...new Set([...classScopes, ...methodScopes])];
+        for (const scope of declaredScopes) {
+          if (!isKnownIamScope(scope)) {
+            unknownScopes.push({
+              file: relativePath,
+              controller: controllerName,
+              methodName,
+              scope,
+              routePath,
+            });
+          }
         }
-      }
 
-      // Realm compatibility against IAM catalogue scope definitions
-      for (const scope of declaredScopes) {
-        const scopeDef = getIamScopeDefinition(scope);
-        if (scopeDef) {
-          for (const realm of effectiveRealms) {
-            if (!scopeDef.allowedRealms.includes(realm as never)) {
-              realmMismatches.push({
-                file: relativePath,
-                controller: controllerName,
-                methodName,
-                scope,
-                realm,
-                allowedRealms: scopeDef.allowedRealms,
-                routePath,
-              });
+        // Realm compatibility against IAM catalogue scope definitions
+        for (const scope of declaredScopes) {
+          const scopeDef = getIamScopeDefinition(scope);
+          if (scopeDef) {
+            for (const realm of effectiveRealms) {
+              if (!scopeDef.allowedRealms.includes(realm as never)) {
+                realmMismatches.push({
+                  file: relativePath,
+                  controller: controllerName,
+                  methodName,
+                  scope,
+                  realm,
+                  allowedRealms: scopeDef.allowedRealms,
+                  routePath,
+                });
+              }
             }
           }
         }
@@ -380,7 +398,147 @@ export const KNOWN_PRE_EXISTING_SCOPE_DEFECTS: ReadonlySet<string> = new Set(
   [],
 );
 
+/**
+ * /callcenter/voice inventory, before (e7c5cccdd) → after. CC means
+ * callcenter:read on GET or callcenter:write on POST. Issue means
+ * voice:capability:issue. Replay refers to Google's one-use assertion ledger.
+ *
+ * Profile    | Before (effective realms, scopes, bearer, replay) → After
+ * workload   | system+ops, CC+Issue, IAM only, strict → system, Issue, IAM or registered Google, cached Google allowed
+ * dual       | workload transition above, plus x-drts-voice-capability (session_execute, same principal) on both sides
+ * management | system+ops+platform, CC, IAM, strict → unchanged (Google fallback unavailable)
+ * capability | no IAM realms/scopes, IAM precheck rejected voice bearer → no IAM identity, dedicated verifier only. No Google replay exception.
+ *
+ * Capability routes require session_execute except tool-specific scopes,
+ * current receipt (order_read_bound), confirmation receipt (either scope)
+ * and evidence (also accepts a sealed voice-command proof for its manifest).
+ */
+const VOICE_ROUTES: Record<
+  string,
+  "workload" | "dual" | "management" | "capability"
+> = {
+  "GET metrics/cohort": "management",
+  "GET usage/records": "management",
+  "GET usage/rate-cards": "management",
+  "POST usage/reconcile": "management",
+  "POST work-items/:workId/repair": "management",
+  "GET sessions/:sessionId/contacts": "management",
+  "POST sessions/:sessionId/contacts": "management",
+
+  "POST capabilities": "workload",
+  "POST pbx/admissions": "workload",
+  "POST pbx/call-authority/verify": "workload",
+  "POST pbx-carrier-recovery": "workload",
+  "GET sessions/:sessionId": "workload",
+  "GET sessions/:sessionId/recording-events": "workload",
+  "POST sessions/:sessionId/recording-events": "workload",
+
+  "POST sessions/:sessionId/pbx-carrier-recovery": "dual",
+  "POST sessions/:sessionId/pbx-handoff-recovery": "dual",
+  "POST sessions/:sessionId/pbx-handoff-reservation": "dual",
+  "POST sessions/:sessionId/pbx-handoff-carrier-close": "dual",
+  "POST sessions/:sessionId/pbx-recorded-disclosure": "dual",
+  "POST sessions/:sessionId/pbx-booking-readback-evidence": "dual",
+  "POST sessions/:sessionId/pbx-booking-confirmations": "dual",
+  "POST sessions/:sessionId/pbx-booking-commands": "dual",
+  "POST sessions/:sessionId/pbx-recording-events": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-owner/verify": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-dial-origin": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-completion-prepare": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-completion": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-dial-failure": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-drop": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-drop-receipt": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-callback-offer": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-callback-consent": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-takeover": "dual",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-media-ack": "dual",
+
+  "POST sessions/:sessionId/recording-checkpoints": "capability",
+  "POST sessions/:sessionId/input-resolutions": "capability",
+  "POST sessions/:sessionId/events": "capability",
+  "POST recording-confirmation-evidence/query": "capability",
+  "GET sessions/:sessionId/pbx-booking-receipt": "capability",
+  "GET sessions/:sessionId/pbx-booking-receipts/:confirmationId": "capability",
+  "POST sessions/:sessionId/tool-executions": "capability",
+  "POST sessions/:sessionId/confirmations/:confirmationId/readback-completed":
+    "capability",
+  "POST sessions/:sessionId/dialogue-snapshot": "capability",
+  "POST sessions/:sessionId/dialogue-snapshot/resolve": "capability",
+  "GET sessions/:sessionId/dialogue-snapshot": "capability",
+};
+
 describe("IAM dynamic route inventory and catalogue verification", () => {
+  it("binds every voice path and alias to its exact credential boundary", () => {
+    const { routesDiscovered } = runDynamicRouteInventory();
+    const prefix = "/callcenter/voice/";
+    const discovered: string[] = [];
+    for (const route of routesDiscovered) {
+      const { httpMethod, routePath, routeLabel } = route;
+      const policy = resolveRouteAuthPolicy(httpMethod, routePath);
+      if (!routePath.startsWith(prefix)) {
+        if (
+          route.delegatesVoiceBearer ||
+          policy?.routeKey === "callcenter:voice:workload"
+        )
+          throw new Error("Unexpected voice authority on " + routeLabel);
+        continue;
+      }
+      const key = httpMethod + " " + routePath.slice(prefix.length);
+      discovered.push(key);
+      const profile = VOICE_ROUTES[key];
+      const workload = profile === "workload" || profile === "dual";
+      const capability = profile === "capability";
+      expect(route, routeLabel).toMatchObject({
+        controller: "VoiceBookingController",
+        effectiveOpen: capability,
+        delegatesVoiceBearer: capability,
+        takesVoiceCapabilityHeader: profile === "dual",
+        effectiveRealms: workload
+          ? ["system"]
+          : capability
+            ? []
+            : ["ops", "platform"],
+        effectiveScopes: workload ? ["voice:capability:issue"] : [],
+      });
+      expect(policy, routeLabel).toMatchObject(
+        workload
+          ? {
+              routeKey: "callcenter:voice:workload",
+              allowedRealms: ["system"],
+              requiredScopes: ["voice:capability:issue"],
+            }
+          : {
+              routeKey: "callcenter:" + httpMethod,
+              allowedRealms: ["system", "ops"],
+              requiredScopes: [
+                httpMethod === "GET" ? "callcenter:read" : "callcenter:write",
+              ],
+            },
+      );
+    }
+    expect(discovered.sort()).toEqual(Object.keys(VOICE_ROUTES).sort());
+  });
+
+  it.each([
+    ["GET", "pbx/admissions"],
+    ["DELETE", "sessions/s/recording-events"],
+    ["POST", "sessions/s/handoffs/h/pbx-future"],
+    ["POST", "sessions/s/handoffs/h/pbx-drop/extra"],
+    ["POST", "pbx/admissions/extra"],
+    ["POST", "sessions/s/contacts"],
+  ])("does not give workload authority to %s %s", (method, path) => {
+    expect(
+      resolveRouteAuthPolicy(method, "/api/callcenter/voice/" + path),
+    ).toMatchObject({
+      routeKey: "callcenter:" + method,
+      allowedRealms: ["system", "ops"],
+      requiredScopes: [
+        method === "GET" ? "callcenter:read" : "callcenter:write",
+      ],
+    });
+  });
+
   it("discovers every controller recursively without an allowlist", () => {
     const result = runDynamicRouteInventory();
 

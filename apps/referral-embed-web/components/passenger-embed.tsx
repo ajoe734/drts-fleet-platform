@@ -31,6 +31,7 @@ import {
   type ChangeEvent,
   type ReactNode,
   useEffect,
+  useMemo,
   useState,
   useRef,
   useTransition,
@@ -47,12 +48,11 @@ import type {
 } from "@drts/contracts";
 import type { EmbedContext } from "../lib/embed-context";
 import { useTranslation } from "../lib/i18n";
-import type { TranslationKey } from "../lib/translations";
+import { t as translateStatic, type Locale, type TranslationKey } from "../lib/translations";
 import {
   EMBED_TRIP_FALLBACK_PROGRESS,
   EMBED_TRIP_FALLBACK_SCREENS,
   embedResident,
-  embedSavedPlaces,
   embedTrip,
   embedTripFallbackStates,
   embedVehicles,
@@ -83,11 +83,15 @@ const REFERRAL_AUTHORITY_PHONE = "1999";
 const DEMO_PASSENGER_PHONE = "0912345820";
 
 class ReferralUiError extends Error {}
-function referralUiMessage(code: unknown, booking = false) {
+export function referralUiMessage(
+  code: unknown,
+  booking = false,
+  locale: Locale = "zh",
+) {
   if (["FARE_QUOTE_EXPIRED", "FARE_QUOTE_NOT_FOUND"].includes(String(code)))
-    return "原車資試算已失效，請重新試算後確認叫車。";
+    return translateStatic("embed.error.quoteExpired", undefined, locale);
   if (code === "FARE_QUOTE_MISMATCH")
-    return "行程內容已變更，請重新試算後確認叫車。";
+    return translateStatic("embed.error.quoteMismatch", undefined, locale);
   if (
     [
       "UNAUTHORIZED",
@@ -100,15 +104,15 @@ function referralUiMessage(code: unknown, booking = false) {
     ].includes(String(code))
   )
     return booking
-      ? "請重新驗證身分，再重送原叫車要求；原要求已保留。"
-      : "請重新驗證身分及同意事項後再試算。";
+      ? translateStatic("embed.error.reauthBooking", undefined, locale)
+      : translateStatic("embed.error.reauthQuote", undefined, locale);
   if (code === "SERVICE_AREA_NOT_SERVICEABLE")
-    return "目前無法提供這段路線的服務，請調整上下車地點後重新試算。";
+    return translateStatic("embed.error.serviceArea", undefined, locale);
   if (code === "VALIDATION_ERROR")
-    return "請檢查行程、用車時間與聯絡資料後再試一次。";
+    return translateStatic("embed.error.validation", undefined, locale);
   return booking
-    ? "尚未確認叫車結果，請重送原叫車要求；系統會保留原要求以避免重複叫車。"
-    : "目前無法試算車資，請稍後點選重新試算。";
+    ? translateStatic("embed.error.bookingDefault", undefined, locale)
+    : translateStatic("embed.error.quoteDefault", undefined, locale);
 }
 function validRecovery(saved: any, scope: string, entrySlug: string) {
   const fields = [
@@ -174,12 +178,15 @@ function validRecovery(saved: any, scope: string, entrySlug: string) {
   );
 }
 
-function createInitialBookingForm(): BookingFormState {
+// Demo mode only: outside it there is no verified-session source of
+// passenger name/phone/address, so the form must start blank rather than
+// show the same fixture resident for every visitor.
+function createInitialBookingForm(demo: boolean): BookingFormState {
   return {
-    passengerName: embedResident.name,
-    passengerPhone: DEMO_PASSENGER_PHONE,
-    pickupAddress: "新北市板橋區縣民大道二段7號",
-    dropoffAddress: "臺北市信義區市府路1號",
+    passengerName: demo ? embedResident.name : "",
+    passengerPhone: demo ? DEMO_PASSENGER_PHONE : "",
+    pickupAddress: demo ? "新北市板橋區縣民大道二段7號" : "",
+    dropoffAddress: demo ? "臺北市信義區市府路1號" : "",
     scheduledAt: "現在出發",
     vehicleType: embedVehicles[1]?.code ?? embedVehicles[0]?.code ?? "standard",
   };
@@ -1034,6 +1041,7 @@ function AppShell({
   footer?: ReactNode;
 }) {
   const theme = buildEmbedTheme(context.accent);
+  const { t } = useTranslation();
   const dot =
     badgeTone === "warn"
       ? theme.warnFg
@@ -1120,7 +1128,7 @@ function AppShell({
             <Icon name="chevL" size={16} />
           </span>
           <div style={{ flex: 1, lineHeight: 1.2 }}>
-            <div style={{ fontSize: 14.5, fontWeight: 700 }}>社區叫車</div>
+            <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("embed.chrome.title")}</div>
             <div style={{ fontSize: 10, opacity: 0.78 }}>
               {context.strings.appName} · {context.strings.displayName}
             </div>
@@ -1211,6 +1219,7 @@ function AppShell({
 
 function HandoffScreen({ context }: { context: EmbedContext }) {
   const theme = buildEmbedTheme(context.accent);
+  const { t } = useTranslation();
   return (
     <AppShell
       context={context}
@@ -1218,7 +1227,7 @@ function HandoffScreen({ context }: { context: EmbedContext }) {
       footer={
         <ActionButton
           href={buildHref(context, { screen: "book", state: "handoff" })}
-          label="開始叫車"
+          label={t("embed.handoff.start")}
           theme={theme}
           variant="primary"
           iconRight="arrow"
@@ -1240,49 +1249,51 @@ function HandoffScreen({ context }: { context: EmbedContext }) {
           size={56}
         />
         <div style={{ fontSize: 16.5, fontWeight: 800, textAlign: "center" }}>
-          以 {context.strings.displayName} 身分
-          <br />
-          為您準備叫車
+          {t("embed.state.handoff.title", {
+            name: context.strings.displayName,
+          })}
         </div>
         <Pill theme={theme} tone="success" dot>
           {context.session?.identityActive
-            ? "工作階段已驗證"
-            : "請建立叫車工作階段"}
+            ? t("embed.handoff.sessionVerified")
+            : t("embed.handoff.sessionPending")}
         </Pill>
       </div>
 
       <Card
         theme={theme}
-        title="合作入口與叫車身分"
-        subtitle="身分以目前已驗證工作階段為準"
+        title={t("embed.handoff.cardTitle")}
+        subtitle={t("embed.handoff.cardSubtitle")}
       >
         <TokenRow
           theme={theme}
           ok={Boolean(context.session?.identityActive)}
-          label="叫車身分"
+          label={t("embed.handoff.rideIdentity")}
           code="partner_session"
           value={
-            context.session?.identityActive ? "已驗證" : "待建立或重新驗證"
+            context.session?.identityActive
+              ? t("embed.handoff.identityVerified")
+              : t("embed.handoff.identityPending")
           }
         />
         <TokenRow
           theme={theme}
           ok
-          label="合作入口"
+          label={t("embed.handoff.partnerEntry")}
           code="partner_entry"
           value={context.strings.displayName}
         />
         <TokenRow
           theme={theme}
           ok
-          label="入口宿主"
+          label={t("embed.handoff.entryHost")}
           code="entry_host"
           value={getEntryHost(context.entry)}
         />
         <DetailRow
           theme={theme}
-          label="參照"
-          value={context.session?.handoffId ?? "尚未建立"}
+          label={t("embed.handoff.reference")}
+          value={context.session?.handoffId ?? t("embed.common.notEstablished")}
           mono
           strong
           last
@@ -1290,8 +1301,7 @@ function HandoffScreen({ context }: { context: EmbedContext }) {
       </Card>
 
       <Banner theme={theme} tone="primary" icon="bolt">
-        由 {context.strings.appName}{" "}
-        安全帶入叫車身分；首次使用仍須確認同意事項。內嵌頁不會要求輸入帳號密碼。
+        {t("embed.handoff.banner", { appName: context.strings.appName })}
       </Banner>
       <Card theme={theme}>
         <ReferralFeeDisclosureReader theme={theme} />
@@ -1302,6 +1312,7 @@ function HandoffScreen({ context }: { context: EmbedContext }) {
 
 function ReauthScreen({ context }: { context: EmbedContext }) {
   const theme = buildEmbedTheme(context.accent);
+  const { t } = useTranslation();
   return (
     <AppShell
       context={context}
@@ -1310,12 +1321,14 @@ function ReauthScreen({ context }: { context: EmbedContext }) {
         <>
           <ActionButton
             href={buildHref(context, { state: "handoff" })}
-            label={`回 ${context.strings.appName} 重新進入`}
+            label={t("embed.field.returnToEntry", {
+              appName: context.strings.appName,
+            })}
             theme={theme}
           />
           <ActionButton
             href={buildHref(context, { state: "fallback" })}
-            label="稍後再試"
+            label={t("embed.field.tryLater")}
             theme={theme}
             variant="ghost"
           />
@@ -1326,28 +1339,27 @@ function ReauthScreen({ context }: { context: EmbedContext }) {
         theme={theme}
         tone="warn"
         icon="clock"
-        title="登入狀態已逾時"
-        posture="需重新驗證身分"
+        title={t("embed.state.reauth.title")}
+        posture={t("embed.reauth.posture")}
       />
-      <Card theme={theme} title="連線狀態">
+      <Card theme={theme} title={t("embed.token.connState")}>
         <TokenRow
           theme={theme}
           ok={false}
-          label="社區工作階段過期"
+          label={t("embed.token.partnerSession")}
           code="partner_session"
           value="expired"
         />
         <TokenRow
           theme={theme}
           ok={false}
-          label="交付權杖逾時"
+          label={t("embed.token.handoffToken")}
           code="handoff_token"
           value="stale"
         />
       </Card>
       <Banner theme={theme} tone="warn" icon="shield">
-        為保護您的住戶帳號，請回到 <b>{context.strings.appName}</b>{" "}
-        重新進入「叫車」。此頁不會要求輸入帳號或密碼。
+        {t("embed.reauth.banner", { appName: context.strings.appName })}
       </Banner>
     </AppShell>
   );
@@ -1355,6 +1367,7 @@ function ReauthScreen({ context }: { context: EmbedContext }) {
 
 function UnsupportedScreen({ context }: { context: EmbedContext }) {
   const theme = buildEmbedTheme(context.accent);
+  const { t } = useTranslation();
   return (
     <AppShell
       context={context}
@@ -1362,7 +1375,7 @@ function UnsupportedScreen({ context }: { context: EmbedContext }) {
       footer={
         <ActionButton
           href={buildHref(context, { state: "fallback" })}
-          label="前往獨立叫車網站"
+          label={t("embed.field.openStandalone")}
           theme={theme}
           iconRight="ext"
         />
@@ -1372,29 +1385,28 @@ function UnsupportedScreen({ context }: { context: EmbedContext }) {
         theme={theme}
         tone="danger"
         icon="ban"
-        title="無法在此環境開啟"
-        posture="不支援的來源 · 已封鎖"
+        title={t("embed.state.unsupported.title")}
+        posture={t("embed.unsupported.posture")}
       />
-      <Card theme={theme} title="原因">
+      <Card theme={theme} title={t("embed.unsupported.reasonTitle")}>
         <div style={{ fontSize: 13, lineHeight: 1.6, color: theme.ink2 }}>
-          叫車服務僅能於授權的社區 App
-          內開啟。目前來源不在白名單宿主（entryHost），基於安全考量已封鎖載入，未傳送任何個資。
+          {t("embed.unsupported.reasonBody")}
         </div>
       </Card>
-      <Card theme={theme} title="偵測結果">
+      <Card theme={theme} title={t("embed.token.detection")}>
         <TokenRow
           theme={theme}
           ok={false}
-          label="來源宿主未授權"
+          label={t("embed.token.originHost")}
           code="origin_host"
-          value="未授權"
+          value={t("embed.token.originHostValue")}
         />
         <TokenRow
           theme={theme}
           ok={false}
-          label="社區簽章"
+          label={t("embed.token.partnerSignature")}
           code="partner_signature"
-          value="缺少"
+          value={t("embed.token.partnerSignatureValue")}
         />
       </Card>
     </AppShell>
@@ -1403,12 +1415,21 @@ function UnsupportedScreen({ context }: { context: EmbedContext }) {
 
 function ConsentScreen({ context }: { context: EmbedContext }) {
   const theme = buildEmbedTheme(context.accent);
+  const { t } = useTranslation();
   const scopes = [
-    ["建立與管理叫車行程", "為您下單、查詢與取消行程", "trip.manage"],
-    ["使用必要個資", "上下車地址、聯絡電話以完成媒合與聯繫", "pii.trip"],
     [
-      "行程綁定住戶身分",
-      "將進行中行程與收據綁定您的住戶身分，需以同一身分驗證後查詢",
+      t("embed.consent.scope.tripManage.title"),
+      t("embed.consent.scope.tripManage.body"),
+      "trip.manage",
+    ],
+    [
+      t("embed.consent.scope.pii.title"),
+      t("embed.consent.scope.pii.body"),
+      "pii.trip",
+    ],
+    [
+      t("embed.consent.scope.identityBind.title"),
+      t("embed.consent.scope.identityBind.body"),
       "identity.bind",
     ],
   ] as const;
@@ -1456,10 +1477,14 @@ function ConsentScreen({ context }: { context: EmbedContext }) {
                 : {}),
             })}
           />
-          <ActionButton type="submit" label="同意並開始" theme={theme} />
+          <ActionButton
+            type="submit"
+            label={t("embed.field.agree")}
+            theme={theme}
+          />
           <ActionButton
             href={buildHref(context, { state: "fallback" })}
-            label="暫不使用"
+            label={t("embed.field.notNow")}
             theme={theme}
             variant="ghost"
           />
@@ -1468,10 +1493,10 @@ function ConsentScreen({ context }: { context: EmbedContext }) {
     >
       <div style={{ display: "grid", gap: 4, padding: "6px 0 2px" }}>
         <div style={{ fontSize: 17, fontWeight: 800, color: theme.ink }}>
-          授權使用叫車服務
+          {t("embed.state.consent.title")}
         </div>
         <div style={{ fontSize: 12.5, color: theme.muted }}>
-          首次使用 · 請確認以下同意範圍 · consent_required
+          {t("embed.consent.subtitle")}
         </div>
       </div>
       <Card theme={theme}>
@@ -1531,8 +1556,7 @@ function ConsentScreen({ context }: { context: EmbedContext }) {
         ))}
       </Card>
       <Banner theme={theme} tone="primary" icon="lock">
-        由智慧運輸科技 DRTS 提供接送 · 個資僅用於完成本次行程，可於社區 App
-        設定撤回授權。
+        {t("embed.consent.banner")}
       </Banner>
     </AppShell>
   );
@@ -1643,39 +1667,55 @@ async function bootstrapDemoSession(context: EmbedContext) {
     (payload.session?.identityActive !== true &&
       typeof payload.nextPath !== "string")
   )
-    throw new Error("無法建立安全叫車工作階段，請重新從合作入口進入。");
+    throw new Error("DEMO_SESSION_UNAVAILABLE");
   return {
     nextPath: typeof payload.nextPath === "string" ? payload.nextPath : null,
     ready: payload.session?.identityActive === true,
   };
 }
 
-export function BookScreen({ context }: { context: EmbedContext }) {
+export function BookScreen({
+  context,
+  liveData = null,
+}: {
+  context: EmbedContext;
+  liveData?: PassengerEmbedLiveData;
+}) {
   const scope =
     context.session?.recoveryScope ??
     context.session?.handoffId ??
     `unverified:${context.entry.entrySlug}`;
-  return <ReferralBookingForm key={scope} context={context} />;
+  return (
+    <ReferralBookingForm key={scope} context={context} liveData={liveData} />
+  );
 }
 
-function ReferralBookingForm({ context }: { context: EmbedContext }) {
+function ReferralBookingForm({
+  context,
+  liveData,
+}: {
+  context: EmbedContext;
+  liveData: PassengerEmbedLiveData;
+}) {
   const theme = buildEmbedTheme(context.accent);
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const scope =
     context.session?.recoveryScope ??
     context.session?.handoffId ??
     `unverified:${context.entry.entrySlug}`;
-  const [storedForm, setForm] = useState<BookingFormState>(
-    createInitialBookingForm,
+  const demo = Boolean(context.demoTrip);
+  const [storedForm, setForm] = useState<BookingFormState>(() =>
+    createInitialBookingForm(demo),
   );
   const [formScope, setFormScope] = useState(scope);
-  const form = formScope === scope ? storedForm : createInitialBookingForm();
+  const form =
+    formScope === scope ? storedForm : createInitialBookingForm(demo);
   const [error, setError] = useState<string | null>(null);
   const [readyScope, setReadyScope] = useState(
     context.session?.identityActive ? scope : null,
   );
   const bootstrapped = readyScope === scope;
-  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [bootstrapError, setBootstrapError] = useState(false);
   const [isPending, startTransition] = useTransition();
   const inFlightForScope = useRef(false);
   const mountedUi = useRef(false);
@@ -1688,7 +1728,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
   >("idle");
   const [refreshQuote, setRefreshQuote] = useState(0);
   const [feeStatus, setFeeStatus] = useState<ReferralFeeStatus | null>(null);
-  const [feeError, setFeeError] = useState<string | null>(null);
+  const [feeError, setFeeError] = useState<TranslationKey | null>(null);
   const [feeBusy, setFeeBusy] = useState(false);
   const [feeRefresh, setFeeRefresh] = useState(0);
   const [confirmedQuoteId, setConfirmedQuoteId] = useState<string | null>(null);
@@ -1735,15 +1775,15 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         setForm(saved.form);
       } else {
         setRecovery(null);
-        setForm(createInitialBookingForm());
+        setForm(createInitialBookingForm(demo));
       }
     } catch {
       setRecovery(null);
-      setForm(createInitialBookingForm());
+      setForm(createInitialBookingForm(demo));
     }
     setFormScope(scope);
     setRecoveryReady(true);
-  }, [storageKey, scope, context.entry.entrySlug]);
+  }, [storageKey, scope, context.entry.entrySlug, demo]);
   useEffect(() => {
     if (context.session?.identityActive) {
       setReadyScope(scope);
@@ -1765,11 +1805,8 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
           );
         }
       })
-      .catch((cause) => {
-        if (active)
-          setBootstrapError(
-            cause instanceof Error ? cause.message : "無法建立工作階段",
-          );
+      .catch(() => {
+        if (active) setBootstrapError(true);
       });
     return () => {
       active = false;
@@ -1797,25 +1834,71 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
               Number.isFinite(Date.parse(status.acknowledgedAt)))
           )
         )
-          throw new Error("無法讀取目前費用同意紀錄，請重新讀取。");
+          throw new Error("INVALID_FEE_STATUS");
         if (current) {
           setFeeStatus(status);
           setFeeError(null);
         }
       })
       .catch(() => {
-        if (current) setFeeError("無法讀取目前費用同意紀錄，請重新讀取。");
+        if (current) setFeeError("fees.readError");
       });
     return () => {
       current = false;
       controller.abort();
     };
   }, [bootstrapped, scope, feeRefresh]);
+  const [savedPlaceHistory, setSavedPlaceHistory] = useState<
+    ReferralPassengerHistoryItem[]
+  >(liveData?.history?.items ?? []);
+  useEffect(() => {
+    if (liveData?.history) {
+      setSavedPlaceHistory(liveData.history.items);
+      return;
+    }
+    if (!bootstrapped) return;
+    let current = true;
+    const controller = new AbortController();
+    void fetch("/api/referral/history", {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok || !body?.ok || !Array.isArray(body.data?.items))
+          return;
+        if (current) setSavedPlaceHistory(body.data.items);
+      })
+      .catch(() => {
+        // Saved places are a convenience shortcut; a fetch failure just
+        // keeps the row hidden rather than surfacing a booking error.
+      });
+    return () => {
+      current = false;
+      controller.abort();
+    };
+  }, [bootstrapped, scope, liveData]);
+  const savedPlaces = useMemo(() => {
+    const seen = new Set<string>();
+    const addresses: string[] = [];
+    for (const trip of savedPlaceHistory) {
+      for (const address of [trip.pickupAddress, trip.dropoffAddress]) {
+        const trimmed = address?.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          addresses.push(trimmed);
+        }
+      }
+      if (addresses.length >= 4) break;
+    }
+    return addresses.slice(0, 4);
+  }, [savedPlaceHistory]);
 
   async function agreeFees() {
     if (!feeStatus || feeBusy) return;
     setFeeBusy(true);
     setFeeError(null);
+    let errorKey: TranslationKey = "fees.agreementError";
     try {
       const response = await fetch("/api/referral/fees", {
         method: "POST",
@@ -1833,7 +1916,8 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         ack.data?.contentHash !== PASSENGER_FEE_CONTENT_HASH ||
         !Number.isFinite(Date.parse(ack.data?.acknowledgedAt))
       )
-        throw new Error("費用同意尚未確認，請以原版本重新確認。");
+        throw new Error("INVALID_FEE_ACKNOWLEDGEMENT");
+      errorKey = "fees.readbackError";
       const read = await fetch("/api/referral/fees", { cache: "no-store" });
       const body = await read.json();
       if (
@@ -1843,13 +1927,10 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         body.data?.contentHash !== ack.data.contentHash ||
         body.data?.acknowledgedAt !== ack.data.acknowledgedAt
       )
-        throw new Error("費用同意回讀尚未確認，請重新讀取。");
+        throw new Error("INVALID_FEE_READBACK");
       if (mountedUi.current) setFeeStatus(body.data);
-    } catch (cause) {
-      if (mountedUi.current)
-        setFeeError(
-          cause instanceof Error ? cause.message : "費用同意尚未確認。",
-        );
+    } catch {
+      if (mountedUi.current) setFeeError(errorKey);
     } finally {
       if (mountedUi.current) setFeeBusy(false);
     }
@@ -1923,7 +2004,11 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         if (active) {
           setQuoteState("error");
           setError(
-            referralUiMessage(cause instanceof Error ? cause.message : null),
+            referralUiMessage(
+              cause instanceof Error ? cause.message : null,
+              false,
+              locale,
+            ),
           );
         }
       });
@@ -2032,7 +2117,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
             setQuote(null);
             setQuoteState("expired");
           }
-          throw new ReferralUiError(referralUiMessage(code, true));
+          throw new ReferralUiError(referralUiMessage(code, true, locale));
         }
         if (
           typeof payload.data?.orderId !== "string" ||
@@ -2057,7 +2142,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
                 Date.parse(payload.data.feeConfirmation?.feeConfirmedAt),
               )))
         )
-          throw new ReferralUiError(referralUiMessage(null, true));
+          throw new ReferralUiError(referralUiMessage(null, true, locale));
         try {
           sessionStorage.removeItem(storageKey);
         } catch {
@@ -2075,7 +2160,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         setError(
           cause instanceof ReferralUiError
             ? cause.message
-            : referralUiMessage(null, true),
+            : referralUiMessage(null, true, locale),
         );
       } finally {
         if (ownsCurrentUi()) {
@@ -2099,12 +2184,12 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         quotedScope.current !== scope));
   const estimateLabel =
     quote && quoteState === "quoted"
-      ? `約 NT$ ${quote.estimatedMin}–${quote.estimatedMax}（試算，非保證價）`
+      ? t("book.fareQuoted", { min: quote.estimatedMin, max: quote.estimatedMax })
       : quoteState === "loading"
-        ? "車資試算中"
+        ? t("book.fareLoading")
         : quoteState === "expired"
-          ? "試算已過期，請重新試算"
-          : "車資尚未確認";
+          ? t("book.fareExpired")
+          : t("book.farePending");
   return (
     <AppShell
       context={context}
@@ -2119,7 +2204,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
               fontSize: 12,
             }}
           >
-            <span style={{ color: theme.muted }}>預估車資</span>
+            <span style={{ color: theme.muted }}>{t("common.estimatedFare")}</span>
             <span
               style={{
                 fontSize: 16,
@@ -2134,22 +2219,22 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
           {!pendingCommand &&
           (quoteState === "error" || quoteState === "expired") ? (
             <ActionButton
-              label="重新試算"
+              label={t("book.recalculate")}
               theme={theme}
               onClick={() => setRefreshQuote((n) => n + 1)}
             />
           ) : null}
           {pendingCommand ? (
             <p role="status">
-              尚未確認叫車結果；重送將保留原要求，避免重複叫車。
+              {t("book.unconfirmedRequest")}
             </p>
           ) : null}
           <ActionButton
             label={
               isPending
-                ? "送出中…"
+                ? t("book.submitting")
                 : pendingCommand
-                  ? "重送原叫車要求"
+                  ? t("book.resend")
                   : t("embed.field.confirmRide")
             }
             theme={theme}
@@ -2168,14 +2253,14 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
             theme={theme}
             status={feeStatus}
             busy={feeBusy}
-            error={feeError}
+            error={feeError ? t(feeError) : null}
             onAgree={() => {
               void agreeFees();
             }}
           />
           {feeError ? (
             <ActionButton
-              label="重新讀取費用同意紀錄"
+              label={t("fees.reload")}
               theme={theme}
               variant="ghost"
               onClick={() => setFeeRefresh((n) => n + 1)}
@@ -2237,19 +2322,19 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
           size={34}
         />
         <div style={{ flex: 1, lineHeight: 1.25 }}>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>乘客資料</div>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t("book.passengerDetails")}</div>
           <div style={{ fontSize: 11, color: theme.muted }}>
             {context.strings.displayName}
           </div>
         </div>
         <Pill theme={theme} tone={bootstrapped ? "success" : "neutral"} dot>
-          {bootstrapped ? "已驗證" : "待驗證"}
+          {t(bootstrapped ? "embed.handoff.identityVerified" : "book.pendingVerification")}
         </Pill>
       </div>
 
       {bootstrapError ? (
         <Banner theme={theme} tone="warn" icon="clock">
-          Demo 身分工作階段尚未建立完成。{bootstrapError}
+          {t("book.bootstrapError")}
         </Banner>
       ) : null}
       {error ? (
@@ -2258,7 +2343,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         </Banner>
       ) : null}
 
-      <Card theme={theme} title="行程" subtitle="上車 · 下車 · 時間">
+      <Card theme={theme} title={t("book.tripDetails")} subtitle={t("book.tripFields")}>
         <div style={{ display: "grid", gap: 10 }}>
           <ReferralPlaceField
             theme={theme}
@@ -2320,25 +2405,39 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
             />
           </div>
         </div>
-        <div
-          style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 11 }}
-        >
-          {embedSavedPlaces.map((place) => (
-            <span
-              key={place.label}
-              style={{
-                fontSize: 11.5,
-                color: theme.muted,
-                background: theme.surfaceLo,
-                border: `1px solid ${theme.line}`,
-                padding: "4px 9px",
-                borderRadius: 999,
-              }}
-            >
-              {place.label}
-            </span>
-          ))}
-        </div>
+        {savedPlaces.length > 0 ? (
+          <div style={{ display: "grid", gap: 5, marginTop: 11 }}>
+            <div style={{ fontSize: 11, color: theme.muted }}>
+              {t("embed.field.savedPlaces")}
+            </div>
+            <div style={{ display: "flex", gap: 7, flexWrap: "wrap" }}>
+              {savedPlaces.map((address) => (
+                <button
+                  key={address}
+                  type="button"
+                  disabled={bookingControlsDisabled}
+                  title={address}
+                  onClick={() => setAddressField("pickupAddress", address)}
+                  style={{
+                    fontSize: 11.5,
+                    color: theme.muted,
+                    background: theme.surfaceLo,
+                    border: `1px solid ${theme.line}`,
+                    padding: "4px 9px",
+                    borderRadius: 999,
+                    maxWidth: 170,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    cursor: bookingControlsDisabled ? "default" : "pointer",
+                  }}
+                >
+                  {address}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </Card>
 
       <Card
@@ -2366,7 +2465,7 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
                 <input
                   type="radio"
                   name="vehicleType"
-                  aria-label={vehicle.name}
+                  aria-label={t(`embed.vehicle.${vehicle.code}.name`)}
                   checked={selected}
                   disabled={bookingControlsDisabled}
                   onChange={() =>
@@ -2388,10 +2487,10 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
                 </span>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 700 }}>
-                    {vehicle.name}
+                    {t(`embed.vehicle.${vehicle.code}.name`)}
                   </div>
                   <div style={{ fontSize: 11, color: theme.muted }}>
-                    {vehicle.sub}
+                    {t(`embed.vehicle.${vehicle.code}.note`)}
                   </div>
                 </div>
                 {selected ? (
@@ -2981,7 +3080,7 @@ function TripScreen({
   }
 
   if (!trip) {
-    return <BookScreen context={context} />;
+    return <BookScreen context={context} liveData={liveData} />;
   }
   const state = tripStateLabel[trip.state] || {
     zh: "媒合中",
@@ -4675,6 +4774,6 @@ export function PassengerEmbed({
     case "degraded":
       return <NegativeScreen context={context} kind={context.screen} />;
     default:
-      return <BookScreen context={context} />;
+      return <BookScreen context={context} liveData={liveData} />;
   }
 }

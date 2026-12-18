@@ -6,7 +6,10 @@ import { VoiceContactService, type ContactRole } from "./voice-contact.service";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import type { VoiceQueryExecutor } from "./voice-booking.repository";
 import { readVoiceRecordingContext } from "./voice-recording-context";
-import type { VoiceCallbackTaskView } from "@drts/contracts";
+import {
+  verificationTargetSchema,
+  type VoiceCallbackTaskView,
+} from "@drts/contracts";
 import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
@@ -128,6 +131,8 @@ export interface CreateVoiceCallbackInput {
 }
 
 export interface CreateVoiceCallbackDurableInput {
+  /** Server-resolved verification destination. Never persisted in plaintext. */
+  verifiedContactPhone?: string;
   contactRevisionNumber?: number | undefined;
   consentRef?: string | undefined;
   replacesTaskId?: string | undefined;
@@ -1612,6 +1617,9 @@ export class VoiceCallbackService {
     return this.sha256(
       JSON.stringify({
         voiceSessionId: input.voiceSessionId,
+        ...(input.verifiedContactPhone === undefined
+          ? {}
+          : { verifiedContactPhone: input.verifiedContactPhone }),
         contactPhoneEncrypted: input.contactPhoneEncrypted?.trim() ?? null,
         contactPhoneLookupToken: input.contactPhoneLookupToken ?? null,
         consentSnapshotHash: input.consentSnapshotHash?.trim() ?? null,
@@ -1831,11 +1839,39 @@ export class VoiceCallbackService {
         input.voiceSessionId,
         client,
       );
+      if (
+        input.verifiedContactPhone !== undefined &&
+        input.verifiedContactPhone !== effective?.callbackRecipient.phone
+      ) {
+        throw new ApiRequestError(
+          409,
+          "CALLBACK_CONTACT_REVISION_CHANGED",
+          "The verified phone does not match the current callback recipient.",
+        );
+      }
       let bindRevisionNumber: number | null = null;
       let sealedPhone = contactPhoneEncrypted;
       let lookupToken = input.contactPhoneLookupToken;
       let sealedConsentHash = consentSnapshotHash;
       if (this.contactService) {
+        // The voice caller has historically supplied a dialable number in
+        // this legacy field. Opaque client ciphertext grants no authority,
+        // but a supplied number must agree with the full ledger destination.
+        if (
+          effective &&
+          contactPhoneEncrypted !== undefined &&
+          contactPhoneEncrypted !== effective.callbackRecipient.phone &&
+          verificationTargetSchema.safeParse({
+            kind: "claimed_contact",
+            phone: contactPhoneEncrypted,
+          }).success
+        ) {
+          throw new ApiRequestError(
+            409,
+            "CALLBACK_CONTACT_REVISION_CHANGED",
+            "The supplied phone does not match the current callback recipient.",
+          );
+        }
         if (
           !effective ||
           effective.callbackRecipientRevisionNumber == null ||

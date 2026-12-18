@@ -1,0 +1,9 @@
+{
+  "extends": "../../../tsconfig.json",
+  "include": [
+    "provider.test.ts",
+    "bridge.test.ts",
+    "../../../apps/api/src/modules/geo/google-geo.provider.ts",
+    "../../../apps/api/src/modules/geo/geo-provider-config.service.ts"
+  ]
+}

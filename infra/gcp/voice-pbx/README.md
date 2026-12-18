@@ -38,8 +38,11 @@
   `tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts`。
 - `asterisk-modules/` — 上述參考模型 1:1 移植成的真實可安裝 Asterisk C
   module 原始碼（`func_drts_paired_recording.c` / `format_drts_paired.c`）
-  與其 pinned-source build 說明；本 VM 未編譯/未載入，詳見該目錄的
-  README 的「VERIFICATION BOUNDARY」。
+  與固定 22.12.0 官方 tar／SHA-256、含上下文 pilot patch 及來源完整性檢查。
+  已用既有 sysroot 離線編譯關鍵 upstream 對象與兩個自製 `.so`，並執行原生 C fixture；
+  未安裝、載入、啟動或部署。PJSIP／其餘必要模組目前為來源核對證據；完整 image 與
+  live SIP/RTP/ARI 驗收仍待授權環境。重跑步驟、證據與回退見
+  [asterisk-modules/README.md](asterisk-modules/README.md)。
 
 ## Asterisk 節點身分
 
