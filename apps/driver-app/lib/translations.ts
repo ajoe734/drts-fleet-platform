@@ -8295,6 +8295,130 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "目前外部平台行程進行中，暫時無法解除綁定。",
     en: "Cannot unbind while an active trip is in progress on this platform.",
   },
+  m2075: {
+    zhTW: "營運指示",
+    en: "Ops instructions",
+  },
+  m2076: {
+    zhTW: "配對抑制",
+    en: "Matching suppression",
+  },
+  m2077: {
+    zhTW: "動作回執",
+    en: "Action receipt",
+  },
+  m2078: {
+    zhTW: "資料更新：{0} · {1} · 來源：{2}",
+    en: "Updated: {0} · {1} · Source: {2}",
+  },
+  m2079: {
+    zhTW: "即時",
+    en: "Fresh",
+  },
+  m2080: {
+    zhTW: "已過期",
+    en: "Stale",
+  },
+  m2081: {
+    zhTW: "降級",
+    en: "Degraded",
+  },
+  m2082: {
+    zhTW: "未知",
+    en: "Unknown",
+  },
+  m2083: {
+    zhTW: "動作識別碼：{0} · 稽核：{1}",
+    en: "Action ID: {0} · Audit: {1}",
+  },
+  m2084: {
+    zhTW: "狀態：已完成",
+    en: "Status: Completed",
+  },
+  m2085: {
+    zhTW: "狀態：已受理（待確認）",
+    en: "Status: Accepted (Pending)",
+  },
+  m2086: {
+    zhTW: "狀態：未成功",
+    en: "Status: Failed",
+  },
+  m2087: {
+    zhTW: "到期：{0}",
+    en: "Expires: {0}",
+  },
+  m2088: {
+    zhTW: "稽核編號：{0}",
+    en: "Audit ID: {0}",
+  },
+  m2089: {
+    zhTW: "派單抑制由營運端與資格條件控管，司機端不可自行解除。",
+    en: "Matching suppression is controlled by operations and eligibility; drivers cannot clear it locally.",
+  },
+  m2090: {
+    zhTW: "缺少後端動作授權描述，無法執行此外部平台動作。",
+    en: "Cannot execute this external platform action without a backend action descriptor.",
+  },
+  m2091: {
+    zhTW: "平台：{0}",
+    en: "Platform: {0}",
+  },
+  m2092: {
+    zhTW: "關閉",
+    en: "Dismiss",
+  },
+  m2093: {
+    zhTW: "確認婉拒平台訂單",
+    en: "Confirm declining platform order",
+  },
+  m2094: {
+    zhTW: "確認要婉拒這筆外部平台訂單嗎？婉拒後將無法再接受此筆派單。",
+    en: "Decline this external platform offer? Once declined, it will no longer be available to accept.",
+  },
+  m2095: {
+    zhTW: "確認婉拒",
+    en: "Confirm decline",
+  },
+  m2096: {
+    zhTW: "尚未完成行程",
+    en: "Trip not yet completed",
+  },
+  m2097: {
+    zhTW: "尚缺完單證明，請補齊後再次送出。",
+    en: "Completion proof is still required. Please add the missing proof and submit again.",
+  },
+  m2098: {
+    zhTW: "確定要婉拒「{0}」訂單 {1} 嗎？婉拒後將無法再接受此筆派單。",
+    en: "Decline {0} order {1}? Once declined, it will no longer be available to accept.",
+  },
+  m2099: {
+    zhTW: "線上連線",
+    en: "Live",
+  },
+  m2100: {
+    zhTW: "本機暫存",
+    en: "Cache",
+  },
+  m2101: {
+    zhTW: "模擬測試",
+    en: "Sandbox",
+  },
+  m2102: {
+    zhTW: "固定設定",
+    en: "Static",
+  },
+  m2103: {
+    zhTW: "確認完成行程",
+    en: "Confirm trip completion",
+  },
+  m2104: {
+    zhTW: "確認送出這趟行程的完成資訊嗎？",
+    en: "Confirm submitting completion details for this trip?",
+  },
+  m2105: {
+    zhTW: "確認完成",
+    en: "Confirm completion",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;
