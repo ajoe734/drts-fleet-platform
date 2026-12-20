@@ -1201,7 +1201,7 @@ function argumentGuidance(
       ].join(" ");
     }
     case "list_bookings":
-      return `Optional from, to, status, hint. For from and to use ${BOOKING_BOUND.description}`;
+      return `Optional from, to, status, hint. For from and to use ${BOOKING_BOUND.description} Ask the caller to clarify an invalid date.`;
     case "begin_identity_verification":
       return `${fields} target — ${targetFields.guidance(args.target)} phone — ${PHONE_RULE}`;
     case "complete_identity_verification":

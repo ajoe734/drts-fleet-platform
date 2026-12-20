@@ -482,6 +482,16 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
         ).data.bookings,
       ).toMatchObject([{ booking_ref: "late" }, { booking_ref: "a" }]);
       expect(
+        (
+          await list({
+            from: "2027-01-01T23:30+08:00",
+            to: "2027-01-01",
+            hint: "信義區",
+            status: "created",
+          })
+        ).data.bookings,
+      ).toMatchObject([{ booking_ref: "late" }]);
+      expect(
         await list({ from: "2027-01-01", status: "completed" }),
       ).toMatchObject({ outcome: "ok", data: { bookings: [] } });
       expect(
@@ -507,6 +517,12 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
         expect(
           await list({ hint, status: "cancelled", to: "2026-12-31" }),
         ).toMatchObject({ outcome: "needs_input", data: { bookings: [] } });
+        expect(
+          await list({ hint: "明天下午那一趟", status: "已取消" }),
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
         expect((await list({ hint: "松山機場" })).data.bookings).toMatchObject([
           { booking_ref: "late" },
         ]);

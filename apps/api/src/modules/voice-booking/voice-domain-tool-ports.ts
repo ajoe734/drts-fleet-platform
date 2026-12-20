@@ -460,11 +460,20 @@ const taipeiDay = new Intl.DateTimeFormat("sv-SE", {
   timeZone: DEFAULT_PRODUCT_TIMEZONE,
 });
 
+const relativeDays = new Map([
+  ["昨天", -1],
+  ["今天", 0],
+  ["明天", 1],
+  ["後天", 2],
+]);
+
 function relativeBookingDay(hint: string): string | undefined {
-  const match = /^(昨天|今天|明天|後天)(?:的)?(?:那一?趟|那一?筆)?$/.exec(hint);
-  if (!match) return undefined;
-  const offset = ["昨天", "今天", "明天", "後天"].indexOf(match[1]!) - 1;
-  return taipeiDay.format(Date.now() + offset * 86_400_000);
+  // Only a complete day reference may select a day. Never discard additional
+  // clues (e.g. 明天下午) and accidentally select a different trip.
+  const offset = relativeDays.get(hint.replace(/的?那一?[趟筆]$/, ""));
+  return offset === undefined
+    ? undefined
+    : taipeiDay.format(Date.now() + offset * 86_400_000);
 }
 
 const bookingStatuses = new Set<string>([
@@ -1734,7 +1743,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null;
       const time = requestedAt ? Date.parse(requestedAt) : NaN;
       if ((args.from || args.to) && !(time >= from && time < to)) continue;
-      if (status && order && order.status !== status) continue;
       if (hint) {
         const matches = day
           ? Number.isFinite(time) && taipeiDay.format(time) === day
@@ -1743,13 +1751,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             order?.dropoff?.address?.includes(hint);
         if (!matches) continue;
       }
+      // Dispatch projection can require another database transaction.
+      if (status && order && order.status !== status) continue;
       const proj = this.dispatchProjection
         ? await this.dispatchProjection
             .projectDispatch(orderId)
             .catch(() => null)
         : null;
       const projectedStatus = order?.status ?? (proj ? "active" : "unknown");
-      if (status && projectedStatus !== status) continue;
+      if (!order && status && projectedStatus !== status) continue;
       items.push({
         time: Number.isFinite(time) ? time : -Infinity,
         booking: {
