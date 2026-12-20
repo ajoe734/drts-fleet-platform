@@ -266,23 +266,42 @@ export function matchesOpsRequest(meta: unknown, requestId: string): boolean {
   return requests.length > 0 && requests.every((id) => id === requestId);
 }
 
-// Only the platform record returned by this mutation owns the offline
-// status. Session, binding and outer readback statuses retain their meanings.
-export function isOfflinePresenceResult(
+// A platform result and a session can both have a status. Only a bound
+// mutation or an explicit presence query can supply a platform status.
+export function isPlatformPresenceResult(
   obj: Json,
   meta: unknown,
   detail: OpsDetail | null | undefined,
+  hasSessionFields: boolean,
 ): boolean {
   if (!detail || detail.screen.action !== "go_offline") return false;
   const { screen, instruction } = detail;
+  if (!aliases(obj, "driverId").includes(screen.driverId)) return false;
+  const platforms = aliases(obj, "platformCode");
+  if (
+    matchesOpsRequest(meta, screen.requestId) ||
+    aliases(obj, "actionReceipt").some((copy) =>
+      matchesOpsRequest(copy, screen.requestId),
+    )
+  ) {
+    return (
+      obj.status === "offline" &&
+      platforms.includes(instruction.value.platformCode)
+    );
+  }
   return (
-    obj.status === "offline" &&
-    aliases(obj, "platformCode").includes(instruction.value.platformCode) &&
-    aliases(obj, "driverId").includes(screen.driverId) &&
-    (matchesOpsRequest(meta, screen.requestId) ||
-      aliases(obj, "actionReceipt").some((copy) =>
-        matchesOpsRequest(copy, screen.requestId),
-      ))
+    !hasSessionFields &&
+    !!meta &&
+    typeof meta === "object" &&
+    aliases(meta as Json, "requestId").some(
+      (id) => typeof id === "string" && id.trim() !== "",
+    ) &&
+    PLATFORM_CODES.some((code) => platforms.includes(code)) &&
+    (aliases(obj, "bindingState").length > 0 ||
+      aliases(obj, "canReceiveOrders").length > 0) &&
+    (obj.status === "offline" ||
+      obj.status === "online" ||
+      obj.status === "busy")
   );
 }
 
@@ -297,7 +316,10 @@ const offlineBindingStates = new Set<unknown>([
   "degraded",
 ] satisfies PlatformBindingState[]);
 
-function contradictsOfflineWrite(obj: Json, instruction: Instruction): boolean {
+function contradictsOfflineState(
+  { obj, source }: OpsResponseLayer,
+  instruction: Instruction,
+): boolean {
   const platformCodes = aliases(obj, "platformCode");
   return (
     platformCodes.some((code) => code !== instruction.platformCode) ||
@@ -310,7 +332,7 @@ function contradictsOfflineWrite(obj: Json, instruction: Instruction): boolean {
     aliases(obj, "canReceiveOrders").some((flag) => flag !== false) ||
     // The attachment wrapper has a separate readback status (e.g. confirmed).
     ("status" in obj &&
-      !("observed_at_utc" in obj) &&
+      obj !== source?.server_readback &&
       !("data" in obj) &&
       (platformCodes.length > 0 || aliases(obj, "actionReceipt").length > 0) &&
       obj.status !== "offline")
@@ -349,6 +371,7 @@ function checkRetainedResponse(
   detail: OpsDetail,
   created: bigint,
   displayed: bigint,
+  readbackAt: bigint,
   parseUtc: ParseUtc,
 ): string | null {
   const { obj, meta, source } = layer;
@@ -444,6 +467,24 @@ function checkRetainedResponse(
       }
     }
   }
+  if (instruction.kind === "go_offline_required") {
+    // A separate request can report the same snapshot. Older history and
+    // other platforms do not describe the state at this readback.
+    const queried =
+      meta && "timestamp" in meta
+        ? parseUtc(meta.timestamp)
+        : layer.observedAtUs;
+    const sameSnapshot =
+      queried === readbackAt &&
+      aliases(obj, "driverId").includes(instruction.driverId) &&
+      aliases(obj, "platformCode").includes(instruction.platformCode);
+    if (
+      (relatedWrite || sameSnapshot) &&
+      contradictsOfflineState(layer, instruction)
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+  }
   if (!relatedWrite) return null;
   // Both mutation handlers await the audited write before generating the
   // response, and both screens await the response before showing the banner.
@@ -458,12 +499,6 @@ function checkRetainedResponse(
     (layer.observedAtUs != null && responded > layer.observedAtUs)
   ) {
     return "INVALID_OPS_READBACK_TIMELINE";
-  }
-  if (
-    instruction.kind === "go_offline_required" &&
-    contradictsOfflineWrite(obj, instruction)
-  ) {
-    return "OPS_RESOURCE_MISMATCH";
   }
   return null;
 }
@@ -533,6 +568,7 @@ export function checkOpsReadback(
       detail,
       created,
       displayed,
+      readbackAt,
       parseUtc,
     );
     if (issue) return issue;

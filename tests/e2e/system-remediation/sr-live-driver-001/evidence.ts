@@ -5,7 +5,7 @@ import { redactPii } from "../shared/pii-redactor";
 import {
   checkOpsDetail,
   checkOpsReadback,
-  isOfflinePresenceResult,
+  isPlatformPresenceResult,
   matchesOpsRequest,
   type OpsDetail,
   type OpsReadback,
@@ -10457,10 +10457,14 @@ function inspectStructuredPayloadObject(
           } else if (
             statusKey === "status" &&
             container === payload &&
-            isOfflinePresenceResult(
+            isPlatformPresenceResult(
               container,
               options?.responseMeta,
               ctx.opsDetail,
+              hasAuthSessionOrTokenMetadata ||
+                seenAuthBindingIds.size > 0 ||
+                seenAuthDeviceIds.size > 0 ||
+                hasIdentityActor,
             )
           ) {
             continue;

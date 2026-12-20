@@ -6367,10 +6367,16 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             (key) => {
               const result = runRound9Case(captureProof, (idx, payload) => {
                 if (idx !== 6) return false;
-                const server = payload.server_readback as Record<string, unknown>;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
                 const { actionReceipt } = server.ops_action as OpsReadback;
                 payload.history = [
-                  { [key]: "2026-12-13T10:13:28.999999Z", entries: [{ actionReceipt }] },
+                  {
+                    [key]: "2026-12-13T10:13:28.999999Z",
+                    entries: [{ actionReceipt }],
+                  },
                 ];
                 return true;
               });
@@ -6431,18 +6437,27 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           it.each([
             ["2026-12-13T10:11:45.000000Z", true],
             ["2026-12-13T10:11:44.999999Z", false],
-          ] as const)("compares a separate camelCase query at %s", (timestamp, conflict) => {
-            const result = runRound9Case(undefined, (idx, payload) => {
-              if (idx !== 2) return false;
-              payload.history = [{
-                data: {driverId: loginPayload.driverId, platformCode: "uber", canReceiveOrders: true},
-                meta: {requestId: "REQ-READ-01", timestamp},
-              }];
-              return true;
-            });
-            if (conflict) expectRejected(result, "OPS_RESOURCE_MISMATCH");
-            else expect(result.errors).toEqual([]);
-          });
+          ] as const)(
+            "compares a separate camelCase query at %s",
+            (timestamp, conflict) => {
+              const result = runRound9Case(undefined, (idx, payload) => {
+                if (idx !== 2) return false;
+                payload.history = [
+                  {
+                    data: {
+                      driverId: loginPayload.driverId,
+                      platformCode: "uber",
+                      canReceiveOrders: true,
+                    },
+                    meta: { requestId: "REQ-READ-01", timestamp },
+                  },
+                ];
+                return true;
+              });
+              if (conflict) expectRejected(result, "OPS_RESOURCE_MISMATCH");
+              else expect(result.errors).toEqual([]);
+            },
+          );
 
           function query(fields: Record<string, unknown>) {
             return runRound9Case(undefined, (idx, payload) => {
@@ -6479,8 +6494,16 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
           it.each([
             { bindingState: "bound_offline", canReceiveOrders: false },
-            { status: "offline", bindingState: "bound_offline", canReceiveOrders: false },
-            { platformCode: "grab", status: "online", bindingState: "bound_online" },
+            {
+              status: "offline",
+              bindingState: "bound_offline",
+              canReceiveOrders: false,
+            },
+            {
+              platformCode: "grab",
+              status: "online",
+              bindingState: "bound_online",
+            },
             {
               platformCode: "grab",
               bindingState: "bound_online",
@@ -6499,13 +6522,27 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             { sessionStatus: "revoked" },
             { active: false },
             { revoked: true },
-            { session: {status: "offline"} },
+            { session: { status: "offline" } },
             loginPayload,
-          ])("does not treat a session as an independent presence result %j", (fields) => {
-            const result = query({ status: "offline", bindingState: "bound_offline", ...fields });
-            expectRejected(result, "REFERENCED_EVIDENCE_CORRELATION_MISMATCH");
-            expect(result.errors.some((error) => error.message.includes("auth_session_not_active"))).toBe(true);
-          });
+          ])(
+            "does not treat a session as an independent presence result %j",
+            (fields) => {
+              const result = query({
+                status: "offline",
+                bindingState: "bound_offline",
+                ...fields,
+              });
+              expectRejected(
+                result,
+                "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+              );
+              expect(
+                result.errors.some((error) =>
+                  error.message.includes("auth_session_not_active"),
+                ),
+              ).toBe(true);
+            },
+          );
         });
 
         describe("unverified operations readback", () => {
