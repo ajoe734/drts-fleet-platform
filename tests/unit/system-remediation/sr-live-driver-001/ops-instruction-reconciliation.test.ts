@@ -2148,4 +2148,428 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       ).toBeNull();
     });
   });
+
+  describe("round-22 direct proof task resource and same-summary presence bindings", () => {
+    it("rejects a task carrying this proof_required instruction directly when its resource disagrees", () => {
+      const sample = proofCase();
+      const detail = sample.row.ops_detail;
+      const V = detail.instruction.value;
+      const shownAt = detail.instruction.observedAt;
+      const midProof = shownAt.replace("01Z", "01.5Z");
+      const checkProof = (
+        obj: Record<string, unknown>,
+        meta: Record<string, unknown> | null,
+        extra: { taskSummary?: Record<string, unknown> } = {},
+      ) =>
+        checkOpsReadback(
+          detail,
+          sample.readback,
+          parseUtcTimestampUs(sample.observedAt),
+          parseUtcTimestampUs,
+          [{ obj, meta, ...extra }],
+        );
+
+      const ownedBase: Record<string, unknown> = {
+        taskId: "TASK-OTHER-01",
+        orderId: V.orderId,
+        driverId: V.driverId,
+        sourcePlatform: null,
+        status: "proof_pending",
+        startedAt: V.effectiveAt,
+        availableActions: V.availableActions,
+        opsInstructions: [V],
+      };
+      const viewBase: Record<string, unknown> = {
+        taskId: "TASK-OTHER-01",
+        orderId: V.orderId,
+        orderDomain: "owned",
+        localStatus: "proof_pending",
+        sourcePlatform: "drts",
+        updatedAt: V.effectiveAt,
+        allowedActions: ["complete"],
+        availableActions: V.availableActions,
+        opsInstructions: [V],
+      };
+      const snakeInst = {
+        instruction_id: V.instructionId,
+        kind: V.kind,
+        effective_at: V.effectiveAt,
+      };
+
+      const mismatchedTasks: Array<Record<string, unknown>> = [
+        ownedBase,
+        { ...ownedBase, orderId: "ORDER-OTHER-01" },
+        viewBase,
+        { ...viewBase, orderId: "ORDER-OTHER-01" },
+        {
+          task_id: "TASK-OTHER-01",
+          order_id: V.orderId,
+          driver_id: V.driverId,
+          source_platform: null,
+          status: "proof_pending",
+          started_at: V.effectiveAt,
+          ops_instructions: [snakeInst],
+        },
+        {
+          task_id: "TASK-OTHER-01",
+          order_id: "ORDER-OTHER-01",
+          order_domain: "owned",
+          local_status: "proof_pending",
+          source_platform: "drts",
+          updated_at: V.effectiveAt,
+          ops_instructions: [snakeInst],
+        },
+        {
+          orderId: "ORDER-OTHER-01",
+          driverId: V.driverId,
+          sourcePlatform: null,
+          status: "proof_pending",
+          startedAt: V.effectiveAt,
+          opsInstructions: [V],
+        },
+        {
+          order_id: "ORDER-OTHER-01",
+          driver_id: V.driverId,
+          status: "proof_pending",
+          ops_instructions: [snakeInst],
+        },
+        {
+          driverId: "DRIVER-OTHER",
+          sourcePlatform: null,
+          status: "proof_pending",
+          opsInstructions: [V],
+        },
+        {
+          orderDomain: "forwarded",
+          sourcePlatform: "drts",
+          localStatus: "proof_pending",
+          opsInstructions: [V],
+        },
+        {
+          sourcePlatform: "forwarder_sandbox",
+          status: "proof_pending",
+          opsInstructions: [V],
+        },
+        {
+          platformCode: "uber",
+          status: "proof_pending",
+          opsInstructions: [V],
+        },
+        {
+          taskId: "",
+          orderId: V.orderId,
+          status: "proof_pending",
+          opsInstructions: [V],
+        },
+        {
+          taskId: null,
+          orderId: V.orderId,
+          status: "proof_pending",
+          opsInstructions: [V],
+        },
+      ];
+
+      for (const task of mismatchedTasks) {
+        for (const meta of [
+          { requestId: "REQ-READ-01", timestamp: shownAt },
+          { requestId: "REQ-READ-01", timestamp: midProof },
+          null,
+        ]) {
+          expect(checkProof(task, meta)).toBe("OPS_RESOURCE_MISMATCH");
+        }
+      }
+
+      // List item carrying this instruction directly on itself
+      const listSummary = { items: [ownedBase] };
+      expect(
+        checkProof(
+          ownedBase,
+          { requestId: "REQ-READ-01", timestamp: midProof },
+          { taskSummary: listSummary },
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+
+      // At shownAt, instructionId match alone (omitted effectiveAt) still binds the task
+      expect(
+        checkProof(
+          {
+            ...ownedBase,
+            opsInstructions: [{ instructionId: V.instructionId }],
+          },
+          { requestId: "REQ-READ-01", timestamp: shownAt },
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+
+      // Positive controls
+      const matchingOwned = { ...ownedBase, taskId: V.taskId };
+      const matchingView = { ...viewBase, taskId: V.taskId };
+      const otherTaskOwnInst = {
+        ...ownedBase,
+        opsInstructions: [
+          {
+            ...V,
+            instructionId: "inst:task:TASK-OTHER-01:proof_required",
+            taskId: "TASK-OTHER-01",
+          },
+        ],
+      };
+      const reassignedPredecessor = {
+        taskId: "TASK-OLD-01",
+        orderId: V.orderId,
+        driverId: V.driverId,
+        status: "cancelled",
+        opsInstructions: [],
+      };
+      const unrelatedSibling = {
+        taskId: "TASK-OTHER-01",
+        orderId: "ORDER-OTHER-01",
+        orderDomain: "forwarded",
+        sourcePlatform: "uber",
+        localStatus: "on_trip",
+      };
+      const listLevelSummary = {
+        items: [matchingView, unrelatedSibling],
+        opsInstructions: [V],
+      };
+      const otherTaskDifferentVersion = {
+        ...ownedBase,
+        opsInstructions: [{ ...V, effectiveAt: "2026-12-13T10:12:00Z" }],
+      };
+
+      for (const task of [
+        matchingOwned,
+        matchingView,
+        otherTaskOwnInst,
+        reassignedPredecessor,
+      ]) {
+        expect(
+          checkProof(task, { requestId: "REQ-READ-01", timestamp: midProof }),
+        ).toBeNull();
+      }
+      expect(
+        checkProof(
+          unrelatedSibling,
+          { requestId: "REQ-READ-01", timestamp: midProof },
+          { taskSummary: listLevelSummary },
+        ),
+      ).toBeNull();
+      expect(
+        checkProof(otherTaskDifferentVersion, {
+          requestId: "REQ-READ-01",
+          timestamp: midProof,
+        }),
+      ).toBeNull();
+    });
+
+    it("rejects conflicting presence binding fields across projections in the same summary", () => {
+      const offline = offlineCase();
+      const V = offline.ops_detail.instruction.value;
+      const shownAt = offline.ops_detail.instruction.observedAt;
+      const midOffline = shownAt.replace("27Z", "27.5Z");
+      const basePresence: Record<string, unknown> = {
+        driverId: V.driverId,
+        platformCode: V.platformCode,
+        status: "online",
+        bindingState: "degraded",
+        canReceiveOrders: false,
+        availableActions: V.availableActions,
+        accountId: "TEST-ACCOUNT-A",
+        bindingEpoch: "TEST-EPOCH-A",
+        reauthRequired: false,
+      };
+      const baseAdapter = {
+        platformCode: V.platformCode,
+        status: "degraded",
+        lastSyncAt: V.effectiveAt,
+      };
+      const makeSummary = (
+        presences: Record<string, unknown>[],
+        bindablePlatforms: Record<string, unknown>[],
+        includeInstructions = true,
+      ): Record<string, unknown> => ({
+        driverId: V.driverId,
+        presences,
+        bindablePlatforms,
+        adapterStatuses: [baseAdapter],
+        ...(includeInstructions ? { opsInstructions: [V] } : {}),
+      });
+      const checkPair = (
+        first: Record<string, unknown>,
+        second: Record<string, unknown>,
+        meta: Record<string, unknown> | null,
+        includeInstructions = true,
+      ) => {
+        const summary = makeSummary([first], [second], includeInstructions);
+        return checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: first, meta, presenceSummary: summary },
+            { obj: second, meta, presenceSummary: summary },
+          ],
+        );
+      };
+
+      const conflictPairs: Array<
+        [Record<string, unknown>, Record<string, unknown>]
+      > = [
+        [basePresence, { ...basePresence, bindingEpoch: "TEST-EPOCH-B" }],
+        [basePresence, { ...basePresence, accountId: "TEST-ACCOUNT-B" }],
+        [basePresence, { ...basePresence, bindingEpoch: null }],
+        [{ ...basePresence, bindingEpoch: null }, basePresence],
+        [
+          { ...basePresence, maskedAccountId: "acct***A" },
+          { ...basePresence, maskedAccountId: "acct***B" },
+        ],
+        [basePresence, { ...basePresence, bindingState: "reauth_required" }],
+        [
+          basePresence,
+          {
+            ...basePresence,
+            accountId: undefined,
+            account_id: "TEST-ACCOUNT-B",
+          },
+        ],
+        [
+          basePresence,
+          {
+            ...basePresence,
+            bindingEpoch: undefined,
+            binding_epoch: "TEST-EPOCH-B",
+          },
+        ],
+        [
+          { ...basePresence, masked_account_id: "acct***A" },
+          { ...basePresence, masked_account_id: "acct***B" },
+        ],
+        [basePresence, { ...basePresence, binding_state: "reauth_required" }],
+        [
+          basePresence,
+          { ...basePresence, bindingEpoch: "TEST-EPOCH-A", binding_epoch: "TEST-EPOCH-B" },
+        ],
+        [basePresence, { ...basePresence, bindingEpoch: "" }],
+        [basePresence, { ...basePresence, bindingEpoch: "   " }],
+        [basePresence, { ...basePresence, bindingEpoch: 123 }],
+      ];
+
+      for (const [first, second] of conflictPairs) {
+        const cleanedSecond = Object.fromEntries(
+          Object.entries(second).filter(([, value]) => value !== undefined),
+        );
+        for (const meta of [
+          { requestId: "REQ-READ-01", timestamp: shownAt },
+          { requestId: "REQ-READ-01", timestamp: midOffline },
+          null,
+        ]) {
+          expect(checkPair(first, cleanedSecond, meta)).toBe(
+            "OPS_RESOURCE_MISMATCH",
+          );
+        }
+      }
+
+      // At shownAt, conflicting bindingEpoch still fails even when opsInstructions is omitted
+      expect(
+        checkPair(
+          basePresence,
+          { ...basePresence, bindingEpoch: "TEST-EPOCH-B" },
+          { requestId: "REQ-READ-01", timestamp: shownAt },
+          false,
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+
+      // Positive controls
+      expect(
+        checkPair(basePresence, { ...basePresence }, {
+          requestId: "REQ-READ-01",
+          timestamp: midOffline,
+        }),
+      ).toBeNull();
+      expect(
+        checkPair(
+          { ...basePresence, bindingEpoch: null },
+          { ...basePresence, bindingEpoch: null },
+          { requestId: "REQ-READ-01", timestamp: midOffline },
+        ),
+      ).toBeNull();
+      const omittedBinding: Record<string, unknown> = { ...basePresence };
+      delete omittedBinding.accountId;
+      delete omittedBinding.bindingEpoch;
+      expect(
+        checkPair(basePresence, omittedBinding, {
+          requestId: "REQ-READ-01",
+          timestamp: midOffline,
+        }),
+      ).toBeNull();
+      expect(
+        checkPair(omittedBinding, { ...omittedBinding }, {
+          requestId: "REQ-READ-01",
+          timestamp: midOffline,
+        }),
+      ).toBeNull();
+      // Different platform in the same summary
+      expect(
+        checkPair(
+          basePresence,
+          {
+            ...basePresence,
+            platformCode: "uber",
+            accountId: "TEST-ACCOUNT-B",
+            bindingEpoch: "TEST-EPOCH-B",
+          },
+          { requestId: "REQ-READ-01", timestamp: midOffline },
+        ),
+      ).toBeNull();
+
+      // Two independent summary snapshots with different bindings
+      const summaryA = makeSummary([basePresence], []);
+      const otherPresence = {
+        ...basePresence,
+        accountId: "TEST-ACCOUNT-B",
+        bindingEpoch: "TEST-EPOCH-B",
+      };
+      const summaryB = makeSummary([otherPresence], []);
+      expect(
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: basePresence,
+              meta: { requestId: "REQ-READ-01", timestamp: shownAt },
+              presenceSummary: summaryA,
+            },
+            {
+              obj: otherPresence,
+              meta: { requestId: "REQ-READ-02", timestamp: midOffline },
+              presenceSummary: summaryB,
+            },
+          ],
+        ),
+      ).toBeNull();
+      expect(
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: basePresence,
+              meta: { requestId: "REQ-READ-01", timestamp: shownAt },
+              presenceSummary: summaryA,
+            },
+            {
+              obj: otherPresence,
+              meta: { requestId: "REQ-READ-02", timestamp: shownAt },
+              presenceSummary: summaryB,
+            },
+          ],
+        ),
+      ).toBeNull();
+    });
+  });
 });

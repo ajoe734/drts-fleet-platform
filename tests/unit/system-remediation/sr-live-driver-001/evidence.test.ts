@@ -7214,6 +7214,550 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               },
             );
           });
+
+          describe("round-22 direct proof task resource and same-summary presence bindings", () => {
+            const between = (observedAt: string) =>
+              observedAt.replace("27Z", "27.5Z");
+
+            it("rejects single tasks carrying this proof_required instruction directly for another resource", () => {
+              const runProofHistory = (
+                buildData: (
+                  inst: OpsDetail["instruction"],
+                  id: string,
+                ) => Record<string, unknown>,
+                options?: {
+                  timestamp?: (observedAt: string) => string;
+                  snake?: boolean;
+                  bare?: boolean;
+                },
+              ) =>
+                runRound9Case(captureProof, (idx, payload) => {
+                  if (idx !== 6) return false;
+                  const inst = (payload.ops_detail as OpsDetail).instruction;
+                  const data = buildData(inst, loginPayload.driverId);
+                  const ts = options?.timestamp
+                    ? options.timestamp(inst.observedAt)
+                    : inst.observedAt;
+                  if (options?.bare) {
+                    payload.history = [data];
+                  } else if (options?.snake === false) {
+                    payload.history = [
+                      {
+                        data,
+                        meta: { requestId: "REQ-READ-01", timestamp: ts },
+                      },
+                    ];
+                  } else {
+                    payload.history = [
+                      toSnakeCaseApiEnvelope(data, "REQ-READ-01", ts),
+                    ];
+                  }
+                  return true;
+                });
+
+              const makeOwned = (
+                V: OpsDetail["instruction"]["value"],
+                id: string,
+                overrides: Record<string, unknown> = {},
+              ): Record<string, unknown> => ({
+                taskId: "TASK-OTHER-01",
+                orderId: V.orderId,
+                availableActions: V.availableActions,
+                driverId: id,
+                sourcePlatform: null,
+                status: "proof_pending",
+                startedAt: V.effectiveAt,
+                opsInstructions: [V],
+                ...overrides,
+              });
+              const makeView = (
+                V: OpsDetail["instruction"]["value"],
+                overrides: Record<string, unknown> = {},
+              ): Record<string, unknown> => ({
+                taskId: "TASK-OTHER-01",
+                orderId: V.orderId,
+                availableActions: V.availableActions,
+                orderDomain: "owned",
+                localStatus: "proof_pending",
+                sourcePlatform: "drts",
+                updatedAt: V.effectiveAt,
+                allowedActions: ["complete"],
+                opsInstructions: [V],
+                ...overrides,
+              });
+
+              // Exact Codex reproductions at :27 and :27.5
+              for (const timestamp of [(at: string) => at, between]) {
+                expectRejected(
+                  runProofHistory(
+                    (inst, id) => makeOwned(inst.value, id),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst) => makeView(inst.value),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst, id) =>
+                      makeOwned(inst.value, id, {
+                        orderId: "TEST-ORDER-OTHER-01",
+                      }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst) =>
+                      makeView(inst.value, {
+                        orderId: "TEST-ORDER-OTHER-01",
+                      }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst, id) => ({ items: [makeOwned(inst.value, id)] }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst) => ({ items: [makeView(inst.value)] }),
+                    { timestamp, snake: false },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              }
+
+              // Bare object, camel envelope, omitted taskId with wrong orderId, wrong driverId
+              expectRejected(
+                runProofHistory(
+                  (inst, id) => makeOwned(inst.value, id),
+                  { timestamp: between, bare: true },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runProofHistory(
+                  (inst) => makeView(inst.value),
+                  { timestamp: between, snake: false },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runProofHistory(
+                  (inst, id) => {
+                    const data = makeOwned(inst.value, id, {
+                      orderId: "TEST-ORDER-OTHER-01",
+                    });
+                    delete data.taskId;
+                    return data;
+                  },
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runProofHistory(
+                  (inst) =>
+                    makeOwned(inst.value, "TEST-DRIVER-OTHER", {
+                      taskId: inst.value.taskId,
+                    }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+
+              // Positive controls
+              expectAllowed(
+                runProofHistory(
+                  (inst, id) =>
+                    makeOwned(inst.value, id, { taskId: inst.value.taskId }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst) =>
+                    makeView(inst.value, { taskId: inst.value.taskId }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst, id) =>
+                    makeOwned(inst.value, id, {
+                      opsInstructions: [
+                        {
+                          ...inst.value,
+                          instructionId:
+                            "inst:task:TASK-OTHER-01:proof_required",
+                          taskId: "TASK-OTHER-01",
+                        },
+                      ],
+                    }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst, id) => ({
+                    taskId: "TASK-OLD-01",
+                    orderId: inst.value.orderId,
+                    driverId: id,
+                    status: "cancelled",
+                    opsInstructions: [],
+                  }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst) => ({
+                    items: [
+                      makeView(inst.value, {
+                        taskId: inst.value.taskId,
+                        opsInstructions: undefined,
+                      }),
+                      {
+                        taskId: "TASK-OTHER-01",
+                        orderId: "TEST-ORDER-OTHER-01",
+                        orderDomain: "forwarded",
+                        sourcePlatform: "uber",
+                        localStatus: "on_trip",
+                      },
+                    ],
+                    opsInstructions: [inst.value],
+                  }),
+                  { timestamp: between },
+                ),
+              );
+            });
+
+            it("rejects conflicting bindings across projections in the same offline presence summary without leaking values", () => {
+              const runPresenceHistory = (
+                buildHistory: (
+                  inst: OpsDetail["instruction"],
+                  id: string,
+                  p: string,
+                ) => unknown[],
+              ) =>
+                runRound9Case(undefined, (idx, payload) => {
+                  if (idx !== 2) return false;
+                  const inst = (payload.ops_detail as OpsDetail).instruction;
+                  payload.history = buildHistory(
+                    inst,
+                    loginPayload.driverId,
+                    OFFLINE_PLATFORM,
+                  );
+                  return true;
+                });
+
+              const makePresence = (
+                V: OpsDetail["instruction"]["value"],
+                id: string,
+                p: string,
+                overrides: Record<string, unknown> = {},
+              ): Record<string, unknown> => ({
+                driverId: id,
+                platformCode: p,
+                status: "online",
+                bindingState: "degraded",
+                canReceiveOrders: false,
+                availableActions: V.availableActions,
+                accountId: "TEST-ACCOUNT-A",
+                bindingEpoch: "TEST-EPOCH-A",
+                reauthRequired: false,
+                ...overrides,
+              });
+              const makeSummary = (
+                V: OpsDetail["instruction"]["value"],
+                id: string,
+                p: string,
+                presences: Record<string, unknown>[],
+                bindablePlatforms: Record<string, unknown>[],
+                includeInstructions = true,
+              ): Record<string, unknown> => ({
+                driverId: id,
+                presences,
+                bindablePlatforms,
+                adapterStatuses: [
+                  {
+                    platformCode: p,
+                    status: "degraded",
+                    lastSyncAt: V.effectiveAt,
+                  },
+                ],
+                ...(includeInstructions ? { opsInstructions: [V] } : {}),
+              });
+              const expectNoSensitiveLeak = (
+                result: ReturnType<typeof runRound9Case>,
+              ) => {
+                const dumped = `${JSON.stringify(result.errors)}${JSON.stringify(result.unverifiedItems)}`;
+                for (const secret of [
+                  "TEST-ACCOUNT-A",
+                  "TEST-ACCOUNT-B",
+                  "TEST-EPOCH-A",
+                  "TEST-EPOCH-B",
+                ]) {
+                  expect(dumped).not.toContain(secret);
+                }
+              };
+
+              // Exact Codex reproductions at :27 and :27.5
+              for (const ts of [
+                (at: string) => at,
+                between,
+              ]) {
+                for (const snake of [true, false]) {
+                  const epochResult = runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p);
+                    const D = makeSummary(inst.value, id, p, [A], [
+                      { ...A, bindingEpoch: "TEST-EPOCH-B" },
+                    ]);
+                    return [
+                      snake
+                        ? toSnakeCaseApiEnvelope(
+                            D,
+                            "REQ-READ-01",
+                            ts(inst.observedAt),
+                          )
+                        : {
+                            data: D,
+                            meta: {
+                              requestId: "REQ-READ-01",
+                              timestamp: ts(inst.observedAt),
+                            },
+                          },
+                    ];
+                  });
+                  expectRejected(epochResult, "OPS_RESOURCE_MISMATCH");
+                  expectNoSensitiveLeak(epochResult);
+                }
+
+                const accountResult = runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(inst.value, id, p, [A], [
+                    { ...A, accountId: "TEST-ACCOUNT-B" },
+                  ]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      ts(inst.observedAt),
+                    ),
+                  ];
+                });
+                expectRejected(accountResult, "OPS_RESOURCE_MISMATCH");
+                expectNoSensitiveLeak(accountResult);
+
+                for (const nullFirst of [false, true]) {
+                  const nullEpochResult = runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p);
+                    const N = { ...A, bindingEpoch: null };
+                    const D = makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [nullFirst ? N : A],
+                      [nullFirst ? A : N],
+                    );
+                    return [
+                      toSnakeCaseApiEnvelope(
+                        D,
+                        "REQ-READ-01",
+                        ts(inst.observedAt),
+                      ),
+                    ];
+                  });
+                  expectRejected(nullEpochResult, "OPS_RESOURCE_MISMATCH");
+                  expectNoSensitiveLeak(nullEpochResult);
+                }
+              }
+
+              // maskedAccountId, bindingState, bare summary, duplicate presences, :27 without opsInstructions
+              for (const conflict of [
+                { maskedAccountId: "acct***B" },
+                { bindingState: "reauth_required" },
+              ]) {
+                expectRejected(
+                  runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p, {
+                      maskedAccountId: "acct***A",
+                    });
+                    const D = makeSummary(inst.value, id, p, [A], [
+                      { ...A, ...conflict },
+                    ]);
+                    return [
+                      toSnakeCaseApiEnvelope(
+                        D,
+                        "REQ-READ-01",
+                        between(inst.observedAt),
+                      ),
+                    ];
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              }
+              expectRejected(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  return [
+                    makeSummary(inst.value, id, p, [A], [
+                      { ...A, bindingEpoch: "TEST-EPOCH-B" },
+                    ]),
+                  ];
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A, { ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    [],
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A],
+                    [{ ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    false,
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      inst.observedAt,
+                    ),
+                  ];
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+
+              // Positive controls
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(inst.value, id, p, [A], [{ ...A }]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p, {
+                    bindingEpoch: null,
+                  });
+                  const D = makeSummary(inst.value, id, p, [A], [{ ...A }]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const omitted: Record<string, unknown> = { ...A };
+                  delete omitted.accountId;
+                  delete omitted.bindingEpoch;
+                  const D = makeSummary(inst.value, id, p, [A], [omitted]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const otherPlatform = makePresence(inst.value, id, "uber", {
+                    accountId: "TEST-ACCOUNT-B",
+                    bindingEpoch: "TEST-EPOCH-B",
+                  });
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A],
+                    [{ ...A }, otherPlatform],
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              for (const secondTs of [
+                (at: string) => at,
+                between,
+              ]) {
+                expectAllowed(
+                  runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p);
+                    const B = {
+                      ...A,
+                      accountId: "TEST-ACCOUNT-B",
+                      bindingEpoch: "TEST-EPOCH-B",
+                    };
+                    return [
+                      toSnakeCaseApiEnvelope(
+                        makeSummary(inst.value, id, p, [A], []),
+                        "REQ-READ-01",
+                        inst.observedAt,
+                      ),
+                      toSnakeCaseApiEnvelope(
+                        makeSummary(inst.value, id, p, [B], []),
+                        "REQ-READ-02",
+                        secondTs(inst.observedAt),
+                      ),
+                    ];
+                  }),
+                );
+              }
+            });
+          });
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,
