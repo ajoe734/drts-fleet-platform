@@ -100,6 +100,18 @@ describe.skipIf(!process.env.DATABASE_URL)(
           }, peer);
         });
 
+        // A first busy report has no prior presence row to lock. Exercise
+        // the production INSERT on a second pool, including a control driver.
+        await isolated(async () => {
+          await lockOwnedAvailability(database, driverId, vehicleId);
+          await isolated(async () => {
+            await peer.query("SET LOCAL lock_timeout = '300ms'");
+            const presence = new PlatformPresenceService(new PlatformPresenceRepository(peer));
+            expect(await presence.setBusy(otherDriverId, "grab")).toMatchObject({status: "busy"});
+            await expect(presence.setBusy(driverId, "grab")).rejects.toMatchObject({code:"55P03"});
+          }, peer);
+        });
+
         await isolated(async () => {
           await new ForwarderRepository(database).persistChanges({
             forwardedOrders: [mirror],
