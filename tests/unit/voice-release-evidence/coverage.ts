@@ -616,7 +616,7 @@ function measurementClaims(
       group.entries.push(entry);
       if (!parsed) continue;
       group.claims.push(parsed);
-      const {key, value} = parsed;
+      const { key, value } = parsed;
       if (key === "level" || key === "evidence_class") {
         for (const level of levels)
           if ((key === "level" ? level : classes[level]) === value)
@@ -632,14 +632,17 @@ function measurementClaims(
   return groups;
 }
 
-function measurementGaps(groups: Measurement[], receipt: LevelReceipt | NonPass) {
+function measurementGaps(
+  groups: Measurement[],
+  receipt: LevelReceipt | NonPass,
+) {
   const gaps: string[] = [];
-  for (const {claims, levels} of groups) {
+  for (const { claims, levels } of groups) {
     const bound = levels.has(receipt.level);
     // All declared selectors must agree. Reject both sides of a cross-use
     // even when one receipt's ref and the other's digest each exist.
     if (bound && levels.size > 1) gaps.push("artifact_binding");
-    const samePrimary = claims.some(({key,value}) => {
+    const samePrimary = claims.some(({ key, value }) => {
       const part = primaryKey(key);
       return part && receipt.artifact?.[part] === value;
     });
@@ -656,7 +659,8 @@ function measurementGaps(groups: Measurement[], receipt: LevelReceipt | NonPass)
       // Only this primary identifies the test run and provider path.
       if (!samePrimary) continue;
       const part = primaryKey(key);
-      if (part && receipt.artifact?.[part] !== value) gaps.push("artifact_binding");
+      if (part && receipt.artifact?.[part] !== value)
+        gaps.push("artifact_binding");
       if (
         key === "provider_path" &&
         receipt.level === "D2_formal_composition_live_provider" &&
@@ -702,7 +706,7 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
-  for (const {claims} of groups) {
+  for (const { claims } of groups) {
     for (const { key, value } of claims) {
       if (
         (pins.has(key) && value !== pins.get(key)) ||
@@ -756,8 +760,6 @@ function recordGaps(
     effects?.discrepancies.length
   )
     gaps.push("observed_effects");
-  if (!observations(effects?.negative_assertions_checked))
-    gaps.push("observed_effects.negative_assertions_checked");
   if (!sameSet(record.evidence_levels, requiredLevels))
     gaps.push("evidence_levels");
   if (record.evidence_class !== classes[requiredLevels.at(-1)!])
@@ -843,8 +845,17 @@ function ownerAdjudicatesOutcome(
 function effectGaps(
   spec: (typeof catalog.cases)[number],
   level: Level,
-  effects: EvidenceRecord["observed_effects"],
+  groups: Measurement[],
+  media: string | null | undefined,
 ) {
+  // Share only unscoped observations. A section of source pins alone
+  // cannot borrow another layer's result or spread its non-execution.
+  const entriesFor = (field: Measurement["field"]) =>
+    groups.flatMap((group) =>
+      group.field === field && (!group.levels.size || group.levels.has(level))
+        ? group.entries
+        : [],
+    );
   const db = level === "D1_real_db";
   const provider = level === "D2_formal_composition_live_provider";
   // Both D3 measurements share the cohort's tool trace and sample receipts.
@@ -855,14 +866,16 @@ function effectGaps(
   const { expected_tools, expected_proposal_effects } =
     spec.reproducible_inputs;
   const gaps: string[] = [];
-  const tools = effects?.tool_calls_observed;
+  if (!observations(entriesFor("negative_assertions_checked")))
+    gaps.push("observed_effects.negative_assertions_checked");
+  const tools = entriesFor("tool_calls_observed");
   if (
     (db || provider || cohort) &&
     expected_tools.length &&
     (!observations(tools, observedTool) ||
       (cohort &&
         !expected_tools.every((name) =>
-          tools?.some((entry) => entry.split(/[(:=]/, 1)[0]!.trim() === name),
+          tools.some((entry) => entry.split(/[(:=]/, 1)[0]!.trim() === name),
         )))
   )
     gaps.push("observed_effects.tool_calls_observed");
@@ -883,13 +896,14 @@ function effectGaps(
           expected_tools.includes("respond_to_confirmation"))));
   // A hosted migration rehearsal is itself the DB scenario. Its label
   // neither invalidates nor replaces the measured reconciliation results.
+  const domain = entriesFor("domain_receipts_verified");
   const receipts =
     db &&
     spec.stratification.task_types.includes("db_migration_dry_run_and_backfill")
-      ? effects?.domain_receipts_verified.filter(
+      ? domain.filter(
           (entry) => !/^migration\s*[:=]\s*dry[ _-]?run$/i.test(entry),
         )
-      : effects?.domain_receipts_verified;
+      : domain;
   if (
     needsReceipt &&
     !observations(
@@ -910,7 +924,6 @@ function effectGaps(
     (provider &&
       (keys.includes("barge_in_and_playback_timeline") ||
         keys.includes("connection_generation_transition")));
-  const media = effects?.media_and_handoff_verified;
   // In the telephony schema this is the withdrawn handoff state. The
   // owner still vetoes incompatible bridge, takeover or callback evidence.
   const withdrawn =
@@ -1202,7 +1215,9 @@ export function reconcileReleaseCoverage(
     const productFor = (ref: string | null | undefined) =>
       productScope(spec, frozen, ref, input.cutover);
     const levels = required.get(case_id)!;
-    const caseReceipts = levels.flatMap((level) => groups.get(case_id + "/" + level) ?? []);
+    const caseReceipts = levels.flatMap(
+      (level) => groups.get(case_id + "/" + level) ?? [],
+    );
     const observations = matches.map((raw) => {
       const r = raw as Partial<EvidenceRecord>;
       const claims = measurementClaims(r, levels, caseReceipts);
@@ -1245,7 +1260,14 @@ export function reconcileReleaseCoverage(
           !validLine(record.scope.line_ref)
         )
           missing.push("scope.line_ref");
-        missing.push(...effectGaps(spec, level, record.observed_effects));
+        missing.push(
+          ...effectGaps(
+            spec,
+            level,
+            observations[0]!.claims,
+            record.observed_effects?.media_and_handoff_verified,
+          ),
+        );
       }
       if (!record?.evidence_levels.includes(level))
         missing.push("missing_level");
