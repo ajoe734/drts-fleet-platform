@@ -56,6 +56,22 @@ DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
 FULL_CI_CHECK_NAME = "ci-integ"
 FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
 FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
+REQUIRED_CI_CHECK_NAMES = frozenset(
+    {
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Smoke acceptance",
+    }
+)
+MANDATORY_SUCCESS_CHECK_NAMES = frozenset({FULL_CI_CHECK_NAME}) | REQUIRED_CI_CHECK_NAMES
+
+
+def _mandatory_check_invalid_conclusion_reason(name: Any) -> str | None:
+    if name == FULL_CI_CHECK_NAME:
+        return "invalid_full_ci_conclusion"
+    if name in REQUIRED_CI_CHECK_NAMES:
+        return "invalid_required_check_conclusion"
+    return None
 DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
     {
         "candidate",
@@ -1815,13 +1831,15 @@ def _validate_observed_action_links_and_known_runs(
                     for jid in current_attempt_jids
                 ):
                     return "source_conflict_timestamp", {}
+            surv_run_conclusion = _norm_upper(run.get("conclusion"))
             for jid in current_attempt_jids:
                 rep_name, _, _, rep_conclusion, _, _ = job_agg[jid]
-                if rep_name == FULL_CI_CHECK_NAME:
+                mandatory_reason = _mandatory_check_invalid_conclusion_reason(rep_name)
+                if mandatory_reason is not None:
                     if rep_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
-                        return "invalid_full_ci_conclusion", {}
-                    if surv_completed and _norm_upper(run.get("conclusion")) in _NON_SUCCESS_PASSING_CONCLUSIONS:
-                        return "invalid_full_ci_conclusion", {}
+                        return mandatory_reason, {}
+                    if surv_completed and surv_run_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+                        return mandatory_reason, {}
         elif rid in superseded_run_ids:
             sup_checks = superseded_checks_by_run_id.get(rid, ())
             if sup_checks:
@@ -1887,6 +1905,7 @@ def _validate_target_run_sibling_checks(
     run_created_at: datetime | None = None,
     run_started_at: datetime | None = None,
     run_updated_ats: tuple[datetime, ...] = (),
+    run_conclusion: str | None = None,
     candidate_index_set: set[int] | frozenset[int] = frozenset(),
 ) -> tuple[str | None, set[int], set[int]]:
     """Validate target-run siblings, defer G1 duplicates, and identify verified prior-attempt jobs."""
@@ -2066,11 +2085,16 @@ def _validate_target_run_sibling_checks(
                 if ts is not None and ts < run_started_at:
                     return "source_conflict_timestamp", set(), set()
 
+    norm_run_conclusion = _norm_upper(run_conclusion)
     for jid, (rep_name, _, _, rep_conclusion, _, _) in job_agg.items():
         if jid in valid_prev_attempt_job_ids:
             continue
-        if rep_name == FULL_CI_CHECK_NAME and rep_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
-            return "invalid_full_ci_conclusion", set(), set()
+        mandatory_reason = _mandatory_check_invalid_conclusion_reason(rep_name)
+        if mandatory_reason is not None:
+            if rep_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+                return mandatory_reason, set(), set()
+            if norm_run_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+                return mandatory_reason, set(), set()
 
     return None, deferred_g1, valid_prev_attempt_job_ids
 
@@ -2571,8 +2595,9 @@ def _validate_job_payload(
         return None, {}, "job_not_completed"
     if job_conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
         return None, {}, "job_conclusion_unconfirmed"
-    if raw_job_name == FULL_CI_CHECK_NAME and job_conclusion != "SUCCESS":
-        return None, {}, "invalid_full_ci_conclusion"
+    mandatory_reason = _mandatory_check_invalid_conclusion_reason(raw_job_name)
+    if mandatory_reason is not None and job_conclusion != "SUCCESS":
+        return None, {}, mandatory_reason
     if job_conclusion != expected_conclusion:
         return None, {}, "source_conflict_conclusion"
 
@@ -2695,9 +2720,11 @@ def _validate_attempt_other_jobs(
     run_created_at: datetime | None = None,
     run_started_at: datetime | None = None,
     run_updated_ats: tuple[datetime, ...] = (),
+    run_conclusion: str | None = None,
     valid_prev_attempt_job_ids: set[int] | frozenset[int] = frozenset(),
 ) -> str | None:
     """Validate every non-target job and rollup row bidirectionally."""
+    norm_run_conclusion = _norm_upper(run_conclusion)
     if any(
         other["id"] != job_id and _norm_upper(other.get("conclusion")) in FAILED_WORKFLOW_CONCLUSIONS
         for other in attempt_jobs
@@ -2844,8 +2871,12 @@ def _validate_attempt_other_jobs(
         other_conclusion = _norm_upper(other.get("conclusion"))
         if other_status != "COMPLETED" or other_conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
             return "source_conflict_attempt_sibling_job"
-        if other_name == FULL_CI_CHECK_NAME and other_conclusion != "SUCCESS":
-            return "invalid_full_ci_conclusion"
+        other_mandatory_reason = _mandatory_check_invalid_conclusion_reason(other_name)
+        if other_mandatory_reason is not None:
+            if other_conclusion != "SUCCESS":
+                return other_mandatory_reason
+            if norm_run_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+                return other_mandatory_reason
 
         other_started_raw = other.get("started_at")
         other_completed_raw = other.get("completed_at")
@@ -3199,8 +3230,9 @@ def reconcile_contradictory_action_checks(
         if _is_ambiguous_draft_or_full_ci_name(check_name):
             _reject("identity_mismatch_name")
             continue
-        if check_name == FULL_CI_CHECK_NAME and check_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
-            _reject("invalid_full_ci_conclusion")
+        mandatory_reason = _mandatory_check_invalid_conclusion_reason(check_name)
+        if mandatory_reason is not None and check_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+            _reject(mandatory_reason)
             continue
 
         if url_parts is None:
@@ -3445,8 +3477,8 @@ def reconcile_contradictory_action_checks(
         if obs_run_status != "COMPLETED" or obs_run_conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
             _reject("run_not_completed_success")
             continue
-        if check_name == FULL_CI_CHECK_NAME and obs_run_conclusion != "SUCCESS":
-            _reject("invalid_full_ci_conclusion")
+        if mandatory_reason is not None and obs_run_conclusion != "SUCCESS":
+            _reject(mandatory_reason)
             continue
         obs_created_at, obs_run_started_at, obs_updated_at, obs_ts_err = _validate_run_timestamps(
             obs_run,
@@ -3497,6 +3529,7 @@ def reconcile_contradictory_action_checks(
                 run_attempt=obs_run_attempt,
                 target_job_id=job_id,
                 run_started_at=obs_run_started_at,
+                run_conclusion=obs_run_conclusion,
                 candidate_index_set=candidate_index_set,
             )
         )
@@ -3739,8 +3772,8 @@ def reconcile_contradictory_action_checks(
         ):
             _reject("run_not_completed_success")
             continue
-        if check_name == FULL_CI_CHECK_NAME and live_run_conclusion != "SUCCESS":
-            _reject("invalid_full_ci_conclusion")
+        if mandatory_reason is not None and live_run_conclusion != "SUCCESS":
+            _reject(mandatory_reason)
             continue
 
         target_sibling_err, target_deferred_g1, target_prev_attempt_job_ids = (
@@ -3754,6 +3787,7 @@ def reconcile_contradictory_action_checks(
                 run_created_at=live_created_at,
                 run_started_at=effective_run_started_at,
                 run_updated_ats=run_updated_ats,
+                run_conclusion=live_run_conclusion,
                 candidate_index_set=candidate_index_set,
             )
         )
@@ -3921,6 +3955,7 @@ def reconcile_contradictory_action_checks(
             run_created_at=live_created_at,
             run_started_at=effective_run_started_at,
             run_updated_ats=run_updated_ats,
+            run_conclusion=live_run_conclusion,
             valid_prev_attempt_job_ids=target_prev_attempt_job_ids,
         )
         if other_jobs_err is not None:

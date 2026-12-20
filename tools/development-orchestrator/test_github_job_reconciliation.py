@@ -9378,6 +9378,712 @@ class GitHubJobReconciliationTests(unittest.TestCase):
                     failed_run_id=CI_RUN_ID,
                 )
 
+    # ── Codex2 PR #4107 review round 13 regressions (S1–S2) ───────────────
+
+    def test_s1_full_ci_run_non_success_rejected_regardless_of_triggering_job(self) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        base_u, _, base_integ_chk = _make_pr_view_payload()["statusCheckRollup"]
+        ci_a2 = dict(base_ci, run_attempt=2, run_started_at="2026-12-16T21:13:59Z")
+
+        def make_integ_job(name: str, jid: int, start: str, end: str) -> dict[str, Any]:
+            return _make_job_payload(
+                name=name,
+                run_id=INTEG_RUN_ID,
+                run_attempt=2,
+                job_id=jid,
+                workflow_name=INTEG_WORKFLOW_NAME,
+                started_at=start,
+                completed_at=end,
+                steps=[dict(_completed_steps()[0], started_at=start, completed_at=end)],
+            )
+
+        integ_job = make_integ_job(
+            "ci-integ",
+            INTEG_JOB_ID,
+            base_integ_chk["startedAt"],
+            base_integ_chk["completedAt"],
+        )
+        cand_job = make_integ_job(
+            "candidate",
+            502,
+            "2026-12-16T21:16:30Z",
+            "2026-12-16T21:16:31Z",
+        )
+        cand_row = dict(
+            base_integ_chk,
+            name="candidate",
+            detailsUrl=cand_job["html_url"],
+            startedAt=cand_job["started_at"],
+            completedAt=cand_job["completed_at"],
+        )
+        attempt_jobs_two = [{"total_count": 2, "jobs": [cand_job, integ_job]}]
+
+        def make_integ_run(conclusion: str) -> dict[str, Any]:
+            return dict(
+                base_integ,
+                run_attempt=2,
+                run_started_at="2026-12-16T21:16:30Z",
+                updated_at="2026-12-16T21:16:45Z",
+                conclusion=conclusion,
+            )
+
+        bad_cases: list[tuple[str, dict[str, Any], list[bool], list[str]]] = [
+            (
+                "exact_s1_skipped_run_triggered_by_candidate",
+                {
+                    "integ_run": make_integ_run("skipped"),
+                    "pr_view_mutator": lambda v: v["statusCheckRollup"][0].update(status="COMPLETED"),
+                    "extra_checks": [dict(cand_row, status="IN_PROGRESS")],
+                    "extra_ci_jobs": {502: cand_job},
+                    "integ_attempt_jobs": attempt_jobs_two,
+                },
+                [False],
+                ["invalid_full_ci_conclusion"],
+            ),
+            (
+                "exact_s1_neutral_run_triggered_by_candidate",
+                {
+                    "integ_run": make_integ_run("neutral"),
+                    "pr_view_mutator": lambda v: v["statusCheckRollup"][0].update(status="COMPLETED"),
+                    "extra_checks": [dict(cand_row, status="IN_PROGRESS")],
+                    "extra_ci_jobs": {502: cand_job},
+                    "integ_attempt_jobs": attempt_jobs_two,
+                },
+                [False],
+                ["invalid_full_ci_conclusion"],
+            ),
+            (
+                "s1_skipped_run_ci_integ_only_in_attempt_jobs",
+                {
+                    "integ_run": make_integ_run("skipped"),
+                    "pr_view_mutator": lambda v: (
+                        v["statusCheckRollup"][0].update(status="COMPLETED"),
+                        v["statusCheckRollup"].pop(2),
+                    ),
+                    "extra_checks": [dict(cand_row, status="IN_PROGRESS")],
+                    "extra_ci_jobs": {502: cand_job},
+                    "integ_attempt_jobs": attempt_jobs_two,
+                },
+                [False],
+                ["invalid_full_ci_conclusion"],
+            ),
+            (
+                "s1_neutral_run_ci_integ_only_in_attempt_jobs",
+                {
+                    "integ_run": make_integ_run("neutral"),
+                    "pr_view_mutator": lambda v: (
+                        v["statusCheckRollup"][0].update(status="COMPLETED"),
+                        v["statusCheckRollup"].pop(2),
+                    ),
+                    "extra_checks": [dict(cand_row, status="IN_PROGRESS")],
+                    "extra_ci_jobs": {502: cand_job},
+                    "integ_attempt_jobs": attempt_jobs_two,
+                },
+                [False],
+                ["invalid_full_ci_conclusion"],
+            ),
+            (
+                "s1_ref_skipped_run_triggered_by_other_workflow",
+                {
+                    "integ_run": make_integ_run("skipped"),
+                    "extra_checks": [cand_row],
+                },
+                [False],
+                ["invalid_full_ci_conclusion"],
+            ),
+            (
+                "s1_ref_neutral_run_triggered_by_other_workflow",
+                {
+                    "integ_run": make_integ_run("neutral"),
+                    "extra_checks": [cand_row],
+                },
+                [False],
+                ["invalid_full_ci_conclusion"],
+            ),
+            (
+                "s1_both_workflows_contradictory_on_skipped_integ_run",
+                {
+                    "integ_run": make_integ_run("skipped"),
+                    "extra_checks": [dict(cand_row, status="IN_PROGRESS")],
+                    "extra_ci_jobs": {502: cand_job},
+                    "integ_attempt_jobs": attempt_jobs_two,
+                },
+                [False, False],
+                ["invalid_full_ci_conclusion", "invalid_full_ci_conclusion"],
+            ),
+        ]
+        for label, kw, exp_verified, exp_reasons in bad_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2, reverse_checks=rev, **kw
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="running",
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=exp_verified,
+                        expected_reasons=exp_reasons,
+                        failed_run_id=CI_RUN_ID,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # Positive control: success run triggered by candidate recovers
+        for rev in (False, True):
+            with self.subTest(case="s1_positive_success_run_triggered_by_candidate", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_a2,
+                    integ_run=make_integ_run("success"),
+                    pr_view_mutator=lambda v: v["statusCheckRollup"][0].update(status="COMPLETED"),
+                    extra_checks=[dict(cand_row, status="IN_PROGRESS")],
+                    extra_ci_jobs={502: cand_job},
+                    integ_attempt_jobs=attempt_jobs_two,
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_before_status="running",
+                    expected_after_status="success",
+                    expected_recovery=True,
+                    expected_verified=[True],
+                    expected_reasons=["authoritative_job_completed"],
+                    failed_run_id=CI_RUN_ID,
+                )
+
+        # Controls: failure / cancelled runs stay failure
+        for conclusion in ("failure", "cancelled"):
+            for rev in (False, True):
+                with self.subTest(
+                    case=f"s1_control_{conclusion}_run_triggered_by_candidate", reverse=rev
+                ):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        integ_run=make_integ_run(conclusion),
+                        pr_view_mutator=lambda v: v["statusCheckRollup"][0].update(
+                            status="COMPLETED"
+                        ),
+                        extra_checks=[dict(cand_row, status="IN_PROGRESS")],
+                        extra_ci_jobs={502: cand_job},
+                        integ_attempt_jobs=attempt_jobs_two,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="failure",
+                        expected_after_status="failure",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=["run_not_completed_success"],
+                        failed_run_id=CI_RUN_ID,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+                with self.subTest(case=f"s1_control_ref_{conclusion}_run", reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        integ_run=make_integ_run(conclusion),
+                        extra_checks=[cand_row],
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="failure",
+                        expected_after_status="failure",
+                        expected_recovery=False,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=CI_RUN_ID,
+                    )
+
+    def test_s2_required_ci_checks_non_success_rejected_while_skippable_and_history_preserved(
+        self,
+    ) -> None:
+        base_ci, _ = _make_observation()["workflowRuns"]
+        base_u, _, _ = _make_pr_view_payload()["statusCheckRollup"]
+        ci_a1 = dict(base_ci, run_attempt=1, run_started_at="2026-12-16T21:13:56Z")
+        ci_a2 = dict(base_ci, run_attempt=2, run_started_at="2026-12-16T21:13:59Z")
+        base_target_a2 = _make_job_payload(run_attempt=2)
+        base_other_a2 = _make_job_payload(
+            job_id=OTHER_CI_JOB_ID,
+            name=OTHER_CI_JOB_NAME,
+            run_attempt=2,
+            started_at="2026-12-16T21:14:00Z",
+            completed_at="2026-12-16T21:14:17Z",
+        )
+        req_sib_id = 153807248500
+        prior_req_id = CONTRADICTORY_JOB_ID - 1
+        required_names = ("Smoke acceptance", "Commit trailers", "Runtime mirror guard")
+
+        for req_name in required_names:
+            prior_fail = dict(
+                base_u,
+                name=req_name,
+                status="COMPLETED",
+                conclusion="FAILURE",
+                startedAt="2026-12-16T21:13:56Z",
+                completedAt="2026-12-16T21:13:57Z",
+                detailsUrl=_make_job_url(job_id=prior_req_id),
+            )
+            prior_skipped = dict(prior_fail, conclusion="SKIPPED")
+
+            def _make_req_mutator(name: str, conc: str) -> Callable[[dict[str, Any]], None]:
+                return lambda v: v["statusCheckRollup"][0].update(name=name, conclusion=conc)
+
+            for conclusion in ("skipped", "neutral"):
+                steps = [] if conclusion == "skipped" else _completed_steps()
+                req_target_job = _make_job_payload(
+                    run_attempt=2,
+                    name=req_name,
+                    conclusion=conclusion,
+                    steps=steps,
+                )
+                req_sib_job = _make_job_payload(
+                    job_id=req_sib_id,
+                    run_attempt=2,
+                    name=req_name,
+                    conclusion=conclusion,
+                    started_at=STARTED_AT,
+                    completed_at=COMPLETED_AT,
+                    steps=steps,
+                )
+                req_sib_row = dict(
+                    base_u,
+                    name=req_name,
+                    status="COMPLETED",
+                    conclusion=conclusion.upper(),
+                    detailsUrl=_make_job_url(job_id=req_sib_id),
+                )
+                sib_attempt_jobs = [
+                    {
+                        "total_count": 3,
+                        "jobs": [
+                            copy.deepcopy(base_target_a2),
+                            copy.deepcopy(base_other_a2),
+                            copy.deepcopy(req_sib_job),
+                        ],
+                    }
+                ]
+                for rev in (False, True):
+                    with self.subTest(
+                        case=f"exact_s2_rerun_contradictory_{conclusion}",
+                        name=req_name,
+                        reverse=rev,
+                    ):
+                        rounds = self._run_multi_endpoint_four_rounds(
+                            ci_run=ci_a2,
+                            ci_job=req_target_job,
+                            extra_checks=[prior_fail],
+                            pr_view_mutator=_make_req_mutator(req_name, conclusion.upper()),
+                            reverse_checks=rev,
+                        )
+                        self._assert_multi_round_outcome(
+                            rounds,
+                            expected_before_status="running",
+                            expected_after_status="running",
+                            expected_recovery=False,
+                            expected_verified=[False],
+                            expected_reasons=["invalid_required_check_conclusion"],
+                            failed_run_id=CI_RUN_ID,
+                            expected_contradictory_status="IN_PROGRESS",
+                        )
+                    with self.subTest(
+                        case=f"s2_same_run_completed_sibling_{conclusion}",
+                        name=req_name,
+                        reverse=rev,
+                    ):
+                        rounds = self._run_multi_endpoint_four_rounds(
+                            ci_run=ci_a2,
+                            ci_attempt_jobs=sib_attempt_jobs,
+                            extra_checks=[prior_fail, req_sib_row],
+                            reverse_checks=rev,
+                        )
+                        self._assert_multi_round_outcome(
+                            rounds,
+                            expected_before_status="running",
+                            expected_after_status="running",
+                            expected_recovery=False,
+                            expected_verified=[False],
+                            expected_reasons=["invalid_required_check_conclusion"],
+                            failed_run_id=CI_RUN_ID,
+                            expected_contradictory_status="IN_PROGRESS",
+                        )
+
+            # Single attempt contradictory skipped
+            single_skipped_job = _make_job_payload(
+                run_attempt=1, name=req_name, conclusion="skipped", steps=[]
+            )
+            for rev in (False, True):
+                with self.subTest(
+                    case="s2_single_attempt_contradictory_skipped", name=req_name, reverse=rev
+                ):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a1,
+                        ci_job=single_skipped_job,
+                        pr_view_mutator=_make_req_mutator(req_name, "SKIPPED"),
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="running",
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=["invalid_required_check_conclusion"],
+                        failed_run_id=CI_RUN_ID,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+            # Attempt jobs only skipped sibling triggered by other job
+            req_sib_only_skipped = _make_job_payload(
+                job_id=req_sib_id,
+                run_attempt=2,
+                name=req_name,
+                conclusion="skipped",
+                started_at=None,
+                completed_at=None,
+                steps=[],
+            )
+            only_sib_attempt_jobs = [
+                {
+                    "total_count": 3,
+                    "jobs": [
+                        copy.deepcopy(base_target_a2),
+                        copy.deepcopy(base_other_a2),
+                        req_sib_only_skipped,
+                    ],
+                }
+            ]
+            # Other workflow triggering when CI has completed skipped required check
+            req_sib_skipped_row = dict(
+                base_u,
+                name=req_name,
+                status="COMPLETED",
+                conclusion="SKIPPED",
+                detailsUrl=_make_job_url(job_id=req_sib_id),
+            )
+            # Required check SUCCESS sibling when CI run itself is SKIPPED or NEUTRAL
+            req_sib_success_job = _make_job_payload(
+                job_id=req_sib_id,
+                run_attempt=2,
+                name=req_name,
+                conclusion="success",
+                started_at=STARTED_AT,
+                completed_at=COMPLETED_AT,
+                steps=_completed_steps(),
+            )
+            req_sib_success_row = dict(
+                base_u,
+                name=req_name,
+                status="COMPLETED",
+                conclusion="SUCCESS",
+                detailsUrl=_make_job_url(job_id=req_sib_id),
+            )
+            success_sib_attempt_jobs = [
+                {
+                    "total_count": 3,
+                    "jobs": [
+                        copy.deepcopy(base_target_a2),
+                        copy.deepcopy(base_other_a2),
+                        copy.deepcopy(req_sib_success_job),
+                    ],
+                }
+            ]
+            # Historical superseded run with skipped required check
+            superseded_ci_run = _make_run_payload(
+                run_id=CI_RUN_ID - 2,
+                workflow_id=CI_WORKFLOW_ID,
+                name=CI_WORKFLOW_NAME,
+                created_at="2026-12-16T21:12:00Z",
+                updated_at="2026-12-16T21:12:30Z",
+                conclusion="skipped",
+            )
+            superseded_skipped_row = dict(
+                base_u,
+                name=req_name,
+                status="COMPLETED",
+                conclusion="SKIPPED",
+                detailsUrl=_make_job_url(REPO, CI_RUN_ID - 2, req_sib_id - 1),
+                startedAt="2026-12-16T21:12:05Z",
+                completedAt="2026-12-16T21:12:10Z",
+            )
+
+            other_wf_cases: list[tuple[str, dict[str, Any], int]] = [
+                (
+                    "s2_attempt_jobs_only_sibling_skipped_triggered_by_other_job",
+                    {"ci_run": ci_a2, "ci_attempt_jobs": only_sib_attempt_jobs},
+                    CI_RUN_ID,
+                ),
+                (
+                    "s2_other_workflow_triggering_when_ci_has_completed_skipped_required",
+                    {
+                        "ci_run": ci_a2,
+                        "extra_checks": [prior_fail, req_sib_skipped_row],
+                        "pr_view_mutator": lambda v: (
+                            v["statusCheckRollup"][0].update(status="COMPLETED"),
+                            v["statusCheckRollup"][2].update(status="IN_PROGRESS"),
+                        ),
+                    },
+                    INTEG_RUN_ID,
+                ),
+                (
+                    "s2_ci_run_skipped_with_required_check_success_same_run",
+                    {
+                        "ci_run": dict(ci_a2, conclusion="skipped"),
+                        "ci_attempt_jobs": success_sib_attempt_jobs,
+                        "extra_checks": [req_sib_success_row],
+                    },
+                    CI_RUN_ID,
+                ),
+                (
+                    "s2_ci_run_neutral_with_required_check_success_other_workflow",
+                    {
+                        "ci_run": dict(ci_a2, conclusion="neutral"),
+                        "extra_checks": [req_sib_success_row],
+                        "pr_view_mutator": lambda v: (
+                            v["statusCheckRollup"][0].update(status="COMPLETED"),
+                            v["statusCheckRollup"][2].update(status="IN_PROGRESS"),
+                        ),
+                    },
+                    INTEG_RUN_ID,
+                ),
+            ]
+            for label, kw, failed_rid in other_wf_cases:
+                for rev in (False, True):
+                    with self.subTest(case=label, name=req_name, reverse=rev):
+                        rounds = self._run_multi_endpoint_four_rounds(reverse_checks=rev, **kw)
+                        self._assert_multi_round_outcome(
+                            rounds,
+                            expected_before_status="running",
+                            expected_after_status="running",
+                            expected_recovery=False,
+                            expected_verified=[False],
+                            expected_reasons=["invalid_required_check_conclusion"],
+                            failed_run_id=failed_rid,
+                            expected_contradictory_status="IN_PROGRESS",
+                        )
+
+            # Positive controls for required checks
+            req_success_job = _make_job_payload(
+                run_attempt=2, name=req_name, conclusion="success", steps=_completed_steps()
+            )
+            req_a2_success_job = _make_job_payload(
+                job_id=req_sib_id,
+                run_attempt=2,
+                name=req_name,
+                conclusion="success",
+                started_at=STARTED_AT,
+                completed_at=COMPLETED_AT,
+                steps=_completed_steps(),
+            )
+            req_a2_success_row = dict(
+                base_u,
+                name=req_name,
+                status="COMPLETED",
+                conclusion="SUCCESS",
+                startedAt=STARTED_AT,
+                completedAt=COMPLETED_AT,
+                detailsUrl=_make_job_url(job_id=req_sib_id),
+            )
+            a2_success_attempt_jobs = [
+                {
+                    "total_count": 3,
+                    "jobs": [
+                        copy.deepcopy(base_target_a2),
+                        copy.deepcopy(base_other_a2),
+                        copy.deepcopy(req_a2_success_job),
+                    ],
+                }
+            ]
+            pos_cases: list[tuple[str, dict[str, Any]]] = [
+                (
+                    "s2_positive_genuine_success_recovery",
+                    {
+                        "ci_run": ci_a2,
+                        "ci_job": req_success_job,
+                        "extra_checks": [prior_fail],
+                        "pr_view_mutator": _make_req_mutator(req_name, "SUCCESS"),
+                    },
+                ),
+                (
+                    "s2_positive_prior_attempt_skipped_superseded_by_attempt2_success",
+                    {
+                        "ci_run": ci_a2,
+                        "ci_attempt_jobs": a2_success_attempt_jobs,
+                        "extra_checks": [prior_skipped, req_a2_success_row],
+                    },
+                ),
+                (
+                    "s2_positive_superseded_historical_run_skipped_required",
+                    {
+                        "ci_run": ci_a2,
+                        "ci_attempt_jobs": a2_success_attempt_jobs,
+                        "extra_runs": [superseded_ci_run],
+                        "extra_checks": [superseded_skipped_row, req_a2_success_row],
+                    },
+                ),
+            ]
+            for label, kw in pos_cases:
+                for rev in (False, True):
+                    with self.subTest(case=label, name=req_name, reverse=rev):
+                        rounds = self._run_multi_endpoint_four_rounds(reverse_checks=rev, **kw)
+                        self._assert_multi_round_outcome(
+                            rounds,
+                            expected_before_status="running",
+                            expected_after_status="success",
+                            expected_recovery=True,
+                            expected_verified=[True],
+                            expected_reasons=["authoritative_job_completed"],
+                            failed_run_id=CI_RUN_ID,
+                        )
+
+            # Native failure / cancelled controls
+            for fail_conc in ("FAILURE", "CANCELLED"):
+                for rev in (False, True):
+                    with self.subTest(
+                        case=f"s2_control_native_{fail_conc.lower()}",
+                        name=req_name,
+                        reverse=rev,
+                    ):
+                        rounds = self._run_multi_endpoint_four_rounds(
+                            ci_run=ci_a2,
+                            ci_job=_make_job_payload(
+                                run_attempt=2,
+                                name=req_name,
+                                conclusion=fail_conc.lower(),
+                                steps=_completed_steps(),
+                            ),
+                            extra_checks=[prior_fail],
+                            pr_view_mutator=_make_req_mutator(req_name, fail_conc),
+                            reverse_checks=rev,
+                        )
+                        for obs, rec in rounds:
+                            self.assertEqual(github_bus.candidate_ci_status(obs)[0], "failure")
+                            self.assertEqual(github_bus.candidate_ci_status(rec)[0], "failure")
+                            self.assertFalse(
+                                github_bus.candidate_ci_recovery_observation_succeeded(
+                                    rec, failed_run_id=CI_RUN_ID
+                                )[0]
+                            )
+                            self.assertEqual(rec.get("jobReconciliation", []), [])
+
+        # Zero API calls check for contradictory required check row with non-SUCCESS conclusion
+        obs_req = _make_observation(check_status="IN_PROGRESS", check_conclusion="SKIPPED")
+        obs_req["statusCheckRollup"][0]["name"] = "Smoke acceptance"
+        fake_gh, calls = _make_fake_gh_json()
+        rec_req = reconcile_contradictory_action_checks(REPO, obs_req, gh_json_fn=fake_gh)
+        self.assertEqual(calls, [])
+        self.assertEqual(rec_req["statusCheckRollup"][0]["status"], "IN_PROGRESS")
+        self.assertEqual(rec_req["jobReconciliation"][0]["verified"], False)
+        self.assertEqual(rec_req["jobReconciliation"][0]["reason"], "invalid_required_check_conclusion")
+
+        # Legitimately skippable Repo classification controls
+        rc_name = "Repo classification"
+        rc_prior_fail = dict(
+            base_u,
+            name=rc_name,
+            status="COMPLETED",
+            conclusion="FAILURE",
+            startedAt="2026-12-16T21:13:56Z",
+            completedAt="2026-12-16T21:13:57Z",
+            detailsUrl=_make_job_url(job_id=prior_req_id),
+        )
+        for conc in ("skipped", "neutral"):
+            rc_steps = [] if conc == "skipped" else _completed_steps()
+            for rev in (False, True):
+                with self.subTest(
+                    case=f"repo_classification_{conc}_recovery", reverse=rev
+                ):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        ci_job=_make_job_payload(
+                            run_attempt=2, name=rc_name, conclusion=conc, steps=rc_steps
+                        ),
+                        extra_checks=[rc_prior_fail],
+                        pr_view_mutator=lambda v, c=conc.upper(): v["statusCheckRollup"][0].update(
+                            name=rc_name, conclusion=c
+                        ),
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="running",
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=CI_RUN_ID,
+                    )
+        rc_sib_skipped_job = _make_job_payload(
+            job_id=req_sib_id,
+            run_attempt=2,
+            name=rc_name,
+            conclusion="skipped",
+            started_at=STARTED_AT,
+            completed_at=COMPLETED_AT,
+            steps=[],
+        )
+        rc_sib_skipped_row = dict(
+            base_u,
+            name=rc_name,
+            status="COMPLETED",
+            conclusion="SKIPPED",
+            detailsUrl=_make_job_url(job_id=req_sib_id),
+        )
+        for rev in (False, True):
+            with self.subTest(case="repo_classification_completed_skipped_sibling", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_a2,
+                    ci_attempt_jobs=[
+                        {
+                            "total_count": 3,
+                            "jobs": [
+                                copy.deepcopy(base_target_a2),
+                                copy.deepcopy(base_other_a2),
+                                rc_sib_skipped_job,
+                            ],
+                        }
+                    ],
+                    extra_checks=[rc_prior_fail, rc_sib_skipped_row],
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_before_status="running",
+                    expected_after_status="success",
+                    expected_recovery=True,
+                    expected_verified=[True],
+                    expected_reasons=["authoritative_job_completed"],
+                    failed_run_id=CI_RUN_ID,
+                )
+        for fail_conc in ("FAILURE", "CANCELLED"):
+            for rev in (False, True):
+                with self.subTest(
+                    case=f"repo_classification_native_{fail_conc.lower()}", reverse=rev
+                ):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        ci_job=_make_job_payload(
+                            run_attempt=2,
+                            name=rc_name,
+                            conclusion=fail_conc.lower(),
+                            steps=_completed_steps(),
+                        ),
+                        extra_checks=[rc_prior_fail],
+                        pr_view_mutator=lambda v, c=fail_conc: v["statusCheckRollup"][0].update(
+                            name=rc_name, conclusion=c
+                        ),
+                        reverse_checks=rev,
+                    )
+                    for obs, rec in rounds:
+                        self.assertEqual(github_bus.candidate_ci_status(obs)[0], "failure")
+                        self.assertEqual(github_bus.candidate_ci_status(rec)[0], "failure")
+                        self.assertFalse(
+                            github_bus.candidate_ci_recovery_observation_succeeded(
+                                rec, failed_run_id=CI_RUN_ID
+                            )[0]
+                        )
+                        self.assertEqual(rec.get("jobReconciliation", []), [])
+
 
 if __name__ == "__main__":
     unittest.main()
