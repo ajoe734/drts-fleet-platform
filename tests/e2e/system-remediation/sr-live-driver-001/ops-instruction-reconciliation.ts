@@ -244,7 +244,8 @@ export function checkOpsDetail(
   return row.ops_detail as OpsDetail;
 }
 
-interface ResponseLayer {
+export interface OpsResponseLayer {
+  source?: Json;
   obj: Json;
   meta: Json | null;
 }
@@ -257,13 +258,15 @@ function aliases(obj: Json, key: string): unknown[] {
 }
 
 function checkRetainedResponse(
-  { obj, meta }: ResponseLayer,
+  { obj, meta, source }: OpsResponseLayer,
   receipt: Json,
-  instruction: Instruction,
+  detail: OpsDetail,
   created: bigint,
   parseUtc: ParseUtc,
 ): string | null {
-  if (instruction.kind === "proof_required") {
+  const instruction = detail.instruction.value;
+  const sameCapture = !source || matchesCapture(source, detail.screen);
+  if (sameCapture && instruction.kind === "proof_required") {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
     // null sourcePlatform. A forwarded mirror cannot execute complete.
     if (
@@ -275,6 +278,7 @@ function checkRetainedResponse(
       return "OPS_RESOURCE_MISMATCH";
     }
   } else if (
+    sameCapture &&
     aliases(obj, "platformCode").some(
       (code) => code !== instruction.platformCode,
     )
@@ -286,7 +290,8 @@ function checkRetainedResponse(
   if (meta) copies.push(...aliases(meta, "actionReceipt"));
   for (const raw of copies) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return "OPS_RECEIPT_MISMATCH";
+      if (sameCapture) return "OPS_RECEIPT_MISMATCH";
+      continue;
     }
     const fields = raw as Json;
     const requests = meta ? aliases(meta, "requestId") : [];
@@ -300,14 +305,22 @@ function checkRetainedResponse(
       ...aliases(fields, "requestId"),
       ...requests,
     ];
-    if (
-      actions.length &&
-      audits.length &&
-      ids.every((id) => typeof id === "string" && id.trim() !== "") &&
-      !ids.some((id) => id === receipt.actionId || id === receipt.auditId) &&
-      !aliases(fields, "actionName").includes(receipt.actionName)
-    ) {
-      continue;
+    const sharedId = ids.some(
+      (id) =>
+        id === receipt.actionId ||
+        id === receipt.auditId ||
+        id === receipt.requestId,
+    );
+    if (!sharedId) {
+      if (!sameCapture) continue;
+      // An incomplete copy cannot establish that it belongs to another write.
+      if (
+        actions.length &&
+        audits.length &&
+        ids.every((id) => typeof id === "string" && id.trim() !== "") &&
+        !aliases(fields, "actionName").includes(receipt.actionName)
+      )
+        continue;
     }
     if (
       (meta && requests.length === 0) ||
@@ -321,6 +334,7 @@ function checkRetainedResponse(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
+    if (!sameCapture) return "OPS_CAPTURE_MISMATCH";
     if (meta && "timestamp" in meta) {
       const responded = parseUtc(meta.timestamp);
       if (responded === null || responded < created) {
@@ -339,7 +353,7 @@ export function checkOpsReadback(
   readback: unknown,
   readbackAt: bigint | null,
   parseUtc: ParseUtc,
-  responseLayers: ResponseLayer[] = [],
+  responseLayers: OpsResponseLayer[] = [],
 ): string | null {
   const { screen } = detail;
   if (
@@ -394,7 +408,7 @@ export function checkOpsReadback(
     const issue = checkRetainedResponse(
       layer,
       receipt,
-      detail.instruction.value,
+      detail,
       created,
       parseUtc,
     );

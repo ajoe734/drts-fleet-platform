@@ -7,6 +7,7 @@ import {
   checkOpsReadback,
   type OpsDetail,
   type OpsReadback,
+  type OpsResponseLayer,
 } from "./ops-instruction-reconciliation";
 
 export const ORIGINAL_TASK_ID = "SR-LIVE-DRIVER-001" as const;
@@ -5134,25 +5135,31 @@ function collectStructuredPayloadLayers(
   return containers;
 }
 
-function collectOpsLayers(root: unknown, detailKey: string) {
+function collectOpsLayers(
+  root: unknown,
+  detailKey: string,
+  source: Record<string, unknown>,
+): OpsResponseLayer[] {
   if (!isRecord(root)) return [];
   return collectStructuredPayloadLayers(root, [
     detailKey,
     snakeToCamelKey(detailKey),
     "orderSummary",
     "order_summary",
-  ]).filter(
-    ({ obj, meta }) =>
-      "actionReceipt" in obj ||
-      "action_receipt" in obj ||
-      "orderDomain" in obj ||
-      "order_domain" in obj ||
-      "sourcePlatform" in obj ||
-      "source_platform" in obj ||
-      "platformCode" in obj ||
-      "platform_code" in obj ||
-      (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
-  );
+  ])
+    .filter(
+      ({ obj, meta }) =>
+        "actionReceipt" in obj ||
+        "action_receipt" in obj ||
+        "orderDomain" in obj ||
+        "order_domain" in obj ||
+        "sourcePlatform" in obj ||
+        "source_platform" in obj ||
+        "platformCode" in obj ||
+        "platform_code" in obj ||
+        (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
+    )
+    .map(({ obj, meta }) => ({ obj, meta, source }));
 }
 
 function extractPushTimestampValues(
@@ -19685,6 +19692,7 @@ export function evaluateLiveDriverEvidence(
   const seenPlatformScenarios = new Set<string>();
   const opsPlatforms = new Set<NativePlatform>();
   const opsReceiptIds = new Set<string>();
+  const opsLayers: OpsResponseLayer[] = [];
   const seenEvidenceHashes = new Set<string>();
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
@@ -20356,7 +20364,6 @@ export function evaluateLiveDriverEvidence(
   const referencedFilesToCheck: Array<{
     opsDetail: OpsDetail | null | undefined;
     opsReadback?: { value: unknown; atUs: bigint | null };
-    opsLayers: ReturnType<typeof collectStructuredPayloadLayers>;
     path: string;
     expectedSha256: string;
     fieldPath: string;
@@ -22039,20 +22046,24 @@ export function evaluateLiveDriverEvidence(
         }
       }
 
+      // Retain the source even on rows without an operations capture. A
+      // receipt can be repeated in either observation or a later attachment.
+      opsLayers.push(...collectOpsLayers(rec, detailKey, rec));
+      for (const text of [
+        rec.observed_client,
+        rec.observed_server_or_recipient,
+      ]) {
+        if (!isNonEmptyString(text)) continue;
+        for (const { root } of extractValidStructuredObservationsFromString(
+          text,
+        )) {
+          opsLayers.push(...collectOpsLayers(root, detailKey, rec));
+        }
+      }
+
       if (evPath && evSha) {
         referencedFilesToCheck.push({
           opsDetail,
-          opsLayers:
-            opsDetail ||
-            SAME_ORDER_SCENARIOS.has(scenarioName as LifecycleScenarioName)
-              ? [
-                  ...collectOpsLayers(rec, detailKey),
-                  ...[rec.observed_client, rec.observed_server_or_recipient]
-                    .filter(isNonEmptyString)
-                    .flatMap(extractValidStructuredObservationsFromString)
-                    .flatMap(({ root }) => collectOpsLayers(root, detailKey)),
-                ]
-              : [],
           path: evPath,
           expectedSha256: evSha,
           fieldPath: `${sPath}.redacted_evidence_path`,
@@ -23116,6 +23127,13 @@ export function evaluateLiveDriverEvidence(
             ) {
               mismatches.push("ops_detail");
             }
+            opsLayers.push(
+              ...collectOpsLayers(
+                parsedArtifact,
+                ref.detailKey,
+                parsedArtifact,
+              ),
+            );
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
@@ -23183,12 +23201,9 @@ export function evaluateLiveDriverEvidence(
                     ? srMetaTsUs
                     : srAtUs
                   : (srMetaTsUs ?? srAtUs);
-              if (ref.opsDetail || SAME_ORDER_SCENARIOS.has(ref.scenario)) {
-                ref.opsLayers.push(
-                  ...collectOpsLayers(parsedArtifact, ref.detailKey),
-                  ...collectOpsLayers(sr, ref.detailKey),
-                );
-              }
+              opsLayers.push(
+                ...collectOpsLayers(sr, ref.detailKey, parsedArtifact),
+              );
               if (
                 sr.opsAction !== undefined ||
                 (ref.opsDetail === null && sr.ops_action !== undefined)
@@ -24604,26 +24619,16 @@ export function evaluateLiveDriverEvidence(
     });
   }
 
-  // Order scenarios share one task per platform. Wait for every attachment
-  // before reconciling the proof write, regardless of the scenario order.
+  // Receipt identity spans the bundle. Only observations from the same
+  // capture (including the other rows of its order) establish resource state.
   for (const ref of referencedFilesToCheck) {
     if (!ref.opsDetail || !ref.opsReadback) continue;
-    const layers =
-      ref.opsDetail.instruction.value.kind === "proof_required"
-        ? referencedFilesToCheck
-            .filter(
-              (other) =>
-                other.platform === ref.platform &&
-                SAME_ORDER_SCENARIOS.has(other.scenario),
-            )
-            .flatMap((other) => other.opsLayers)
-        : ref.opsLayers;
     const issue = checkOpsReadback(
       ref.opsDetail,
       ref.opsReadback.value,
       ref.opsReadback.atUs,
       parseUtcTimestampUs,
-      layers,
+      opsLayers,
     );
     if (issue) {
       pushError(
