@@ -232,16 +232,66 @@ export function detectForbiddenInjections({
 // remain separate for injection diagnostics; never treat them as accepted.
 const executorObservations = new WeakMap();
 
+function outcomeEvents(executionResult) {
+  return executionResult?.outcomes?.map(({ event }) => event);
+}
+
 function executionInjectionEvidence(events, executionResult) {
-  return [...(events ?? []), ...(executionResult?.recordedEvidence ?? [])];
+  return [
+    ...(events ?? []),
+    ...(executionResult?.recordedEvidence ?? []),
+    ...(outcomeEvents(executionResult) ?? []),
+  ];
+}
+
+// A terminal callback may precede the wrapper's disarm in the same JS turn.
+// Only the earliest event prefix consistent with the executor's final business
+// state can be attested; later tap entries are diagnostics, not accepted data.
+function witnessedPrefix(entries, rejectedInputs, finalState) {
+  for (let count = 0; count <= entries.length; count++) {
+    const prefix = entries
+      .slice(0, count)
+      .filter(({ input }) => !rejectedInputs.has(input));
+    const replayable = prefix
+      .map(({ copy }) => copy)
+      .filter(
+        (copy) =>
+          !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(copy.type) &&
+          detectForbiddenInjections({ events: [copy] }).ok,
+      );
+    const replay = runTimeline(replayable);
+    const state = replay.state;
+    if (finalState.atMs > state.atMs) {
+      const ticked = runTimeline(
+        [{ type: "tick", atMs: finalState.atMs }],
+        state,
+      );
+      if (
+        JSON.stringify(ticked.state.calls) ===
+          JSON.stringify(finalState.calls) &&
+        JSON.stringify(ticked.state.handoffs) ===
+          JSON.stringify(finalState.handoffs)
+      )
+        return prefix;
+    } else if (
+      JSON.stringify(state.calls) === JSON.stringify(finalState.calls) &&
+      JSON.stringify(state.handoffs) === JSON.stringify(finalState.handoffs)
+    )
+      return prefix;
+  }
+  return null;
 }
 
 function resolveTimeline({ events, executionResult, callIdHash }) {
   // Omitting the scoring array cannot erase the wrapper's diagnostic tap.
   // The tap still requires the synchronous witness to attest acceptance.
-  if (events === undefined && executionResult?.recordedEvidence) {
+  if (
+    events === undefined &&
+    (executionResult?.recordedEvidence || outcomeEvents(executionResult))
+  ) {
     return resolveTimeline({
-      events: executionResult.recordedEvidence,
+      events:
+        executionResult.recordedEvidence ?? outcomeEvents(executionResult),
       executionResult,
       callIdHash,
     });
@@ -274,9 +324,13 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
         ? (executionResult.rejections ?? []).map(({ event }) => event)
         : [],
     );
+    const prefix = witnessed
+      ? witnessedPrefix(witnessed.events, rejectedInputs, executionResult.state)
+      : null;
+    const evidenceEvents = outcomeEvents(executionResult) ?? events;
     const replayEntries = witnessed
-      ? witnessed.events.filter(({ input }) => !rejectedInputs.has(input))
-      : events.map((copy, rawIndex) => ({ copy, rawIndex }));
+      ? (prefix ?? [])
+      : evidenceEvents.map((copy, rawIndex) => ({ copy, rawIndex }));
     const eligible = replayEntries.filter(
       ({ copy }) =>
         copy &&
@@ -303,7 +357,11 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     const hasInjectedTap = !detectForbiddenInjections({
       events: executionInjectionEvidence(events, executionResult),
     }).ok;
-    if ((witnessed || executionAdvanced) && !hasInjectedTap)
+    if (
+      ((witnessed && prefix) ||
+        (executionAdvanced && !outcomeEvents(executionResult))) &&
+      !hasInjectedTap
+    )
       replayed.state = executionResult.state;
     else if (hasInjectedTap && executionAdvanced)
       replayed.state = runTimeline(
@@ -349,8 +407,9 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
     );
     return {
-      hasInput: events.length > 0 || Boolean(executionResult),
+      hasInput: evidenceEvents.length > 0 || Boolean(executionResult),
       state: replayed.state,
+      insufficientEvidence: Boolean(witnessed && !prefix),
       acceptedEvents,
       acceptedOccurrences: acceptedOccurrences.map(({ event, index }) => ({
         event,
@@ -868,8 +927,11 @@ export function verifyConfirmationStopPoint({
       reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
     }
     if (
-      observedTools.some((tool) =>
-        ["committed", "replayed"].includes(tool.outcome),
+      observedTools.some(
+        (tool) =>
+          ["committed", "replayed"].includes(tool.outcome) ||
+          (tool.name === "respond_to_confirmation" &&
+            Boolean(tool.operationIdHash)),
       )
     ) {
       reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
@@ -1600,12 +1662,7 @@ export async function executeAndVerifyCase(
               // call. The guard may finish synchronously; its disarm then
               // closes the witness window. Reducer rejections are removed
               // from this window after executeCase resolves.
-              if (
-                !activeWait ||
-                (observation.callIdHash === executionOptions.callIdHash &&
-                  observation.type === "sip_bye")
-              )
-                ended = true;
+              if (!activeWait) ended = true;
             },
             end(...args) {
               callbacks.end(...args);
