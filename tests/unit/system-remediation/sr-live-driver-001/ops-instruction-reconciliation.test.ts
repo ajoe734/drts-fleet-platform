@@ -168,6 +168,21 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       ).toBe("OPS_RECEIPT_MISMATCH");
     });
 
+    it.each([
+      { taskId: "TASK-01", task_id: "TASK-02" },
+      { order_id: "ORDER-01", orderId: "ORDER-02" },
+      { driverId: "DRIVER-01", driver_id: "DRIVER-02" },
+      { task_status: "accepted" },
+      { localStatus: "on_trip" },
+      { orderStatus: "proof_pending" },
+    ])("checks all explicit fields on the completion request without a receipt %j", (fields) => {
+      const meta = {
+        requestId: actionReceipt.requestId,
+        timestamp: actionReceipt.createdAt,
+      };
+      expect(check(fields, meta)).toBe("OPS_RESOURCE_MISMATCH");
+    });
+
     it("allows an independent query and a distinct write but rejects shared audit identity", () => {
       const meta = { requestId: "REQ-02" };
       const other = {
