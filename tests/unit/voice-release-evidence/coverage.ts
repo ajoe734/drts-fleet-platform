@@ -396,12 +396,10 @@ function recordGaps(
     !(Date.parse(reviewer.reviewed_at) >= Date.parse(record.executed_at!))
   )
     gaps.push("reviewer");
-  if (
-    !effects?.dialogue_summary.trim() ||
-    effects.discrepancies.length ||
-    effects.negative_assertions_checked.some((v) => !v.trim())
-  )
+  if (!observed(effects?.dialogue_summary) || effects?.discrepancies.length)
     gaps.push("observed_effects");
+  if (!observations(effects?.negative_assertions_checked))
+    gaps.push("observed_effects.negative_assertions_checked");
   if (!sameSet(record.evidence_levels, requiredLevels))
     gaps.push("evidence_levels");
   if (record.evidence_class !== classes[requiredLevels.at(-1)!])
@@ -413,6 +411,23 @@ function recordGaps(
   )
     gaps.push("artifacts");
   return gaps;
+}
+
+// Reject an explicit non-result, including a simple key=value verdict.
+// Do not interpret nested domain outcomes (e.g. one loser in a CAS race).
+function observed(value: unknown) {
+  if (!known(value)) return false;
+  const result = value.replace(/^[\w.-]+\s*[:=]\s*/, "");
+  return (
+    known(result) &&
+    !/^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight|simulated|blocked|fail(?:ed|ure)?|false|missing)$/i.test(
+      result,
+    )
+  );
+}
+
+function observations(values: string[] | undefined) {
+  return !!values?.length && values.every(observed);
 }
 
 // The schema allows empty arrays on e.g. a cleanup audit. Require actual
@@ -430,16 +445,27 @@ function effectGaps(
   if (
     (db || provider) &&
     expected_tools.length &&
-    !effects?.tool_calls_observed.some(known)
+    !observations(effects?.tool_calls_observed)
   )
     gaps.push("observed_effects.tool_calls_observed");
-  // Some confirmations (e.g. R05) owe a receipt on D2 itself.
-  const confirmation =
-    provider &&
-    expected_proposal_effects.length > 0 &&
-    expected_tools.includes("respond_to_confirmation");
-  if ((db || confirmation) && !effects?.domain_receipts_verified.some(known))
+  // Confirmation and reconnect require receipts on D2 itself. Use the
+  // fixture's critical keys for timing and state recovery obligations.
+  const keys = spec.critical_evidence_keys;
+  const needsReceipt =
+    db ||
+    (provider &&
+      (keys.includes("restored_snapshot_and_receipts") ||
+        (expected_proposal_effects.length > 0 &&
+          expected_tools.includes("respond_to_confirmation"))));
+  if (needsReceipt && !observations(effects?.domain_receipts_verified))
     gaps.push("observed_effects.domain_receipts_verified");
+  const needsMedia =
+    level === "D3_live_telephony_pstn" ||
+    (provider &&
+      (keys.includes("barge_in_and_playback_timeline") ||
+        keys.includes("connection_generation_transition")));
+  if (needsMedia && !observed(effects?.media_and_handoff_verified))
+    gaps.push("observed_effects.media_and_handoff_verified");
   return gaps;
 }
 
@@ -514,6 +540,9 @@ function receiptSourceGaps(
     !matches(r.pr_candidate_sha, frozen?.pr_candidate_sha) ||
     !matches(r.checkout_sha, frozen?.merge_sha) ||
     !versionKeys.every((key) => matches(r[key], frozen?.[key])) ||
+    // readEvents verifies each D4 event and workflow against this run.
+    (r.level === "D4_pilot_cutover" &&
+      !matches(r.run_id, input.cutover?.run_id)) ||
     ((pass || r.run_id !== undefined) && !run(r.run_id ?? ""))
   )
     gaps.push("source");
