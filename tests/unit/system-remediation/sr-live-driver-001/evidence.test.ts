@@ -6424,6 +6424,62 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             },
           );
 
+          it("checks camelCase online flags with the write receipt on meta", () => {
+            const result = runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              const { actionReceipt } = server.ops_action as OpsReadback;
+              server.meta = {
+                actionReceipt,
+                requestId: actionReceipt.requestId,
+                timestamp: "2026-12-13T10:11:30Z",
+              };
+              server.data = {
+                driverId: loginPayload.driverId,
+                platformCode: "uber",
+                canReceiveOrders: true,
+              };
+              return true;
+            });
+            expectRejected(result, "OPS_RESOURCE_MISMATCH");
+          });
+
+          it("keeps unrelated platform queries separate from the offline write", () => {
+            const result = runRound9Case((bundle) => {
+              bundle.scenarios[2]!.observed_server_or_recipient =
+                JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    {
+                      ...loginPayload,
+                      platformCode: "grab",
+                      bindingState: "bound_online",
+                      canReceiveOrders: true,
+                    },
+                    "REQ-LOOKUP-01",
+                    "2026-12-13T10:11:40Z",
+                  ),
+                );
+            });
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+
+          it("does not interpret offline as a valid session without a matching platform write", () => {
+            const result = runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              Object.assign(
+                payload.server_readback as Record<string, unknown>,
+                toSnakeCaseApiEnvelope(
+                  { ...loginPayload, platformCode: "uber", status: "offline" },
+                  "REQ-LOOKUP-01",
+                  "2026-12-13T10:11:40Z",
+                ),
+              );
+              return true;
+            });
+            expectRejected(result, "REFERENCED_EVIDENCE_CORRELATION_MISMATCH");
+          });
+
           it.each([
             { status: "revoked" },
             { status: "offline", sessionStatus: "expired" },
