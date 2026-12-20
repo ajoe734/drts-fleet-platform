@@ -63,7 +63,15 @@ type RegisterCallMeta = {
   fetchSeq: number;
   supersededByNewerFetch: boolean;
   cancelled: boolean;
+  awaitingPermissionRequest: boolean;
 };
+
+type ReadCurrentTokenResult =
+  | { status: "token"; token: string }
+  | { status: "permission_denied" }
+  | { status: "superseded" }
+  | { status: "aborted" }
+  | { status: "failed" };
 
 type DriverPushRegistrationInternals = {
   getAuthSequence(): number;
@@ -78,6 +86,15 @@ type DriverPushRegistrationInternals = {
   hasUnrecoveredRefreshFailure(): boolean;
   subscribeWithPermissionCheck(listener: (token: string) => void): () => void;
   hasActiveNativeListener(): boolean;
+  ensureNativeListener(): void;
+  registerForCoordinator(options: {
+    onBeforeTokenFetch?: () => void;
+  }): Promise<DriverPushRegistrationResult>;
+  readCurrentToken(
+    permSeq: number,
+    permEpoch: number,
+    isAborted: () => boolean,
+  ): Promise<ReadCurrentTokenResult>;
   hasInFlightRefresh(): boolean;
   waitForInFlightRefreshes(): Promise<void>;
 };
@@ -436,10 +453,14 @@ export function createDriverPushRegistration(
   ): boolean {
     if (startedEpoch !== subscriptionEpoch) return false;
     if (seq <= lastAppliedAuthSeq) return false;
-    if (status === "undetermined") return true;
     lastAppliedAuthSeq = seq;
-    lastAppliedPermissionStatus = status;
-    authorized = status === "granted";
+    if (status === "granted") {
+      authorized = true;
+      lastAppliedPermissionStatus = "granted";
+    } else if (status === "denied") {
+      authorized = false;
+      lastAppliedPermissionStatus = "denied";
+    }
     return true;
   }
 
@@ -474,6 +495,7 @@ export function createDriverPushRegistration(
     seq: number,
     startedEpoch: number,
     isAborted?: () => boolean,
+    verifyAndroidPre33?: boolean,
   ): Promise<{
     status: DriverPushPermissionStatus;
     applied: boolean;
@@ -492,6 +514,12 @@ export function createDriverPushRegistration(
         : "denied";
     } else {
       status = permissionStatus(await sdk.requestPermission(messaging), sdk);
+      if (isAborted?.()) {
+        return { status, applied: false };
+      }
+      if (verifyAndroidPre33 && platform === "android" && status === "granted") {
+        status = permissionStatus(await sdk.hasPermission(messaging), sdk);
+      }
     }
     if (isAborted?.()) {
       return { status, applied: false };
@@ -536,106 +564,245 @@ export function createDriverPushRegistration(
     };
   }
 
-  const registration: DriverPushRegistration = {
-    status: "ready",
-    permission: { getStatus },
-    register() {
-      const meta: RegisterCallMeta = {
-        fetchSeq: 0,
-        supersededByNewerFetch: false,
-        cancelled: false,
-      };
-      const promise = (async (): Promise<DriverPushRegistrationResult> => {
-        const startedGeneration = generation;
-        const authSeq = ++authSequence;
-        const startedEpoch = subscriptionEpoch;
-        const isAborted = () =>
-          meta.cancelled || isStaleSubscription(startedGeneration, startedEpoch);
-        let native: FirebaseContext;
-        try {
-          native = await context();
-        } catch {
-          return { status: "registration_failed" };
-        }
+  function registerInternal(options?: {
+    verifyAndroidPre33?: boolean;
+    confirmOutdatedGrant?: boolean;
+    onBeforeTokenFetch?: () => void;
+  }): Promise<DriverPushRegistrationResult> {
+    const meta: RegisterCallMeta = {
+      fetchSeq: 0,
+      supersededByNewerFetch: false,
+      cancelled: false,
+      awaitingPermissionRequest: true,
+    };
+    const promise = (async (): Promise<DriverPushRegistrationResult> => {
+      const startedGeneration = generation;
+      const authSeq = ++authSequence;
+      const startedEpoch = subscriptionEpoch;
+      const isAborted = () =>
+        meta.cancelled || isStaleSubscription(startedGeneration, startedEpoch);
+      let native: FirebaseContext;
+      try {
+        native = await context();
+      } catch {
+        meta.awaitingPermissionRequest = false;
+        return { status: "registration_failed" };
+      }
+      if (isAborted()) {
+        meta.awaitingPermissionRequest = false;
+        return { status: "registration_failed" };
+      }
+      const { sdk, messaging } = native;
+      try {
+        const permission = await requestPermission(
+          authSeq,
+          startedEpoch,
+          isAborted,
+          options?.verifyAndroidPre33,
+        );
+        meta.awaitingPermissionRequest = false;
         if (isAborted()) {
           return { status: "registration_failed" };
         }
-        const { sdk, messaging } = native;
-        try {
-          const permission = await requestPermission(
-            authSeq,
-            startedEpoch,
-            isAborted,
-          );
-          if (isAborted()) {
+        if (permission.status !== "granted") {
+          if (permission.applied) {
+            return { status: "permission_denied" };
+          }
+          if (options?.confirmOutdatedGrant && isDenied()) {
+            return { status: "permission_denied" };
+          }
+          return { status: "registration_failed" };
+        }
+        let effectiveAuthSeq = authSeq;
+        if (!permission.applied) {
+          if (!options?.confirmOutdatedGrant) {
             return { status: "registration_failed" };
           }
-          if (permission.status !== "granted") {
-            return permission.applied
-              ? { status: "permission_denied" }
-              : { status: "registration_failed" };
-          }
           if (
+            authorized === true &&
+            resolveEffectivePermissionStatus(
+              "granted",
+              authSeq,
+              startedEpoch,
+            ) === "granted"
+          ) {
+            effectiveAuthSeq = lastAppliedAuthSeq;
+          } else {
+            const confirmSeq = ++authSequence;
+            const confirmEpoch = subscriptionEpoch;
+            if (confirmEpoch !== startedEpoch) {
+              return { status: "registration_failed" };
+            }
+            const confirmedStatus = await readPermissionWithMeta(
+              confirmSeq,
+              confirmEpoch,
+            );
+            if (isAborted()) {
+              return { status: "registration_failed" };
+            }
+            const effectiveConfirmed = resolveEffectivePermissionStatus(
+              confirmedStatus,
+              confirmSeq,
+              confirmEpoch,
+            );
+            if (effectiveConfirmed !== "granted") {
+              return { status: "registration_failed" };
+            }
+            effectiveAuthSeq = confirmSeq;
+          }
+        }
+        if (
+          resolveEffectivePermissionStatus(
+            permission.status,
+            effectiveAuthSeq,
+            startedEpoch,
+          ) !== "granted"
+        ) {
+          return { status: "registration_failed" };
+        }
+        if (
+          platform === "ios" &&
+          !sdk.isDeviceRegisteredForRemoteMessages(messaging)
+        ) {
+          await sdk.registerDeviceForRemoteMessages(messaging);
+          if (
+            isAborted() ||
             resolveEffectivePermissionStatus(
               permission.status,
-              authSeq,
+              effectiveAuthSeq,
               startedEpoch,
             ) !== "granted"
           ) {
             return { status: "registration_failed" };
           }
+        }
+        /** Drain every pending deleteToken() with no await between observing an empty set and
+         * marking fetch activity + starting getToken(), so an older deferred unregister() cannot
+         * slip a new deleteToken() into the gap after the barrier check. */
+        while (pendingDeletes.size > 0) {
+          await Promise.all(pendingDeletes);
           if (
-            platform === "ios" &&
-            !sdk.isDeviceRegisteredForRemoteMessages(messaging)
+            isAborted() ||
+            resolveEffectivePermissionStatus(
+              permission.status,
+              effectiveAuthSeq,
+              startedEpoch,
+            ) !== "granted"
           ) {
-            await sdk.registerDeviceForRemoteMessages(messaging);
-            if (
-              isAborted() ||
-              resolveEffectivePermissionStatus(
-                permission.status,
-                authSeq,
-                startedEpoch,
-              ) !== "granted"
-            ) {
-              return { status: "registration_failed" };
-            }
-          }
-          /** Drain every pending deleteToken() with no await between observing an empty set and
-           * marking fetch activity + starting getToken(), so an older deferred unregister() cannot
-           * slip a new deleteToken() into the gap after the barrier check. */
-          while (pendingDeletes.size > 0) {
-            await Promise.all(pendingDeletes);
-            if (
-              isAborted() ||
-              resolveEffectivePermissionStatus(
-                permission.status,
-                authSeq,
-                startedEpoch,
-              ) !== "granted"
-            ) {
-              return { status: "registration_failed" };
-            }
-          }
-          meta.fetchSeq = ++tokenFetchSequence;
-          markTokenFetchActivity(startedGeneration);
-          const token = await sdk.getToken(messaging);
-          if (isAborted() || isDenied()) {
             return { status: "registration_failed" };
           }
-          if (meta.fetchSeq <= lastDeliveredTokenFetchSeq) {
-            meta.supersededByNewerFetch = true;
+        }
+        if (options?.onBeforeTokenFetch) {
+          options.onBeforeTokenFetch();
+          if (
+            isAborted() ||
+            resolveEffectivePermissionStatus(
+              permission.status,
+              effectiveAuthSeq,
+              startedEpoch,
+            ) !== "granted"
+          ) {
             return { status: "registration_failed" };
           }
-          lastDeliveredTokenFetchSeq = meta.fetchSeq;
-          tokenEstablishedGeneration = startedGeneration;
-          ensureNativeListener(native, startedGeneration);
-          return { status: "registered", token };
-        } catch {
+        }
+        meta.fetchSeq = ++tokenFetchSequence;
+        markTokenFetchActivity(startedGeneration);
+        const token = await sdk.getToken(messaging);
+        if (isAborted() || isDenied()) {
           return { status: "registration_failed" };
         }
-      })();
-      registerCallMeta.set(promise, meta);
-      return promise;
+        if (meta.fetchSeq <= lastDeliveredTokenFetchSeq) {
+          meta.supersededByNewerFetch = true;
+          return { status: "registration_failed" };
+        }
+        lastDeliveredTokenFetchSeq = meta.fetchSeq;
+        tokenEstablishedGeneration = startedGeneration;
+        if (!options?.onBeforeTokenFetch) {
+          ensureNativeListener(native, startedGeneration);
+        }
+        return { status: "registered", token };
+      } catch {
+        meta.awaitingPermissionRequest = false;
+        return { status: "registration_failed" };
+      }
+    })();
+    registerCallMeta.set(promise, meta);
+    return promise;
+  }
+
+  async function readCurrentToken(
+    permSeq: number,
+    permEpoch: number,
+    isAborted: () => boolean,
+  ): Promise<ReadCurrentTokenResult> {
+    const startedGeneration = generation;
+    const startedEpoch = subscriptionEpoch;
+    const stale = () =>
+      isAborted() || isStaleSubscription(startedGeneration, startedEpoch);
+    if (stale() || permEpoch !== startedEpoch) {
+      return { status: "aborted" };
+    }
+    if (
+      isDenied() ||
+      resolveEffectivePermissionStatus("granted", permSeq, permEpoch) !==
+        "granted"
+    ) {
+      return { status: "permission_denied" };
+    }
+    try {
+      const { sdk, messaging } = resolvedContext ?? (await context());
+      if (stale()) {
+        return { status: "aborted" };
+      }
+      if (
+        isDenied() ||
+        resolveEffectivePermissionStatus("granted", permSeq, permEpoch) !==
+          "granted"
+      ) {
+        return { status: "permission_denied" };
+      }
+      while (pendingDeletes.size > 0) {
+        await Promise.all(pendingDeletes);
+        if (stale()) {
+          return { status: "aborted" };
+        }
+        if (
+          isDenied() ||
+          resolveEffectivePermissionStatus("granted", permSeq, permEpoch) !==
+            "granted"
+        ) {
+          return { status: "permission_denied" };
+        }
+      }
+      const fetchSeq = ++tokenFetchSequence;
+      markTokenFetchActivity(startedGeneration);
+      const token = await sdk.getToken(messaging);
+      if (stale()) {
+        return { status: "aborted" };
+      }
+      if (
+        isDenied() ||
+        resolveEffectivePermissionStatus("granted", permSeq, permEpoch) !==
+          "granted"
+      ) {
+        return { status: "permission_denied" };
+      }
+      if (fetchSeq <= lastDeliveredTokenFetchSeq) {
+        return { status: "superseded" };
+      }
+      lastDeliveredTokenFetchSeq = fetchSeq;
+      tokenEstablishedGeneration = startedGeneration;
+      return { status: "token", token };
+    } catch {
+      return stale() ? { status: "aborted" } : { status: "failed" };
+    }
+  }
+
+  const registration: DriverPushRegistration = {
+    status: "ready",
+    permission: { getStatus },
+    register() {
+      return registerInternal();
     },
     async unregister() {
       const outgoingGeneration = generation;
@@ -694,6 +861,20 @@ export function createDriverPushRegistration(
     subscribeWithPermissionCheck: (listener) =>
       subscribeListener(listener, true),
     hasActiveNativeListener: () => removeNativeListener !== undefined,
+    ensureNativeListener: () => {
+      if (resolvedContext) {
+        ensureNativeListener(resolvedContext, generation);
+      }
+    },
+    registerForCoordinator: (options) =>
+      registerInternal({
+        verifyAndroidPre33: true,
+        confirmOutdatedGrant: true,
+        ...(options.onBeforeTokenFetch
+          ? { onBeforeTokenFetch: options.onBeforeTokenFetch }
+          : {}),
+      }),
+    readCurrentToken,
     hasInFlightRefresh,
     waitForInFlightRefreshes,
   });
@@ -820,6 +1001,7 @@ type SessionState = {
   inFlightReport: { token: string; promise: Promise<ReportOutcome> } | null;
   pendingReport: PendingReport | null;
   activeRegisterCall: Promise<DriverPushRegistrationResult> | null;
+  awaitingUnregisterBeforeRegister: boolean;
   closeWaiters: Set<() => void>;
 };
 
@@ -1053,8 +1235,37 @@ export function createDriverPushSessionCoordinator(
     return runReport(state, token, source);
   }
 
+  function isAwaitingPermissionPrompt(
+    state: SessionState,
+    existingSync: Promise<DriverPushSessionSyncResult> | null,
+  ): boolean {
+    if (
+      existingSync === null ||
+      state.inFlightSync !== existingSync ||
+      state.inFlightReport !== null
+    ) {
+      return false;
+    }
+    if (state.awaitingUnregisterBeforeRegister) {
+      return true;
+    }
+    if (state.activeRegisterCall === null) {
+      return false;
+    }
+    return (
+      registerCallMeta.get(state.activeRegisterCall)
+        ?.awaitingPermissionRequest ?? false
+    );
+  }
+
   function ensureSessionListener(state: SessionState): void {
-    if (state.unsubscribe !== null || !isCurrentSession(state)) return;
+    if (!isCurrentSession(state)) return;
+    if (state.unsubscribe !== null) {
+      if (internals && !internals.hasActiveNativeListener()) {
+        internals.ensureNativeListener();
+      }
+      return;
+    }
     const handler = (refreshedToken: string) => {
       if (!isCurrentSession(state)) return;
       const normalized = refreshedToken.trim();
@@ -1075,12 +1286,25 @@ export function createDriverPushSessionCoordinator(
     unregisterPrevious: boolean,
   ): Promise<DriverPushSessionSyncResult> {
     if (unregisterPrevious) {
-      await safeUnregister();
+      state.awaitingUnregisterBeforeRegister = true;
+      try {
+        await safeUnregister();
+      } finally {
+        state.awaitingUnregisterBeforeRegister = false;
+      }
       if (!isCurrentSession(state)) {
         return { status: "superseded" };
       }
     }
-    const registerCall = registration.register();
+    const registerCall = internals
+      ? internals.registerForCoordinator({
+          onBeforeTokenFetch: () => {
+            if (isCurrentSession(state)) {
+              ensureSessionListener(state);
+            }
+          },
+        })
+      : registration.register();
     state.activeRegisterCall = registerCall;
     let regResult: DriverPushRegistrationResult;
     try {
@@ -1120,6 +1344,7 @@ export function createDriverPushSessionCoordinator(
           state.permissionBlocked &&
           (internals?.isPermissionDenied() ?? true)
         ) {
+          resolvePendingWithOutcome(state, { status: "permission_denied" });
           return { status: "permission_denied" };
         }
         return { status: "registration_failed" };
@@ -1131,7 +1356,9 @@ export function createDriverPushSessionCoordinator(
         }
         state.permissionBlocked = false;
         state.needsTokenSync = false;
-        ensureSessionListener(state);
+        if (!internals) {
+          ensureSessionListener(state);
+        }
         return await enqueueReport(state, token, "register");
       }
     }
@@ -1205,6 +1432,10 @@ export function createDriverPushSessionCoordinator(
             }
             const permStatus = resolveEffectiveStatus(permRead, rawPermStatus);
             if (permStatus === "denied") {
+              if (isAwaitingPermissionPrompt(current, existingSync)) {
+                current.permissionBlocked = true;
+                return existingSync!;
+              }
               current.permissionBlocked = true;
               current.needsTokenSync = true;
               resolvePendingWithOutcome(current, {
@@ -1290,6 +1521,68 @@ export function createDriverPushSessionCoordinator(
                       ? { status: "reported" }
                       : { status: "already_reported" };
                   }
+                } else if (internals) {
+                  const reconcileToken =
+                    async (): Promise<DriverPushSessionSyncResult> => {
+                      const lastReportedBeforeRead = current.lastReportedToken;
+                      const readResult = await internals.readCurrentToken(
+                        permRead.callSeq,
+                        permRead.epochBefore,
+                        () => !isCurrentSession(current),
+                      );
+                      if (
+                        !isCurrentSession(current) ||
+                        readResult.status === "aborted"
+                      ) {
+                        return { status: "superseded" };
+                      }
+                      if (readResult.status === "permission_denied") {
+                        current.permissionBlocked = true;
+                        current.needsTokenSync = true;
+                        resolvePendingWithOutcome(current, {
+                          status: "permission_denied",
+                        });
+                        return { status: "permission_denied" };
+                      }
+                      if (readResult.status === "superseded") {
+                        const activeReportPromise =
+                          getActiveReportPromise(current);
+                        if (activeReportPromise !== null) {
+                          const outcome = await activeReportPromise;
+                          return isCurrentSession(current)
+                            ? outcome
+                            : { status: "superseded" };
+                        }
+                        return current.lastReportedToken !==
+                          lastReportedBeforeRead
+                          ? { status: "reported" }
+                          : { status: "superseded" };
+                      }
+                      if (readResult.status === "failed") {
+                        current.needsTokenSync = true;
+                        return { status: "registration_failed" };
+                      }
+                      const token = readResult.token.trim();
+                      if (!token) {
+                        current.needsTokenSync = true;
+                        return { status: "registration_failed" };
+                      }
+                      if (
+                        current.inFlightReport === null &&
+                        current.pendingReport === null &&
+                        current.lastReportedToken === token
+                      ) {
+                        return { status: "already_reported" };
+                      }
+                      return await enqueueReport(current, token, "refresh");
+                    };
+                  if (startedTrackedSync) {
+                    return reconcileToken();
+                  }
+                  if (current.inFlightSync !== null) {
+                    return current.inFlightSync;
+                  }
+                  return trackInFlightSync(current, reconcileToken);
                 } else {
                   return { status: "already_reported" };
                 }
@@ -1339,6 +1632,7 @@ export function createDriverPushSessionCoordinator(
         inFlightReport: null,
         pendingReport: null,
         activeRegisterCall: null,
+        awaitingUnregisterBeforeRegister: false,
         closeWaiters: new Set(),
       };
       activeSession = nextState;
