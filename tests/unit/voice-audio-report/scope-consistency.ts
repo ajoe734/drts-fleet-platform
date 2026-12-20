@@ -189,5 +189,10 @@ export function compareD2Scopes(
       groups,
     };
   });
-  return { denominator: cases.length, gaps, cases };
+  return {
+    denominator: cases.length,
+    gaps,
+    releaseRejected: release?.audioRejected ?? [],
+    cases,
+  };
 }

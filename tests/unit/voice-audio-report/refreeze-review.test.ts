@@ -93,6 +93,7 @@ function release(
   merge_sha: string,
   ledgerSha = merge_sha,
   audioAttempts: unknown[] = [],
+  receipts: unknown[] = [],
 ) {
   const frozen: Freeze = {
     merge_sha,
@@ -117,7 +118,7 @@ function release(
       version: 1,
       ledger,
       frozen,
-      receipts: [],
+      receipts,
       artifacts: [],
       audioAttempts,
     }),
@@ -430,12 +431,13 @@ function snapshot({
 
   function attempt(
     candidateSha: string,
-    profile: string,
+    runProfile: string,
     caseId: string,
     number: number,
   ) {
     const runKey = "run" + number;
-    const scope = buildScope(candidateSha, profile);
+    // Hold all other scope fields fixed when varying only the profile.
+    const scope = { ...buildScope(candidateSha, profile), profile: runProfile };
     if (splitScope && number === 3) scope.configSha256 = hash("other-config");
     const stage = "SIP_SIGNALING";
     const checkpoint = number === 1 ? trace(runKey + "-checkpoint") : undefined;
@@ -517,7 +519,7 @@ function snapshot({
     };
     return {
       candidateSha,
-      profile,
+      profile: runProfile,
       attemptedAt: `2026-12-14T0${number}:00:00.000Z`,
       bundle: { run, plan, cases: [fullRecord] },
       pins,
@@ -695,6 +697,9 @@ it("does not trust the surviving history after a duplicate run rejection", async
   const duplicate = release(current, current, [...attempts, attempts[0]]);
   const { review } = await check(audio, duplicate, 0);
   expect(review.scopeConsistency.gaps).toEqual(["release_audio_rejected"]);
+  expect(review.scopeConsistency.releaseRejected).toEqual([
+    { index: 3, code: "duplicate_run" },
+  ]);
   expect(
     review.scopeConsistency.cases.filter(
       (row: { status: string }) => row.status === "matched",
@@ -711,6 +716,66 @@ it("does not trust the surviving history after a duplicate run rejection", async
     groups: [
       { runBinding: "unknown", release: { formalStatuses: ["passed"] } },
     ],
+  });
+});
+
+it("keeps the original Audio-SIP verdict and unexecuted flag separate from matching historical runs", async () => {
+  const audio = snapshot();
+  const attempts = attemptsFrom(audio);
+  const last = attempts[2] as {
+    pins: { scopeSha256: string };
+    attemptedAt: string;
+  };
+  const receipt = {
+    case_id: "VA-B04",
+    level: "D2_formal_composition_live_provider",
+    candidate_sha: current,
+    provider_path: "audio_sip",
+    status: "not_run",
+    audio: {
+      profile,
+      scopeSha256: last.pins.scopeSha256,
+      attemptedAt: last.attemptedAt,
+    },
+  };
+  const read = async (receipts: unknown[]) => {
+    const { review } = await check(
+      audio,
+      release(current, current, attempts, receipts),
+      0,
+    );
+    return review.scopeConsistency.cases.find(
+      (row: { caseId: string }) => row.caseId === receipt.case_id,
+    );
+  };
+  expect(await read([receipt])).toMatchObject({
+    status: "matched",
+    audioStatus: "passed",
+    releaseD2: {
+      providerPath: "audio_sip",
+      status: "not_run",
+      audioStatus: "passed",
+      verified: false,
+      unexecuted: true,
+      receiptStatuses: ["not_run"],
+    },
+  });
+  expect(await read([receipt, receipt])).toMatchObject({
+    status: "unknown",
+    gaps: ["duplicate_receipt"],
+    releaseD2: { providerPath: null, receiptStatuses: ["not_run", "not_run"] },
+  });
+  expect(
+    await read([
+      {
+        ...receipt,
+        audio: { ...receipt.audio, attemptedAt: "2026-12-14T00:00:00.000Z" },
+      },
+    ]),
+  ).toMatchObject({
+    status: "unknown",
+    gaps: ["audio.unresolved"],
+    releaseD2: { audioStatus: null },
   });
 });
 
