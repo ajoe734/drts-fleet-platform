@@ -505,7 +505,8 @@ function linkTarget(value: string) {
 function sourceList(value: string, allowVerdict: boolean) {
   const tokens = value
     .replace(/!?\[[^\]]*\]\(\S+?(?:\s+"[^"]*")?\)/g, linkTarget)
-    .split(/[\s,;|→]+/)
+    .replace(/\b(status|result|outcome)\s*[:=]\s*/gi, "$1=")
+    .split(/\s+(?:\/|\+|->)\s+|[\s,;|→]+/)
     .filter(Boolean);
   return (
     tokens.length > 0 &&
@@ -545,9 +546,11 @@ function sourceOnly(value: string) {
 // source field can be classified by its key, never a prefix or suffix of the ID.
 function validLine(value: unknown) {
   if (!known(value) || !observed(value)) return false;
-  return claim(value)
-    ? !sourceOnly(value)
-    : !workflowLink.test(linkTarget(value));
+  if (claim(value)) return !sourceOnly(value);
+  return (
+    !workflowLink.test(linkTarget(value)) &&
+    !(/\s/.test(value) && sourceList(value, true))
+  );
 }
 
 function allowsEnvironment(level: Level, environment: unknown) {
@@ -636,7 +639,15 @@ function measurementClaims(
       const parsed = claim(entry);
       const header =
         parsed?.key === "level" || parsed?.key === "evidence_class";
-      if (header && !inHeader) group = undefined;
+      // A run between complementary headers is not a second primary.
+      if (
+        header &&
+        !inHeader &&
+        group &&
+        (!group.levels.size ||
+          group.claims.some(({ key }) => key === parsed.key || primaryKey(key)))
+      )
+        group = undefined;
       inHeader = header;
       if (!group) {
         group = { field, entries: [], claims: [], levels: new Set() };
@@ -693,6 +704,7 @@ function measurementGaps(
   pins: ReadonlyMap<string, string | undefined>,
 ) {
   const gaps: string[] = [];
+  const resultGaps: string[] = [];
   const verdicts: EvidenceStatus[] = [];
   const unique = required.get(receipt.case_id)!.length === 1;
   for (const group of groups) {
@@ -732,7 +744,7 @@ function measurementGaps(
         else if (/^blocked$/i.test(value)) verdicts.push("blocked");
         else if (/^(?:fail(?:ed|ure)?|false)$/i.test(value))
           verdicts.push("failed");
-        else if (!observed(value)) gaps.push(key);
+        else if (!observed(value)) resultGaps.push(key);
       }
       if (
         key === "environment" &&
@@ -777,19 +789,19 @@ function measurementGaps(
           !Number.isSafeInteger(Number(value)) ||
           (primary && Number(value) !== receipt.samples))
       )
-        gaps.push(key);
+        resultGaps.push(key);
       if (
         key === "execution" &&
         value !== receipt.execution &&
         !unmeasured.test(value)
       )
-        gaps.push(key);
+        resultGaps.push(key);
       if (key === "provider_path" && value !== receipt.provider_path)
         gaps.push(key);
       if (key === "run_id" && value !== receipt.run_id) gaps.push(key);
     }
   }
-  return { gaps, verdicts };
+  return { gaps, resultGaps, verdicts };
 }
 
 function recordSourceGaps(
@@ -1441,6 +1453,9 @@ export function reconcileReleaseCoverage(
             pins,
           );
           sourceGaps.push(...measurement.gaps);
+          // A bad sample count vetoes credit without changing which
+          // execution reported a failure or non-run.
+          missing.push(...measurement.resultGaps);
           measurementStatuses.push(...measurement.verdicts);
           for (const verdict of measurement.verdicts) {
             missing.push("measurement." + verdict);
