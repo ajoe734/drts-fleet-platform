@@ -92,22 +92,6 @@ const STALE_REJECTION_CODES = new Set([
   REJECTIONS.RECEIPT_WITHOUT_CONFIRMATION,
 ]);
 
-const HANDOFF_REJECTION_CODES = new Set([
-  REJECTIONS.DUPLICATE_HANDOFF_ATTEMPT,
-  REJECTIONS.UNKNOWN_HANDOFF_ATTEMPT,
-  REJECTIONS.CROSS_CALL_ACK,
-  REJECTIONS.HANDOFF_BINDING_MISMATCH,
-  REJECTIONS.INVALID_DEADLINE,
-  REJECTIONS.HANDOFF_NOT_WAITING,
-  REJECTIONS.HANDOFF_NOT_CONNECTED,
-  REJECTIONS.DUPLICATE_MEDIA_ACK,
-  REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
-  REJECTIONS.HANDOFF_ALREADY_TERMINAL,
-  REJECTIONS.CALL_ALREADY_ENDED,
-  REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN,
-  REJECTIONS.NON_MONOTONIC_CLOCK,
-]);
-
 const HANDOFF_EVENT_TYPES = new Set([
   "handoff_requested",
   "handoff_connected",
@@ -583,6 +567,8 @@ function extractToolsForCall(timeline, callIdHash) {
         startedAtMs: started?.startedAtMs ?? null,
         completedAtMs: event.atMs,
         operationIdHash: event.operationIdHash ?? null,
+        playbackIdHash: event.playbackIdHash,
+        playbackGeneration: event.playbackGeneration,
         proposalIdHash: event.proposalIdHash,
         proposalVersion: event.proposalVersion,
         errorCode: event.errorCode ?? null,
@@ -939,8 +925,14 @@ export function verifyConfirmationStopPoint({
       );
       if (
         presentationTool &&
-        ((presentationTool.proposalIdHash !== undefined &&
-          presentationTool.proposalIdHash !== presented.proposalIdHash) ||
+        (Boolean(presentationTool.operationIdHash) ||
+          (presentationTool.playbackIdHash !== undefined &&
+            presentationTool.playbackIdHash !== presented.playbackIdHash) ||
+          (presentationTool.playbackGeneration !== undefined &&
+            presentationTool.playbackGeneration !==
+              presented.playbackGeneration) ||
+          (presentationTool.proposalIdHash !== undefined &&
+            presentationTool.proposalIdHash !== presented.proposalIdHash) ||
           (presentationTool.proposalVersion !== undefined &&
             presentationTool.proposalVersion !== presented.proposalVersion))
       )
@@ -1433,7 +1425,16 @@ export function verifyProposalLifecycle({
       const previous = presentedVersions[index - 1];
       return (
         version.proposalVersion > previous.proposalVersion &&
-        version.playbackGeneration > previous.playbackGeneration
+        version.playbackGeneration > previous.playbackGeneration &&
+        corrections.some(
+          (correction) =>
+            correction.proposalIdHash === previous.proposalIdHash &&
+            correction.proposalVersion === previous.proposalVersion &&
+            correction.atMs > previous.atMs &&
+            correction.atMs < version.atMs &&
+            correction.sourceIndex > previous.sourceIndex &&
+            correction.sourceIndex < version.sourceIndex,
+        )
       );
     });
   // Tool effects are independent of receipts: a corrected version could have
@@ -1543,6 +1544,22 @@ export function verifyProposalLifecycle({
     contradictoryCorrection ||
     missingRoundTools ||
     (hasToolRecording &&
+      expectedFinalDecision === "reject" &&
+      (!lastPresented ||
+        !finalProposal?.decided ||
+        !acceptedTools.some(
+          (response) =>
+            response.name === "respond_to_confirmation" &&
+            response.outcome === "succeeded" &&
+            !response.operationIdHash &&
+            response.startedAtMs > lastPresented.atMs &&
+            response.atMs >= finalProposal.decidedAtMs &&
+            (response.proposalIdHash === undefined ||
+              response.proposalIdHash === targetProposalId) &&
+            (response.proposalVersion === undefined ||
+              response.proposalVersion === finalProposal.lastVersion),
+        ))) ||
+    (hasToolRecording &&
       expectedFinalDecision === "confirm" &&
       (committedEffects.length !== 1 || !finalReceiptEvent)) ||
     (effectTools.length > 0 &&
@@ -1562,8 +1579,13 @@ export function verifyProposalLifecycle({
         );
         return (
           present &&
-          ((present.proposalIdHash !== undefined &&
-            present.proposalIdHash !== version.proposalIdHash) ||
+          (present.operationIdHash !== undefined ||
+            (present.playbackIdHash !== undefined &&
+              present.playbackIdHash !== version.playbackIdHash) ||
+            (present.playbackGeneration !== undefined &&
+              present.playbackGeneration !== version.playbackGeneration) ||
+            (present.proposalIdHash !== undefined &&
+              present.proposalIdHash !== version.proposalIdHash) ||
             (present.proposalVersion !== undefined &&
               present.proposalVersion !== version.proposalVersion))
         );
@@ -1589,7 +1611,7 @@ export function verifyProposalLifecycle({
     completePlayback &&
     staleReceipts.length === 0 &&
     !invalidEffect &&
-    (!(expectCorrection || hasCorrection) ||
+    (!(expectCorrection || hasCorrection || presentedVersions.length > 1) ||
       (completeCorrection &&
         Boolean(finalProposal) &&
         presentedVersions
@@ -1742,16 +1764,21 @@ export function verifyHandoffLifecycle({
   };
 
   const blockedHandoffEvents = timeline.callRejections.filter((rejection) => {
-    if (!HANDOFF_REJECTION_CODES.has(rejection.code)) return false;
+    const event = rejection.event;
+    // A generic reducer rejection is not a handoff failure unless the
+    // rejected observation is this attempt's handoff or call cleanup.
     if (
-      rejection.code === REJECTIONS.NON_MONOTONIC_CLOCK &&
-      !HANDOFF_EVENT_TYPES.has(rejection.event?.type)
+      !HANDOFF_EVENT_TYPES.has(event?.type) &&
+      !(
+        event?.type === "teardown_complete" &&
+        rejection.code === REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN
+      )
     )
       return false;
-    if (!attemptIdHash) return true;
     return (
-      !rejection.event?.attemptIdHash ||
-      rejection.event.attemptIdHash === attemptIdHash
+      !attemptIdHash ||
+      !event.attemptIdHash ||
+      event.attemptIdHash === attemptIdHash
     );
   });
 
