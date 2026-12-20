@@ -7152,6 +7152,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 function view(
                   fields: Record<string, unknown>,
                   timestamp?: string,
+                  opsInstructions?: unknown[],
                 ) {
                   return historyCase((_, __, { value, observedAt }) =>
                     envelope(
@@ -7173,7 +7174,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                             allowedActions: [],
                           },
                         ],
-                        opsInstructions: [value],
+                        opsInstructions: opsInstructions ?? [value],
                       },
                       "REQ-READ-01",
                       timestamp ?? observedAt,
@@ -7414,8 +7415,15 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   },
                 );
                 it("allows an earlier blocked view", () => {
+                  // deriveDriverOpsInstructions cannot emit an enabled
+                  // proof_required instruction alongside allowedActions: [] in
+                  // the same response; test an earlier blocked view without one.
                   expectAllowed(
-                    view({ allowedActions: [] }, "2026-12-13T10:13:26.999999Z"),
+                    view(
+                      { allowedActions: [] },
+                      "2026-12-13T10:13:26.999999Z",
+                      [],
+                    ),
                   );
                 });
               });

@@ -1046,72 +1046,73 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
     expect(issue(sample)).not.toBeNull();
   });
 
-  describe("round-18 direct checkOpsReadback regressions", () => {
-    function offlineCase() {
-      const binding = {
-        platform: "ANDROID" as const,
-        device_alias: "driver-android-01",
-        build_receipt_ref: "BUILD-AND-01",
-        source_SHA: "a".repeat(40),
-        observed_runtime_SHA: "b".repeat(40),
-        synthetic_task_event_ref: "ORDER-01",
-      };
-      const instructionId =
-        "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required";
-      const ops_detail: OpsDetail = {
-        instruction: {
-          ...binding,
-          observedAt: "2026-12-13T10:11:27Z",
-          value: {
-            instructionId,
-            kind: "go_offline_required",
-            severity: "warning",
-            driverId: "DRIVER-01",
-            platformCode: "forwarder_sandbox",
-            taskId: null,
-            orderId: null,
-            effectiveAt: "2026-12-13T10:11:25Z",
-            expiresAt: null,
-            availableActions: [
-              { action: "go_offline", enabled: true, riskLevel: "medium" },
-            ],
-          },
-        },
-        screen: {
-          ...binding,
-          instructionId,
-          surface: "platform-presence",
-          driverId: "DRIVER-01",
-          action: "go_offline",
-          resourceType: "platform_presence",
-          resourceId: "DRIVER-01:forwarder_sandbox",
-          requestId: "REQ-OFF-01",
-          submittedAt: "2026-12-13T10:11:28Z",
-          displayedAt: "2026-12-13T10:11:30Z",
-          banner: {
-            status: "completed",
-            actionId: "REQ-OFF-01",
-            auditId: "AUD-OFF-01",
-          },
-        },
-      };
-      const readback: OpsReadback = {
+  function offlineCase() {
+    const binding = {
+      platform: "ANDROID" as const,
+      device_alias: "driver-android-01",
+      build_receipt_ref: "BUILD-AND-01",
+      source_SHA: "a".repeat(40),
+      observed_runtime_SHA: "b".repeat(40),
+      synthetic_task_event_ref: "ORDER-01",
+    };
+    const instructionId =
+      "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required";
+    const ops_detail: OpsDetail = {
+      instruction: {
         ...binding,
-        state: "offline",
-        actionReceipt: {
+        observedAt: "2026-12-13T10:11:27Z",
+        value: {
+          instructionId,
+          kind: "go_offline_required",
+          severity: "warning",
+          driverId: "DRIVER-01",
+          platformCode: "forwarder_sandbox",
+          taskId: null,
+          orderId: null,
+          effectiveAt: "2026-12-13T10:11:25Z",
+          expiresAt: null,
+          availableActions: [
+            { action: "go_offline", enabled: true, riskLevel: "medium" },
+          ],
+        },
+      },
+      screen: {
+        ...binding,
+        instructionId,
+        surface: "platform-presence",
+        driverId: "DRIVER-01",
+        action: "go_offline",
+        resourceType: "platform_presence",
+        resourceId: "DRIVER-01:forwarder_sandbox",
+        requestId: "REQ-OFF-01",
+        submittedAt: "2026-12-13T10:11:28Z",
+        displayedAt: "2026-12-13T10:11:30Z",
+        banner: {
+          status: "completed",
           actionId: "REQ-OFF-01",
           auditId: "AUD-OFF-01",
-          requestId: "REQ-OFF-01",
-          actorId: "DRIVER-01",
-          resourceType: "platform_presence",
-          resourceId: "DRIVER-01:forwarder_sandbox",
-          status: "completed",
-          actionName: "set_platform_offline",
-          createdAt: "2026-12-13T10:11:29Z",
         },
-      };
-      return { ops_detail, readback, observedAt: "2026-12-13T10:11:31Z" };
-    }
+      },
+    };
+    const readback: OpsReadback = {
+      ...binding,
+      state: "offline",
+      actionReceipt: {
+        actionId: "REQ-OFF-01",
+        auditId: "AUD-OFF-01",
+        requestId: "REQ-OFF-01",
+        actorId: "DRIVER-01",
+        resourceType: "platform_presence",
+        resourceId: "DRIVER-01:forwarder_sandbox",
+        status: "completed",
+        actionName: "set_platform_offline",
+        createdAt: "2026-12-13T10:11:29Z",
+      },
+    };
+    return { ops_detail, readback, observedAt: "2026-12-13T10:11:31Z" };
+  }
+
+  describe("round-18 direct checkOpsReadback regressions", () => {
 
     it("rejects stale go_offline_required on offline presence summary and keeps empty list", () => {
       const { ops_detail, readback, observedAt } = offlineCase();
@@ -1281,8 +1282,9 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ),
       ).toBeNull();
     });
+  });
 
-    describe("round-19 same-version resource actions and offline command bindings", () => {
+  describe("round-19 same-version resource actions and offline command bindings", () => {
     it("rejects disabled resource actions alongside same-version instructions at non-shown timestamps", () => {
       const offline = offlineCase();
       const offlineInst = offline.ops_detail.instruction.value;
@@ -1356,10 +1358,7 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
 
       const proof = proofCase();
       const proofInst = proof.row.ops_detail.instruction.value;
-      const midProof = proof.row.ops_detail.instruction.observedAt.replace(
-        "27Z",
-        "27.5Z",
-      );
+      const midProof = "2026-12-13T10:13:01.5Z";
       const disabledComplete = [
         {
           ...proofInst.availableActions[0]!,
@@ -1425,7 +1424,7 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
               },
               meta: {
                 requestId: "REQ-READ-01",
-                timestamp: "2026-12-13T10:13:26Z",
+                timestamp: "2026-12-13T10:13:00Z",
               },
             },
           ],
@@ -1563,7 +1562,6 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           ],
         ),
       ).toBeNull();
-    });
     });
   });
 });

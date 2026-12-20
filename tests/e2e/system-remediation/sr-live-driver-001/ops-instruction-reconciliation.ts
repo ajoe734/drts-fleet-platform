@@ -439,6 +439,30 @@ function includesInstruction(
   );
 }
 
+function includesInstructionVersion(
+  summary: Json | undefined,
+  instruction: Instruction,
+  parseUtc: ParseUtc,
+): boolean {
+  if (!summary) return false;
+  const effective = parseUtc(instruction.effectiveAt);
+  if (effective === null) return false;
+  return aliases(summary, "opsInstructions").some(
+    (list) =>
+      Array.isArray(list) &&
+      list.some((item: unknown) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return false;
+        }
+        const entry = item as Json;
+        return (
+          aliases(entry, "instructionId").includes(instruction.instructionId) &&
+          aliases(entry, "effectiveAt").map(parseUtc).includes(effective)
+        );
+      }),
+  );
+}
+
 function includesTaskProofInstruction(
   summary: Json | undefined,
   instruction: Instruction,
@@ -604,6 +628,34 @@ function checkPresenceResponse(
       includesPlatformOfflineInstruction(presenceSummary, instruction))
   ) {
     return "OPS_RESOURCE_MISMATCH";
+  }
+  // A response at any time that carries this exact version of go_offline_required
+  // must not contradict it on the same driver/platform resource in that response.
+  const sameVersionInstruction =
+    !relatedWrite &&
+    !suppressionStatus &&
+    !isInstructionObj &&
+    container !== "readback" &&
+    !("data" in obj) &&
+    samePlatform &&
+    drivers.every((driver) => driver === instruction.driverId) &&
+    (includesInstructionVersion(obj, instruction, parseUtc) ||
+      includesInstructionVersion(presenceSummary, instruction, parseUtc));
+  if (sameVersionInstruction && queried !== timeline.shown) {
+    if (
+      contradictsAction(obj, "go_offline") ||
+      aliases(obj, "driverSelfServiceBinding").some((flag) => flag !== true)
+    ) {
+      return "OPS_ACTION_NOT_ENABLED";
+    }
+    if (
+      ("status" in obj && obj.status !== "online") ||
+      aliases(obj, "bindingState").some(
+        (state) => state === "not_bound" || state === "bound_offline",
+      )
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
   }
   // A separate request can report either the actionable presence at display
   // or the persisted result at readback, even in another capture's history.
@@ -1086,6 +1138,15 @@ function checkProofResponse(
       aliases(obj, "allowedActions").some(
         (allowed) => !Array.isArray(allowed) || allowed.length > 0,
       ))
+  ) {
+    return "OPS_ACTION_NOT_ENABLED";
+  }
+  if (
+    !relatedWrite &&
+    queried !== timeline.shown &&
+    (includesInstructionVersion(obj, instruction, parseUtc) ||
+      includesInstructionVersion(layer.taskSummary, instruction, parseUtc)) &&
+    contradictsAction(obj, "complete")
   ) {
     return "OPS_ACTION_NOT_ENABLED";
   }
