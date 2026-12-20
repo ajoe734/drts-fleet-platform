@@ -7,7 +7,7 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
-import { driverAcceptanceLockKey } from "../driver-settings/driver-acceptance-lock";
+import { driverAcceptanceLockKey, lockAndCheckOwnedTrip, lockDriverAcceptance } from "../driver-settings/driver-acceptance-lock";
 
 type JsonRecordRow = {
   record: unknown;
@@ -39,6 +39,30 @@ export function resolveEffectiveForwardedOfferEpoch(
     maxAuditEpoch,
     order.status !== "received" ? 1 : 0,
   );
+}
+
+// Only a dispatched claim (not a broadcast or a provisional claim)
+// reserves a driver during the provider round trip. Native terminal
+// results release the claim even if the historical receipt is retained.
+export function blocksOwnedAcceptance(order: ForwardedOrderRecord, driverId: string) {
+  if (!["broadcasted", "accept_pending", "confirmed_by_platform", "sync_failed"].includes(order.status)) return false;
+  if (order.acceptedDriverId === driverId) return true;
+  if (order.status === "confirmed_by_platform" && order.acceptedDriverId) return false;
+  const claim = order.acceptRelayClaims?.[driverId] ?? order.acceptRelayClaim;
+  return claim?.driverId === driverId && claim.state === "dispatched" &&
+    claim.offerEpoch === resolveEffectiveForwardedOfferEpoch(order);
+}
+
+export async function lockAndCheckForwardedTrip(tx: Pick<DatabaseService, "query">, driverId: string) {
+  await lockDriverAcceptance(tx, driverId);
+  const mirrors = await tx.query<{record: ForwardedOrderRecord}>(
+    `SELECT record FROM ops.phase1_forwarded_orders
+       WHERE status IN ('broadcasted','accept_pending','confirmed_by_platform','sync_failed')
+         AND (record->>'acceptedDriverId' = $1 OR record->'acceptRelayClaims' ? $1
+              OR record->'acceptRelayClaim'->>'driverId' = $1)`,
+    [driverId],
+  );
+  return mirrors.rows.some(({record}) => blocksOwnedAcceptance(record, driverId));
 }
 
 function buildEffectiveOfferEpochSql(
@@ -176,13 +200,27 @@ export class ForwarderRepository {
   async persistChanges(
     changes: PersistForwarderChanges,
     executor?: Pick<DatabaseService, "query">,
-  ) {
+  ): Promise<void> {
     if (!this.isEnabled() && !executor) {
       return;
+    }
+    // Keep the ACK check and write in one transaction. Provider-native
+    // status updates still take the driver lock in the UPSERT below, but
+    // must never be refused on account of a local task.
+    const pendingDriver = changes.forwardedOrders?.find(
+      (order) => order.status === "accept_pending" && order.acceptedDriverId,
+    )?.acceptedDriverId;
+    if (pendingDriver && !executor) {
+      const result = await this.withTransaction((tx) => this.persistChanges(changes, tx));
+      if (result.executed) return;
     }
     const queryRunner = executor ?? this.databaseService!;
 
     const runOrderUpsert = async (order: ForwardedOrderRecord) => {
+      if (executor && order.status === "accept_pending" && order.acceptedDriverId &&
+          await lockAndCheckOwnedTrip(executor, order.acceptedDriverId)) {
+        throw new ForwardedOrderWriteConflictError("Driver already accepted an owned trip.");
+      }
       const result = await queryRunner.query(
         `
           INSERT INTO ops.phase1_forwarded_orders (

@@ -239,6 +239,8 @@ import { SandboxFallbackCostPolicyResolverService } from "../billing-settlement/
 import { RuntimeEligibilityEvaluator } from "../vehicle-eligibility/runtime-eligibility-evaluator.service";
 import { ServiceAreaService } from "../service-area/service-area.service";
 import { ShiftAttendanceService } from "../shift-attendance/shift-attendance.service";
+import { occupiedTaskStatuses } from "../driver-settings/driver-acceptance-lock";
+import { lockAndCheckForwardedTrip } from "../forwarder/forwarder.repository";
 import { ForwarderService } from "../forwarder/forwarder.service";
 import {
   OwnedAutoAcceptCommand,
@@ -739,7 +741,14 @@ export class OwnedMobilityService
     private readonly shifts?: ShiftAttendanceService,
     @Inject(forwardRef(() => ForwarderService))
     private readonly forwarder?: ForwarderService,
-  ) {}
+  ) {
+    this.forwarder?.registerOwnedTripReader(this);
+  }
+
+  hasOccupiedOwnedTask(driverId: string) {
+    return this.driverTasks.some((task) =>
+      task.driverId === driverId && occupiedTaskStatuses.includes(task.status) && !this.isForwardedMirrorTask(task));
+  }
 
   private _fallbackIdempotencyService?: IdempotencyService;
   private _fallbackAutonomousDispatchExecutor?: OwnedAutonomousDispatchExecutorService;
@@ -9624,16 +9633,7 @@ export class OwnedMobilityService
       (shift.vehicleId && shift.vehicleId !== vehicleId) ||
       !(Date.parse(shift.clockedInAt) <= Date.parse(location.recordedAt)) ||
       !this.platformPresenceService?.isDispatchAvailableInMemory(driverId) ||
-      !this.forwarder ||
-      this.forwarder
-        .listOrders()
-        .some(
-          (mirror) =>
-            mirror.acceptedDriverId === driverId &&
-            ["accept_pending", "confirmed_by_platform", "sync_failed"].includes(
-              mirror.status,
-            ),
-        )
+      !this.forwarder
     )
       throw new ApiRequestError(
         409,
@@ -9767,6 +9767,12 @@ export class OwnedMobilityService
     }
   }
 
+  private assertNoForwardedTrip(occupied: boolean) {
+    if (occupied) throw new ApiRequestError(
+      HttpStatus.CONFLICT, "DRIVER_ALREADY_ACCEPTED", "Driver already accepted a forwarded trip.",
+    );
+  }
+
   private async applyAcceptDriverTask(
     taskId: string,
     command: DriverAcceptTaskCommand,
@@ -9864,6 +9870,7 @@ export class OwnedMobilityService
             lockedTask.sourcePlatform,
           );
           if (auto) await this.recheckAutomaticAcceptance(auto, bundle, tx);
+          else if (this.forwarder) this.assertNoForwardedTrip(await lockAndCheckForwardedTrip(tx, lockedTask.driverId));
           const updatedTask: DriverTaskRecord = {
             ...lockedTask,
             status: "accepted",
@@ -9952,6 +9959,7 @@ export class OwnedMobilityService
           lockedTask.sourcePlatform,
         );
 
+        if (this.forwarder) this.assertNoForwardedTrip(await lockAndCheckForwardedTrip(tx, lockedTask.driverId));
         const updatedTask: DriverTaskRecord = {
           ...lockedTask,
           status: "accepted",
@@ -10059,6 +10067,7 @@ export class OwnedMobilityService
             },
           );
         }
+        this.assertNoForwardedTrip(this.forwarder?.hasForwardedAcceptance(latestTask.driverId) ?? false);
         acceptedHere = true;
         latestTask.status = "accepted";
         latestTask.acceptedAt = command.acceptedAt;

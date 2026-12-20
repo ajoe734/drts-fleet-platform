@@ -5,7 +5,7 @@ import type {
 } from "@drts/contracts";
 import { PLATFORM_CODE_FORWARDER_SANDBOX } from "@drts/contracts";
 import type { DatabaseService } from "../../common/db";
-import { driverAcceptanceLockKey } from "./driver-acceptance-lock";
+import { lockAndCheckForwardedTrip } from "../forwarder/forwarder.repository";
 import {
   dispatchLocation,
   type DispatchLocationRow,
@@ -26,11 +26,7 @@ export async function lockOwnedAvailability(
   driverId: string,
   vehicleId: string,
 ): Promise<DriverLocationSnapshot | null> {
-  // Read in a subsequent statement so that a mirror committed while we
-  // waited for this driver is visible under READ COMMITTED.
-  await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-    driverAcceptanceLockKey(driverId),
-  ]);
+  if (await lockAndCheckForwardedTrip(tx, driverId)) return null;
   const { rows } = await tx.query<DispatchLocationRow>(
     `SELECT loc.lat, loc.lng, loc.accuracy_m, loc.recorded_at, loc.updated_at
        FROM ops.phase1_driver_locations loc
@@ -64,16 +60,5 @@ export async function lockOwnedAvailability(
     [driverId, PLATFORM_CODE_FORWARDER_SANDBOX],
   );
   if (presence.rows.some((row) => row.online_status === "busy")) return null;
-  // A broadcast alone conveys no driver acceptance. Provider status remains
-  // authoritative for a mirror with an accepted driver.
-  const mirrors = await tx.query<{ status: string; driver_id: string | null }>(
-    `SELECT status, record->>'acceptedDriverId' AS driver_id
-       FROM ops.phase1_forwarded_orders
-      WHERE status IN ('broadcasted','accept_pending','confirmed_by_platform','sync_failed')
-        AND (record->>'acceptedDriverId' = $1 OR record->'candidateDriverIds' ? $1)
-      ORDER BY mirror_order_id FOR SHARE`,
-    [driverId],
-  );
-  if (mirrors.rows.some((mirror) => mirror.driver_id === driverId)) return null;
   return dispatchLocation(driverId, row);
 }
