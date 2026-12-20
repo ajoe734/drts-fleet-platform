@@ -6362,20 +6362,20 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               { status: "failed" },
               { status: "accepted" },
               { auditId: "AUD-OTHER-01" },
-              { action_id: "REQ-OTHER-01" },
+              { actionId: "REQ-OTHER-01" },
             ])("rejects the conflicting banner %j", (fields) => {
               expectRejected(retained({}, fields), "OPS_RECEIPT_MISMATCH");
             });
             it.each([
               { device_alias: "driver-ios-01" },
               { observed_runtime_SHA: "f".repeat(40) },
-              { buildReceiptRef: "BUILD-OTHER-01" },
+              { build_receipt_ref: "BUILD-OTHER-01" },
             ])("binds banner provenance %j", (fields) => {
               expectRejected(retained(fields), "OPS_CAPTURE_MISMATCH");
             });
             it.each([
               { resourceId: "TEST-WRONG-01" },
-              { instruction_id: "TEST-WRONG-01" },
+              { instructionId: "TEST-WRONG-01" },
               { action: "unbind" },
               { driverId: "TEST-DRIVER-OTHER" },
             ])("checks the screen resource and action %j", (fields) => {
@@ -6398,6 +6398,14 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 historyCase((_, __, ___, { banner }) =>
                   deepToSnake({ ...banner, status: "failed" }), index),
                 "OPS_RECEIPT_MISMATCH",
+              );
+            });
+            it("checks the provenance of a redacted screen with a short banner", () => {
+              expectRejected(
+                historyCase((_, __, ___, { banner }) => ({
+                  screen: { deviceAlias: "driver-ios-01", banner: deepToSnake(banner) },
+                }), index),
+                "OPS_CAPTURE_MISMATCH",
               );
             });
             it("keeps a matching screen with only the displayed receipt fields", () => {
@@ -6491,7 +6499,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               { actorType: "system", tenantId: "TEST-TEN-B" },
               { actorType: "first_party_passenger", tenantId: "TEST-TEN-A" },
               { tenantId: null },
-              { actorType: "system", actor_type: "ops_user" },
+              { actor_type: "ops_user" },
             ])("rejects conflicting audit fields %j", (fields) => {
               expectRejected(auditCopies(fields), "OPS_RECEIPT_MISMATCH");
             });
@@ -6739,6 +6747,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     bindable = false,
                     canReceiveOrders,
                     lastSyncAt,
+                    omitSync = false,
                     updatedAt,
                   }: {
                     platformCode?: string;
@@ -6746,6 +6755,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     bindable?: boolean;
                     canReceiveOrders?: boolean;
                     lastSyncAt?: string | null;
+                    omitSync?: boolean;
                     updatedAt?: string;
                   } = {},
                 ) {
@@ -6771,7 +6781,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                                 {
                                   platformCode,
                                   status,
-                                  lastSyncAt,
+                                  lastSyncAt: omitSync ? undefined : lastSyncAt === undefined ? value.effectiveAt : lastSyncAt,
                                 },
                               ]
                             : undefined,
@@ -6796,7 +6806,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     { lastSyncAt: effectiveAt, updatedAt },
                     { lastSyncAt: null, updatedAt: effectiveAt },
                     { lastSyncAt: null },
-                    { updatedAt },
+                    { omitSync: true, updatedAt },
                     { lastSyncAt: null, updatedAt, timestamp: updatedAt },
                   ])("keeps a possible version %j", (fields) => {
                     expectAllowed(health("degraded", "down", fields));
