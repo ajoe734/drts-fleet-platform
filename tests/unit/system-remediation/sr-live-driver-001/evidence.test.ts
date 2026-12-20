@@ -8405,7 +8405,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     );
                     expectRejected(
                       historyCase(
-                        (_, __, inst) =>
+                        () =>
                           envelope(
                             {
                               driverId: loginPayload.driverId,

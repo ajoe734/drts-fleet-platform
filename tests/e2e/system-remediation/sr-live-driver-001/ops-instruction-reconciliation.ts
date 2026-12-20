@@ -598,7 +598,8 @@ function checkPresenceResponse(
     !isInstructionObj &&
     container !== "readback" &&
     !("data" in obj) &&
-    (relatedWrite || (obj.status === "offline" && sameDriver && samePlatform)) &&
+    (relatedWrite ||
+      (obj.status === "offline" && sameDriver && samePlatform)) &&
     (includesPlatformOfflineInstruction(obj, instruction) ||
       includesPlatformOfflineInstruction(presenceSummary, instruction))
   ) {
@@ -709,7 +710,11 @@ function checkPresenceResponse(
       }
     }
     for (const value of aliases(obj, "eligibility")) {
-      if (value !== "eligible" && value !== "ineligible" && value !== "pending") {
+      if (
+        value !== "eligible" &&
+        value !== "ineligible" &&
+        value !== "pending"
+      ) {
         return "OPS_RESOURCE_MISMATCH";
       }
       if (
