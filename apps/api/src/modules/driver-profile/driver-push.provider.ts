@@ -40,11 +40,21 @@ const SAFE_CODES = new Set([
 
 export type DriverUrgentInstructionKind = Exclude<
   DriverOpsInstructionKind,
-  "none" | "lost_race" | "proof_required"
+  "none" | "sync_failed"
 >;
 
 export type DriverUrgentPushEventName =
   `driver.ops_instruction.${DriverUrgentInstructionKind}.v1`;
+
+export const DRIVER_URGENT_PUSH_RESOURCE_TYPES = [
+  "driver_task",
+  "order",
+  "driver_matching_suppression",
+  "driver_platform_presence",
+  "driver_ops_instruction",
+] as const;
+export type DriverUrgentPushResourceType =
+  (typeof DRIVER_URGENT_PUSH_RESOURCE_TYPES)[number];
 
 export const DRIVER_URGENT_PUSH_EVENT_BY_KIND: Record<
   DriverUrgentInstructionKind,
@@ -55,14 +65,15 @@ export const DRIVER_URGENT_PUSH_EVENT_BY_KIND: Record<
   reauth_required: "driver.ops_instruction.reauth_required.v1",
   go_offline_required: "driver.ops_instruction.go_offline_required.v1",
   manual_fallback_pending: "driver.ops_instruction.manual_fallback_pending.v1",
-  sync_failed: "driver.ops_instruction.sync_failed.v1",
+  lost_race: "driver.ops_instruction.lost_race.v1",
   cancelled_by_platform: "driver.ops_instruction.cancelled_by_platform.v1",
+  proof_required: "driver.ops_instruction.proof_required.v1",
   contact_ops: "driver.ops_instruction.contact_ops.v1",
   device_rebind_required: "driver.ops_instruction.device_rebind_required.v1",
 };
 
 export const DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY: Record<
-  "warning" | "critical",
+  "info" | "warning" | "critical",
   { title: string; body: string }
 > = {
   critical: {
@@ -73,6 +84,10 @@ export const DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY: Record<
     title: "重要營運指示",
     body: "您有待處理的營運指示，請開啟司機 App 確認",
   },
+  info: {
+    title: "即時任務狀態更新",
+    body: "您的任務狀態已更新，請開啟司機 App 確認",
+  },
 };
 
 export interface DriverUrgentPushMessage {
@@ -81,10 +96,13 @@ export interface DriverUrgentPushMessage {
     body: string;
   };
   data: {
+    event_id: string;
+    resource_type: DriverUrgentPushResourceType;
+    resource_id: string;
     instruction_id: string;
     event: DriverUrgentPushEventName;
     kind: DriverUrgentInstructionKind;
-    severity: "warning" | "critical";
+    severity: "info" | "warning" | "critical";
     effective_at: string;
     expires_at: string;
     platform_code?: string;
@@ -142,6 +160,11 @@ function readNonBlankString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const MAX_IDENTIFIER_LENGTH = 128;
+const ALLOWED_RESOURCE_TYPES = new Set<string>(
+  DRIVER_URGENT_PUSH_RESOURCE_TYPES,
+);
+
 function isUrgentKind(value: unknown): value is DriverUrgentInstructionKind {
   return (
     typeof value === "string" &&
@@ -150,6 +173,44 @@ function isUrgentKind(value: unknown): value is DriverUrgentInstructionKind {
       value,
     )
   );
+}
+
+function isAllowedResourceType(
+  value: unknown,
+): value is DriverUrgentPushResourceType {
+  return typeof value === "string" && ALLOWED_RESOURCE_TYPES.has(value);
+}
+
+function isSafeIdentifier(
+  value: unknown,
+  maxLen: number = MAX_IDENTIFIER_LENGTH,
+): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxLen &&
+    value.trim() === value &&
+    DEVICE_TOKEN_PATTERN.test(value)
+  );
+}
+
+export function isAllowedSeverityForUrgentKind(
+  kind: DriverUrgentInstructionKind,
+  severity: unknown,
+): severity is "info" | "warning" | "critical" {
+  if (kind === "lost_race") {
+    return (
+      severity === "info" || severity === "warning" || severity === "critical"
+    );
+  }
+  if (
+    kind === "proof_required" ||
+    kind === "cancelled_by_platform" ||
+    kind === "reauth_required"
+  ) {
+    return severity === "warning" || severity === "critical";
+  }
+  return severity === "critical";
 }
 
 function isValidDeviceToken(token: unknown): token is string {
@@ -176,6 +237,9 @@ function buildAllowlistedData(
   data: DriverUrgentPushMessage["data"],
 ): Record<string, string> {
   const result: Record<string, string> = {
+    event_id: data.event_id,
+    resource_type: data.resource_type,
+    resource_id: data.resource_id,
     instruction_id: data.instruction_id.trim(),
     event: data.event,
     kind: data.kind,
@@ -245,7 +309,10 @@ export class FcmDriverPushProvider implements DriverPushProvider {
     if (
       !instructionId ||
       data.event !== expectedEvent ||
-      (data.severity !== "warning" && data.severity !== "critical")
+      !isAllowedSeverityForUrgentKind(data.kind, data.severity) ||
+      !isSafeIdentifier(data.event_id) ||
+      !isAllowedResourceType(data.resource_type) ||
+      !isSafeIdentifier(data.resource_id)
     ) {
       return { kind: "configuration_blocked" };
     }

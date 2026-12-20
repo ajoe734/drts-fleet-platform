@@ -3,6 +3,7 @@ import { NestFactory } from "@nestjs/core";
 import type {
   DriverMatchingSuppression,
   DriverOpsInstruction,
+  DriverTaskRecord,
   PlatformPresenceAdapterStatusRecord,
   PlatformPresenceRecord,
   UnifiedDriverTaskView,
@@ -27,8 +28,14 @@ import {
   type DriverPushDeviceInvalidationEvent,
   type DriverPushDeviceTarget,
   type DriverPushDeviceTargetResolver,
+  type DriverPushInstructionStateQuery,
+  type DriverPushInstructionStateResolver,
+  type SendDriverUrgentInstructionCommand,
 } from "../../src/modules/driver-profile/driver-push.service";
-import { deriveDriverOpsInstructions } from "../../src/modules/incident/driver-ops-instruction";
+import {
+  deriveDriverOpsInstructions,
+  type DeriveDriverOpsInstructionsInput,
+} from "../../src/modules/incident/driver-ops-instruction";
 
 const DRIVER_ID = "drv-demo-001";
 const OTHER_DRIVER_ID = "drv-demo-002";
@@ -38,6 +45,7 @@ const SECOND_BINDING_ID = "drvbind-urgent-002";
 const SECOND_DEVICE_ID = "android-urgent-002";
 const DEVICE_TOKEN = "synthetic-driver-fcm-device-token-secret-001";
 const SECOND_DEVICE_TOKEN = "synthetic-driver-fcm-device-token-secret-002";
+const ROTATED_DEVICE_TOKEN = "synthetic-driver-fcm-device-token-rotated-003";
 const ACCESS_TOKEN = "synthetic-gcp-metadata-access-token-secret";
 const SENSITIVE_INSTRUCTION_NOTE =
   "敏感個資不可外洩 phone=+886-912-555-777 email=driver.secret@example.com";
@@ -83,11 +91,11 @@ function makeActiveTarget(
   };
 }
 
-function deriveIncidentHoldInstruction(
+function makeIncidentHoldSuppression(
   overrides: Partial<DriverMatchingSuppression> = {},
-): DriverOpsInstruction {
+): DriverMatchingSuppression {
   const nowMs = Date.now();
-  const suppression: DriverMatchingSuppression = {
+  return {
     suppressionId: "incident:inc-urgent-001",
     driverId: DRIVER_ID,
     platformCode: "uber",
@@ -102,10 +110,16 @@ function deriveIncidentHoldInstruction(
     auditId: "audit-inc-001",
     ...overrides,
   };
+}
+
+function deriveIncidentHoldInstruction(
+  overrides: Partial<DriverMatchingSuppression> = {},
+): DriverOpsInstruction {
+  const suppression = makeIncidentHoldSuppression(overrides);
   const [instruction] = deriveDriverOpsInstructions({
     driverId: suppression.driverId,
     suppressions: [suppression],
-    nowIso: new Date(nowMs).toISOString(),
+    nowIso: new Date().toISOString(),
   });
   if (!instruction) {
     throw new Error(
@@ -115,20 +129,74 @@ function deriveIncidentHoldInstruction(
   return instruction;
 }
 
+function makeOnlinePresence(
+  overrides: Partial<PlatformPresenceRecord> = {},
+): PlatformPresenceRecord {
+  const nowIso = new Date().toISOString();
+  return {
+    driverId: DRIVER_ID,
+    platformCode: "uber",
+    accountId: "acc-1",
+    status: "online",
+    eligibility: "eligible",
+    tokenExpiresAt: null,
+    bindingState: "reauth_required",
+    reauthRequired: true,
+    lastOnlineAt: nowIso,
+    lastOfflineAt: null,
+    lastHeartbeatAt: nowIso,
+    updatedAt: nowIso,
+    availableActions: [],
+    ...overrides,
+  };
+}
+
+function makeDerivedInstructionResolver(
+  getSource: () => Omit<DeriveDriverOpsInstructionsInput, "driverId">,
+  getDirectInstructions?: () => readonly DriverOpsInstruction[],
+): DriverPushInstructionStateResolver {
+  return {
+    async resolveCurrentInstructionState(query: DriverPushInstructionStateQuery) {
+      const source = getSource();
+      const derived = deriveDriverOpsInstructions({
+        driverId: query.driverId,
+        ...source,
+        nowIso: source.nowIso ?? new Date().toISOString(),
+      });
+      const direct = getDirectInstructions?.() ?? [];
+      const found = [...derived, ...direct].find(
+        (candidate) =>
+          candidate.driverId === query.driverId &&
+          candidate.instructionId === query.instructionId &&
+          candidate.kind === query.kind,
+      );
+      return {
+        instruction: found ?? null,
+        presences: source.presences,
+      };
+    },
+  };
+}
+
 function createHarness(options?: {
   bindPrimary?: boolean;
   bindSecondary?: boolean;
-  targetResolver?: DriverPushDeviceTargetResolver;
+  omitProfileService?: boolean;
+  targets?: DriverPushDeviceTarget[];
+  targetResolver?: DriverPushDeviceTargetResolver | null;
+  instructionSource?: Omit<DeriveDriverOpsInstructionsInput, "driverId">;
+  directInstructions?: DriverOpsInstruction[];
+  instructionResolver?: DriverPushInstructionStateResolver | null;
   metadataFetch?: typeof fetch;
   fcmFetch?: typeof fetch;
   deadlineMs?: number;
 }) {
   const auditNotificationService = new AuditNotificationService();
-  const driverProfileService = new DriverProfileService(
-    auditNotificationService,
-  );
+  const driverProfileService = options?.omitProfileService
+    ? undefined
+    : new DriverProfileService(auditNotificationService);
   const issuedAt = new Date(Date.now() - 60_000).toISOString();
-  if (options?.bindPrimary !== false) {
+  if (driverProfileService && options?.bindPrimary !== false) {
     driverProfileService.recordDeviceBinding(DRIVER_ID, {
       bindingId: BINDING_ID,
       deviceId: DEVICE_ID,
@@ -139,7 +207,7 @@ function createHarness(options?: {
       revokedAt: null,
     });
   }
-  if (options?.bindSecondary) {
+  if (driverProfileService && options?.bindSecondary) {
     driverProfileService.recordDeviceBinding(DRIVER_ID, {
       bindingId: SECOND_BINDING_ID,
       deviceId: SECOND_DEVICE_ID,
@@ -150,6 +218,51 @@ function createHarness(options?: {
       revokedAt: null,
     });
   }
+
+  let mutableTargets: DriverPushDeviceTarget[] =
+    options?.targets ?? [makeActiveTarget()];
+  const invalidateTarget = vi.fn(
+    async (_event: DriverPushDeviceInvalidationEvent) => {},
+  );
+  const defaultTargetResolver: DriverPushDeviceTargetResolver = {
+    async resolveActiveTargets(driverId) {
+      return mutableTargets.filter((t) => t.driverId === driverId);
+    },
+    async findTargetForValidation(driverId, deviceId, bindingId) {
+      return (
+        mutableTargets.find(
+          (t) =>
+            t.driverId === driverId &&
+            t.deviceId === deviceId &&
+            t.bindingId === bindingId,
+        ) ?? null
+      );
+    },
+    invalidateTarget,
+  };
+
+  let mutableInstructionSource: Omit<
+    DeriveDriverOpsInstructionsInput,
+    "driverId"
+  > = options?.instructionSource ?? {
+    suppressions: [makeIncidentHoldSuppression()],
+  };
+  let mutableDirectInstructions: DriverOpsInstruction[] =
+    options?.directInstructions ?? [];
+
+  const defaultInstructionResolver = makeDerivedInstructionResolver(
+    () => mutableInstructionSource,
+    () => mutableDirectInstructions,
+  );
+
+  const resolvedTargetResolver =
+    options?.targetResolver === null
+      ? undefined
+      : (options?.targetResolver ?? defaultTargetResolver);
+  const resolvedInstructionResolver =
+    options?.instructionResolver === null
+      ? undefined
+      : (options?.instructionResolver ?? defaultInstructionResolver);
 
   const metadataFetchStub = vi.fn<typeof fetch>(
     options?.metadataFetch ??
@@ -178,7 +291,8 @@ function createHarness(options?: {
     provider,
     driverProfileService,
     auditNotificationService,
-    options?.targetResolver,
+    resolvedTargetResolver,
+    resolvedInstructionResolver,
   );
 
   return {
@@ -188,6 +302,18 @@ function createHarness(options?: {
     fcmFetchStub,
     provider,
     service,
+    invalidateTarget,
+    setTargets(next: DriverPushDeviceTarget[]) {
+      mutableTargets = next;
+    },
+    setInstructionSource(
+      next: Omit<DeriveDriverOpsInstructionsInput, "driverId">,
+    ) {
+      mutableInstructionSource = next;
+    },
+    setDirectInstructions(next: DriverOpsInstruction[]) {
+      mutableDirectInstructions = next;
+    },
   };
 }
 
@@ -195,6 +321,7 @@ function assertNoSensitiveLeaks(value: unknown) {
   const serialized = JSON.stringify(value);
   expect(serialized).not.toContain(DEVICE_TOKEN);
   expect(serialized).not.toContain(SECOND_DEVICE_TOKEN);
+  expect(serialized).not.toContain(ROTATED_DEVICE_TOKEN);
   expect(serialized).not.toContain(ACCESS_TOKEN);
   expect(serialized).not.toContain("+886-912-555-777");
   expect(serialized).not.toContain("driver.secret@example.com");
@@ -225,8 +352,9 @@ describe("driver urgent FCM push delivery", () => {
       async (flag) => {
         vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, flag);
         const resolveActiveTargets = vi.fn(async () => [makeActiveTarget()]);
+        const findTargetForValidation = vi.fn(async () => makeActiveTarget());
         const { service, metadataFetchStub, fcmFetchStub } = createHarness({
-          targetResolver: { resolveActiveTargets },
+          targetResolver: { resolveActiveTargets, findTargetForValidation },
         });
 
         expect(service.isEnabled()).toBe(false);
@@ -241,6 +369,7 @@ describe("driver urgent FCM push delivery", () => {
           acceptedMessageIds: [],
         });
         expect(resolveActiveTargets).not.toHaveBeenCalled();
+        expect(findTargetForValidation).not.toHaveBeenCalled();
         expect(metadataFetchStub).not.toHaveBeenCalled();
         expect(fcmFetchStub).not.toHaveBeenCalled();
       },
@@ -260,7 +389,6 @@ describe("driver urgent FCM push delivery", () => {
       const result = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
       });
 
       expect(result).toMatchObject({
@@ -282,7 +410,6 @@ describe("driver urgent FCM push delivery", () => {
         const result = await service.sendUrgentInstruction({
           driverId: DRIVER_ID,
           instruction: deriveIncidentHoldInstruction(),
-          targets: [makeActiveTarget()],
         });
 
         expect(result).toMatchObject({
@@ -294,13 +421,16 @@ describe("driver urgent FCM push delivery", () => {
       },
     );
 
-    it("fails closed when provider lacks validator or receives passenger event", async () => {
+    it("fails closed when provider lacks validator, receives passenger event, misses IDs, or gets disallowed kind/severity", async () => {
       const { provider, metadataFetchStub, fcmFetchStub } = createHarness();
       const now = Date.now();
       const validMessage: DriverUrgentPushMessage = {
         notification: { title: "t", body: "b" },
         data: {
-          instruction_id: "inst-1",
+          event_id: "evt:0123456789abcdef0123456789abcdef",
+          resource_type: "driver_matching_suppression",
+          resource_id: "incident:inc-1",
+          instruction_id: "inst:suppression:incident:inc-1",
           event: DRIVER_URGENT_PUSH_EVENT_BY_KIND.incident_hold,
           kind: "incident_hold",
           severity: "critical",
@@ -309,50 +439,844 @@ describe("driver urgent FCM push delivery", () => {
         },
       };
 
-      expect(
-        await provider.send(
-          validMessage,
-          { deviceId: DEVICE_ID, token: DEVICE_TOKEN },
-          undefined as never,
-        ),
-      ).toEqual({ kind: "configuration_blocked" });
-
-      const disguisedPassengerMessage = {
-        ...validMessage,
-        data: {
-          ...validMessage.data,
-          event: "passenger.driver_arrived.v1" as never,
-        },
-      };
-      expect(
-        await provider.send(
-          disguisedPassengerMessage,
-          { deviceId: DEVICE_ID, token: DEVICE_TOKEN },
+      const badCases: Array<[DriverUrgentPushMessage, unknown]> = [
+        [validMessage, undefined],
+        [
+          {
+            ...validMessage,
+            data: {
+              ...validMessage.data,
+              event: "passenger.driver_arrived.v1" as never,
+            },
+          },
           async () => true,
-        ),
-      ).toEqual({ kind: "configuration_blocked" });
+        ],
+        [
+          {
+            ...validMessage,
+            data: { ...validMessage.data, event_id: "bad event id" },
+          },
+          async () => true,
+        ],
+        [
+          {
+            ...validMessage,
+            data: {
+              ...validMessage.data,
+              resource_type: "arbitrary_table" as never,
+            },
+          },
+          async () => true,
+        ],
+        [
+          {
+            ...validMessage,
+            data: { ...validMessage.data, resource_id: "   " },
+          },
+          async () => true,
+        ],
+        [
+          {
+            ...validMessage,
+            data: {
+              ...validMessage.data,
+              kind: "sync_failed" as never,
+              event: "driver.ops_instruction.sync_failed.v1" as never,
+              severity: "warning",
+            },
+          },
+          async () => true,
+        ],
+        [
+          {
+            ...validMessage,
+            data: {
+              ...validMessage.data,
+              kind: "contact_ops",
+              event: DRIVER_URGENT_PUSH_EVENT_BY_KIND.contact_ops,
+              severity: "warning",
+            },
+          },
+          async () => true,
+        ],
+      ];
+
+      for (const [msg, validator] of badCases) {
+        expect(
+          await provider.send(
+            msg,
+            { deviceId: DEVICE_ID, token: DEVICE_TOKEN },
+            validator as never,
+          ),
+        ).toEqual({ kind: "configuration_blocked" });
+      }
 
       expect(metadataFetchStub).not.toHaveBeenCalled();
       expect(fcmFetchStub).not.toHaveBeenCalled();
     });
   });
 
-  describe("formal DriverOpsInstruction eligibility and payload contract", () => {
-    it("delivers derived urgent instructions with allowlisted data, high priority, and safe static copy", async () => {
+  describe("R1 authoritative device ownership and late pre-send validation", () => {
+    it("R1-1: ignores caller-supplied targets even when resolver returns empty", async () => {
+      const resolveActiveTargets = vi.fn(async () => []);
+      const findTargetForValidation = vi.fn(async () => null);
+      const { service, metadataFetchStub, fcmFetchStub } = createHarness({
+        targetResolver: { resolveActiveTargets, findTargetForValidation },
+      });
+
+      const commandWithSpoofedTargets = {
+        driverId: DRIVER_ID,
+        instruction: deriveIncidentHoldInstruction(),
+        targets: [makeActiveTarget()],
+      } as unknown as SendDriverUrgentInstructionCommand;
+
+      const result = await service.sendUrgentInstruction(
+        commandWithSpoofedTargets,
+      );
+
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "no_active_device",
+        acceptedMessageIds: [],
+      });
+      expect(resolveActiveTargets).toHaveBeenCalledTimes(1);
+      expect(findTargetForValidation).not.toHaveBeenCalled();
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("R1-2a: fails closed when resolver lacks required findTargetForValidation", async () => {
+      const resolveActiveTargets = vi.fn(async () => [makeActiveTarget()]);
+      const incompleteResolver = {
+        resolveActiveTargets,
+      } as unknown as DriverPushDeviceTargetResolver;
+      const { service, metadataFetchStub, fcmFetchStub } = createHarness({
+        targetResolver: incompleteResolver,
+      });
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: deriveIncidentHoldInstruction(),
+      });
+
+      expect(result).toMatchObject({
+        status: "blocked",
+        reason: "device_authority_unavailable",
+        acceptedMessageIds: [],
+      });
+      expect(resolveActiveTargets).not.toHaveBeenCalled();
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("R1-2b: aborts with zero POST when token rotates or invalidates during metadata fetch", async () => {
+      for (const mutated of [
+        makeActiveTarget({ token: ROTATED_DEVICE_TOKEN }),
+        makeActiveTarget({ status: "invalidated" }),
+      ]) {
+        const harness = createHarness({
+          metadataFetch: async () => {
+            harness.setTargets([mutated]);
+            return Response.json(
+              {
+                token_type: "Bearer",
+                access_token: ACCESS_TOKEN,
+                expires_in: 3600,
+              },
+              { headers: { "Metadata-Flavor": "Google" } },
+            );
+          },
+        });
+
+        const result = await harness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: deriveIncidentHoldInstruction(),
+        });
+
+        expect(result).toMatchObject({
+          status: "rejected",
+          reason: "ineligible_before_send",
+          acceptedMessageIds: [],
+        });
+        expect(harness.fcmFetchStub).not.toHaveBeenCalled();
+      }
+    });
+
+    it("R1-3: aborts with zero POST when binding is revoked while findTargetForValidation is awaiting", async () => {
+      const enteredValidation = deferred<void>();
+      const releaseValidation = deferred<void>();
+      const {
+        service,
+        driverProfileService,
+        fcmFetchStub,
+        metadataFetchStub,
+      } = createHarness({
+        targetResolver: {
+          resolveActiveTargets: async () => [makeActiveTarget()],
+          findTargetForValidation: async () => {
+            enteredValidation.resolve();
+            await releaseValidation.promise;
+            return makeActiveTarget();
+          },
+        },
+      });
+
+      const pending = service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: deriveIncidentHoldInstruction(),
+      });
+
+      await enteredValidation.promise;
+      driverProfileService!.recordDeviceBindingRevocation(
+        DRIVER_ID,
+        BINDING_ID,
+        new Date().toISOString(),
+      );
+      releaseValidation.resolve();
+
+      const result = await pending;
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("R1-4: fails closed when DriverProfileService or targetResolver is missing", async () => {
+      const missingProfile = createHarness({ omitProfileService: true });
+      expect(
+        await missingProfile.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: deriveIncidentHoldInstruction(),
+        }),
+      ).toMatchObject({
+        status: "blocked",
+        reason: "device_authority_unavailable",
+      });
+      expect(missingProfile.metadataFetchStub).not.toHaveBeenCalled();
+      expect(missingProfile.fcmFetchStub).not.toHaveBeenCalled();
+
+      const missingResolver = createHarness({ targetResolver: null });
+      expect(
+        await missingResolver.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: deriveIncidentHoldInstruction(),
+        }),
+      ).toMatchObject({
+        status: "blocked",
+        reason: "device_authority_unavailable",
+      });
+      expect(missingResolver.metadataFetchStub).not.toHaveBeenCalled();
+      expect(missingResolver.fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("rejects blank or mismatched driver identity before any IO", async () => {
+      const { service, metadataFetchStub, fcmFetchStub } = createHarness();
+      const instruction = deriveIncidentHoldInstruction();
+
+      expect(
+        await service.sendUrgentInstruction({
+          driverId: "   ",
+          instruction,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "invalid_driver_identity",
+      });
+
+      expect(
+        await service.sendUrgentInstruction({
+          driverId: OTHER_DRIVER_ID,
+          instruction,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "driver_identity_mismatch",
+      });
+
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("rejects cross-driver, inactive, unbound, revoked, malformed, and hash-mismatched targets with zero IO", async () => {
+      const { service, driverProfileService, metadataFetchStub, fcmFetchStub } =
+        createHarness({
+          bindPrimary: true,
+          bindSecondary: true,
+          targets: [
+            makeActiveTarget({
+              driverId: OTHER_DRIVER_ID,
+              deviceId: "other-dev",
+            }),
+            makeActiveTarget({ status: "revoked", deviceId: "revoked-dev" }),
+            makeActiveTarget({
+              bindingId: "drvbind-unbound",
+              deviceId: "unbound-dev",
+            }),
+            makeActiveTarget({
+              bindingId: SECOND_BINDING_ID,
+              deviceId: SECOND_DEVICE_ID,
+            }),
+            makeActiveTarget({ token: "bad token with spaces" }),
+            makeActiveTarget({ tokenSha256: "0".repeat(64) }),
+          ],
+        });
+      driverProfileService!.recordDeviceBindingRevocation(
+        DRIVER_ID,
+        SECOND_BINDING_ID,
+        new Date().toISOString(),
+      );
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: deriveIncidentHoldInstruction(),
+      });
+
+      expect(result.status).toBe("rejected");
+      expect(result.reason).toBe("no_active_device");
+      expect(result.outcomes.map((o) => o.kind)).toEqual([
+        "device_inactive",
+        "device_binding_inactive",
+        "device_binding_inactive",
+        "device_token_invalid",
+        "device_token_mismatch",
+      ]);
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("R2 urgent instruction eligibility aligned with amendment §4 L129-142", () => {
+    it("delivers lost_race (info), owned proof_required (warning), forwarded proof_required, cancelled_by_platform, and online reauth_required", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowIso = new Date().toISOString();
+
+      const forwardedBase = {
+        orderId: "order-urgent-1",
+        orderDomain: "forwarded",
+        sourcePlatform: "uber",
+        allowedActions: [],
+        updatedAt: nowIso,
+      } as unknown as UnifiedDriverTaskView;
+
+      const ownedProofTask: DriverTaskRecord = {
+        taskId: "task-owned-proof-1",
+        orderId: "order-owned-proof-1",
+        driverId: DRIVER_ID,
+        sourcePlatform: null,
+        status: "proof_pending",
+        acceptedAt: nowIso,
+        startedAt: nowIso,
+      } as DriverTaskRecord;
+
+      const onlinePresence = makeOnlinePresence({ status: "online" });
+      const busyPresence = makeOnlinePresence({
+        platformCode: "line-taxi",
+        status: "busy",
+      });
+
+      const source: Omit<DeriveDriverOpsInstructionsInput, "driverId"> = {
+        nowIso,
+        presences: [onlinePresence, busyPresence],
+        tasks: [
+          { ...forwardedBase, taskId: "task-lost", localStatus: "lost_race" },
+          {
+            ...forwardedBase,
+            taskId: "task-fwd-proof",
+            localStatus: "proof_pending",
+          },
+          {
+            ...forwardedBase,
+            taskId: "task-cancel",
+            localStatus: "cancelled_by_platform",
+          },
+        ],
+        ownedTasks: [ownedProofTask],
+      };
+
+      const derived = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        ...source,
+      });
+
+      const cases: Array<{
+        instruction: DriverOpsInstruction;
+        expectedEvent: string;
+        expectedResourceType: string;
+        expectedResourceId: string;
+        expectedTitle: string;
+      }> = [
+        {
+          instruction: derived.find((d) => d.kind === "lost_race")!,
+          expectedEvent: "driver.ops_instruction.lost_race.v1",
+          expectedResourceType: "driver_task",
+          expectedResourceId: "task-lost",
+          expectedTitle: "即時任務狀態更新",
+        },
+        {
+          instruction: derived.find(
+            (d) =>
+              d.kind === "proof_required" && d.taskId === "task-owned-proof-1",
+          )!,
+          expectedEvent: "driver.ops_instruction.proof_required.v1",
+          expectedResourceType: "driver_task",
+          expectedResourceId: "task-owned-proof-1",
+          expectedTitle: "重要營運指示",
+        },
+        {
+          instruction: derived.find(
+            (d) => d.kind === "proof_required" && d.taskId === "task-fwd-proof",
+          )!,
+          expectedEvent: "driver.ops_instruction.proof_required.v1",
+          expectedResourceType: "driver_task",
+          expectedResourceId: "task-fwd-proof",
+          expectedTitle: "重要營運指示",
+        },
+        {
+          instruction: derived.find(
+            (d) => d.kind === "cancelled_by_platform",
+          )!,
+          expectedEvent: "driver.ops_instruction.cancelled_by_platform.v1",
+          expectedResourceType: "driver_task",
+          expectedResourceId: "task-cancel",
+          expectedTitle: "重要營運指示",
+        },
+        {
+          instruction: derived.find(
+            (d) => d.kind === "reauth_required" && d.platformCode === "uber",
+          )!,
+          expectedEvent: "driver.ops_instruction.reauth_required.v1",
+          expectedResourceType: "driver_platform_presence",
+          expectedResourceId: "platform:uber",
+          expectedTitle: "重要營運指示",
+        },
+        {
+          instruction: derived.find(
+            (d) =>
+              d.kind === "reauth_required" && d.platformCode === "line-taxi",
+          )!,
+          expectedEvent: "driver.ops_instruction.reauth_required.v1",
+          expectedResourceType: "driver_platform_presence",
+          expectedResourceId: "platform:line-taxi",
+          expectedTitle: "重要營運指示",
+        },
+      ];
+
+      const { service, fcmFetchStub, auditNotificationService } = createHarness(
+        { instructionSource: source },
+      );
+
+      for (const c of cases) {
+        expect(c.instruction).toBeDefined();
+        const result = await service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: c.instruction,
+        });
+        expect(result).toMatchObject({
+          status: "accepted",
+          reason: null,
+          event: c.expectedEvent,
+          resourceType: c.expectedResourceType,
+          resourceId: c.expectedResourceId,
+        });
+        expect(result.eventId).toMatch(/^evt:[0-9a-f]{32}$/);
+        const payload = JSON.parse(
+          String(fcmFetchStub.mock.calls.at(-1)![1]?.body),
+        ).message;
+        expect(payload.notification.title).toBe(c.expectedTitle);
+        expect(payload.data.event_id).toBe(result.eventId);
+        expect(payload.data.resource_type).toBe(c.expectedResourceType);
+        expect(payload.data.resource_id).toBe(c.expectedResourceId);
+        assertNoSensitiveLeaks(result);
+      }
+
+      expect(fcmFetchStub).toHaveBeenCalledTimes(cases.length);
+      assertNoSensitiveLeaks(auditNotificationService.listAuditLogs());
+    });
+
+    it("delivers critical high-priority Ops instructions including incident_hold, contact_ops, and device_rebind_required", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const directCritical: DriverOpsInstruction[] = [
+        "contact_ops",
+        "device_rebind_required",
+        "matching_suppressed",
+        "go_offline_required",
+        "manual_fallback_pending",
+      ].map((kind) => ({
+        instructionId: `inst:${kind}:crit-1`,
+        kind: kind as DriverOpsInstruction["kind"],
+        severity: "critical",
+        title: "Critical Ops",
+        message: SENSITIVE_INSTRUCTION_NOTE,
+        driverId: DRIVER_ID,
+        effectiveAt: nowIso,
+        expiresAt: new Date(nowMs + 60_000).toISOString(),
+        availableActions: [],
+      }));
+
+      const { service, fcmFetchStub } = createHarness({
+        instructionSource: { suppressions: [makeIncidentHoldSuppression()] },
+        directInstructions: directCritical,
+      });
+
+      const all = [deriveIncidentHoldInstruction(), ...directCritical];
+      for (const instruction of all) {
+        const result = await service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction,
+        });
+        expect(result.status).toBe("accepted");
+      }
+      expect(fcmFetchStub).toHaveBeenCalledTimes(all.length);
+    });
+
+    it("rejects offline reauth_required, sync_failed, routine warnings, missing task scope, not-yet-effective, and expired instructions with zero IO", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const offlinePresence = makeOnlinePresence({
+        status: "offline",
+        eligibility: "ineligible",
+      });
+      const degradedOnlinePresence = makeOnlinePresence({
+        platformCode: "line-taxi",
+        status: "online",
+        bindingState: "degraded",
+        reauthRequired: false,
+      });
+      const adapterStatus: PlatformPresenceAdapterStatusRecord = {
+        platformCode: "line-taxi",
+        status: "degraded",
+        lastSyncAt: nowIso,
+        blockingReason: "degraded",
+      };
+      const baseSource: Omit<DeriveDriverOpsInstructionsInput, "driverId"> = {
+        nowIso,
+        presences: [offlinePresence, degradedOnlinePresence],
+        adapterStatuses: [adapterStatus],
+        suppressions: [
+          makeIncidentHoldSuppression(),
+          makeIncidentHoldSuppression({
+            suppressionId: "ops:ops-1",
+            reason: "manual_ops_hold",
+          }),
+        ],
+        tasks: [
+          {
+            taskId: "task-sync-1",
+            orderId: "order-sync-1",
+            orderDomain: "forwarded",
+            sourcePlatform: "uber",
+            localStatus: "sync_failed",
+            requiresManualFallback: true,
+            allowedActions: [],
+            updatedAt: nowIso,
+          } as unknown as UnifiedDriverTaskView,
+        ],
+      };
+      const derived = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        ...baseSource,
+      });
+      const baseHold = deriveIncidentHoldInstruction();
+
+      const cases: Array<[string, DriverOpsInstruction, string]> = [
+        [
+          "offline reauth_required",
+          derived.find((d) => d.kind === "reauth_required")!,
+          "instruction_not_eligible",
+        ],
+        [
+          "sync_failed warning",
+          derived.find((d) => d.kind === "sync_failed")!,
+          "instruction_not_eligible",
+        ],
+        [
+          "sync_failed critical",
+          {
+            ...derived.find((d) => d.kind === "sync_failed")!,
+            severity: "critical",
+          },
+          "instruction_not_eligible",
+        ],
+        [
+          "routine warning matching_suppressed",
+          derived.find((d) => d.kind === "matching_suppressed")!,
+          "instruction_not_eligible",
+        ],
+        [
+          "routine warning go_offline_required",
+          derived.find((d) => d.kind === "go_offline_required")!,
+          "instruction_not_eligible",
+        ],
+        [
+          "routine warning manual_fallback_pending",
+          derived.find((d) => d.kind === "manual_fallback_pending")!,
+          "instruction_not_eligible",
+        ],
+        [
+          "routine warning contact_ops",
+          {
+            ...baseHold,
+            instructionId: "inst:contact_ops:warn",
+            kind: "contact_ops",
+            severity: "warning",
+          },
+          "instruction_not_eligible",
+        ],
+        [
+          "routine warning device_rebind_required",
+          {
+            ...baseHold,
+            instructionId: "inst:device_rebind_required:warn",
+            kind: "device_rebind_required",
+            severity: "warning",
+          },
+          "instruction_not_eligible",
+        ],
+        [
+          "lost_race without taskId/orderId",
+          {
+            ...baseHold,
+            instructionId: "inst:lost_race:no-res",
+            kind: "lost_race",
+            severity: "info",
+            taskId: null,
+            orderId: null,
+          },
+          "instruction_not_eligible",
+        ],
+        ["kind none", { ...baseHold, kind: "none" }, "instruction_not_eligible"],
+        [
+          "incident_hold info severity",
+          { ...baseHold, severity: "info" },
+          "instruction_not_eligible",
+        ],
+        [
+          "not yet effective",
+          {
+            ...baseHold,
+            effectiveAt: new Date(nowMs + 10_000).toISOString(),
+            expiresAt: new Date(nowMs + 60_000).toISOString(),
+          },
+          "instruction_not_yet_effective",
+        ],
+        [
+          "expired explicit expiresAt",
+          {
+            ...baseHold,
+            effectiveAt: new Date(nowMs - 10_000).toISOString(),
+            expiresAt: new Date(nowMs - 1_000).toISOString(),
+          },
+          "instruction_expired",
+        ],
+        [
+          "stale undated instruction beyond default TTL",
+          {
+            ...baseHold,
+            effectiveAt: new Date(nowMs - 301_000).toISOString(),
+            expiresAt: null,
+          },
+          "instruction_expired",
+        ],
+      ];
+
+      const {
+        service,
+        metadataFetchStub,
+        fcmFetchStub,
+        setDirectInstructions,
+        setInstructionSource,
+      } = createHarness({
+        instructionSource: baseSource,
+      });
+
+      for (const [label, instruction, expectedReason] of cases) {
+        expect(instruction, label).toBeDefined();
+        if (
+          label === "not yet effective" ||
+          label === "expired explicit expiresAt" ||
+          label === "stale undated instruction beyond default TTL"
+        ) {
+          setInstructionSource({});
+          setDirectInstructions([instruction]);
+        } else {
+          setInstructionSource(baseSource);
+          setDirectInstructions([]);
+        }
+        const result = await service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction,
+        });
+        expect(result, label).toMatchObject({
+          status: "rejected",
+          reason: expectedReason,
+        });
+      }
+
+      expect(
+        evaluateUrgentDriverOpsInstruction(
+          derived.find((d) => d.kind === "reauth_required")!,
+          { nowMs },
+        ),
+      ).toEqual({ eligible: false, reason: "instruction_not_eligible" });
+
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when instruction authority is missing", async () => {
+      const { service, metadataFetchStub, fcmFetchStub } = createHarness({
+        instructionResolver: null,
+      });
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: deriveIncidentHoldInstruction(),
+      });
+      expect(result).toMatchObject({
+        status: "blocked",
+        reason: "instruction_authority_unavailable",
+      });
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("aborts with zero POST when reauth presence goes offline, proof task completes, or hold is released during metadata fetch", async () => {
+      const nowIso = new Date().toISOString();
+
+      // 1. reauth_required flips online -> offline
+      const online = makeOnlinePresence({ status: "online" });
+      const [reauthInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        nowIso,
+        presences: [online],
+      });
+      const reauthHarness = createHarness({
+        instructionSource: { nowIso, presences: [online] },
+        metadataFetch: async () => {
+          reauthHarness.setInstructionSource({
+            nowIso,
+            presences: [{ ...online, status: "offline" }],
+          });
+          return Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          );
+        },
+      });
+      expect(
+        await reauthHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: reauthInst!,
+        }),
+      ).toMatchObject({ status: "rejected", reason: "ineligible_before_send" });
+      expect(reauthHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      // 2. owned proof_pending completes before POST
+      const ownedTask = {
+        taskId: "task-owned-proof-2",
+        orderId: "order-owned-proof-2",
+        driverId: DRIVER_ID,
+        sourcePlatform: null,
+        status: "proof_pending",
+        acceptedAt: nowIso,
+        startedAt: nowIso,
+      } as DriverTaskRecord;
+      const [proofInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        nowIso,
+        ownedTasks: [ownedTask],
+      });
+      const proofHarness = createHarness({
+        instructionSource: { nowIso, ownedTasks: [ownedTask] },
+        metadataFetch: async () => {
+          proofHarness.setInstructionSource({
+            nowIso,
+            ownedTasks: [{ ...ownedTask, status: "completed" }],
+          });
+          return Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          );
+        },
+      });
+      expect(
+        await proofHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: proofInst!,
+        }),
+      ).toMatchObject({ status: "rejected", reason: "ineligible_before_send" });
+      expect(proofHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      // 3. incident_hold suppression released before POST
+      const hold = makeIncidentHoldSuppression();
+      const [holdInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        nowIso,
+        suppressions: [hold],
+      });
+      const holdHarness = createHarness({
+        instructionSource: { nowIso, suppressions: [hold] },
+        metadataFetch: async () => {
+          holdHarness.setInstructionSource({
+            nowIso,
+            suppressions: [
+              { ...hold, status: "released", releasedAt: nowIso },
+            ],
+          });
+          return Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          );
+        },
+      });
+      expect(
+        await holdHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: holdInst!,
+        }),
+      ).toMatchObject({ status: "rejected", reason: "ineligible_before_send" });
+      expect(holdHarness.fcmFetchStub).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("R3 payload event_id and resource identifiers", () => {
+    it("includes event_id, resource_type, and resource_id for driver-wide incident_hold without platformCode/taskId/orderId", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const suppression = makeIncidentHoldSuppression({ platformCode: null });
       const {
         service,
         auditNotificationService,
         metadataFetchStub,
         fcmFetchStub,
-      } = createHarness();
+      } = createHarness({
+        instructionSource: { suppressions: [suppression] },
+      });
 
-      const instruction = deriveIncidentHoldInstruction();
+      const instruction = deriveIncidentHoldInstruction({ platformCode: null });
       const result = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction,
-        targets: [makeActiveTarget()],
         requestId: "req-driver-push-001",
       });
 
@@ -360,11 +1284,14 @@ describe("driver urgent FCM push delivery", () => {
         status: "accepted",
         reason: null,
         instructionId: instruction.instructionId,
+        resourceType: "driver_matching_suppression",
+        resourceId: "incident:inc-urgent-001",
         driverId: DRIVER_ID,
         event: "driver.ops_instruction.incident_hold.v1",
         acceptedMessageIds: [FCM_MESSAGE_NAME],
         invalidatedDevices: [],
       });
+      expect(result.eventId).toMatch(/^evt:[0-9a-f]{32}$/);
 
       expect(metadataFetchStub).toHaveBeenCalledTimes(1);
       expect(fcmFetchStub).toHaveBeenCalledTimes(1);
@@ -385,22 +1312,18 @@ describe("driver urgent FCM push delivery", () => {
         [
           "effective_at",
           "event",
+          "event_id",
           "expires_at",
           "instruction_id",
           "kind",
-          "platform_code",
+          "resource_id",
+          "resource_type",
           "severity",
         ].sort(),
       );
-      expect(body.data.event).toBe("driver.ops_instruction.incident_hold.v1");
-      expect(body.data.kind).toBe("incident_hold");
-      expect(body.data.severity).toBe("critical");
-      expect(JSON.stringify(body.notification)).not.toContain(
-        SENSITIVE_INSTRUCTION_NOTE,
-      );
-      expect(JSON.stringify(body.data)).not.toContain(
-        SENSITIVE_INSTRUCTION_NOTE,
-      );
+      expect(body.data.event_id).toBe(result.eventId);
+      expect(body.data.resource_type).toBe("driver_matching_suppression");
+      expect(body.data.resource_id).toBe("incident:inc-urgent-001");
       expect(body.android).toEqual({
         priority: "high",
         ttl: "120s",
@@ -418,20 +1341,128 @@ describe("driver urgent FCM push delivery", () => {
       assertNoSensitiveLeaks(auditNotificationService.listAuditLogs());
     });
 
+    it("falls back to driver_ops_instruction resource for direct critical contact_ops without task/order/platform", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowIso = new Date().toISOString();
+      const contactOps: DriverOpsInstruction = {
+        instructionId: "inst:contact_ops:99",
+        kind: "contact_ops",
+        severity: "critical",
+        title: "Contact Ops",
+        message: SENSITIVE_INSTRUCTION_NOTE,
+        driverId: DRIVER_ID,
+        effectiveAt: nowIso,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        availableActions: [],
+      };
+      const { service, fcmFetchStub } = createHarness({
+        instructionSource: {},
+        directInstructions: [contactOps],
+      });
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: contactOps,
+      });
+      expect(result).toMatchObject({
+        status: "accepted",
+        resourceType: "driver_ops_instruction",
+        resourceId: "inst:contact_ops:99",
+      });
+      const data = JSON.parse(
+        String(fcmFetchStub.mock.calls[0]![1]?.body),
+      ).message.data;
+      expect(data.event_id).toMatch(/^evt:[0-9a-f]{32}$/);
+      expect(data.resource_type).toBe("driver_ops_instruction");
+      expect(data.resource_id).toBe("inst:contact_ops:99");
+      assertNoSensitiveLeaks(data);
+    });
+
+    it("generates distinct event_id values when the same instructionId recurs at different times", () => {
+      const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+      const t1 = new Date(nowMs - 10_000).toISOString();
+      const t2 = new Date(nowMs - 1_000).toISOString();
+      const p1 = makeOnlinePresence({ updatedAt: t1, lastOnlineAt: t1 });
+      const p2 = makeOnlinePresence({ updatedAt: t2, lastOnlineAt: t2 });
+      const [i1] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        nowIso: t1,
+        presences: [p1],
+      });
+      const [i2] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        nowIso: t2,
+        presences: [p2],
+      });
+
+      const e1 = evaluateUrgentDriverOpsInstruction(i1, {
+        nowMs,
+        presences: [p1],
+      });
+      const e2 = evaluateUrgentDriverOpsInstruction(i2, {
+        nowMs,
+        presences: [p2],
+      });
+
+      expect(e1.eligible).toBe(true);
+      expect(e2.eligible).toBe(true);
+      if (e1.eligible && e2.eligible) {
+        expect(e1.message.data.instruction_id).toBe(
+          e2.message.data.instruction_id,
+        );
+        expect(e1.message.data.resource_type).toBe("driver_platform_presence");
+        expect(e1.message.data.resource_id).toBe("platform:uber");
+        expect(e1.message.data.event_id).not.toBe(e2.message.data.event_id);
+      }
+    });
+
+    it("preserves safe explicit eventId and rejects unsafe eventId with zero IO", async () => {
+      const { service, fcmFetchStub, metadataFetchStub } = createHarness();
+      const instruction = deriveIncidentHoldInstruction();
+
+      const rejected = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction,
+        eventId: "bad event id with spaces",
+      });
+      expect(rejected).toMatchObject({
+        status: "rejected",
+        reason: "instruction_not_eligible",
+      });
+      expect(metadataFetchStub).not.toHaveBeenCalled();
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+
+      const accepted = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction,
+        eventId: "evt-explicit-001",
+      });
+      expect(accepted).toMatchObject({
+        status: "accepted",
+        eventId: "evt-explicit-001",
+      });
+      const data = JSON.parse(
+        String(fcmFetchStub.mock.calls[0]![1]?.body),
+      ).message.data;
+      expect(data.event_id).toBe("evt-explicit-001");
+    });
+
     it("hashes long instructionId values to stay within APNs/FCM 64-byte collapse ID limits", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
-      const { service, fcmFetchStub } = createHarness();
       const longId = `inst:suppression:${"a".repeat(90)}`;
-      const instruction: DriverOpsInstruction = {
+      const longInstruction: DriverOpsInstruction = {
         ...deriveIncidentHoldInstruction(),
         instructionId: longId,
       };
+      const { service, fcmFetchStub } = createHarness({
+        instructionSource: {},
+        directInstructions: [longInstruction],
+      });
 
       const result = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction,
-        targets: [makeActiveTarget()],
+        instruction: longInstruction,
       });
 
       expect(result.status).toBe("accepted");
@@ -443,283 +1474,6 @@ describe("driver urgent FCM push delivery", () => {
         body.android.collapse_key,
       );
       expect(body.android.collapse_key).toMatch(/^inst:[0-9a-f]{59}$/);
-    });
-
-    it("accepts all 7 derived urgent kinds plus contact_ops and device_rebind_required", () => {
-      const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
-      const nowIso = new Date(nowMs).toISOString();
-      const presence: PlatformPresenceRecord = {
-        driverId: DRIVER_ID,
-        platformCode: "uber",
-        accountId: "acc-1",
-        status: "online",
-        eligibility: "eligible",
-        tokenExpiresAt: null,
-        bindingState: "reauth_required",
-        reauthRequired: true,
-        lastOnlineAt: nowIso,
-        lastOfflineAt: null,
-        lastHeartbeatAt: nowIso,
-        updatedAt: nowIso,
-        availableActions: [],
-      };
-      const adapterStatus: PlatformPresenceAdapterStatusRecord = {
-        platformCode: "uber",
-        status: "degraded",
-        lastSyncAt: nowIso,
-        blockingReason: "degraded",
-      } as PlatformPresenceAdapterStatusRecord;
-      const taskBase = {
-        taskId: "task-urgent-1",
-        orderId: "order-urgent-1",
-        orderDomain: "forwarded",
-        sourcePlatform: "uber",
-        allowedActions: [],
-        updatedAt: nowIso,
-      } as unknown as UnifiedDriverTaskView;
-
-      const derived = deriveDriverOpsInstructions({
-        driverId: DRIVER_ID,
-        nowIso,
-        suppressions: [
-          {
-            suppressionId: "incident:inc-1",
-            driverId: DRIVER_ID,
-            platformCode: "uber",
-            reason: "incident_hold",
-            reasonMessage: "hold",
-            status: "active",
-            createdAt: nowIso,
-            releasedAt: null,
-            createdByActorId: "ops",
-            expiresAt: new Date(nowMs + 60_000).toISOString(),
-          },
-          {
-            suppressionId: "ops:ops-1",
-            driverId: DRIVER_ID,
-            platformCode: "uber",
-            reason: "manual_ops_hold",
-            reasonMessage: "suppressed",
-            status: "active",
-            createdAt: nowIso,
-            releasedAt: null,
-            createdByActorId: "ops",
-            expiresAt: new Date(nowMs + 60_000).toISOString(),
-          },
-        ],
-        presences: [presence],
-        adapterStatuses: [adapterStatus],
-        tasks: [
-          {
-            ...taskBase,
-            taskId: "task-fb",
-            requiresManualFallback: true,
-            localStatus: "sync_failed",
-          },
-          {
-            ...taskBase,
-            taskId: "task-cancel",
-            localStatus: "cancelled_by_platform",
-          },
-          {
-            ...taskBase,
-            taskId: "task-lost",
-            localStatus: "lost_race",
-          },
-          {
-            ...taskBase,
-            taskId: "task-proof",
-            localStatus: "proof_pending",
-          },
-        ],
-      });
-
-      const byKind = new Map(derived.map((item) => [item.kind, item]));
-      for (const urgentKind of [
-        "incident_hold",
-        "matching_suppressed",
-        "reauth_required",
-        "go_offline_required",
-        "manual_fallback_pending",
-        "sync_failed",
-        "cancelled_by_platform",
-      ] as const) {
-        const evalResult = evaluateUrgentDriverOpsInstruction(
-          byKind.get(urgentKind),
-          nowMs,
-        );
-        expect(evalResult.eligible).toBe(true);
-        if (evalResult.eligible) {
-          expect(evalResult.message.data.event).toBe(
-            DRIVER_URGENT_PUSH_EVENT_BY_KIND[urgentKind],
-          );
-        }
-      }
-
-      for (const directUrgentKind of [
-        "contact_ops",
-        "device_rebind_required",
-      ] as const) {
-        const evalResult = evaluateUrgentDriverOpsInstruction(
-          {
-            instructionId: `inst:${directUrgentKind}:1`,
-            kind: directUrgentKind,
-            severity: "warning",
-            title: "Direct",
-            message: "Direct",
-            driverId: DRIVER_ID,
-            effectiveAt: nowIso,
-            expiresAt: new Date(nowMs + 60_000).toISOString(),
-            availableActions: [],
-          },
-          nowMs,
-        );
-        expect(evalResult.eligible).toBe(true);
-      }
-
-      expect(
-        evaluateUrgentDriverOpsInstruction(byKind.get("lost_race"), nowMs),
-      ).toEqual({ eligible: false, reason: "instruction_not_eligible" });
-      expect(
-        evaluateUrgentDriverOpsInstruction(byKind.get("proof_required"), nowMs),
-      ).toEqual({ eligible: false, reason: "instruction_not_eligible" });
-    });
-
-    it("rejects non-urgent, info-severity, not-yet-effective, and expired instructions with zero IO", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
-      const nowMs = Date.now();
-      const { service, metadataFetchStub, fcmFetchStub } = createHarness();
-      const base = deriveIncidentHoldInstruction();
-
-      const cases: Array<[string, DriverOpsInstruction, string]> = [
-        ["kind none", { ...base, kind: "none" }, "instruction_not_eligible"],
-        [
-          "severity info",
-          { ...base, severity: "info" },
-          "instruction_not_eligible",
-        ],
-        [
-          "not yet effective",
-          {
-            ...base,
-            effectiveAt: new Date(nowMs + 10_000).toISOString(),
-            expiresAt: new Date(nowMs + 60_000).toISOString(),
-          },
-          "instruction_not_yet_effective",
-        ],
-        [
-          "expired explicit expiresAt",
-          {
-            ...base,
-            effectiveAt: new Date(nowMs - 10_000).toISOString(),
-            expiresAt: new Date(nowMs - 1_000).toISOString(),
-          },
-          "instruction_expired",
-        ],
-        [
-          "stale undated instruction beyond default TTL",
-          {
-            ...base,
-            effectiveAt: new Date(nowMs - 301_000).toISOString(),
-            expiresAt: null,
-          },
-          "instruction_expired",
-        ],
-      ];
-
-      for (const [, instruction, expectedReason] of cases) {
-        const result = await service.sendUrgentInstruction({
-          driverId: DRIVER_ID,
-          instruction,
-          targets: [makeActiveTarget()],
-        });
-        expect(result).toMatchObject({
-          status: "rejected",
-          reason: expectedReason,
-        });
-      }
-
-      expect(metadataFetchStub).not.toHaveBeenCalled();
-      expect(fcmFetchStub).not.toHaveBeenCalled();
-    });
-  });
-
-  describe("server-side identity and device ownership enforcement", () => {
-    it("rejects blank or mismatched driver identity before any IO", async () => {
-      const { service, metadataFetchStub, fcmFetchStub } = createHarness();
-      const instruction = deriveIncidentHoldInstruction();
-
-      expect(
-        await service.sendUrgentInstruction({
-          driverId: "   ",
-          instruction,
-          targets: [makeActiveTarget()],
-        }),
-      ).toMatchObject({
-        status: "rejected",
-        reason: "invalid_driver_identity",
-      });
-
-      expect(
-        await service.sendUrgentInstruction({
-          driverId: OTHER_DRIVER_ID,
-          instruction,
-          targets: [makeActiveTarget()],
-        }),
-      ).toMatchObject({
-        status: "rejected",
-        reason: "driver_identity_mismatch",
-      });
-
-      expect(metadataFetchStub).not.toHaveBeenCalled();
-      expect(fcmFetchStub).not.toHaveBeenCalled();
-    });
-
-    it("rejects cross-driver, inactive, unbound, revoked, malformed, and hash-mismatched targets with zero IO", async () => {
-      const { service, driverProfileService, metadataFetchStub, fcmFetchStub } =
-        createHarness({ bindPrimary: true, bindSecondary: true });
-      driverProfileService.recordDeviceBindingRevocation(
-        DRIVER_ID,
-        SECOND_BINDING_ID,
-        new Date().toISOString(),
-      );
-
-      const instruction = deriveIncidentHoldInstruction();
-      const result = await service.sendUrgentInstruction({
-        driverId: DRIVER_ID,
-        instruction,
-        targets: [
-          makeActiveTarget({
-            driverId: OTHER_DRIVER_ID,
-            deviceId: "other-dev",
-          }),
-          makeActiveTarget({ status: "revoked", deviceId: "revoked-dev" }),
-          makeActiveTarget({
-            bindingId: "drvbind-unbound",
-            deviceId: "unbound-dev",
-          }),
-          makeActiveTarget({
-            bindingId: SECOND_BINDING_ID,
-            deviceId: SECOND_DEVICE_ID,
-          }),
-          makeActiveTarget({ token: "bad token with spaces" }),
-          makeActiveTarget({ tokenSha256: "0".repeat(64) }),
-        ],
-      });
-
-      expect(result.status).toBe("rejected");
-      expect(result.reason).toBe("no_active_device");
-      expect(result.outcomes.map((o) => o.kind)).toEqual([
-        "device_owner_mismatch",
-        "device_inactive",
-        "device_binding_inactive",
-        "device_binding_inactive",
-        "device_token_invalid",
-        "device_token_mismatch",
-      ]);
-      expect(metadataFetchStub).not.toHaveBeenCalled();
-      expect(fcmFetchStub).not.toHaveBeenCalled();
     });
   });
 
@@ -745,11 +1499,10 @@ describe("driver urgent FCM push delivery", () => {
       const pending = service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
       });
 
       await reachedMetadata.promise;
-      driverProfileService.recordDeviceBindingRevocation(
+      driverProfileService!.recordDeviceBindingRevocation(
         DRIVER_ID,
         BINDING_ID,
         new Date().toISOString(),
@@ -766,28 +1519,11 @@ describe("driver urgent FCM push delivery", () => {
       expect(fcmFetchStub).not.toHaveBeenCalled();
     });
 
-    it("aborts send when target token rotates or instruction becomes invalid during validation", async () => {
-      const { service, fcmFetchStub } = createHarness({
-        targetResolver: {
-          resolveActiveTargets: async () => [makeActiveTarget()],
-          findTargetForValidation: async () =>
-            makeActiveTarget({ token: "rotated-new-token-must-not-replace" }),
-        },
-      });
-
-      const rotatedResult = await service.sendUrgentInstruction({
-        driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
-      });
-      expect(rotatedResult).toMatchObject({
-        status: "rejected",
-        reason: "ineligible_before_send",
-      });
-
+    it("aborts send when revalidateInstruction returns false", async () => {
+      const { service, fcmFetchStub } = createHarness();
       const revokedInstructionResult = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
         revalidateInstruction: async () => false,
       });
       expect(revokedInstructionResult).toMatchObject({
@@ -800,15 +1536,19 @@ describe("driver urgent FCM push delivery", () => {
     it("deducts validation time from TTL and rejects if expired during validation", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
-      const { service, fcmFetchStub } = createHarness();
-      const instruction = deriveIncidentHoldInstruction({
+      const suppression60 = makeIncidentHoldSuppression({
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      const { service, fcmFetchStub, setInstructionSource } = createHarness({
+        instructionSource: { suppressions: [suppression60] },
+      });
+      const instruction60 = deriveIncidentHoldInstruction({
+        expiresAt: suppression60.expiresAt ?? null,
       });
 
       const delivered = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction,
-        targets: [makeActiveTarget()],
+        instruction: instruction60,
         revalidateInstruction: async () => {
           vi.setSystemTime(Date.now() + 7_000);
           return true;
@@ -821,12 +1561,17 @@ describe("driver urgent FCM push delivery", () => {
       expect(body.android.ttl).toBe("53s");
 
       fcmFetchStub.mockClear();
+      const suppression30 = makeIncidentHoldSuppression({
+        expiresAt: new Date(Date.now() + 30_000).toISOString(),
+      });
+      setInstructionSource({ suppressions: [suppression30] });
+      const instruction30 = deriveIncidentHoldInstruction({
+        expiresAt: suppression30.expiresAt ?? null,
+      });
+
       const expiredDuringValidation = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction({
-          expiresAt: new Date(Date.now() + 30_000).toISOString(),
-        }),
-        targets: [makeActiveTarget()],
+        instruction: instruction30,
         revalidateInstruction: async () => {
           vi.setSystemTime(Date.now() + 31_000);
           return true;
@@ -849,7 +1594,6 @@ describe("driver urgent FCM push delivery", () => {
       const pendingMetadata = metadataHarness.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
         revalidateInstruction: validateSpy,
       });
       await vi.advanceTimersByTimeAsync(10_001);
@@ -878,7 +1622,6 @@ describe("driver urgent FCM push delivery", () => {
         {
           driverId: DRIVER_ID,
           instruction: deriveIncidentHoldInstruction(),
-          targets: [makeActiveTarget()],
           revalidateInstruction: () => stalledValidation.promise,
         },
       );
@@ -902,7 +1645,6 @@ describe("driver urgent FCM push delivery", () => {
       const pendingPost = postHarness.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
       });
       await vi.advanceTimersByTimeAsync(10_001);
       const postResult = await pendingPost;
@@ -1037,7 +1779,6 @@ describe("driver urgent FCM push delivery", () => {
         const result = await service.sendUrgentInstruction({
           driverId: DRIVER_ID,
           instruction: deriveIncidentHoldInstruction(),
-          targets: [makeActiveTarget()],
           onDeviceInvalidated: async (event) => {
             invalidated.push(event);
           },
@@ -1065,12 +1806,11 @@ describe("driver urgent FCM push delivery", () => {
     );
 
     it("delivers to valid second device while invalidating unregistered first device", async () => {
-      const invalidateTarget = vi.fn(async () => {});
-      const { service, auditNotificationService } = createHarness({
-        bindPrimary: true,
-        bindSecondary: true,
-        targetResolver: {
-          resolveActiveTargets: async () => [
+      const { service, auditNotificationService, invalidateTarget } =
+        createHarness({
+          bindPrimary: true,
+          bindSecondary: true,
+          targets: [
             makeActiveTarget(),
             makeActiveTarget({
               bindingId: SECOND_BINDING_ID,
@@ -1079,24 +1819,22 @@ describe("driver urgent FCM push delivery", () => {
               platform: "android",
             }),
           ],
-          invalidateTarget,
-        },
-        fcmFetch: async (_url, init) => {
-          const parsed = JSON.parse(String(init?.body));
-          if (parsed.message.token === DEVICE_TOKEN) {
-            return Response.json(
-              {
-                error: {
-                  status: "NOT_FOUND",
-                  details: [fcmError("UNREGISTERED")],
+          fcmFetch: async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body));
+            if (parsed.message.token === DEVICE_TOKEN) {
+              return Response.json(
+                {
+                  error: {
+                    status: "NOT_FOUND",
+                    details: [fcmError("UNREGISTERED")],
+                  },
                 },
-              },
-              { status: 404 },
-            );
-          }
-          return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
-        },
-      });
+                { status: 404 },
+              );
+            }
+            return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
+          },
+        });
 
       const result = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
@@ -1134,7 +1872,6 @@ describe("driver urgent FCM push delivery", () => {
         await rateLimited.service.sendUrgentInstruction({
           driverId: DRIVER_ID,
           instruction: deriveIncidentHoldInstruction(),
-          targets: [makeActiveTarget()],
         }),
       ).toMatchObject({
         status: "failed",
@@ -1156,7 +1893,6 @@ describe("driver urgent FCM push delivery", () => {
         await dateRetry.service.sendUrgentInstruction({
           driverId: DRIVER_ID,
           instruction: deriveIncidentHoldInstruction(),
-          targets: [makeActiveTarget()],
         }),
       ).toMatchObject({
         status: "failed",
@@ -1172,7 +1908,6 @@ describe("driver urgent FCM push delivery", () => {
       const malformedResult = await malformed.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
       });
       expect(malformedResult).toMatchObject({
         status: "failed",
@@ -1195,7 +1930,6 @@ describe("driver urgent FCM push delivery", () => {
       const oversizedResult = await oversized.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
         instruction: deriveIncidentHoldInstruction(),
-        targets: [makeActiveTarget()],
       });
       expect(oversizedResult).toMatchObject({
         status: "failed",
@@ -1207,7 +1941,7 @@ describe("driver urgent FCM push delivery", () => {
 
   describe("DriverProfileModule NestJS composition", () => {
     it.each([undefined, "false", "true"])(
-      "resolves DriverPushService and DRIVER_PUSH_PROVIDER with flag %s and zero HTTP",
+      "resolves DriverPushService and DRIVER_PUSH_PROVIDER with flag %s and fails closed with zero HTTP",
       async (enabled) => {
         vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, enabled);
         vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, "drts-driver-test");
@@ -1228,17 +1962,18 @@ describe("driver urgent FCM push delivery", () => {
           expect(pushService).toBeInstanceOf(DriverPushService);
           expect(provider.isConfigured()).toBe(enabled === "true");
           expect(pushService.isEnabled()).toBe(enabled === "true");
-          if (enabled !== "true") {
-            const blocked = await pushService.sendUrgentInstruction({
-              driverId: DRIVER_ID,
-              instruction: deriveIncidentHoldInstruction(),
-              targets: [makeActiveTarget()],
-            });
-            expect(blocked).toMatchObject({
-              status: "blocked",
-              reason: "configuration_blocked",
-            });
-          }
+
+          const result = await pushService.sendUrgentInstruction({
+            driverId: DRIVER_ID,
+            instruction: deriveIncidentHoldInstruction(),
+          });
+          expect(result).toMatchObject({
+            status: "blocked",
+            reason:
+              enabled === "true"
+                ? "device_authority_unavailable"
+                : "configuration_blocked",
+          });
           expect(networkTrap).not.toHaveBeenCalled();
         } finally {
           await app.close();

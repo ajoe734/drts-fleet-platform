@@ -3,6 +3,7 @@ import { Inject, Injectable, Optional } from "@nestjs/common";
 import type {
   DriverOpsInstruction,
   DriverOpsInstructionKind,
+  PlatformPresenceRecord,
 } from "@drts/contracts";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import { DriverProfileService } from "./driver-profile.service";
@@ -11,39 +12,52 @@ import {
   DRIVER_PUSH_PROVIDER,
   DRIVER_URGENT_PUSH_EVENT_BY_KIND,
   DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY,
+  isAllowedSeverityForUrgentKind,
   type DriverPushProvider,
   type DriverPushProviderResult,
   type DriverUrgentInstructionKind,
   type DriverUrgentPushMessage,
+  type DriverUrgentPushResourceType,
 } from "./driver-push.provider";
 
 export const DRIVER_PUSH_TARGET_RESOLVER = Symbol(
   "DRIVER_PUSH_TARGET_RESOLVER",
+);
+export const DRIVER_PUSH_INSTRUCTION_RESOLVER = Symbol(
+  "DRIVER_PUSH_INSTRUCTION_RESOLVER",
 );
 
 const DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS = 300;
 const MIN_URGENT_INSTRUCTION_TTL_SECONDS = 1;
 const MAX_URGENT_INSTRUCTION_TTL_SECONDS = 3600;
 const MAX_DEVICE_TOKEN_LENGTH = 4096;
+const MAX_IDENTIFIER_LENGTH = 128;
 const DEVICE_TOKEN_PATTERN = /^[\x21-\x7e]+$/;
+const SUPPRESSION_INSTRUCTION_PREFIX = "inst:suppression:";
 
 const URGENT_KIND_MAP: Record<
   DriverOpsInstructionKind,
   DriverUrgentInstructionKind | null
 > = {
   none: null,
-  lost_race: null,
-  proof_required: null,
+  sync_failed: null,
+  lost_race: "lost_race",
+  proof_required: "proof_required",
   incident_hold: "incident_hold",
-  matching_suppressed: "matching_suppressed",
+  cancelled_by_platform: "cancelled_by_platform",
   reauth_required: "reauth_required",
+  matching_suppressed: "matching_suppressed",
   go_offline_required: "go_offline_required",
   manual_fallback_pending: "manual_fallback_pending",
-  sync_failed: "sync_failed",
-  cancelled_by_platform: "cancelled_by_platform",
   contact_ops: "contact_ops",
   device_rebind_required: "device_rebind_required",
 };
+
+const TASK_SCOPED_URGENT_KINDS = new Set<DriverUrgentInstructionKind>([
+  "lost_race",
+  "proof_required",
+  "cancelled_by_platform",
+]);
 
 export interface DriverPushDeviceTarget {
   driverId: string;
@@ -69,7 +83,7 @@ export interface DriverPushDeviceTargetResolver {
     driverId: string,
     signal?: AbortSignal,
   ): Promise<readonly DriverPushDeviceTarget[]>;
-  findTargetForValidation?(
+  findTargetForValidation(
     driverId: string,
     deviceId: string,
     bindingId: string,
@@ -78,21 +92,45 @@ export interface DriverPushDeviceTargetResolver {
   invalidateTarget?(event: DriverPushDeviceInvalidationEvent): Promise<void>;
 }
 
+export interface DriverPushInstructionStateQuery {
+  driverId: string;
+  instructionId: string;
+  kind: DriverOpsInstructionKind;
+  platformCode: string | null;
+  taskId: string | null;
+  orderId: string | null;
+}
+
+export interface DriverPushInstructionStateSnapshot {
+  instruction: DriverOpsInstruction | null;
+  presences?: readonly PlatformPresenceRecord[] | undefined;
+}
+
+export interface DriverPushInstructionStateResolver {
+  resolveCurrentInstructionState(
+    query: DriverPushInstructionStateQuery,
+    signal?: AbortSignal,
+  ): Promise<DriverPushInstructionStateSnapshot | null>;
+}
+
+export interface EvaluateUrgentDriverOpsInstructionOptions {
+  nowMs?: number | undefined;
+  defaultTtlSeconds?: number | undefined;
+  presences?: readonly PlatformPresenceRecord[] | undefined;
+  eventId?: string | undefined;
+}
+
 export interface SendDriverUrgentInstructionCommand {
   driverId: string;
   instruction: DriverOpsInstruction;
-  targets?: readonly DriverPushDeviceTarget[];
+  presences?: readonly PlatformPresenceRecord[];
+  eventId?: string;
+  resolveLatestInstruction?: (
+    query: DriverPushInstructionStateQuery,
+    signal?: AbortSignal,
+  ) => Promise<DriverPushInstructionStateSnapshot | null>;
   revalidateInstruction?: (
     instruction: DriverOpsInstruction,
-    signal: AbortSignal,
-  ) => Promise<boolean>;
-  revalidateTarget?: (
-    target: {
-      driverId: string;
-      bindingId: string;
-      deviceId: string;
-      tokenSha256: string;
-    },
     signal: AbortSignal,
   ) => Promise<boolean>;
   onDeviceInvalidated?: (
@@ -104,6 +142,8 @@ export interface SendDriverUrgentInstructionCommand {
 
 export type DriverPushDeliveryRejectionReason =
   | "configuration_blocked"
+  | "device_authority_unavailable"
+  | "instruction_authority_unavailable"
   | "credential_rejected"
   | "invalid_driver_identity"
   | "driver_identity_mismatch"
@@ -133,6 +173,9 @@ export interface DriverPushDeliveryResult {
   status: "accepted" | "rejected" | "blocked" | "failed";
   reason: DriverPushDeliveryRejectionReason | null;
   instructionId: string | null;
+  eventId: string | null;
+  resourceType: DriverUrgentPushResourceType | null;
+  resourceId: string | null;
   driverId: string | null;
   event: DriverUrgentPushMessage["data"]["event"] | null;
   acceptedMessageIds: string[];
@@ -167,6 +210,26 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function isSafeIdentifier(
+  value: unknown,
+  maxLen: number = MAX_IDENTIFIER_LENGTH,
+): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxLen &&
+    value.trim() === value &&
+    DEVICE_TOKEN_PATTERN.test(value)
+  );
+}
+
+function toSafeResourceId(rawId: string): string {
+  if (isSafeIdentifier(rawId)) {
+    return rawId;
+  }
+  return `res:${sha256Hex(rawId).slice(0, 32)}`;
+}
+
 function isValidDeviceToken(token: unknown): token is string {
   return (
     typeof token === "string" &&
@@ -186,17 +249,121 @@ function clampDefaultTtlSeconds(value: number | undefined): number {
   );
 }
 
+function hasOnlinePresenceForReauth(
+  driverId: string,
+  platformCode: string | null,
+  presences: readonly PlatformPresenceRecord[] | undefined,
+): boolean {
+  if (!Array.isArray(presences) || presences.length === 0) {
+    return false;
+  }
+  return presences.some((presence) => {
+    if (!presence || typeof presence !== "object") {
+      return false;
+    }
+    if (readNonBlankString(presence.driverId) !== driverId) {
+      return false;
+    }
+    if (platformCode && presence.platformCode !== platformCode) {
+      return false;
+    }
+    if (presence.status !== "online" && presence.status !== "busy") {
+      return false;
+    }
+    if (
+      presence.bindingState === "not_bound" ||
+      presence.bindingState === "bound_offline"
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function resolveUrgentInstructionResource(
+  instruction: DriverOpsInstruction,
+  instructionId: string,
+  platformCode: string | null,
+  taskId: string | null,
+  orderId: string | null,
+): { resourceType: DriverUrgentPushResourceType; resourceId: string } {
+  if (taskId) {
+    return { resourceType: "driver_task", resourceId: toSafeResourceId(taskId) };
+  }
+  if (orderId) {
+    return { resourceType: "order", resourceId: toSafeResourceId(orderId) };
+  }
+  if (instructionId.startsWith(SUPPRESSION_INSTRUCTION_PREFIX)) {
+    const suppressionId = readNonBlankString(
+      instructionId.slice(SUPPRESSION_INSTRUCTION_PREFIX.length),
+    );
+    if (suppressionId) {
+      return {
+        resourceType: "driver_matching_suppression",
+        resourceId: toSafeResourceId(suppressionId),
+      };
+    }
+  }
+  if (platformCode) {
+    return {
+      resourceType: "driver_platform_presence",
+      resourceId: toSafeResourceId(`platform:${platformCode}`),
+    };
+  }
+  // Never derive driver push resource IDs from CrossAppResourceLink targets,
+  // which only reference management-only surfaces.
+  return {
+    resourceType: "driver_ops_instruction",
+    resourceId: toSafeResourceId(instructionId),
+  };
+}
+
+function emptyDeliveryResult(
+  status: DriverPushDeliveryResult["status"],
+  reason: DriverPushDeliveryRejectionReason,
+  driverId: string | null,
+  instructionId: string | null,
+): DriverPushDeliveryResult {
+  return {
+    status,
+    reason,
+    instructionId,
+    eventId: null,
+    resourceType: null,
+    resourceId: null,
+    driverId,
+    event: null,
+    acceptedMessageIds: [],
+    outcomes: [],
+    invalidatedDevices: [],
+  };
+}
+
 /**
  * Pure server-side eligibility & wire-message builder for formal
- * `DriverOpsInstruction` records. Never maps driver instructions onto
+ * `DriverOpsInstruction` records aligned with product amendment §4 L129-142
+ * and notification inbox contract §4 L98. Never maps driver instructions onto
  * passenger events and never copies free-form `instruction.message` text
  * onto push payloads.
  */
 export function evaluateUrgentDriverOpsInstruction(
   instruction: DriverOpsInstruction | null | undefined,
-  nowMs: number = Date.now(),
-  defaultTtlSeconds: number = DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS,
+  optionsOrNowMs: number | EvaluateUrgentDriverOpsInstructionOptions = Date.now(),
+  defaultTtlSecondsArg?: number,
 ): UrgentInstructionEvaluation {
+  const options: EvaluateUrgentDriverOpsInstructionOptions =
+    typeof optionsOrNowMs === "number"
+      ? {
+          nowMs: optionsOrNowMs,
+          ...(defaultTtlSecondsArg !== undefined
+            ? { defaultTtlSeconds: defaultTtlSecondsArg }
+            : {}),
+        }
+      : optionsOrNowMs;
+  const nowMs = options.nowMs ?? Date.now();
+  const defaultTtlSeconds =
+    options.defaultTtlSeconds ?? defaultTtlSecondsArg ?? DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS;
+
   if (!instruction || typeof instruction !== "object") {
     return { eligible: false, reason: "instruction_not_eligible" };
   }
@@ -209,12 +376,24 @@ export function evaluateUrgentDriverOpsInstruction(
   if (!urgentKind) {
     return { eligible: false, reason: "instruction_not_eligible" };
   }
+  if (!isAllowedSeverityForUrgentKind(urgentKind, instruction.severity)) {
+    return { eligible: false, reason: "instruction_not_eligible" };
+  }
+
+  const platformCode = readNonBlankString(instruction.platformCode);
+  const taskId = readNonBlankString(instruction.taskId);
+  const orderId = readNonBlankString(instruction.orderId);
+
+  if (TASK_SCOPED_URGENT_KINDS.has(urgentKind) && !taskId && !orderId) {
+    return { eligible: false, reason: "instruction_not_eligible" };
+  }
   if (
-    instruction.severity !== "warning" &&
-    instruction.severity !== "critical"
+    urgentKind === "reauth_required" &&
+    !hasOnlinePresenceForReauth(driverId, platformCode, options.presences)
   ) {
     return { eligible: false, reason: "instruction_not_eligible" };
   }
+
   const effectiveAtRaw = readNonBlankString(instruction.effectiveAt);
   if (!effectiveAtRaw) {
     return { eligible: false, reason: "instruction_not_eligible" };
@@ -253,20 +432,49 @@ export function evaluateUrgentDriverOpsInstruction(
     }
   }
 
+  const effectiveAtIso = new Date(effectiveAtMs).toISOString();
+  const expiresAtIso = new Date(expiresAtMs).toISOString();
+  const { resourceType, resourceId } = resolveUrgentInstructionResource(
+    instruction,
+    instructionId,
+    platformCode,
+    taskId,
+    orderId,
+  );
+
+  let eventId: string;
+  if (options.eventId !== undefined) {
+    if (!isSafeIdentifier(options.eventId)) {
+      return { eligible: false, reason: "instruction_not_eligible" };
+    }
+    eventId = options.eventId;
+  } else {
+    eventId = `evt:${sha256Hex(
+      JSON.stringify([
+        instructionId,
+        urgentKind,
+        resourceType,
+        resourceId,
+        effectiveAtIso,
+        expiresAtIso,
+      ]),
+    ).slice(0, 32)}`;
+  }
+
   const event = DRIVER_URGENT_PUSH_EVENT_BY_KIND[urgentKind];
   const notification =
     DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY[instruction.severity];
-  const platformCode = readNonBlankString(instruction.platformCode);
-  const taskId = readNonBlankString(instruction.taskId);
-  const orderId = readNonBlankString(instruction.orderId);
 
   const data: DriverUrgentPushMessage["data"] = {
+    event_id: eventId,
+    resource_type: resourceType,
+    resource_id: resourceId,
     instruction_id: instructionId,
     event,
     kind: urgentKind,
     severity: instruction.severity,
-    effective_at: new Date(effectiveAtMs).toISOString(),
-    expires_at: new Date(expiresAtMs).toISOString(),
+    effective_at: effectiveAtIso,
+    expires_at: expiresAtIso,
     ...(platformCode ? { platform_code: platformCode } : {}),
     ...(taskId ? { task_id: taskId } : {}),
     ...(orderId ? { order_id: orderId } : {}),
@@ -285,11 +493,26 @@ export function evaluateUrgentDriverOpsInstruction(
   };
 }
 
+function matchesInstructionQuery(
+  candidate: DriverOpsInstruction | null | undefined,
+  query: DriverPushInstructionStateQuery,
+): candidate is DriverOpsInstruction {
+  if (!candidate || typeof candidate !== "object") {
+    return false;
+  }
+  return (
+    readNonBlankString(candidate.driverId) === query.driverId &&
+    readNonBlankString(candidate.instructionId) === query.instructionId &&
+    candidate.kind === query.kind
+  );
+}
+
 /**
  * Default-off delivery service for urgent driver `DriverOpsInstruction` push
- * notifications. Validates driver identity, instruction eligibility/freshness,
- * and active device binding ownership both before credential IO and again
- * inside the provider's late pre-send validation hook.
+ * notifications. Requires server-side device target authority, profile binding
+ * authority, and live instruction state authority both before credential IO and
+ * again inside the provider's late pre-send validation hook. Caller arguments
+ * can never substitute for authoritative device or binding lookup.
  */
 @Injectable()
 export class DriverPushService {
@@ -305,6 +528,9 @@ export class DriverPushService {
     @Optional()
     @Inject(DRIVER_PUSH_TARGET_RESOLVER)
     private readonly targetResolver?: DriverPushDeviceTargetResolver,
+    @Optional()
+    @Inject(DRIVER_PUSH_INSTRUCTION_RESOLVER)
+    private readonly instructionResolver?: DriverPushInstructionStateResolver,
   ) {}
 
   isEnabled(): boolean {
@@ -312,6 +538,68 @@ export class DriverPushService {
       process.env[DRIVER_PUSH_FCM_ENABLED_ENV] === "true" &&
       this.provider.isConfigured()
     );
+  }
+
+  private hasDeviceAuthority(): boolean {
+    return Boolean(
+      this.driverProfileService &&
+        this.targetResolver &&
+        typeof this.targetResolver.resolveActiveTargets === "function" &&
+        typeof this.targetResolver.findTargetForValidation === "function",
+    );
+  }
+
+  private hasInstructionAuthority(
+    command: SendDriverUrgentInstructionCommand,
+  ): boolean {
+    return Boolean(
+      (this.instructionResolver &&
+        typeof this.instructionResolver.resolveCurrentInstructionState ===
+          "function") ||
+        typeof command.resolveLatestInstruction === "function",
+    );
+  }
+
+  private async resolveAuthoritativeInstructionState(
+    query: DriverPushInstructionStateQuery,
+    command: SendDriverUrgentInstructionCommand,
+    signal?: AbortSignal,
+  ): Promise<DriverPushInstructionStateSnapshot | null> {
+    let serverSnapshot: DriverPushInstructionStateSnapshot | null = null;
+    if (
+      this.instructionResolver &&
+      typeof this.instructionResolver.resolveCurrentInstructionState ===
+        "function"
+    ) {
+      serverSnapshot =
+        await this.instructionResolver.resolveCurrentInstructionState(
+          query,
+          signal,
+        );
+      signal?.throwIfAborted();
+      if (!serverSnapshot || !matchesInstructionQuery(serverSnapshot.instruction, query)) {
+        return null;
+      }
+    }
+
+    if (typeof command.resolveLatestInstruction === "function") {
+      const commandSnapshot = await command.resolveLatestInstruction(
+        query,
+        signal,
+      );
+      signal?.throwIfAborted();
+      if (
+        !commandSnapshot ||
+        !matchesInstructionQuery(commandSnapshot.instruction, query)
+      ) {
+        return null;
+      }
+      if (!serverSnapshot) {
+        return commandSnapshot;
+      }
+    }
+
+    return serverSnapshot;
   }
 
   async sendUrgentInstruction(
@@ -323,16 +611,12 @@ export class DriverPushService {
     const driverId = readNonBlankString(command?.driverId);
 
     if (!this.isEnabled()) {
-      const result: DriverPushDeliveryResult = {
-        status: "blocked",
-        reason: "configuration_blocked",
-        instructionId: rawInstructionId,
+      const result = emptyDeliveryResult(
+        "blocked",
+        "configuration_blocked",
         driverId,
-        event: null,
-        acceptedMessageIds: [],
-        outcomes: [],
-        invalidatedDevices: [],
-      };
+        rawInstructionId,
+      );
       this.recordAudit(result, command?.requestId);
       return result;
     }
@@ -341,61 +625,151 @@ export class DriverPushService {
       command?.instruction?.driverId,
     );
     if (!driverId || !instructionDriverId) {
-      const result: DriverPushDeliveryResult = {
-        status: "rejected",
-        reason: "invalid_driver_identity",
-        instructionId: rawInstructionId,
+      const result = emptyDeliveryResult(
+        "rejected",
+        "invalid_driver_identity",
         driverId,
-        event: null,
-        acceptedMessageIds: [],
-        outcomes: [],
-        invalidatedDevices: [],
-      };
+        rawInstructionId,
+      );
       this.recordAudit(result, command?.requestId);
       return result;
     }
 
     if (instructionDriverId !== driverId) {
-      const result: DriverPushDeliveryResult = {
-        status: "rejected",
-        reason: "driver_identity_mismatch",
-        instructionId: rawInstructionId,
+      const result = emptyDeliveryResult(
+        "rejected",
+        "driver_identity_mismatch",
         driverId,
-        event: null,
-        acceptedMessageIds: [],
-        outcomes: [],
-        invalidatedDevices: [],
-      };
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    if (!rawInstructionId) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        null,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    // Fast-reject non-urgent kinds, disallowed severities, or missing task scope
+    // before touching any server authority or network IO.
+    const hintKind = URGENT_KIND_MAP[command.instruction.kind];
+    if (
+      !hintKind ||
+      !isAllowedSeverityForUrgentKind(hintKind, command.instruction.severity) ||
+      (TASK_SCOPED_URGENT_KINDS.has(hintKind) &&
+        !readNonBlankString(command.instruction.taskId) &&
+        !readNonBlankString(command.instruction.orderId))
+    ) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    if (
+      hintKind === "reauth_required" &&
+      command.presences !== undefined &&
+      !hasOnlinePresenceForReauth(
+        driverId,
+        readNonBlankString(command.instruction.platformCode),
+        command.presences,
+      )
+    ) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    if (!this.hasDeviceAuthority()) {
+      const result = emptyDeliveryResult(
+        "blocked",
+        "device_authority_unavailable",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    if (!this.hasInstructionAuthority(command)) {
+      const result = emptyDeliveryResult(
+        "blocked",
+        "instruction_authority_unavailable",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    const query: DriverPushInstructionStateQuery = {
+      driverId,
+      instructionId: rawInstructionId,
+      kind: command.instruction.kind,
+      platformCode: readNonBlankString(command.instruction.platformCode),
+      taskId: readNonBlankString(command.instruction.taskId),
+      orderId: readNonBlankString(command.instruction.orderId),
+    };
+
+    const initialSnapshot = await this.resolveAuthoritativeInstructionState(
+      query,
+      command,
+    );
+    if (!initialSnapshot?.instruction) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        rawInstructionId,
+      );
       this.recordAudit(result, command?.requestId);
       return result;
     }
 
     const evaluation = evaluateUrgentDriverOpsInstruction(
-      command.instruction,
-      Date.now(),
-      command.defaultTtlSeconds,
+      initialSnapshot.instruction,
+      {
+        nowMs: Date.now(),
+        defaultTtlSeconds: command.defaultTtlSeconds,
+        presences: initialSnapshot.presences ?? command.presences,
+        eventId: command.eventId,
+      },
     );
     if (!evaluation.eligible) {
-      const result: DriverPushDeliveryResult = {
-        status: "rejected",
-        reason: evaluation.reason,
-        instructionId: rawInstructionId,
+      const result = emptyDeliveryResult(
+        "rejected",
+        evaluation.reason,
         driverId,
-        event: null,
-        acceptedMessageIds: [],
-        outcomes: [],
-        invalidatedDevices: [],
-      };
+        rawInstructionId,
+      );
       this.recordAudit(result, command?.requestId);
       return result;
     }
 
     const { message: wireMessage } = evaluation;
-    await this.driverProfileService?.prepareProfileAuthority(driverId);
+    const profileService = this.driverProfileService!;
+    const targetResolver = this.targetResolver!;
+
+    await profileService.prepareProfileAuthority(driverId);
+    // Always query authoritative server target resolver; never accept caller-supplied tokens.
     const candidateTargets =
-      command.targets ??
-      (await this.targetResolver?.resolveActiveTargets(driverId)) ??
-      [];
+      (await targetResolver.resolveActiveTargets(driverId)) ?? [];
 
     const outcomes: DriverPushDeviceOutcome[] = [];
     const invalidatedDevices: DriverPushDeviceInvalidationEvent[] = [];
@@ -500,6 +874,7 @@ export class DriverPushService {
         break;
       }
 
+      let expiredDuringValidation = false;
       const result = await this.provider.send(
         wireMessage,
         { deviceId: target.deviceId, token: target.token },
@@ -508,17 +883,42 @@ export class DriverPushService {
           if (!this.isEnabled()) {
             return false;
           }
+          const latestSnapshot = await this.resolveAuthoritativeInstructionState(
+            query,
+            command,
+            signal,
+          );
+          signal.throwIfAborted();
+          if (!latestSnapshot?.instruction) {
+            return false;
+          }
           const latestEvaluation = evaluateUrgentDriverOpsInstruction(
-            command.instruction,
-            Date.now(),
-            command.defaultTtlSeconds,
+            latestSnapshot.instruction,
+            {
+              nowMs: Date.now(),
+              defaultTtlSeconds: command.defaultTtlSeconds,
+              presences: latestSnapshot.presences,
+              eventId: wireMessage.data.event_id,
+            },
           );
           if (!latestEvaluation.eligible) {
+            if (latestEvaluation.reason === "instruction_expired") {
+              expiredDuringValidation = true;
+            }
+            return false;
+          }
+          if (
+            latestEvaluation.message.data.event !== wireMessage.data.event ||
+            latestEvaluation.message.data.resource_type !==
+              wireMessage.data.resource_type ||
+            latestEvaluation.message.data.resource_id !==
+              wireMessage.data.resource_id
+          ) {
             return false;
           }
           if (command.revalidateInstruction) {
             const instructionValid = await command.revalidateInstruction(
-              command.instruction,
+              latestSnapshot.instruction,
               signal,
             );
             signal.throwIfAborted();
@@ -526,71 +926,79 @@ export class DriverPushService {
               return false;
             }
           }
-          if (this.driverProfileService) {
-            await this.driverProfileService.prepareProfileAuthority(driverId);
-            signal.throwIfAborted();
-            if (
-              !this.hasActiveProfileBinding(
-                driverId,
-                target.bindingId,
-                target.deviceId,
-              )
-            ) {
-              return false;
-            }
+
+          await profileService.prepareProfileAuthority(driverId);
+          signal.throwIfAborted();
+          if (
+            !this.hasActiveProfileBinding(
+              driverId,
+              target.bindingId,
+              target.deviceId,
+            )
+          ) {
+            return false;
           }
-          if (command.revalidateTarget) {
-            const targetValid = await command.revalidateTarget(
-              {
-                driverId,
-                bindingId: target.bindingId,
-                deviceId: target.deviceId,
-                tokenSha256: target.tokenSha256,
-              },
-              signal,
-            );
-            signal.throwIfAborted();
-            if (!targetValid) {
-              return false;
-            }
-          } else if (this.targetResolver?.findTargetForValidation) {
-            const currentTarget =
-              await this.targetResolver.findTargetForValidation(
-                driverId,
-                target.deviceId,
-                target.bindingId,
-                signal,
-              );
-            signal.throwIfAborted();
-            if (
-              !currentTarget ||
-              currentTarget.driverId.trim() !== driverId ||
-              currentTarget.bindingId.trim() !== target.bindingId ||
-              currentTarget.deviceId.trim() !== target.deviceId ||
-              currentTarget.status !== "active" ||
-              !isValidDeviceToken(currentTarget.token) ||
-              currentTarget.token !== target.token ||
-              (currentTarget.tokenSha256 !== undefined &&
-                currentTarget.tokenSha256 !== target.tokenSha256)
-            ) {
-              return false;
-            }
+
+          const currentTarget = await targetResolver.findTargetForValidation(
+            driverId,
+            target.deviceId,
+            target.bindingId,
+            signal,
+          );
+          signal.throwIfAborted();
+          if (
+            !currentTarget ||
+            readNonBlankString(currentTarget.driverId) !== driverId ||
+            readNonBlankString(currentTarget.bindingId) !== target.bindingId ||
+            readNonBlankString(currentTarget.deviceId) !== target.deviceId ||
+            currentTarget.status !== "active" ||
+            !isValidDeviceToken(currentTarget.token) ||
+            currentTarget.token !== target.token ||
+            (currentTarget.tokenSha256 !== undefined &&
+              currentTarget.tokenSha256 !== target.tokenSha256)
+          ) {
+            return false;
+          }
+
+          // Final post-await authority and deadline guard immediately before POST.
+          await profileService.prepareProfileAuthority(driverId);
+          signal.throwIfAborted();
+          if (!this.isEnabled()) {
+            return false;
+          }
+          if (
+            !this.hasActiveProfileBinding(
+              driverId,
+              target.bindingId,
+              target.deviceId,
+            )
+          ) {
+            return false;
+          }
+          if (Date.parse(wireMessage.data.expires_at) <= Date.now()) {
+            expiredDuringValidation = true;
+            return false;
           }
           return true;
         },
       );
 
+      const normalizedKind: DriverPushProviderResult["kind"] =
+        result.kind === "ineligible" && expiredDuringValidation
+          ? "expired"
+          : result.kind;
+
       outcomes.push({
         deviceId: target.deviceId,
         bindingId: target.bindingId,
-        kind: result.kind,
+        kind: normalizedKind,
         messageId: result.kind === "accepted" ? result.messageId : null,
         errorCode: "errorCode" in result ? (result.errorCode ?? null) : null,
       });
 
-      if (result.kind === "accepted") {
+      if (normalizedKind === "accepted" && result.kind === "accepted") {
         acceptedMessageIds.push(result.messageId);
-      } else if (result.kind === "invalid") {
+      } else if (normalizedKind === "invalid" && result.kind === "invalid") {
         const event: DriverPushDeviceInvalidationEvent = {
           driverId,
           bindingId: target.bindingId,
@@ -601,13 +1009,16 @@ export class DriverPushService {
         };
         invalidatedDevices.push(event);
         await command.onDeviceInvalidated?.(event);
-        await this.targetResolver?.invalidateTarget?.(event);
+        await targetResolver.invalidateTarget?.(event);
       } else if (
-        result.kind === "credential_rejected" ||
-        result.kind === "configuration_blocked"
+        normalizedKind === "credential_rejected" ||
+        normalizedKind === "configuration_blocked"
       ) {
-        blockedReason = result.kind;
-      } else if (result.kind === "transient") {
+        blockedReason = normalizedKind;
+      } else if (
+        normalizedKind === "transient" &&
+        result.kind === "transient"
+      ) {
         transient = true;
         if (result.retryAfterSeconds !== undefined) {
           maxRetryAfterSeconds = Math.max(
@@ -615,60 +1026,48 @@ export class DriverPushService {
             result.retryAfterSeconds,
           );
         }
-      } else if (result.kind === "internal_error") {
+      } else if (normalizedKind === "internal_error") {
         internalError = true;
-      } else if (result.kind === "ineligible") {
+      } else if (normalizedKind === "ineligible") {
         ineligibleBeforeSend = true;
-      } else if (result.kind === "expired") {
+      } else if (normalizedKind === "expired") {
         expired = true;
         break;
       }
     }
 
+    const baseFields = {
+      instructionId: wireMessage.data.instruction_id,
+      eventId: wireMessage.data.event_id,
+      resourceType: wireMessage.data.resource_type,
+      resourceId: wireMessage.data.resource_id,
+      driverId,
+      event: wireMessage.data.event,
+      acceptedMessageIds,
+      outcomes,
+      invalidatedDevices,
+    };
+
     let deliveryResult: DriverPushDeliveryResult;
     if (acceptedMessageIds.length > 0) {
-      deliveryResult = {
-        status: "accepted",
-        reason: null,
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
-      };
+      deliveryResult = { status: "accepted", reason: null, ...baseFields };
     } else if (blockedReason) {
       deliveryResult = {
         status: "blocked",
         reason: blockedReason,
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
+        ...baseFields,
       };
     } else if (expired) {
       deliveryResult = {
         status: "rejected",
         reason: "instruction_expired",
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
+        ...baseFields,
       };
     } else if (transient) {
       deliveryResult = {
         status: "failed",
         reason: "provider_transient_error",
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
+        ...baseFields,
         ...(maxRetryAfterSeconds > 0
           ? { retryAfterSeconds: maxRetryAfterSeconds }
           : {}),
@@ -677,34 +1076,19 @@ export class DriverPushService {
       deliveryResult = {
         status: "failed",
         reason: "provider_internal_error",
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
+        ...baseFields,
       };
     } else if (ineligibleBeforeSend) {
       deliveryResult = {
         status: "rejected",
         reason: "ineligible_before_send",
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
+        ...baseFields,
       };
     } else {
       deliveryResult = {
         status: "rejected",
         reason: "no_active_device",
-        instructionId: wireMessage.data.instruction_id,
-        driverId,
-        event: wireMessage.data.event,
-        acceptedMessageIds,
-        outcomes,
-        invalidatedDevices,
+        ...baseFields,
       };
     }
 
@@ -718,7 +1102,7 @@ export class DriverPushService {
     deviceId: string,
   ): boolean {
     if (!this.driverProfileService) {
-      return true;
+      return false;
     }
     const profile = this.driverProfileService.findProfileForDriver(driverId);
     if (!profile) {
@@ -743,12 +1127,16 @@ export class DriverPushService {
       tenantId: null,
       moduleName: "driver-profile",
       actionName: "send_driver_urgent_push",
-      resourceType: "driver_ops_instruction",
-      resourceId: result.instructionId ?? "unknown",
+      resourceType: result.resourceType ?? "driver_ops_instruction",
+      resourceId: result.resourceId ?? result.instructionId ?? "unknown",
       newValuesSummary: {
         status: result.status,
         reason: result.reason,
         driverId: result.driverId,
+        instructionId: result.instructionId,
+        eventId: result.eventId,
+        resourceType: result.resourceType,
+        resourceId: result.resourceId,
         event: result.event,
         acceptedCount: result.acceptedMessageIds.length,
         invalidatedDeviceCount: result.invalidatedDevices.length,
