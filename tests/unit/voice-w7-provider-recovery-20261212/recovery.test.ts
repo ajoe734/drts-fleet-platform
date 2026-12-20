@@ -6698,10 +6698,19 @@ async function omittedTrip() {
   return { ...call, pickup, dropoff, args };
 }
 
+async function preparedOmittedTrip() {
+  const trip = await omittedTrip();
+  trip.first.propose("initial", "book", "prepare_booking", trip.args);
+  await tick();
+  expect(trip.first.outputs().at(-1)).toEqual(["book", "ok"]);
+  const original = [...trip.d.proposals.values()][0]!;
+  return { ...trip, original };
+}
+
 it.each([false, true])(
   "C02 omitted task_ref restores both selections before prepare (repeat search=%s)",
   async (repeat) => {
-    const { f, d, pickup, dropoff, search, select, reconnect } =
+    const { f, d, pickup, dropoff, args, search, select, reconnect } =
       await omittedTrip();
     const stops = [pickup, dropoff];
     if (repeat) stops.push(await select(await search("dropoff", "Elsewhere")));
@@ -6714,7 +6723,8 @@ it.each([false, true])(
     expect(searches.map((args) => args.field)).toEqual(
       stops.map((s) => s.field),
     );
-    for (const args of searches) expect(args).not.toHaveProperty("task_ref");
+    for (const search of searches)
+      expect(search).not.toHaveProperty("task_ref");
     expect(new Set(stops.map((s) => s.task_ref)).size).toBe(stops.length);
     expect(new Set(stops.map((s) => s.location_task_ref)).size).toBe(
       stops.length,
@@ -6757,11 +6767,10 @@ it.each([false, true])(
       })),
     });
     wire.propose("resumed", "book", "prepare_booking", {
+      ...args,
       pickup_location_ref: projection.tasks[0]!.locations![0]!.location_ref,
       dropoff_location_ref:
         projection.tasks.at(-1)!.locations![0]!.location_ref,
-      timing: { mode: "on_demand" },
-      passenger_count: 1,
     });
     await tick();
     expect(wire.outputs().at(-1)).toEqual(["book", "ok"]);
@@ -6769,50 +6778,241 @@ it.each([false, true])(
     expect([...d.proposals.values()]).toMatchObject([
       { locationEvidenceRefs: [pickup.location_ref, current.location_ref] },
     ]);
-    const [proposal] = d.proposals.values();
-    expect(stops.map((s) => s.task_ref)).not.toContain(proposal!.taskRef);
+    const proposal = [...d.proposals.values()][0]!;
+    expect(stops.map((s) => s.task_ref)).not.toContain(proposal.taskRef);
     expect(f.store.writes.at(-1)!.content.tasks?.at(-1)).toMatchObject({
-      taskRef: proposal!.taskRef,
-      operationRef: proposal!.operationRef,
-      activeProposalRef: proposal!.proposalRef,
+      taskRef: proposal.taskRef,
+      operationRef: proposal.operationRef,
+      activeProposalRef: proposal.proposalRef,
       status: "prepared",
     });
   },
 );
 
-it("C02 omitted task_ref restores a corrected selection on its merged draft", async () => {
-  const { d, first, pickup, dropoff, args, locate, select, reconnect } =
-    await omittedTrip();
-  first.propose("initial", "book", "prepare_booking", args);
-  await tick();
-  expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
-  const original = [...d.proposals.values()][0]!;
-  const refined = await locate({
-    mode: "refine",
-    field: "pickup",
-    location_task_ref: pickup.location_task_ref,
-    expected_resolution_version: pickup.resolution_version,
-    description: "Elsewhere",
-    clue_updates: [{ op: "set", field: "landmark", value: "Clinic" }],
+it.each(["pickup", "dropoff"] as const)(
+  "C02 omitted task_ref restores a corrected %s on its merged draft",
+  async (field) => {
+    const trip = await preparedOmittedTrip();
+    const { f, d, first, original, args, locate, select, reconnect } = trip;
+    const prior = trip[field];
+    const refined = await locate({
+      mode: "refine",
+      field,
+      location_task_ref: prior.location_task_ref,
+      expected_resolution_version: prior.resolution_version,
+      description: "Elsewhere",
+      clue_updates: [{ op: "set", field: "landmark", value: "Clinic" }],
+    });
+    const corrected = await select(refined);
+    expect(corrected).toMatchObject({
+      task_ref: prior.task_ref,
+      location_task_ref: prior.location_task_ref,
+      resolution_version: prior.resolution_version + 2,
+    });
+    expect(corrected.location_ref).not.toBe(prior.location_ref);
+    const count = f.calls.length;
+    first.propose("initial", "stale", "present_confirmation", {
+      proposal_ref: original.proposalRef,
+    });
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["stale", "rejected"]);
+    expect(f.calls).toHaveLength(count);
+    const wire = await reconnect();
+    expect(JSON.stringify(restoredProjection(wire))).not.toContain(
+      prior.location_ref,
+    );
+    const restored = restoredPreparation(wire, 2);
+    const updated = {
+      ...args,
+      task_ref: original.taskRef,
+      [`${field}_location_ref`]: corrected.location_ref,
+    };
+    expect(restored.args).toMatchObject(updated);
+    wire.propose("resumed", "renew", restored.name, restored.args);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+    expect(d.rows.size).toBe(1);
+    expect(original.status).toBe("invalidated");
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      locationEvidenceRefs: [
+        updated.pickup_location_ref,
+        updated.dropoff_location_ref,
+      ],
+    });
+  },
+);
+
+it("C02 omitted task_ref recovers a committed selection before its reply without replay", async () => {
+  const { f, d, first, dropoff, original, args, reconnect } =
+    await preparedOmittedTrip();
+  const gate = deferred();
+  onTestFinished(gate.release);
+  const execute = f.store.execute!;
+  f.store.execute = async (request) => {
+    const result = await execute(request);
+    if (request.toolCall.name === "resolve_location") await gate.ready;
+    return result;
+  };
+  const ref = dropoff.location_task_ref;
+  const count = f.calls.length;
+  const writes = f.store.writes.length;
+  first.propose("initial", "inflight", "resolve_location", {
+    mode: "select",
+    field: "dropoff",
+    location_task_ref: ref,
+    expected_resolution_version: dropoff.resolution_version,
+    candidate_ref: d.locations.get(ref)!.selectedCandidateRef,
   });
-  const corrected = await select(refined);
-  expect(corrected.location_ref).not.toBe(pickup.location_ref);
+  await tick();
+  const saved = d.locations.get(ref)!;
+  expect(saved.resolutionVersion).toBe(dropoff.resolution_version + 1);
+  expect(saved.locationRef).not.toBe(dropoff.location_ref);
+  expect(first.outputs().at(-1)?.[0]).toBe("book");
   const wire = await reconnect();
-  const restored = restoredPreparation(wire, 2);
-  expect(restored.args).toMatchObject({
+  gate.release();
+  await tick();
+  expect(restoredPreparation(wire, 2).args).toMatchObject({
+    ...args,
+    task_ref: original.taskRef,
+    dropoff_location_ref: saved.locationRef,
+  });
+  expect(f.calls.slice(count).map((c) => c.toolCall.name)).toEqual([
+    "resolve_location",
+    "get_operation_status",
+    "get_operation_status",
+    "get_operation_status",
+  ]);
+  expect(f.store.writes).toHaveLength(writes);
+  expect(wire.outputs()).toEqual([]);
+  expect(d.proposals.size).toBe(1);
+});
+
+it("C02 omitted task_ref keeps two trips separate across a correction and disconnect", async () => {
+  const { f, d, first, pickup, args, original, search, select, reconnect } =
+    await preparedOmittedTrip();
+  const otherPickup = await select(await search("pickup", "End"));
+  const otherDropoff = await select(await search("dropoff", "Start"));
+  const other = {
+    ...args,
+    pickup_location_ref: otherPickup.location_ref,
+    dropoff_location_ref: otherDropoff.location_ref,
+  };
+  first.propose("initial", "return", "prepare_booking", other);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["return", "ok"]);
+  const second = [...d.proposals.values()].at(-1)!;
+  expect(second.taskRef).not.toBe(original.taskRef);
+  expect(second.operationRef).not.toBe(original.operationRef);
+  const corrected = await select(
+    await search("pickup", "Elsewhere", pickup.task_ref),
+  );
+  expect(corrected.location_task_ref).toBe(pickup.location_task_ref);
+  const writes = f.store.writes.length;
+  const wire = await reconnect();
+  const outbound = restoredPreparation(wire, 2);
+  const inbound = restoredPreparation(wire, 5);
+  expect(outbound.args).toMatchObject({
+    ...args,
     task_ref: original.taskRef,
     pickup_location_ref: corrected.location_ref,
-    dropoff_location_ref: dropoff.location_ref,
   });
-  wire.propose("resumed", "renew", restored.name, restored.args);
+  expect(inbound.args).toMatchObject({ ...other, task_ref: second.taskRef });
+  // A collecting placeholder cannot adopt the other trip's selections.
+  wire.propose("resumed", "mix", "prepare_booking", {
+    ...other,
+    task_ref: pickup.task_ref,
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["mix", "rejected"]);
+  expect(f.store.writes).toHaveLength(writes);
+  expect(d.proposals.size).toBe(2);
+  wire.propose("resumed", "renew", outbound.name, outbound.args);
   await tick();
   expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
-  expect(d.rows.size).toBe(1);
+  expect(d.rows.size).toBe(2);
   expect(original.status).toBe("invalidated");
-  expect([...d.proposals.values()].at(-1)).toMatchObject({
-    operationRef: original.operationRef,
-    locationEvidenceRefs: [corrected.location_ref, dropoff.location_ref],
+  expect(second.status).toBe("prepared");
+});
+
+it.each([
+  "expired",
+  "other session",
+  "other task",
+  "old version",
+  "unselected",
+])(
+  "C02 omitted task_ref withholds a merged draft's unverified stop (%s)",
+  async (mode) => {
+    const { d, pickup, dropoff, locate, reconnect } =
+      await preparedOmittedTrip();
+    const row = d.locations.get(dropoff.location_task_ref)!;
+    if (mode === "expired") row.expiresAt = new Date(0).toISOString();
+    if (mode === "other session") row.voiceSessionId = "foreign";
+    if (mode === "other task") row.taskRef = pickup.task_ref;
+    if (mode === "old version") row.resolutionVersion--;
+    if (mode === "unselected") {
+      await locate({
+        mode: "refine",
+        field: "dropoff",
+        location_task_ref: dropoff.location_task_ref,
+        expected_resolution_version: dropoff.resolution_version,
+        description: "Elsewhere",
+        clue_updates: [{ op: "set", field: "landmark", value: "Clinic" }],
+      });
+    }
+    const projection = restoredProjection(await reconnect());
+    expect(JSON.stringify(projection)).not.toContain(dropoff.location_ref);
+    const draft = projection.tasks[2]!;
+    expect(draft.revalidation).toBeUndefined();
+    expect(draft.partial_preparation?.args).toMatchObject({
+      pickup_location_ref: pickup.location_ref,
+    });
+    expect(draft.partial_preparation?.args).not.toHaveProperty(
+      "dropoff_location_ref",
+    );
+    expect(d.rows.size).toBe(1);
+    expect(d.proposals.size).toBe(1);
+  },
+);
+
+it("C02 omitted task_ref rejects stale select and reuse of a bound order", async () => {
+  const { f, d, first, pickup, original, args, reconnect } =
+    await preparedOmittedTrip();
+  const row = d.locations.get(pickup.location_task_ref)!;
+  const writes = f.store.writes.length;
+  first.propose("initial", "stale", "resolve_location", {
+    mode: "select",
+    field: "pickup",
+    location_task_ref: pickup.location_task_ref,
+    expected_resolution_version: pickup.resolution_version - 1,
+    candidate_ref: row.selectedCandidateRef,
   });
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["stale", "rejected"]);
+  expect(d.locations.get(pickup.location_task_ref)).toBe(row);
+  expect(f.store.writes).toHaveLength(writes);
+  await confirmProposal(f, d, original.proposalRef);
+  const order = d.rows.get(original.operationRef)!.boundOrderId;
+  expect(order).toBeTruthy();
+  const wire = await reconnect();
+  const receipt = restoredProjection(wire).tasks[2]!;
+  expect(receipt).toMatchObject({
+    task_ref: original.taskRef,
+    status: "succeeded",
+    resource_ref: order,
+  });
+  expect(receipt.revalidation).toBeUndefined();
+  wire.propose("resumed", "retry", "prepare_booking", {
+    ...args,
+    task_ref: original.taskRef,
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["retry", "rejected"]);
+  expect(d.rows.size).toBe(1);
+  expect(d.proposals.size).toBe(1);
+  expect(original.status).toBe("consumed");
+  expect(f.store.writes).toHaveLength(writes);
 });
 
 it.each(

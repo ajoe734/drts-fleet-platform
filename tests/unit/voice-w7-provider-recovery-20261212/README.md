@@ -663,3 +663,32 @@ Codex2 退回 `138e991a4213604f7b59dff044fbf947cd1c7352`，generation `0ebb0918b
 ### 本輪證據與重跑（`e8a57799b1de` 合併 `dev`）
 
 增量證據存於主工作區 `.local/voice-w7-provider-recovery-20261212/rework-e8a57799b1/`（未複製大型歷史日誌）。最終候選 SHA、退出碼與交接身份檢查紀錄於該目錄下的 `candidate.sha`、`remote-head.txt`、`confirmed-pr.json` 與各測試日誌。
+
+## C02／V07 省略 task_ref 的選點與斷線恢復
+
+`VOICE-RECOVERY-OMITTED-TASKREF-20261220` 承接 [#4072 的 C02](https://github.com/ajoe734/drts-fleet-platform/blob/ba38f088d0754113bc508a45f8beb064e0925537/docs/03-runbooks/project-supervisor-continuation-20261220.md#c02) 與 #4070。基線為 `e2f6756b9855e9c8d8cf812bf9fb5186e1fb338d`，最小重現為 `f22fd0584c98b4f2e13cd12a64bfc9d94a7babc9`，產品修正為 `5e119f1b5f98ff9ac2df4e64b9828159a553b4c5`。最終測試版本與候選 SHA 記在本卡 handoff 和主工作區 `.local/voice-recovery-omitted-taskref-20261220/` 的 `candidate.sha`、`identity.log`。
+
+`recovery.test.ts` 的 `omittedTrip` 經 `locationCall`、正式 native route、`VoiceToolGatewayService`、`VoiceDomainToolPorts` 和 `VoiceLocationService.executeConversationalResolve`。測試用記憶體替代 PBX、provider 傳輸、HTTP、Geo 供應商與資料庫，保留工具驗證、選點、提案、快照寫入和重連投影的正式程式。資料庫鎖、唯一性及其他提案占用選點的 SQL 須由 hosted PG 驗證。
+
+| 情境／驗收項                               | 程式依據與修正                                                                                                                                                                                     | 基線與修正結果                                                                                                                     | 命令、退出碼與證據                                                                                       | 未驗項                                                                                                 |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 第二地點、同欄位重搜                       | `search` 每次省略參照都取得新的 task 和 location task。V0147 的唯一索引以 session、task、field 區分。保留 `NativeTasks.recordLocation` 的 `prior \|\| issued`。                                    | 舊版兩例均過。每次搜尋及選點皆寫快照，重連只讀。以恢復的兩個選點省略 task 準備訂車，只建立一項操作。                               | 下方專項，`baseline.log` 兩過，`focused.log` 退出 0                                                      | 真通話留 C04                                                                                           |
+| 已合併的提案更正選點後斷線                 | 提案有獨立 task，原投影只按該 task 找地點。`rememberMergedStops` 以獲准的兩個選點記住各自的定位列。`recordLocation` 和 `restoreLocation` 停用舊提案，`projectPreparation` 只取通過重新核對的欄位。 | 舊版預期新上車點卻收到原參照。修正後上下車更正都沿用原 operation。選點落地但回應中斷時，只查狀態，不重送也不加寫快照。             | 同一最小案例 `baseline.log` 1 敗 2 過，退出 1 → `corrected.log` 3 過，退出 0。擴充後見 `focused.log`     | 離線模擬斷線                                                                                           |
+| 雙趟、錯誤歸屬、版本、效期、終態           | `restoreLocation`、`projectPreparation`、`rejection` 與 gateway。只追蹤同一通話內已確認來源的定位列，保留原 task 歸屬。                                                                            | 去程更正不改回程。跨通話、錯 task、過期、舊版本、待重選時移除失效欄位，只留部分提案。拒絕過時 select、挪用另一趟選點和已綁單重試。 | `focused.log` 共 12 過，另 909 例由篩選排除。下方整體回歸 `combined.log` 10 檔 1001 過，零跳過，均退出 0 | PG 另驗                                                                                                |
+| `same_sha_independent_review_ci_dev_merge` | 分支 `codex2/voice-recovery-omitted-taskref-20261220`，PR 目標 `dev`                                                                                                                               | 本機 Worker 與測試型別、ESLint 均通過                                                                                              | 下方命令，`contracts-build.log`、`worker-typecheck.log`、`typecheck.log`、`lint.log` 均退出 0            | 待 Codex 同 SHA 獨審與 GitHub bus 收錄完整 CI、合併。本機未啟服務、PG、瀏覽器或付費 provider，未部署。 |
+
+在重現提交和候選各自執行第一條 Vitest 命令即可比較。其餘為候選的離線回歸範圍。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+src=apps/voice-media-worker/src/server/native-provider-recovery.ts
+timeout 120s pnpm exec vitest run --maxWorkers=1 "$dir" -t "C02 omitted task_ref"
+timeout 300s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 "$dir" \
+  tests/unit/voice-w7-provider-{turn,wire}-20261212 \
+  tests/unit/voice-location-select-guidance-20261216 tests/unit/voice-r03-geo-ports-20261211
+timeout 150s pnpm --filter @drts/contracts build
+timeout 180s pnpm --filter @drts/voice-media-worker typecheck
+timeout 240s pnpm exec tsc --project "$dir/tsconfig.json" --incremental false --noEmit
+timeout 180s pnpm exec eslint --max-warnings=0 "$src" "$dir/recovery.test.ts"
+timeout 90s pnpm exec prettier --check "$src" "$dir/recovery.test.ts" "$dir/README.md"
+```
