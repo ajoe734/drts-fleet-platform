@@ -444,8 +444,9 @@ function checkProofResponse(
     ) ||
     ((sameTask || (!hasReceipt && !presenceQuery)) &&
       platforms.some((code) => code !== null && code !== "drts"))
-  )
+  ) {
     return "OPS_RESOURCE_MISMATCH";
+  }
   if (!sameTask) return null;
 
   const statuses = taskStatuses(layer);
@@ -455,8 +456,9 @@ function checkProofResponse(
     orderIds.some((id) => id !== instruction.orderId) ||
     aliases(obj, "driverId").some((id) => id !== instruction.driverId) ||
     (relatedWrite && incomplete)
-  )
+  ) {
     return "OPS_RESOURCE_MISMATCH";
+  }
 
   // Historical snapshots may predate the enclosing capture or be listed
   // out of order. Compare the latest incomplete snapshot after collecting
@@ -491,8 +493,9 @@ function checkProofResponse(
       !relatedWrite &&
       !statuses.includes("completed") &&
       (queried == null || queried < timeline.created)
-    )
+    ) {
       continue;
+    }
     const completed = parseUtc(raw);
     if (
       completed === null ||
@@ -530,6 +533,19 @@ function checkRetainedResponse(
     instruction.kind === "proof_required" ? "completed" : "offline";
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
   const copies = aliases(obj, "actionReceipt");
+  // History can store an ActionReceipt directly. The resource identity
+  // distinguishes it from the shorter screen banner.
+  if (
+    aliases(obj, "actionId").length &&
+    aliases(obj, "auditId").length &&
+    aliases(obj, "resourceId").length
+  ) {
+    copies.push(obj);
+  }
+  // A nested ComplianceGateRecord also has a state and inherits the API
+  // request metadata. Only compare state on the receipt and its resource.
+  const carriesState =
+    copies.length > 0 || layer.container !== "other" || obj.meta === meta;
   // ApiSuccessEnvelope also permits the receipt on meta itself.
   if (meta) copies.push(...aliases(meta, "actionReceipt"));
   for (const raw of copies) {
@@ -580,10 +596,12 @@ function checkRetainedResponse(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
-    if (conflictsWithOpsCapture(fields, detail.screen))
+    if (conflictsWithOpsCapture(fields, detail.screen)) {
       return "OPS_CAPTURE_MISMATCH";
-    if ("state" in fields && fields.state !== expectedState)
+    }
+    if ("state" in fields && fields.state !== expectedState) {
       return "OPS_RECEIPT_MISMATCH";
+    }
     relatedWrite = true;
   }
   if (relatedWrite) {
@@ -592,10 +610,11 @@ function checkRetainedResponse(
       layer.enclosingCaptureConflict ||
       conflictsWithOpsCapture(obj, detail.screen) ||
       (meta && conflictsWithOpsCapture(meta, detail.screen))
-    )
+    ) {
       return "OPS_CAPTURE_MISMATCH";
+    }
     if (
-      ("state" in obj && obj.state !== expectedState) ||
+      (carriesState && "state" in obj && obj.state !== expectedState) ||
       (meta && "state" in meta && meta.state !== expectedState)
     ) {
       return "OPS_RECEIPT_MISMATCH";
@@ -731,7 +750,8 @@ export function checkOpsReadback(
   ) {
     return "INVALID_TASK_STATUS_TRANSITION";
   }
-  if (timeline.completedAt !== undefined)
+  if (timeline.completedAt !== undefined) {
     recordCompletedAt?.(timeline.completedAt);
+  }
   return null;
 }
