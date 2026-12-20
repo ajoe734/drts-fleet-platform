@@ -127,7 +127,13 @@ function pendingRecord(key, trigger, nowMs) {
     promise: null,
   };
   Object.defineProperty(record, "triggerSnapshot", { value: trigger });
-  attempts.set(record, { key, trigger, claimId: null, dispatchedAtMs: null });
+  attempts.set(record, {
+    key,
+    trigger,
+    claimId: null,
+    dispatchedAtMs: null,
+    phase: "reconciliation",
+  });
   return record;
 }
 
@@ -157,18 +163,15 @@ function ineligibleRecord(trigger, reason) {
   };
 }
 
-// An uncalled boundary cannot have an unknown boundary outcome. Whether a
-// sweep runs before the queued dispatch or the dispatch itself sees the late
-// clock, keep its registered key and attribute the failure to dispatch.
+// Only the verified insert winner can establish that nobody dispatched.
+// Its grant may arrive after a provisional reconciliation timeout.
 function expireUndispatched(record, nowMs) {
-  if (record.status !== "pending" || record.dispatched) return false;
   record.status = "ineligible";
   record.ok = false;
   record.firstFailedStage = "dispatch";
   record.reason = "recovery_timeout";
   record.settledAtMs = nowMs;
   record.cleanup = nowMs < record.cleanupDeadlineMs ? "clean" : "timeout";
-  return true;
 }
 
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
@@ -176,16 +179,16 @@ function expireUndispatched(record, nowMs) {
 function markTimedOutIfPending(record, nowMs) {
   if (record.status !== "pending" || nowMs < record.cleanupDeadlineMs)
     return false;
-  // A stalled read cannot prove that an earlier worker never dispatched.
+  // Until ownership is confirmed another worker may already have dispatched,
+  // even if our own first read was empty or hasn't started yet.
   const attempt = attempts.get(record);
-  if (attempt?.reconciling) {
+  if (attempt.phase === "reconciliation") {
     Object.assign(
       record,
       pendingReconciliation("reconciliation_timeout", nowMs, attempt.trigger),
     );
     return true;
   }
-  if (!record.dispatched) return expireUndispatched(record, nowMs);
   record.status = "unknown";
   record.ok = false;
   record.cleanup = "timeout";
@@ -259,7 +262,9 @@ async function settleBoundary(store, record, now, outcome, rejected, error) {
 
 function dispatch(store, record, claim, boundary, now, dispatchAtMs) {
   const snapshot = claim.trigger;
-  attempts.get(record).dispatchedAtMs = dispatchAtMs;
+  const attempt = attempts.get(record);
+  attempt.phase = "boundary";
+  attempt.dispatchedAtMs = dispatchAtMs;
   record.dispatched = true;
   record.dispatchedAtMs = dispatchAtMs;
   record.lastSuccessfulStage = "dispatched";
@@ -333,39 +338,32 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
   const { key, trigger } = attempt;
   let lastMs = record.registeredAtMs;
   const time = () => {
-    const current = Math.max(readClock(now), attempt.cancel?.atMs ?? 0);
+    const current = Math.max(
+      readClock(now),
+      attempt.cancel?.atMs ?? 0,
+      record.cleanup === "timeout" ? trigger.cleanupDeadlineMs : 0,
+    );
     if (current < lastMs) throw new RangeError("clock_regression");
     lastMs = current;
     return current;
   };
   try {
-    attempt.reconciling = true;
     let row = store.read(key);
     if (fn(row?.then)) row = await row;
-    if (record.status === "unknown") return record;
     if (readOnly || row !== null) return restore(record, row, time(), store);
 
-    attempt.reconciling = false;
     const atMs = time();
     const action = attempt.cancel
       ? "cancelled"
-      : atMs >= trigger.recoveryDeadlineMs || record.status === "ineligible"
+      : atMs >= trigger.recoveryDeadlineMs
         ? "ineligible"
         : "dispatch";
-    const claim = newClaim(
-      key,
-      trigger,
-      Math.max(atMs, record.settledAtMs ?? 0),
-      action,
-    );
-    attempt.claimId = claim.claimId;
+    const claim = newClaim(key, trigger, atMs, action);
     let acquired = store.claim(claim);
     if (fn(acquired?.then)) acquired = await acquired;
     if (typeof acquired !== "boolean") throw new Error("invalid_claim_result");
-    if (!acquired) {
-      attempt.claimId = null;
-      attempt.reconciling = true;
-    }
+    // Replays during a stalled claim must not pin the contender's proposed ID.
+    if (acquired) attempt.claimId = claim.claimId;
     row = store.read(key);
     if (fn(row?.then)) row = await row;
     const dispatchAtMs = time();
@@ -447,7 +445,9 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
   const record = pendingRecord(key, snapshot, nowMs);
   if (existing) {
     const previous = attempts.get(existing);
-    Object.assign(attempts.get(record), previous, { reconciling: true });
+    const attempt = attempts.get(record);
+    attempt.claimId = previous.claimId;
+    attempt.dispatchedAtMs = previous.dispatchedAtMs;
     if (previous.dispatchedAtMs !== null) {
       record.dispatched = true;
       record.dispatchedAtMs = previous.dispatchedAtMs;
