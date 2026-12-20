@@ -61,10 +61,12 @@ target 'DRTSDriverApp' do
   # RNFBMessaging registers for remote notifications on launch, even before JS
   # imports it. Omit both pods entirely when this build has no matching plist.
   modules = list_native_modules!(config_command)
-  unless driver_push_enabled
-    modules[:ios_packages].reject! do |package|
-      %w[@react-native-firebase/app @react-native-firebase/messaging].include?(package[:name])
-    end
+  firebase_packages = %w[@react-native-firebase/app @react-native-firebase/messaging]
+  if driver_push_enabled
+    missing = firebase_packages - modules[:ios_packages].map { |package| package[:name] }
+    raise "Missing driver push modules: #{missing.join(', ')}" unless missing.empty?
+  else
+    modules[:ios_packages].reject! { |package| firebase_packages.include?(package[:name]) }
   end
   config = link_native_modules!(modules)
 

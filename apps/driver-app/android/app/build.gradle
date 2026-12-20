@@ -8,12 +8,12 @@ def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
 // without running prebuild or copying a credential into the source tree.
 def driverGoogleServicesFile = providers.exec {
     workingDir(projectRoot)
-    commandLine("node", "--print", "require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.android.googleServicesFile || ''")
+    commandLine("node", "--print", "const input = require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.android.googleServicesFile; input ? require('node:path').resolve(input) : ''")
 }.standardOutput.asText.get().trim()
 
 if (driverGoogleServicesFile) {
     apply plugin: 'com.google.gms.google-services'
-    def servicesJson = new File(projectRoot).toPath().resolve(driverGoogleServicesFile).normalize().toFile()
+    def servicesJson = file(driverGoogleServicesFile)
     // Register after the plugin's onVariants action so its default search paths
     // cannot supersede the selected file (including stale variant-local files).
     androidComponents.onVariants(androidComponents.selector().all()) { variant ->

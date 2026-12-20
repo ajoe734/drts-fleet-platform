@@ -79,6 +79,10 @@ function iosBuild(directory: string) {
   );
   return {
     projectDir,
+    configurations: IOSConfig.XcodeUtils.getBuildConfigurationsForListId(
+      project,
+      target.buildConfigurationList,
+    ),
     bundled: join(resources, "GoogleService-Info.plist"),
     install() {
       const enabled = runNode("--print", resolver!);
@@ -190,7 +194,7 @@ describe("driver native push configuration", () => {
       client_info: { android_client_info: { package_name: "test.other" } },
     });
     writeFileSync(androidFile, JSON.stringify(data));
-    expect(androidBuildInput()).toBe(json);
+    expect(androidBuildInput()).toBe(androidFile);
     data.client[0].client_info.android_client_info.package_name =
       data.client[1].client_info.android_client_info.package_name;
     writeFileSync(androidFile, JSON.stringify(data));
@@ -241,7 +245,10 @@ describe("driver native push configuration", () => {
       expect(config.ios?.infoPlist?.UIBackgroundModes).toEqual(
         ios ? ["location", "remote-notification"] : ["location"],
       );
-      expect(androidBuildInput()).toBe(android ? json : "");
+      expect(driverAppConfig({ config }).plugins).toEqual(
+        driverAppConfig().plugins,
+      );
+      expect(androidBuildInput()).toBe(android ? androidFile : "");
       const build = iosBuild(directory);
       expect(build.install()).toBe(ios);
       build.bundle();
@@ -250,11 +257,7 @@ describe("driver native push configuration", () => {
         expect(readFileSync(build.bundled)).toEqual(readFileSync(iosFile));
       }
 
-      const project = IOSConfig.XcodeUtils.getPbxproj(appRoot);
-      const configs = IOSConfig.XcodeUtils.getBuildConfigurationsForListId(
-        project,
-        project.getFirstTarget().firstTarget.buildConfigurationList,
-      );
+      const configs = build.configurations;
       expect(configs.map(([, item]) => item.name)).toEqual([
         "Debug",
         "Release",
@@ -292,7 +295,7 @@ describe("driver native push configuration", () => {
       /if driver_push_enabled\s+\$RNFirebaseAsStaticFramework = true\s+use_frameworks! :linkage => :static/,
     );
     expect(podfile).toMatch(
-      /unless driver_push_enabled\s+modules\[:ios_packages\].reject![\s\S]+@react-native-firebase\/app @react-native-firebase\/messaging[\s\S]+link_native_modules!\(modules\)/,
+      /@react-native-firebase\/app @react-native-firebase\/messaging[\s\S]+else\s+modules\[:ios_packages\]\.reject![^\n]+firebase_packages\.include\?[\s\S]+link_native_modules!\(modules\)/,
     );
     const delegate = source("ios/DRTSDriverApp/AppDelegate.swift");
     expect(delegate).toMatch(
@@ -416,4 +419,22 @@ describe("driver native push configuration", () => {
     writeFileSync(iosFile, "not a plist");
     expect(driverAppConfig()).toEqual(disabled);
   });
+
+  it("leaves iOS unlinked for a foreign plist while keeping the valid Android input", () => {
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", androidFile);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", iosFile);
+    const plist = readFileSync(iosFile, "utf8");
+    writeFileSync(
+      iosFile,
+      plist.replace("com.cctechsupport.drts.driver", "test.other"),
+    );
+    const build = iosBuild(directory);
+    expect(build.install()).toBe(false);
+    build.bundle();
+    expect(existsSync(build.bundled)).toBe(false);
+    expect(androidBuildInput()).toBe(androidFile);
+    writeFileSync(iosFile, plist);
+    expect(() => build.bundle()).toThrow(/Run pod install again/);
+    expect(existsSync(build.bundled)).toBe(false);
+  }, 30_000);
 });

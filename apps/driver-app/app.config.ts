@@ -76,6 +76,10 @@ function matchesIosApp(contents: string, bundleIdentifier?: string) {
   );
 }
 
+function remoteNotificationModes(modes: string[] = []) {
+  return [...new Set([...modes, "remote-notification"])];
+}
+
 function configuredDriverGoogleServicesFile(
   value: string | undefined,
   matchesApp: (contents: string) => boolean,
@@ -189,12 +193,9 @@ export default function driverAppConfig(
     };
     ios.infoPlist = {
       ...ios.infoPlist,
-      UIBackgroundModes: [
-        ...new Set([
-          ...(ios.infoPlist?.UIBackgroundModes ?? []),
-          "remote-notification",
-        ]),
-      ],
+      UIBackgroundModes: remoteNotificationModes(
+        ios.infoPlist?.UIBackgroundModes,
+      ),
     };
   } else if (
     baseConfig.ios?.googleServicesFile &&
@@ -254,12 +255,9 @@ export function prepareDriverIosPush(output: string, enabled: boolean) {
     const signing = plist.parse(
       readFileSync(join(source, entitlements), "utf8"),
     );
-    metadata.UIBackgroundModes = [
-      ...new Set([
-        ...(metadata.UIBackgroundModes ?? []),
-        "remote-notification",
-      ]),
-    ];
+    metadata.UIBackgroundModes = remoteNotificationModes(
+      metadata.UIBackgroundModes,
+    );
     signing["aps-environment"] ??= "$(DRTS_APS_ENVIRONMENT)";
     writeFileSync(join(output, info), plist.build(metadata));
     writeFileSync(join(output, entitlements), plist.build(signing));
