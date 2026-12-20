@@ -269,6 +269,8 @@ const binding = [
 ];
 const common = ["stage", "sourceEventId", "occurredAt", ...binding];
 const prompt = ["readbackPlaybackId", "snapshotHash", "playbackCompletedAt"];
+// voicePbxBookingReadbackEvidenceSchema.recordedThroughMs includes playback.
+const maxRecordedThroughMs = 900_000;
 
 function timestamp(value) {
   const time = Date.parse(value);
@@ -331,7 +333,8 @@ function reconcile(context, output) {
   ]);
   // PbxCarrierDtmfEvent.occurredAt marks the END of the tone. Check
   // the start against both the sending observation and readback boundary.
-  const onset = timestamp(received.occurredAt) - received.durationMs;
+  const answer = timestamp(received.occurredAt);
+  const onset = answer - received.durationMs;
   requireEvidence(
     topology === "gateway_sip" &&
       sameCall(received) &&
@@ -349,7 +352,10 @@ function reconcile(context, output) {
         typeof received.snapshotHash === "string" &&
         /^[a-f0-9]{64}$/.test(received.snapshotHash) &&
         playback >= timestamp(context.report.started_at) &&
-        playback < timestamp(sent.occurredAt),
+        playback < timestamp(sent.occurredAt) &&
+        // Capture starts strictly before playback completes. Even without
+        // its start time, equality would leave no room for the readback.
+        answer - playback < maxRecordedThroughMs,
     );
   }
   requireEvidence(typeof received.matchesExpectedDigit === "boolean");
@@ -366,7 +372,7 @@ function reconcile(context, output) {
   requireEvidence(
     sameCall(operation) &&
       operation.receivedEventId === received.sourceEventId &&
-      timestamp(operation.occurredAt) > timestamp(received.occurredAt) &&
+      timestamp(operation.occurredAt) > answer &&
       (!booking || prompt.every((name) => operation[name] === received[name])),
   );
   output.operation =

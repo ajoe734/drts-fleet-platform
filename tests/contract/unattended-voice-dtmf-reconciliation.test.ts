@@ -468,6 +468,17 @@ describe("independently signed, de-identified operation projections", () => {
     expect(f.check(undefined, [], 0).operation).toBe("matched");
   });
 
+  it("rejects a direct SIP receipt even alongside a verified gateway", () => {
+    const f = scenario("booked", "booked", {
+      profiles: [direct, "twm_llm_twm"],
+    });
+    expect(f.check()).toMatchObject({
+      sent: "observed",
+      received: "unverified",
+      operation: "unverified",
+    });
+  });
+
   it("keeps the unchanged three-drill report unverified without observations", () => {
     const f = scenario();
     const run = f.invoke(cli, f.args);
@@ -653,6 +664,28 @@ describe("independently signed, de-identified operation projections", () => {
       });
     f.check();
   });
+  it.each([750, 900_000, 900_001, 900_750])(
+    "checks a %i ms readback-to-receipt gap inside a long report",
+    (gap) => {
+      const f = scenario("booked", "booked", {
+        profiles: ["openai_realtime"],
+        durationMs: 1_000_000,
+      });
+      const answer = 500 + gap;
+      f.events.sent.occurredAt = f.at(answer - 250);
+      f.events.received.occurredAt = f.at(answer);
+      f.events.operation.occurredAt = f.at(answer + 50);
+      if (gap === 750) {
+        expect(f.check(undefined, [], 0).operation).toBe("matched");
+      } else {
+        expect(f.check()).toMatchObject({
+          sent: "observed",
+          received: "unverified",
+          operation: "unverified",
+        });
+      }
+    },
+  );
   it.each([1200, 1250, 40001])(
     "rejects effect time %s outside causal order or report window",
     (ms) => {
