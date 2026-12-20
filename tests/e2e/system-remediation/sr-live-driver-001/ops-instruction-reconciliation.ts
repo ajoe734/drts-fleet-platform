@@ -260,7 +260,10 @@ function checkRetainedResponse(
   { obj, meta }: ResponseLayer,
   receipt: Json,
 ): string | null {
-  for (const raw of aliases(obj, "actionReceipt")) {
+  const copies = aliases(obj, "actionReceipt");
+  // ApiSuccessEnvelope also permits the receipt on meta itself.
+  if (meta) copies.push(...aliases(meta, "actionReceipt"));
+  for (const raw of copies) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return "OPS_RECEIPT_MISMATCH";
     }
@@ -280,12 +283,15 @@ function checkRetainedResponse(
     ) {
       continue;
     }
-    if (requests.some((request) => request !== receipt.requestId)) {
+    if (
+      (meta && requests.length === 0) ||
+      requests.some((request) => request !== receipt.requestId)
+    ) {
       return "OPS_RECEIPT_MISMATCH";
     }
     for (const [key, value] of Object.entries(receipt)) {
-      const copies = aliases(fields, key);
-      if (!copies.length || copies.some((copy) => copy !== value)) {
+      const values = aliases(fields, key);
+      if (!values.length || values.some((copy) => copy !== value)) {
         return "OPS_RECEIPT_MISMATCH";
       }
     }

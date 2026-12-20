@@ -97,6 +97,50 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
     expect(issue(proofCase())).toBeNull();
   });
 
+  describe("retained write response", () => {
+    const { row, readback, observedAt } = proofCase();
+    const { actionReceipt } = readback;
+    function check(
+      obj: Record<string, unknown>,
+      meta: Record<string, unknown> | null,
+    ) {
+      return checkOpsReadback(
+        row.ops_detail,
+        readback,
+        parseUtcTimestampUs(observedAt),
+        parseUtcTimestampUs,
+        [{ obj, meta }],
+      );
+    }
+
+    it("checks ApiSuccessEnvelope.meta.actionReceipt and its request", () => {
+      const meta = { requestId: actionReceipt.requestId, actionReceipt };
+      expect(check({}, meta)).toBeNull();
+      expect(check({}, { ...meta, action_receipt: { ...actionReceipt, status: "failed" } })).toBe("OPS_RECEIPT_MISMATCH");
+      expect(check({}, { ...meta, requestId: "OTHER-01" })).toBe("OPS_RECEIPT_MISMATCH");
+    });
+
+    it("requires a request ID on retained mutation metadata and checks both aliases", () => {
+      expect(check({ actionReceipt }, { timestamp: observedAt })).toBe("OPS_RECEIPT_MISMATCH");
+      expect(check({ actionReceipt }, { requestId: actionReceipt.requestId, request_id: "OTHER-01" })).toBe("OPS_RECEIPT_MISMATCH");
+      expect(check({ actionReceipt: { ...actionReceipt, audit_id: "OTHER-02" } }, null)).toBe("OPS_RECEIPT_MISMATCH");
+    });
+
+    it("allows an independent query and a distinct write but rejects shared audit identity", () => {
+      const meta = { requestId: "REQ-02" };
+      const other = {
+        ...actionReceipt,
+        actionName: "driver_accept_task",
+        auditId: "AUD-02",
+        actionId: meta.requestId,
+        requestId: meta.requestId,
+      };
+      expect(check({ taskId: "TASK-01" }, meta)).toBeNull();
+      expect(check({ actionReceipt: other }, meta)).toBeNull();
+      expect(check({ actionReceipt: { ...other, auditId: actionReceipt.auditId } }, meta)).toBe("OPS_RECEIPT_MISMATCH");
+    });
+  });
+
   it.each([
     "platform",
     "device_alias",
