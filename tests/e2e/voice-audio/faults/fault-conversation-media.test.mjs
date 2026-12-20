@@ -1953,3 +1953,233 @@ test("PR #4181 round-2 #4 and #5: barge_in rejects bidirectional replay and repo
     true,
   );
 });
+
+test("PR #4181 round-3 #1-#4: target attribution, VoiceVadEchoGate RMS monotonicity, reordered recovery checks, and callee seq completeness", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  // #1 control: prior generation THIRD/6 present, c[2] matches OLD/7 -> ok
+  const p1Ctrl = buildEchoFixture();
+  const p1CtrlD = byDir(p1Ctrl, "callee");
+  const p1CtrlC = byDir(p1Ctrl, "caller");
+  p1CtrlD[0].attribution = buildAttr(THIRD_PLAYBACK_ID, 6);
+  p1CtrlD[0].payload = sineMuLawPayload(900);
+  p1CtrlC[2].speech = {
+    ...p1CtrlC[2].speech,
+    referencePlaybackIdHash: OLD_PLAYBACK_ID,
+    referencePlaybackGeneration: OLD_PLAYBACK_GEN,
+  };
+  assert.equal(
+    assessConversationFaultMedia({ ...p1Ctrl, nowMs: 120 }).ok,
+    true,
+  );
+
+  // #1 bug: c[2] matches ONLY prior gen THIRD/6 while claiming OLD/7 -> fault/cross_playback_echo_reference
+  const p1Bug = structuredClone(p1Ctrl);
+  byDir(p1Bug, "caller")[2].payload = byDir(p1Bug, "callee")[0].payload.slice();
+  const r1Bug = assessConversationFaultMedia({ ...p1Bug, nowMs: 120 });
+  assert.equal(r1Bug.ok, false);
+  assert.equal(r1Bug.faultVerified, false);
+  assert.equal(r1Bug.stage, "fault");
+  assert.equal(r1Bug.reason, "cross_playback_echo_reference");
+  assert.deepEqual(
+    assessConversationFaultMedia({ ...p1Bug, nowMs: 120 }),
+    r1Bug,
+  );
+
+  // #1 indeterminate target control: OLD/7 constant 0x41 (zero variance) -> fault with missingObservations
+  const p1Indet = structuredClone(p1Bug);
+  const p1IndetD = byDir(p1Indet, "callee");
+  for (let k = 1; k <= 2; k += 1) p1IndetD[k].payload.fill(0x41);
+  const r1Indet = assessConversationFaultMedia({ ...p1Indet, nowMs: 120 });
+  assert.equal(r1Indet.ok, false);
+  assert.equal(r1Indet.faultVerified, false);
+  assert.equal(r1Indet.stage, "fault");
+  assert.equal(r1Indet.reason, "unreliable_echo_observation");
+  assert.ok(r1Indet.missingObservations.length > 0);
+  assert.deepEqual(
+    assessConversationFaultMedia({ ...p1Indet, nowMs: 120 }),
+    r1Indet,
+  );
+
+  // #2: hidden residual echo with speechCandidate=false (echo & barge_in), honest control, and low-volume positive control
+  for (const [kind, buildFx] of [
+    ["echo", () => buildEchoFixture()],
+    ["barge_in", () => buildBargeInFixture()],
+  ]) {
+    const p2Bug = buildFx();
+    const p2C = byDir(p2Bug, "caller");
+    const p2D = byDir(p2Bug, "callee");
+    p2D[2].payload = sineMuLawPayload(440, 2 * 160, 16000);
+    p2C[3].payload = p2D[2].payload.slice();
+    const r2Bug = assessConversationFaultMedia({ ...p2Bug, nowMs: 120 });
+    assert.equal(r2Bug.ok, false, kind);
+    assert.equal(r2Bug.faultVerified, true, kind);
+    assert.equal(r2Bug.stage, "recovery", kind);
+    assert.equal(r2Bug.reason, "contradictory_echo_observation", kind);
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...p2Bug, nowMs: 120 }),
+      r2Bug,
+      kind,
+    );
+
+    const p2Honest = structuredClone(p2Bug);
+    const p2HonestC = byDir(p2Honest, "caller");
+    const p2HonestD = byDir(p2Honest, "callee");
+    p2HonestC[3].speech = assessCallerSpeech(
+      p2HonestC[3].payload,
+      buildEchoRef(p2HonestD.slice(0, 3).map((p) => p.payload)),
+    );
+    const r2Honest = assessConversationFaultMedia({ ...p2Honest, nowMs: 120 });
+    assert.equal(r2Honest.ok, false, kind);
+    assert.equal(r2Honest.faultVerified, true, kind);
+    assert.equal(r2Honest.stage, "recovery", kind);
+    assert.equal(r2Honest.reason, "residual_echo_in_recovery_window", kind);
+
+    const p2Low = buildFx();
+    byDir(p2Low, "caller")[3].payload = sineMuLawPayload(440, 3 * 160, 200);
+    assert.equal(
+      assessConversationFaultMedia({ ...p2Low, nowMs: 120 }).ok,
+      true,
+      kind,
+    );
+  }
+
+  // #3: reordered recovery frame with invalid ref / audio contradiction vs legitimate same-gen reorder
+  for (const [kind, buildFx] of [
+    ["echo", () => buildEchoFixture()],
+    ["barge_in", () => buildBargeInFixture()],
+  ]) {
+    const p3InOrder = buildFx();
+    const p3b = byDir(p3InOrder, "caller")[3];
+    p3b.payload = sineMuLawPayload(900);
+    p3b.speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: false,
+      referencePlaybackIdHash: THIRD_PLAYBACK_ID,
+      referencePlaybackGeneration: 999,
+    };
+    const r3In = assessConversationFaultMedia({ ...p3InOrder, nowMs: 120 });
+    assert.equal(r3In.ok, false, kind);
+    assert.equal(r3In.faultVerified, true, kind);
+    assert.equal(r3In.stage, "recovery", kind);
+    assert.equal(r3In.reason, "invalid_echo_recovery_reference", kind);
+
+    const p3Swap = structuredClone(p3InOrder);
+    const sC = byDir(p3Swap, "caller");
+    [sC[2].sequenceNumber, sC[3].sequenceNumber] = [
+      sC[3].sequenceNumber,
+      sC[2].sequenceNumber,
+    ];
+    [sC[2].timestamp, sC[3].timestamp] = [sC[3].timestamp, sC[2].timestamp];
+    const r3Swap = assessConversationFaultMedia({ ...p3Swap, nowMs: 120 });
+    assert.equal(r3Swap.ok, false, kind);
+    assert.equal(r3Swap.faultVerified, true, kind);
+    assert.equal(r3Swap.stage, "recovery", kind);
+    assert.equal(r3Swap.reason, "invalid_echo_recovery_reference", kind);
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...p3Swap, nowMs: 120 }),
+      r3Swap,
+      kind,
+    );
+
+    const p3Audio = buildFx();
+    const aC = byDir(p3Audio, "caller");
+    const aD = byDir(p3Audio, "callee");
+    aC[3].payload = aD[1].payload.slice();
+    aC[3].speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: false,
+    };
+    [aC[2].sequenceNumber, aC[3].sequenceNumber] = [
+      aC[3].sequenceNumber,
+      aC[2].sequenceNumber,
+    ];
+    [aC[2].timestamp, aC[3].timestamp] = [aC[3].timestamp, aC[2].timestamp];
+    const r3Audio = assessConversationFaultMedia({ ...p3Audio, nowMs: 120 });
+    assert.equal(r3Audio.ok, false, kind);
+    assert.equal(r3Audio.faultVerified, true, kind);
+    assert.equal(r3Audio.stage, "recovery", kind);
+    assert.equal(r3Audio.reason, "contradictory_echo_observation", kind);
+
+    const p3Legit = buildFx();
+    const lC = byDir(p3Legit, "caller");
+    [lC[2].sequenceNumber, lC[3].sequenceNumber] = [
+      lC[3].sequenceNumber,
+      lC[2].sequenceNumber,
+    ];
+    [lC[2].timestamp, lC[3].timestamp] = [lC[3].timestamp, lC[2].timestamp];
+    assert.equal(
+      assessConversationFaultMedia({ ...p3Legit, nowMs: 120 }).ok,
+      true,
+      kind,
+    );
+  }
+
+  // #4: echo callee sequence gap right before checked_non_echo (complete, removed, late matching, late non-matching)
+  const p4Full = buildEchoFixture();
+  byDir(p4Full, "callee")[3].payload = byDir(
+    p4Full,
+    "caller",
+  )[4].payload.slice();
+  const r4Full = assessConversationFaultMedia({ ...p4Full, nowMs: 120 });
+  assert.equal(r4Full.ok, false);
+  assert.equal(r4Full.faultVerified, true);
+  assert.equal(r4Full.stage, "recovery");
+  assert.equal(r4Full.reason, "contradictory_echo_observation");
+
+  const p4Removed = structuredClone(p4Full);
+  const removedPkt = byDir(p4Removed, "callee")[3];
+  p4Removed.capture.packets = p4Removed.capture.packets.filter(
+    (p) => p !== removedPkt,
+  );
+  p4Removed.recovery.receivedFrameCount = 2;
+  const r4Removed = assessConversationFaultMedia({ ...p4Removed, nowMs: 120 });
+  assert.equal(r4Removed.ok, false);
+  assert.equal(r4Removed.faultVerified, true);
+  assert.equal(r4Removed.stage, "recovery");
+  assert.equal(r4Removed.reason, "missing_echo_observations");
+  assert.ok(
+    r4Removed.missingObservations.includes("complete_callee_echo_reference"),
+  );
+  assert.deepEqual(
+    assessConversationFaultMedia({ ...p4Removed, nowMs: 120 }),
+    r4Removed,
+  );
+
+  const p4LateMatch = structuredClone(p4Full);
+  byDir(p4LateMatch, "callee")[3].arrivalMs = 101;
+  p4LateMatch.capture.packets = sortPackets(p4LateMatch.capture.packets);
+  p4LateMatch.recovery.receivedFrameCount = 2;
+  const r4LateMatch = assessConversationFaultMedia({
+    ...p4LateMatch,
+    nowMs: 120,
+  });
+  assert.equal(r4LateMatch.ok, false);
+  assert.equal(r4LateMatch.faultVerified, true);
+  assert.equal(r4LateMatch.stage, "recovery");
+  assert.equal(r4LateMatch.reason, "contradictory_echo_observation");
+  assert.ok(
+    r4LateMatch.missingObservations.includes("complete_callee_echo_reference"),
+  );
+
+  const p4LateNoMatch = buildEchoFixture();
+  byDir(p4LateNoMatch, "callee")[3].arrivalMs = 101;
+  p4LateNoMatch.capture.packets = sortPackets(p4LateNoMatch.capture.packets);
+  p4LateNoMatch.recovery.receivedFrameCount = 2;
+  const r4LateNoMatch = assessConversationFaultMedia({
+    ...p4LateNoMatch,
+    nowMs: 120,
+  });
+  assert.equal(r4LateNoMatch.ok, false);
+  assert.equal(r4LateNoMatch.faultVerified, true);
+  assert.equal(r4LateNoMatch.stage, "recovery");
+  assert.equal(r4LateNoMatch.reason, "missing_echo_observations");
+  assert.ok(
+    r4LateNoMatch.missingObservations.includes(
+      "complete_callee_echo_reference",
+    ),
+  );
+});
