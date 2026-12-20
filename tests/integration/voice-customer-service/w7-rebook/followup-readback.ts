@@ -33,7 +33,7 @@ function trackingKey(keys: RebookFollowupKeys) {
 // operations in another session. Filtering on a correct projection, joining
 // through a receipt or selecting only one row would hide corrupt evidence.
 const followupSql = `
-  SELECT application_event_id, event_ref, voice_session_id, event_sequence::text,
+  SELECT application_event_id, event_ref, voice_session_id, event_sequence::text AS event_sequence,
          task_ref, operation_ref, handoff_ref, resource_version, causation_ref,
          event_type, public_projection, occurred_at, created_at
   FROM voice.application_event
@@ -93,7 +93,7 @@ export async function readRebookFollowupSnapshot(
   const client = await pool.connect();
   let committed = false;
   try {
-    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     const rows = await readRebookOperations(client, keys);
     const result = await client.query<EventRow>(followupSql, [
       keys.session.sid,

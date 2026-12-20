@@ -1,4 +1,7 @@
 import type { Pool } from "pg";
+import { describe, expect, it, vi } from "vitest";
+import type { DatabaseService } from "../../../apps/api/src/common/db";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import {
   syncRebookFollowupAfterCreation,
   readRebookFollowupOnReconnect,
@@ -8,9 +11,6 @@ import {
   readRebookFollowupSnapshot,
   type RebookFollowupObservation,
 } from "../../integration/voice-customer-service/w7-rebook/followup-readback";
-import { describe, expect, it, vi } from "vitest";
-import type { DatabaseService } from "../../../apps/api/src/common/db";
-import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { assertRebookOperationProjections } from "../../integration/voice-customer-service/w7-rebook/operation-projection";
 import type {
   RebookKeys,
@@ -37,6 +37,11 @@ const outcomes = {
     state: "failed",
     source: "application_event",
     errorCode: "ORDER_VERSION_CHANGED",
+  },
+  rejected: {
+    state: "failed",
+    source: "command_receipt",
+    errorCode: "BOOKING_REQUIREMENTS_INVALID",
   },
   drafting: { state: "drafting" },
   committed: { state: "succeeded", orderId: "new" },
@@ -124,7 +129,19 @@ function operations(status: keyof typeof outcomes): RebookRows {
       call_id: session.call_id,
     });
   }
-  if (status !== "drafting") {
+  if (status === "rejected") {
+    rows.receipts.push({
+      command_id: "rejection",
+      intent_id: keys.replacement.intentId,
+      brand_id: keys.session.brandId,
+      call_id: session.call_id,
+      action,
+      status,
+      order_id: null,
+      result_version: 2,
+      error_code: outcomes.rejected.errorCode,
+    });
+  } else if (status !== "drafting") {
     const operation_ref = keys.replacement.operationRef;
     rows.events.push({
       voice_session_id: session.voice_session_id,
@@ -253,7 +270,7 @@ function journey() {
         event_type,
         public_projection: JSON.parse(String(json)),
         occurred_at: new Date(String(timestamp)),
-        created_at: new Date(at),
+        created_at: new Date(String(timestamp)),
       };
       events.push(row);
       return { rows: [structuredClone(row)] };
@@ -329,7 +346,13 @@ describe("independent rebook follow-up", () => {
       expect(observed.replacement?.state).toBe("failed");
       assertRebookFollowupSequence(keys, [observed]);
       if (count === 0) observed.followups.pop();
-      else observed.followups.push(structuredClone(observed.followups[0]!));
+      else
+        observed.followups.push({
+          ...observed.followups[0]!,
+          applicationEventId: "extra",
+          eventSequence: 8,
+          eventRef: "duplicate",
+        });
       assertRebookOperationProjections(keys, observed);
       expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
         "follow-up count",
@@ -364,5 +387,159 @@ describe("independent rebook follow-up", () => {
     expect(replay.result.response.message).toBe(
       "原訂單已取消。新訂單已建立。後續追蹤已完成。",
     );
+  });
+});
+
+describe("independent SQL observation", () => {
+  it("checks out one read-only snapshot per call and binds both operations and the preflight identity", async () => {
+    const { observe, connect } = journey();
+    const first = await observe("failed");
+    const replay = await observe("failed");
+    expect(connect).toHaveBeenCalledTimes(2);
+    const [a, b] = await Promise.all(
+      connect.mock.results.map((call) => call.value),
+    );
+    expect(a).not.toBe(b);
+    const key =
+      "rebook_followup_a194c656bdf9195acde9a58bdd038f6485919c5af1520ea8776ebdb8aa73d2f8";
+    for (const client of [a, b]) {
+      expect(client.query.mock.calls).toEqual([
+        ["BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"],
+        [
+          expect.stringContaining("FROM voice.command_receipt"),
+          expect.any(Array),
+        ],
+        [
+          expect.stringContaining("FROM voice.application_event"),
+          [
+            "session",
+            ["op_cancel_rebook_1", "op_new_rebook_1"],
+            "rebook_1",
+            key,
+            [key + "_opened", key + "_resolved"],
+          ],
+        ],
+        ["COMMIT"],
+      ]);
+      const sql = client.query.mock.calls[2][0];
+      expect(sql).toMatch(/voice_session_id = \$1 OR operation_ref = ANY/);
+      expect(sql).toContain("public_projection->>'cancelOperationRef'");
+      expect(sql).toContain("public_projection->>'createOperationRef'");
+      expect(sql).not.toMatch(
+        /\b(INSERT|UPDATE|DELETE|DISTINCT|LIMIT|JOIN)\b/i,
+      );
+      expect(client.release).toHaveBeenCalledExactlyOnceWith(false);
+    }
+    expect(first.followups).not.toBe(replay.followups);
+    expect(first.followups[0]).not.toBe(first.result.progress.pendingEvent);
+    assertRebookFollowupSequence(keys, [first, replay]);
+  });
+
+  it("propagates a failed event SELECT and discards the open checkout", async () => {
+    const release = vi.fn();
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [operations("failed")] })
+      .mockRejectedValueOnce(new Error("event read failed"));
+    const pool = {
+      connect: async () => ({ query, release }),
+    } as unknown as Pick<Pool, "connect">;
+    await expect(readRebookFollowupSnapshot(pool, keys)).rejects.toThrow(
+      "event read failed",
+    );
+    expect(release).toHaveBeenCalledExactlyOnceWith(true);
+  });
+});
+
+describe("follow-up identity and history", () => {
+  it.each([
+    ["voiceSessionId", "other-session"],
+    ["eventRef", "wrong-ref"],
+    ["operationRef", keys.cancellation.operationRef],
+    ["taskRef", "task_rebook_other"],
+    ["resourceVersion", "2"],
+    ["handoffRef", "human"],
+    ["causationRef", "later-execution"],
+    ["eventSequence", 0],
+  ] as const)(
+    "rejects a wrong pending %s even when reported by the transaction",
+    async (field, value) => {
+      const observed = await journey().observe("failed");
+      Object.assign(observed.followups[0]!, { [field]: value });
+      Object.assign(observed.result.progress.pendingEvent!, { [field]: value });
+      expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+        /event/,
+      );
+    },
+  );
+
+  it.each([
+    ["schemaVersion", 2],
+    ["followupKey", "rebook_followup_" + "f".repeat(64)],
+    ["followupStatus", "resolved"],
+    ["brandId", "other-brand"],
+    ["attemptRef", "rebook_other"],
+    ["bookingRef", "new"],
+    ["replacementOrderId", "old"],
+    ["cancelOperationRef", keys.original.operationRef],
+    ["createOperationRef", keys.cancellation.operationRef],
+    ["formalCaseAccepted", true],
+    ["caseIntakeStatus", "accepted"],
+    ["resolvedFromEventRef", "unrelated"],
+  ] as const)(
+    "rejects pending projection drift in %s",
+    async (field, value) => {
+      const observed = await journey().observe("failed");
+      observed.followups[0]!.publicProjection[field] = value;
+      expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+        "unexpected pending event",
+      );
+    },
+  );
+
+  it.each(["cancellation", "creation"] as const)(
+    "checks the entire embedded %s receipt",
+    async (field) => {
+      const observed = await journey().observe("failed");
+      observed.followups[0]!.publicProjection[field] =
+        field === "creation" ? observed.cancellation : observed.replacement;
+      expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+        "unexpected pending event",
+      );
+    },
+  );
+
+  it("requires both validated public views to belong to the original task", async () => {
+    const observed = await journey().observe("failed");
+    observed.replacement!.taskRef = "task_rebook_foreign";
+    assertRebookOperationProjections(keys, observed);
+    expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+      "create task",
+    );
+  });
+
+  it("catches an extra opening from another session on replay", async () => {
+    const { observe } = journey();
+    const first = await observe("failed");
+    const replay = await observe("failed");
+    replay.followups.push({
+      ...first.followups[0]!,
+      voiceSessionId: "foreign",
+      eventRef: "extra",
+      applicationEventId: "extra",
+    });
+    expect(() => assertRebookFollowupSequence(keys, [first, replay])).toThrow(
+      "follow-up count",
+    );
+  });
+
+  it("never silently replaces a terminal failure with success on the same proposal", async () => {
+    const { observe } = journey();
+    const failed = await observe("failed");
+    const overwritten = await observe("committed");
+    expect(() =>
+      assertRebookFollowupSequence(keys, [failed, overwritten]),
+    ).toThrow("events row lost or changed");
   });
 });
