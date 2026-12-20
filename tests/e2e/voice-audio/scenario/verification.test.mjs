@@ -4553,6 +4553,39 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     verifyProposalLifecycle({ ...rejectOpts, events: rejected }).passed,
     false,
   );
+  // Every adjacent readback needs its own correction and complete fresh tool round.
+  for (const decision of ["reject", "confirm", null]) {
+    const skipped = structuredClone(multipleCorrections).filter(
+      (e) => !["t9", "t10", "t11"].includes(e.toolCallIdHash),
+    );
+    const intermediate = skipped.find((e) => e.atMs === 31);
+    if (decision) intermediate.decision = decision;
+    else skipped.splice(skipped.indexOf(intermediate), 1);
+    assert.equal(runTimeline(skipped).rejections.length, 0);
+    assert.equal(check(skipped), false);
+  }
+  // A final rejection needs its own post-readback, post-decision response.
+  const validReject = structuredClone(rejected);
+  validReject.find((e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed").proposalVersion = 2;
+  assert.equal(verifyProposalLifecycle({ ...rejectOpts, events: validReject }).passed, true);
+  for (const missing of [true, false]) {
+    const bad = structuredClone(validReject).filter(
+      (e) => !missing || e.toolCallIdHash !== "t7",
+    );
+    if (!missing) {
+      bad.find((e) => e.toolCallIdHash === "t7" && e.type === "tool_call_started").atMs = 27;
+      bad.sort((a, b) => a.atMs - b.atMs);
+    }
+    assert.equal(runTimeline(bad).rejections.length, 0);
+    assert.equal(verifyProposalLifecycle({ ...rejectOpts, events: bad }).passed, false);
+    assert.equal(verifyScenarioRun({ caseId: "VA-C03", callIdHash, events: bad, proposal: rejectOpts, requireCleanTeardown: true }).passed, false);
+  }
+  for (const field of [{ operationIdHash: "old-op" }, { playbackIdHash: "pb1", playbackGeneration: 1 }]) {
+    const bad = structuredClone(original);
+    Object.assign(bad.find((e) => e.toolCallIdHash === "t6" && e.type === "tool_call_completed"), field);
+    assert.equal(runTimeline(bad).rejections.length, 0);
+    assert.equal(check(bad), false);
+  }
 });
 
 test("C04 every correction and replay must match the active round and operation", () => {
@@ -4689,6 +4722,22 @@ test("C04 every correction and replay must match the active round and operation"
   assert.equal(aggregate(invalid), false);
 });
 
+test("C04 presentation completion is side-effect free and playback-bound", () => {
+  for (const mode of ["confirm", "reject"]) {
+    for (const field of [
+      { operationIdHash: "old-op" },
+      { playbackIdHash: "other-playback", playbackGeneration: 9 },
+    ]) {
+      const { confirm, reject } = c04Pair();
+      const call = mode === "confirm" ? confirm : reject;
+      Object.assign(call.events[12], field);
+      assert.equal(runTimeline(call.events).rejections.length, 0);
+      assert.equal(verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed, false);
+      assert.equal(verifyScenarioRun({ caseId: "VA-B01", callIdHash: call.callIdHash, events: call.events, confirmation: { ...call, mode }, requireCleanTeardown: true }).passed, false);
+    }
+  }
+});
+
 test("H08 strict mode counts a rejected ACK of the same attempt", () => {
   const events = [
     ...readyEvents("A"),
@@ -4744,6 +4793,16 @@ test("H08 strict mode counts a rejected ACK of the same attempt", () => {
       }).passed,
       true,
     );
+  }
+  for (const [event, expected] of [
+    [{ type: "proposal_presented", callIdHash: "A", atMs: 50, proposalIdHash: "p", playbackIdHash: "pb", proposalVersion: 1, expiresMs: 50 }, true],
+    [{ ...events[5], atMs: 50, queueIdHash: undefined }, false],
+  ]) {
+    const seq = events.toSpliced(-1, 0, event);
+    for (const input of [{ events: seq }, { executionResult: runTimeline(seq) }]) {
+      assert.equal(verifyHandoffLifecycle({ ...opts, ...input }).passed, expected);
+      assert.equal(verifyScenarioRun({ caseId: "VA-H08", callIdHash: "A", tools: false, handoff: opts, ...input }).passed, expected);
+    }
   }
   for (const atMs of [39, 40]) {
     const seq = events.toSpliced(-1, 0, { ...events.at(-1), atMs });
