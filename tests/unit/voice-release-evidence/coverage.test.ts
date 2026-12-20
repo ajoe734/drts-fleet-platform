@@ -2670,3 +2670,237 @@ it("keeps a shared negative check and a scoped failure distinct", () => {
   ]);
   expect(reconcileReleaseCoverage(input).verified).toBe(2);
 });
+
+const runLink = "[run 48190712412](" + jobUrl.split("/job/")[0] + ")";
+
+it.each([
+  runLink + " " + jobLink,
+  "run 48190712412",
+  "job 147919748304",
+  "result=`success`",
+  "status=**completed**",
+  "proof: " + runLink + " → " + jobLink,
+  jobUrl + " " + runLink,
+  runLink + " result=success",
+])("requires A06 reconciliation alongside %s", (source) => {
+  const input = example("VA-A06");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-A06",
+  )!.observed_effects!;
+  effects.domain_receipts_verified = ["migration=dry_run", source];
+  expect(item(input, "VA-A06", db)).toMatchObject({
+    status: "unknown",
+    gaps: ["observed_effects.domain_receipts_verified"],
+  });
+  effects.domain_receipts_verified.push(
+    "pre_post_row_count_conservation=verified " + runLink,
+  );
+  expect(item(input, "VA-A06", db).verified).toBe(true);
+});
+
+it.each([
+  "checkout_sha=" + "e".repeat(40),
+  "config_version=other",
+  "execution=simulated",
+  "samples=0",
+])(
+  "checks inline source claims without changing the ledger for %s",
+  (entry) => {
+    const input = example("VA-A06");
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === "VA-A06",
+    )!.observed_effects!;
+    const [key, value] = entry.split("=");
+    for (const formatted of [
+      "`" + entry + "`",
+      "**" + entry + "**",
+      key + "=`" + value + "`",
+    ]) {
+      effects.domain_receipts_verified = [
+        "migration=dry_run",
+        "pre_post_row_count_conservation=verified",
+        formatted,
+      ];
+      expect(item(input, "VA-A06", db).gaps).toContain(key);
+      expect(effects.domain_receipts_verified.at(-1)).toBe(formatted);
+    }
+  },
+);
+
+it.each([
+  ["VA-R01", "tool_calls_observed", ["`skipped`"]],
+  ["VA-R01", "tool_calls_observed", ["`resolve_location(query=x)=simulated`"]],
+  [
+    "VA-R01",
+    "tool_calls_observed",
+    ["resolve_location(query=x)=**preflight**"],
+  ],
+  ["VA-R01", "negative_assertions_checked", ["`negative_1=fail`"]],
+  ["VA-R01", "negative_assertions_checked", ["negative_1=`fail`"]],
+  ["VA-R05", "media_and_handoff_verified", "`preflight`"],
+] as const)("checks inline outcomes on %s %s %j", (id, field, entries) => {
+  const input = example(id);
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  Object.assign(effects, { [field]: entries });
+  expect(item(input, id, d2).gaps).toContain("observed_effects." + field);
+  effects.tool_calls_observed = ["`resolve_location(query=simulated)=failed`"];
+  effects.negative_assertions_checked = ["negative_1=pass"];
+  effects.media_and_handoff_verified = "timeline";
+  expect(item(input, id, d2).verified).toBe(true);
+});
+
+it.each([
+  ["human_rater_verdict=not_run", "not_run"],
+  ["human_rater_verdict=failed", "failed"],
+  ["human_rater_verdict=skipped", "not_run"],
+  ["status=blocked", "blocked"],
+  ["status=not_run", "not_run"],
+  ["`status=failed`", "failed"],
+  ["provider_path=audio_sip", "unknown"],
+  ["artifact.kind=media_handoff_proof", "unknown"],
+  ["samples=2", "unknown"],
+] as const)(
+  "keeps a human measurement contradiction local to its primary for %s",
+  (entry, status) => {
+    const id = "VA-C06";
+    const input = example(id);
+    const h = input.receipts.find((r) => r.level === human)!;
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    effects.domain_receipts_verified = ["snapshot", ...measurement(h), entry];
+    const result = reconcileReleaseCoverage(input);
+    expect(result.verified).toBe(3);
+    expect(
+      result.cases
+        .find((c) => c.case_id === id)!
+        .items.find((i) => i.level === human),
+    ).toMatchObject({
+      verified: false,
+      status,
+      unexecuted: status === "not_run",
+    });
+    expect(result.unexecuted.includes(id + "/" + human)).toBe(
+      status === "not_run",
+    );
+    expect(item(input, id, phone).verified).toBe(true);
+    effects.domain_receipts_verified = [
+      "snapshot",
+      ...measurement(h),
+      "artifact.kind=human_rater_sheet",
+      "samples=1",
+      "human_rater_verdict=passed",
+    ];
+    expect(reconcileReleaseCoverage(input).verified).toBe(4);
+  },
+);
+
+it.each(["domain_receipts_verified", "tool_calls_observed"] as const)(
+  "cannot borrow %s from another D2 attempt",
+  (field) => {
+    const id = "VA-R06";
+    const input = example(id);
+    const d = input.receipts.find((r) => r.level === db)!;
+    const p = input.receipts.find((r) => r.level === d2)!;
+    p.run_id = "456";
+    const row = input.ledger.records.find((r) => r.case_id === id)!;
+    const artifact = {
+      ...row.artifacts.find((a) => a.sha256 === p.artifact.sha256)!,
+      immutable_ref: "urn:test:another",
+      sha256: hash("other"),
+    };
+    row.artifacts.push(artifact);
+    input.store.set(artifact.immutable_ref, Buffer.from("other"));
+    const other = { ...p, run_id: "789", artifact };
+    const effects = row.observed_effects!;
+    const outcome = "restored_snapshot_and_receipts=verified";
+    const first = [...measurement(d), "db_receipt=verified", ...measurement(p)];
+    for (const second of [
+      measurement(other),
+      measurement({ ...other, run_id: p.run_id }),
+      measurement(other).slice(0, 4),
+    ]) {
+      effects[field] = [...first, ...second, outcome];
+      expect(item(input, id, d2).gaps).toEqual(["observed_effects." + field]);
+      expect(reconcileReleaseCoverage(input).verified).toBe(2);
+      effects[field] = [...first, outcome, ...second, "status=not_run"];
+      expect(reconcileReleaseCoverage(input).verified).toBe(3);
+      effects[field] = [
+        "shared_observation",
+        ...first,
+        ...second,
+        "status=not_run",
+      ];
+      expect(reconcileReleaseCoverage(input).verified).toBe(3);
+    }
+  },
+);
+
+it.each([
+  "candidate_sha",
+  "config_version",
+  "deployed_sha",
+  "run_id",
+  "product_ref",
+] as const)(
+  "checks deployment.%s on a unique execution without requiring extra headers",
+  (key) => {
+    const input = example("VA-A06");
+    const r = input.receipts[0]!;
+    r.environment = "deployed";
+    const deployment = input.deployments[0]!;
+    r.deployment = { ...deployment };
+    const effects = input.ledger.records.find(
+      (row) => row.case_id === r.case_id,
+    )!.observed_effects!;
+    for (const prefix of [[], ["level=" + r.level]]) {
+      effects.domain_receipts_verified = [
+        "pre_post_row_count_conservation=verified",
+        ...prefix,
+        "environment=deployed",
+        "run_id=123",
+        "deployment.run_id=987",
+        "deployment.product_ref=test-product",
+        "deployment." + key + "=" + deployment[key],
+      ];
+      expect(item(input, r.case_id, db).verified).toBe(true);
+      effects.domain_receipts_verified.pop();
+      effects.domain_receipts_verified.push(
+        "deployment." +
+          key +
+          "=" +
+          (key.endsWith("sha") ? "e".repeat(40) : "other"),
+      );
+      expect(item(input, r.case_id, db).gaps).toContain("deployment");
+    }
+  },
+);
+
+it("separates mixed headers after a primary but keeps adjacent contradictions", () => {
+  const id = "VA-L01";
+  const input = example(id);
+  const d = input.receipts.find((r) => r.level === db)!;
+  const t = input.receipts.find((r) => r.level === phone)!;
+  t.run_id = "456";
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  const variants = (r: LevelReceipt) => [
+    measurement(r).slice(1),
+    measurement(r).filter((_, index) => index !== 1),
+    measurement(r),
+  ];
+  for (const first of variants(d))
+    for (const second of variants(t)) {
+      effects.domain_receipts_verified = ["snapshot", ...first, ...second];
+      expect(reconcileReleaseCoverage(input).verified).toBe(4);
+    }
+  effects.domain_receipts_verified = [
+    "snapshot",
+    "level=" + db,
+    ...measurement(t).slice(1),
+  ];
+  expect(reconcileReleaseCoverage(input).verified).toBe(2);
+});
