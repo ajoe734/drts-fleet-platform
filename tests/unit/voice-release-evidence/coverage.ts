@@ -14,6 +14,7 @@ import {
 import {
   reconcileEvidenceBatch,
   selectTelephonyCases,
+  TELEPHONY_OWNER_TASK_ID,
   type Cases86File,
   type EvidenceArtifact,
   type EvidenceClass,
@@ -235,6 +236,10 @@ function artifactHash(store: CoverageInput["store"], ref: string) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function projectionKey(id: string, kind: string, ref: string) {
+  return JSON.stringify([id, kind, ref]);
+}
+
 // Consume each owner's public result. These are additional vetoes only.
 // In particular an empty violations/issues list is never a level receipt.
 function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
@@ -252,9 +257,27 @@ function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
       artifactSha256: (_id, _kind, ref) => artifactHash(store, ref),
     },
   );
+  // Keep the very same projections checked by LangGeoQA. Its D1 proof
+  // is the tool trace, while release requires a separate audit primary.
+  const geoLevels = new Map<string, readonly string[]>();
+  const reader = input.langGeo;
   const geo = reconcileLangGeoEvidence(
     ledger,
-    pins && input.langGeo ? { ...input.langGeo, ...pins } : null,
+    pins && reader
+      ? {
+          ...reader,
+          ...pins,
+          resolveArtifact(id, kind, ref) {
+            const projection = reader.resolveArtifact(id, kind, ref);
+            if (Array.isArray(projection?.evidence_levels))
+              geoLevels.set(
+                projectionKey(id, kind, ref),
+                projection.evidence_levels,
+              );
+            return projection;
+          },
+        }
+      : null,
   );
   const gaps = new Map<string, string[]>();
   for (const row of [...journey.cases, ...geo.cases]) {
@@ -298,7 +321,7 @@ function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
       gaps.set(row.case_id, row.issues);
     }
   }
-  return gaps;
+  return { gaps, geoLevels };
 }
 
 const load = createRequire(import.meta.url);
@@ -604,14 +627,20 @@ function phonePrimary(
   if (record.full_acceptance_owner === "VCS-LANGGEOQA-001")
     return member.kind === "media_handoff_proof";
   const call =
-    record.full_acceptance_owner === "VCS-TELEPHONY-001"
+    record.full_acceptance_owner === TELEPHONY_OWNER_TASK_ID
       ? calls?.[record.case_id]
       : undefined;
   if (call)
     return (
       member.kind === "controlled_audio_recording" &&
       call.tier === "D3_live_telephony_pstn" &&
-      call.recordingDigestMatches &&
+      // The owner checks bridge and lease requirements when connected.
+      // A queued call still needs an attributable independent digest.
+      call.sameCase === true &&
+      call.sameCandidateSha === true &&
+      call.sameAttempt === true &&
+      call.independentlyReviewed === true &&
+      call.recordingDigestMatches === true &&
       member.sha256 === call.expectedRecordingSha256
     );
   return record.artifacts.filter((a) => a.kind === member.kind).length === 1;
@@ -621,6 +650,7 @@ function receiptGaps(
   r: LevelReceipt,
   record: EvidenceRecord | undefined,
   calls: CoverageInput["calls"],
+  geoLevels: ReadonlyMap<string, readonly string[]>,
 ) {
   const gaps: string[] = [];
   if (
@@ -641,6 +671,10 @@ function receiptGaps(
     member.sha256 !== a.sha256 ||
     member.kind !== a.kind ||
     !kinds[r.level].includes(a.kind) ||
+    (record.full_acceptance_owner === "VCS-LANGGEOQA-001" &&
+      !geoLevels
+        .get(projectionKey(r.case_id, a.kind, a.immutable_ref))
+        ?.includes(r.level)) ||
     (r.level === "D3_live_telephony_pstn" &&
       !phonePrimary(record, member, calls)) ||
     (r.level.startsWith("D3") &&
@@ -710,7 +744,7 @@ export function reconcileReleaseCoverage(
   const conflicts = new Set<string>();
   for (const [ref, group] of attachments)
     if (ref && new Set(group.map((a) => a.sha256)).size > 1) conflicts.add(ref);
-  const checks = ownerChecks(input, frozen);
+  const { gaps: checks, geoLevels } = ownerChecks(input, frozen);
   const audio = reconcileMilestoneEvidence(
     loadCaseMap(),
     input.audioAttempts ?? [],
@@ -803,7 +837,7 @@ export function reconcileReleaseCoverage(
       else if (source.status !== "passed")
         missing.push("receipt." + (statusOf(source.status) ?? "invalid"));
       else {
-        missing.push(...receiptGaps(source, record, input.calls));
+        missing.push(...receiptGaps(source, record, input.calls, geoLevels));
         if (
           refs.get(source.artifact?.immutable_ref)?.length !== 1 ||
           hashes.get(source.artifact?.sha256)?.length !== 1 ||
