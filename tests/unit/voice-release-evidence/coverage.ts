@@ -113,6 +113,8 @@ export type LevelReceipt = Versions & {
   execution: "measured" | "skipped" | "preflight" | "simulated";
   samples: number;
   pr_candidate_sha: string;
+  merge_sha?: string;
+  manifest_ref?: string;
   candidate_sha: string;
   checkout_sha: string;
   run_id: string;
@@ -155,7 +157,9 @@ function known(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value === value.trim() &&
-    !/^(?:|unknown|pending|unset|null|undefined|missing|none|absent|n\/a|not[ _-]?(?:set|available|provided|applicable))$/i.test(value)
+    !/^(?:|unknown|pending|unset|null|undefined|missing|none|absent|n\/a|not[ _-]?(?:set|available|provided|applicable))$/i.test(
+      value,
+    )
   );
 }
 
@@ -805,6 +809,8 @@ function receiptSourceGaps(
   if (
     !matches(r.candidate_sha, frozen?.merge_sha) ||
     !matches(r.pr_candidate_sha, frozen?.pr_candidate_sha) ||
+    (r.merge_sha !== undefined && r.merge_sha !== frozen?.merge_sha) ||
+    (r.manifest_ref !== undefined && r.manifest_ref !== frozen?.manifest_ref) ||
     !matches(r.checkout_sha, frozen?.merge_sha) ||
     !matches(r.product_ref, productRef) ||
     !versionKeys.every((key) => matches(r[key], frozen?.[key])) ||

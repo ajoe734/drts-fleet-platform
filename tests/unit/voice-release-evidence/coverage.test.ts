@@ -915,11 +915,13 @@ function phoneCase(
   const trace = artifact("tool_execution_trace", base + "trace");
   const snapshot = artifact("db_receipt_snapshot", base + "db");
   row.artifacts = [trace, a, snapshot, audit];
-  for (const r of input.receipts)
+  for (const r of input.receipts) {
+    r.manifest_ref = input.frozen.manifest_ref;
     r.artifact =
       r.level === phone
         ? a
         : row.artifacts.find((x) => x.kind === r.artifact.kind)!;
+  }
   row.observed_effects = {
     dialogue_summary: media,
     tool_calls_observed: tools ?? spec.reproducible_inputs.expected_tools,
@@ -2091,9 +2093,9 @@ it.each([
 ] as const)("checks an optional receipt %s against F", (key, value) => {
   const input = example("VA-R01");
   const r = input.receipts.find((r) => r.level === d2)!;
-  Reflect.deleteProperty(r, key);
+  delete r[key];
   expect(item(input, "VA-R01", d2).verified).toBe(true);
-  Object.assign(r, { [key]: value });
+  r[key] = value;
   expect(item(input, "VA-R01", d2)).toMatchObject({
     status: "unknown",
     gaps: ["source"],
