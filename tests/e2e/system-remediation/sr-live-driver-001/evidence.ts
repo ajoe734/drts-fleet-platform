@@ -5120,8 +5120,10 @@ function collectStructuredPayloadContainers(
 function collectOpsLayers(
   layers: OpsResponseLayer[],
   source: Record<string, unknown>,
-  root: unknown = source,
-  attachmentReadback?: unknown,
+  {
+    root = source,
+    attachmentReadback,
+  }: { root?: unknown; attachmentReadback?: unknown } = {},
 ): void {
   const visited = new Set<object>();
   const pending: Array<{
@@ -5169,7 +5171,18 @@ function collectOpsLayers(
           "actionReceipt" in meta ||
           "action_receipt" in meta))
     ) {
-      layers.push({ obj, meta, source, isResource, observedAtUs });
+      layers.push({
+        obj,
+        meta,
+        source,
+        container:
+          obj === attachmentReadback
+            ? "readback"
+            : isResource
+              ? "resource"
+              : "other",
+        observedAtUs,
+      });
     }
     for (const [key, child] of Object.entries(obj)) {
       // The canonical readback is validated directly and belongs to the
@@ -19758,7 +19771,9 @@ export function evaluateLiveDriverEvidence(
   const opsReceiptIds = new Set<string>();
   // Scenario rows have their own device/build/event provenance below.
   const opsLayers: OpsResponseLayer[] = [];
-  collectOpsLayers(opsLayers, input, { ...input, scenarios: undefined });
+  collectOpsLayers(opsLayers, input, {
+    root: { ...input, scenarios: undefined },
+  });
   const seenEvidenceHashes = new Set<string>();
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
@@ -22124,7 +22139,7 @@ export function evaluateLiveDriverEvidence(
         for (const { root } of extractValidStructuredObservationsFromString(
           text,
         )) {
-          collectOpsLayers(opsLayers, rec, root);
+          collectOpsLayers(opsLayers, rec, { root });
         }
       }
 
@@ -23197,12 +23212,9 @@ export function evaluateLiveDriverEvidence(
             ) {
               mismatches.push("ops_detail");
             }
-            collectOpsLayers(
-              opsLayers,
-              parsedArtifact,
-              parsedArtifact,
-              parsedArtifact.server_readback,
-            );
+            collectOpsLayers(opsLayers, parsedArtifact, {
+              attachmentReadback: parsedArtifact.server_readback,
+            });
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
@@ -24697,8 +24709,8 @@ export function evaluateLiveDriverEvidence(
     });
   }
 
-  // Receipt identity spans the bundle. Only observations from the same
-  // capture (including the other rows of its order) establish resource state.
+  // Receipt identity spans the bundle. Writes must match the capture.
+  // Independent queries may contradict the same driver/platform snapshot.
   for (const ref of referencedFilesToCheck) {
     if (!ref.opsDetail || !ref.opsReadback) continue;
     const issue = checkOpsReadback(

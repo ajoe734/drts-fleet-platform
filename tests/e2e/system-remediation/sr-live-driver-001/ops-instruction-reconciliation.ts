@@ -249,7 +249,7 @@ export interface OpsResponseLayer {
   source?: Json;
   obj: Json;
   meta: Json | null;
-  isResource?: boolean;
+  container?: "resource" | "readback" | "other";
   observedAtUs?: bigint | null;
 }
 
@@ -317,7 +317,7 @@ const offlineBindingStates = new Set<unknown>([
 ] satisfies PlatformBindingState[]);
 
 function contradictsOfflineState(
-  { obj, source }: OpsResponseLayer,
+  { obj, container }: OpsResponseLayer,
   instruction: Instruction,
 ): boolean {
   const platformCodes = aliases(obj, "platformCode");
@@ -332,7 +332,7 @@ function contradictsOfflineState(
     aliases(obj, "canReceiveOrders").some((flag) => flag !== false) ||
     // The attachment wrapper has a separate readback status (e.g. confirmed).
     ("status" in obj &&
-      obj !== source?.server_readback &&
+      container !== "readback" &&
       !("data" in obj) &&
       (platformCodes.length > 0 || aliases(obj, "actionReceipt").length > 0) &&
       obj.status !== "offline")
@@ -340,7 +340,7 @@ function contradictsOfflineState(
 }
 
 function contradictsCompletion(
-  { obj, source, isResource }: OpsResponseLayer,
+  { obj, container }: OpsResponseLayer,
   instruction: Instruction,
 ): boolean {
   // The write returns DriverTaskRecord. Its status belongs to the task,
@@ -349,8 +349,8 @@ function contradictsCompletion(
   const orderIds = aliases(obj, "orderId");
   const hasTaskStatus =
     "status" in obj &&
-    obj !== source?.server_readback &&
-    (isResource ||
+    container !== "readback" &&
+    (container === "resource" ||
       taskIds.length > 0 ||
       orderIds.length > 0 ||
       aliases(obj, "actionReceipt").length > 0);
@@ -431,8 +431,8 @@ function checkRetainedResponse(
     }
     relatedWrite = true;
   }
-  if (!sameCapture) return relatedWrite ? "OPS_CAPTURE_MISMATCH" : null;
-  if (instruction.kind === "proof_required") {
+  if (relatedWrite && !sameCapture) return "OPS_CAPTURE_MISMATCH";
+  if (sameCapture && instruction.kind === "proof_required") {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
     // null sourcePlatform. A forwarded mirror cannot execute complete.
     // A separate platform write does not describe the order's origin.
@@ -468,8 +468,8 @@ function checkRetainedResponse(
     }
   }
   if (instruction.kind === "go_offline_required") {
-    // A separate request can report the same snapshot. Older history and
-    // other platforms do not describe the state at this readback.
+    // A separate request can report the same driver/platform snapshot,
+    // even if retained in the history of another event.
     const queried =
       meta && "timestamp" in meta
         ? parseUtc(meta.timestamp)
