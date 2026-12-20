@@ -5127,17 +5127,28 @@ function collectOpsLayers(
     value: unknown;
     parent: OpsResponseLayer["meta"];
     isResource: boolean;
-  }> = [{ value: root, parent: null, isResource: false }];
+    observedAtUs: bigint | null;
+  }> = [{ value: root, parent: null, isResource: false, observedAtUs: null }];
   while (pending.length) {
-    const { value, parent, isResource } = pending.pop()!;
+    const current = pending.pop()!;
+    const { value, parent, isResource } = current;
     if (!value || typeof value !== "object" || visited.has(value)) continue;
     visited.add(value);
     if (Array.isArray(value)) {
-      for (const item of value) pending.push({ value: item, parent, isResource });
+      for (const item of value) pending.push({ ...current, value: item });
       continue;
     }
     const obj = value as Record<string, unknown>;
     const meta = isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
+    // A nested history cannot contain a write newer than its enclosing
+    // observation, even when the history entry has no API metadata.
+    let { observedAtUs } = current;
+    for (const key of ["observed_at_utc", "observedAtUtc"]) {
+      const time = parseUtcTimestampUs(obj[key]);
+      if (time !== null && (observedAtUs === null || time < observedAtUs)) {
+        observedAtUs = time;
+      }
+    }
     if (
       "actionReceipt" in obj ||
       "action_receipt" in obj ||
@@ -5157,7 +5168,7 @@ function collectOpsLayers(
           "actionReceipt" in meta ||
           "action_receipt" in meta))
     ) {
-      layers.push({ obj, meta, source, isResource });
+      layers.push({ obj, meta, source, isResource, observedAtUs });
     }
     for (const [key, child] of Object.entries(obj)) {
       // The canonical readback is validated directly and belongs to the
@@ -5176,6 +5187,7 @@ function collectOpsLayers(
           value: child,
           parent: key === "server_readback" ? null : meta,
           isResource: key === "data" || key === "task" || key === "order",
+          observedAtUs,
         });
       }
     }

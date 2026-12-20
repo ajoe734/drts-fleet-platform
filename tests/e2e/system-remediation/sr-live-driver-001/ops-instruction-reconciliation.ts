@@ -250,6 +250,7 @@ export interface OpsResponseLayer {
   obj: Json;
   meta: Json | null;
   isResource?: boolean;
+  observedAtUs?: bigint | null;
 }
 
 function aliases(obj: Json, key: string): unknown[] {
@@ -446,11 +447,17 @@ function checkRetainedResponse(
   if (!relatedWrite) return null;
   // Both mutation handlers await the audited write before generating the
   // response, and both screens await the response before showing the banner.
-  if (meta) {
-    const responded = parseUtc(meta.timestamp);
-    if (responded === null || responded < created || responded > displayed) {
-      return "INVALID_OPS_READBACK_TIMELINE";
-    }
+  // A later row can repeat this receipt, but an earlier row cannot know it.
+  const responded = meta ? parseUtc(meta.timestamp) : created;
+  const end = parseUtc(source?.UTC_end);
+  if (
+    responded === null ||
+    responded < created ||
+    responded > displayed ||
+    (end !== null && responded > end) ||
+    (layer.observedAtUs != null && responded > layer.observedAtUs)
+  ) {
+    return "INVALID_OPS_READBACK_TIMELINE";
   }
   if (
     instruction.kind === "go_offline_required" &&
