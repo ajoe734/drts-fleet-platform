@@ -68,3 +68,85 @@ export function authorizedToolEvent(plan, event) {
   }
   return next === stages.length;
 }
+
+const sameConnection = (source, row) =>
+  row?.callIdHash === source.callIdHash &&
+  row.sessionIdHash === source.sessionIdHash &&
+  row.connectionIdHash === source.connectionIdHash &&
+  row.generation === source.generation;
+
+const transaction = ["taskRef", "operationRef", "receiptId"];
+const sameTransaction = (source, row) =>
+  transaction.every((key) => row[key] === source[key]);
+
+const between = (time, start, end) =>
+  Number.isSafeInteger(time) && time >= start && time <= end;
+
+// NativeProviderRecovery.run may skip a generation on failed socket setup.
+// restore reads the existing operation on a *new* connection. It does not
+// replay the original provider turn or re-arm its confirmation.
+function restoredSession(trigger, fault, recovery, booking) {
+  const { reconnectedAtMs, snapshot, staleConfirmation } = recovery;
+  return (
+    digest(recovery.connectionIdHash) &&
+    recovery.connectionIdHash !== trigger.connectionIdHash &&
+    positive(recovery.generation) && recovery.generation > trigger.generation &&
+    recovery.callIdHash === trigger.callIdHash &&
+    recovery.sessionIdHash === trigger.sessionIdHash &&
+    sameTransaction(trigger, recovery) &&
+    between(reconnectedAtMs, fault.atMs + 1, recovery.atMs) &&
+    sameConnection(recovery, snapshot) &&
+    sameTransaction(trigger, snapshot) &&
+    between(snapshot.atMs, reconnectedAtMs, recovery.atMs) &&
+    snapshot.orderId === booking.orderId &&
+    snapshot.confirmationArmed === false &&
+    sameAuthority(trigger, staleConfirmation) &&
+    between(staleConfirmation.atMs, reconnectedAtMs, recovery.atMs) &&
+    staleConfirmation.outcome === "rejected" &&
+    staleConfirmation.reason === "stale_generation"
+  );
+}
+
+// The API observation covers *all* dispatches after the original write,
+// including attempts that never produced another durable commit. A new call
+// ID alone cannot distinguish a retry from a read of the old receipt.
+function reconciledDispatches(trigger, fault, recovery, booking) {
+  if (!Array.isArray(recovery.dispatches)) return false;
+  const seen = new Set([trigger.toolCallIdHash, ...trigger.rejectedToolCallIds]);
+  const restored = trigger.kind === "provider_disconnect";
+  let reconciled = false;
+  let last = restored ? recovery.snapshot.atMs : fault.atMs;
+  for (const row of recovery.dispatches) {
+    if (!sameConnection(recovery, row) ||
+        !between(row.atMs, last, recovery.atMs) ||
+        !digest(row.toolCallIdHash) || seen.has(row.toolCallIdHash) ||
+        !id(row.toolName) || !transaction.every((key) => id(row[key]))) return false;
+    seen.add(row.toolCallIdHash);
+    last = row.atMs;
+    // Other tasks can legitimately complete on the same call. Partial
+    // overlap is evidence of a splice, not a reason to ignore the row.
+    if (!transaction.some((key) => row[key] === trigger[key])) continue;
+    if (!sameTransaction(trigger, row)) return false;
+    if (["get_booking", "list_bookings"].includes(row.toolName)) continue;
+    if (row.toolName !== "get_operation_status" ||
+        !id(row.executionRef) || row.correlationRef !== row.executionRef ||
+        !successful(row) || row.outcome !== "ok" ||
+        row.effect !== "create_booking" || row.status !== "succeeded" ||
+        row.resourceRef !== booking.orderId) return false;
+    reconciled = true;
+  }
+  return reconciled || !(restored || trigger.kind === "api_timeout");
+}
+
+export function authorizedRecovery(trigger, fault, recovery, booking) {
+  if (trigger.kind === "provider_disconnect") {
+    if (!restoredSession(trigger, fault, recovery, booking)) return false;
+  } else if (!sameAuthority(trigger, recovery)) return false;
+  const { lostReply } = recovery;
+  if (trigger.replyPending) {
+    if (!sameAuthority(trigger, lostReply) ||
+        !between(lostReply.atMs, fault.atMs, recovery.reconnectedAtMs ?? recovery.atMs) ||
+        lostReply.outcome !== "lost") return false;
+  } else if (lostReply != null) return false;
+  return reconciledDispatches(trigger, fault, recovery, booking);
+}

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  authorityFields, authorizedToolEvent, sameAuthority, validAuthority,
+  authorityFields, authorizedRecovery, authorizedToolEvent, sameAuthority, validAuthority,
 } from "./fault-authority.mjs";
 
 // These are observations from the caller, never actions or tool results.
@@ -59,11 +59,11 @@ const handoffPin = (value) =>
   (id(value?.handoffId) &&
     positive(value.lease) &&
     positive(value.mediaAckVersion));
-const inScope = (event, plan, generation = plan.generation) =>
-  nat(generation) &&
+const inScope = (event, plan) =>
+  nat(plan.generation) &&
   event?.callIdHash === plan.callIdHash &&
   event.sessionIdHash === plan.sessionIdHash &&
-  event.generation === generation &&
+  event.generation === plan.generation &&
   nat(event.atMs);
 
 const isToolEvent = (type) =>
@@ -178,6 +178,9 @@ export function scheduleFaults(plan, events, nowMs) {
         ...(isToolEvent(on) && {
           ...authorityFields(plan),
           replyPending: event?.replyPending === true,
+          rejectedToolCallIds: Object.freeze(event ? event.toolEvents
+            .filter(row => row.type === "provider_schema_rejected")
+            .map(row => row.toolCallIdHash) : []),
         }),
         kind,
         on,
@@ -408,22 +411,8 @@ function observedRecovery(trigger, fault, recovery, booking) {
       positive(recovery.receivedFrameCount) &&
       recovery.echoAssessment === "checked_non_echo"
     );
+  if (!authorizedRecovery(trigger, fault, recovery, booking)) return false;
   switch (trigger.kind) {
-    case "provider_disconnect": {
-      const { snapshot, staleConfirmation } = recovery;
-      return (
-        snapshot?.sessionIdHash === trigger.sessionIdHash &&
-        snapshot.generation === recovery.generation &&
-        snapshot.operationRef === trigger.operationRef &&
-        snapshot.receiptId === booking.receiptId &&
-        snapshot.orderId === booking.orderId &&
-        originalCheckpoint(staleConfirmation, trigger) &&
-        staleConfirmation.atMs > fault.atMs &&
-        staleConfirmation.atMs <= recovery.atMs &&
-        staleConfirmation.outcome === "rejected" &&
-        staleConfirmation.reason === "stale_generation"
-      );
-    }
     case "worker_restart":
       return (
         id(recovery.workerIdHash) &&
@@ -528,12 +517,11 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     return fail("fault", "fault_timeout");
   lastSuccessfulStage = "fault";
 
-  const generation =
-    trigger.generation + (trigger.kind === "provider_disconnect" ? 1 : 0);
   if (!recovery)
     return fail("recovery", expired ? "recovery_timeout" : "missing_recovery");
   if (
-    !inScope(recovery, trigger, generation) ||
+    !nat(recovery.atMs) ||
+    (!isToolFault(trigger.kind) && !inScope(recovery, trigger)) ||
     recovery.triggerId !== trigger.triggerId ||
     recovery.type !== target ||
     recovery.atMs <= fault.atMs ||
