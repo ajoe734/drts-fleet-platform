@@ -258,9 +258,9 @@ function hasValidSmokeOrders(orders) {
   if (!Array.isArray(orders)) return false;
   const seen = new Set();
   for (let index = 0; index < orders.length; index += 1) {
+    if (!Object.hasOwn(orders, index)) return false;
     const value = orders[index];
     if (
-      !Object.hasOwn(orders, index) ||
       !Number.isInteger(value) ||
       value < 1 ||
       value > SMOKE_STEP_IDS.length ||
@@ -276,35 +276,28 @@ function hasValidSmokeOrders(orders) {
 // Count conflicting references even if another slot is malformed. The
 // binding checks take precedence over the general format error below.
 function hasSmokeOrder(row, order) {
-  return Array.isArray(row.smoke_orders) && row.smoke_orders.includes(order);
+  const orders = row.smoke_orders;
+  if (!Array.isArray(orders)) return false;
+  for (let index = 0; index < orders.length; index += 1) {
+    if (Object.hasOwn(orders, index) && orders[index] === order) return true;
+  }
+  return false;
 }
 
-function formalD2CaseIdsForOrder(byId, order) {
-  const ids = [];
+function formalCaseIdsForOrder(byId, order) {
+  const d2 = [];
+  const support = [];
   for (const row of byId.values()) {
-    if (
-      hasSmokeOrder(row, order) &&
-      Array.isArray(row?.required_evidence_levels) &&
-      row.required_evidence_levels.includes(D2_LIVE)
-    ) {
-      ids.push(row.case_id);
-    }
+    if (!hasSmokeOrder(row, order)) continue;
+    // Classify every reverse reference, including rows the step omitted.
+    requireValue(
+      Array.isArray(row.required_evidence_levels),
+      `invalid_evidence_levels:${row.case_id}`,
+    );
+    const ids = row.required_evidence_levels.includes(D2_LIVE) ? d2 : support;
+    ids.push(row.case_id);
   }
-  return ids;
-}
-
-function formalD1SupportCaseIdsForOrder(byId, order) {
-  const ids = [];
-  for (const row of byId.values()) {
-    if (
-      hasSmokeOrder(row, order) &&
-      Array.isArray(row?.required_evidence_levels) &&
-      !row.required_evidence_levels.includes(D2_LIVE)
-    ) {
-      ids.push(row.case_id);
-    }
-  }
-  return ids;
+  return { d2, support };
 }
 
 function sameCaseIdSet(actualIds, expectedIds) {
@@ -356,11 +349,13 @@ function sameNonEmptyBookingCases(bookingStep, dispatchStep, byId) {
       return false;
     }
   }
-  const formalBookingIds = formalD2CaseIdsForOrder(byId, bookingStep.order);
-  const formalDispatchIds = formalD2CaseIdsForOrder(byId, dispatchStep.order);
+  const booking = formalCaseIdsForOrder(byId, bookingStep.order);
+  const dispatch = formalCaseIdsForOrder(byId, dispatchStep.order);
   return (
-    sameCaseIdSet(bookingIds, formalBookingIds) &&
-    sameCaseIdSet(dispatchIds, formalDispatchIds)
+    booking.support.length === 0 &&
+    dispatch.support.length === 0 &&
+    sameCaseIdSet(bookingIds, booking.d2) &&
+    sameCaseIdSet(dispatchIds, dispatch.d2)
   );
 }
 
@@ -424,8 +419,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     `invalid_provider_fault_scope:${PROVIDER_API_FAULT_STEP}`,
   );
 
-  // 1. D1-only support case (VA-R04) — check d1_scope_drift before formalD2CaseIdsForOrder
-  // so mutating VA-R04 to include D2_LIVE preserves the d1_scope_drift:VA-R04 contract.
+  // 1. Check VA-R04 first so a D2 promotion still reports d1_scope_drift.
   requireValue(
     fault.support_cases.length === 1,
     `missing_d1_support:${PROVIDER_API_FAULT_STEP}`,
@@ -464,6 +458,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   );
   const [requiredCase] = fault.cases;
   const requiredRow = byId.get(requiredCase.case_id);
+  const formal = formalCaseIdsForOrder(byId, fault.order);
   requireValue(
     requiredCase.case_id === PROVIDER_FAULT_D2_CASE_ID &&
       requiredRow.smoke_orders?.length === 1 &&
@@ -472,17 +467,11 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
       !requiredCase.required_evidence_levels.includes(D4_PILOT) &&
       isPlainObject(requiredRow?.prerequisites?.d2) &&
       requiredRow.prerequisites.d2.profile === expectedD2Profile &&
-      sameCaseIdSet(
-        [requiredCase.case_id],
-        formalD2CaseIdsForOrder(byId, fault.order),
-      ),
+      sameCaseIdSet([requiredCase.case_id], formal.d2),
     `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
   );
   requireValue(
-    sameCaseIdSet(
-      [support.case_id],
-      formalD1SupportCaseIdsForOrder(byId, fault.order),
-    ),
+    sameCaseIdSet([support.case_id], formal.support),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
   requireRoleApprovals(

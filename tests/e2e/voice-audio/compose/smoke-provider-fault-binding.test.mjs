@@ -6,6 +6,7 @@
 // second case registry or entry point.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { inspect } from "node:util";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
   buildSmokePlan,
@@ -219,6 +220,7 @@ for (const [caseId, orders, error] of [
   ["VA-C04", [4, 3], invalidReceipt],
   ["VA-C04", [4, 3, 0], invalidReceipt],
   ["VA-C04", sparseReceipt, invalidReceipt],
+  ["VA-R02", [3], invalidReceipt],
   ["VA-B01", [2, 3, 0], invalidReceipt],
   ["VA-B01", [2, 3, 3], invalidReceipt],
   ["VA-R04", [9, 9], invalidD1],
@@ -230,10 +232,23 @@ for (const [caseId, orders, error] of [
   ["VA-C04", [4, 0], /invalid_smoke_orders:VA-C04/],
   ["VA-R02", null, /invalid_smoke_orders:VA-R02/],
 ]) {
-  test(`rejects ${caseId} smoke_orders ${JSON.stringify(orders)}`, () => {
+  test(`rejects ${caseId} smoke_orders ${inspect(orders)}`, () => {
     const input = structuredClone(caseMap);
     input.cases.find((row) => row.case_id === caseId).smoke_orders = orders;
     assert.throws(() => buildSmokePlan(input), error);
+  });
+}
+
+for (const order of [2, 3, 9]) {
+  test(`missing evidence levels cannot hide a reverse reference to step ${order}`, () => {
+    const input = structuredClone(caseMap);
+    const extra = input.cases.find((row) => row.case_id === "VA-R02");
+    extra.smoke_orders = [order];
+    extra.required_evidence_levels = null;
+    assert.throws(
+      () => buildSmokePlan(input),
+      /invalid_evidence_levels:VA-R02/,
+    );
   });
 }
 
