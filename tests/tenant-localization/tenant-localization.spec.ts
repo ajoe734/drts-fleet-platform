@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { navigateWithDiagnostics } from "./response-diagnostics";
 
 const TENANT_CONSOLE_PROJECT = "tenant-console-localization";
 const PARTNER_BOOKING_PROJECT = "partner-booking-localization";
@@ -102,13 +103,14 @@ async function primeLocale(page: Page, locale: "en" | "zh", baseURL: string) {
 }
 
 async function gotoAndSettle(page: Page, route: string) {
-  const response = await page.goto(route, { waitUntil: "domcontentloaded" });
-  expect(response?.ok() ?? response?.status() === 304, route).toBeTruthy();
-  await expect(page.locator("main").first()).toBeVisible();
-  await expect(page.locator("html#__next_error__"), route).toHaveCount(0);
-  await expect(page.locator("body"), route).not.toContainText(
-    /Application error|500 Internal Server Error/i,
-  );
+  await navigateWithDiagnostics(page, route, async (response) => {
+    expect(response?.ok() ?? response?.status() === 304, route).toBeTruthy();
+    await expect(page.locator("main").first()).toBeVisible();
+    await expect(page.locator("html#__next_error__"), route).toHaveCount(0);
+    await expect(page.locator("body"), route).not.toContainText(
+      /Application error|500 Internal Server Error/i,
+    );
+  });
 }
 
 async function expectShellControls(page: Page) {
