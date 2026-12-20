@@ -6685,6 +6685,129 @@ async function locationCall() {
   return { f, d, first: wire, search, select, reconnect, locate };
 }
 
+async function omittedTrip() {
+  const call = await locationCall();
+  const pickup = await call.select(await call.search("pickup", "Start"));
+  const dropoff = await call.select(await call.search("dropoff", "End"));
+  const args = {
+    pickup_location_ref: pickup.location_ref,
+    dropoff_location_ref: dropoff.location_ref,
+    timing: { mode: "on_demand" },
+    passenger_count: 1,
+  };
+  return { ...call, pickup, dropoff, args };
+}
+
+it.each([false, true])(
+  "C02 omitted task_ref restores both selections before prepare (repeat search=%s)",
+  async (repeat) => {
+    const { f, d, pickup, dropoff, search, select, reconnect } =
+      await omittedTrip();
+    const stops = [pickup, dropoff];
+    if (repeat) stops.push(await select(await search("dropoff", "Elsewhere")));
+    const current = stops.at(-1)!;
+    const searches = f.calls.flatMap(({ toolCall }) =>
+      toolCall.name === "resolve_location" && toolCall.args.mode === "search"
+        ? [toolCall.args]
+        : [],
+    );
+    expect(searches.map((args) => args.field)).toEqual(stops.map((s) => s.field));
+    for (const args of searches) expect(args).not.toHaveProperty("task_ref");
+    expect(new Set(stops.map((s) => s.task_ref)).size).toBe(stops.length);
+    expect(new Set(stops.map((s) => s.location_task_ref)).size).toBe(stops.length);
+    expect(f.store.writes).toHaveLength(2 * stops.length);
+    expect(f.store.writes.at(-1)!.content).toMatchObject({
+      activeTaskRef: current.task_ref,
+      locationTaskRefs: stops.map((s) => s.location_task_ref),
+      tasks: stops.map((s) => ({
+        taskRef: s.task_ref,
+        kind: "booking",
+        status: "collecting",
+      })),
+    });
+    const count = f.calls.length;
+    const wire = await reconnect();
+    expect(f.store.writes).toHaveLength(2 * stops.length);
+    expect(f.calls.slice(count).map((c) => c.toolCall)).toEqual(
+      stops.map((s) => ({
+        name: "get_operation_status",
+        args: { operation_ref: s.location_task_ref },
+      })),
+    );
+    const projection = restoredProjection(wire);
+    expect(projection).toMatchObject({
+      active_task_ref: current.task_ref,
+      confirmation_armed: false,
+      tasks: stops.map((s) => ({
+        task_ref: s.task_ref,
+        status: "collecting",
+        locations: [{
+          field: s.field,
+          task_ref: s.task_ref,
+          location_task_ref: s.location_task_ref,
+          resolution_version: s.resolution_version,
+          location_ref: s.location_ref,
+        }],
+      })),
+    });
+    wire.propose("resumed", "book", "prepare_booking", {
+      pickup_location_ref: projection.tasks[0]!.locations![0]!.location_ref,
+      dropoff_location_ref: projection.tasks.at(-1)!.locations![0]!.location_ref,
+      timing: { mode: "on_demand" },
+      passenger_count: 1,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["book", "ok"]);
+    expect(d.rows.size).toBe(1);
+    expect([...d.proposals.values()]).toMatchObject([
+      { locationEvidenceRefs: [pickup.location_ref, current.location_ref] },
+    ]);
+    const [proposal] = d.proposals.values();
+    expect(stops.map((s) => s.task_ref)).not.toContain(proposal!.taskRef);
+    expect(f.store.writes.at(-1)!.content.tasks?.at(-1)).toMatchObject({
+      taskRef: proposal!.taskRef,
+      operationRef: proposal!.operationRef,
+      activeProposalRef: proposal!.proposalRef,
+      status: "prepared",
+    });
+  },
+);
+
+it("C02 omitted task_ref restores a corrected selection on its merged draft", async () => {
+  const { d, first, pickup, dropoff, args, locate, select, reconnect } =
+    await omittedTrip();
+  first.propose("initial", "book", "prepare_booking", args);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
+  const original = [...d.proposals.values()][0]!;
+  const refined = await locate({
+    mode: "refine",
+    field: "pickup",
+    location_task_ref: pickup.location_task_ref,
+    expected_resolution_version: pickup.resolution_version,
+    description: "Elsewhere",
+    clue_updates: [{ op: "set", field: "landmark", value: "Clinic" }],
+  });
+  const corrected = await select(refined);
+  expect(corrected.location_ref).not.toBe(pickup.location_ref);
+  const wire = await reconnect();
+  const restored = restoredPreparation(wire, 2);
+  expect(restored.args).toMatchObject({
+    task_ref: original.taskRef,
+    pickup_location_ref: corrected.location_ref,
+    dropoff_location_ref: dropoff.location_ref,
+  });
+  wire.propose("resumed", "renew", restored.name, restored.args);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+  expect(d.rows.size).toBe(1);
+  expect(original.status).toBe("invalidated");
+  expect([...d.proposals.values()].at(-1)).toMatchObject({
+    operationRef: original.operationRef,
+    locationEvidenceRefs: [corrected.location_ref, dropoff.location_ref],
+  });
+});
+
 it.each(
   [true, false].flatMap((committed) =>
     [
