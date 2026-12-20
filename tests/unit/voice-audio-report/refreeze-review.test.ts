@@ -1477,6 +1477,33 @@ it("keeps paired history unknown for missing, inconsistent and unreadable freeze
   });
 });
 
+it("discards a partial release projection on input error even with a valid merge", async () => {
+  const audio = snapshot();
+  const freeze = release(current, current, attemptsFrom(audio), [
+    {
+      case_id: "VA-B04",
+      level: "D2_formal_composition_live_provider",
+      status: "not_run",
+      artifact: { immutable_ref: "urn:test:unmapped", sha256: "a".repeat(64) },
+    },
+  ]);
+  const published = runCoverage([freeze]);
+  expect(published.status).toBe(2);
+  expect(JSON.parse(published.stdout)).toMatchObject({
+    merge_sha: current,
+    inputIssues: ["receipts[0].artifact.unmapped"],
+    audioRejected: [],
+  });
+  const { review } = await check(audio, freeze, 2);
+  expect(review.releaseMergeSha).toBeNull();
+  expect(review.scopeConsistency.gaps).toEqual(["release_input_error"]);
+  expect(
+    review.scopeConsistency.cases.find(
+      (row: { caseId: string }) => row.caseId === "VA-L03",
+    ),
+  ).toMatchObject({ releaseD2: null, executionStatus: "unknown" });
+});
+
 it("preserves the original report's input issues and never credits an incomplete snapshot", async () => {
   const audio = snapshot({ missing: true });
   const { report, finding, review } = await check(
@@ -1570,7 +1597,10 @@ it("retains the formal diagnosis gaps when the claimed fix belongs to another ow
 it("runs the same two readers at the CLI boundary", () => {
   const entry = fileURLToPath(new URL("./refreeze-review.ts", import.meta.url));
   const audio = snapshot();
-  const alternate = snapshot({ failures: ["RTP_INGRESS"] });
+  const alternate = snapshot({
+    failures: ["RTP_INGRESS"],
+    changeIdentity: "call",
+  });
   const freeze = release(current, current, attemptsFrom(alternate));
   const result = spawnSync(
     process.execPath,
@@ -1594,6 +1624,7 @@ it("runs the same two readers at the CLI boundary", () => {
             status: "matched",
             outcomeStatus: "mismatch",
             stageStatus: "mismatch",
+            executionStatus: "matched",
           }),
           expect.objectContaining({
             caseId: "VA-B04",
@@ -1601,6 +1632,7 @@ it("runs the same two readers at the CLI boundary", () => {
             stageStatus: "matched",
             status: "matched",
             acceptanceStatus: "mismatch",
+            executionStatus: "mismatch",
           }),
         ]),
       },
