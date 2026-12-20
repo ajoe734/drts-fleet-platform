@@ -757,12 +757,29 @@ describe("command boundaries", () => {
     expect(() =>
       f.check([{ ...refused, readback: other.retry.readback }, read]),
     ).toThrow("unexpected replacement readback");
+    refused.response!.data.booking_ref = created;
+    expect(() => f.check([refused])).toThrow("recorded response");
+    delete refused.response!.data.booking_ref;
     const repeated = await f.command("failed");
     expect(() => f.check([refused, read, repeated])).toThrow(
       "business refusal is terminal",
     );
-    refused.response!.data.booking_ref = created;
-    expect(() => f.check([refused])).toThrow();
+  });
+
+  it("rejects a success read hidden from a terminal refusal", async () => {
+    const f = journey();
+    const refused = await f.command("failed");
+    f.check([refused]);
+    const foreign = await journey().issueCommand("succeeded");
+    const { executionRef } = refused;
+    await readRebookReplacement(
+      f.pool,
+      f.plan,
+      { ...context, executionRef },
+      { ...foreign.response!, correlation_ref: executionRef },
+    );
+    expect(refused.readback).toBeNull();
+    expect(() => f.check([refused])).toThrow("unexpected replacement readback");
   });
 
   it("rejects an unrelated prepared proposal even when all operation keys agree", async () => {
@@ -847,8 +864,64 @@ describe("per-command evidence", () => {
   it("allows repeated verification of the original successful sequence", async () => {
     const f = await sequence();
     f.check(f.steps);
+    await expect(
+      readRebookReplacement(
+        f.pool,
+        f.plan,
+        { ...context, executionRef: f.replay.executionRef },
+        f.replay.response!,
+      ),
+    ).rejects.toThrow("duplicate replacement readback");
     f.check(f.steps);
     expect(f.pool.connect).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the current command open after a failed checkout and excludes overlapping reads", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const retry = await f.issueCommand("succeeded");
+    vi.mocked(f.pool.connect).mockRejectedValueOnce(
+      new Error("checkout failed"),
+    );
+    await expect(f.collect(retry)).rejects.toThrow("checkout failed");
+
+    const pending = f.collect(retry);
+    expect(() =>
+      captureRebookCommand(f.plan, { ...context, executionRef: randomUUID() }),
+    ).toThrow("replacement readback in progress");
+    await expect(f.collect(retry)).rejects.toThrow(
+      "replacement readback in progress",
+    );
+    const first = await pending;
+    const replay = await f.command("succeeded", "sync", true);
+    f.check([rollback, first, replay]);
+    expect(f.pool.connect).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects repeated or uncaptured execution identities before checkout", async () => {
+    const f = journey();
+    await f.command("drafting");
+    const retry = await f.issueCommand("succeeded");
+    expect(() => captureRebookCommand(f.plan, retry.trusted)).toThrow(
+      "repeated command execution",
+    );
+    const executionRef = randomUUID();
+    await expect(
+      readRebookReplacement(
+        f.pool,
+        f.plan,
+        { ...retry.trusted, executionRef },
+        { ...retry.response!, correlation_ref: executionRef },
+      ),
+    ).rejects.toThrow("uncaptured replacement command");
+    expect(f.pool.connect).not.toHaveBeenCalled();
+  });
+
+  it("rejects an omitted command even if the submitted sequence was valid on its own", async () => {
+    const f = await sequence();
+    f.check(f.steps);
+    await f.command("succeeded", "sync", true);
+    expect(() => f.check(f.steps)).toThrow("unreported replacement command");
   });
 
   it.each([
