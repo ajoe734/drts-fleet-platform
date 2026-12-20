@@ -826,6 +826,16 @@ function recordedRequestOwnershipMatches(tools, decisions, receipts = []) {
       if (id !== undefined) ownerByRequest.set(id, tool);
     }
   }
+  if (
+    decisions.some(
+      (decision) =>
+        decision.requestIdHash !== undefined &&
+        ownerByRequest.has(decision.requestIdHash) &&
+        ownerByRequest.get(decision.requestIdHash).name !==
+          "respond_to_confirmation",
+    )
+  )
+    return false;
   for (const tool of tools.filter(
     (t) => t.name === "respond_to_confirmation" && t.outcome !== "replayed",
   )) {
@@ -2353,6 +2363,15 @@ export function verifyProposalLifecycle(input = {}) {
               presentMatchesReadback(tool, version) &&
               tool.sourceIndex < version.sourceIndex &&
               tool.atMs <= version.atMs,
+          ) ||
+          acceptedTools.some(
+            (tool) =>
+              tool.name === "present_confirmation" &&
+              tool.outcome === "succeeded" &&
+              tool.proposalIdHash === version.proposalIdHash &&
+              tool.proposalVersion === version.proposalVersion &&
+              (tool.sourceIndex >= version.sourceIndex ||
+                tool.atMs > version.atMs),
           ),
       )) ||
     (hasToolRecording &&

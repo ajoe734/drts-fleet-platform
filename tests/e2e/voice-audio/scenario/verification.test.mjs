@@ -5425,29 +5425,44 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   // Codex f573ca3: a receipt or decision cannot borrow a resolve request;
   // a v1 present beginning after its readback cannot be rescued by v2.
   for (const [label, mutate] of [
-    ["receipt borrows resolve", (e) => {
-      e[6].requestIdHash = e[23].originatingRequestIdHash = "resolve";
-    }],
-    ["decision borrows resolve", (e) => {
-      e[6].requestIdHash = e[20].requestIdHash = "resolve";
-    }],
-    ["late v1 present", (e) => {
-      Object.assign(e[10], {
-        proposalIdHash: "p",
-        proposalVersion: 1,
-        playbackIdHash: "pb1",
-      });
-      e[9].atMs = 11;
-      e[10].atMs = 12;
-      e.sort((a, b) => a.atMs - b.atMs);
-    }],
-    ["different caller leg", (e) => {
-      e[12].callerChannelIdHash = "caller-1";
-      e[20].callerChannelIdHash = "caller-2";
-    }],
-    ["invalid readback ref type", (e) => {
-      e[11].eventRef = 42;
-    }],
+    [
+      "receipt borrows resolve",
+      (e) => {
+        e[6].requestIdHash = e[23].originatingRequestIdHash = "resolve";
+      },
+    ],
+    [
+      "decision borrows resolve",
+      (e) => {
+        e[6].requestIdHash = e[20].requestIdHash = "resolve";
+      },
+    ],
+    [
+      "late v1 present",
+      (e) => {
+        Object.assign(e[10], {
+          proposalIdHash: "p",
+          proposalVersion: 1,
+          playbackIdHash: "pb1",
+        });
+        e[9].atMs = 11;
+        e[10].atMs = 12;
+        e.sort((a, b) => a.atMs - b.atMs);
+      },
+    ],
+    [
+      "different caller leg",
+      (e) => {
+        e[12].callerChannelIdHash = "caller-1";
+        e[20].callerChannelIdHash = "caller-2";
+      },
+    ],
+    [
+      "invalid readback ref type",
+      (e) => {
+        e[11].eventRef = 42;
+      },
+    ],
   ]) {
     const events = structuredClone(original);
     mutate(events);
@@ -5455,12 +5470,12 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     assert.equal(check(events), false, label);
   }
   const sameChannel = structuredClone(original);
-  sameChannel[12].callerChannelIdHash =
-    sameChannel[20].callerChannelIdHash = "caller-1";
+  sameChannel[12].callerChannelIdHash = sameChannel[20].callerChannelIdHash =
+    "caller-1";
   assert.equal(check(sameChannel), true);
   const validRequest = structuredClone(original);
-  validRequest[21].requestIdHash =
-    validRequest[23].originatingRequestIdHash = "submit";
+  validRequest[21].requestIdHash = validRequest[23].originatingRequestIdHash =
+    "submit";
   assert.equal(check(validRequest), true);
   // Codex2 a3f9d4d: final caller speech and replay requests cannot borrow
   // the previous readback or duplicate a single request in the receipt.
@@ -7792,22 +7807,54 @@ test("Codex f573ca3: independent H08 ACK reference belongs to takeover, not late
       agentChannelIdHash: "agent",
     },
   ];
-  for (const ref of [undefined, "evt_h08_takeover", "evt_h08_two_way", "evt_b01_rb"]) {
-    for (const useReducer of [false, true]) {
-      const events = structuredClone(original);
-      if (ref !== undefined) events.at(-1).eventRef = ref;
-      const input = useReducer ? { executionResult: runTimeline(events) } : { events };
-      assert.equal(
-        verifyScenarioRun({
-          caseId: "VA-H08",
-          callIdHash: "A",
-          tools: false,
-          handoff: opts,
-          ...input,
-        }).passed,
-        ref === undefined || ref === "evt_h08_takeover",
-        String(ref),
-      );
+  for (const ref of [
+    undefined,
+    "evt_h08_takeover",
+    "evt_h08_two_way",
+    "evt_b01_rb",
+  ]) {
+    for (const withTools of [false, true]) {
+      for (const useReducer of [false, true]) {
+        const events = structuredClone(original);
+        if (ref !== undefined) events.at(-1).eventRef = ref;
+        if (withTools) {
+          events.splice(
+            5,
+            0,
+            ...toolPair("A", "h1", "request_handoff", 6, 7),
+            ...toolPair("A", "h2", "get_handoff_status", 8, 9),
+          );
+          events.push({ type: "sip_bye", callIdHash: "A", atMs: 90 });
+          events.push({ type: "teardown_complete", callIdHash: "A", atMs: 91 });
+        }
+        const input = useReducer
+          ? { executionResult: runTimeline(events) }
+          : { events };
+        const expected = ref === undefined || ref === "evt_h08_takeover";
+        assert.equal(runTimeline(events).rejections.length, 0);
+        assert.equal(
+          verifyHandoffLifecycle({
+            ...opts,
+            caseId: "VA-H08",
+            callIdHash: "A",
+            ...input,
+          }).passed,
+          expected,
+          String(ref),
+        );
+        assert.equal(
+          verifyScenarioRun({
+            caseId: "VA-H08",
+            callIdHash: "A",
+            tools: withTools ? {} : false,
+            handoff: opts,
+            requireCleanTeardown: withTools,
+            ...input,
+          }).passed,
+          expected,
+          String(ref),
+        );
+      }
     }
   }
 });
