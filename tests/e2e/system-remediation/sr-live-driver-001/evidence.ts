@@ -3768,7 +3768,7 @@ function isSubstantiveText(value: unknown, minLen = 8): boolean {
   return wordTokens.length >= 2 || cjkChars.length >= 4;
 }
 
-function isValidReferenceId(
+export function isValidReferenceId(
   value: unknown,
   options?: { allowSyntheticTaskPrefix?: boolean },
 ): value is string {
@@ -14474,6 +14474,7 @@ function isSameStructuredClientServerCopy(
 }
 
 const ROW_ROOT_WRAPPER_KEYS = new Set<string>([
+  "ops_detail",
   "platform",
   "device_alias",
   "os",
@@ -14518,6 +14519,7 @@ const ATT_ROOT_WRAPPER_KEYS = new Set<string>([
 ]);
 
 const SERVER_READBACK_WRAPPER_KEYS = new Set<string>([
+  "ops_action",
   "source",
   "receipt_id",
   "event_ref",
@@ -15118,7 +15120,7 @@ function isValidUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_REGEX.test(value);
 }
 
-function parseUtcTimestampUs(value: unknown): bigint | null {
+export function parseUtcTimestampUs(value: unknown): bigint | null {
   if (typeof value !== "string") {
     return null;
   }
@@ -20306,7 +20308,7 @@ export function evaluateLiveDriverEvidence(
     embeddedRootText: string;
   }> = [];
   const referencedFilesToCheck: Array<{
-    opsDetail: OpsDetail | null;
+    opsDetail: OpsDetail | null | undefined;
     path: string;
     expectedSha256: string;
     fieldPath: string;
@@ -21915,14 +21917,18 @@ export function evaluateLiveDriverEvidence(
         platRefs.add(taskRef);
       }
 
-      let opsDetail: OpsDetail | null = null;
+      // Absent captures are allowed on other rows. Invalid captures already
+      // have a diagnostic and cannot be joined to a server receipt.
+      let opsDetail: OpsDetail | null | undefined = null;
       if (rec.ops_detail !== undefined) {
+        opsPlatforms.add(plat);
         const checked = checkOpsDetail(
           rec,
           parseUtcTimestampUs,
           isValidReferenceId,
         );
         if (typeof checked === "string") {
+          opsDetail = undefined;
           pushError(
             checked,
             "background_offline_sos_evidence",
@@ -21931,7 +21937,6 @@ export function evaluateLiveDriverEvidence(
           );
         } else {
           opsDetail = checked;
-          opsPlatforms.add(plat);
           const { banner, driverId } = checked.screen;
           for (const id of [banner.actionId, banner.auditId]) {
             const key = normalizeUuidRefForComparison(id);
@@ -21961,6 +21966,19 @@ export function evaluateLiveDriverEvidence(
           ) {
             explicitTaskIdsByPlatform.get(plat)?.add(instruction.taskId);
             explicitOrderIdsByPlatform.get(plat)?.add(instruction.orderId);
+            if (utcStart !== null && utcEnd !== null) {
+              const observations = taskStatusObsByPlatform.get(plat) ?? [];
+              observations.push({
+                scenario: "proof_photo_capture_and_readback",
+                path: `${sPath}.ops_detail`,
+                status: "completed",
+                startUs: utcStart,
+                endUs: utcEnd,
+                completedAtUs: null,
+                observedAtUs: parseUtcTimestampUs(checked.screen.displayedAt),
+              });
+              taskStatusObsByPlatform.set(plat, observations);
+            }
           }
         }
       }
@@ -23024,8 +23042,9 @@ export function evaluateLiveDriverEvidence(
             }
 
             if (
+              ref.opsDetail !== undefined &&
               stableStringify(parsedArtifact.ops_detail ?? null) !==
-              stableStringify(ref.opsDetail)
+                stableStringify(ref.opsDetail)
             ) {
               mismatches.push("ops_detail");
             }
@@ -23103,7 +23122,7 @@ export function evaluateLiveDriverEvidence(
                     effectiveSrCeilingUs,
                     parseUtcTimestampUs,
                   )
-                : sr.ops_action !== undefined
+                : ref.opsDetail === null && sr.ops_action !== undefined
                   ? "UNEXPECTED_OPS_READBACK"
                   : null;
               if (opsIssue) {
@@ -25174,7 +25193,7 @@ export function evaluateLiveDriverEvidence(
                 "PLATFORM_DRIVER_ID_MISMATCH",
                 "background_offline_sos_evidence",
                 drvEntry.path,
-                `Platform ${plat} scenario ${drvEntry.scenario} driverId "${drvEntry.driverId}" does not match auth_and_keyboard_input.`,
+                `Platform ${plat} scenario ${drvEntry.scenario} driverId does not match auth_and_keyboard_input.`,
               );
             }
           }

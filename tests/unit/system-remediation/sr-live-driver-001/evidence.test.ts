@@ -196,7 +196,7 @@ function makeOpsDetail(
   return {
     instruction: {
       ...opsCapture(row),
-      observedAt: time + "02Z",
+      observedAt: time + "27Z",
       value: {
         driverId,
         instructionId,
@@ -220,8 +220,8 @@ function makeOpsDetail(
       surface: proof ? "trip" : "platform-presence",
       resourceType: proof ? "driver_task" : "platform_presence",
       resourceId: proof ? taskId : `${driverId}:uber`,
-      submittedAt: time + "03Z",
-      displayedAt: time + "05Z",
+      submittedAt: time + "28Z",
+      displayedAt: time + "30Z",
       requestId: actionId,
       banner: {
         actionId,
@@ -238,14 +238,14 @@ function makeOpsReadback(row: DriverScenarioRecordInput): OpsReadback {
   return {
     ...opsCapture(row),
     state: proof ? "completed" : "offline",
-    receipt: {
+    actionReceipt: {
       ...screen.banner,
       requestId: screen.requestId,
       actorId: screen.driverId,
       actionName: proof ? "driver_complete_task" : "set_platform_offline",
       resourceType: screen.resourceType,
       resourceId: screen.resourceId,
-      createdAt: row.UTC_start.slice(0, 17) + "04Z",
+      createdAt: row.UTC_start.slice(0, 17) + "29Z",
     },
   };
 }
@@ -7293,6 +7293,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 "2026-12-13T10:11:25Z",
               ),
             );
+            b.scenarios[3]!.ops_detail = makeOpsDetail(
+              b.scenarios[3]!,
+              iosAuth.driverId,
+            );
             b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
               toSnakeCaseApiEnvelope(
                 iosAuth,
@@ -7737,6 +7741,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           iosTimelineId: string,
         ) =>
           runRound9Case((b) => {
+            b.scenarios[3]!.ops_detail = makeOpsDetail(
+              b.scenarios[3]!,
+              iosDriverId,
+            );
             b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
               toSnakeCaseApiEnvelope(
                 makeAndroidSos(clientUuidA),
@@ -8187,6 +8195,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
         // Negative: historical Android binding in [21] iOS profile keeps bindingId TEST-BIND-AND-01 but mutates deviceId to TEST-DEVICE-C
         const negHistoryDeviceSwap = runRound9Case((b) => {
+          b.scenarios[3]!.ops_detail = makeOpsDetail(
+            b.scenarios[3]!,
+            "TEST-DRIVER-01",
+          );
           b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
             toSnakeCaseApiEnvelope(
               {
@@ -17846,6 +17858,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         ).toContain("AUTH_SESSION_CORRELATION_UNVERIFIED");
 
         const posHistoricalRevoked = runRound9Case((b) => {
+          b.scenarios[3]!.ops_detail = makeOpsDetail(
+            b.scenarios[3]!,
+            "TEST-DRIVER-01",
+          );
           b.scenarios[2]!.observed_server_or_recipient = authObsEnvStr;
           b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
             toSnakeCaseApiEnvelope(
@@ -18902,6 +18918,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
 
         const posHistoricalCleanupBinding = runRound9Case((b) => {
+          b.scenarios[3]!.ops_detail = makeOpsDetail(
+            b.scenarios[3]!,
+            "TEST-DRIVER-01",
+          );
           b.scenarios[2]!.observed_server_or_recipient = authObsEnvStr;
           b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
             toSnakeCaseApiEnvelope(
@@ -19885,6 +19905,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
         const makeIosTask = (extra: Record<string, unknown>) => ({
           ...taskEnvelopePayload,
+          driverId: "TEST-DRIVER-02",
           taskId: "TASK-IOS-001",
           orderId: "TEST-ORDER-IOS-001",
           acceptedAt: "2026-12-13T10:27:10Z",

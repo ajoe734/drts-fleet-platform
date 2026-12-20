@@ -43,7 +43,7 @@ export interface OpsDetail {
     resourceType: string;
     resourceId: string;
     submittedAt: string;
-    requestId: string; // response envelope, not a label on the banner
+    requestId: string; // captured from the mutation response
     displayedAt: string;
     banner: Pick<ActionReceipt, "actionId" | "auditId" | "status">;
   };
@@ -52,7 +52,7 @@ export interface OpsDetail {
 export type OpsReadback = Capture & {
   // Resource state read back independently of the displayed receipt.
   state: "offline" | "completed" | "proof_pending";
-  receipt: Required<
+  actionReceipt: Required<
     Pick<
       ActionReceipt,
       | "actionId"
@@ -71,7 +71,7 @@ export type OpsReadback = Capture & {
 type Json = Record<string, unknown>;
 type ParseUtc = (value: unknown) => bigint | null;
 
-function only(value: unknown, keys: readonly string[]): value is Json {
+function hasOnlyKeys(value: unknown, keys: readonly string[]): value is Json {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -100,8 +100,7 @@ function matchesCapture(value: Json, row: Json | Capture): boolean {
 
 // deriveDriverOpsInstructions issues these enabled writes. In jobs a platform
 // instruction routes to platform-presence, where the driver confirms offline.
-// On trip, only an owned proof_pending task offers complete. Opening a link,
-// acknowledging a hold or accepting a forwarded offer is not either write.
+// The proof_required instruction offers complete only for an owned task.
 export function checkOpsDetail(
   row: Json,
   parseUtc: ParseUtc,
@@ -109,9 +108,9 @@ export function checkOpsDetail(
 ): OpsDetail | string {
   const detail = row.ops_detail;
   if (
-    !only(detail, ["instruction", "screen"]) ||
-    !only(detail.instruction, [...bindingKeys, "observedAt", "value"]) ||
-    !only(detail.screen, [
+    !hasOnlyKeys(detail, ["instruction", "screen"]) ||
+    !hasOnlyKeys(detail.instruction, [...bindingKeys, "observedAt", "value"]) ||
+    !hasOnlyKeys(detail.screen, [
       ...bindingKeys,
       "instructionId",
       "driverId",
@@ -135,7 +134,7 @@ export function checkOpsDetail(
     isReference(id) && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id);
   const value = instruction.value;
   if (
-    !only(value, [
+    !hasOnlyKeys(value, [
       "instructionId",
       "kind",
       "severity",
@@ -192,7 +191,12 @@ export function checkOpsDetail(
   if (
     !Array.isArray(actions) ||
     actions.length !== 1 ||
-    !only(actions[0], ["action", "enabled", "riskLevel", "requiresReason"]) ||
+    !hasOnlyKeys(actions[0], [
+      "action",
+      "enabled",
+      "riskLevel",
+      "requiresReason",
+    ]) ||
     actions[0].action !== screen.action ||
     actions[0].enabled !== true ||
     actions[0].riskLevel !== "medium" ||
@@ -226,7 +230,7 @@ export function checkOpsDetail(
   }
   const banner = screen.banner;
   if (
-    !only(banner, ["actionId", "auditId", "status"]) ||
+    !hasOnlyKeys(banner, ["actionId", "auditId", "status"]) ||
     !validId(banner.actionId) ||
     !validId(banner.auditId) ||
     banner.actionId.toLowerCase() === banner.auditId.toLowerCase() ||
@@ -237,7 +241,7 @@ export function checkOpsDetail(
   if (banner.status === "accepted") return "OPS_ACTION_PENDING";
   if (banner.status === "failed") return "OPS_ACTION_FAILED";
   if (banner.status !== "completed") return "INVALID_OPS_BANNER";
-  return detail as unknown as OpsDetail;
+  return row.ops_detail as OpsDetail;
 }
 
 // Both controllers pass resolvedRequestId as actionId and return requestId,
@@ -251,9 +255,9 @@ export function checkOpsReadback(
 ): string | null {
   const { screen } = detail;
   if (
-    !only(readback, [...bindingKeys, "state", "receipt"]) ||
+    !hasOnlyKeys(readback, [...bindingKeys, "state", "actionReceipt"]) ||
     !matchesCapture(readback, screen) ||
-    !only(readback.receipt, [
+    !hasOnlyKeys(readback.actionReceipt, [
       "actionId",
       "auditId",
       "requestId",
@@ -267,7 +271,7 @@ export function checkOpsReadback(
   ) {
     return "INVALID_OPS_READBACK";
   }
-  const { receipt } = readback;
+  const receipt = readback.actionReceipt;
   const proof = screen.action === "complete";
   if (
     receipt.resourceId !== screen.resourceId ||

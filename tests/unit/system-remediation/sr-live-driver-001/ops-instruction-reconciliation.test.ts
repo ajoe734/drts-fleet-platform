@@ -1,0 +1,360 @@
+import { describe, expect, it } from "vitest";
+import {
+  isValidReferenceId,
+  parseUtcTimestampUs,
+} from "../../../e2e/system-remediation/sr-live-driver-001/evidence";
+import {
+  checkOpsDetail,
+  checkOpsReadback,
+  type OpsDetail,
+  type OpsReadback,
+} from "../../../e2e/system-remediation/sr-live-driver-001/ops-instruction-reconciliation";
+
+// These are projections of the proof_required instruction, the Trip confirmation
+// and the owned task write. The loader tests exercise both platforms end to end.
+function proofCase() {
+  const binding = {
+    platform: "ANDROID" as const,
+    device_alias: "driver-android-01",
+    build_receipt_ref: "BUILD-AND-01",
+    source_SHA: "a".repeat(40),
+    observed_runtime_SHA: "b".repeat(40),
+    synthetic_task_event_ref: "ORDER-01",
+  };
+  const instructionId = "inst:task:TASK-01:proof_required";
+  const ops_detail: OpsDetail = {
+    instruction: {
+      ...binding,
+      observedAt: "2026-12-13T10:13:01Z",
+      value: {
+        instructionId,
+        kind: "proof_required",
+        severity: "warning",
+        driverId: "DRIVER-01",
+        taskId: "TASK-01",
+        orderId: "ORDER-01",
+        platformCode: null,
+        effectiveAt: "2026-12-13T10:12:59Z",
+        expiresAt: "2026-12-13T10:13:02.000001Z",
+        availableActions: [
+          { action: "complete", enabled: true, riskLevel: "medium" },
+        ],
+      },
+    },
+    screen: {
+      ...binding,
+      instructionId,
+      surface: "trip",
+      driverId: "DRIVER-01",
+      action: "complete",
+      resourceType: "driver_task",
+      resourceId: "TASK-01",
+      requestId: "REQ-01",
+      submittedAt: "2026-12-13T10:13:02Z",
+      displayedAt: "2026-12-13T10:13:04Z",
+      banner: { status: "completed", actionId: "REQ-01", auditId: "AUD-01" },
+    },
+  };
+  const readback: OpsReadback = {
+    ...binding,
+    state: "completed",
+    actionReceipt: {
+      actionId: "REQ-01",
+      auditId: "AUD-01",
+      requestId: "REQ-01",
+      actorId: "DRIVER-01",
+      resourceType: "driver_task",
+      resourceId: "TASK-01",
+      status: "completed",
+      actionName: "driver_complete_task",
+      createdAt: "2026-12-13T10:13:03Z",
+    },
+  };
+  const row = {
+    ...binding,
+    scenario: "proof_photo_capture_and_readback",
+    UTC_start: "2026-12-13T10:13:00Z",
+    UTC_end: "2026-12-13T10:13:06Z",
+    ops_detail,
+  };
+  return { row, readback, observedAt: "2026-12-13T10:13:05Z" };
+}
+
+type Sample = ReturnType<typeof proofCase>;
+function issue({ row, readback, observedAt }: Sample) {
+  const detail = checkOpsDetail(row, parseUtcTimestampUs, isValidReferenceId);
+  if (typeof detail === "string") return detail;
+  return checkOpsReadback(
+    detail,
+    readback,
+    parseUtcTimestampUs(observedAt),
+    parseUtcTimestampUs,
+  );
+}
+
+describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
+  it("accepts the enabled action just before expiry and allows a later receipt", () => {
+    expect(issue(proofCase())).toBeNull();
+  });
+
+  it.each([
+    "platform",
+    "device_alias",
+    "build_receipt_ref",
+    "source_SHA",
+    "observed_runtime_SHA",
+    "synthetic_task_event_ref",
+  ] as const)(
+    "binds %s independently on instruction, screen and server",
+    (key) => {
+      const other = {
+        platform: "IOS",
+        device_alias: "driver-android-02",
+        build_receipt_ref: "BUILD-AND-02",
+        source_SHA: "c".repeat(40),
+        observed_runtime_SHA: "d".repeat(40),
+        synthetic_task_event_ref: "ORDER-02",
+      };
+      for (const part of ["instruction", "screen", "server"] as const) {
+        const sample = proofCase();
+        const target =
+          part === "server" ? sample.readback : sample.row.ops_detail[part];
+        Object.assign(target, { [key]: other[key] });
+        expect(issue(sample), part).toBe(
+          part === "server" ? "INVALID_OPS_READBACK" : "OPS_CAPTURE_MISMATCH",
+        );
+      }
+    },
+  );
+
+  const changes: Array<[string, string, (sample: Sample) => void]> = [
+    [
+      "none is hidden",
+      "UNSUPPORTED_OPS_INSTRUCTION",
+      ({ row }) => {
+        row.ops_detail.instruction.value.kind = "none";
+      },
+    ],
+    [
+      "wrong driver",
+      "INVALID_OPS_INSTRUCTION",
+      ({ row }) => {
+        row.ops_detail.screen.driverId = "DRIVER-02";
+      },
+    ],
+    [
+      "different instruction",
+      "INVALID_OPS_INSTRUCTION",
+      ({ row }) => {
+        row.ops_detail.screen.instructionId =
+          "inst:task:TASK-02:proof_required";
+      },
+    ],
+    [
+      "foreign order",
+      "OPS_RESOURCE_MISMATCH",
+      ({ row }) => {
+        row.ops_detail.instruction.value.orderId = "ORDER-02";
+      },
+    ],
+    [
+      "forwarded task",
+      "OPS_RESOURCE_MISMATCH",
+      ({ row }) => {
+        row.ops_detail.instruction.value.platformCode = "uber";
+      },
+    ],
+    [
+      "order as task",
+      "OPS_RESOURCE_MISMATCH",
+      ({ row, readback }) => {
+        row.ops_detail.screen.resourceId = readback.actionReceipt.resourceId =
+          "ORDER-01";
+      },
+    ],
+    [
+      "unrelated action",
+      "OPS_RESOURCE_MISMATCH",
+      ({ row }) => {
+        row.ops_detail.screen.action = "accept";
+      },
+    ],
+    [
+      "disabled",
+      "OPS_ACTION_NOT_ENABLED",
+      ({ row }) => {
+        row.ops_detail.instruction.value.availableActions[0]!.enabled = false;
+      },
+    ],
+    [
+      "missing descriptor",
+      "OPS_ACTION_NOT_ENABLED",
+      ({ row }) => {
+        row.ops_detail.instruction.value.availableActions = [];
+      },
+    ],
+    [
+      "conflicting descriptors",
+      "OPS_ACTION_NOT_ENABLED",
+      ({ row }) => {
+        row.ops_detail.instruction.value.availableActions.push({
+          action: "complete",
+          riskLevel: "medium",
+          enabled: false,
+        });
+      },
+    ],
+    [
+      "effective after display",
+      "INVALID_OPS_TIMELINE",
+      ({ row }) => {
+        row.ops_detail.instruction.value.effectiveAt =
+          "2026-12-13T10:13:01.000001Z";
+      },
+    ],
+    [
+      "expires at submission",
+      "INVALID_OPS_TIMELINE",
+      ({ row }) => {
+        row.ops_detail.instruction.value.expiresAt =
+          row.ops_detail.screen.submittedAt;
+      },
+    ],
+    [
+      "invalid calendar date",
+      "INVALID_OPS_TIMELINE",
+      ({ row }) => {
+        row.ops_detail.instruction.value.expiresAt = "2027-02-29T00:00:00Z";
+      },
+    ],
+    [
+      "action before instruction",
+      "INVALID_OPS_TIMELINE",
+      ({ row }) => {
+        row.ops_detail.screen.submittedAt = row.UTC_start;
+      },
+    ],
+    [
+      "screen outside scenario",
+      "INVALID_OPS_TIMELINE",
+      ({ row }) => {
+        row.ops_detail.screen.displayedAt = "2026-12-13T10:13:06.000001Z";
+      },
+    ],
+    [
+      "receipt before submission",
+      "INVALID_OPS_READBACK_TIMELINE",
+      ({ row, readback }) => {
+        readback.actionReceipt.createdAt =
+          row.ops_detail.instruction.observedAt;
+      },
+    ],
+    [
+      "receipt after banner",
+      "INVALID_OPS_READBACK_TIMELINE",
+      ({ readback, observedAt }) => {
+        readback.actionReceipt.createdAt = observedAt;
+      },
+    ],
+    [
+      "readback before banner",
+      "INVALID_OPS_READBACK_TIMELINE",
+      (s) => {
+        s.observedAt = s.readback.actionReceipt.createdAt;
+      },
+    ],
+    [
+      "accepted pending proof",
+      "OPS_ACTION_PENDING",
+      ({ row, readback }) => {
+        row.ops_detail.screen.banner.status = readback.actionReceipt.status =
+          "accepted";
+        readback.state = "proof_pending";
+        readback.actionReceipt.actionName =
+          "driver_complete_task_proof_pending";
+      },
+    ],
+    [
+      "failed",
+      "OPS_ACTION_FAILED",
+      ({ row, readback }) => {
+        row.ops_detail.screen.banner.status = readback.actionReceipt.status =
+          "failed";
+      },
+    ],
+    [
+      "pending server state",
+      "OPS_RECEIPT_MISMATCH",
+      ({ readback }) => {
+        readback.state = "proof_pending";
+      },
+    ],
+    [
+      "conflicting server status",
+      "OPS_RECEIPT_MISMATCH",
+      ({ readback }) => {
+        readback.actionReceipt.status = "failed";
+      },
+    ],
+    [
+      "relabelled request",
+      "INVALID_OPS_BANNER",
+      ({ row, readback }) => {
+        row.ops_detail.screen.requestId = readback.actionReceipt.requestId =
+          "REQ-02";
+      },
+    ],
+    [
+      "placeholder audit",
+      "INVALID_OPS_BANNER",
+      ({ row, readback }) => {
+        row.ops_detail.screen.banner.auditId = readback.actionReceipt.auditId =
+          "pending";
+      },
+    ],
+    [
+      "missing banner",
+      "INVALID_OPS_BANNER",
+      ({ row }) => {
+        Reflect.deleteProperty(row.ops_detail.screen, "banner");
+      },
+    ],
+    [
+      "success flag alone",
+      "INVALID_OPS_READBACK",
+      ({ readback }) => {
+        Object.assign(readback, { actionReceipt: { success: true } });
+      },
+    ],
+    [
+      "shadow status",
+      "INVALID_OPS_READBACK",
+      ({ readback }) => {
+        Object.assign(readback.actionReceipt, { success: false });
+      },
+    ],
+  ];
+  it.each(changes)("rejects %s", (_name, expected, change) => {
+    const sample = proofCase();
+    change(sample);
+    expect(issue(sample)).toBe(expected);
+  });
+
+  it.each([
+    "actionId",
+    "auditId",
+    "requestId",
+    "actorId",
+    "resourceType",
+    "resourceId",
+    "actionName",
+    "status",
+    "createdAt",
+  ] as const)("rejects missing or substituted server %s", (field) => {
+    const sample = proofCase();
+    Reflect.deleteProperty(sample.readback.actionReceipt, field);
+    expect(issue(sample)).not.toBeNull();
+    Object.assign(sample.readback.actionReceipt, { [field]: "OTHER-002" });
+    expect(issue(sample)).not.toBeNull();
+  });
+});
