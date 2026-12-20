@@ -295,14 +295,75 @@ test("a duplicate beyond the deadline cannot extend a truncated capture", () => 
   });
 });
 
-test("a silent trailing old frame can pass even when the cutoff exceeds the deadline", () => {
-  const input = fixture({
-    generations: [1, 1, 1, 1, 2],
-    silentIndex: 3,
-    deadline: 20,
+const latePlayback = { generations: [1, 1, 1, 1, 2], deadline: 20 };
+
+for (const claimed of [false, true]) {
+  const mode = claimed ? "claimed" : "derived";
+  test(`${mode} cutoff accepts real trailing silence in both byte views`, () => {
+    const input = fixture({ ...latePlayback, silentIndex: 3 });
+    if (claimed) input.media.bargeInCutoffMs = 40;
+    for (const bytes of [Buffer.alloc(162), new Uint8Array(162)]) {
+      input.packets.at(-2).payload = bytes.fill(0xff, 1, 161).subarray(1, 161);
+      const result = buildTrackEvidence(input);
+      assert.equal(result.bargeInCutoffMs, 40);
+      assert.equal(result.assistant.silencePpm, 200000);
+      assert.deepEqual(result.assistant.wav, input.media.assistant.wav);
+    }
   });
-  input.media.bargeInCutoffMs = 40;
-  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 40);
+
+  for (const change of ["payload getter", "reused buffer"]) {
+    test(`${mode} cutoff cannot hide audible playback via a ${change}`, () => {
+      const input = fixture(latePlayback);
+      if (claimed) input.media.bargeInCutoffMs = 40;
+      const frame = input.packets.at(-2);
+      const audible = frame.payload;
+      const measured = measureInterruptCutoff(
+        input.packets,
+        input.interruptSelector,
+      );
+      assert.equal(measured.verdict, "fail");
+      assert.equal(measured.bargeInCutoffMs, 40);
+      let reads = 0;
+      if (change === "payload getter") {
+        // Previously WAV verification saw audio and the meter saw silence.
+        Object.defineProperty(frame, "payload", {
+          get: () => (++reads <= 5 ? audible : Buffer.alloc(160, 0xff)),
+        });
+      } else {
+        Object.defineProperty(input.interruptSelector, "profile", {
+          enumerable: true,
+          get() {
+            audible.fill(0xff);
+            return { payloadType: 0 };
+          },
+        });
+      }
+      assert.throws(() => buildTrackEvidence(input), {
+        code: "interrupt_cutoff_fail",
+        verdict: measured.verdict,
+        reasons: measured.reasons,
+        bargeInCutoffMs: measured.bargeInCutoffMs,
+      });
+      if (change === "payload getter") assert.equal(reads, 1);
+    });
+  }
+}
+
+test("arrival, speech and playback tags retain their first observed values", () => {
+  const input = fixture();
+  const caller = input.packets.find((packet) => packet.direction === "caller");
+  for (const [record, field] of [
+    [input.packets.at(-1), "arrivalMs"],
+    [caller.speech, "speechCandidate"],
+    [input.packets[0].attribution, "playbackGeneration"],
+  ]) {
+    const value = record[field];
+    let reads = 0;
+    Object.defineProperty(record, field, {
+      get: () => (++reads === 1 ? value : undefined),
+    });
+  }
+  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 20);
 });
 
 for (const [scenario, options, verdict, reason, cutoff] of [
