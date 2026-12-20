@@ -4345,30 +4345,51 @@ test("Codex 5da0b65: B01 rejects mismatched completion name and misplaced propos
       return [
         compareExpectedTools(input).passed,
         verifyConfirmationStopPoint(input).passed,
-        verifyC04StopPoints({ confirmCall: pair.confirm, rejectCall: pair.reject }).passed,
-        verifyProposalLifecycle({ ...input, expectedFinalDecision: mode }).passed,
-        verifyScenarioRun({ ...input, confirmation: input, requireCleanTeardown: true }).passed,
+        verifyC04StopPoints({
+          confirmCall: pair.confirm,
+          rejectCall: pair.reject,
+        }).passed,
+        verifyProposalLifecycle({ ...input, expectedFinalDecision: mode })
+          .passed,
+        verifyScenarioRun({
+          ...input,
+          confirmation: input,
+          requireCleanTeardown: true,
+        }).passed,
       ];
     };
     assert.deepEqual(verify(c04Pair()), [true, true, true, true, true]);
     const named = c04Pair();
-    named[mode].events.find((e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5").name = "respond_to_confirmation";
+    named[mode].events.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5",
+    ).name = "respond_to_confirmation";
     assert.deepEqual(verify(named), [true, true, true, true, true]);
     for (const badName of ["request_handoff", "resolve_location"]) {
       const pair = c04Pair();
-      pair[mode].events.find((e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5").name = badName;
+      pair[mode].events.find(
+        (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5",
+      ).name = badName;
       assert.deepEqual(verify(pair), [false, false, false, false, false]);
     }
     for (const field of ["preparedProposal", "presentedProposal"]) {
-      const projection = field === "preparedProposal"
-        ? { proposalIdHash: "p", operationIdHash: "op-b01-1", effect: "create_booking", timingMode: "on_demand" }
-        : { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb" };
+      const projection =
+        field === "preparedProposal"
+          ? {
+              proposalIdHash: "p",
+              operationIdHash: "op-b01-1",
+              effect: "create_booking",
+              timingMode: "on_demand",
+            }
+          : { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb" };
       // Use the actual readback identity, not an arbitrary test-only ID.
       const pair = c04Pair();
       const rb = pair[mode].events[13];
       projection.proposalIdHash = rb.proposalIdHash;
-      if (field === "presentedProposal") projection.playbackIdHash = rb.playbackIdHash;
-      const t = pair[mode].events.find((e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5");
+      if (field === "presentedProposal")
+        projection.playbackIdHash = rb.playbackIdHash;
+      const t = pair[mode].events.find(
+        (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5",
+      );
       Object.assign(t, { apiOutcome: "ok", [field]: projection });
       assert.deepEqual(verify(pair), [false, false, false, false, false]);
       delete t[field];
@@ -5968,15 +5989,23 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   assert.equal(check(original), true);
   for (const id of ["t4", "t5", "t6", "t7"]) {
     const events = structuredClone(original);
-    events.find((e) => e.type === "tool_call_completed" && e.toolCallIdHash === id).name = "request_handoff";
+    events.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === id,
+    ).name = "request_handoff";
     assert.equal(runTimeline(events).rejections.length, 0);
     assert.equal(check(events), false);
-    assert.equal(compareExpectedTools({ caseId: "VA-C03", callIdHash, events }).passed, false);
+    assert.equal(
+      compareExpectedTools({ caseId: "VA-C03", callIdHash, events }).passed,
+      false,
+    );
   }
   for (const id of ["t4", "t5", "t6", "t7"]) {
     const events = structuredClone(original);
-    events.find((e) => e.type === "tool_call_completed" && e.toolCallIdHash === id).name =
-      events.find((e) => e.type === "tool_call_started" && e.toolCallIdHash === id).name;
+    events.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === id,
+    ).name = events.find(
+      (e) => e.type === "tool_call_started" && e.toolCallIdHash === id,
+    ).name;
     assert.equal(check(events), true);
   }
   // Codex 1b1ebea: a connected handoff fences later AI booking even after
