@@ -4181,6 +4181,91 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
   );
 });
 
+test("formal report binds each complete retest to its own scope and case runs", async () => {
+  const cases = loadCaseMap();
+  const fixTaskId = "VOICE-E2E-FAULT-008";
+  const retestScope = ["VA-A03", "VA-A04"];
+  const original = attempt({
+    caseId: "VA-A03",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    runKey: "blocked-original",
+    record: blockedRecord({}),
+    remediation: {
+      "VA-A03": { owner: "VCS-CLEANUP-001", fixTaskId, retestScope },
+    },
+  });
+  async function pass(caseId, scopeSeed, hour) {
+    const run = {
+      caseId,
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+      runKey: `retest-${scopeSeed}-${caseId}-${hour}`,
+    };
+    const input = attempt({
+      ...run,
+      scopeSeed,
+      evidenceClass: LIVE,
+      attemptedAt: `2026-12-14T0${hour}:00:00.000Z`,
+      record: livePassRecord(run),
+      retestOf: { fixTaskId },
+    });
+    input.artifactVerification = await genuineArtifactVerificationFor(input);
+    return input;
+  }
+  const first = [await pass("VA-A03", "x", 1), await pass("VA-A04", "x", 4)];
+  const second = [await pass("VA-A03", "y", 3), await pass("VA-A04", "y", 2)];
+  assert.notEqual(first[0].pins.scopeSha256, second[0].pins.scopeSha256);
+  const expected = [first, second].map((runs) => ({
+    fixTaskId,
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    scopeSha256: runs[0].pins.scopeSha256,
+    cases: runs.map(({ bundle, attemptedAt }) => ({
+      caseId: bundle.cases[0].caseId,
+      runIdHash: bundle.run.runIdHash,
+      attemptedAt,
+    })),
+  }));
+  expected.sort((a, b) => a.scopeSha256.localeCompare(b.scopeSha256));
+
+  function checkReport(inputs, evidence) {
+    const report = reconcileMilestoneEvidence(cases, inputs);
+    assert.deepEqual(report.rejected, []);
+    assert.equal(report.denominator, 86);
+    const a03 = report.cases.find((item) => item.caseId === "VA-A03");
+    const blocked = a03.attempts[0];
+    assert.equal(blocked.formalStatus, "blocked");
+    assert.deepEqual(
+      blocked.gaps,
+      evidence.length ? [] : ["pending_remediation_verification"],
+    );
+    assert.deepEqual(blocked.retestEvidence, evidence);
+    assert.deepEqual(a03.byScope[0].attempts[0].retestEvidence, evidence);
+    assert.deepEqual(a03.byScope[0].gaps, blocked.gaps);
+    return report;
+  }
+  const inputs = [original, ...first, ...second];
+  const report = checkReport(inputs, expected);
+  assert.deepEqual(checkReport(inputs.toReversed(), expected), report);
+  checkReport([original, first[0]], []);
+  checkReport([original, first[0], second[1]], []);
+  checkReport(
+    [original, first[0], { ...first[1], artifactVerification: undefined }],
+    [],
+  );
+  checkReport(
+    [
+      original,
+      first[0],
+      { ...first[1], retestOf: { fixTaskId: "VOICE-E2E-OTHER-009" } },
+    ],
+    [],
+  );
+});
+
 for (const status of ["fail", "blocked", "not_run"]) {
   test(`untagged ${status} invalidates a scoped pass until the same fix is retested`, async () => {
     const cases = loadCaseMap();
