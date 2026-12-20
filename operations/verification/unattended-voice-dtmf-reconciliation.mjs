@@ -19,6 +19,7 @@
  * The sender attests an actual emission and expected_outcome (booked or
  * handoff_human). The receiver references that emission and attests the
  * expected key comparison, stripping the digit from PbxCarrierDtmfEvent.
+ * This Asterisk receipt is applicable only to authorized gateway_sip calls.
  * The application references that receipt and attests the resulting outcome.
  * Booking also needs the same completed readback and snapshot on both sides.
  * stdout reports the verified prefix only. Exit 0 means offline consistency
@@ -67,7 +68,7 @@ function readJson(path) {
   }
 }
 
-// Re-open only payloads pinned by the fresh verifier output. The two digests
+// Re-open only payloads pinned by the fresh verifier output. The digests
 // are over raw envelope payload bytes, not re-serialized JSON or entire files.
 function pinnedPayload(path, expected) {
   const raw = Buffer.from(readJson(path).payload, "base64url");
@@ -139,6 +140,10 @@ function hosted(argv) {
         result.synthetic_or_offline === true &&
         result.scoring_status === "offline_sources_reconciled",
     );
+    const authorization = pinnedPayload(
+      options.get("--hosted-authorization"),
+      result.authorization_sha256,
+    );
     const report = pinnedPayload(
       options.get("--hosted-evidence"),
       result.measurement_sha256,
@@ -147,7 +152,7 @@ function hosted(argv) {
       env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY,
       result.source_registry_sha256,
     );
-    return { result, report, registry, observations, env };
+    return { result, authorization, report, registry, observations, env };
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -256,7 +261,7 @@ function timestamp(value) {
 // Batches are independently signed. The existing verifier has already
 // checked unique call IDs, scenario/audio coverage, both source ledgers and
 // the per-profile measurement digest (different from the whole report hash).
-function resolveCall(event, { registry, result, report }) {
+function resolveCall(event, { registry, result, report, authorization }) {
   const batch = registry.batches.find(
     (b) => b.candidate_id === event.candidate_id,
   );
@@ -279,13 +284,17 @@ function resolveCall(event, { registry, result, report }) {
   const profile = report.profiles.find(
     (p) => p.candidate_id === batch.candidate_id,
   );
-  return profile.cases.find((c) => c.scenario_id === call.scenario_id);
+  return {
+    topology: authorization.profiles.find((p) => p.id === batch.candidate_id)
+      .topology,
+    measured: profile.cases.find((c) => c.scenario_id === call.scenario_id),
+  };
 }
 
 function reconcile(context, output) {
   const read = eventReader(context);
   const sent = read("sent", []);
-  const measured = resolveCall(sent, context);
+  const { measured, topology } = resolveCall(sent, context);
   const booking = sent.expected_outcome === "booked";
   requireEvidence(booking || sent.expected_outcome === "handoff_human");
   output.sent = "observed";
@@ -304,7 +313,8 @@ function reconcile(context, output) {
   // the start against both the sending observation and readback boundary.
   const onset = timestamp(received.occurredAt) - received.durationMs;
   requireEvidence(
-    sameCall(received) &&
+    topology === "gateway_sip" &&
+      sameCall(received) &&
       received.sentEventId === sent.sourceEventId &&
       /^asterisk-dtmf:[a-f0-9]{64}$/.test(received.sourceEventId) &&
       Number.isSafeInteger(received.durationMs) &&
