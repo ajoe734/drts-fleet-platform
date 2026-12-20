@@ -9685,6 +9685,296 @@ test("Codex 894bfb0: a read-only handoff wait query cannot commit an order", () 
   }
 });
 
+// Codex 64df6fe: exercise both original event recordings and the reducer's
+// accepted outcomes. Only the external tool responses and handoff observations
+// are simulated; all verification and timeline functions below are real.
+function reviewConfirmedWait(caseId, withdrawalAt) {
+  const callIdHash = "A";
+  const callback = caseId === "VA-H10";
+  const id = callback ? "cb" : "change";
+  const proposal = buildB01ConfirmEvents(callIdHash);
+  const readback = { ...proposal[13], atMs: 60, proposalIdHash: id };
+  const decision = { ...proposal[14], atMs: 80, proposalIdHash: id };
+  const receipt = {
+    ...proposal[17],
+    atMs: 83,
+    operationIdHash: id,
+    proposalIdHash: id,
+    durableCommitCount: 1,
+    entityKind: callback ? "task" : "order",
+  };
+  const events = [
+    ...reviewH08().filter((e) => e.atMs <= 5 || e.atMs === 10),
+    ...(callback
+      ? [
+          ...toolPair(
+            callIdHash,
+            "identity",
+            "begin_identity_verification",
+            11,
+            13,
+          ),
+          ...toolPair(
+            callIdHash,
+            "verified",
+            "complete_identity_verification",
+            15,
+            17,
+          ),
+          ...toolPair(callIdHash, "cb-prepare", "prepare_callback", 35, 37),
+        ]
+      : [
+          ...toolPair(
+            callIdHash,
+            "change-prepare",
+            "prepare_booking_change",
+            12,
+            14,
+          ),
+          ...toolPair(callIdHash, "cancel", "cancel_handoff", 20, 24),
+        ]),
+    { type: "handoff_withdrawn", callIdHash, atMs: withdrawalAt, ...baseLease },
+    ...toolPair(callIdHash, "present", "present_confirmation", 50, 52),
+    readback,
+    decision,
+    ...toolPair(
+      callIdHash,
+      "response",
+      "respond_to_confirmation",
+      82,
+      84,
+      "committed",
+      { operationIdHash: id, confirmationDecision: "confirm" },
+    ),
+    receipt,
+    ...reviewH08().slice(-2),
+  ].sort((a, b) => a.atMs - b.atMs);
+  return events;
+}
+
+test("Codex 64df6fe: H05 forbidden change preparation in wait but post-withdrawal allowed", () => {
+  for (const [start, allowed] of [
+    [12, false],
+    [25, true],
+  ]) {
+    const events = reviewConfirmedWait("VA-H05", 24);
+    if (allowed) {
+      for (const event of events.filter(
+        (e) => e.toolCallIdHash === "change-prepare",
+      ))
+        event.atMs += 13;
+      events.sort((a, b) => a.atMs - b.atMs);
+    }
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H05", callIdHash: "A", ...input };
+      assert.equal(
+        verifyHandoffLifecycle({
+          ...o,
+          ...reviewHandoffOpts,
+          expectedOutcome: "withdrawn",
+        }).passed,
+        true,
+      );
+      assert.equal(compareExpectedTools(o).passed, allowed, String(start));
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "withdrawn" },
+          requireCleanTeardown: true,
+        }).passed,
+        allowed,
+      );
+    }
+  }
+  // The other formally forbidden prepares have the same wait boundary. Tool
+  // coverage is relaxed only here to isolate the authorization invariant.
+  for (const name of [
+    "prepare_booking_cancellation",
+    "prepare_customer_case",
+    "prepare_refund",
+  ]) {
+    const events = reviewConfirmedWait("VA-H05", 24);
+    events.find(
+      (e) =>
+        e.toolCallIdHash === "change-prepare" && e.type === "tool_call_started",
+    ).name = name;
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H05", callIdHash: "A", ...input };
+      assert.equal(
+        compareExpectedTools({
+          ...o,
+          strictToolCoverage: false,
+          allowUnexpectedTools: true,
+        }).passed,
+        false,
+        name,
+      );
+    }
+  }
+});
+
+test("Codex 64df6fe: H10 task callback confirmation may finish during wait", () => {
+  for (const withdrawalAt of [90, 25]) {
+    const events = reviewConfirmedWait("VA-H10", withdrawalAt);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H10", callIdHash: "A", ...input };
+      const handoff = { ...reviewHandoffOpts, expectedOutcome: "withdrawn" };
+      assert.equal(verifyHandoffLifecycle({ ...o, ...handoff }).passed, true);
+      assert.equal(compareExpectedTools(o).passed, true, String(withdrawalAt));
+      assert.equal(
+        verifyScenarioRun({ ...o, handoff, requireCleanTeardown: true }).passed,
+        true,
+      );
+    }
+  }
+  for (const change of [
+    (events) => {
+      events.find((e) => e.type === "receipt_committed").entityKind = "order";
+    },
+    (events) => {
+      events.find((e) => e.type === "receipt_committed").operationIdHash =
+        "other";
+    },
+    (events) => {
+      events.find(
+        (e) =>
+          e.type === "tool_call_started" && e.toolCallIdHash === "cb-prepare",
+      ).name = "prepare_booking";
+    },
+  ]) {
+    const events = reviewConfirmedWait("VA-H10", 90);
+    change(events);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H10", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, false);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "withdrawn" },
+          requireCleanTeardown: true,
+        }).passed,
+        false,
+      );
+    }
+  }
+});
+
+test("Codex 64df6fe: H08 query cannot own a committed order receipt by request or operation", () => {
+  for (const [outcome, operationIdHash, requestIdHash] of [
+    ["succeeded", "new-order", "q"],
+    ["replayed", "new-order", "q"],
+    ["succeeded", undefined, "q"],
+    ["succeeded", "new-order", "other"],
+  ]) {
+    const events = reviewH08();
+    const completion = events.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "h2",
+    );
+    Object.assign(completion, { outcome, operationIdHash, requestIdHash });
+    events.splice(events.indexOf(completion), 0, {
+      type: "receipt_committed",
+      callIdHash: "A",
+      atMs: 19,
+      operationIdHash: "new-order",
+      receiptIdHash: "rcpt",
+      entityKind: "order",
+      durableCommitCount: 1,
+      originatingRequestIdHash: "q",
+      requestIdHashes: ["q"],
+    });
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, false, outcome);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: reviewHandoffOpts,
+          requireCleanTeardown: true,
+        }).passed,
+        false,
+        outcome,
+      );
+    }
+  }
+  const independent = reviewH08();
+  independent.splice(
+    independent.findIndex(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "h2",
+    ),
+    0,
+    {
+      type: "receipt_committed",
+      callIdHash: "A",
+      atMs: 19,
+      operationIdHash: "prior-order",
+      receiptIdHash: "prior-rcpt",
+      entityKind: "order",
+      durableCommitCount: 1,
+      originatingRequestIdHash: "earlier-request",
+    },
+  );
+  for (const input of recordedInputs(independent)) {
+    const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+    assert.equal(compareExpectedTools(o).passed, true);
+    assert.equal(
+      verifyScenarioRun({
+        ...o,
+        handoff: reviewHandoffOpts,
+        requireCleanTeardown: true,
+      }).passed,
+      true,
+    );
+  }
+});
+
+test("Codex 64df6fe: H08 answer and ACK must bind the requested queue", async () => {
+  for (const [type, queueIdHash, valid] of [
+    ["handoff_connected", "other", false],
+    ["handoff_media_ack", "other", false],
+    ["handoff_connected", "queue-1", true],
+    ["handoff_media_ack", "queue-1", true],
+    ["handoff_connected", undefined, true],
+    ["handoff_media_ack", undefined, true],
+  ]) {
+    const events = reviewH08();
+    if (queueIdHash !== undefined)
+      events.find((e) => e.type === type).queueIdHash = queueIdHash;
+    else delete events.find((e) => e.type === type).queueIdHash;
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      assert.equal(
+        verifyHandoffLifecycle({ ...o, ...reviewHandoffOpts }).passed,
+        valid,
+        type,
+      );
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: reviewHandoffOpts,
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        type,
+      );
+    }
+  }
+  const driver = createOfflineDriver("VA-H08", "A", {
+    verification: { handoff: reviewHandoffOpts },
+  });
+  driver.ready();
+  driver.audio(6, "utt_h08_01");
+  for (const event of reviewH08().slice(5, -2)) {
+    if (event.type === "handoff_media_ack") event.queueIdHash = "other";
+    driver.event(event.type, event.atMs, event);
+  }
+  const result = await driver.runPromise;
+  assert.equal(result.verification.handoff.passed, false);
+  assert.equal(
+    result.verification.handoff.humanServiceCredit.countsAsHumanService,
+    false,
+  );
+});
+
 test("Codex 894bfb0: withdrawal cannot borrow another queue or owner", () => {
   for (const field of [
     null,

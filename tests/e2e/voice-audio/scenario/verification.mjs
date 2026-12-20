@@ -916,6 +916,17 @@ function handoffBindingMatches(request, event) {
   );
 }
 
+// Mirror the formal tool contract's allowedInHandoffWait:false prepare set.
+// prepare_callback is explicitly allowed; rejecting all prepare_* would
+// incorrectly block H10's confirmed callback while an agent is unavailable.
+const HANDOFF_FORBIDDEN_PREPARES = new Set([
+  "prepare_booking",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "prepare_customer_case",
+  "prepare_refund",
+]);
+
 const HANDOFF_READ_ONLY_TOOLS = new Set([
   "resolve_location",
   "search_service_knowledge",
@@ -945,6 +956,92 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       .filter(({ event }) => event.type === "tool_call_completed")
       .map(({ event }) => [event.toolCallIdHash, event]),
   );
+  const receipts = tools.filter(
+    ({ event }) => event.type === "receipt_committed",
+  );
+  // Only an explicitly confirmed callback may commit while still waiting.
+  // Correlate its preparation, readback, decision, response and durable task
+  // receipt; an unrelated order response cannot borrow the exception.
+  const callbackEvidence = (response) => {
+    if (
+      response?.outcome !== "committed" ||
+      response.confirmationDecision !== "confirm" ||
+      response.operationIdHash === undefined
+    )
+      return null;
+    const responseStart = [...started.values()].find(
+      (tool) => completed.get(tool.toolCallIdHash) === response,
+    );
+    if (responseStart?.name !== "respond_to_confirmation") return null;
+    const decision = tools.findLast(
+      ({ event }) =>
+        event.type === "confirmation_decided" &&
+        event.decision === "confirm" &&
+        event.atMs <= responseStart.atMs,
+    );
+    const readback = tools.findLast(
+      ({ event }) =>
+        event.type === "proposal_presented" &&
+        event.proposalIdHash === decision?.event.proposalIdHash &&
+        event.atMs <= decision.event.atMs,
+    );
+    const callbackPreparation = tools.findLast(
+      ({ event }) =>
+        event.type === "tool_call_completed" &&
+        started.get(event.toolCallIdHash)?.name === "prepare_callback" &&
+        event.outcome === "succeeded" &&
+        (event.preparedProposal === undefined ||
+          (event.preparedProposal.effect === "schedule_callback" &&
+            event.preparedProposal.proposalIdHash ===
+              decision?.event.proposalIdHash)) &&
+        event.atMs <= readback?.event.atMs,
+    );
+    const presentation = tools.findLast(
+      ({ event }) =>
+        event.type === "tool_call_completed" &&
+        started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
+        event.outcome === "succeeded" &&
+        (event.presentedProposal === undefined ||
+          event.presentedProposal.proposalIdHash ===
+            decision?.event.proposalIdHash) &&
+        event.atMs <= readback?.event.atMs &&
+        event.atMs >= callbackPreparation?.event.atMs,
+    );
+    if (
+      !callbackPreparation ||
+      !presentation ||
+      !readback ||
+      started.get(callbackPreparation.event.toolCallIdHash)?.atMs >=
+        readback.event.atMs ||
+      !receipts.some(
+        ({ event }) =>
+          event.operationIdHash === response.operationIdHash &&
+          event.entityKind === "task" &&
+          event.durableCommitCount === 1 &&
+          event.proposalIdHash === decision.event.proposalIdHash &&
+          event.atMs >= responseStart.atMs &&
+          event.atMs <= response.atMs,
+      ) ||
+      receipts.some(
+        ({ event }) =>
+          event.operationIdHash === response.operationIdHash &&
+          event.entityKind === "order",
+      )
+    )
+      return null;
+    return { decision: decision.event, presentation: presentation.event };
+  };
+  const callbackDecisions = new Set();
+  const callbackPresentations = new Set();
+  const callbackResponses = new Set();
+  for (const { event } of tools) {
+    if (event.type !== "tool_call_completed") continue;
+    const evidence = callbackEvidence(event);
+    if (!evidence) continue;
+    callbackDecisions.add(evidence.decision);
+    callbackPresentations.add(evidence.presentation.toolCallIdHash);
+    callbackResponses.add(event);
+  }
   for (const { event } of occurrences) {
     if (event.callIdHash !== callIdHash) continue;
     if (event.type === "handoff_requested") {
@@ -965,13 +1062,44 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     } else if (
       event.type === "tool_call_started" &&
       HANDOFF_READ_ONLY_TOOLS.has(event.name) &&
-      completed.get(event.toolCallIdHash)?.outcome === "committed" &&
       [...waits.values()].some(
-        (wait) => wait.connected || event.atMs < wait.request.deadlineMs,
-      )
+        (wait) => wait.connected || event.atMs < wait.deadlineMs,
+      ) &&
+      (() => {
+        const tool = completed.get(event.toolCallIdHash);
+        if (tool?.outcome === "committed") return true;
+        // An explicit operation OR originating request link makes a query's
+        // successful result incompatible with a new order receipt. Replayed
+        // reconciliation is allowed only when a different committed tool
+        // was actually started before this wait, not when replay is the sole
+        // purported original submission.
+        const matched = receipts.some(
+          ({ event: receipt }) =>
+            receipt.entityKind === "order" &&
+            ((tool?.operationIdHash !== undefined &&
+              receipt.operationIdHash === tool.operationIdHash) ||
+              (tool?.requestIdHash !== undefined &&
+                (receipt.originatingRequestIdHash === tool.requestIdHash ||
+                  receipt.requestIdHashes?.includes(tool.requestIdHash)))),
+        );
+        if (!matched) return false;
+        if (tool.outcome !== "replayed") return true;
+        return ![...started.values()].some(
+          (prior) =>
+            prior.toolCallIdHash !== event.toolCallIdHash &&
+            prior.atMs <
+              Math.min(
+                ...[...waits.values()].map((wait) => wait.request.atMs),
+              ) &&
+            completed.get(prior.toolCallIdHash)?.outcome === "committed" &&
+            tool.operationIdHash !== undefined &&
+            completed.get(prior.toolCallIdHash)?.operationIdHash ===
+              tool.operationIdHash,
+        );
+      })()
     ) {
-      // A query allowed during handoff_wait cannot itself commit a new order.
-      // A receipt for work started before the wait is not a new tool call.
+      // A query accepted during the wait cannot own a new order receipt.
+      // Independent late receipts for tools started before the wait remain valid.
       return true;
     } else if (
       event.type === "tool_call_started" &&
@@ -985,18 +1113,26 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       // tool may succeed after takeover, regardless of its booking effect.
       return true;
     } else if (
-      (event.type === "confirmation_decided" && event.decision === "confirm") ||
+      (event.type === "confirmation_decided" &&
+        event.decision === "confirm" &&
+        !callbackDecisions.has(event)) ||
       (event.type === "tool_call_started" &&
         ((event.name === "respond_to_confirmation" &&
           ["committed", "replayed"].includes(
             completed.get(event.toolCallIdHash)?.outcome,
-          )) ||
-          (["prepare_booking", "present_confirmation"].includes(event.name) &&
-            completed.get(event.toolCallIdHash)?.outcome === "succeeded"))) ||
+          ) &&
+          !callbackResponses.has(completed.get(event.toolCallIdHash))) ||
+          (HANDOFF_FORBIDDEN_PREPARES.has(event.name) &&
+            completed.get(event.toolCallIdHash)?.outcome === "succeeded") ||
+          (event.name === "present_confirmation" &&
+            completed.get(event.toolCallIdHash)?.outcome === "succeeded" &&
+            !callbackPresentations.has(event.toolCallIdHash)))) ||
       (event.type === "tool_call_completed" &&
-        ["prepare_booking", "present_confirmation"].includes(
+        (HANDOFF_FORBIDDEN_PREPARES.has(
           started.get(event.toolCallIdHash)?.name,
-        ) &&
+        ) ||
+          (started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
+            !callbackPresentations.has(event.toolCallIdHash))) &&
         event.outcome === "succeeded")
     ) {
       if (
@@ -2973,6 +3109,13 @@ export function verifyHandoffLifecycle({
       event.attemptIdHash === resolvedAttemptId &&
       !handoffBindingMatches(request, event),
   );
+  const wrongAnswerOrAckBinding = timeline.acceptedEvents?.some(
+    (event) =>
+      ["handoff_connected", "handoff_media_ack"].includes(event.type) &&
+      event.callIdHash === callIdHash &&
+      event.attemptIdHash === resolvedAttemptId &&
+      !handoffBindingMatches(request, event),
+  );
   const callerBridge = (timeline.acceptedEvents ?? []).findLast(
     (event) =>
       event.type === "bridge_join" &&
@@ -3041,6 +3184,9 @@ export function verifyHandoffLifecycle({
     }
     if (wrongWithdrawalBinding) {
       reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+    }
+    if (wrongAnswerOrAckBinding) {
+      reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
     }
     if (wrongAckBridge) {
       reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
