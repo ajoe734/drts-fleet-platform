@@ -6283,7 +6283,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
 
         describe("retained history", () => {
-          type Entry = (readback: OpsReadback, observed: string) => unknown;
+          type Entry = (
+            readback: OpsReadback,
+            observed: string,
+            instruction: OpsDetail["instruction"],
+          ) => unknown;
           function historyCase(entry: Entry, index = 6, both = false) {
             return runRound9Case(
               both
@@ -6298,7 +6302,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   observed_at_utc: string;
                 };
                 payload.history = [
-                  entry(server.ops_action, server.observed_at_utc),
+                  entry(
+                    server.ops_action,
+                    server.observed_at_utc,
+                    (payload.ops_detail as OpsDetail).instruction,
+                  ),
                 ];
                 return true;
               },
@@ -6379,6 +6387,272 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 actionReceipt.createdAt,
               );
             }
+
+            const { taskId, orderId, driverId } = task;
+            const identity = { taskId, orderId, driverId };
+            const offline = {
+              driverId,
+              platformCode: "uber",
+              status: "offline",
+              bindingState: "bound_offline",
+              canReceiveOrders: false,
+            };
+            describe("resource snapshots", () => {
+              describe("query scope", () => {
+                const owned = {
+                  taskId,
+                  orderId,
+                  orderDomain: "owned",
+                  sourcePlatform: "drts",
+                  localStatus: "completed",
+                };
+                const forwarded = {
+                  taskId: "TASK-OTHER-01",
+                  orderId: "TEST-ORDER-OTHER-01",
+                  orderDomain: "forwarded",
+                  sourcePlatform: "uber",
+                  localStatus: "confirmed_by_platform",
+                };
+                function list(items: unknown[]) {
+                  return historyCase((_, observed) =>
+                    envelope({ items }, "REQ-READ-01", observed),
+                  );
+                }
+                it("allows a forwarded sibling of the completed task", () => {
+                  expectAllowed(list([owned, forwarded]));
+                });
+                it("checks ownership on each matching item", () => {
+                  expectRejected(
+                    list([owned, { ...forwarded, taskId, orderId }]),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+
+                function summary(status: string) {
+                  return historyCase(
+                    () =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [{ ...offline, status }],
+                          adapterStatuses: [
+                            { platformCode: "uber", status: "degraded" },
+                          ],
+                        },
+                        "REQ-READ-01",
+                        "2026-12-13T10:11:45Z",
+                      ),
+                    6,
+                    true,
+                  );
+                }
+                it("allows independent adapter health alongside offline presence", () => {
+                  expectAllowed(summary("offline"));
+                });
+                it("still checks simultaneous presence alongside adapter health", () => {
+                  expectRejected(summary("online"), "OPS_RESOURCE_MISMATCH");
+                });
+              });
+
+              describe("proof progression", () => {
+                it.each([
+                  ["cancelled", "10:13:27.5"],
+                  ["rejected", "10:13:27.5"],
+                  ["cancelled", "10:12:35"],
+                  ["rejected", "10:12:35"],
+                  ["on_trip", "10:13:27.5"],
+                  ["accepted", "10:13:27"],
+                ])("rejects %s at %s for this task", (status, time) => {
+                  expectRejected(
+                    historyCase(() =>
+                      envelope(
+                        { ...identity, status },
+                        "REQ-READ-01",
+                        `2026-12-13T${time}Z`,
+                      ),
+                    ),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                });
+                it("allows earlier acceptance, pending proof before submit and later completion", () => {
+                  expectAllowed(
+                    historyCase((_, observed) => [
+                      envelope(
+                        { ...identity, status: "completed" },
+                        "REQ-READ-01",
+                        observed,
+                      ),
+                      envelope(
+                        { ...identity, status: "accepted" },
+                        "REQ-READ-02",
+                        "2026-12-13T10:12:35Z",
+                      ),
+                      envelope(
+                        { ...identity, status: "proof_pending" },
+                        "REQ-READ-03",
+                        "2026-12-13T10:13:27.5Z",
+                      ),
+                    ]),
+                  );
+                });
+              });
+
+              describe("server instruction", () => {
+                function instructions(
+                  fields: Record<string, unknown>,
+                  index = 6,
+                  timestamp?: string,
+                ) {
+                  return historyCase(
+                    (_, __, { value, observedAt }) =>
+                      envelope(
+                        {
+                          ...(index === 6
+                            ? {
+                                items: [
+                                  { ...identity, status: "proof_pending" },
+                                ],
+                              }
+                            : { driverId }),
+                          opsInstructions: [{ ...value, ...fields }],
+                        },
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      ),
+                    index,
+                  );
+                }
+                it("rejects an instruction expiring before submission", () => {
+                  expectRejected(
+                    instructions({ expiresAt: "2026-12-13T10:13:27.1Z" }),
+                    "INVALID_OPS_TIMELINE",
+                  );
+                });
+                it.each([
+                  [6, "complete"],
+                  [2, "go_offline"],
+                ] as const)(
+                  "rejects disabled server action at index %i",
+                  (index, action) => {
+                    expectRejected(
+                      instructions(
+                        {
+                          availableActions: [
+                            { action, enabled: false, riskLevel: "medium" },
+                          ],
+                        },
+                        index,
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  },
+                );
+                it("checks the same effective version in another query", () => {
+                  expectRejected(
+                    instructions(
+                      { availableActions: [] },
+                      6,
+                      "2026-12-13T10:13:26Z",
+                    ),
+                    "OPS_ACTION_NOT_ENABLED",
+                  );
+                });
+                it("keeps the matching list instruction", () => {
+                  expectAllowed(instructions({}));
+                });
+                it("keeps an older version of the same instruction ID", () => {
+                  expectAllowed(
+                    instructions(
+                      {
+                        effectiveAt: "2026-12-13T10:12:58Z",
+                        availableActions: [],
+                      },
+                      6,
+                      "2026-12-13T10:13:00Z",
+                    ),
+                  );
+                });
+              });
+
+              describe("presence at instruction time", () => {
+                function presence(status: string, timestamp?: string) {
+                  return historyCase(
+                    (_, __, { observedAt }) =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [
+                            { driverId, platformCode: "uber", status },
+                          ],
+                        },
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      ),
+                    2,
+                  );
+                }
+                it.each(["busy", "offline"])("rejects %s", (status) => {
+                  expectRejected(presence(status), "OPS_RESOURCE_MISMATCH");
+                });
+                it("allows online", () => {
+                  expectAllowed(presence("online"));
+                });
+                it("allows a separate earlier query", () => {
+                  expectAllowed(
+                    presence("busy", "2026-12-13T10:11:26.999999Z"),
+                  );
+                });
+              });
+
+              describe("offline write timestamp", () => {
+                function setOffline(lastOfflineAt: string | null) {
+                  return runRound9Case(undefined, (idx, payload) => {
+                    if (idx !== 2) return false;
+                    const data = { ...offline, lastOfflineAt };
+                    if (snake) return retainWrite(payload, data);
+                    const server = payload.server_readback as Record<
+                      string,
+                      unknown
+                    >;
+                    const { actionReceipt } = server.ops_action as OpsReadback;
+                    Object.assign(
+                      server,
+                      envelope(
+                        { ...data, actionReceipt },
+                        actionReceipt.requestId,
+                        actionReceipt.createdAt,
+                      ),
+                    );
+                    return true;
+                  });
+                }
+                it.each(["2026-12-13T10:11:25Z", "2026-12-13T10:11:44Z", null])(
+                  "rejects lastOfflineAt %s",
+                  (value) => {
+                    expectRejected(
+                      setOffline(value),
+                      "INVALID_OPS_READBACK_TIMELINE",
+                    );
+                  },
+                );
+                it("allows an offline write between submission and audit", () => {
+                  expectAllowed(setOffline("2026-12-13T10:11:28.5Z"));
+                });
+                it("does not constrain an earlier independent offline query", () => {
+                  expectAllowed(
+                    historyCase(
+                      () =>
+                        envelope(
+                          { ...offline, lastOfflineAt: "2026-12-13T10:11:24Z" },
+                          "REQ-READ-01",
+                          "2026-12-13T10:11:25Z",
+                        ),
+                      2,
+                    ),
+                  );
+                });
+              });
+            });
 
             describe("terminal task query", () => {
               it.each(["on_trip", "accepted", "proof_pending"])(
