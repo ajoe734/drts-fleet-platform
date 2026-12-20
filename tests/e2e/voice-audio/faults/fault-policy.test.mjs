@@ -1385,6 +1385,253 @@ test("PR #4181 rework: assessRecovery enforces findings 1-5 for echo and barge_i
     assert.equal(res.cleanup, "clean", label);
     assert.deepEqual(assessRecovery(trigger, data, 68, readback), res, label);
   }
+
+  // Round-3 #1-#4 through assessRecovery
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const shiftEchoCheckedToEnd = (data) => {
+    const c = byDir(data.mediaCapture, "caller");
+    const tmpP = c[3].payload;
+    const tmpS = c[3].speech;
+    c[3].payload = c[2].payload;
+    c[3].speech = c[2].speech;
+    c[2].payload = tmpP;
+    c[2].speech = tmpS;
+  };
+
+  // Positive controls
+  for (const [label, kind, mutate] of [
+    [
+      "R3_1_ctrl_prior_gen_valid",
+      "echo",
+      (data) => {
+        const d = byDir(data.mediaCapture, "callee");
+        const c = byDir(data.mediaCapture, "caller");
+        d[0].attribution = {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: thirdId,
+          playbackGeneration: 6,
+        };
+        d[0].payload = sineMuLawPayload(900);
+        c[1].speech = {
+          ...c[1].speech,
+          referencePlaybackIdHash: scope.playbackIdHash,
+          referencePlaybackGeneration: scope.playbackGeneration,
+        };
+      },
+    ],
+    [
+      "R3_2_ctrl_echo_low_vol",
+      "echo",
+      (data) => {
+        byDir(data.mediaCapture, "caller")[3].payload = sineMuLawPayload(
+          440,
+          3 * 160,
+          200,
+        );
+      },
+    ],
+    [
+      "R3_2_ctrl_barge_in_low_vol",
+      "barge_in",
+      (data) => {
+        byDir(data.mediaCapture, "caller")[3].payload = sineMuLawPayload(
+          440,
+          3 * 160,
+          200,
+        );
+      },
+    ],
+    [
+      "R3_3_ctrl_echo_legit_reorder",
+      "echo",
+      (data) => {
+        shiftEchoCheckedToEnd(data);
+        const c = byDir(data.mediaCapture, "caller");
+        [c[1].sequenceNumber, c[2].sequenceNumber] = [
+          c[2].sequenceNumber,
+          c[1].sequenceNumber,
+        ];
+        [c[1].timestamp, c[2].timestamp] = [c[2].timestamp, c[1].timestamp];
+      },
+    ],
+    [
+      "R3_3_ctrl_barge_in_legit_reorder",
+      "barge_in",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        [c[1].sequenceNumber, c[2].sequenceNumber] = [
+          c[2].sequenceNumber,
+          c[1].sequenceNumber,
+        ];
+        [c[1].timestamp, c[2].timestamp] = [c[2].timestamp, c[1].timestamp];
+      },
+    ],
+  ]) {
+    const { trigger, data } = setup(kind);
+    mutate(data);
+    const res = assessRecovery(trigger, data, 68, readback, {
+      dispatchedAtMs: 20,
+    });
+    assert.equal(res.ok, true, label);
+    assert.equal(res.recoveryMs, 40, label);
+    assert.equal(res.cleanup, "clean", label);
+    assert.deepEqual(
+      assessRecovery(trigger, data, 68, readback, { dispatchedAtMs: 20 }),
+      res,
+      label,
+    );
+  }
+
+  // Negative cases
+  for (const [label, kind, mutate, expectStage, expectRecMs] of [
+    [
+      "R3_1_echo_prior_gen_only",
+      "echo",
+      (data) => {
+        const d = byDir(data.mediaCapture, "callee");
+        const c = byDir(data.mediaCapture, "caller");
+        d[0].attribution = {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: thirdId,
+          playbackGeneration: 6,
+        };
+        d[0].payload = sineMuLawPayload(900);
+        c[1].payload = d[0].payload.slice();
+        c[1].speech = {
+          ...c[1].speech,
+          referencePlaybackIdHash: scope.playbackIdHash,
+          referencePlaybackGeneration: scope.playbackGeneration,
+        };
+      },
+      "fault",
+      null,
+    ],
+    [
+      "R3_2_echo_hidden_residual_echo",
+      "echo",
+      (data) => {
+        const d = byDir(data.mediaCapture, "callee");
+        const c = byDir(data.mediaCapture, "caller");
+        d[1].payload = sineMuLawPayload(440, 160, 16000);
+        c[3].payload = d[1].payload.slice();
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R3_2_barge_in_hidden_residual_echo",
+      "barge_in",
+      (data) => {
+        const d = byDir(data.mediaCapture, "callee");
+        const c = byDir(data.mediaCapture, "caller");
+        d[1].payload = sineMuLawPayload(440, 160, 16000);
+        c[3].payload = d[1].payload.slice();
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R3_3_echo_reordered_bad_ref",
+      "echo",
+      (data) => {
+        shiftEchoCheckedToEnd(data);
+        const c = byDir(data.mediaCapture, "caller");
+        c[2].payload = sineMuLawPayload(900);
+        c[2].speech = {
+          speechCandidate: true,
+          echoChecked: true,
+          likelyEcho: false,
+          referencePlaybackIdHash: thirdId,
+          referencePlaybackGeneration: 999,
+        };
+        [c[1].sequenceNumber, c[2].sequenceNumber] = [
+          c[2].sequenceNumber,
+          c[1].sequenceNumber,
+        ];
+        [c[1].timestamp, c[2].timestamp] = [c[2].timestamp, c[1].timestamp];
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R3_3_barge_in_reordered_bad_ref",
+      "barge_in",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        c[2].payload = sineMuLawPayload(900);
+        c[2].speech = {
+          speechCandidate: true,
+          echoChecked: true,
+          likelyEcho: false,
+          referencePlaybackIdHash: thirdId,
+          referencePlaybackGeneration: 999,
+        };
+        [c[1].sequenceNumber, c[2].sequenceNumber] = [
+          c[2].sequenceNumber,
+          c[1].sequenceNumber,
+        ];
+        [c[1].timestamp, c[2].timestamp] = [c[2].timestamp, c[1].timestamp];
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R3_4_echo_removed_callee_gap",
+      "echo",
+      (data) => {
+        shiftEchoCheckedToEnd(data);
+        const c = byDir(data.mediaCapture, "caller");
+        const d = byDir(data.mediaCapture, "callee");
+        d[2].payload = c[3].payload.slice();
+        data.mediaCapture.packets = data.mediaCapture.packets.filter(
+          (p) => p !== d[2],
+        );
+        data.recovery.receivedFrameCount = 1;
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R3_4_echo_late_callee_gap",
+      "echo",
+      (data) => {
+        shiftEchoCheckedToEnd(data);
+        const c = byDir(data.mediaCapture, "caller");
+        const d = byDir(data.mediaCapture, "callee");
+        d[2].payload = c[3].payload.slice();
+        d[2].arrivalMs = 61;
+        sortPkts(data.mediaCapture.packets);
+        data.recovery.receivedFrameCount = 1;
+      },
+      "recovery",
+      40,
+    ],
+  ]) {
+    const { trigger, data } = setup(kind);
+    mutate(data);
+    const res = assessRecovery(trigger, data, 68, readback, {
+      dispatchedAtMs: 20,
+    });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.firstFailedStage, expectStage, label);
+    assert.equal(
+      res.reason,
+      expectStage === "fault" ? "invalid_fault" : "missing_recovery_proof",
+      label,
+    );
+    assert.equal(res.recoveryMs, expectRecMs, label);
+    assert.equal(res.cleanup, "clean", label);
+    assert.deepEqual(
+      assessRecovery(trigger, data, 68, readback, { dispatchedAtMs: 20 }),
+      res,
+      label,
+    );
+  }
 });
 
 for (const [kind, selfReported] of [

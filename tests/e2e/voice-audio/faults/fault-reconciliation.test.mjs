@@ -3984,4 +3984,225 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
     assert.equal(rRestart.ok, true);
     assert.equal(rRestart.status, "succeeded");
   }
+
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+
+  // Round-3 #1-#4 positive controls across all three formal entry points
+  for (const [label, kind, mutate] of [
+    [
+      "R3_1_ctrl_prior_gen_valid",
+      "echo",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        const c = byDir(cap, "caller");
+        d[0].attribution = {
+          callIdHash,
+          playbackIdHash: thirdId,
+          playbackGeneration: 6,
+        };
+        d[0].payload = sineMuLawPayload(900);
+        c[3].speech = {
+          ...c[3].speech,
+          referencePlaybackIdHash: oldId,
+          referencePlaybackGeneration: oldGen,
+        };
+      },
+    ],
+    [
+      "R3_2_ctrl_echo_low_vol",
+      "echo",
+      (cap) => {
+        byDir(cap, "caller")[4].payload = sineMuLawPayload(440, 4 * 160, 200);
+      },
+    ],
+    [
+      "R3_2_ctrl_barge_in_low_vol",
+      "barge_in",
+      (cap) => {
+        byDir(cap, "caller")[4].payload = sineMuLawPayload(440, 4 * 160, 200);
+      },
+    ],
+    [
+      "R3_3_ctrl_echo_legit_reorder",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        [c[3].sequenceNumber, c[4].sequenceNumber] = [
+          c[4].sequenceNumber,
+          c[3].sequenceNumber,
+        ];
+        [c[3].timestamp, c[4].timestamp] = [c[4].timestamp, c[3].timestamp];
+      },
+    ],
+    [
+      "R3_3_ctrl_barge_in_legit_reorder",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        [c[3].sequenceNumber, c[4].sequenceNumber] = [
+          c[4].sequenceNumber,
+          c[3].sequenceNumber,
+        ];
+        [c[3].timestamp, c[4].timestamp] = [c[4].timestamp, c[3].timestamp];
+      },
+    ],
+  ]) {
+    const { rPolicy, rExec, rRestart } = await runCase(label, kind, mutate);
+    assert.equal(rPolicy.ok, true, label);
+    assert.equal(rExec.ok, true, label);
+    assert.equal(rRestart.ok, true, label);
+    assert.equal(rRestart.status, "succeeded", label);
+  }
+
+  // Round-3 #1-#4 negative cases across all three formal entry points
+  for (const [label, kind, mutate, opts, expectStage, expectRecMs] of [
+    [
+      "R3_1_echo_prior_gen_only",
+      "echo",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        const c = byDir(cap, "caller");
+        d[0].attribution = {
+          callIdHash,
+          playbackIdHash: thirdId,
+          playbackGeneration: 6,
+        };
+        d[0].payload = sineMuLawPayload(900);
+        c[3].payload = d[0].payload.slice();
+        c[3].speech = {
+          ...c[3].speech,
+          referencePlaybackIdHash: oldId,
+          referencePlaybackGeneration: oldGen,
+        };
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R3_2_echo_hidden_residual_echo",
+      "echo",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        const c = byDir(cap, "caller");
+        d[3].payload = sineMuLawPayload(440, 3 * 160, 16000);
+        c[4].payload = d[3].payload.slice();
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R3_2_barge_in_hidden_residual_echo",
+      "barge_in",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        const c = byDir(cap, "caller");
+        d[3].payload = sineMuLawPayload(440, 3 * 160, 16000);
+        c[4].payload = d[3].payload.slice();
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R3_3_echo_reordered_bad_ref",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const b = c[4];
+        b.payload = sineMuLawPayload(900);
+        b.speech = {
+          speechCandidate: true,
+          echoChecked: true,
+          likelyEcho: false,
+          referencePlaybackIdHash: thirdId,
+          referencePlaybackGeneration: 999,
+        };
+        [c[3].sequenceNumber, b.sequenceNumber] = [
+          b.sequenceNumber,
+          c[3].sequenceNumber,
+        ];
+        [c[3].timestamp, b.timestamp] = [b.timestamp, c[3].timestamp];
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R3_3_barge_in_reordered_bad_ref",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const b = c[4];
+        b.payload = sineMuLawPayload(900);
+        b.speech = {
+          speechCandidate: true,
+          echoChecked: true,
+          likelyEcho: false,
+          referencePlaybackIdHash: thirdId,
+          referencePlaybackGeneration: 999,
+        };
+        [c[3].sequenceNumber, b.sequenceNumber] = [
+          b.sequenceNumber,
+          c[3].sequenceNumber,
+        ];
+        [c[3].timestamp, b.timestamp] = [b.timestamp, c[3].timestamp];
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R3_4_echo_removed_callee_gap",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        d[4].payload = c[5].payload.slice();
+        cap.packets = cap.packets.filter((p) => p !== d[4]);
+      },
+      { recoveryExtra: { receivedFrameCount: 1 } },
+      "recovery",
+      80,
+    ],
+    [
+      "R3_4_echo_late_callee_gap",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        d[4].payload = c[5].payload.slice();
+        d[4].arrivalMs = 101;
+        sortPkts(cap.packets);
+      },
+      { recoveryExtra: { receivedFrameCount: 1 } },
+      "recovery",
+      80,
+    ],
+  ]) {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      label,
+      kind,
+      mutate,
+      opts,
+    );
+    const expectReason =
+      expectStage === "fault" ? "invalid_fault" : "missing_recovery_proof";
+    for (const r of [rPolicy, rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.firstFailedStage, expectStage, label);
+      assert.equal(r.reason, expectReason, label);
+      assert.equal(r.recoveryMs, expectRecMs, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(rRestart.ok, false, label);
+    assert.equal(rRestart.status, "unknown", label);
+    assert.equal(rRestart.reason, expectReason, label);
+  }
 });
