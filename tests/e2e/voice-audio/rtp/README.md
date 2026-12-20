@@ -302,11 +302,13 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 
 使用 Node.js `v22.23.2`。基準為 `1a431b516468e8340c2732307011b8ef2925116b`，只加回歸測試的版本為 `4aa233a4bf3858e97cbf56e2d9bf2aee4928a367`，實作版本為 `f8deccd7af97cefc7f7e47e9efc840ef4e8902e4`。以下測試只用合成封包與離線檔案，沒有略過或取消的案例。
 
-| 驗收項               | 依據與重現結果                                                                                                                                                                                                                                             | 驗證與限制                                                                    |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| 單包、缺口與延遲補到 | `loss-rate-validation.test.mjs` 從兩個正式入口重現欄位為 `undefined`，4 項失敗（退出 1）。修正後單包為 0，跨回繞缺口為 1/4，重排加重複仍為 1/4，補到後為 0。                                                                                               | 新增測試 4/4 通過（退出 0）。                                                 |
-| 雙向與多次回繞       | caller 與 callee 各實收 3 包，分別遺失 1/4、2/5，補 1、2 幀靜音。`long-track-validation.test.mjs` 覆蓋 65,537 與 150,000 包無遺失，以及跨兩次回繞時重複、重排各一次且遺失 1/150,000。`track-analysis.test.mjs` 同時檢查混合情境下的 4.6923828125 ms 抖動。 | 三檔合計 41/41 通過，媒體收據 14/14、播放截止量測 6/6 通過（各退出 0）。      |
-| 完整回傳物件         | 基準的三個既有驗證檔 41/41 通過（退出 0）。實作後 `frame-profile-validation.test.mjs:192`、`profile-validation.test.mjs:35` 與 `payload-validation.test.mjs:129` 的預期物件缺少 `packetLossRate`，實際分別為 0、0、1/5。                                   | RTP 全套 253 通過、3 失敗（退出 1）。待協調三檔寫入範圍後補齊精確斷言並重跑。 |
+| 驗收項               | 依據與重現結果                                                                                                                                                                                                                                                       | 驗證與限制                                                                            |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| 單包、缺口與延遲補到 | `loss-rate-validation.test.mjs` 從兩個正式入口重現欄位為 `undefined`，4 項失敗（退出 1）。修正後單包為 0，跨回繞缺口為 1/4，重排加重複仍為 1/4，補到後為 0。                                                                                                         | 新增測試 4/4 通過（退出 0）。                                                         |
+| 雙向與多次回繞       | caller 與 callee 各實收 3 包，分別遺失 1/4、2/5，補 1、2 幀靜音。`long-track-validation.test.mjs` 覆蓋 65,537 與 150,000 包無遺失，以及跨兩次回繞時重複、重排各一次且遺失 1/150,000。`track-analysis.test.mjs` 同時檢查混合情境下的 4.6923828125 ms 抖動。           | 三檔合計 41/41 通過，媒體收據 14/14、播放截止量測 6/6 通過（各退出 0）。              |
+| 完整回傳物件         | 基準三檔 41/41 通過（退出 0）。`a08f721d891f568486f9994035d04492ca8755e8` 三檔 38/41、RTP 全套 253/256（各退出 1）。`frame-profile-validation.test.mjs:192`、`profile-validation.test.mjs:35` 與 `payload-validation.test.mjs:129` 的預期物件缺少 `packetLossRate`。 | 在原 `deepEqual` 依序補 0、0、1/5 後，三檔 41/41、RTP 全套 256/256 通過（各退出 0）。 |
+
+修正後在 `6b97fb31fe6b43f550bebc07b9f3c176c6bd4ac5` 重跑上表各組。前兩組及三個精確物件驗證檔均包含在 RTP 全套內，媒體收據與 Vitest 另跑。七個 JavaScript 檔的語法與 ESLint、含本文件的八檔格式及差異空白檢查均退出 0。工具版本為 Vitest `4.1.4`、ESLint `9.39.4`、Prettier `3.8.2`。
 
 ```bash
 d=tests/e2e/voice-audio/rtp
@@ -316,6 +318,12 @@ timeout 30s node --test --test-reporter=spec "$d"/{loss-rate-validation,track-an
 timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
 timeout 30s node --test --test-reporter=spec "$d"/../ci/media-receipt.test.mjs
 timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+base=1a431b516468e8340c2732307011b8ef2925116b
+mapfile -t files < <(git diff --name-only "$base" -- "$d" | grep -E '\.mjs$')
+timeout 30s bash -ec 'for f in "$@"; do node --check "$f"; done' _ "${files[@]}"
+timeout 60s node_modules/.bin/eslint --max-warnings=0 "${files[@]}"
+timeout 60s node_modules/.bin/prettier --check "${files[@]}" "$d/README.md"
+timeout 15s git diff --check "$base"
 ```
 
 待 Codex2 獨審新候選並核對同版 CI 與 dev 合併結果。原卡 `VOICE-E2E-RTP-001` 仍需以授權 hosted UA 的雙向擷取呼叫 `analyzeBidirectionalCall`，核對同一通話的來源與回程音訊。共用入口由 `VOICE-E2E-COMPOSE-001` 接線，以上離線結果不涵蓋 C05 真實通話驗收。
