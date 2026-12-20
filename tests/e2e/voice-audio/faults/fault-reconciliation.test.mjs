@@ -1920,7 +1920,8 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       const h0 = buildRestartRtpHarness(kind, 40, seq, 40);
       for (const tailAt of [136, 137, 138, 139]) {
         for (const preAt of [25, 24]) {
-          const callerPkts = h0.baseCaller()
+          const callerPkts = h0
+            .baseCaller()
             .map((p, i) => ({
               ...p,
               arrivalMs:
@@ -1934,7 +1935,8 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
             }))
             .filter((_, i) => kind !== "rtp_loss" || i !== 2);
           for (const recoveryAtMs of [tailAt - 1, tailAt, 140]) {
-            const badClock = seq === 1001 || (preAt === 25 && recoveryAtMs < 140);
+            const badClock =
+              seq === 1001 || (preAt === 25 && recoveryAtMs < 140);
             const noPostJitter = kind === "rtp_jitter" && recoveryAtMs === 140;
             const expectedOk = !badClock && !noPostJitter;
             await verifyBothPaths(
@@ -1950,7 +1952,9 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
                 calleePkts: h0.baseCallee(),
                 expectedOk,
                 expectedStage: badClock ? "fault" : "recovery",
-                expectedReason: badClock ? "invalid_fault" : "missing_recovery_proof",
+                expectedReason: badClock
+                  ? "invalid_fault"
+                  : "missing_recovery_proof",
                 expectedMediaReason: badClock
                   ? "unverified_rtp_fault"
                   : "missing_recovery_audio",
@@ -1969,7 +1973,8 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
   for (const seq of [undefined, 1002, 1001]) {
     const h0 = buildRestartRtpHarness("rtp_loss", 40, seq, 40);
     for (const tailAt of [136, 137, 138, 139]) {
-      const callerPkts = h0.baseCaller()
+      const callerPkts = h0
+        .baseCaller()
         .map((p, i) => ({ ...p, arrivalMs: i === 7 ? tailAt : p.arrivalMs }))
         .filter((_, i) => i !== 2 && i !== 6);
       for (const recoveryAtMs of [tailAt - 1, tailAt, 140]) {
@@ -1995,8 +2000,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
               expectedMediaReason: badPin
                 ? "unverified_rtp_fault"
                 : "self_reported_metric_mismatch",
-              expectedActiveLostCount:
-                badPin || mismatch ? undefined : count,
+              expectedActiveLostCount: badPin || mismatch ? undefined : count,
               expectedFullLostCount: 2,
               faultExtra:
                 reported === undefined ? {} : { lostPacketCount: reported },
