@@ -2570,4 +2570,91 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       });
     }
   }
+
+  // Codex 2b715dd5: a damaged predecessor must not veto a missing pinned
+  // trigger whose independent pre-window and later packets agree on its clock.
+  {
+    const h0 = buildRestartRtpHarness("rtp_loss", 40, 1002, 40);
+    const callerPkts = h0.baseCaller()
+      .map((p, i) => ({ ...p, arrivalMs: i === 1 ? 41 : p.arrivalMs }))
+      .filter((p) => p.sequenceNumber !== 1002);
+    await verifyBothPaths("round9:lost-trigger:late-predecessor", {
+      kind: "rtp_loss",
+      sent: 40,
+      seq: 1002,
+      now: 150,
+      faultAtMs: 60,
+      callerPkts,
+      calleePkts: h0.baseCallee(),
+      expectedOk: true,
+      verifyMedia: true,
+      eventAtMs: 40,
+    });
+  }
+
+  // Same-window independent sequence witnesses, including when the pinned
+  // trigger is missing/late and the nearest older/newer packet is impaired.
+  // The clean controls must not allow a late old frame to prove a fault.
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    for (const seq of [undefined, 1002, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 40, seq, 40);
+      const base = h0.baseCaller();
+      const check = async (label, packets, impaired) => {
+        const expectedOk = impaired && seq !== 1001;
+        await verifyBothPaths(`round9:${kind}:${seq}:${label}`, {
+          kind,
+          sent: 40,
+          seq,
+          now: 150,
+          faultAtMs: 60,
+          callerPkts: packets,
+          calleePkts: h0.baseCallee(),
+          expectedOk,
+          expectedStage: "fault",
+          expectedReason: "invalid_fault",
+          verifyMedia: true,
+          eventAtMs: 40,
+        });
+      };
+      for (const arrival of [null, 20, 39, 40, 41, 45, 70, 145]) {
+        const packets = base
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 1 && arrival !== null
+                ? arrival
+                : i === 2 && kind !== "rtp_loss"
+                  ? 70
+                  : p.arrivalMs,
+          }))
+          .filter((_, i) => i !== 2 || kind !== "rtp_loss")
+          .filter((p) => arrival !== null || p.sequenceNumber !== 1001);
+        await check(`pre=${arrival}`, packets, true);
+      }
+      for (const arrival of [60, 79, 80, 81, 95]) {
+        const packets = base
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 3
+                ? arrival
+                : i === 2 && kind !== "rtp_loss"
+                  ? 90
+                  : p.arrivalMs,
+          }))
+          .filter((_, i) => i !== 2 || kind !== "rtp_loss");
+        await check(`succ=${arrival}`, packets, true);
+      }
+      for (const arrival of [20, 39, 40, 41, 45, 70, 145]) {
+        await check(
+          `clean-pre=${arrival}`,
+          base.map((p, i) => ({
+            ...p,
+            arrivalMs: i === 1 ? arrival : p.arrivalMs,
+          })),
+          false,
+        );
+      }
+    }
+  }
 });

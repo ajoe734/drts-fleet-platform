@@ -582,42 +582,16 @@ export function assessRtpFaultMedia({
   if (trigger.sequenceNumber !== undefined) {
     if (triggerSeq === null || triggerSeq < minSeq || triggerSeq > maxSeq)
       return fail("fault", "unverified_rtp_fault");
-    let pred = null;
-    let succ = null;
-    for (const entry of entriesBySeq) {
-      if (entry.seq < triggerSeq) pred = entry;
-      else if (entry.seq > triggerSeq) {
-        succ = entry;
-        break;
-      }
-    }
-    const nominalMatchesTrigger = (neighbor) => {
-      if (!neighbor) return false;
-      const nominalMs =
-        neighbor.arrivalMs +
-        (triggerSeq - neighbor.seq) * profile.packetizationMs;
-      return (
-        Math.abs(nominalMs - trigger.triggeredAtMs) < profile.packetizationMs
-      );
-    };
+    // Nearest neighbors are not clock witnesses: either can itself be late,
+    // including an older packet arriving after the fault window. Verify the
+    // event with independent pre-event and in-window sequences below instead.
     const pinnedEntry = firstArrivalBySeq.get(triggerSeq);
-    if (pinnedEntry) {
-      const arrivalDiff = pinnedEntry.arrivalMs - trigger.triggeredAtMs;
-      const directOk = Math.abs(arrivalDiff) < profile.packetizationMs;
-      const delayedTriggerOk =
-        arrivalDiff >= profile.packetizationMs &&
-        nominalMatchesTrigger(pred) &&
-        nominalMatchesTrigger(succ);
-      if (!directOk && !delayedTriggerOk)
-        return fail("fault", "unverified_rtp_fault");
-    } else if (
-      !pred ||
-      !succ ||
-      !nominalMatchesTrigger(pred) ||
-      !nominalMatchesTrigger(succ)
-    ) {
+    if (
+      pinnedEntry &&
+      pinnedEntry.arrivalMs - trigger.triggeredAtMs <=
+        -profile.packetizationMs
+    )
       return fail("fault", "unverified_rtp_fault");
-    }
   }
 
   const offsetOf = (entry) =>
