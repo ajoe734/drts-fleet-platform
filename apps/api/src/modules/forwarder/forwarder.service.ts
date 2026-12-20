@@ -858,54 +858,38 @@ export class ForwarderService implements OnModuleInit {
       ]);
       return this.mapOwnedTaskToView(ownedTask, orders[0] ?? null);
     }
-    const existingForwardedOrder = this.forwardedOrders.find(
+    let forwardedOrder = this.forwardedOrders.find(
       (order) => order.mirrorOrderId === taskId,
     );
-    if (existingForwardedOrder) {
-      const forwardedOrder = this.isRepositoryReadbackEnabled()
-        ? await this.refreshOrderFromRepository(taskId)
-        : existingForwardedOrder;
-      // Bind offerEpoch from THIS authoritative order snapshot BEFORE
-      // awaiting presence lookup so neither an outdated local cache nor a
-      // later competing GET/re-dispatch can rebind this request's round.
-      recordSnapshotEpoch(this.resolveRestoredOfferEpoch(forwardedOrder));
-      if (!this.isForwardedOrderVisibleToDriver(forwardedOrder, driverId)) {
-        throw this.driverTaskViewNotFound(taskId);
-      }
-      const presence = await this.getDriverPlatformPresence(
-        driverId,
-        forwardedOrder.platformCode,
-      );
-      return this.mapForwardedOrderToView(forwardedOrder, presence, driverId);
-    }
-    // Not locally known at all: another instance may have ingested/broadcast
-    // this order after our own onModuleInit hydration, so `requireOrder`-based
-    // `refreshOrderFromRepository` (keyed by platformCode+externalOrderId, which
-    // we don't have without a local copy) cannot discover it either. Look it up
-    // directly by its canonical mirrorOrderId before giving up.
-    if (
-      this.isRepositoryReadbackEnabled() &&
-      typeof this.forwarderRepository?.findOrderByMirrorId === "function"
-    ) {
-      const discovered =
-        await this.forwarderRepository.findOrderByMirrorId(taskId);
-      if (discovered) {
-        const cloned = this.cloneOrder(discovered);
-        this.commitOrder(cloned);
-        this.hydrateOrderAuditState(cloned);
-        recordSnapshotEpoch(this.resolveRestoredOfferEpoch(cloned));
-        if (!this.isForwardedOrderVisibleToDriver(cloned, driverId)) {
-          throw this.driverTaskViewNotFound(taskId);
+    if (this.isRepositoryReadbackEnabled()) {
+      if (forwardedOrder) {
+        forwardedOrder = await this.refreshOrderFromRepository(taskId);
+      } else if (
+        typeof this.forwarderRepository?.findOrderByMirrorId === "function"
+      ) {
+        // An order ingested elsewhere since startup is known only by mirror ID.
+        const discovered =
+          await this.forwarderRepository.findOrderByMirrorId(taskId);
+        if (discovered?.mirrorOrderId === taskId) {
+          forwardedOrder = this.applyOrderReadback(discovered);
         }
-        const presence = await this.getDriverPlatformPresence(
-          driverId,
-          cloned.platformCode,
-        );
-        return this.mapForwardedOrderToView(cloned, presence, driverId);
       }
     }
-    recordSnapshotEpoch(undefined);
-    throw this.driverTaskViewNotFound(taskId);
+    if (!forwardedOrder) {
+      recordSnapshotEpoch(undefined);
+      throw this.driverTaskViewNotFound(taskId);
+    }
+    // Bind this snapshot's round before a competing GET or re-dispatch
+    // can change the cache during the presence lookup.
+    recordSnapshotEpoch(this.resolveRestoredOfferEpoch(forwardedOrder));
+    if (!this.isForwardedOrderVisibleToDriver(forwardedOrder, driverId)) {
+      throw this.driverTaskViewNotFound(taskId);
+    }
+    const presence = await this.getDriverPlatformPresence(
+      driverId,
+      forwardedOrder.platformCode,
+    );
+    return this.mapForwardedOrderToView(forwardedOrder, presence, driverId);
   }
 
   async getDriverTaskViewForReadWithOfferEpoch(
@@ -2873,10 +2857,16 @@ export class ForwarderService implements OnModuleInit {
     if (!persisted || persisted.mirrorOrderId !== orderId) {
       return this.requireOrder(orderId);
     }
-    // commitOrder replaces the cache entry. A relay may have recorded an
-    // unacknowledged fallback while this query held an older pending snapshot.
+    return this.applyOrderReadback(persisted);
+  }
+
+  private applyOrderReadback(
+    persisted: ForwardedOrderRecord,
+  ): ForwardedOrderRecord {
+    // Even a cold lookup may return after another request populated the
+    // cache and recorded an unacknowledged fallback. Merge at read completion.
     const current = this.forwardedOrders.find(
-      (order) => order.mirrorOrderId === orderId,
+      (order) => order.mirrorOrderId === persisted.mirrorOrderId,
     );
     if (current) {
       return this.mergePersistedOrderState(current, persisted);
