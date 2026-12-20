@@ -1,4 +1,11 @@
-import { readFileSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
@@ -48,13 +55,17 @@ function matchesAndroidApp(contents: string, packageName?: string) {
   );
 }
 
-function matchesIosApp(contents: string, bundleIdentifier?: string) {
+function expoPlist() {
   // Use the same plist parser as Expo's iOS Google Services mod.
   const expoRequire = createRequire(appRequire.resolve("expo/package.json"));
   const pluginRequire = createRequire(
     expoRequire.resolve("@expo/config-plugins"),
   );
-  const plist = pluginRequire("@expo/plist").default.parse(contents);
+  return pluginRequire("@expo/plist").default;
+}
+
+function matchesIosApp(contents: string, bundleIdentifier?: string) {
+  const plist = expoPlist().parse(contents);
   return (
     nonEmpty(bundleIdentifier) &&
     plist.BUNDLE_ID === bundleIdentifier &&
@@ -122,7 +133,9 @@ function driverPlugins(config: ExpoConfig): ExpoConfig["plugins"] {
   return plugins as ExpoConfig["plugins"];
 }
 
-export default (context?: Partial<ConfigContext>): ExpoConfig => {
+export default function driverAppConfig(
+  context?: Partial<ConfigContext>,
+): ExpoConfig {
   const androidKey = process.env.GOOGLE_MAPS_ANDROID_KEY?.trim();
   const iosKey = process.env.GOOGLE_MAPS_IOS_KEY?.trim();
   const requireLiveMap =
@@ -226,4 +239,48 @@ export default (context?: Partial<ConfigContext>): ExpoConfig => {
       },
     },
   };
-};
+}
+
+// CocoaPods needs the signing inputs in place before Xcode plans the build.
+// Keep the shared project files intact, including any existing APS choice.
+export function prepareDriverIosPush(output: string, enabled: boolean) {
+  const source = join(__dirname, "ios", "DRTSDriverApp");
+  const info = "Info.plist";
+  const entitlements = "DRTSDriverApp.entitlements";
+  mkdirSync(output, { recursive: true });
+  if (enabled) {
+    const plist = expoPlist();
+    const metadata = plist.parse(readFileSync(join(source, info), "utf8"));
+    const signing = plist.parse(
+      readFileSync(join(source, entitlements), "utf8"),
+    );
+    metadata.UIBackgroundModes = [
+      ...new Set([
+        ...(metadata.UIBackgroundModes ?? []),
+        "remote-notification",
+      ]),
+    ];
+    signing["aps-environment"] ??= "$(DRTS_APS_ENVIRONMENT)";
+    writeFileSync(join(output, info), plist.build(metadata));
+    writeFileSync(join(output, entitlements), plist.build(signing));
+  } else {
+    for (const file of [info, entitlements]) {
+      copyFileSync(join(source, file), join(output, file));
+    }
+  }
+  writeFileSync(join(output, "enabled"), String(enabled));
+}
+
+// Xcode may reuse a previous app bundle. Never leave an old plist behind or
+// ship a registration flag that disagrees with the installed native modules.
+export function bundleDriverIosPush(inputs: string, resources: string) {
+  const file = driverAppConfig().ios?.googleServicesFile;
+  const destination = join(resources, "GoogleService-Info.plist");
+  if (!file) rmSync(destination, { force: true });
+  if (readFileSync(join(inputs, "enabled"), "utf8") !== String(Boolean(file))) {
+    throw new Error(
+      "Driver push configuration changed. Run pod install again.",
+    );
+  }
+  if (file) copyFileSync(resolve(__dirname, file), destination);
+}
