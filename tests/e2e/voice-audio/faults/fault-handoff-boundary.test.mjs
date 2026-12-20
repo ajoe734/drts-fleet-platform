@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  assessExecutedRecovery,
+  createFaultExecutionLedger,
+  executeFault,
+} from "./fault-execution.mjs";
 import { assessRecovery, scheduleFaults } from "./fault-policy.mjs";
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
@@ -194,7 +200,7 @@ const success = {
   recoveryMs: 49,
   cleanup: "clean",
 };
-const rejected = {
+const handoffFailure = {
   ok: false,
   lastSuccessfulStage: "receipt",
   firstFailedStage: "handoff",
@@ -204,10 +210,25 @@ const rejected = {
   cleanup: "clean",
 };
 
+async function dispatch(trigger, store = createOfflineFaultStore()) {
+  const ledger = createFaultExecutionLedger(store, readback);
+  const record = executeFault(
+    ledger,
+    "run",
+    trigger,
+    { [trigger.kind]: () => ({ injected: true }) },
+    () => 20,
+  );
+  await record.promise;
+  assert.equal(record.status, "succeeded");
+  assert.equal(record.dispatchedAtMs, 20);
+  return record;
+}
+
 for (const [ackMs, expected] of [
   [20, success],
-  [21, rejected],
-  [22, rejected],
+  [21, handoffFailure],
+  [22, handoffFailure],
 ]) {
   test(`assessRecovery: ACK at ${ackMs}ms with sip_bye at 21ms`, () => {
     const [trigger] = scheduleFaults(plan, [accepted], 20);
@@ -216,4 +237,119 @@ for (const [ackMs, expected] of [
       expected,
     );
   });
+
+  test(`assessExecutedRecovery: ACK at ${ackMs}ms with sip_bye at 21ms`, async () => {
+    const [trigger] = scheduleFaults(plan, [accepted], 20);
+    const record = await dispatch(trigger);
+    const observed = observations(ackMs);
+    const assess = () =>
+      assessExecutedRecovery(record, trigger, observed, 72, readback);
+    assert.deepEqual(assess(), expected);
+
+    observed.cleanup.openChannels = 1;
+    assert.deepEqual(
+      assess(),
+      expected.ok
+        ? {
+            ok: false,
+            lastSuccessfulStage: "handoff",
+            firstFailedStage: "cleanup",
+            failureCategory: "WORKER_SESSION",
+            reason: "cleanup_leaked",
+            recoveryMs: 49,
+            cleanup: "leaked",
+          }
+        : { ...handoffFailure, cleanup: "leaked" },
+    );
+  });
+
+  test(`a fresh ledger rechecks the receipt with ACK at ${ackMs}ms`, async () => {
+    const store = createOfflineFaultStore();
+    const [trigger] = scheduleFaults(plan, [accepted], 20);
+    const record = await dispatch(trigger, store);
+    const observed = observations(ackMs);
+    const row = store.rows.get(record.key);
+    row.receipt = {
+      key: record.key,
+      claimId: row.claimId,
+      trigger,
+      status: "succeeded",
+      dispatchedAtMs: record.dispatchedAtMs,
+      settledAtMs: record.settledAtMs,
+      booking: structuredClone(observed.before.booking),
+      observed,
+    };
+    const [replay] = scheduleFaults(plan, [accepted], 72);
+    const restored = await executeFault(
+      createFaultExecutionLedger(store, readback),
+      "run",
+      replay,
+      { hangup: () => assert.fail("receipt replay must not dispatch again") },
+      () => 72,
+    ).promise;
+    assert.equal(restored.status, expected.ok ? "succeeded" : "unknown");
+    assert.equal(restored.reason, expected.reason);
+  });
 }
+
+test("no handoff requires explicit null on both sides", () => {
+  const [trigger] = scheduleFaults({ ...plan, handoff: null }, [accepted], 20);
+  const observed = observations(20);
+  const assess = () => assessRecovery(trigger, observed, 72, readback);
+  assert.deepEqual(assess(), handoffFailure);
+  delete observed.recovery.handoff;
+  assert.deepEqual(assess(), handoffFailure);
+  observed.recovery.handoff = null;
+  assert.deepEqual(assess(), success);
+});
+
+test("an early ACK still needs both directions, the pinned lease and a current version", () => {
+  const [trigger] = scheduleFaults(plan, [accepted], 20);
+  for (const change of [
+    { callerToAgentPackets: 0 },
+    { agentToCallerPackets: undefined },
+    { lease: 4, reboundLease: 3 },
+    { reboundLease: 3 },
+    { mediaAckVersion: 1 },
+    { answeredMs: 20 },
+  ]) {
+    const observed = observations(20);
+    Object.assign(observed.recovery.handoff, change);
+    assert.deepEqual(
+      assessRecovery(trigger, observed, 72, readback),
+      handoffFailure,
+      Object.keys(change).join(", "),
+    );
+  }
+});
+
+test("worker restart accepts an ACK through recovery at 69ms", async () => {
+  const [trigger] = scheduleFaults(
+    { ...plan, faults: ["worker_restart"] },
+    [accepted],
+    20,
+  );
+  const record = await dispatch(trigger);
+  for (const [ackMs, expected] of [
+    [69, success],
+    [70, handoffFailure],
+  ]) {
+    const observed = observations(ackMs);
+    delete observed.closed;
+    delete observed.replay;
+    Object.assign(observed.fault, {
+      type: "worker_stopped",
+      workerIdHash: "original",
+    });
+    Object.assign(observed.recovery, {
+      type: "worker_ready",
+      workerIdHash: "replacement",
+      booking: structuredClone(observed.before.booking),
+    });
+    assert.deepEqual(assessRecovery(trigger, observed, 72, readback), expected);
+    assert.deepEqual(
+      assessExecutedRecovery(record, trigger, observed, 72, readback),
+      expected,
+    );
+  }
+});
