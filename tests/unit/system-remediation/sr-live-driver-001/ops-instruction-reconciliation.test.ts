@@ -269,6 +269,67 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           check({ ...owned, acceptedAt: "2026-12-13T10:12:00Z" }, meta),
         ).toBeNull();
       });
+
+      it("rejects non-null sourcePlatform on same-response owned proof_required record", () => {
+        expect(check({ ...owned, sourcePlatform: "drts" }, meta)).toBe(
+          "OPS_RESOURCE_MISMATCH",
+        );
+        expect(check({ ...owned, source_platform: "drts" }, meta)).toBe(
+          "OPS_RESOURCE_MISMATCH",
+        );
+        expect(
+          check(
+            {
+              taskId: value.taskId,
+              orderId: value.orderId,
+              orderDomain: "owned",
+              sourcePlatform: "drts",
+              localStatus: "proof_pending",
+              updatedAt: value.effectiveAt,
+              opsInstructions: [value],
+            },
+            meta,
+          ),
+        ).toBeNull();
+      });
+
+      it("rejects stale proof_required instruction and actions on completed task response", () => {
+        const done = {
+          taskId: value.taskId,
+          orderId: value.orderId,
+          driverId: value.driverId,
+          sourcePlatform: null,
+          status: "completed",
+        };
+        expect(check({ ...done, opsInstructions: [value] }, null)).toBe(
+          "INVALID_TASK_STATUS_TRANSITION",
+        );
+        expect(
+          check({ ...done, availableActions: value.availableActions }, null),
+        ).toBe("OPS_ACTION_NOT_ENABLED");
+        expect(check({ ...done, allowedActions: ["complete"] }, null)).toBe(
+          "OPS_ACTION_NOT_ENABLED",
+        );
+        expect(
+          check({ ...done, availableActions: [], opsInstructions: [] }, null),
+        ).toBeNull();
+        expect(
+          check(
+            {
+              ...done,
+              opsInstructions: [
+                {
+                  ...value,
+                  instructionId: "inst:task:TASK-OTHER:proof_required",
+                  taskId: "TASK-OTHER",
+                  orderId: "ORDER-OTHER",
+                },
+              ],
+            },
+            null,
+          ),
+        ).toBeNull();
+      });
     });
 
     describe("retained audit identity", () => {
@@ -427,6 +488,72 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           status: "offline",
           lastOfflineAt: "2026-12-13T10:11:28.5Z",
           updatedAt: "2026-12-13T10:11:28.75Z",
+        }),
+      ).toBeNull();
+      const checkOfflineLayers = (
+        layers: Array<{ obj: Record<string, unknown> }>,
+      ) =>
+        checkOpsReadback(
+          offlineDetail,
+          offlineReadback,
+          offObservedAt,
+          parseUtcTimestampUs,
+          layers.map(({ obj }) => ({
+            obj: { ...obj, meta },
+            meta,
+            container: "other" as const,
+          })),
+        );
+      expect(
+        checkOfflineLayers([
+          {
+            obj: {
+              driverId: "DRIVER-01",
+              status: "offline",
+              bindingEpoch: "TEST-EPOCH-A",
+            },
+          },
+          {
+            obj: {
+              driverId: "DRIVER-01",
+              status: "offline",
+              bindingEpoch: "TEST-EPOCH-B",
+            },
+          },
+        ]),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          status: "offline",
+          bindingState: "degraded",
+          availableActions: [
+            { action: "go_online", enabled: true, riskLevel: "medium" },
+          ],
+        }),
+      ).toBe("OPS_ACTION_NOT_ENABLED");
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          status: "offline",
+          bindingState: "degraded",
+          availableActions: [
+            { action: "go_online", enabled: false, riskLevel: "medium" },
+          ],
+        }),
+      ).toBeNull();
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          status: "offline",
+          lastOnlineAt: "2026-12-13T10:11:45Z",
+        }),
+      ).toBe("INVALID_OPS_READBACK_TIMELINE");
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          status: "offline",
+          lastOnlineAt: null,
         }),
       ).toBeNull();
     });

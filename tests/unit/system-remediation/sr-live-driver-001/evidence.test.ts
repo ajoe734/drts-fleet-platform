@@ -7829,6 +7829,472 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   );
                 });
               });
+
+              describe("round-17 cross-field consistency regressions", () => {
+                describe("completed task stale proof_required or actions", () => {
+                  function completedServerReadback(
+                    mutateData: (
+                      data: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                  ) {
+                    return runRound9Case(captureProof, (idx, payload) => {
+                      if (idx !== 6) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const instruction = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const data: Record<string, unknown> = {
+                        ...completedTask,
+                        driverId: loginPayload.driverId,
+                        sourcePlatform: null,
+                        availableActions: [],
+                        opsInstructions: [],
+                      };
+                      mutateData(data, instruction);
+                      Object.assign(
+                        server,
+                        envelope(
+                          data,
+                          "REQ-READ-01",
+                          server.observed_at_utc as string,
+                        ),
+                      );
+                      return true;
+                    });
+                  }
+
+                  it("rejects stale proof_required instruction on completed server readback", () => {
+                    expectRejected(
+                      completedServerReadback((data, inst) => {
+                        data.opsInstructions = [inst.value];
+                      }),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("rejects non-empty availableActions on completed server readback", () => {
+                    expectRejected(
+                      completedServerReadback((data, inst) => {
+                        data.availableActions = inst.value.availableActions;
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects non-empty allowedActions on completed server readback", () => {
+                    expectRejected(
+                      completedServerReadback((data) => {
+                        data.allowedActions = ["complete"];
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects stale proof_required instruction on retained completed write", () => {
+                    expectRejected(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        return retainWrite(payload, {
+                          ...completedTask,
+                          opsInstructions: [inst.value],
+                        });
+                      }),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("rejects non-empty availableActions on retained completed write", () => {
+                    expectRejected(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        return retainWrite(payload, {
+                          ...completedTask,
+                          availableActions: inst.value.availableActions,
+                        });
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects stale proof_required instruction on completed list summary", () => {
+                    expectRejected(
+                      historyCase((_, observed, inst) =>
+                        envelope(
+                          {
+                            items: [
+                              {
+                                ...completedTask,
+                                driverId: loginPayload.driverId,
+                                localStatus: "completed",
+                              },
+                            ],
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("keeps empty arrays, omitted fields, other-task instructions, and pre-completion snapshot", () => {
+                    expectAllowed(completedServerReadback(() => {}));
+                    expectAllowed(
+                      completedServerReadback((data) => {
+                        delete data.availableActions;
+                        delete data.opsInstructions;
+                      }),
+                    );
+                    expectAllowed(
+                      completedServerReadback((data, inst) => {
+                        data.opsInstructions = [
+                          {
+                            ...inst.value,
+                            instructionId:
+                              "inst:task:TASK-OTHER-01:proof_required",
+                            taskId: "TASK-OTHER-01",
+                            orderId: "TEST-ORDER-OTHER-01",
+                          },
+                        ];
+                      }),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "proof_pending",
+                            startedAt: inst.value.effectiveAt,
+                            availableActions: inst.value.availableActions,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          inst.observedAt,
+                        ),
+                      ),
+                    );
+                  });
+                });
+
+                describe("offline write binding consistency across copies", () => {
+                  const baseOffline = {
+                    ...offline,
+                    bindingEpoch: "TEST-EPOCH-A",
+                  };
+
+                  function twoCopyOfflineWrite(
+                    first: Record<string, unknown>,
+                    second: Record<string, unknown>,
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const { actionReceipt } =
+                        server.ops_action as OpsReadback;
+                      retainWrite(payload, { ...baseOffline, ...first });
+                      payload.history = [
+                        envelope(
+                          { ...baseOffline, actionReceipt, ...second },
+                          actionReceipt.requestId,
+                          actionReceipt.createdAt,
+                        ),
+                      ];
+                      return true;
+                    });
+                  }
+
+                  it.each([
+                    [
+                      { bindingEpoch: "TEST-EPOCH-A" },
+                      { bindingEpoch: "TEST-EPOCH-B" },
+                    ],
+                    [
+                      { accountId: "TEST-ACCOUNT-A" },
+                      { accountId: "TEST-ACCOUNT-B" },
+                    ],
+                    [
+                      { maskedAccountId: "TEST***A" },
+                      { maskedAccountId: "TEST***B" },
+                    ],
+                    [
+                      { bindingState: "bound_offline" },
+                      { bindingState: "degraded" },
+                    ],
+                  ])(
+                    "rejects conflicting bindings %j vs %j on same write",
+                    (first, second) => {
+                      expectRejected(
+                        twoCopyOfflineWrite(first, second),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it("rejects conflicting camel/snake bindingEpoch on a single copy", () => {
+                    expectRejected(
+                      setOffline({
+                        bindingEpoch: "TEST-EPOCH-A",
+                        binding_epoch: "TEST-EPOCH-B",
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps consistent copies, omitted binding fields, and independent later query", () => {
+                    expectAllowed(
+                      twoCopyOfflineWrite(
+                        {
+                          accountId: "TEST-ACCOUNT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                          bindingState: "bound_offline",
+                        },
+                        {
+                          accountId: "TEST-ACCOUNT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                          bindingState: "bound_offline",
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      twoCopyOfflineWrite(
+                        {
+                          accountId: "TEST-ACCOUNT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                        },
+                        {},
+                      ),
+                    );
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        retainWrite(payload, {
+                          ...baseOffline,
+                          accountId: "TEST-ACCOUNT-A",
+                        });
+                        payload.history = [
+                          envelope(
+                            {
+                              ...baseOffline,
+                              accountId: "TEST-ACCOUNT-B",
+                              bindingEpoch: "TEST-EPOCH-B",
+                              bindingState: "degraded",
+                            },
+                            "REQ-READ-02",
+                            server.observed_at_utc as string,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                  });
+                });
+
+                describe("same-response owned DriverTaskRecord sourcePlatform", () => {
+                  function ownedProofRecord(
+                    sourcePlatform: string | null | undefined,
+                    asList = false,
+                  ) {
+                    return historyCase((_, __, inst) => {
+                      const record: Record<string, unknown> = {
+                        taskId: completedTask.taskId,
+                        orderId: completedTask.orderId,
+                        driverId: loginPayload.driverId,
+                        status: "proof_pending",
+                        startedAt: inst.value.effectiveAt,
+                        availableActions: inst.value.availableActions,
+                      };
+                      if (sourcePlatform !== undefined) {
+                        record.sourcePlatform = sourcePlatform;
+                      }
+                      const data = asList
+                        ? { items: [record], opsInstructions: [inst.value] }
+                        : { ...record, opsInstructions: [inst.value] };
+                      return envelope(data, "REQ-READ-01", inst.observedAt);
+                    });
+                  }
+
+                  it("rejects sourcePlatform=drts on direct and list DriverTaskRecord producing proof_required", () => {
+                    expectRejected(
+                      ownedProofRecord("drts", false),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      ownedProofRecord("drts", true),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps null/omitted sourcePlatform, UnifiedDriverTaskView owned/drts, and separate query", () => {
+                    expectAllowed(ownedProofRecord(null));
+                    expectAllowed(ownedProofRecord(undefined));
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            orderDomain: "owned",
+                            sourcePlatform: "drts",
+                            localStatus: "proof_pending",
+                            updatedAt: inst.value.effectiveAt,
+                            availableActions: inst.value.availableActions,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          inst.observedAt,
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) => [
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            status: "proof_pending",
+                            sourcePlatform: "drts",
+                            startedAt: inst.value.effectiveAt,
+                            availableActions: inst.value.availableActions,
+                          },
+                          "REQ-READ-01",
+                          inst.observedAt,
+                        ),
+                        envelope(
+                          { opsInstructions: [inst.value] },
+                          "REQ-READ-02",
+                          inst.observedAt,
+                        ),
+                      ]),
+                    );
+                  });
+                });
+
+                describe("offline write contradictory bindingState/go_online and lastOnlineAt", () => {
+                  const enabledGoOnline = [
+                    { action: "go_online", enabled: true, riskLevel: "medium" },
+                  ];
+                  const disabledGoOnline = [
+                    {
+                      action: "go_online",
+                      enabled: false,
+                      disabledReasonCode: "ADAPTER_UNAVAILABLE",
+                      riskLevel: "medium",
+                    },
+                  ];
+
+                  it.each([
+                    "degraded",
+                    "reauth_required",
+                    "suspended",
+                    "incident_hold",
+                  ])(
+                    "rejects enabled go_online when bindingState is %s",
+                    (bindingState) => {
+                      expectRejected(
+                        setOffline({
+                          bindingState,
+                          availableActions: enabledGoOnline,
+                        }),
+                        "OPS_ACTION_NOT_ENABLED",
+                      );
+                    },
+                  );
+
+                  it("rejects degraded bindingState and enabled go_online split across copies in either order", () => {
+                    for (const reverse of [false, true]) {
+                      const a = { bindingState: "degraded" };
+                      const b = { availableActions: enabledGoOnline };
+                      const [first, second] = reverse ? [b, a] : [a, b];
+                      expectRejected(
+                        runRound9Case(undefined, (idx, payload) => {
+                          if (idx !== 2) return false;
+                          const server = payload.server_readback as Record<
+                            string,
+                            unknown
+                          >;
+                          const { actionReceipt } =
+                            server.ops_action as OpsReadback;
+                          retainWrite(payload, { ...offline, ...first });
+                          payload.history = [
+                            envelope(
+                              { ...offline, actionReceipt, ...second },
+                              actionReceipt.requestId,
+                              actionReceipt.createdAt,
+                            ),
+                          ];
+                          return true;
+                        }),
+                        "OPS_ACTION_NOT_ENABLED",
+                      );
+                    }
+                  });
+
+                  it.each([
+                    { lastOnlineAt: "2026-12-13T10:11:45Z" },
+                    { lastOnlineAt: "2026-12-13T10:11:29.000001Z" },
+                    {
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      lastOnlineAt: "2026-12-13T10:11:28.8Z",
+                    },
+                    { lastOnlineAt: "not-a-timestamp" },
+                  ])("rejects contradictory lastOnlineAt %j", (fields) => {
+                    expectRejected(
+                      setOffline(fields),
+                      "INVALID_OPS_READBACK_TIMELINE",
+                    );
+                  });
+
+                  it("keeps disabled go_online, omitted actions, null/earlier/omitted lastOnlineAt, and independent query", () => {
+                    expectAllowed(
+                      setOffline({
+                        bindingState: "degraded",
+                        availableActions: disabledGoOnline,
+                      }),
+                    );
+                    expectAllowed(setOffline({ bindingState: "degraded" }));
+                    expectAllowed(setOffline({ lastOnlineAt: null }));
+                    expectAllowed(
+                      setOffline({ lastOnlineAt: "2026-12-13T10:11:20Z" }),
+                    );
+                    expectAllowed(setOffline({}));
+                    expectAllowed(
+                      historyCase(
+                        (_, observed) =>
+                          envelope(
+                            {
+                              ...offline,
+                              bindingState: "degraded",
+                              availableActions: enabledGoOnline,
+                              lastOnlineAt: "2026-12-13T10:11:45Z",
+                            },
+                            "REQ-READ-02",
+                            observed,
+                          ),
+                        2,
+                      ),
+                    );
+                  });
+                });
+              });
             });
 
             describe("terminal task query", () => {
