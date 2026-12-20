@@ -48,17 +48,13 @@ function checkCapture(packets, callIdHash, channelIdHash) {
   }
 }
 
-function projectTrack(
-  track,
-  firstArrival,
-  counters,
-  refs,
-  context,
-  captureStartedMs,
-  path,
-) {
-  const { analysis, description, wavBytes } = track;
-  const { channelIdHash, id, profile, rtp } = context;
+function projectTrack(context, role, direction, counters) {
+  const { media, packets, tracks, id, profile, rtp } = context;
+  const { analysis, description, wavBytes } = tracks[direction];
+  const { channelIdHash } = rtp;
+  const refs = media[role];
+  const path = `media.${role}`;
+  const firstArrival = packets.find((packet) => packet.direction === direction);
   verifyArtifactBytes(refs.wav, wavBytes);
   const ssrcHash = id("ssrc", String(analysis.ssrc));
   const measured = {
@@ -76,6 +72,18 @@ function projectTrack(
     );
   }
 
+  // The first arrival may be later in sequence space than the earliest
+  // frame. Both extrema are relative to this same unwrapped anchor.
+  const timestampAt = (sequence) =>
+    (firstArrival.timestamp +
+      (sequence - firstArrival.sequenceNumber) * profile.samplesPerPacket) >>>
+    0;
+  const span = {
+    firstSequence: analysis.minSequence & 0xffff,
+    lastSequence: analysis.maxSequence & 0xffff,
+    firstTimestamp: timestampAt(analysis.minSequence),
+    lastTimestamp: timestampAt(analysis.maxSequence),
+  };
   // Each controlled track trace binds the independently collected lifecycle
   // trace to one call, direction, sample origin and reconstructed WAV.
   verifyArtifactBytes(
@@ -87,18 +95,13 @@ function projectTrack(
       externalMediaIdHash: rtp.externalMediaIdHash,
       rtpTraceSha256: rtp.trace.sha256,
       source: refs.source,
-      captureStartedMs,
-      ssrcHash,
+      captureStartedMs: media[`${role}CaptureStartedMs`],
+      ...measured,
+      ...span,
       wavSha256: refs.wav.sha256,
     }),
   );
 
-  // The first arrival may be later in sequence space than the earliest
-  // frame. Both extrema are relative to this same unwrapped anchor.
-  const timestampAt = (sequence) =>
-    (firstArrival.timestamp +
-      (sequence - firstArrival.sequenceNumber) * profile.samplesPerPacket) >>>
-    0;
   const { pcm16Bytes } = decodeWavPcm16(wavBytes);
   const samples = new DataView(
     pcm16Bytes.buffer,
@@ -116,10 +119,7 @@ function projectTrack(
     wav: refs.wav,
     trace: refs.trace,
     payloadType: profile.payloadType,
-    firstSequence: analysis.minSequence & 0xffff,
-    lastSequence: analysis.maxSequence & 0xffff,
-    firstTimestamp: timestampAt(analysis.minSequence),
-    lastTimestamp: timestampAt(analysis.maxSequence),
+    ...span,
     durationMs: description.durationMs,
     silencePpm: Math.round((zeros * 1_000_000) / (samples.byteLength / 2)),
     clippedSamples: description.clippedSampleCount,
@@ -170,25 +170,9 @@ export function buildTrackEvidence({
     "media",
     "copied_track_audio",
   );
-  const context = { id, channelIdHash, profile, rtp };
-  const caller = projectTrack(
-    tracks.caller,
-    packets.find((p) => p.direction === "caller"),
-    rtp.uaToPbx,
-    media.caller,
-    context,
-    media.callerCaptureStartedMs,
-    "media.caller",
-  );
-  const assistant = projectTrack(
-    tracks.callee,
-    packets.find((p) => p.direction === "callee"),
-    rtp.pbxToUa,
-    media.assistant,
-    context,
-    media.assistantCaptureStartedMs,
-    "media.assistant",
-  );
+  const context = { id, media, packets, tracks, profile, rtp };
+  const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
+  const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
   observedShape({ media: result }, "observed");
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
@@ -220,5 +204,6 @@ export function buildTrackEvidence({
     "media.assistantOutput",
     "segment_digest_mismatch",
   );
+  // Detach the validated manifest from mutable collector-owned objects.
   return JSON.parse(manifestBytes(result));
 }
