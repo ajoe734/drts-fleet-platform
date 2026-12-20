@@ -181,6 +181,62 @@ test("86-case sweep into step 9 variant reference_case_id accepts only VA-R04", 
   assert.deepEqual(accepted, ["VA-R04"]);
 });
 
+test("empty, shared receipt and single fault smoke orders survive case reordering", () => {
+  const input = structuredClone(caseMap);
+  input.cases.reverse();
+  for (const [id, orders] of [
+    ["VA-R02", []],
+    ["VA-B01", [2, 3]],
+    ["VA-R04", [9]],
+    ["VA-R06", [9]],
+  ]) {
+    assert.deepEqual(
+      input.cases.find((row) => row.case_id === id).smoke_orders,
+      orders,
+    );
+  }
+  assert.deepEqual(buildSmokePlan(input), loadSmokePlan());
+});
+
+// A malformed neighbor must not erase an actual step reference. Match the
+// same binding error as the corresponding dense, well-formed conflict.
+const invalidD2 = /invalid_provider_fault_case:provider_api_fault/;
+const invalidD1 = /invalid_d1_support:provider_api_fault:VA-R04/;
+const invalidReceipt = /invalid_receipt_binding:dispatch_readback/;
+const sparseD2 = [4, 9];
+sparseD2.length += 1;
+const sparseD1 = [0, 9];
+delete sparseD1[0];
+const sparseReceipt = [4, 2];
+sparseReceipt.length += 1;
+for (const [caseId, orders, error] of [
+  ["VA-C04", [4, 9], invalidD2],
+  ["VA-C04", [4, 9, 0], invalidD2],
+  ["VA-C04", sparseD2, invalidD2],
+  ["VA-C04", [4, 11, 9], invalidD2],
+  ["VA-R02", [9, null], invalidD1],
+  ["VA-R02", sparseD1, invalidD1],
+  ["VA-C04", [4, 3], invalidReceipt],
+  ["VA-C04", [4, 3, 0], invalidReceipt],
+  ["VA-C04", sparseReceipt, invalidReceipt],
+  ["VA-B01", [2, 3, 0], invalidReceipt],
+  ["VA-B01", [2, 3, 3], invalidReceipt],
+  ["VA-R04", [9, 9], invalidD1],
+  ["VA-R06", [9, 9], invalidD2],
+  ["VA-R04", [9, 4], invalidD1],
+  ["VA-R06", [4, 9], invalidD2],
+  ["VA-R04", [9, "9"], invalidD1],
+  ["VA-R06", [9, 1.5], invalidD2],
+  ["VA-C04", [4, 0], /invalid_smoke_orders:VA-C04/],
+  ["VA-R02", null, /invalid_smoke_orders:VA-R02/],
+]) {
+  test(`rejects ${caseId} smoke_orders ${JSON.stringify(orders)}`, () => {
+    const input = structuredClone(caseMap);
+    input.cases.find((row) => row.case_id === caseId).smoke_orders = orders;
+    assert.throws(() => buildSmokePlan(input), error);
+  });
+}
+
 /** @type {Array<[name: string, mutate: (input: typeof caseMap) => void, error: RegExp]>} */
 const rejectionCases = [
   // Brief's three explicit baseline counterexamples

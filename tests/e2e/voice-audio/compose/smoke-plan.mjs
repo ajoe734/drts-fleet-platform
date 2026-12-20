@@ -252,22 +252,29 @@ function hasAllUniqueApprovals(approvals, requiredApprovals) {
   return requiredApprovals.every((key) => seen.has(key));
 }
 
-function hasSmokeOrder(row, order) {
-  if (!Array.isArray(row?.smoke_orders)) return false;
-  let matched = false;
-  for (let index = 0; index < row.smoke_orders.length; index += 1) {
-    if (!Object.hasOwn(row.smoke_orders, index)) return false;
-    const value = row.smoke_orders[index];
+function hasValidSmokeOrders(orders) {
+  if (!Array.isArray(orders)) return false;
+  const seen = new Set();
+  for (let index = 0; index < orders.length; index += 1) {
+    const value = orders[index];
     if (
+      !Object.hasOwn(orders, index) ||
       !Number.isInteger(value) ||
       value < 1 ||
-      value > SMOKE_STEP_IDS.length
+      value > SMOKE_STEP_IDS.length ||
+      seen.has(value)
     ) {
       return false;
     }
-    if (value === order) matched = true;
+    seen.add(value);
   }
-  return matched;
+  return true;
+}
+
+// Count conflicting references even if another slot is malformed. The
+// binding checks take precedence over the general format error below.
+function hasSmokeOrder(row, order) {
+  return Array.isArray(row.smoke_orders) && row.smoke_orders.includes(order);
 }
 
 function formalD2CaseIdsForOrder(byId, order) {
@@ -338,6 +345,7 @@ function sameNonEmptyBookingCases(bookingStep, dispatchStep, byId) {
     const bookingEntry = bookingStep.cases[index];
     const dispatchEntry = dispatchStep.cases[index];
     if (
+      !hasValidSmokeOrders(byId.get(bookingIds[index]).smoke_orders) ||
       !bookingEntry.required_evidence_levels.includes(D2_LIVE) ||
       !dispatchEntry.required_evidence_levels.includes(D2_LIVE) ||
       !bookingEntry.pending_approvals.includes(DISPATCH_POOL) ||
@@ -432,6 +440,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   );
   requireValue(
     support.case_id === PROVIDER_FAULT_D1_SUPPORT_CASE_ID &&
+      supportRow.smoke_orders?.length === 1 &&
       sameCaseIdSet(
         support.required_evidence_levels,
         PROVIDER_FAULT_D1_EVIDENCE_LEVELS,
@@ -457,6 +466,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   const requiredRow = byId.get(requiredCase.case_id);
   requireValue(
     requiredCase.case_id === PROVIDER_FAULT_D2_CASE_ID &&
+      requiredRow.smoke_orders?.length === 1 &&
       requiredCase.case_id !== support.case_id &&
       requiredCase.required_evidence_levels.includes(D2_LIVE) &&
       !requiredCase.required_evidence_levels.includes(D4_PILOT) &&
@@ -600,6 +610,12 @@ export function buildSmokePlan(caseMap) {
     byId,
     caseMap.d2_profile?.evidence_class,
   );
+  for (const row of byId.values()) {
+    requireValue(
+      hasValidSmokeOrders(row.smoke_orders),
+      `invalid_smoke_orders:${row.case_id}`,
+    );
+  }
 
   return plan;
 }
