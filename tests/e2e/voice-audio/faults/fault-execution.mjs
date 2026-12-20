@@ -255,10 +255,12 @@ async function settleBoundary(store, record, now, outcome, rejected, error) {
     record.cleanup === "timeout" ? "unknown" : status,
     settledAtMs,
   );
-  if (fn(confirmed?.then)) {
-    confirmed = await confirmed;
-    markTimedOutIfPending(record, readClock(now));
-  }
+  if (fn(confirmed?.then)) confirmed = await confirmed;
+  // A synchronous write can also cross the cutoff. Sample its return in
+  // this reaction, independently of the earlier boundary settlement.
+  const confirmedAtMs = readClock(now);
+  if (confirmedAtMs < settledAtMs) throw new RangeError("clock_regression");
+  markTimedOutIfPending(record, confirmedAtMs);
   if (confirmed !== true) throw new Error("completion_not_confirmed");
   if (record.cleanup === "timeout") {
     record.lateResult = late;

@@ -164,6 +164,8 @@ export function reconcileFault(row, expected, nowMs, readback) {
       dispatch = dispatchedAt(sent);
       if (end >= trigger.cleanupDeadlineMs)
         return unknown("cleanup_deadline_exceeded");
+      if (completion.committedAtMs >= trigger.cleanupDeadlineMs)
+        return unknown("completion_timeout");
     }
   }
 
