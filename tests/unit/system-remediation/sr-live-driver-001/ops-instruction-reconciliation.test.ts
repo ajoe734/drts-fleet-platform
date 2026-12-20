@@ -117,26 +117,43 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       const { screen } = row.ops_detail;
       it.each([
         [{ request_id: "REQ-02" }, "OPS_RECEIPT_MISMATCH"],
-        [{ banner: { ...screen.banner, audit_id: "AUD-02" } }, "OPS_RECEIPT_MISMATCH"],
+        [
+          { banner: { ...screen.banner, audit_id: "AUD-02" } },
+          "OPS_RECEIPT_MISMATCH",
+        ],
         [{ resource_type: "platform_presence" }, "OPS_RESOURCE_MISMATCH"],
         [{ instruction_id: "OTHER" }, "OPS_RESOURCE_MISMATCH"],
         [{ surface: "platform-presence" }, "OPS_RESOURCE_MISMATCH"],
         [{ submitted_at: screen.displayedAt }, "INVALID_OPS_TIMELINE"],
         [{ displayedAt: screen.submittedAt }, "INVALID_OPS_TIMELINE"],
-        [{ banner: { ...screen.banner, source_sha: "c".repeat(40) } }, "OPS_CAPTURE_MISMATCH"],
-      ] as const)("checks explicit screen or banner fields %j", (change, code) => {
-        expect(check({ ...screen, ...change }, null)).toBe(code);
-      });
+        [
+          { banner: { ...screen.banner, source_sha: "c".repeat(40) } },
+          "OPS_CAPTURE_MISMATCH",
+        ],
+      ] as const)(
+        "checks explicit screen or banner fields %j",
+        (change, code) => {
+          expect(check({ ...screen, ...change }, null)).toBe(code);
+        },
+      );
       it("accepts just the visible fields and equivalent UTC times", () => {
-        expect(check({ banner: screen.banner, displayed_at: "2026-12-13T10:13:04.000Z" }, null)).toBeNull();
+        expect(
+          check(
+            { banner: screen.banner, displayed_at: "2026-12-13T10:13:04.000Z" },
+            null,
+          ),
+        ).toBeNull();
       });
     });
 
     describe("retained audit identity", () => {
       const full = { ...actionReceipt, actorType: "ops_user", tenantId: null };
       it.each([{ actor_type: "system" }, { tenant_id: "TEN-02" }])(
-        "checks aliases on a single copy %j", (change) => {
-          expect(check({ actionReceipt: { ...full, ...change } }, null)).toBe("OPS_RECEIPT_MISMATCH");
+        "checks aliases on a single copy %j",
+        (change) => {
+          expect(check({ actionReceipt: { ...full, ...change } }, null)).toBe(
+            "OPS_RECEIPT_MISMATCH",
+          );
         },
       );
       it("compares meta and standalone copies in either order, per readback", () => {
@@ -151,8 +168,15 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             { obj: { ...actionReceipt, actor_type: actorType }, meta: null },
           ];
           for (const history of [layers, [...layers].reverse()]) {
-            expect(checkOpsReadback(row.ops_detail, readback, parseUtcTimestampUs(observedAt), parseUtcTimestampUs, history))
-              .toBe(actorType === "ops_user" ? null : "OPS_RECEIPT_MISMATCH");
+            expect(
+              checkOpsReadback(
+                row.ops_detail,
+                readback,
+                parseUtcTimestampUs(observedAt),
+                parseUtcTimestampUs,
+                history,
+              ),
+            ).toBe(actorType === "ops_user" ? null : "OPS_RECEIPT_MISMATCH");
           }
         }
         compare("system");

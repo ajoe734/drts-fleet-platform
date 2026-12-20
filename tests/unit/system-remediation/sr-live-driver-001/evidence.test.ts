@@ -6389,22 +6389,34 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             });
             it("binds a different banner by the screen request alone", () => {
               expectRejected(
-                retained({}, { actionId: "REQ-OTHER-01", auditId: "AUD-OTHER-01" }),
+                retained(
+                  {},
+                  { actionId: "REQ-OTHER-01", auditId: "AUD-OTHER-01" },
+                ),
                 "OPS_RECEIPT_MISMATCH",
               );
             });
             it("checks a standalone snake_case banner", () => {
               expectRejected(
-                historyCase((_, __, ___, { banner }) =>
-                  deepToSnake({ ...banner, status: "failed" }), index),
+                historyCase(
+                  (_, __, ___, { banner }) =>
+                    deepToSnake({ ...banner, status: "failed" }),
+                  index,
+                ),
                 "OPS_RECEIPT_MISMATCH",
               );
             });
             it("checks the provenance of a redacted screen with a short banner", () => {
               expectRejected(
-                historyCase((_, __, ___, { banner }) => ({
-                  screen: { deviceAlias: "driver-ios-01", banner: deepToSnake(banner) },
-                }), index),
+                historyCase(
+                  (_, __, ___, { banner }) => ({
+                    screen: {
+                      deviceAlias: "driver-ios-01",
+                      banner: deepToSnake(banner),
+                    },
+                  }),
+                  index,
+                ),
                 "OPS_CAPTURE_MISMATCH",
               );
             });
@@ -6415,7 +6427,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               expectAllowed(
                 retained(
                   { requestId: "REQ-OTHER-01", action: "unbind" },
-                  { actionId: "REQ-OTHER-01", auditId: "AUD-OTHER-01", status: "failed" },
+                  {
+                    actionId: "REQ-OTHER-01",
+                    auditId: "AUD-OTHER-01",
+                    status: "failed",
+                  },
                 ),
               );
             });
@@ -6476,39 +6492,51 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             bindingState: "bound_offline",
             canReceiveOrders: false,
           };
-          describe.each([2, 6])("retained audit identity at index %i", (index) => {
-            function auditCopies(fields: Record<string, unknown>) {
-              return runRound9Case(index === 6 ? captureProof : undefined, (idx, payload) => {
-                if (idx !== index) return false;
-                retainWrite(payload, index === 2 ? offline : completedTask);
-                const server = payload.server_readback as {
-                  ops_action: OpsReadback;
-                  data: { action_receipt: Record<string, unknown> };
-                };
-                Object.assign(server.data.action_receipt, {
-                  actor_type: "system",
-                  tenant_id: "TEST-TEN-A",
-                });
-                payload.history = [
-                  { actionReceipt: { ...server.ops_action.actionReceipt, ...fields } },
-                ];
-                return true;
+          describe.each([2, 6])(
+            "retained audit identity at index %i",
+            (index) => {
+              function auditCopies(fields: Record<string, unknown>) {
+                return runRound9Case(
+                  index === 6 ? captureProof : undefined,
+                  (idx, payload) => {
+                    if (idx !== index) return false;
+                    retainWrite(payload, index === 2 ? offline : completedTask);
+                    const server = payload.server_readback as {
+                      ops_action: OpsReadback;
+                      data: { action_receipt: Record<string, unknown> };
+                    };
+                    Object.assign(server.data.action_receipt, {
+                      actor_type: "system",
+                      tenant_id: "TEST-TEN-A",
+                    });
+                    payload.history = [
+                      {
+                        actionReceipt: {
+                          ...server.ops_action.actionReceipt,
+                          ...fields,
+                        },
+                      },
+                    ];
+                    return true;
+                  },
+                );
+              }
+              it.each([
+                { actorType: "system", tenantId: "TEST-TEN-B" },
+                { actorType: "first_party_passenger", tenantId: "TEST-TEN-A" },
+                { tenantId: null },
+                { actor_type: "ops_user" },
+              ])("rejects conflicting audit fields %j", (fields) => {
+                expectRejected(auditCopies(fields), "OPS_RECEIPT_MISMATCH");
               });
-            }
-            it.each([
-              { actorType: "system", tenantId: "TEST-TEN-B" },
-              { actorType: "first_party_passenger", tenantId: "TEST-TEN-A" },
-              { tenantId: null },
-              { actor_type: "ops_user" },
-            ])("rejects conflicting audit fields %j", (fields) => {
-              expectRejected(auditCopies(fields), "OPS_RECEIPT_MISMATCH");
-            });
-            it.each([{}, { actorType: "system", tenantId: "TEST-TEN-A" }])(
-              "keeps omitted or matching audit fields %j", (fields) => {
-                expectAllowed(auditCopies(fields));
-              },
-            );
-          });
+              it.each([{}, { actorType: "system", tenantId: "TEST-TEN-A" }])(
+                "keeps omitted or matching audit fields %j",
+                (fields) => {
+                  expectAllowed(auditCopies(fields));
+                },
+              );
+            },
+          );
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,
@@ -6798,7 +6826,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   const updatedAt = "2026-12-13T10:11:26Z";
                   it("uses presence.updatedAt when lastSyncAt is explicitly null", () => {
                     expectRejected(
-                      health("degraded", "down", { lastSyncAt: null, updatedAt }),
+                      health("degraded", "down", {
+                        lastSyncAt: null,
+                        updatedAt,
+                      }),
                       "INVALID_OPS_TIMELINE",
                     );
                   });
@@ -6947,16 +6978,25 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     );
                   });
                   it("keeps the matching version and earlier views", () => {
-                    expectAllowed(view({ updatedAt: "2026-12-13T10:13:01.000000Z" }));
+                    expectAllowed(
+                      view({ updatedAt: "2026-12-13T10:13:01.000000Z" }),
+                    );
                     expectAllowed(view({ updatedAt }, updatedAt));
                   });
                   it("checks an instruction attached to the individual task view", () => {
                     expectRejected(
                       historyCase((_, __, { value, observedAt }) =>
-                        envelope({
-                          taskId, orderId, localStatus: "proof_pending", updatedAt,
-                          opsInstructions: [value],
-                        }, "REQ-READ-01", observedAt),
+                        envelope(
+                          {
+                            taskId,
+                            orderId,
+                            localStatus: "proof_pending",
+                            updatedAt,
+                            opsInstructions: [value],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
                       ),
                       "INVALID_OPS_TIMELINE",
                     );
@@ -6964,19 +7004,47 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   it("does not borrow an instruction from another list at the same time", () => {
                     expectAllowed(
                       historyCase((_, __, { value, observedAt }) => [
-                        envelope({ items: [{ taskId, orderId, localStatus: "proof_pending", updatedAt }] },
-                          "REQ-READ-01", observedAt),
-                        envelope({ opsInstructions: [value] }, "REQ-READ-02", observedAt),
+                        envelope(
+                          {
+                            items: [
+                              {
+                                taskId,
+                                orderId,
+                                localStatus: "proof_pending",
+                                updatedAt,
+                              },
+                            ],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                        envelope(
+                          { opsInstructions: [value] },
+                          "REQ-READ-02",
+                          observedAt,
+                        ),
                       ]),
                     );
                   });
                   it("does not take updatedAt from an owned task record", () => {
-                    expectAllowed(historyCase((_, __, { value, observedAt }) =>
-                      envelope({
-                        items: [{ ...identity, status: "proof_pending", updatedAt }],
-                        opsInstructions: [value],
-                      }, "REQ-READ-01", observedAt),
-                    ));
+                    expectAllowed(
+                      historyCase((_, __, { value, observedAt }) =>
+                        envelope(
+                          {
+                            items: [
+                              {
+                                ...identity,
+                                status: "proof_pending",
+                                updatedAt,
+                              },
+                            ],
+                            opsInstructions: [value],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                      ),
+                    );
                   });
                 });
                 it.each([
@@ -7126,23 +7194,53 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               }
 
               describe("offline response actions", () => {
-                const bind = { action: "bind", enabled: true, riskLevel: "medium" };
+                const bind = {
+                  action: "bind",
+                  enabled: true,
+                  riskLevel: "medium",
+                };
                 const online = { ...bind, action: "go_online" };
-                const unbind = { action: "unbind", enabled: true, riskLevel: "high", requiresReason: true };
-                it.each(["go_offline", "bind"])("rejects %s on the write", (action) => {
-                  expectRejected(
-                    setOffline({ availableActions: [{ ...bind, action }] }),
-                    "OPS_ACTION_NOT_ENABLED",
+                const unbind = {
+                  action: "unbind",
+                  enabled: true,
+                  riskLevel: "high",
+                  requiresReason: true,
+                };
+                it.each(["go_offline", "bind"])(
+                  "rejects %s on the write",
+                  (action) => {
+                    expectRejected(
+                      setOffline({ availableActions: [{ ...bind, action }] }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  },
+                );
+                it("keeps offline actions including a disabled go_online", () => {
+                  expectAllowed(
+                    setOffline({ availableActions: [online, unbind] }),
+                  );
+                  expectAllowed(
+                    setOffline({
+                      availableActions: [{ ...online, enabled: false }, unbind],
+                    }),
                   );
                 });
-                it("keeps offline actions including a disabled go_online", () => {
-                  expectAllowed(setOffline({ availableActions: [online, unbind] }));
-                  expectAllowed(setOffline({ availableActions: [{ ...online, enabled: false }, unbind] }));
-                });
                 it("allows bind on an independent later query", () => {
-                  expectAllowed(historyCase((_, observed) =>
-                    envelope({ ...offline, bindingState: "not_bound", availableActions: [bind] },
-                      "REQ-READ-02", observed), 2));
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            ...offline,
+                            bindingState: "not_bound",
+                            availableActions: [bind],
+                          },
+                          "REQ-READ-02",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
                 });
               });
 

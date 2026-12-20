@@ -408,7 +408,10 @@ interface ResponseContext {
   queried: bigint | null | undefined;
 }
 
-function includesInstruction(summary: Json | undefined, instruction: Instruction): boolean {
+function includesInstruction(
+  summary: Json | undefined,
+  instruction: Instruction,
+): boolean {
   if (!summary) return false;
   return aliases(summary, "opsInstructions").some(
     (list) =>
@@ -417,7 +420,9 @@ function includesInstruction(summary: Json | undefined, instruction: Instruction
         (item: unknown) =>
           !!item &&
           typeof item === "object" &&
-          aliases(item as Json, "instructionId").includes(instruction.instructionId),
+          aliases(item as Json, "instructionId").includes(
+            instruction.instructionId,
+          ),
       ),
   );
 }
@@ -833,7 +838,10 @@ interface RetainedContext {
 function matchesAuditIdentity(fields: Json, identity: AuditIdentity): boolean {
   for (const key of ["actorType", "tenantId"] as const) {
     for (const value of aliases(fields, key)) {
-      if (typeof value !== "string" && !(key === "tenantId" && value === null)) {
+      if (
+        typeof value !== "string" &&
+        !(key === "tenantId" && value === null)
+      ) {
         return false;
       }
       if (identity.has(key) && identity.get(key) !== value) return false;
@@ -854,28 +862,55 @@ function checkRetainedScreen(
   const { obj, source, observedAtUs, meta } = layer;
   const { screen, instruction } = detail;
   const parts = [obj];
-  if (obj.banner && typeof obj.banner === "object" && !Array.isArray(obj.banner)) {
+  if (
+    obj.banner &&
+    typeof obj.banner === "object" &&
+    !Array.isArray(obj.banner)
+  ) {
     parts.push(obj.banner as Json);
   }
   const ids = parts.flatMap((part) =>
     ["actionId", "auditId", "requestId"].flatMap((key) => aliases(part, key)),
   );
   if (!sharesReceiptId(ids, receipt)) return null;
-  if (!sameCapture || layer.enclosingCaptureConflict ||
-      (meta && conflictsWithOpsCapture(meta, screen))) return "OPS_CAPTURE_MISMATCH";
+  if (
+    !sameCapture ||
+    layer.enclosingCaptureConflict ||
+    (meta && conflictsWithOpsCapture(meta, screen))
+  ) {
+    return "OPS_CAPTURE_MISMATCH";
+  }
   for (const part of parts) {
     if (conflictsWithOpsCapture(part, screen)) return "OPS_CAPTURE_MISMATCH";
-    for (const key of ["instructionId", "driverId", "surface", "action", "resourceType", "resourceId"] as const) {
+    for (const key of [
+      "instructionId",
+      "driverId",
+      "surface",
+      "action",
+      "resourceType",
+      "resourceId",
+    ] as const) {
       if (aliases(part, key).some((value) => value !== screen[key])) {
         return "OPS_RESOURCE_MISMATCH";
       }
     }
     for (const key of ["taskId", "orderId", "platformCode"] as const) {
-      if (aliases(part, key).some((value) => (value ?? null) !== (instruction.value[key] ?? null))) {
+      if (
+        aliases(part, key).some(
+          (value) => (value ?? null) !== (instruction.value[key] ?? null),
+        )
+      ) {
         return "OPS_RESOURCE_MISMATCH";
       }
     }
-    for (const key of ["actionId", "auditId", "requestId", "status", "actorId", "actionName"] as const) {
+    for (const key of [
+      "actionId",
+      "auditId",
+      "requestId",
+      "status",
+      "actorId",
+      "actionName",
+    ] as const) {
       if (aliases(part, key).some((value) => value !== receipt[key])) {
         return "OPS_RECEIPT_MISMATCH";
       }
@@ -915,8 +950,13 @@ function checkRetainedResponse(
   const hasAction = aliases(obj, "actionId").length > 0;
   const hasAudit = aliases(obj, "auditId").length > 0;
   const ui = layer.container === "screen" || layer.container === "banner";
-  const standaloneReceipt = !ui && hasAction && hasAudit && aliases(obj, "resourceId").length > 0;
-  if (ui || "banner" in obj || (!standaloneReceipt && (hasAction || hasAudit))) {
+  const standaloneReceipt =
+    !ui && hasAction && hasAudit && aliases(obj, "resourceId").length > 0;
+  if (
+    ui ||
+    "banner" in obj ||
+    (!standaloneReceipt && (hasAction || hasAudit))
+  ) {
     const issue = checkRetainedScreen(layer, context, sameCapture);
     if (issue) return issue;
   }
@@ -1104,7 +1144,11 @@ export function checkOpsReadback(
     readbackAt,
   };
   const context: RetainedContext = {
-    receipt, detail, identity: new Map(), timeline, parseUtc,
+    receipt,
+    detail,
+    identity: new Map(),
+    timeline,
+    parseUtc,
   };
   for (const layer of responseLayers) {
     const issue = checkRetainedResponse(layer, context);
