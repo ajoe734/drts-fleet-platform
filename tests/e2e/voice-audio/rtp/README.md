@@ -122,30 +122,29 @@ const interruptSelector = {
 [bindInterruptCutoff](./track-evidence.mjs) 按 [播放選擇與逐幀契約](./playback-cutoff.mjs) 逐欄讀取 selector，包含不可列舉或繼承的屬性。新舊播放 ID 必須相異，代次為遞增正整數，期限為從插話起算的 0 至 1,000,000 整數毫秒。選填 `profile` 沿用固定 PCMU 規格，明示 PT 8 會拋出 `unsupported_profile_override`。此路徑要求整數毫秒的 `arrivalMs`，不得對小數取整補證。
 
 - caller 每包帶實測 `speech: { speechCandidate, likelyEcho, echoChecked }`，不帶播放歸屬。callee 帶 `attribution: { callIdHash, playbackIdHash, playbackGeneration }`，無歸屬的觀測須如實標明。封包、歸屬與 selector 均須屬於同一通。
-- 只有 `determinable: true` 且 `verdict: "pass"` 才能寫入實測值。從插話到掛斷的剩餘時間須容納實測截止、觀測期限及最後一個去重後的 callee 幀到達。恰好等長可接受，任一項超界就拋出 `interrupt_window_exceeds_sip_window`。
-- 依到達順序保留各序號首次收到的幀。以最後一幀的 `arrivalMs - bargeInStartMs` 檢查尾端覆蓋及新代次證據能否在掛斷前取得。新代次只須在掛斷時或之前收到，不另加 20 ms 播放時間。重送不延長有效觀測，仍計入下節的整體擷取跨度。
-- `bindInterruptCutoff` 取下列各項中最短的剩餘時間。對應到實收封包的 case 時間下界 `caseMs`，以 `sip.endedMs - caseMs - (bargeInStartMs - packet.arrivalMs)` 計算。全體到達時間共同平移不影響差值。
-  - 全體首包依 [SIP 與入橋順序](../scenario/timeline.mjs) 不能早於 INVITE、接聽及入橋。
-  - 兩軌各自的首包分別以 `callerCaptureStartedMs` 和 `assistantCaptureStartedMs` 為下界。依[分軌時間契約](../evidence/README.md#rtp-capture-and-segment-timestamps)，首個可聽 assistant 幀另以 `sip.answeredMs + firstAssistantAudioMs` 為下界。依量測器相同的 PCMU 解碼與 `describeTrackWav` 判定首音，跳過前導靜音。首音晚於插話時保留到達差的負號。
-  - caller 語音起始幀還受 WAV 樣本位置限制。從掛斷時間扣除 caller 起點及 `callerOnsetOffsetMs` 算出的非回音語音偏移。量測通過已排除丟包和重排，`firstArrivals` 對每軌展開序號並保留首次到達，故同時到達的不同幀各佔 20 ms，重複包不另計。
+- 只有 `determinable: true` 且 `verdict: "pass"` 才能寫入實測值。量測器依展開序號的首次到達確認截止覆蓋及新代次。重送不能補足觀測。新代次只須在掛斷時或之前收到，不另加 20 ms 播放時間。
+- `bindInterruptCutoff` 使用下節的 `remainingAt(bargeInStartMs)`。首音晚於插話時保留到達差的負號。另從掛斷時間扣除 caller 起點及 `callerOnsetOffsetMs` 算出的非回音語音偏移，取兩者中較短的剩餘時間。量測通過已排除丟包和重排，同時到達的不同幀各佔 20 ms，重複包不另計。
+- 剩餘時間須容納實測截止、觀測期限及雙向末包的到達差，含重送。恰好等長可接受，任一項超界就拋出 `interrupt_window_exceeds_sip_window`。
 - 尾端不足、重排等情況拋出 `interrupt_cutoff_blocked`。可聽殘留超時或新代次開始後仍有舊幀則拋出 `interrupt_cutoff_fail`。兩者的 `EvidenceError` 都保留 `verdict` 與 `reasons`，後者另保留診斷用的 `bargeInCutoffMs`。收集端應保留原判決，兩者都不會取得可寫入 manifest 的媒體。缺 selector、錯誤欄位或跨通話等輸入錯誤也會拋出。
 
 ### 合併擷取與通話時間
 
 雙向封包共用一個擷取起點，`arrivalMs` 是自該起點經過的非負有限毫秒數，可含小數。SIP 事件採 case 時鐘的整數毫秒，依 [observedShape](../evidence/format.mjs) 和 [validateTransport](../evidence/validate.mjs) 要求 `inviteMs <= answeredMs < endedMs`。順序不符時，`buildTrackEvidence` 拋出 `invalid_sip_lifecycle`。
 
-[analyzeBidirectionalCall](./track-analysis.mjs) 確認合併陣列非空且到達時間未倒退後，[checkCaptureWindow](./track-evidence.mjs) 在兩次 `projectTrack` 前檢查一次：
+[analyzeBidirectionalCall](./track-analysis.mjs) 確認合併陣列到達順序與雙向音訊後，[checkCaptureWindow](./track-evidence.mjs) 在兩次 `projectTrack` 前核對一般與插話擷取。每個事件都有擷取時間 `packet.arrivalMs` 與 case 時間下界 `caseMs`。
 
-```js
-const lastMs = packets.at(-1).arrivalMs;
-const spanMs = lastMs - packets[0].arrivalMs;
-const roundoffMs = Number.isInteger(spanMs) ? 0 : lastMs * (Number.EPSILON / 2);
-spanMs - (sip.endedMs - sip.inviteMs) <= roundoffMs;
-```
+| 實收事件                   | case 時間下界                                                                  |
+| -------------------------- | ------------------------------------------------------------------------------ |
+| 合併首包                   | 依 [SIP 與入橋順序](../scenario/timeline.mjs)，取 INVITE、接聽和入橋的最晚時間 |
+| caller 首包                | `callerCaptureStartedMs`                                                       |
+| assistant 首包，含前導靜音 | `assistantCaptureStartedMs`                                                    |
+| assistant 首個可聽幀       | `sip.answeredMs + firstAssistantAudioMs`                                       |
 
-首尾包含兩方向的重複包，跨度不取整。共同平移後，首尾的小數毫秒可能各自向相反方向捨入。整數跨度直接比較。小數跨度只容許小於末包時間一個浮點間距的表示誤差，直接比較超出量，避免把誤差加到通話長度時再次捨入。等長可接受，超界拋出 `packets: arrival_span_exceeds_sip_window`，整通不產生媒體證據。
+依[分軌時間契約](../evidence/README.md#rtp-capture-and-segment-timestamps)，兩軌起點是 WAV 樣本零點。擷取首包與最早序號可能不同，不能用 WAV 幀偏移推算封包到達差。缺包只在 WAV 補零。`firstArrivals` 依展開序號保留首次到達，包含重排的較小序號。首音使用量測器相同的 PCMU 解碼與 `describeTrackWav` 判定，跳過前導靜音與重送。
 
-兩時鐘的起點差未知，因此只比較跨度，允許擷取時間共同平移。這是能放入同一通話的必要條件，無法證明實際對時。每軌樣本區間、首音與 provider 片段仍須通過既有 case 時鐘檢查。
+對擷取時刻 `t`，`remainingAt(t)` 取各事件的 `sip.endedMs - caseMs - (t - packet.arrivalMs)` 最小值。以含重送的合併末包代入，結果須非負，才能讓雙向到達序列共同落在通話內。一般擷取超界拋出 `packets: arrival_span_exceeds_sip_window`，插話擷取沿用 `interrupt_window_exceeds_sip_window`。兩者都不產生媒體證據。
+
+擷取時鐘可共同平移。整數跨度直接比較。小數跨度只允許 `t * (Number.EPSILON / 2)` 以內的表示誤差，直接比較超出量，避免加到可用時長時再次捨入。這項檢查只能判斷對時是否可行。每軌樣本區間、首音與 provider 片段仍須通過既有 case 時鐘檢查。
 
 ### 分軌投影
 
@@ -617,3 +616,46 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 沿用 DEV-16 上方限時命令，第一條的 `base` 換成退修候選 SHA。Node.js v22.23.2 兩檔舊版 101 通過、10 失敗、0 略過（退出 1），修正後 111/111。RTP Node 全套 344/344（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版測試、ESLint 9.39.4、Prettier 3.8.2 及 Python 3.12.3 測試收集（129 檔）均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f3-round2/` 留存 `review.txt`、`probe-*.log`、`dev-baseline.log`、`red.log`、`compat-before.log`、`narrow-final.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `results.log`。
 
 驗收 5 以本卡 handoff 的完整 SHA 為準，待 Codex2 同版獨審、完整 CI 和 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接入。真實雙向媒體、播放歸屬及外部驗收仍由原卡執行。
+
+## VOICE-E2E-RTP-001-DEV-17 擷取起點與掛斷邊界
+
+本輪抓取的 `origin/dev` 為 `53ca3e65e750f692fc242bda6f3d39be7058a30c`。沿用 [#4194](https://github.com/ajoe734/drts-fleet-platform/pull/4194) 的共同平移、浮點誤差與重送規則，把 [#4200](https://github.com/ajoe734/drts-fleet-platform/pull/4200) 的通話事件下界套用到每次擷取。DEV-15 的 895、899.875、900 ms 正例與 DEV-16 F2 的掛斷後重送正例只記錄當時結果，現行判準見[合併擷取與通話時間](#合併擷取與通話時間)。
+
+[七封包測資](./capture-window-validation.test.mjs) 的 caller 序號 0 在擷取 40 ms 先到，65535 在 44 ms 才到。展開後 65535 是 WAV 樣本零點，序號 0 在 WAV 的偏移是 20 ms。首包只能以 case 樣本零點 20 ms 為下界，不能再加這段重排偏移，也不能改用 44 ms 起算。序號 1 缺失只在 WAV 補靜音。掛斷為 900 ms，故首包到末包最多相隔 880 ms。
+
+| 驗收情境                                                   | 正式入口與基準對照                                                                                                                          | 修正後結果                                                                                                                             |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| 1、4 [原邊界](./capture-origin-boundary.test.mjs)          | `buildTrackEvidence(fixture(delay))` 的 delay 為 758、759、778 ms 時，末包為 920、921、940 ms。三者在基準都產生同一媒體。                   | 880 ms 保留兩軌 WAV 引用與 `manifestSha256=6088e27c89a0303acd602fed49db6ea8b37fc5775cc066cc3d4f57f3b7771bf2`。881、900 ms 均拒絕輸出。 |
+| 2、3 共同時鐘與跨方向延遲                                  | `checkCaptureWindow` 先前只查 INVITE 跨度。首包為 assistant 時，caller 延後 800 ms。另測 assistant 在擷取 100 ms 首到、case 起點為 120 ms。 | 前者最早 900 ms 掛斷。後者 caller 重送最晚在擷取 880 ms 到達。另驗零起點、共同小數平移、下一個可表示浮點值、接聽與入橋各自限制首包。   |
+| 2 至 4 [首音與截止](./interrupt-evidence-binding.test.mjs) | 普通擷取曾漏查 caller 較晚起點、assistant 靜音首包、去重後首音。重排例先到靜音 2，再到可聽 0，缺 1。                                        | 有無插話的三組邊界分別為 140、130、140 ms。重排例保留首音，60 加到達差 110 要求 170 ms。各例提前 1 ms 均拒絕。                         |
+| 3、4 兩方向重送                                            | 舊版 `bindInterruptCutoff` 只限制最後一個 callee 首次到達。首音 20、掛斷 120 時仍接受擷取 101 ms 重送。caller 靜音前綴後的重送也可越界。    | 100 ms 重送通過，101 ms 須等到 121 ms 掛斷。caller 起點 840 加前綴 20 及重送到達差 41，須到 901 ms。量測器仍只採首次到達證明截止覆蓋。 |
+
+邊界紅測 `8ac055d50423068a9d693c80eafc450775d8e969`，實作及完整測試 `5385a93389967ee730ca4289cbaa0c3347d63041`。驗收 5 使用 Node.js v22.23.2，以相同四檔載入基準正式入口，113 通過、24 失敗（均漏拒絕，退出 1）。修正後四檔 137/137、RTP 全套 356/356（含四檔）、Vitest 4.1.4 截止 6/6、兩個 FAULT 呼叫端 60/60，均無失敗、略過或取消。新版命令含 ESLint 9.39.4、Prettier 3.8.2 及 Python 3.12.3 測試收集均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-17/` 保留 `probe.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log`、`lint.log`、`collection.log` 及 `checks.log`。
+
+在 repo 根目錄以 Bash 重跑。第一條測試只替換正式入口的載入來源，預期退出 1。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+hook=$(base64 -w0 <<'JS'
+import { registerHooks } from 'node:module';
+import { execFileSync } from 'node:child_process';
+const file = 'tests/e2e/voice-audio/rtp/track-evidence.mjs';
+const source = execFileSync('git', ['show', '53ca3e65e750f692fc242bda6f3d39be7058a30c:' + file], {encoding:'utf8'});
+registerHooks({load(url, ctx, next) {
+  if (url.endsWith('/' + file)) return {source, format:'module', shortCircuit:true};
+  return next(url, ctx);
+}});
+JS
+)
+timeout 30s node --import "data:text/javascript;base64,$hook" --test --test-reporter=spec "$d"/{capture-window-validation,capture-origin-boundary,interrupt-evidence-binding,track-evidence}.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/{capture-window-validation,capture-origin-boundary,interrupt-evidence-binding,track-evidence}.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 60s node --test --test-reporter=spec "$d"/../faults/{fault-media-evidence,fault-conversation-media}.test.mjs
+files=("$d"/{track-evidence,capture-window-validation.test,capture-origin-boundary.test,interrupt-evidence-binding.test}.mjs)
+timeout 30s node_modules/.bin/eslint "${files[@]}" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "${files[@]}" "$d"/README.md
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+候選完整 SHA 與 PR 見本卡 handoff。待 Codex2 同版獨審、完整 CI 及 dev 合併。原卡 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前以同通雙向實收封包接回 `buildTrackEvidence`。本輪只驗離線合成封包，未啟動服務。實際時鐘對齊、UA、Asterisk、hosted 與外部驗收仍由原卡處理。
