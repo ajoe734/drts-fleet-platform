@@ -103,6 +103,7 @@ type LoginClassification = {
 
 const tripModule = (await import(tripProbePath)) as {
   LOGIN_FAILURE_CLASSES: Record<string, string>;
+  LOGIN_CHECK_CODES?: Record<string, string>;
   normalizeHttpStatus: (status: unknown) => number | null;
   classifyNormalPasswordLoginStatus: (status: unknown) => LoginClassification;
   classifyNormalPasswordLoginResponse: (
@@ -157,15 +158,38 @@ const matrixModule = (await import(matrixHelperPath)) as {
   MATRIX_COPY: Record<"en" | "zh", { loginTitle: string; inviteTitle: string }>;
 };
 
+type VisitLoginBehavior =
+  | { kind: "http"; status: number; contextCloseRejectMessage?: string }
+  | { kind: "goto-throws"; errorMessage: string }
+  | { kind: "sha-mismatch" }
+  | { kind: "unexpected-redirect"; pathname: string };
+
+type SessionBehavior =
+  | { kind: "http"; status: number }
+  | { kind: "envelope-null" }
+  | { kind: "envelope-empty" }
+  | { kind: "json-throws"; errorMessage: string }
+  | { kind: "agency-mismatch" }
+  | { kind: "roles-empty" };
+
 type LoginBehavior =
   | {
       kind: "http";
       status: number;
       clickRejectAfterResponse?: boolean;
       contextCloseRejectMessage?: string;
+      visitLogin?: VisitLoginBehavior;
+      session?: SessionBehavior;
     }
-  | { kind: "no-response"; errorMessage: string }
-  | { kind: "password-fill-throws-value" };
+  | {
+      kind: "no-response";
+      errorMessage: string;
+      visitLogin?: VisitLoginBehavior;
+    }
+  | {
+      kind: "password-fill-throws-value";
+      visitLogin?: VisitLoginBehavior;
+    };
 
 type ObservedCalls = {
   loginSubmitCount: Record<"viewer" | "exporter", number>;
@@ -367,8 +391,10 @@ function createOfflineBrowser(
     };
   };
 
+  let roleContextCount = 0;
   const createRoleContext = () => {
-    let roleKey: "viewer" | "exporter" = "viewer";
+    let roleKey: "viewer" | "exporter" =
+      roleContextCount++ === 0 ? "viewer" : "exporter";
     let currentUrl = new URL(ORIGIN);
     const pendingResolvers: Array<{
       predicate: (res: {
@@ -386,6 +412,42 @@ function createOfflineBrowser(
           const u = new URL(target);
           observed.protectedOps.push(`context.request.get:${u.pathname}`);
           if (u.pathname === "/api/auth/session") {
+            const sessionBehavior =
+              loginBehavior.kind === "http" ? loginBehavior.session : undefined;
+            if (sessionBehavior?.kind === "http") {
+              return {
+                status: () => sessionBehavior.status,
+                json: async () => ({}),
+              };
+            }
+            if (sessionBehavior?.kind === "envelope-null") {
+              return {
+                status: () => 200,
+                json: async () => null,
+              };
+            }
+            if (sessionBehavior?.kind === "envelope-empty") {
+              return {
+                status: () => 200,
+                json: async () => ({}),
+              };
+            }
+            if (sessionBehavior?.kind === "json-throws") {
+              return {
+                status: () => 200,
+                json: async () => {
+                  throw new Error(sessionBehavior.errorMessage);
+                },
+              };
+            }
+            const agencyId =
+              sessionBehavior?.kind === "agency-mismatch"
+                ? "agency_mismatch_other"
+                : AGENCY_ID;
+            const roles =
+              sessionBehavior?.kind === "roles-empty"
+                ? []
+                : [`agency_${roleKey}`];
             return {
               status: () => 200,
               json: async () => ({
@@ -394,11 +456,11 @@ function createOfflineBrowser(
                   identity: {
                     realm: "agency",
                     actor_type: "agency_user",
-                    agency_id: AGENCY_ID,
+                    agency_id: agencyId,
                     principal_id: `principal-${roleKey}`,
                     membership_id: `membership-${roleKey}`,
                     session_id: `session-${roleKey}`,
-                    roles: [`agency_${roleKey}`],
+                    roles,
                   },
                 },
               }),
@@ -413,6 +475,32 @@ function createOfflineBrowser(
           const u = new URL(target);
           if (u.pathname !== "/login") {
             observed.protectedOps.push(`role-goto:${u.pathname}`);
+          } else if (loginBehavior.visitLogin) {
+            const vl = loginBehavior.visitLogin;
+            if (vl.kind === "goto-throws") {
+              throw new Error(vl.errorMessage);
+            }
+            if (vl.kind === "http") {
+              currentUrl = u;
+              return {
+                status: () => vl.status,
+                headers: () => ({ "x-drts-candidate-sha": headSha }),
+              };
+            }
+            if (vl.kind === "sha-mismatch") {
+              currentUrl = u;
+              return {
+                status: () => 200,
+                headers: () => ({ "x-drts-candidate-sha": "b".repeat(40) }),
+              };
+            }
+            if (vl.kind === "unexpected-redirect") {
+              currentUrl = new URL(vl.pathname, ORIGIN);
+              return {
+                status: () => 200,
+                headers: () => ({ "x-drts-candidate-sha": headSha }),
+              };
+            }
           }
           currentUrl = u;
           return {
@@ -499,6 +587,12 @@ function createOfflineBrowser(
       }),
       close: async () => {
         observed.contextClosed[roleKey] = true;
+        if (
+          loginBehavior.visitLogin?.kind === "http" &&
+          loginBehavior.visitLogin.contextCloseRejectMessage
+        ) {
+          throw new Error(loginBehavior.visitLogin.contextCloseRejectMessage);
+        }
         if (
           loginBehavior.kind === "http" &&
           loginBehavior.contextCloseRejectMessage
@@ -1396,6 +1490,566 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
     expect(trip.observed.waitForUrlCalls).toEqual([]);
     expect(trip.observed.forbiddenResponseReads).toEqual([]);
     assertNoSensitiveStrings(trip.raw, trip.report, "trip-record");
+  });
+
+  it("preserves GET /login HTTP 503 status and distinguishes it from goto throw without copying error.message", async () => {
+    const http503Trip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      visitLogin: { kind: "http", status: 503 },
+    });
+    const http503Locale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 200,
+      visitLogin: { kind: "http", status: 503 },
+    });
+
+    for (const [entrypoint, result] of [
+      ["trip-record", http503Trip],
+      ["locale", http503Locale],
+    ] as const) {
+      expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(result.report.status).toBe("fail");
+      for (const role of ["viewer", "exporter"] as const) {
+        const label =
+          entrypoint === "trip-record"
+            ? `${role}:normal-ui-login`
+            : `${role}:locale-normal-ui-login`;
+        expect(result.report.checks.find((c) => c.check === label)).toEqual({
+          check: label,
+          role,
+          step: "visit-login",
+          httpStatus: 503,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "ui-http-200-required",
+          status: "fail",
+        });
+      }
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 0,
+        exporter: 0,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([]);
+      expect(result.observed.waitForUrlCalls).toEqual([]);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+
+    const gotoThrowCodeTrip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      visitLogin: {
+        kind: "goto-throws",
+        errorMessage: "ui-http-200-required",
+      },
+    });
+    const gotoThrowCodeLocale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 200,
+      visitLogin: {
+        kind: "goto-throws",
+        errorMessage: "ui-http-200-required",
+      },
+    });
+    const gotoThrowSecretTrip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      visitLogin: {
+        kind: "goto-throws",
+        errorMessage: SYNTH_VIEWER_PASSWORD,
+      },
+    });
+    const gotoThrowSecretLocale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 200,
+      visitLogin: {
+        kind: "goto-throws",
+        errorMessage: SYNTH_EXPORTER_PASSWORD,
+      },
+    });
+
+    for (const [entrypoint, result] of [
+      ["trip-record", gotoThrowCodeTrip],
+      ["locale", gotoThrowCodeLocale],
+      ["trip-record", gotoThrowSecretTrip],
+      ["locale", gotoThrowSecretLocale],
+    ] as const) {
+      expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(result.report.status).toBe("fail");
+      for (const role of ["viewer", "exporter"] as const) {
+        const label =
+          entrypoint === "trip-record"
+            ? `${role}:normal-ui-login`
+            : `${role}:locale-normal-ui-login`;
+        expect(result.report.checks.find((c) => c.check === label)).toEqual({
+          check: label,
+          role,
+          step: "visit-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+          status: "fail",
+        });
+      }
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 0,
+        exporter: 0,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([]);
+      expect(result.observed.waitForUrlCalls).toEqual([]);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+  });
+
+  it.each([
+    {
+      name: "served UI SHA mismatch",
+      visitLogin: { kind: "sha-mismatch" as const },
+      expectedReason: "served-ui-sha-mismatch",
+    },
+    {
+      name: "unexpected UI redirect",
+      visitLogin: {
+        kind: "unexpected-redirect" as const,
+        pathname: "/dashboard",
+      },
+      expectedReason: "unexpected-ui-redirect",
+    },
+  ])(
+    "preserves trusted visit-login 200 check code for $name across both entrypoints",
+    async ({ visitLogin, expectedReason }) => {
+      const trip = await replayEntrypoint("trip-record", {
+        kind: "http",
+        status: 200,
+        visitLogin,
+      });
+      const locale = await replayEntrypoint("locale", {
+        kind: "http",
+        status: 200,
+        visitLogin,
+      });
+
+      for (const [entrypoint, result] of [
+        ["trip-record", trip],
+        ["locale", locale],
+      ] as const) {
+        expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+        expect(result.report.status).toBe("fail");
+        for (const role of ["viewer", "exporter"] as const) {
+          const label =
+            entrypoint === "trip-record"
+              ? `${role}:normal-ui-login`
+              : `${role}:locale-normal-ui-login`;
+          expect(result.report.checks.find((c) => c.check === label)).toEqual({
+            check: label,
+            role,
+            step: "visit-login",
+            httpStatus: 200,
+            hasHttpResponse: true,
+            failureClass: "login-step-failed",
+            reason: expectedReason,
+            status: "fail",
+          });
+        }
+        expect(result.observed.loginSubmitCount).toEqual({
+          viewer: 0,
+          exporter: 0,
+        });
+        expect(result.observed.contextClosed).toEqual({
+          viewer: true,
+          exporter: true,
+        });
+        expect(result.observed.protectedOps).toEqual([]);
+        expect(result.observed.waitForUrlCalls).toEqual([]);
+        expect(result.observed.forbiddenResponseReads).toEqual([]);
+        assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "session HTTP 503",
+      session: { kind: "http" as const, status: 503 },
+      expectedStep: "session-check",
+      expectedStatus: 503,
+      expectedReason: "http-503-expected-200",
+    },
+    {
+      name: "session envelope null",
+      session: { kind: "envelope-null" as const },
+      expectedStep: "session-check",
+      expectedStatus: 200,
+      expectedReason: "api-envelope-object-required",
+    },
+    {
+      name: "session envelope empty object",
+      session: { kind: "envelope-empty" as const },
+      expectedStep: "session-check",
+      expectedStatus: 200,
+      expectedReason: "api-data-envelope",
+    },
+    {
+      name: "session json() throws check-code-like message",
+      session: {
+        kind: "json-throws" as const,
+        errorMessage: "api-data-envelope",
+      },
+      expectedStep: "session-check",
+      expectedStatus: 200,
+      expectedReason: "native-browser-or-contract-check-failed",
+    },
+    {
+      name: "session agency_id mismatch",
+      session: { kind: "agency-mismatch" as const },
+      expectedStep: "session-binding",
+      expectedStatus: 200,
+      expectedReason: "role-session-agency-binding",
+    },
+    {
+      name: "session roles empty",
+      session: { kind: "roles-empty" as const },
+      expectedStep: "session-binding",
+      expectedStatus: 200,
+      expectedReason: "role-session-permissions",
+    },
+  ])(
+    "preserves trusted fixed classification for $name across both entrypoints without protected agency ops",
+    async ({ session, expectedStep, expectedStatus, expectedReason }) => {
+      const trip = await replayEntrypoint("trip-record", {
+        kind: "http",
+        status: 200,
+        session,
+      });
+      const locale = await replayEntrypoint("locale", {
+        kind: "http",
+        status: 200,
+        session,
+      });
+
+      for (const [entrypoint, result] of [
+        ["trip-record", trip],
+        ["locale", locale],
+      ] as const) {
+        expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+        expect(result.report.status).toBe("fail");
+        for (const role of ["viewer", "exporter"] as const) {
+          const label =
+            entrypoint === "trip-record"
+              ? `${role}:normal-ui-login`
+              : `${role}:locale-normal-ui-login`;
+          expect(result.report.checks.find((c) => c.check === label)).toEqual({
+            check: label,
+            role,
+            step: expectedStep,
+            httpStatus: expectedStatus,
+            hasHttpResponse: true,
+            failureClass: "login-step-failed",
+            reason: expectedReason,
+            status: "fail",
+          });
+        }
+        expect(result.observed.loginSubmitCount).toEqual({
+          viewer: 1,
+          exporter: 1,
+        });
+        expect(result.observed.contextClosed).toEqual({
+          viewer: true,
+          exporter: true,
+        });
+        expect(result.observed.protectedOps).toEqual([
+          `waitForURL:${ORIGIN}/`,
+          "context.request.get:/api/auth/session",
+          `waitForURL:${ORIGIN}/`,
+          "context.request.get:/api/auth/session",
+        ]);
+        expect(
+          result.observed.protectedOps.some((op) =>
+            op.includes("/api/agency/"),
+          ),
+        ).toBe(false);
+        expect(result.observed.forbiddenResponseReads).toEqual([]);
+        assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+      }
+    },
+  );
+
+  it("validates trusted step+status checkCode pairs and rejects tampered/cross-step codes", () => {
+    const allowedKeys = [
+      "role",
+      "step",
+      "httpStatus",
+      "hasHttpResponse",
+      "failureClass",
+      "reason",
+    ];
+    const cases: Array<{
+      input: Record<string, unknown>;
+      expected: LoginFailureReceipt;
+    }> = [
+      {
+        input: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 503,
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 503,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "ui-http-200-required",
+        },
+      },
+      {
+        input: {
+          role: "exporter",
+          step: "visit-login",
+          httpStatus: 503,
+          checkCode: SYNTH_EXPORTER_PASSWORD,
+          reason: SYNTH_EXPORTER_PASSWORD,
+        },
+        expected: {
+          role: "exporter",
+          step: "visit-login",
+          httpStatus: 503,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "ui-http-200-required",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 200,
+          checkCode: "served-ui-sha-mismatch",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "served-ui-sha-mismatch",
+        },
+      },
+      {
+        input: {
+          role: "exporter",
+          step: "visit-login",
+          httpStatus: 200,
+          checkCode: "unexpected-ui-redirect",
+          reason: SYNTH_EXPORTER_PASSWORD,
+        },
+        expected: {
+          role: "exporter",
+          step: "visit-login",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "unexpected-ui-redirect",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "switch-language",
+          httpStatus: null,
+          checkCode: "language-switch-not-handled",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "switch-language",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "language-switch-not-handled",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: 200,
+          checkCode: "api-envelope-object-required",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "api-envelope-object-required",
+        },
+      },
+      {
+        input: {
+          role: "exporter",
+          step: "session-check",
+          httpStatus: 200,
+          checkCode: "api-data-envelope",
+          reason: SYNTH_EXPORTER_PASSWORD,
+        },
+        expected: {
+          role: "exporter",
+          step: "session-check",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "api-data-envelope",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          checkCode: "role-session-agency-binding",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "role-session-agency-binding",
+        },
+      },
+      {
+        input: {
+          role: "exporter",
+          step: "session-binding",
+          httpStatus: 200,
+          checkCode: "role-session-permissions",
+          reason: SYNTH_EXPORTER_PASSWORD,
+        },
+        expected: {
+          role: "exporter",
+          step: "session-binding",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "role-session-permissions",
+        },
+      },
+      // Invalid / tampered / cross-step combinations
+      {
+        input: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 200,
+          checkCode: "ui-http-200-required",
+        },
+        expected: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: null,
+          checkCode: "served-ui-sha-mismatch",
+        },
+        expected: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          checkCode: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: null,
+          checkCode: "role-session-agency-binding",
+        },
+        expected: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: null,
+          checkCode: "api-data-envelope",
+        },
+        expected: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+    ];
+
+    for (const { input, expected } of cases) {
+      const built = tripModule.buildDeidentifiedLoginFailureReceipt(input);
+      const extracted = tripModule.extractSafeLoginFailureReceipt({
+        loginFailureReceipt: input,
+      });
+      expect(built).toEqual(expected);
+      expect(extracted).toEqual(expected);
+      expect(Object.keys(built)).toEqual(allowedKeys);
+      expect(Object.keys(extracted ?? {})).toEqual(allowedKeys);
+      for (const serialized of [
+        JSON.stringify(built),
+        JSON.stringify(extracted),
+      ]) {
+        expect(serialized).not.toContain(SYNTH_VIEWER_PASSWORD);
+        expect(serialized).not.toContain(SYNTH_EXPORTER_PASSWORD);
+      }
+    }
   });
 
   it("removes the old status-losing failure check and routes locale through recordNormalRoleLogin", () => {

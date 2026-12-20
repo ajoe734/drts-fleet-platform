@@ -29,8 +29,20 @@ const PROJECT = "drts-dev-devcc-20260825";
 const REGION = "us-central1";
 // Existing fictional agency used by the authorized Nov 19 hosted probes.
 const AGENCY = "agency_1f1710fc6d5041e785f9ed529d2fcdd0";
+const TRUSTED_CHECK_CODE = Symbol("trustedCheckCode");
 export const check = (condition, code) => {
-  if (!condition) throw new Error(code);
+  if (!condition) {
+    const error = new Error(code);
+    if (typeof code === "string") {
+      Object.defineProperty(error, TRUSTED_CHECK_CODE, {
+        value: code,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
+    throw error;
+  }
 };
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -402,10 +414,13 @@ export async function readApiResponse(
   };
 }
 
-export async function visit(page, path, cfg) {
+export async function visit(page, path, cfg, { onResponse } = {}) {
   const response = await page.goto(`${cfg.origin}${path}`, {
     waitUntil: "load",
   });
+  if (typeof onResponse === "function") {
+    onResponse(response);
+  }
   check(response?.status() === 200, "ui-http-200-required");
   check(
     response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
@@ -516,6 +531,30 @@ export const LOGIN_FAILURE_CLASSES = Object.freeze({
   LOGIN_STEP_FAILED: "login-step-failed",
 });
 
+export const LOGIN_CHECK_CODES = Object.freeze({
+  UI_HTTP_200_REQUIRED: "ui-http-200-required",
+  SERVED_UI_SHA_MISMATCH: "served-ui-sha-mismatch",
+  UNEXPECTED_UI_REDIRECT: "unexpected-ui-redirect",
+  LANGUAGE_SWITCH_NOT_HANDLED: "language-switch-not-handled",
+  API_ENVELOPE_OBJECT_REQUIRED: "api-envelope-object-required",
+  API_DATA_ENVELOPE: "api-data-envelope",
+  ROLE_SESSION_AGENCY_BINDING: "role-session-agency-binding",
+  ROLE_SESSION_PERMISSIONS: "role-session-permissions",
+});
+
+const VISIT_LOGIN_200_CHECK_CODES = new Set([
+  LOGIN_CHECK_CODES.SERVED_UI_SHA_MISMATCH,
+  LOGIN_CHECK_CODES.UNEXPECTED_UI_REDIRECT,
+]);
+const SESSION_CHECK_200_CHECK_CODES = new Set([
+  LOGIN_CHECK_CODES.API_ENVELOPE_OBJECT_REQUIRED,
+  LOGIN_CHECK_CODES.API_DATA_ENVELOPE,
+]);
+const SESSION_BINDING_200_CHECK_CODES = new Set([
+  LOGIN_CHECK_CODES.ROLE_SESSION_AGENCY_BINDING,
+  LOGIN_CHECK_CODES.ROLE_SESSION_PERMISSIONS,
+]);
+
 const ALLOWED_LOGIN_ROLES = new Set(["viewer", "exporter"]);
 const ALLOWED_LOGIN_STEPS = new Set([
   "credentials",
@@ -536,6 +575,61 @@ export function normalizeHttpStatus(status) {
     status <= 599
     ? status
     : null;
+}
+
+function readResponseHttpStatus(response) {
+  if (!response || typeof response.status !== "function") return null;
+  try {
+    return normalizeHttpStatus(response.status());
+  } catch {
+    return null;
+  }
+}
+
+function extractTrustedCheckCode(error) {
+  if (!error || typeof error !== "object") return null;
+  const code = error[TRUSTED_CHECK_CODE];
+  return typeof code === "string" ? code : null;
+}
+
+function resolveTrustedStepCheckCode(step, httpStatus, checkCode) {
+  if (step === "visit-login") {
+    if (httpStatus === 200) {
+      return VISIT_LOGIN_200_CHECK_CODES.has(checkCode) ? checkCode : null;
+    }
+    return checkCode === LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED
+      ? checkCode
+      : null;
+  }
+  if (step === "switch-language") {
+    return httpStatus === null &&
+      checkCode === LOGIN_CHECK_CODES.LANGUAGE_SWITCH_NOT_HANDLED
+      ? checkCode
+      : null;
+  }
+  if (step === "session-check") {
+    return httpStatus === 200 && SESSION_CHECK_200_CHECK_CODES.has(checkCode)
+      ? checkCode
+      : null;
+  }
+  if (step === "session-binding") {
+    return httpStatus === 200 && SESSION_BINDING_200_CHECK_CODES.has(checkCode)
+      ? checkCode
+      : null;
+  }
+  return null;
+}
+
+function freezeLoginFailureReceipt(receipt, trustedCheckCode = null) {
+  if (trustedCheckCode) {
+    Object.defineProperty(receipt, TRUSTED_CHECK_CODE, {
+      value: trustedCheckCode,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
+  return Object.freeze(receipt);
 }
 
 export function classifyNormalPasswordLoginStatus(status) {
@@ -584,29 +678,28 @@ export function classifyNormalPasswordLoginStatus(status) {
 }
 
 export function classifyNormalPasswordLoginResponse(response) {
-  let rawStatus = null;
-  if (response && typeof response.status === "function") {
-    try {
-      rawStatus = response.status();
-    } catch {
-      rawStatus = null;
-    }
-  }
-  return classifyNormalPasswordLoginStatus(rawStatus);
+  return classifyNormalPasswordLoginStatus(readResponseHttpStatus(response));
 }
 
-export function buildDeidentifiedLoginFailureReceipt({
-  role,
-  step,
-  httpStatus = null,
-  failureClass = LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
-} = {}) {
+export function buildDeidentifiedLoginFailureReceipt(input = {}) {
+  const safeInput = input && typeof input === "object" ? input : {};
+  const {
+    role,
+    step,
+    httpStatus = null,
+    failureClass = LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+    checkCode = null,
+  } = safeInput;
+  const rawCheckCode =
+    typeof safeInput[TRUSTED_CHECK_CODE] === "string"
+      ? safeInput[TRUSTED_CHECK_CODE]
+      : checkCode;
   const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
   const safeStep = ALLOWED_LOGIN_STEPS.has(step) ? step : "open-role";
   const rawHttpStatus = normalizeHttpStatus(httpStatus);
 
   if (safeStep === "credentials") {
-    return Object.freeze({
+    return freezeLoginFailureReceipt({
       role: safeRole,
       step: "credentials",
       httpStatus: null,
@@ -619,7 +712,7 @@ export function buildDeidentifiedLoginFailureReceipt({
   if (safeStep === "password-login") {
     if (rawHttpStatus !== null && rawHttpStatus !== 200) {
       const classified = classifyNormalPasswordLoginStatus(rawHttpStatus);
-      return Object.freeze({
+      return freezeLoginFailureReceipt({
         role: safeRole,
         step: "password-login",
         httpStatus: classified.httpStatus,
@@ -632,7 +725,7 @@ export function buildDeidentifiedLoginFailureReceipt({
       rawHttpStatus === null &&
       failureClass === LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE
     ) {
-      return Object.freeze({
+      return freezeLoginFailureReceipt({
         role: safeRole,
         step: "password-login",
         httpStatus: null,
@@ -641,7 +734,7 @@ export function buildDeidentifiedLoginFailureReceipt({
         reason: "normal-password-login-no-http-response",
       });
     }
-    return Object.freeze({
+    return freezeLoginFailureReceipt({
       role: safeRole,
       step: "password-login",
       httpStatus: rawHttpStatus,
@@ -652,11 +745,29 @@ export function buildDeidentifiedLoginFailureReceipt({
   }
 
   if (
+    safeStep === "visit-login" &&
+    rawHttpStatus !== null &&
+    rawHttpStatus !== 200
+  ) {
+    return freezeLoginFailureReceipt(
+      {
+        role: safeRole,
+        step: "visit-login",
+        httpStatus: rawHttpStatus,
+        hasHttpResponse: true,
+        failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+        reason: LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+      },
+      LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+    );
+  }
+
+  if (
     safeStep === "session-check" &&
     rawHttpStatus !== null &&
     rawHttpStatus !== 200
   ) {
-    return Object.freeze({
+    return freezeLoginFailureReceipt({
       role: safeRole,
       step: "session-check",
       httpStatus: rawHttpStatus,
@@ -666,14 +777,22 @@ export function buildDeidentifiedLoginFailureReceipt({
     });
   }
 
-  return Object.freeze({
-    role: safeRole,
-    step: safeStep,
-    httpStatus: rawHttpStatus,
-    hasHttpResponse: rawHttpStatus !== null,
-    failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
-    reason: "native-browser-or-contract-check-failed",
-  });
+  const trustedCheckCode = resolveTrustedStepCheckCode(
+    safeStep,
+    rawHttpStatus,
+    rawCheckCode,
+  );
+  return freezeLoginFailureReceipt(
+    {
+      role: safeRole,
+      step: safeStep,
+      httpStatus: rawHttpStatus,
+      hasHttpResponse: rawHttpStatus !== null,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: trustedCheckCode ?? "native-browser-or-contract-check-failed",
+    },
+    trustedCheckCode,
+  );
 }
 
 function createRoleLoginFailureError(details) {
@@ -720,10 +839,16 @@ export async function openRole(browser, role, cfg) {
   try {
     context = await openContext(browser, cfg);
     step = "visit-login";
+    stepHttpStatus = null;
     const page = await context.newPage();
-    await visit(page, "/login", cfg);
+    await visit(page, "/login", cfg, {
+      onResponse: (response) => {
+        stepHttpStatus = readResponseHttpStatus(response);
+      },
+    });
     if ((await page.locator("html").getAttribute("lang")) !== "en") {
       step = "switch-language";
+      stepHttpStatus = null;
       await switchLanguage(page, "切換語言至 English", "en");
       await page
         .getByRole("heading", {
@@ -738,15 +863,10 @@ export async function openRole(browser, role, cfg) {
     await page.locator('input[type="password"]').fill(password);
     let observedLoginStatus = null;
     const recordObservedLoginResponse = (res) => {
-      if (!res || typeof res.status !== "function") return;
-      try {
-        const status = normalizeHttpStatus(res.status());
-        if (status !== null) {
-          observedLoginStatus = status;
-          stepHttpStatus = status;
-        }
-      } catch {
-        // Keep any already-observed HTTP status intact.
+      const status = readResponseHttpStatus(res);
+      if (status !== null) {
+        observedLoginStatus = status;
+        stepHttpStatus = status;
       }
     };
     const responsePromise = page.waitForResponse((res) => {
@@ -800,11 +920,7 @@ export async function openRole(browser, role, cfg) {
         headers: cloudHeaders(),
       },
     );
-    stepHttpStatus = normalizeHttpStatus(
-      typeof sessionResponse?.status === "function"
-        ? sessionResponse.status()
-        : null,
-    );
+    stepHttpStatus = readResponseHttpStatus(sessionResponse);
     const session = await body(sessionResponse);
     step = "session-binding";
     check(
@@ -828,12 +944,14 @@ export async function openRole(browser, role, cfg) {
     };
   } catch (error) {
     const existingReceipt = extractSafeLoginFailureReceipt(error);
+    const trustedCheckCode = extractTrustedCheckCode(error);
     const failureError = createRoleLoginFailureError(
       existingReceipt ?? {
         role: safeRole,
         step,
         httpStatus: stepHttpStatus,
         failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+        checkCode: trustedCheckCode,
       },
     );
     if (context && typeof context.close === "function") {
@@ -2625,6 +2743,60 @@ export async function selfTest() {
       httpStatus: null,
       failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
       reason: "synth-viewer-secret-value",
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  // Trusted fixed check codes for visit-login, session-check, and session-binding.
+  assert.deepEqual(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "visit-login",
+      httpStatus: 503,
+      reason: "synth-viewer-secret-value",
+    }),
+    {
+      role: "viewer",
+      step: "visit-login",
+      httpStatus: 503,
+      hasHttpResponse: true,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+    },
+  );
+  for (const [step, httpStatus, checkCode] of [
+    ["visit-login", 200, LOGIN_CHECK_CODES.SERVED_UI_SHA_MISMATCH],
+    ["visit-login", 200, LOGIN_CHECK_CODES.UNEXPECTED_UI_REDIRECT],
+    ["session-check", 200, LOGIN_CHECK_CODES.API_ENVELOPE_OBJECT_REQUIRED],
+    ["session-check", 200, LOGIN_CHECK_CODES.API_DATA_ENVELOPE],
+    ["session-binding", 200, LOGIN_CHECK_CODES.ROLE_SESSION_AGENCY_BINDING],
+    ["session-binding", 200, LOGIN_CHECK_CODES.ROLE_SESSION_PERMISSIONS],
+  ]) {
+    assert.equal(
+      buildDeidentifiedLoginFailureReceipt({
+        role: "viewer",
+        step,
+        httpStatus,
+        checkCode,
+        reason: "synth-viewer-secret-value",
+      }).reason,
+      checkCode,
+    );
+  }
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "session-binding",
+      httpStatus: 200,
+      checkCode: "synth-viewer-secret-value",
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "visit-login",
+      httpStatus: 200,
+      checkCode: LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
     }).reason,
     "native-browser-or-contract-check-failed",
   );
