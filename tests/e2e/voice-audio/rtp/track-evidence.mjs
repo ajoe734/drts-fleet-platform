@@ -167,8 +167,14 @@ function bindInterruptCutoff(result, { packets, sip, ari }, selector) {
       result.callerCaptureStartedMs -
       callerOnsetOffsetMs(caller, measured),
   );
+  // The meter uses first receipts for both deadline coverage and proof of
+  // new playback. Bound the last such arrival, without adding playout time
+  // for the new generation or counting a later retransmission.
+  const lastReceiptDelayMs = assistant.at(-1).arrivalMs - bargeInStartMs;
   check(
-    bargeInCutoffMs <= remainingMs && measured.cutoffDeadlineMs <= remainingMs,
+    bargeInCutoffMs <= remainingMs &&
+      measured.cutoffDeadlineMs <= remainingMs &&
+      lastReceiptDelayMs <= remainingMs,
     path,
     "interrupt_window_exceeds_sip_window",
   );
