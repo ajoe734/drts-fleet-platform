@@ -307,6 +307,35 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           check(item, { ...meta, timestamp: "2026-12-13T10:13:00Z" }),
         ).toBeNull();
       });
+      it.each([
+        { allowedActions: ["complete"], allowed_actions: [] },
+        { allowedActions: [], allowed_actions: ["complete"] },
+        { allowedActions: "complete" },
+        {
+          allowed_actions: ["complete"],
+          availableActions: [enabled],
+          available_actions: [],
+        },
+      ])(
+        "rejects a conflicting or malformed task action projection %j",
+        (fields) => {
+          expect(check({ taskId: value.taskId, ...fields }, meta)).toBe(
+            "OPS_ACTION_NOT_ENABLED",
+          );
+        },
+      );
+      it("allows an empty action list after completion", () => {
+        expect(
+          check(
+            {
+              task_id: value.taskId,
+              local_status: "completed",
+              allowed_actions: [],
+            },
+            { ...meta, timestamp: observedAt },
+          ),
+        ).toBeNull();
+      });
     });
 
     it("allows an independent query and a distinct write but rejects shared audit identity", () => {
