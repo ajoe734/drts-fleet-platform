@@ -433,6 +433,18 @@ test("caller arrival gap can exceed both the WAV prefix and the assistant bound"
   checkHangupBoundary(input, 20, 141);
 });
 
+test("the first RTP arrival must follow answer and bridge join on the case clock", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 0,
+    callerLeadIn: [0],
+    generations: [1, 1, 2, 2, 2],
+    arrivals: [20, 40, 60, 91, 105],
+    deadline: 81,
+  });
+  // Bridge at 12, then at least 40 ms to onset and another 81 to deadline.
+  checkHangupBoundary(input, 20, 133);
+});
+
 test("assistant sample zero bounds arrival even when the first packet is silent", () => {
   const input = fixture({
     callerCaptureStartedMs: 30,
@@ -454,9 +466,25 @@ test("first audio time applies to the first audible arrival, skipping leading si
     outputFrame: 2,
     deadline: 71,
   });
-  input.packets.splice(1, 0, { ...input.packets[0], arrivalMs: 5 });
+  input.packets.splice(1, 0, {
+    ...input.packets[0],
+    arrivalMs: 5,
+    payload: Buffer.alloc(160, 0x3c),
+  });
   // First audible packet at 20, onset at 40. Case onset >= 50 + (40 - 20).
   checkHangupBoundary(input, 20, 141);
+});
+
+test("a first audible packet after onset contributes only its signed arrival difference", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 30,
+    arrivals: [0, 50, 70, 91, 95],
+    silentIndex: 0,
+    firstAudioMs: 80,
+    outputFrame: 3,
+    deadline: 71,
+  });
+  checkHangupBoundary(input, 50, 141);
 });
 
 test("a passing 850 ms cutoff cannot fit between caller sample zero at 60 and hangup at 900", () => {

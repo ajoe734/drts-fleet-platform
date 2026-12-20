@@ -8,6 +8,7 @@ import {
   nat,
   observedShape,
   oneOf,
+  positive,
   shape,
 } from "../evidence/format.mjs";
 import { verifyArtifactBytes } from "../evidence/store.mjs";
@@ -16,6 +17,9 @@ import { decodeWavPcm16 } from "../sip-to-llm-sim/audio-synth.mjs";
 import { measureInterruptCutoff } from "./interrupt-cutoff.mjs";
 import {
   analyzeBidirectionalCall,
+  buildTrackWav,
+  describeTrackWav,
+  reconstructTrackPcm,
   unwrapSequenceNumbers,
 } from "./track-analysis.mjs";
 
@@ -76,28 +80,45 @@ function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
   );
 }
 
-// Map the meter's onset back to the caller WAV. A pass excludes loss and
-// reordering, so only a new sequence advances the sample position. Distinct
-// frames can share an arrival time, including silence before the onset.
-function callerOnsetOffsetMs(packets, { bargeInStartMs, precisionMs }) {
-  const caller = packets.filter((packet) => packet.direction === "caller");
-  const sequences = unwrapSequenceNumbers(caller);
+// A pass excludes loss and reordering. Keep the first arrival per sequence,
+// so array indices are WAV frame offsets even for tied arrivals and wrap.
+function firstArrivals(packets, direction) {
+  const track = packets.filter((packet) => packet.direction === direction);
+  const sequences = unwrapSequenceNumbers(track);
   let lastSequence = -1;
+  return track.filter((_, i) => {
+    if (sequences[i] <= lastSequence) return false;
+    lastSequence = sequences[i];
+    return true;
+  });
+}
+
+function callerOnsetOffsetMs(caller, { bargeInStartMs, precisionMs }) {
   let inSpeech = false;
   for (const [i, packet] of caller.entries()) {
-    if (sequences[i] <= lastSequence) continue;
-    lastSequence = sequences[i];
     const { speechCandidate, likelyEcho } = packet.speech;
     const speaking = speechCandidate && !likelyEcho;
     if (packet.arrivalMs === bargeInStartMs && speaking && !inSpeech) {
-      return (lastSequence - sequences[0]) * precisionMs;
+      return i * precisionMs;
     }
     inSpeech = speaking;
   }
   throw new EvidenceError("media.bargeInCutoffMs", "unbound_caller_onset");
 }
 
-function bindInterruptCutoff(result, packets, selector, sip) {
+function isAudible(packet) {
+  // Match the cutoff meter's per-frame PCM classification, including both
+  // mu-law zero codes. A silent first packet is not the first audio event.
+  const wav = buildTrackWav(reconstructTrackPcm([packet]));
+  return describeTrackWav(wav).silentFrameCount === 0;
+}
+
+function firstAudioTime(sip, media) {
+  positive(media.firstAssistantAudioMs, "media.firstAssistantAudioMs");
+  return sip.answeredMs + media.firstAssistantAudioMs;
+}
+
+function bindInterruptCutoff(result, { packets, sip, ari }, selector) {
   const path = "media.bargeInCutoffMs";
   const claimed = Object.hasOwn(result, "bargeInCutoffMs");
   if (!claimed && selector === undefined) return;
@@ -123,14 +144,28 @@ function bindInterruptCutoff(result, packets, selector, sip) {
     throw error;
   }
 
-  // The capture clock can shift independently of SIP. Both the elapsed
-  // capture span and the caller sample position bound the time left.
-  const elapsedMs = bargeInStartMs - packets[0].arrivalMs;
+  const caller = firstArrivals(packets, "caller");
+  const assistant = firstArrivals(packets, "callee");
+  // A pass requires audible playback in both generations.
+  const firstAudible = assistant.find(isAudible);
+  // Only differences on the capture clock transfer to the case clock.
+  // Each event bounds onset independently, even if the arrival gap is
+  // longer than the WAV prefix. First audio can also occur after onset.
+  const remainingFrom = (caseMs, packet) =>
+    sip.endedMs - caseMs - (bargeInStartMs - packet.arrivalMs);
+  const earliestRtpMs = Math.max(
+    sip.inviteMs,
+    sip.answeredMs,
+    ari.bridgeJoinedMs,
+  );
   const remainingMs = Math.min(
-    sip.endedMs - sip.inviteMs - elapsedMs,
+    remainingFrom(earliestRtpMs, packets[0]),
+    remainingFrom(result.callerCaptureStartedMs, caller[0]),
+    remainingFrom(result.assistantCaptureStartedMs, assistant[0]),
+    remainingFrom(firstAudioTime(sip, result), firstAudible),
     sip.endedMs -
       result.callerCaptureStartedMs -
-      callerOnsetOffsetMs(packets, measured),
+      callerOnsetOffsetMs(caller, measured),
   );
   check(
     bargeInCutoffMs <= remainingMs && measured.cutoffDeadlineMs <= remainingMs,
@@ -273,11 +308,11 @@ export function buildTrackEvidence({
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
-  bindInterruptCutoff(result, packets, interruptSelector, sip);
+  bindInterruptCutoff(result, { packets, sip, ari }, interruptSelector);
   observedShape({ media: result }, "observed");
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
     result;
-  const firstAudio = sip.answeredMs + result.firstAssistantAudioMs;
+  const firstAudio = firstAudioTime(sip, result);
   check(
     callerCaptureStartedMs >= sip.inviteMs &&
       callerCaptureStartedMs + caller.durationMs <= sip.endedMs &&
