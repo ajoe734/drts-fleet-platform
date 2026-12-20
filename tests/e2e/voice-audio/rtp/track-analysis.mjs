@@ -33,21 +33,37 @@ function isUintInRange(value, max) {
   return Number.isInteger(value) && value >= 0 && value <= max;
 }
 
-/** Validates a declared capture profile against the fixed PCMU 8 kHz contract. */
+/** Validates a declared capture profile against the fixed PCMU 8 kHz / 20 ms contract. */
 export function validateTrackProfile(profile) {
+  const {
+    payloadType,
+    sampleRateHz,
+    channels,
+    packetizationMs,
+    samplesPerPacket,
+  } = profile;
   requireValue(
-    profile.payloadType === PCMU_TRACK_PROFILE.payloadType,
+    payloadType === PCMU_TRACK_PROFILE.payloadType,
     "unsupported_profile_override",
   );
   requireValue(
-    profile.sampleRateHz === PCMU_TRACK_PROFILE.sampleRateHz,
+    sampleRateHz === PCMU_TRACK_PROFILE.sampleRateHz,
     "unsupported_sample_rate_for_pcmu_payload_type",
   );
-  requireValue(profile.channels === 1, "unsupported_channel_count");
   requireValue(
-    (profile.packetizationMs * profile.sampleRateHz) / 1000 ===
-      profile.samplesPerPacket,
+    channels === PCMU_TRACK_PROFILE.channels,
+    "unsupported_channel_count",
+  );
+  requireValue(
+    Number.isFinite(packetizationMs) &&
+      Number.isFinite(samplesPerPacket) &&
+      (packetizationMs * sampleRateHz) / 1000 === samplesPerPacket,
     "inconsistent_packetization_profile",
+  );
+  requireValue(
+    packetizationMs === PCMU_TRACK_PROFILE.packetizationMs &&
+      samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket,
+    "invalid_payload_sample_count",
   );
   return profile;
 }
@@ -109,10 +125,6 @@ function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
 // classification for one single-SSRC, single-direction packet array.
 function prepareTrack(packets, profile) {
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_track");
-  requireValue(
-    profile.samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket,
-    "invalid_payload_sample_count",
-  );
 
   const ssrcSet = new Set();
   const arrivalTicks = [];
