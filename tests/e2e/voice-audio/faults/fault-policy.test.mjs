@@ -176,6 +176,7 @@ function observations() {
     recovery: {
       ...scope,
       type: "receipt_reconciled",
+      dispatches: [],
       triggerId: "accepted",
       atMs: 69,
       booking: structuredClone(closed),
@@ -643,19 +644,23 @@ test("all seven resource counts must be observed zero after recovery and before 
   assert.equal(hangup(data, 80).cleanup, "timeout");
 });
 
-function activeCall(kind, on, fault, recovery) {
-  const event = { ...accepted, type: on };
+function activeCall(kind, on, fault, recovery, eventChanges) {
+  const event = { ...accepted, type: on, ...eventChanges };
   const [trigger] = scheduleFaults({ ...plan, faults: [kind] }, [event], 72);
   const data = observations();
   delete data.closed;
   delete data.replay;
   Object.assign(data.fault, fault);
+  if (kind === "provider_disconnect") {
+    // The restore is a runtime read, with no new provider proposal.
+    for (const key of Object.keys(scope)) delete data.recovery[key];
+  }
   Object.assign(
     data.recovery,
     { booking: structuredClone(data.before.booking) },
     recovery,
   );
-  return { data, check: () => assessRecovery(trigger, data, 72, readback) };
+  return { trigger, data, check: () => assessRecovery(trigger, data, 72, readback) };
 }
 
 for (const [kind, on, fault] of [
@@ -698,13 +703,40 @@ for (const [kind, on, fault] of [
   );
 }
 
-test("provider reconnect needs the next generation, matching restored snapshot and rejected stale confirmation", () => {
-  const snapshot = {
+function statusRead(connection = scope) {
+  return {
+    callIdHash,
     sessionIdHash: scope.sessionIdHash,
-    generation: 4,
+    connectionIdHash: connection.connectionIdHash,
+    generation: connection.generation,
+    toolCallIdHash: "6".repeat(64),
+    atMs: 50,
+    taskRef: "task",
     operationRef: "operation",
-    orderId: "order",
     receiptId: "receipt",
+    toolName: "get_operation_status",
+    executionRef: "execution",
+    correlationRef: "execution",
+    statusCode: 201,
+    outcome: "ok",
+    effect: "create_booking",
+    status: "succeeded",
+    resourceRef: "order",
+  };
+}
+
+function restored(generation = 4, lost = false) {
+  const connection = {
+    callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    connectionIdHash: "5".repeat(64),
+    generation,
+    taskRef: scope.taskRef,
+    operationRef: scope.operationRef,
+    receiptId: scope.receiptId,
+  };
+  const snapshot = {
+    ...connection, atMs: 35, orderId: "order", confirmationArmed: false,
   };
   const staleConfirmation = {
     ...scope,
@@ -712,14 +744,39 @@ test("provider reconnect needs the next generation, matching restored snapshot a
     outcome: "rejected",
     reason: "stale_generation",
   };
-  const { data, check } = activeCall(
+  return activeCall(
     "provider_disconnect",
     "receipt_committed",
     { type: "provider_disconnected" },
-    { type: "session_restored", generation: 4, snapshot, staleConfirmation },
+    {
+      ...connection,
+      type: "session_restored",
+      reconnectedAtMs: 30, snapshot, staleConfirmation,
+      dispatches: [statusRead(connection)],
+      ...(lost && {lostReply: {...scope, atMs: 22, outcome: "lost"}}),
+    },
+    lost ? {replyPending:true, toolEvents:accepted.toolEvents.slice(0,-1)} : {},
   );
+}
+
+test("C06 restore accepts a generation gap after a failed reconnect attempt", () => {
+  assert.equal(restored(6).check().ok, true);
+});
+
+test("C06 restore rejects a redispatched mutation even with a single durable commit", () => {
+  const {data,check}=restored();
+  assert.equal(check().ok,true);
+  data.recovery.dispatches.push({
+    ...statusRead(data.recovery), toolName:"respond_to_confirmation", toolCallIdHash:"7".repeat(64),
+  });
+  assert.equal(check().ok,false);
+});
+
+test("provider reconnect needs a newer generation, matching restored snapshot and rejected stale confirmation", () => {
+  const { data, check } = restored();
   assert.equal(check().ok, true);
   const good = data.recovery;
+  const {snapshot,staleConfirmation}=good;
   for (const change of [
     { type: "session_ready" },
     { generation: 3 },
@@ -748,6 +805,7 @@ test("timeout after commit needs the original operation status and a single dura
     {
       type: "operation_reconciled",
       lookup: "get_operation_status",
+      dispatches: [statusRead()],
       operationRef: "operation",
     },
   );
