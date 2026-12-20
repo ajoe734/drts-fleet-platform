@@ -100,8 +100,11 @@ type DriverPushRegistrationInternals = {
   ): Promise<ReadCurrentTokenResult>;
   hasInFlightRefresh(): boolean;
   subscribeRefreshWaiter(wake: () => void): () => void;
-  subscribeUnregister(listener: () => void): () => void;
-  unregisterForCoordinator(): Promise<void>;
+  subscribeUnregister(listener: (callerTag?: symbol) => void): () => void;
+  unregisterForCoordinator(options?: {
+    expectedGeneration?: number | undefined;
+    callerTag?: symbol | undefined;
+  }): Promise<void>;
 };
 
 const registrationInternals = new WeakMap<
@@ -135,7 +138,7 @@ export function createDriverPushRegistration(
     promise: Promise<void>;
   }>();
   const refreshWaiters = new Set<() => void>();
-  const unregisterListeners = new Set<() => void>();
+  const unregisterListeners = new Set<(callerTag?: symbol) => void>();
   let nextSubscriptionId = 0;
   let contextPromise: Promise<FirebaseContext> | undefined;
   let resolvedContext: FirebaseContext | undefined;
@@ -181,7 +184,11 @@ export function createDriverPushRegistration(
    * or a slow retry register() racing a listener refresh). Failed fetches never advance
    * lastDeliveredTokenFetchSeq so earlier/later valid reads remain deliverable. */
   let tokenFetchSequence = 0;
-  let lastDeliveredTokenFetchSeq = 0;
+  let lastNativeFetchSeq = 0;
+  let lastNativeFetchToken: string | undefined;
+  let lastNativeFetchGeneration: number | undefined;
+  let lastListenerDeliveredSeq = 0;
+  let lastCoordinatorFetchSeq = 0;
   let latestFailedRefreshFetchSeq = 0;
   let latestFailedRefreshGeneration: number | undefined;
   const inFlightRegisters = new Set<{ generation: number }>();
@@ -254,7 +261,7 @@ export function createDriverPushRegistration(
   function markFailedRefresh(expectedGeneration: number, seq?: number): void {
     const failedSeq = seq !== undefined && seq > 0 ? seq : ++tokenFetchSequence;
     if (
-      failedSeq > lastDeliveredTokenFetchSeq &&
+      failedSeq > lastCoordinatorFetchSeq &&
       failedSeq > latestFailedRefreshFetchSeq
     ) {
       latestFailedRefreshFetchSeq = failedSeq;
@@ -339,9 +346,6 @@ export function createDriverPushRegistration(
         }
         const beginFetch = (): Promise<string | undefined> => {
           fetchSeq = ++tokenFetchSequence;
-          if (fetchSeq <= lastDeliveredTokenFetchSeq) {
-            return Promise.resolve(undefined);
-          }
           markTokenFetchActivity(expectedGeneration);
           return sdk.getToken(messaging);
         };
@@ -398,11 +402,51 @@ export function createDriverPushRegistration(
               }
               return;
             }
-            if (fetchSeq <= lastDeliveredTokenFetchSeq) return;
-            lastDeliveredTokenFetchSeq = fetchSeq;
+            let deliveredToken = token;
+            let deliveredSeq = fetchSeq;
+            if (
+              fetchSeq < lastNativeFetchSeq &&
+              lastNativeFetchGeneration === expectedGeneration &&
+              lastNativeFetchToken !== undefined
+            ) {
+              deliveredToken = lastNativeFetchToken;
+              deliveredSeq = lastNativeFetchSeq;
+            } else if (fetchSeq > lastNativeFetchSeq) {
+              lastNativeFetchSeq = fetchSeq;
+              lastNativeFetchToken = token;
+              lastNativeFetchGeneration = expectedGeneration;
+            }
+            const canDeliverToStandalone = fetchSeq > lastListenerDeliveredSeq;
+            const canDeliverToCoordinator = fetchSeq > lastCoordinatorFetchSeq;
+            if (!canDeliverToStandalone && !canDeliverToCoordinator) return;
+            let hasStandaloneTarget = false;
+            let hasCoordinatorTarget = false;
+            for (const [id, entry] of tokenListeners) {
+              if (!recipients.has(id)) continue;
+              if (entry.verifyPermissionBeforeFetch) {
+                if (canDeliverToCoordinator) hasCoordinatorTarget = true;
+              } else {
+                if (canDeliverToStandalone) hasStandaloneTarget = true;
+              }
+            }
+            if (!hasStandaloneTarget && !hasCoordinatorTarget) return;
+            if (hasStandaloneTarget && deliveredSeq > lastListenerDeliveredSeq) {
+              lastListenerDeliveredSeq = deliveredSeq;
+            }
+            if (hasCoordinatorTarget && deliveredSeq > lastCoordinatorFetchSeq) {
+              lastCoordinatorFetchSeq = deliveredSeq;
+            }
             tokenEstablishedGeneration = expectedGeneration;
             for (const [id, entry] of tokenListeners) {
-              if (recipients.has(id)) entry.listener(token);
+              if (!recipients.has(id)) continue;
+              if (
+                entry.verifyPermissionBeforeFetch
+                  ? !canDeliverToCoordinator
+                  : !canDeliverToStandalone
+              ) {
+                continue;
+              }
+              entry.listener(deliveredToken);
             }
           } catch {
             if (
@@ -611,6 +655,7 @@ export function createDriverPushRegistration(
     verifyAndroidPre33?: boolean;
     checkIosBeforeRequest?: boolean;
     confirmOutdatedGrant?: boolean;
+    forCoordinator?: boolean;
     onBeforeTokenFetch?: () => void;
   }): Promise<DriverPushRegistrationResult> {
     const meta: RegisterCallMeta = {
@@ -771,11 +816,40 @@ export function createDriverPushRegistration(
           if (isAborted() || isDenied()) {
             return { status: "registration_failed" };
           }
-          if (meta.fetchSeq <= lastDeliveredTokenFetchSeq) {
+          if (options?.forCoordinator === true) {
+            if (meta.fetchSeq <= lastCoordinatorFetchSeq) {
+              meta.supersededByNewerFetch = true;
+              return { status: "registration_failed" };
+            }
+            let deliveredToken = token;
+            let deliveredSeq = meta.fetchSeq;
+            if (
+              meta.fetchSeq < lastNativeFetchSeq &&
+              lastNativeFetchGeneration === startedGeneration &&
+              lastNativeFetchToken !== undefined
+            ) {
+              deliveredToken = lastNativeFetchToken;
+              deliveredSeq = lastNativeFetchSeq;
+              meta.fetchSeq = deliveredSeq;
+            } else if (meta.fetchSeq > lastNativeFetchSeq) {
+              lastNativeFetchSeq = meta.fetchSeq;
+              lastNativeFetchToken = token;
+              lastNativeFetchGeneration = startedGeneration;
+            }
+            lastCoordinatorFetchSeq = deliveredSeq;
+            tokenEstablishedGeneration = startedGeneration;
+            if (!options.onBeforeTokenFetch) {
+              ensureNativeListener(native, startedGeneration);
+            }
+            return { status: "registered", token: deliveredToken };
+          }
+          if (meta.fetchSeq <= lastNativeFetchSeq) {
             meta.supersededByNewerFetch = true;
             return { status: "registration_failed" };
           }
-          lastDeliveredTokenFetchSeq = meta.fetchSeq;
+          lastNativeFetchSeq = meta.fetchSeq;
+          lastNativeFetchToken = token;
+          lastNativeFetchGeneration = startedGeneration;
           tokenEstablishedGeneration = startedGeneration;
           if (!options?.onBeforeTokenFetch) {
             ensureNativeListener(native, startedGeneration);
@@ -850,18 +924,44 @@ export function createDriverPushRegistration(
       ) {
         return { status: "permission_denied" };
       }
-      if (fetchSeq <= lastDeliveredTokenFetchSeq) {
+      if (fetchSeq <= lastCoordinatorFetchSeq) {
         return { status: "superseded" };
       }
-      lastDeliveredTokenFetchSeq = fetchSeq;
+      let deliveredToken = token;
+      let deliveredSeq = fetchSeq;
+      if (
+        fetchSeq < lastNativeFetchSeq &&
+        lastNativeFetchGeneration === startedGeneration &&
+        lastNativeFetchToken !== undefined
+      ) {
+        deliveredToken = lastNativeFetchToken;
+        deliveredSeq = lastNativeFetchSeq;
+      } else if (fetchSeq > lastNativeFetchSeq) {
+        lastNativeFetchSeq = fetchSeq;
+        lastNativeFetchToken = token;
+        lastNativeFetchGeneration = startedGeneration;
+      }
+      lastCoordinatorFetchSeq = deliveredSeq;
       tokenEstablishedGeneration = startedGeneration;
-      return { status: "token", token, fetchSeq };
+      return { status: "token", token: deliveredToken, fetchSeq: deliveredSeq };
     } catch {
       return stale() ? { status: "aborted" } : { status: "failed" };
     }
   }
 
-  async function unregisterInternal(skipDeleteIfIdle: boolean): Promise<void> {
+  async function unregisterInternal(
+    skipDeleteIfIdle: boolean,
+    options?: {
+      expectedGeneration?: number | undefined;
+      callerTag?: symbol | undefined;
+    },
+  ): Promise<void> {
+    if (
+      options?.expectedGeneration !== undefined &&
+      generation !== options.expectedGeneration
+    ) {
+      return;
+    }
     const outgoingGeneration = generation;
     let hasInFlightRegisterInGeneration = false;
     for (const entry of inFlightRegisters) {
@@ -875,12 +975,15 @@ export function createDriverPushRegistration(
     generation += 1;
     subscriptionEpoch += 1;
     cleanupNeeded = false;
+    lastNativeFetchToken = undefined;
+    lastNativeFetchGeneration = undefined;
     teardownNativeListener();
     tokenListeners.clear();
     if (unregisterListeners.size > 0) {
+      const callerTag = options?.callerTag;
       for (const listener of Array.from(unregisterListeners)) {
         try {
-          listener();
+          listener(callerTag);
         } catch {
           /* Isolate observer errors so unregister cleanup always completes. */
         }
@@ -940,14 +1043,14 @@ export function createDriverPushRegistration(
     getSubscriptionEpoch: () => subscriptionEpoch,
     getGeneration: () => generation,
     getTokenFetchSequence: () => tokenFetchSequence,
-    getLastDeliveredTokenFetchSeq: () => lastDeliveredTokenFetchSeq,
+    getLastDeliveredTokenFetchSeq: () => lastCoordinatorFetchSeq,
     isPermissionDenied: isDenied,
     resolveEffectivePermissionStatus,
     isFetchSuperseded: (fetchSeq) =>
-      fetchSeq > 0 && lastDeliveredTokenFetchSeq > fetchSeq,
+      fetchSeq > 0 && lastCoordinatorFetchSeq > fetchSeq,
     hasUnrecoveredRefreshFailure: () =>
       latestFailedRefreshGeneration === generation &&
-      latestFailedRefreshFetchSeq > lastDeliveredTokenFetchSeq,
+      latestFailedRefreshFetchSeq > lastCoordinatorFetchSeq,
     subscribeWithPermissionCheck: (listener) =>
       subscribeListener(listener, true),
     hasActiveNativeListener: () => removeNativeListener !== undefined,
@@ -961,6 +1064,7 @@ export function createDriverPushRegistration(
         verifyAndroidPre33: true,
         checkIosBeforeRequest: true,
         confirmOutdatedGrant: true,
+        forCoordinator: true,
         ...(options.onBeforeTokenFetch
           ? { onBeforeTokenFetch: options.onBeforeTokenFetch }
           : {}),
@@ -974,7 +1078,7 @@ export function createDriverPushRegistration(
         unregisterListeners.delete(listener);
       };
     },
-    unregisterForCoordinator: () => unregisterInternal(true),
+    unregisterForCoordinator: (options) => unregisterInternal(true, options),
   });
   return registration;
 }
@@ -1099,6 +1203,8 @@ type SessionState = {
   sessionEpoch: number | string | undefined;
   reportToken: DriverPushSessionBinding["reportToken"];
   closed: boolean;
+  ownedGeneration: number | null;
+  ownUnregisterTag: symbol | null;
   permissionBlocked: boolean;
   needsTokenSync: boolean;
   unsubscribe: (() => void) | null;
@@ -1108,6 +1214,7 @@ type SessionState = {
   reportSuccessSeq: number;
   lastFinishedReport: { token: string; outcome: ReportOutcome } | null;
   inFlightSync: Promise<DriverPushSessionSyncResult> | null;
+  inFlightSyncId: number;
   inFlightReconcile: {
     startedAfterFetchSeq: number;
     promise: Promise<DriverPushSessionSyncResult>;
@@ -1115,6 +1222,7 @@ type SessionState = {
   inFlightReport: { token: string; promise: Promise<ReportOutcome> } | null;
   pendingReport: PendingReport | null;
   activeRegisterCall: Promise<DriverPushRegistrationResult> | null;
+  activeRegisterSyncId: number;
   awaitingUnregisterBeforeRegister: boolean;
   closeWaiters: Set<() => void>;
 };
@@ -1129,6 +1237,7 @@ export function createDriverPushSessionCoordinator(
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
   let sessionSequence = 0;
+  let syncRunSequence = 0;
   let activeSession: SessionState | null = null;
 
   function startPermissionRead() {
@@ -1213,10 +1322,13 @@ export function createDriverPushSessionCoordinator(
     return state.pendingReport?.promise ?? state.inFlightReport.promise;
   }
 
-  async function safeUnregister(): Promise<void> {
+  async function safeUnregister(options?: {
+    expectedGeneration?: number | undefined;
+    callerTag?: symbol | undefined;
+  }): Promise<void> {
     try {
       if (internals) {
-        await internals.unregisterForCoordinator();
+        await internals.unregisterForCoordinator(options);
       } else {
         await registration.unregister();
       }
@@ -1247,9 +1359,11 @@ export function createDriverPushSessionCoordinator(
 
   function closeSession(state: SessionState): void {
     state.closed = true;
+    state.ownUnregisterTag = null;
     state.inFlightReconcile = null;
     const activeRegister = state.activeRegisterCall;
     state.activeRegisterCall = null;
+    state.activeRegisterSyncId = 0;
     if (activeRegister !== null) {
       const meta = registerCallMeta.get(activeRegister);
       if (meta) meta.cancelled = true;
@@ -1282,25 +1396,31 @@ export function createDriverPushSessionCoordinator(
     }
   }
 
-  function handleExternalUnregister(state: SessionState): void {
-    if (
-      activeSession !== state ||
-      disposed ||
-      state.closed ||
-      state.awaitingUnregisterBeforeRegister
-    ) {
+  function handleExternalUnregister(
+    state: SessionState,
+    callerTag?: symbol,
+  ): void {
+    if (activeSession !== state || disposed || state.closed) {
       return;
     }
+    if (callerTag !== undefined && callerTag === state.ownUnregisterTag) {
+      state.ownUnregisterTag = null;
+      return;
+    }
+    state.ownedGeneration = null;
+    state.awaitingUnregisterBeforeRegister = false;
     state.unsubscribe = null;
     state.lastKnownToken = null;
     state.lastReportedToken = null;
     state.lastFinishedReport = null;
     state.needsTokenSync = true;
     state.inFlightSync = null;
+    state.inFlightSyncId = 0;
     state.inFlightReconcile = null;
     state.inFlightReport = null;
     const activeRegister = state.activeRegisterCall;
     state.activeRegisterCall = null;
+    state.activeRegisterSyncId = 0;
     if (activeRegister !== null) {
       const meta = registerCallMeta.get(activeRegister);
       if (meta) meta.cancelled = true;
@@ -1466,18 +1586,18 @@ export function createDriverPushSessionCoordinator(
   function isAwaitingPermissionPrompt(
     state: SessionState,
     existingSync: Promise<DriverPushSessionSyncResult> | null,
+    existingSyncId: number,
   ): boolean {
-    if (
-      existingSync === null ||
-      state.inFlightSync !== existingSync ||
-      state.inFlightReport !== null
-    ) {
+    if (existingSync === null || state.inFlightSync !== existingSync) {
       return false;
     }
-    if (state.awaitingUnregisterBeforeRegister) {
+    if (state.inFlightReport === null && state.awaitingUnregisterBeforeRegister) {
       return true;
     }
-    if (state.activeRegisterCall === null) {
+    if (
+      state.activeRegisterCall === null ||
+      state.activeRegisterSyncId !== existingSyncId
+    ) {
       return false;
     }
     return (
@@ -1511,20 +1631,44 @@ export function createDriverPushSessionCoordinator(
 
   async function runSessionSyncBody(
     state: SessionState,
-    unregisterPrevious: boolean,
+    unregisterTarget: { expectedGeneration?: number | undefined } | null,
+    syncId: number,
   ): Promise<DriverPushSessionSyncResult> {
-    if (unregisterPrevious) {
+    if (unregisterTarget !== null) {
+      const ownTag = Symbol("coordinator-switch-unregister");
+      state.ownUnregisterTag = ownTag;
       state.awaitingUnregisterBeforeRegister = true;
+      let unregisterPromise: Promise<void>;
       try {
-        await safeUnregister();
+        unregisterPromise = safeUnregister({
+          expectedGeneration: unregisterTarget.expectedGeneration,
+          callerTag: ownTag,
+        });
+      } finally {
+        state.ownUnregisterTag = null;
+      }
+      const expectedGenAfterUnregister = internals
+        ? internals.getGeneration()
+        : 0;
+      if (internals) {
+        state.ownedGeneration = expectedGenAfterUnregister;
+      }
+      try {
+        await unregisterPromise;
       } finally {
         state.awaitingUnregisterBeforeRegister = false;
       }
-      if (!isCurrentSession(state)) {
+      if (
+        !isCurrentSession(state) ||
+        (internals && internals.getGeneration() !== expectedGenAfterUnregister)
+      ) {
         return { status: "superseded" };
       }
     }
     const startedGeneration = internals ? internals.getGeneration() : 0;
+    if (internals) {
+      state.ownedGeneration = startedGeneration;
+    }
     const registerCall = internals
       ? internals.registerForCoordinator({
           onBeforeTokenFetch: () => {
@@ -1538,12 +1682,14 @@ export function createDriverPushSessionCoordinator(
         })
       : registration.register();
     state.activeRegisterCall = registerCall;
+    state.activeRegisterSyncId = syncId;
     let regResult: DriverPushRegistrationResult;
     try {
       regResult = await registerCall;
     } finally {
       if (state.activeRegisterCall === registerCall) {
         state.activeRegisterCall = null;
+        state.activeRegisterSyncId = 0;
       }
     }
     if (
@@ -1601,11 +1747,14 @@ export function createDriverPushSessionCoordinator(
 
   function trackInFlightSync(
     state: SessionState,
-    task: () => Promise<DriverPushSessionSyncResult>,
+    task: (syncId: number) => Promise<DriverPushSessionSyncResult>,
   ): Promise<DriverPushSessionSyncResult> {
-    const promise = task().finally(() => {
+    const syncId = ++syncRunSequence;
+    state.inFlightSyncId = syncId;
+    const promise = task(syncId).finally(() => {
       if (state.inFlightSync === promise) {
         state.inFlightSync = null;
+        state.inFlightSyncId = 0;
       }
     });
     state.inFlightSync = promise;
@@ -1614,10 +1763,10 @@ export function createDriverPushSessionCoordinator(
 
   function runSessionSync(
     state: SessionState,
-    unregisterPrevious: boolean,
+    unregisterTarget: { expectedGeneration?: number | undefined } | null,
   ): Promise<DriverPushSessionSyncResult> {
-    return trackInFlightSync(state, () =>
-      runSessionSyncBody(state, unregisterPrevious),
+    return trackInFlightSync(state, (syncId) =>
+      runSessionSyncBody(state, unregisterTarget, syncId),
     );
   }
 
@@ -1632,9 +1781,14 @@ export function createDriverPushSessionCoordinator(
           return { status: "signed_out" };
         }
         const outgoing = activeSession;
+        const outgoingOwnedGen = outgoing.ownedGeneration;
         activeSession = null;
         closeSession(outgoing);
-        await safeUnregister();
+        if (!internals || outgoingOwnedGen !== null) {
+          await safeUnregister(
+            internals ? { expectedGeneration: outgoingOwnedGen! } : undefined,
+          );
+        }
         return { status: "signed_out" };
       }
 
@@ -1655,6 +1809,7 @@ export function createDriverPushSessionCoordinator(
         const fetchSeqAtStart = internals ? internals.getTokenFetchSequence() : 0;
         const reportSuccessSeqAtStart = current.reportSuccessSeq;
         const existingSync = current.inFlightSync;
+        const existingSyncId = current.inFlightSyncId;
         const startedTrackedSync =
           existingSync === null &&
           current.inFlightReport === null &&
@@ -1667,52 +1822,60 @@ export function createDriverPushSessionCoordinator(
             reportPromise,
             () => ({ status: "superseded" }) as const,
           );
-        const runForegroundCheck =
-          async (): Promise<DriverPushSessionSyncResult> => {
-            const permRead = startPermissionRead();
-            let rawPermStatus: DriverPushPermissionStatus;
-            try {
-              rawPermStatus = await permRead.statusPromise;
-            } catch {
-              return isCurrentGeneration()
-                ? { status: "registration_failed" }
-                : { status: "superseded" };
-            }
-            if (!isCurrentGeneration()) {
-              return { status: "superseded" };
-            }
-            const permStatus = resolveEffectiveStatus(permRead, rawPermStatus);
-            if (permStatus === "denied") {
-              if (isAwaitingPermissionPrompt(current, existingSync)) {
-                current.permissionBlocked = true;
-                return raceWithSessionClose(
-                  current,
-                  existingSync!,
-                  () => ({ status: "superseded" }) as const,
-                );
-              }
-              current.permissionBlocked = true;
-              current.needsTokenSync = true;
-              resolvePendingWithOutcome(current, {
-                status: "permission_denied",
-              });
-              return { status: "permission_denied" };
-            }
-            if (permStatus === "granted") {
-              current.permissionBlocked = false;
-            }
-            const hasActiveListener = () =>
-              current.unsubscribe !== null &&
-              (internals ? internals.hasActiveNativeListener() : true);
-            const computeNeedsRefetch = () =>
-              current.needsTokenSync ||
-              !hasActiveListener() ||
-              (internals?.hasUnrecoveredRefreshFailure() ?? false);
+        const runForegroundCheck = async (
+          trackedSyncId: number,
+        ): Promise<DriverPushSessionSyncResult> => {
+          const permRead = startPermissionRead();
+          let rawPermStatus: DriverPushPermissionStatus;
+          try {
+            rawPermStatus = await permRead.statusPromise;
+          } catch {
+            return isCurrentGeneration()
+              ? { status: "registration_failed" }
+              : { status: "superseded" };
+          }
+          if (!isCurrentGeneration()) {
+            return { status: "superseded" };
+          }
+          const permStatus = resolveEffectiveStatus(permRead, rawPermStatus);
+          if (permStatus === "denied") {
             if (
-              existingSync !== null &&
-              current.inFlightSync === existingSync &&
-              current.inFlightReport === null
+              isAwaitingPermissionPrompt(current, existingSync, existingSyncId)
             ) {
+              current.permissionBlocked = true;
+              return raceWithSessionClose(
+                current,
+                existingSync!,
+                () => ({ status: "superseded" }) as const,
+              );
+            }
+            current.permissionBlocked = true;
+            current.needsTokenSync = true;
+            resolvePendingWithOutcome(current, {
+              status: "permission_denied",
+            });
+            return { status: "permission_denied" };
+          }
+          if (permStatus === "granted") {
+            current.permissionBlocked = false;
+          }
+          const hasActiveListener = () =>
+            current.unsubscribe !== null &&
+            (internals ? internals.hasActiveNativeListener() : true);
+          const computeNeedsRefetch = () =>
+            current.needsTokenSync ||
+            !hasActiveListener() ||
+            (internals?.hasUnrecoveredRefreshFailure() ?? false);
+          const hasRecoveryRegisterSync =
+            existingSync !== null &&
+            current.inFlightSync === existingSync &&
+            current.activeRegisterCall !== null &&
+            current.activeRegisterSyncId === existingSyncId;
+          if (
+            existingSync !== null &&
+            current.inFlightSync === existingSync &&
+            (current.inFlightReport === null || hasRecoveryRegisterSync)
+          ) {
               if (permStatus !== "granted" || !internals) {
                 return raceWithSessionClose(
                   current,
@@ -2041,7 +2204,7 @@ export function createDriverPushSessionCoordinator(
               }
             }
             if (startedTrackedSync) {
-              return runSessionSyncBody(current, false);
+              return runSessionSyncBody(current, null, trackedSyncId);
             }
             if (
               current.inFlightSync !== null &&
@@ -2053,14 +2216,16 @@ export function createDriverPushSessionCoordinator(
                 () => ({ status: "superseded" }) as const,
               );
             }
-            return trackInFlightSync(current, () =>
-              runSessionSyncBody(current, false),
+            return trackInFlightSync(current, (syncId) =>
+              runSessionSyncBody(current, null, syncId),
             );
           };
         if (startedTrackedSync) {
-          return trackInFlightSync(current, runForegroundCheck);
+          return trackInFlightSync(current, (syncId) =>
+            runForegroundCheck(syncId),
+          );
         }
-        return runForegroundCheck();
+        return runForegroundCheck(0);
       }
 
       if (registration.status === "unavailable") {
@@ -2072,9 +2237,18 @@ export function createDriverPushSessionCoordinator(
         return { status: "unavailable" };
       }
 
-      const hadActiveSession = activeSession !== null;
-      if (activeSession !== null) {
-        closeSession(activeSession);
+      const outgoing = activeSession;
+      const outgoingOwnedGen = outgoing ? outgoing.ownedGeneration : null;
+      const unregisterTarget: {
+        expectedGeneration?: number | undefined;
+      } | null =
+        outgoing !== null && (!internals || outgoingOwnedGen !== null)
+          ? internals
+            ? { expectedGeneration: outgoingOwnedGen! }
+            : {}
+          : null;
+      if (outgoing !== null) {
+        closeSession(outgoing);
       }
       const nextState: SessionState = {
         id: ++sessionSequence,
@@ -2082,6 +2256,11 @@ export function createDriverPushSessionCoordinator(
         sessionEpoch: session.sessionEpoch,
         reportToken: session.reportToken,
         closed: false,
+        ownedGeneration:
+          internals && unregisterTarget === null
+            ? internals.getGeneration()
+            : null,
+        ownUnregisterTag: null,
         permissionBlocked: false,
         needsTokenSync: false,
         unsubscribe: null,
@@ -2091,20 +2270,22 @@ export function createDriverPushSessionCoordinator(
         reportSuccessSeq: 0,
         lastFinishedReport: null,
         inFlightSync: null,
+        inFlightSyncId: 0,
         inFlightReconcile: null,
         inFlightReport: null,
         pendingReport: null,
         activeRegisterCall: null,
+        activeRegisterSyncId: 0,
         awaitingUnregisterBeforeRegister: false,
         closeWaiters: new Set(),
       };
       activeSession = nextState;
       if (internals) {
         nextState.unsubscribeExternalUnregister = internals.subscribeUnregister(
-          () => handleExternalUnregister(nextState),
+          (callerTag) => handleExternalUnregister(nextState, callerTag),
         );
       }
-      return runSessionSync(nextState, hadActiveSession);
+      return runSessionSync(nextState, unregisterTarget);
     },
     async dispose(options) {
       if (disposed) {
@@ -2114,14 +2295,20 @@ export function createDriverPushSessionCoordinator(
         return;
       }
       disposed = true;
-      const hadActiveSession = activeSession !== null;
-      if (activeSession !== null) {
-        const outgoing = activeSession;
+      const outgoing = activeSession;
+      const outgoingOwnedGen = outgoing ? outgoing.ownedGeneration : null;
+      if (outgoing !== null) {
         activeSession = null;
         closeSession(outgoing);
       }
-      if (options?.unregister === true && hadActiveSession) {
-        disposePromise = safeUnregister();
+      if (
+        options?.unregister === true &&
+        outgoing !== null &&
+        (!internals || outgoingOwnedGen !== null)
+      ) {
+        disposePromise = safeUnregister(
+          internals ? { expectedGeneration: outgoingOwnedGen! } : undefined,
+        );
         await disposePromise;
       }
     },
