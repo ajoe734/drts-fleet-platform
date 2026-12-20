@@ -1,5 +1,6 @@
 import {
   DRIVER_TASK_TRANSITIONS,
+  PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODES,
   type ActionReceipt,
   type DriverOpsInstruction,
@@ -200,9 +201,11 @@ export function checkOpsDetail(
       return "OPS_RESOURCE_MISMATCH";
     }
   } else if (value.kind === "go_offline_required") {
+    // The driver controller enforces self-service. Only SandboxAdapter is
+    // wired for it. Other catalog entries remain valid for presence queries.
     if (
       row.scenario !== "auth_and_keyboard_input" ||
-      !PLATFORM_CODES.some((code) => code === value.platformCode) ||
+      value.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX ||
       value.taskId != null ||
       value.orderId != null ||
       value.instructionId !==
