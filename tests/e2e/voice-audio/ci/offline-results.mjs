@@ -406,16 +406,23 @@ function isNodeTopLevelHookFail(event, cwd) {
 // skips `testNumber` equality because in multi-file isolated runs Node's
 // parent runner renumbers `nesting === 0` terminal events globally while child
 // `test:complete` keeps file-local numbering). Duplicate `test:complete` events
-// emitted by Node's parent-runner bubble-up (identical signature with no
-// additional unmatched `test:enqueue` of that key and type) are deduplicated
-// so one child's completion can never be reused for a second occurrence.
+// emitted by Node's parent-runner bubble-up (identical signature once kept
+// completions reach total `test:enqueue` count for that key and type) are
+// deduplicated; if a distinct new completion arrives after a tentative
+// duplicate filled the budget, the later duplicate copy is retroactively
+// evicted (or rejected with `unpaired_terminal_event` if that duplicate was
+// already consumed twice by forged terminals), so one child's completion can
+// never be reused for a second occurrence without treating `duration_ms` as a
+// global unique ID.
 //
-// Enqueue entries are consumed at terminal time (or when a parent closes an
-// unfinished frame with a single unambiguous enqueue type seen prior to
-// `closeSeq`, retiring its matching prior `test:complete` entry as well; or
-// post-loop bounded by `entry.closedSeq`) so concurrent cross-parent suites
-// that enqueue in reverse order of `test:start` match their own typed entry
-// while closed parents never donate or leak evidence to later siblings.
+// Enqueue entries are consumed at terminal time (or when an in-stream parent
+// closes an unfinished frame whose prior matching enqueue or prior matching
+// `test:complete` entries identify a single unambiguous type prior to
+// `closeSeq`, retiring a prior matching `test:complete` entry only when that
+// retirement candidate is unique; or post-loop bounded by `entry.closedSeq`) so
+// concurrent cross-parent suites that enqueue in reverse order of `test:start`
+// match their own typed entry while closed parents never donate or leak
+// evidence to later siblings.
 // `nesting === 0` shares one file-root parent so it consumes strict FIFO to
 // reject same-parent suite-to-leaf spoofing. Nested `cancelled` terminals
 // (`status === "cancelled" && data.nesting > 0`) defer enqueue consumption to
@@ -449,9 +456,11 @@ function isNodeTopLevelHookFail(event, cwd) {
 function nodeTestRows(events, files, cwd) {
   const enqueued = new Map();
   const enqueuedFiles = new Set();
-  const pendingCompleteEnqueues = new Map();
+  const enqueuedTotal = new Map();
+  const keptCompleteTotal = new Map();
+  const sigKeptCounts = new Map();
+  const sigConsumedCounts = new Map();
   const completed = new Map();
-  const seenCompleted = new Map();
   const openFrames = new Map();
   const rootScopes = new Map();
   const summarizedFiles = new Set();
@@ -464,7 +473,12 @@ function nodeTestRows(events, files, cwd) {
     }
     return scope;
   };
-  const closeUnfinishedFrames = (frames, fromDepth, closeSeq) => {
+  const closeUnfinishedFrames = (
+    frames,
+    fromDepth,
+    closeSeq,
+    closedByEvent = true,
+  ) => {
     if (!frames) return;
     for (let depth = fromDepth; depth < frames.length; depth += 1) {
       const closing = frames[depth];
@@ -493,22 +507,59 @@ function nodeTestRows(events, files, cwd) {
           matchingTypes.add(queue[i].type);
         }
       }
-      if (matchingIndices.length > 0 && matchingTypes.size === 1) {
-        const claimed = queue.splice(matchingIndices[0], 1)[0];
-        closing.enqueuedType = claimed.type;
-        const completedList = completed.get(closing.key);
-        if (completedList && completedList.length > 0) {
-          const retireIndex = completedList.findIndex(
-            (item) =>
-              item.seq < closeSeq &&
-              !nodeLocationConflicts(item, closing) &&
-              (item.type === undefined ||
-                claimed.type === undefined ||
-                item.type === claimed.type) &&
-              (item.testNumber == null ||
-                item.testNumber === closing.childIndex),
+      if (matchingIndices.length === 0) continue;
+      const completedList = completed.get(closing.key);
+      const priorCompleteIndices = [];
+      if (completedList && completedList.length > 0) {
+        for (let i = 0; i < completedList.length; i += 1) {
+          const item = completedList[i];
+          if (
+            item.seq < closeSeq &&
+            !nodeLocationConflicts(item, closing) &&
+            (item.testNumber == null ||
+              item.testNumber === closing.childIndex) &&
+            (item.type === undefined || matchingTypes.has(item.type))
+          ) {
+            priorCompleteIndices.push(i);
+          }
+        }
+      }
+      let determinedType;
+      let retireCandidateIndices = [];
+      if (matchingTypes.size === 1) {
+        [determinedType] = matchingTypes;
+        retireCandidateIndices = priorCompleteIndices.filter((i) => {
+          const itemType = completedList[i].type;
+          return (
+            itemType === undefined ||
+            determinedType === undefined ||
+            itemType === determinedType
           );
-          if (retireIndex !== -1) completedList.splice(retireIndex, 1);
+        });
+      } else if (closedByEvent && priorCompleteIndices.length > 0) {
+        const priorCompleteTypes = new Set();
+        for (const i of priorCompleteIndices) {
+          const itemType = completedList[i].type;
+          if (itemType !== undefined) priorCompleteTypes.add(itemType);
+        }
+        if (priorCompleteTypes.size === 1) {
+          [determinedType] = priorCompleteTypes;
+          retireCandidateIndices = priorCompleteIndices.filter((i) => {
+            const itemType = completedList[i].type;
+            return itemType === undefined || itemType === determinedType;
+          });
+        }
+      }
+      if (matchingTypes.size === 1 || determinedType !== undefined) {
+        const claimIdx = matchingIndices.find(
+          (i) => queue[i].type === determinedType,
+        );
+        if (claimIdx !== undefined) {
+          const claimed = queue.splice(claimIdx, 1)[0];
+          closing.enqueuedType = claimed.type;
+          if (retireCandidateIndices.length === 1) {
+            completedList.splice(retireCandidateIndices[0], 1);
+          }
         }
       }
     }
@@ -537,9 +588,9 @@ function nodeTestRows(events, files, cwd) {
         enqueued.set(key, queue);
         if (data.type !== undefined) {
           const enqTypeKey = nodeEnqTypeKey(key, data.type);
-          pendingCompleteEnqueues.set(
+          enqueuedTotal.set(
             enqTypeKey,
-            (pendingCompleteEnqueues.get(enqTypeKey) ?? 0) + 1,
+            (enqueuedTotal.get(enqTypeKey) ?? 0) + 1,
           );
         }
       }
@@ -567,26 +618,48 @@ function nodeTestRows(events, files, cwd) {
           seq: eventIndex,
         };
         const sig = completedSignature(item);
-        const enqTypeKey = nodeEnqTypeKey(key, item.type);
-        const pending = pendingCompleteEnqueues.get(enqTypeKey) ?? 0;
-        let seenSet = seenCompleted.get(key);
-        if (
-          enqueuedFiles.has(file) &&
-          item.type !== undefined &&
-          pending <= 0 &&
-          seenSet?.has(sig)
-        ) {
-          continue;
-        }
-        if (pending > 0 && item.type !== undefined) {
-          pendingCompleteEnqueues.set(enqTypeKey, pending - 1);
-        }
-        if (!seenSet) {
-          seenSet = new Set();
-          seenCompleted.set(key, seenSet);
-        }
-        seenSet.add(sig);
+        item.sig = sig;
         const list = completed.get(key) ?? [];
+        if (enqueuedFiles.has(file) && item.type !== undefined) {
+          const enqTypeKey = nodeEnqTypeKey(key, item.type);
+          const enqTotal = enqueuedTotal.get(enqTypeKey) ?? 0;
+          let kept = keptCompleteTotal.get(enqTypeKey) ?? 0;
+          let sigCounts = sigKeptCounts.get(enqTypeKey);
+          if (!sigCounts) {
+            sigCounts = new Map();
+            sigKeptCounts.set(enqTypeKey, sigCounts);
+          }
+          const prevSigCount = sigCounts.get(sig) ?? 0;
+          if (prevSigCount > 0 && kept >= enqTotal) {
+            continue;
+          }
+          if (prevSigCount === 0 && kept >= enqTotal && enqTotal > 0) {
+            let evictIndex = -1;
+            for (let i = list.length - 1; i >= 0; i -= 1) {
+              const candidate = list[i];
+              if (
+                candidate.type === item.type &&
+                (sigCounts.get(candidate.sig) ?? 0) > 1
+              ) {
+                evictIndex = i;
+                break;
+              }
+            }
+            if (evictIndex !== -1) {
+              const [evicted] = list.splice(evictIndex, 1);
+              sigCounts.set(evicted.sig, sigCounts.get(evicted.sig) - 1);
+              kept -= 1;
+            } else {
+              const consumedCounts = sigConsumedCounts.get(enqTypeKey);
+              const consumedDuplicate = consumedCounts
+                ? [...consumedCounts.values()].some((count) => count > 1)
+                : false;
+              check(!consumedDuplicate, "events", "unpaired_terminal_event");
+            }
+          }
+          sigCounts.set(sig, prevSigCount + 1);
+          keptCompleteTotal.set(enqTypeKey, kept + 1);
+        }
         list.push(item);
         completed.set(key, list);
       }
@@ -746,7 +819,24 @@ function nodeTestRows(events, files, cwd) {
       );
       if (enqueueMatch.matched) entry.enqueuedType = enqueueMatch.item.type;
     }
-    if (completedIndex !== -1) completedList.splice(completedIndex, 1);
+    if (completedIndex !== -1) {
+      const [consumedComplete] = completedList.splice(completedIndex, 1);
+      if (
+        consumedComplete.type !== undefined &&
+        consumedComplete.sig !== undefined
+      ) {
+        const enqTypeKey = nodeEnqTypeKey(entry.key, consumedComplete.type);
+        let consumedCounts = sigConsumedCounts.get(enqTypeKey);
+        if (!consumedCounts) {
+          consumedCounts = new Map();
+          sigConsumedCounts.set(enqTypeKey, consumedCounts);
+        }
+        consumedCounts.set(
+          consumedComplete.sig,
+          (consumedCounts.get(consumedComplete.sig) ?? 0) + 1,
+        );
+      }
+    }
     if (hasTestNumber) entry.parentScope.seenChildTestNumbers.add(testNumber);
     entry.terminal = {
       type: terminalType,
@@ -756,7 +846,7 @@ function nodeTestRows(events, files, cwd) {
     frames.length = data.nesting;
   }
   for (const frames of openFrames.values()) {
-    closeUnfinishedFrames(frames, 0, events.length);
+    closeUnfinishedFrames(frames, 0, events.length, false);
   }
   const unresolvedByKey = new Map();
   for (const entry of started) {
