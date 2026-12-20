@@ -58,6 +58,8 @@ import {
 } from "../../lib/ops-empty-state";
 import { getServerLocale } from "../../lib/server-locale";
 import { t, type Locale } from "../../lib/translations";
+import { RevenueExportButton } from "./revenue-export-button";
+import { buildRevenueExport } from "./revenue-export";
 
 // Refresh tier T3 per packet §5.11 — RefreshTier "medium" drives 15s polling.
 const REVENUE_REFRESH_TIER: RefreshTier = "medium";
@@ -792,12 +794,6 @@ function buildRevenuePageAvailableActions(ctx: {
       enabled: true,
       riskLevel: "low",
     }),
-    makeDescriptor({
-      action: "export",
-      enabled: false,
-      disabledReasonCode: "phase1_no_export",
-      riskLevel: "low",
-    }),
   ];
 }
 
@@ -890,6 +886,7 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
     matrixOutcome,
     forwarderIssuesOutcome,
     financeIssuesOutcome,
+    exportDescriptor,
   ] = await Promise.all([
     fetchListWithOutcome<OwnedOrderRecord>(() => client.listOrders()),
     fetchListWithOutcome<DriverTaskRecord>(() => client.listDriverTasks()),
@@ -909,6 +906,7 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
     fetchListWithOutcome<ReconciliationIssueRecord>(() =>
       client.listReconciliationIssues(),
     ),
+    client.getOpsRevenueExportDescriptor().catch(() => null),
   ]);
 
   const ordersAndTasksOk = ordersOutcome.ok && tasksOutcome.ok;
@@ -938,7 +936,25 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
   const forwarderIssues = forwarderIssuesOutcome.data;
   const financeIssues = financeIssuesOutcome.data;
 
-  const insights = buildRevenueInsights(orders, tasks, statements, filters);
+  const reference = new Date();
+  const insights = buildRevenueInsights(
+    orders,
+    tasks,
+    statements,
+    filters,
+    reference,
+  );
+  const revenueExport = buildRevenueExport(orders, tasks, filters, reference);
+  const { rowCount, singleCurrency } = revenueExport.integrity;
+  const complete =
+    ordersAndTasksOk &&
+    rowCount === insights.completedTrips &&
+    (revenueExport.totalMinor === null ||
+      (Number.isSafeInteger(revenueExport.totalMinor) &&
+        revenueExport.totalMinor === insights.totalRevenueMinor));
+  const hasAmount = complete && (rowCount === 0 || singleCurrency !== null);
+  const formatRevenue = (minor: number) =>
+    hasAmount ? formatMinorCurrency(minor, singleCurrency ?? "TWD") : "—";
   const vehicleOptions = vehicles
     .map((vehicle) => vehicle.vehicleId)
     .sort((left, right) => left.localeCompare(right));
@@ -993,10 +1009,9 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
     label: t(`revenue.channelMix.channel.${row.key}`, locale),
     trips: row.trips,
     revenueMinor: row.revenueMinor,
-    shareLabel: pctLabel(
-      row.revenueMinor,
-      Math.max(insights.totalRevenueMinor, 1),
-    ),
+    shareLabel: hasAmount
+      ? pctLabel(row.revenueMinor, Math.max(insights.totalRevenueMinor, 1))
+      : "—",
   }));
 
   const tabs = TAB_KEYS.map((key) => {
@@ -1031,12 +1046,7 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
   });
   const activeTab = tabs[TAB_KEYS.indexOf(tab)];
 
-  // Per packet §3.5 (Q-X13) the page's CTAs come from the resource's
-  // `availableActions[]`. Until the backend list endpoints carry that
-  // descriptor on the page resource, we synthesize it here from data
-  // signals (health, fetch outcomes, mismatch backlog presence) so the
-  // renderer below stays descriptor-driven. When the backend lights up
-  // the descriptor, only this helper changes.
+  // Local navigation depends on feed health. Only the API grants export.
   const pageActions = buildRevenuePageAvailableActions({
     ordersOk: ordersAndTasksOk,
     matrixOk: matrixOutcome.ok,
@@ -1155,8 +1165,13 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
           <KPI
             theme={theme}
             label={billedKpiLabel}
-            value={formatMinorCurrency(recognisedRevenueMinor)}
-            sub={t("revenue.kpi.billedSub", locale)}
+            value={formatRevenue(recognisedRevenueMinor)}
+            sub={t(
+              complete && !hasAmount
+                ? "revenue.kpi.incomplete"
+                : "revenue.kpi.billedSub",
+              locale,
+            )}
           />
           <KPI
             theme={theme}
@@ -1201,6 +1216,13 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
             {renderHeaderAction(descriptor)}
           </Fragment>
         ))}
+        <RevenueExportButton
+          descriptor={exportDescriptor}
+          query={
+            complete && exportDescriptor?.enabled ? revenueExport.query : null
+          }
+          locale={locale}
+        />
       </>
     );
   }
@@ -1251,17 +1273,6 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
         // unavailable so the disabled reason is visible.
         return descriptor.enabled ? null : (
           <Btn key={descriptor.action} theme={theme} icon="filter" disabled>
-            {label}
-          </Btn>
-        );
-      case "export":
-        return (
-          <Btn
-            key={descriptor.action}
-            theme={theme}
-            icon="ext"
-            disabled={!descriptor.enabled}
-          >
             {label}
           </Btn>
         );
@@ -1486,8 +1497,8 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
               rows={insights.serviceBuckets.map((row) => ({
                 label: row.label,
                 trips: formatCompactNumber(row.trips),
-                revenue: formatMinorCurrency(row.revenueMinor),
-                average: formatMinorCurrency(row.averageMinor),
+                revenue: formatRevenue(row.revenueMinor),
+                average: formatRevenue(row.averageMinor),
               }))}
             />
           )}
@@ -1513,8 +1524,8 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
               rows={insights.vehicles.map((row) => ({
                 label: row.label,
                 trips: formatCompactNumber(row.trips),
-                revenue: formatMinorCurrency(row.revenueMinor),
-                average: formatMinorCurrency(row.averageMinor),
+                revenue: formatRevenue(row.revenueMinor),
+                average: formatRevenue(row.averageMinor),
               }))}
             />
           )}
@@ -1565,7 +1576,7 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
               label: row.label,
               shareLabel: row.shareLabel,
               trips: formatCompactNumber(row.trips),
-              revenueMinor: formatMinorCurrency(row.revenueMinor),
+              revenueMinor: formatRevenue(row.revenueMinor),
             }))}
           />
         )}

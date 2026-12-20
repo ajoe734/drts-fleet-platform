@@ -1,14 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { handoffPublicStatusSchema } from "@drts/contracts";
+import {
+  handoffPublicStatusSchema,
+  type VoiceAgentToolCall,
+  type VoiceCapabilityTokenClaims,
+} from "@drts/contracts";
 
 import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
 import type { HandoffQueueItem } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
-import {
-  createVoiceHandoffCoordinationPort,
-  VoiceHandoffToolPorts,
-} from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
-import type { VoiceVerifiedExecutionContext } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
 import type {
   VoiceBookingRepository,
   VoiceSessionRecord,
@@ -50,16 +51,25 @@ function makeMemorySessionRepo(initial: VoiceSessionRecord) {
   };
 }
 
-function makeCtx(
-  voiceSessionId: string,
-  leaseEpoch = 1,
-): VoiceVerifiedExecutionContext {
+function makeToolCallCtx(voiceSessionId: string, leaseEpoch = 1) {
+  const claims: VoiceCapabilityTokenClaims = {
+    iss: "drts_voice_capability_issuer",
+    aud: "voice-tool-gateway",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    servicePrincipalId: "test-worker",
+    voiceSessionId,
+    resourceScopeId: "scope-taxi-1",
+    routeProfileVersion: 1,
+    leaseEpoch,
+    scopes: ["session_execute", "handoff_request"],
+  };
   return {
-    trusted: {
+    claims,
+    trustedContext: {
       voiceSessionId,
       resourceScopeId: "scope-taxi-1",
       routeProfileVersion: 1,
-      controlOwner: "ai",
+      controlOwner: "ai" as const,
       leaseEpoch,
       sessionVersion: 1,
       providerConnectionGeneration: 1,
@@ -70,9 +80,31 @@ function makeCtx(
       inputEpoch: 1,
       lastProcessedInputSequence: 1,
     },
-    conversationMode: "active",
-    grant: null,
-    activeTaskRef: null,
+    authorizedOrderIds: [],
+    signal: new AbortController().signal,
+  };
+}
+
+function makeDomainHandoffPort(
+  bookingRepo: VoiceBookingRepository,
+  handoffSvc: VoiceHandoffService,
+) {
+  const toolPorts = new VoiceHandoffToolPorts(bookingRepo, handoffSvc);
+  const domainPorts = new VoiceDomainToolPorts(toolPorts, undefined, undefined);
+  return {
+    toolPorts,
+    run: (
+      toolCall: Extract<
+        VoiceAgentToolCall,
+        { name: "request_handoff" | "get_handoff_status" | "cancel_handoff" }
+      >,
+      voiceSessionId: string,
+      leaseEpoch = 1,
+    ) =>
+      domainPorts.executeToolCall(
+        toolCall,
+        makeToolCallCtx(voiceSessionId, leaseEpoch),
+      ),
   };
 }
 
@@ -100,6 +132,7 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     } as unknown as VoiceSessionRecord);
 
     const bookingRepo = {
+      findSessionById: repo.findSessionById,
       findLatestDialogueSnapshot: async () => null,
     } as unknown as VoiceBookingRepository;
     const handoffSvc = new VoiceHandoffService(
@@ -108,16 +141,19 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       bookingRepo,
       queueSvc,
     );
-    const port = createVoiceHandoffCoordinationPort(handoffSvc);
-    const ctx = makeCtx("vs-ho-1", 1);
+    const { run } = makeDomainHandoffPort(bookingRepo, handoffSvc);
 
-    const req = await port.requestHandoff(
+    const req = await run(
       {
-        initiated_by: "customer_request",
-        reason_summary: "乘客要求真人協助",
-        customer_goal: "確認行程與車資",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "乘客要求真人協助",
+          customer_goal: "確認行程與車資",
+        },
       },
-      ctx,
+      "vs-ho-1",
+      1,
     );
     expect(req.outcome).toBe("ok");
     expect(req.data.status).toBe("queued");
@@ -128,25 +164,29 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     const handoffRef = String(req.data.handoff_ref);
 
     // Repeating request reuses same open handoff without duplicating queue entries.
-    const dup = await port.requestHandoff(
+    const dup = await run(
       {
-        initiated_by: "customer_request",
-        reason_summary: "乘客再次詢問真人何時接",
-        customer_goal: "確認等候",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "乘客再次詢問真人何時接",
+          customer_goal: "確認等候",
+        },
       },
-      ctx,
+      "vs-ho-1",
+      1,
     );
     expect(dup.outcome).toBe("ok");
     expect(dup.data.handoff_ref).toBe(handoffRef);
 
     // Replacing waiting handoff for callback withdraws cleanly under valid leaseEpoch.
-    const replaced = await port.replaceOpenHandoffForCallback({
+    const replaced = await handoffSvc.cancelHandoff({
       voiceSessionId: "vs-ho-1",
       handoffRef,
-      callbackRef: "cb-101",
       expectedLeaseEpoch: 1,
+      replacedByCallbackId: "cb-101",
     });
-    expect(replaced).toEqual({ replaced: true, status: "cancelled" });
+    expect(replaced).toMatchObject({ ok: true, status: "cancelled" });
 
     // Re-enqueue on new session and simulate takeover -> must NOT claim connected before mediaAckAt.
     const {
@@ -163,22 +203,30 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       leaseEpoch: 1,
       sessionVersion: 1,
     } as unknown as VoiceSessionRecord);
+    const bookingRepo2 = {
+      findSessionById: repo2.findSessionById,
+      findLatestDialogueSnapshot: async () => null,
+    } as unknown as VoiceBookingRepository;
     const queueSvc2 = new VoiceHandoffQueueService();
     const handoffSvc2 = new VoiceHandoffService(
       repo2,
       {} as VoiceSessionService,
-      bookingRepo,
+      bookingRepo2,
       queueSvc2,
     );
-    const port2 = createVoiceHandoffCoordinationPort(handoffSvc2);
+    const { run: run2 } = makeDomainHandoffPort(bookingRepo2, handoffSvc2);
 
-    const req2 = await port2.requestHandoff(
+    const req2 = await run2(
       {
-        initiated_by: "assistant_judgment",
-        reason_summary: "需要人工覆核",
-        customer_goal: "核對路線",
+        name: "request_handoff",
+        args: {
+          initiated_by: "assistant_judgment",
+          reason_summary: "需要人工覆核",
+          customer_goal: "核對路線",
+        },
       },
-      makeCtx("vs-ho-2", 1),
+      "vs-ho-2",
+      1,
     );
     const handoffRef2 = String(req2.data.handoff_ref);
 
@@ -192,32 +240,33 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     expect(takeover.reboundLeaseEpoch).toBe(2);
     expect(takeover.handoff.handoffStatus).toBe("connecting");
 
-    const preAckStatus = await port2.getHandoffStatus(
-      { handoff_ref: handoffRef2 },
-      makeCtx("vs-ho-2", 2),
+    const preAckStatus = await run2(
+      { name: "get_handoff_status", args: { handoff_ref: handoffRef2 } },
+      "vs-ho-2",
+      2,
     );
     expect(preAckStatus.outcome).toBe("ok");
     expect(preAckStatus.data.status).toBe("connecting");
     expect(preAckStatus.data.media_acked).toBe(false);
 
     // Cancel and callback replacement fail closed once takeover began (TOO_LATE_CONNECTING).
-    const lateCancel = await port2.cancelHandoff(
-      { handoff_ref: handoffRef2 },
-      makeCtx("vs-ho-2", 2),
+    const lateCancel = await run2(
+      { name: "cancel_handoff", args: { handoff_ref: handoffRef2 } },
+      "vs-ho-2",
+      2,
     );
     expect(lateCancel.outcome).toBe("rejected");
     expect(lateCancel.error_code).toBe("TOO_LATE_CONNECTING");
 
-    const lateReplace = await port2.replaceOpenHandoffForCallback({
+    const lateReplace = await handoffSvc2.cancelHandoff({
       voiceSessionId: "vs-ho-2",
       handoffRef: handoffRef2,
-      callbackRef: "cb-202",
       expectedLeaseEpoch: 2,
+      replacedByCallbackId: "cb-202",
     });
-    expect(lateReplace).toEqual({
-      replaced: false,
-      status: "connecting",
-      reason: "TOO_LATE_CONNECTING",
+    expect(lateReplace).toMatchObject({
+      ok: false,
+      errorCode: "TOO_LATE_CONNECTING",
     });
 
     // Simulate human owner + durable media activation ack -> only NOW status becomes connected.
@@ -228,9 +277,10 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       expectedLeaseEpoch: 2,
       mediaAckVersion: 1,
     });
-    const ackedStatus = await port2.getHandoffStatus(
-      { handoff_ref: handoffRef2 },
-      makeCtx("vs-ho-2", 2),
+    const ackedStatus = await run2(
+      { name: "get_handoff_status", args: { handoff_ref: handoffRef2 } },
+      "vs-ho-2",
+      2,
     );
     expect(ackedStatus.data.status).toBe("connected");
     expect(ackedStatus.data.media_acked).toBe(true);
@@ -268,18 +318,20 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       bookingRepo,
       queueSvc,
     );
-    const port = createVoiceHandoffCoordinationPort(handoffSvc);
-    const toolPorts = new VoiceHandoffToolPorts(bookingRepo, handoffSvc);
-    const ctx = makeCtx("vs-ho-claim-1", 1);
+    const { run, toolPorts } = makeDomainHandoffPort(bookingRepo, handoffSvc);
 
     // 1. Enqueue waiting handoff -> queued, AI retains controlOwner
-    const req = await port.requestHandoff(
+    const req = await run(
       {
-        initiated_by: "customer_request",
-        reason_summary: "乘客要求真人協助",
-        customer_goal: "修改行程並確認車資",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "乘客要求真人協助",
+          customer_goal: "修改行程並確認車資",
+        },
       },
-      ctx,
+      "vs-ho-claim-1",
+      1,
     );
     expect(req.outcome).toBe("ok");
     expect(req.data.status).toBe("queued");
@@ -293,7 +345,7 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     expect(assigned.assignedAgentId).toBe("agent-chen");
     expect(getCurrent().controlOwner).toBe("ai");
 
-    // 3. get_handoff_status (service, coordination port, and tool port) MUST report ringing + can_cancel=true
+    // 3. get_handoff_status (service, VoiceDomainToolPorts, and VoiceHandoffToolPorts) MUST report ringing + can_cancel=true
     const serviceStatus = await handoffSvc.getHandoffStatus(
       "vs-ho-claim-1",
       handoffRef,
@@ -306,48 +358,39 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       assignedAgentId: "agent-chen",
     });
 
-    const portStatus = await port.getHandoffStatus(
-      { handoff_ref: handoffRef },
-      ctx,
+    const domainStatus = await run(
+      { name: "get_handoff_status", args: { handoff_ref: handoffRef } },
+      "vs-ho-claim-1",
+      1,
     );
-    expect(portStatus.outcome).toBe("ok");
-    expect(handoffPublicStatusSchema.parse(portStatus.data.status)).toBe(
+    expect(domainStatus.outcome).toBe("ok");
+    expect(handoffPublicStatusSchema.parse(domainStatus.data.status)).toBe(
       "ringing",
     );
-    expect(portStatus.data.can_cancel).toBe(true);
-    expect(portStatus.data.media_acked).toBe(false);
-    expect(portStatus.data.assigned_agent_id).toBe("agent-chen");
+    expect(domainStatus.data.can_cancel).toBe(true);
+    expect(domainStatus.data.media_acked).toBe(false);
+    expect(domainStatus.data.assigned_agent_id).toBe("agent-chen");
 
     const toolPortStatus = await toolPorts.executeHandoffTool(
       { name: "get_handoff_status", args: { handoff_ref: handoffRef } },
-      {
-        claims: {
-          iss: "drts_voice_capability_issuer",
-          aud: "voice-tool-gateway",
-          exp: Math.floor(Date.now() / 1000) + 60,
-          servicePrincipalId: "test-worker",
-          voiceSessionId: "vs-ho-claim-1",
-          resourceScopeId: "scope-taxi-1",
-          routeProfileVersion: 1,
-          leaseEpoch: 1,
-          scopes: ["session_execute", "handoff_request"],
-        },
-        trustedContext: ctx.trusted,
-        signal: new AbortController().signal,
-      },
+      makeToolCallCtx("vs-ho-claim-1", 1),
     );
     expect(toolPortStatus.outcome).toBe("ok");
     expect(toolPortStatus.data.status).toBe("ringing");
     expect(toolPortStatus.data.can_cancel).toBe(true);
 
     // Idempotent request_handoff during claim also reuses the ringing handoff with can_cancel=true
-    const reused = await port.requestHandoff(
+    const reused = await run(
       {
-        initiated_by: "customer_request",
-        reason_summary: "詢問真人進度",
-        customer_goal: "確認是否有人接手",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "詢問真人進度",
+          customer_goal: "確認是否有人接手",
+        },
       },
-      ctx,
+      "vs-ho-claim-1",
+      1,
     );
     expect(reused.outcome).toBe("ok");
     expect(reused.data.handoff_ref).toBe(handoffRef);
@@ -355,9 +398,10 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     expect(reused.data.can_cancel).toBe(true);
 
     // 4. cancel_handoff succeeds while claimed/ringing, clears assignment, restores active AI mode
-    const cancelled = await port.cancelHandoff(
-      { handoff_ref: handoffRef },
-      ctx,
+    const cancelled = await run(
+      { name: "cancel_handoff", args: { handoff_ref: handoffRef } },
+      "vs-ho-claim-1",
+      1,
     );
     expect(cancelled.outcome).toBe("ok");
     expect(cancelled.data.status).toBe("cancelled");
@@ -403,6 +447,7 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     } as unknown as VoiceSessionRecord;
     const { repo } = makeMemorySessionRepo(baseSession);
     const bookingRepo = {
+      findSessionById: repo.findSessionById,
       findLatestDialogueSnapshot: async () => null,
     } as unknown as VoiceBookingRepository;
 
@@ -442,33 +487,38 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
         bookingRepo,
         fakeQueue,
       );
-      const port = createVoiceHandoffCoordinationPort(svc);
-      const ctx = makeCtx("vs-ho-raw-assigned", 1);
+      const { run } = makeDomainHandoffPort(bookingRepo, svc);
 
-      const status = await port.getHandoffStatus(
-        { handoff_ref: "ho-raw-1" },
-        ctx,
+      const status = await run(
+        { name: "get_handoff_status", args: { handoff_ref: "ho-raw-1" } },
+        "vs-ho-raw-assigned",
+        1,
       );
       expect(status.outcome).toBe("ok");
       expect(status.data.status).toBe("ringing");
       expect(status.data.can_cancel).toBe(true);
 
-      // Even if a mock service returns raw status="assigned", coordination port normalizes it to "ringing"
-      const directPort = createVoiceHandoffCoordinationPort({
+      // Even if a service stub returns raw status="assigned", VoiceHandoffToolPorts normalizes it to "ringing"
+      const directHandoffSvc = {
         enqueueWaitingHandoff: svc.enqueueWaitingHandoff.bind(svc),
         cancelHandoff: svc.cancelHandoff.bind(svc),
         getHandoffStatus: async () => ({
           handoffRef: "ho-raw-1",
           status: "assigned" as never,
-          conversationMode: "handoff_wait",
+          conversationMode: "handoff_wait" as const,
           canCancel: true,
           mediaAcked: false,
           assignedAgentId: "agent-legacy",
         }),
-      });
-      const normalized = await directPort.getHandoffStatus(
-        { handoff_ref: "ho-raw-1" },
-        ctx,
+      } as unknown as VoiceHandoffService;
+      const { run: runDirect } = makeDomainHandoffPort(
+        bookingRepo,
+        directHandoffSvc,
+      );
+      const normalized = await runDirect(
+        { name: "get_handoff_status", args: { handoff_ref: "ho-raw-1" } },
+        "vs-ho-raw-assigned",
+        1,
       );
       expect(normalized.data.status).toBe("ringing");
       expect(normalized.data.can_cancel).toBe(true);
@@ -476,7 +526,7 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
   });
 
   it("handles claimSession + callback replacement cleanly and probes concurrent cancel-vs-beginTakeover and lease rebind fencing (VA-H06, VA-H11)", async () => {
-    // Part A: claimSession -> ringing -> replaceOpenHandoffForCallback succeeds before takeover
+    // Part A: claimSession -> ringing -> cancelHandoff(replacedByCallbackId) succeeds before takeover
     const queueA = new VoiceHandoffQueueService();
     const { repo: repoA } = makeMemorySessionRepo({
       voiceSessionId: "vs-ho-race-a",
@@ -497,23 +547,28 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       sessionVersion: 1,
       createdAt: new Date().toISOString(),
     } as unknown as VoiceSessionRecord);
-    const bookingRepo = {
+    const bookingRepoA = {
+      findSessionById: repoA.findSessionById,
       findLatestDialogueSnapshot: async () => null,
     } as unknown as VoiceBookingRepository;
     const svcA = new VoiceHandoffService(
       repoA,
       {} as VoiceSessionService,
-      bookingRepo,
+      bookingRepoA,
       queueA,
     );
-    const portA = createVoiceHandoffCoordinationPort(svcA);
-    const reqA = await portA.requestHandoff(
+    const { run: runA } = makeDomainHandoffPort(bookingRepoA, svcA);
+    const reqA = await runA(
       {
-        initiated_by: "customer_request",
-        reason_summary: "要求專員協助",
-        customer_goal: "確認行程",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "要求專員協助",
+          customer_goal: "確認行程",
+        },
       },
-      makeCtx("vs-ho-race-a", 1),
+      "vs-ho-race-a",
+      1,
     );
     const handoffRefA = String(reqA.data.handoff_ref);
 
@@ -535,20 +590,21 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       code: "VOICE_HANDOFF_ALREADY_ASSIGNED",
     });
 
-    const claimedStatusA = await portA.getHandoffStatus(
-      { handoff_ref: handoffRefA },
-      makeCtx("vs-ho-race-a", 1),
+    const claimedStatusA = await runA(
+      { name: "get_handoff_status", args: { handoff_ref: handoffRefA } },
+      "vs-ho-race-a",
+      1,
     );
     expect(claimedStatusA.data.status).toBe("ringing");
     expect(claimedStatusA.data.can_cancel).toBe(true);
 
-    const replacedA = await portA.replaceOpenHandoffForCallback({
+    const replacedA = await svcA.cancelHandoff({
       voiceSessionId: "vs-ho-race-a",
       handoffRef: handoffRefA,
-      callbackRef: "cb-claim-replace-1",
       expectedLeaseEpoch: 1,
+      replacedByCallbackId: "cb-claim-replace-1",
     });
-    expect(replacedA).toEqual({ replaced: true, status: "cancelled" });
+    expect(replacedA).toMatchObject({ ok: true, status: "cancelled" });
 
     // Part B: Concurrent beginTakeover vs cancelHandoff on the same attempt & leaseEpoch=1
     const queueB = new VoiceHandoffQueueService();
@@ -575,20 +631,28 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       sessionVersion: 1,
       createdAt: new Date().toISOString(),
     } as unknown as VoiceSessionRecord);
+    const bookingRepoB = {
+      findSessionById: repoB.findSessionById,
+      findLatestDialogueSnapshot: async () => null,
+    } as unknown as VoiceBookingRepository;
     const svcB = new VoiceHandoffService(
       repoB,
       {} as VoiceSessionService,
-      bookingRepo,
+      bookingRepoB,
       queueB,
     );
-    const portB = createVoiceHandoffCoordinationPort(svcB);
-    const reqB = await portB.requestHandoff(
+    const { run: runB } = makeDomainHandoffPort(bookingRepoB, svcB);
+    const reqB = await runB(
       {
-        initiated_by: "assistant_judgment",
-        reason_summary: "爭議協調",
-        customer_goal: "人工覆核",
+        name: "request_handoff",
+        args: {
+          initiated_by: "assistant_judgment",
+          reason_summary: "爭議協調",
+          customer_goal: "人工覆核",
+        },
       },
-      makeCtx("vs-ho-race-b", 1),
+      "vs-ho-race-b",
+      1,
     );
     const handoffRefB = String(reqB.data.handoff_ref);
     await queueB.assignAgent(handoffRefB, "agent-wu");
@@ -601,9 +665,10 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
         agentId: "agent-wu",
         expectedLeaseEpoch: 1,
       }),
-      portB.cancelHandoff(
-        { handoff_ref: handoffRefB },
-        makeCtx("vs-ho-race-b", 1),
+      runB(
+        { name: "cancel_handoff", args: { handoff_ref: handoffRefB } },
+        "vs-ho-race-b",
+        1,
       ),
     ]);
 
@@ -630,9 +695,10 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
 
     // Even if queue bridge status becomes "connected" before durable mediaAckAt, public status stays "connecting"
     await queueB.confirmBridge(handoffRefB);
-    const unackedConnected = await portB.getHandoffStatus(
-      { handoff_ref: handoffRefB },
-      makeCtx("vs-ho-race-b", 2),
+    const unackedConnected = await runB(
+      { name: "get_handoff_status", args: { handoff_ref: handoffRefB } },
+      "vs-ho-race-b",
+      2,
     );
     expect(unackedConnected.data.status).toBe("connecting");
     expect(unackedConnected.data.media_acked).toBe(false);
@@ -664,9 +730,10 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       expectedLeaseEpoch: 2,
       mediaAckVersion: 1,
     });
-    const finalStatus = await portB.getHandoffStatus(
-      { handoff_ref: handoffRefB },
-      makeCtx("vs-ho-race-b", 2),
+    const finalStatus = await runB(
+      { name: "get_handoff_status", args: { handoff_ref: handoffRefB } },
+      "vs-ho-race-b",
+      2,
     );
     expect(finalStatus.data.status).toBe("connected");
     expect(finalStatus.data.media_acked).toBe(true);
@@ -708,6 +775,7 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
       } as unknown as VoiceSessionRecord);
 
       const bookingRepo = {
+        findSessionById: repo.findSessionById,
         findLatestDialogueSnapshot: async () => null,
         findResourceScopeById: async () => ({
           resourceScopeId: "scope-taxi-1",
@@ -721,16 +789,19 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
         bookingRepo,
         queueSvc,
       );
-      const port = createVoiceHandoffCoordinationPort(handoffSvc);
-      const ctx = makeCtx("vs-ho-f07", 1);
+      const { run } = makeDomainHandoffPort(bookingRepo, handoffSvc);
 
-      const enqueued = await port.requestHandoff(
+      const enqueued = await run(
         {
-          initiated_by: "customer_request",
-          reason_summary: "乘客排隊轉接測試",
-          customer_goal: "測試 F07",
+          name: "request_handoff",
+          args: {
+            initiated_by: "customer_request",
+            reason_summary: "乘客排隊轉接測試",
+            customer_goal: "測試 F07",
+          },
         },
-        ctx,
+        "vs-ho-f07",
+        1,
       );
       const handoffId = String(enqueued.data.handoff_ref);
       await queueSvc.assignAgent(handoffId, "agent-lin");

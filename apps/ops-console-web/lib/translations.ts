@@ -322,8 +322,7 @@ const en = {
   "opsAssistant.header.aria":
     "Assistant widget header. Use arrow keys to move, Home or End to dock, Escape to close.",
   "opsAssistant.header.title": "Operations Assistant",
-  "opsAssistant.header.subtitle":
-    "Context-aware assistant · live API status",
+  "opsAssistant.header.subtitle": "Context-aware assistant · live API status",
   "opsAssistant.header.expand": "Expand assistant",
   "opsAssistant.header.minimize": "Minimize assistant",
   "opsAssistant.header.dockLeft": "Dock assistant to left edge",
@@ -345,8 +344,7 @@ const en = {
     "API health is degraded. Assistant responses may be delayed or limited.",
   "opsAssistant.session.downStatus":
     "API is currently unreachable. Assistant streaming is unavailable.",
-  "opsAssistant.session.streaming":
-    "Streaming response from assistant API...",
+  "opsAssistant.session.streaming": "Streaming response from assistant API...",
   "opsAssistant.session.runningTool": "Running tool: {tool}",
   "opsAssistant.session.cancelStream": "Stop",
   "opsAssistant.bridge.title": "Action bridge",
@@ -392,8 +390,7 @@ const en = {
   "opsAssistant.meta.toolsUsed": "Tools: {tools}",
   "opsAssistant.message.degradedFallback":
     "LLM degraded. Showing curated help-search fallback.\n\n{message}",
-  "opsAssistant.message.streamFailed":
-    "Assistant stream unavailable: {reason}",
+  "opsAssistant.message.streamFailed": "Assistant stream unavailable: {reason}",
   "opsAssistant.message.streamCancelled": "Assistant stream cancelled.",
   "opsAssistant.message.proposed":
     "Proposed {action} for {resourceKind} {resourceId}.",
@@ -1223,6 +1220,7 @@ const en = {
   "drivers.detailPage.notDispatchable": "not_dispatchable",
   "drivers.detailPage.matchingSuppressed": "matching suppressed",
   "drivers.detailPage.activity.matchingSuppression": "Matching suppression",
+  "drivers.detailPage.activity.opsInstruction": "Driver ops instruction",
   "drivers.detailPage.ttlUntil": "TTL until {value}",
   "drivers.detailPage.activity.suppressionDetail":
     "Driver is held out of matching; ops_manager can extend the TTL.",
@@ -1643,6 +1641,20 @@ const en = {
   "dispatch.action.inspectAdapter": "Inspect adapter ↗",
   "dispatch.action.open": "Open",
   "dispatch.action.unavailable": "Unavailable",
+  "dispatch.writeAction.sectionTitle": "Write actions",
+  "dispatch.writeAction.reason": "Reason",
+  "dispatch.writeAction.fareAmount": "Fare amount (minor units)",
+  "dispatch.writeAction.currency": "Currency",
+  "dispatch.writeAction.resolution": "Resolution",
+  "dispatch.writeAction.resolutionReleaseToDispatch": "Release to dispatch",
+  "dispatch.writeAction.resolutionRetryDispatch": "Retry dispatch",
+  "dispatch.writeAction.resolutionCancelWithNotification":
+    "Cancel with passenger notification",
+  "dispatch.writeAction.approvalNote": "Approval note",
+  "dispatch.writeAction.rejectionReason": "Rejection reason",
+  "dispatch.writeAction.submit": "Submit",
+  "dispatch.writeAction.success": "Action completed",
+  "dispatch.writeAction.validationError": "Fill in the required fields first",
   "dispatch.queue.overviewTitle": "Queue Overview & Mode",
   "dispatch.queue.mode": "Queue Mode",
   "dispatch.queue.site": "Site / Station",
@@ -2878,7 +2890,10 @@ const en = {
   "incidents.detail.suppression.reasonCode": "Reason code",
   "incidents.detail.suppression.expiresAt": "Expires at",
   "incidents.detail.suppression.sourceIncident": "Source incident",
+  "incidents.detail.suppression.suppressionId": "Suppression ID",
+  "incidents.detail.suppression.auditId": "Audit ID",
   "incidents.detail.suppression.liftedAt": "Lifted at",
+  "incidents.detail.opsInstructions.title": "Driver ops instructions",
   "incidents.detail.suppression.noneLinkedDriver":
     "Linked driver exists, but no active DriverMatchingSuppression is in force.",
   "incidents.detail.suppression.notApplicable":
@@ -3502,6 +3517,13 @@ const en = {
   "callcenter.metrics.usageStale.title": "Cost ledger not current",
   "callcenter.metrics.usageStale.body":
     "Cost ledger query failed; the data shown may be stale",
+  "callcenter.metrics.noCostData": "N/A (no cost data yet)",
+  "callcenter.metrics.noValidIntakes": "N/A (no valid intakes)",
+  "callcenter.metrics.pendingObservationWindow": "Pending observation window",
+  "callcenter.metrics.pendingObservationWindowReason":
+    "Waiting for the fixed observation window to close, to avoid skew from recent calls not yet dispatched (SA §10.2)",
+  "callcenter.metrics.noSuccessfulDispatch": "N/A (no successful dispatch)",
+  "callcenter.metrics.callbackMinutes": "{minutes} min",
   "callcenter.kpi.openSessions": "Open call work sessions",
   "callcenter.kpi.pendingCallbacks": "Pending callbacks",
   "callcenter.kpi.recordingGaps": "Recording gaps",
@@ -4175,6 +4197,15 @@ const en = {
   "revenue.action.filterVehicle": "Vehicle",
   "revenue.action.refresh": "Refresh now",
   "revenue.action.export": "Export",
+  "revenue.export.roleRequired":
+    "Only a finance reviewer or operations manager can export revenue.",
+  "revenue.export.unavailable":
+    "Revenue export is unavailable. Refresh the page and try again.",
+  "revenue.export.changed":
+    "Trip details have changed. Refresh the page before exporting.",
+  "revenue.export.downloading": "Downloading…",
+  "revenue.kpi.incomplete":
+    "Mixed currencies or missing fares prevent a single total.",
   "revenue.action.exportDisabled": "Export not enabled in phase 1",
   "revenue.action.retry": "Retry",
   "revenue.action.clearFilters": "Clear filters",
@@ -4754,6 +4785,13 @@ const en = {
     "Online reports reach the duty console within p95 ≤ 5 seconds · Critical events remain visible · The first acknowledgement determines the duty owner",
   "sos.queue.tableTitle": "SOS queue",
   "sos.common.loading": "Loading...",
+  "sos.common.retry": "Retry",
+  "sos.board.loadError":
+    "The dispatch board could not be loaded. Check the backend connection and retry.",
+  "sos.records.loadError":
+    "The audit records could not be loaded. Check the backend connection and retry.",
+  "sos.trips.loadError":
+    "The trips could not be loaded. Check the backend connection and retry.",
   "sos.notice.acknowledged": "Duty acknowledged",
   "sos.notice.acknowledgedBody":
     "{actor} has acknowledged duty for this SOS incident.",
@@ -5136,8 +5174,7 @@ const zh: Record<keyof typeof en, string> = {
   "opsAssistant.session.ready": "助理 API 已連線（可用工具 {count} 項）。",
   "opsAssistant.session.degradedStatus":
     "API 健康狀態降級，助理回應可能延遲或受限。",
-  "opsAssistant.session.downStatus":
-    "目前無法連線至 API，助理串流暫時不可用。",
+  "opsAssistant.session.downStatus": "目前無法連線至 API，助理串流暫時不可用。",
   "opsAssistant.session.streaming": "正在串流助理 API 回應…",
   "opsAssistant.session.runningTool": "執行工具中：{tool}",
   "opsAssistant.session.cancelStream": "停止",
@@ -5969,6 +6006,7 @@ const zh: Record<keyof typeof en, string> = {
   "drivers.detailPage.notDispatchable": "不可派遣",
   "drivers.detailPage.matchingSuppressed": "派遣抑制中",
   "drivers.detailPage.activity.matchingSuppression": "派遣抑制",
+  "drivers.detailPage.activity.opsInstruction": "司機端營運指示",
   "drivers.detailPage.ttlUntil": "TTL 至 {value}",
   "drivers.detailPage.activity.suppressionDetail":
     "司機已被排除於派遣媒合之外；ops_manager 可延長 TTL。",
@@ -6387,6 +6425,19 @@ const zh: Record<keyof typeof en, string> = {
   "dispatch.action.inspectAdapter": "查看 adapter ↗",
   "dispatch.action.open": "前往處理",
   "dispatch.action.unavailable": "目前不可用",
+  "dispatch.writeAction.sectionTitle": "寫入動作",
+  "dispatch.writeAction.reason": "原因",
+  "dispatch.writeAction.fareAmount": "車資金額（最小單位）",
+  "dispatch.writeAction.currency": "幣別",
+  "dispatch.writeAction.resolution": "處理方式",
+  "dispatch.writeAction.resolutionReleaseToDispatch": "釋放回派遣",
+  "dispatch.writeAction.resolutionRetryDispatch": "重試派遣",
+  "dispatch.writeAction.resolutionCancelWithNotification": "取消並通知乘客",
+  "dispatch.writeAction.approvalNote": "核准備註",
+  "dispatch.writeAction.rejectionReason": "拒絕原因",
+  "dispatch.writeAction.submit": "送出",
+  "dispatch.writeAction.success": "動作已完成",
+  "dispatch.writeAction.validationError": "請先填寫必要欄位",
   "dispatch.empty.noData.title": "目前沒有工作項目",
   "dispatch.empty.noData.description":
     "這個 board 目前沒有資料，等待新的 dispatch 狀態流入。",
@@ -7495,7 +7546,10 @@ const zh: Record<keyof typeof en, string> = {
   "incidents.detail.suppression.reasonCode": "原因代碼",
   "incidents.detail.suppression.expiresAt": "到期時間",
   "incidents.detail.suppression.sourceIncident": "來源事故",
+  "incidents.detail.suppression.suppressionId": "抑制識別碼",
+  "incidents.detail.suppression.auditId": "稽核識別碼",
   "incidents.detail.suppression.liftedAt": "解除時間",
+  "incidents.detail.opsInstructions.title": "司機端營運指示",
   "incidents.detail.suppression.noneLinkedDriver":
     "此事故已有關聯司機，但目前沒有生效中的 DriverMatchingSuppression。",
   "incidents.detail.suppression.notApplicable":
@@ -8076,6 +8130,13 @@ const zh: Record<keyof typeof en, string> = {
   "callcenter.metrics.usageStale.title": "成本 ledger 非最新",
   "callcenter.metrics.usageStale.body":
     "成本明細查詢失敗，顯示的資料可能已過期",
+  "callcenter.metrics.noCostData": "N/A (尚無成本資料)",
+  "callcenter.metrics.noValidIntakes": "N/A (無受理單)",
+  "callcenter.metrics.pendingObservationWindow": "待觀察窗口結算",
+  "callcenter.metrics.pendingObservationWindowReason":
+    "需等待固定觀察窗口結束，避免最近來電尚未派車造成偏差 (SA §10.2)",
+  "callcenter.metrics.noSuccessfulDispatch": "N/A (無成功派車)",
+  "callcenter.metrics.callbackMinutes": "{minutes} 分鐘",
   "callcenter.kpi.openSessions": "進行中的通話工作階段",
   "callcenter.kpi.pendingCallbacks": "待處理回撥",
   "callcenter.kpi.recordingGaps": "錄音缺口",
@@ -8679,6 +8740,11 @@ const zh: Record<keyof typeof en, string> = {
   "revenue.action.filterVehicle": "車輛",
   "revenue.action.refresh": "立即更新",
   "revenue.action.export": "匯出",
+  "revenue.export.roleRequired": "僅營運財務與營運主管可匯出營收。",
+  "revenue.export.unavailable": "目前無法匯出營收，請重新整理後再試。",
+  "revenue.export.changed": "行程明細已變更，請重新整理後再匯出。",
+  "revenue.export.downloading": "下載中…",
+  "revenue.kpi.incomplete": "幣別不一致或缺少車資，無法顯示合計。",
   "revenue.action.exportDisabled": "Phase 1 暫未啟用匯出",
   "revenue.action.retry": "重試",
   "revenue.action.clearFilters": "清除篩選",
@@ -9311,6 +9377,10 @@ const zh: Record<keyof typeof en, string> = {
     "線上通報 p95 ≤ 5 秒送達值班端 · 重大事件以持續警示顯示 · 先確認者取得處理權",
   "sos.queue.tableTitle": "SOS 佇列",
   "sos.common.loading": "載入中...",
+  "sos.common.retry": "重試",
+  "sos.board.loadError": "無法載入派車看板，請檢查後端連線並重試。",
+  "sos.records.loadError": "無法載入營運紀錄，請檢查後端連線並重試。",
+  "sos.trips.loadError": "無法載入行程，請檢查後端連線並重試。",
   "sos.notice.acknowledged": "已確認接手",
   "sos.notice.acknowledgedBody": "{actor} 已取得此 SOS 事件的處理權。",
   "sos.notice.alreadyOwnedTitle": "First-writer-wins",

@@ -708,7 +708,7 @@ describe("canonical referral history, callers and original boundaries", () => {
       ),
     ).toBe(300);
     expect(
-      (await loadReferralDashboard("2026-06")).summary.estimatedShare,
+      (await loadReferralDashboard("2026-06")).summary!.estimatedShare,
     ).toBe("NT$ 300");
     expect(
       (await controller.listPartnerReferralRevenue(identity)).data.items[0]

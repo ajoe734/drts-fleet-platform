@@ -29,6 +29,40 @@ function baseAllowedRealms(...realms: AuthRealm[]): AuthRealm[] {
   return ["system", ...realms];
 }
 
+export const VOICE_WORKLOAD_ROUTE_KEY = "callcenter:voice:workload";
+
+// Only these verb/path pairs use the worker's Google identity. Never inherit
+// this policy for a new PBX endpoint, a capability bearer or a management UI.
+const VOICE_WORKLOAD_ROUTES = new Set([
+  "POST capabilities",
+  "POST pbx/admissions",
+  "POST pbx/call-authority/verify",
+  "POST pbx-carrier-recovery",
+  "GET sessions/:sessionId",
+  "GET sessions/:sessionId/recording-events",
+  "POST sessions/:sessionId/recording-events",
+  "POST sessions/:sessionId/pbx-carrier-recovery",
+  "POST sessions/:sessionId/pbx-handoff-recovery",
+  "POST sessions/:sessionId/pbx-handoff-reservation",
+  "POST sessions/:sessionId/pbx-handoff-carrier-close",
+  "POST sessions/:sessionId/pbx-recorded-disclosure",
+  "POST sessions/:sessionId/pbx-booking-readback-evidence",
+  "POST sessions/:sessionId/pbx-booking-confirmations",
+  "POST sessions/:sessionId/pbx-booking-commands",
+  "POST sessions/:sessionId/pbx-recording-events",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-owner/verify",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-dial-origin",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-completion-prepare",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-completion",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-dial-failure",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-drop",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-drop-receipt",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-callback-offer",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-callback-consent",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-takeover",
+  "POST sessions/:sessionId/handoffs/:handoffId/pbx-media-ack",
+]);
+
 /**
  * BUREAU-R13 agency portal and platform-side agency administration routes.
  * Agency data routes are the only routes that name the `agency` realm (plus
@@ -1046,6 +1080,24 @@ export function resolveRouteAuthPolicy(
       allowedRealms: baseAllowedRealms("ops"),
       description: "Ops canonical SOS event readback",
     };
+  }
+
+  if (routePath.startsWith("callcenter/voice/")) {
+    const path = routePath
+      .slice("callcenter/voice/".length)
+      .replace(/^sessions\/[^/]+/, "sessions/:sessionId")
+      .replace(
+        /^sessions\/:sessionId\/handoffs\/[^/]+/,
+        "sessions/:sessionId/handoffs/:handoffId",
+      );
+    if (VOICE_WORKLOAD_ROUTES.has(`${upperMethod} ${path}`)) {
+      return {
+        routeKey: VOICE_WORKLOAD_ROUTE_KEY,
+        requiredScopes: ["voice:capability:issue"],
+        allowedRealms: ["system"],
+        description: "Voice media worker workload identity",
+      };
+    }
   }
 
   if (routePath.startsWith("callcenter/")) {

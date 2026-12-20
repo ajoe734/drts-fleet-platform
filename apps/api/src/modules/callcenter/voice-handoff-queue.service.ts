@@ -54,11 +54,14 @@ export class VoiceHandoffQueueService {
     @Optional() private readonly repository?: VoiceHandoffQueueRepository,
   ) {}
 
-  private get durable() {
+  get durable() {
     return this.repository?.isEnabled() ?? false;
   }
 
-  async enqueue(input: EnqueueHandoffInput): Promise<HandoffQueueItem> {
+  async enqueue(
+    input: EnqueueHandoffInput,
+    executor?: QueueExecutor,
+  ): Promise<HandoffQueueItem> {
     const handoffId = input.handoffId ?? randomUUID();
     const now = new Date().toISOString();
 
@@ -83,7 +86,7 @@ export class VoiceHandoffQueueService {
     };
 
     if (this.durable) {
-      return this.repository!.save(item);
+      return this.repository!.save(item, executor);
     }
     return this.withMemoryUpdate(handoffId, () => {
       const existing = this.items.get(handoffId);
@@ -119,6 +122,10 @@ export class VoiceHandoffQueueService {
 
   async getHandoffItem(handoffId: string): Promise<HandoffQueueItem | null> {
     if (this.durable) {
+      // Public handoff refs are opaque strings. Only issued UUIDs can
+      // identify a stored handoff. Reject others before PostgreSQL casts.
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(handoffId))
+        return null;
       return this.repository!.find(handoffId);
     }
     const item = this.items.get(handoffId);
@@ -128,9 +135,15 @@ export class VoiceHandoffQueueService {
   /** The open handoff a session already has, so a repeated request reuses it. */
   async findActiveForSession(
     voiceSessionId: string,
+    executor?: QueueExecutor,
+    forUpdate = false,
   ): Promise<HandoffQueueItem | null> {
     if (this.durable) {
-      return this.repository!.findActiveForSession(voiceSessionId);
+      return this.repository!.findActiveForSession(
+        voiceSessionId,
+        executor,
+        forUpdate,
+      );
     }
     const item = [...this.items.values()].find(
       (candidate) =>

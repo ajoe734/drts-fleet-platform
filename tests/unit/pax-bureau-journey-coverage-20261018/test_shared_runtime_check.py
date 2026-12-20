@@ -29,8 +29,9 @@ class SharedRuntimeBindingTest(unittest.TestCase):
             "DEV_GCP_PROJECT_ID": "drts-dev-devcc-20260825", "DEV_GCP_REGION": "us-central1",
             "GITHUB_OUTPUT": str(Path(self.temp.name) / "outputs"),
             "PAX_BUREAU_PHONES": json.dumps(dict(zip(
-                ("consent", "wrong", "resend", "expiry", "returning", "trip", "reliability", "matching"),
-                (f"0900000{value}" for value in range(110, 118)),
+                ("consent", "wrong", "resend", "expiry", "returning", "trip", "reliability", "matching",
+                 "crossAccount"),
+                (f"0900000{value}" for value in range(110, 119)),
             ))),
         }
         self.services = {}

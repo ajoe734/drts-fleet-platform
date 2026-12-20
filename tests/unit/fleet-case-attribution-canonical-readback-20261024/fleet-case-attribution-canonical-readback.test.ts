@@ -1,4 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
+import { resolve } from "node:path";
+import * as React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import type {
   ComplaintCaseRecord,
@@ -26,6 +30,8 @@ import {
   byteStream,
   fleetStorageFixture,
 } from "../helpers/fleet-document-fixture";
+import * as canvas from "../../../packages/ui-web/src/index";
+import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 
 /**
  * Old defect reproduced here: FleetPartnerCaseService.mapComplaintToFleetCase
@@ -1447,6 +1453,115 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
   });
 
   describe("settlement_dispute cases are untouched by the ordinary-case attribution fix", () => {
+    it("switches locale for the settlement creation event and preserves the same text in a manual note", async () => {
+      const fleetId = "fleet-settlement-locale";
+      const statementId = "statement-locale-001";
+      const actorId = "manager-(west)";
+      const reason = "Two trips missing (week 3): please reconcile.";
+      const dispute = buildSettlementDisputeCase({
+        fleetPartnerId: fleetId,
+        statementId,
+        reason,
+        actorId,
+        at: "2026-12-09T00:00:00.000Z",
+      });
+      const [disputeCase] = dispute.complaintCases;
+      const [creationEvent] = dispute.complaintTimelines;
+      assert.isDefined(disputeCase, "Expected a settlement dispute case");
+      assert.isDefined(
+        creationEvent,
+        "Expected a settlement dispute creation event",
+      );
+      const { caseNo } = disputeCase;
+      const { note: original, entryId } = creationEvent;
+      const repository = sharedComplaintRepository();
+      await repository.persistChanges(dispute);
+      const complaints = new ComplaintService(
+        new AuditNotificationService(),
+        repository,
+      );
+      await complaints.refreshSettlementCases();
+      await complaints.addComplaintCaseNote(caseNo, { note: original });
+      await complaints.awaitSettlementPersistence(caseNo);
+
+      const cases = new FleetPartnerCaseService(
+        new ComplaintService(new AuditNotificationService(), repository),
+        undefined,
+        undefined,
+        fleetStorageFixture().storage,
+      );
+      const timeline = await cases.getCaseTimeline(fleetId, caseNo);
+      expect(timeline.find((event) => event.entryId === entryId)?.body).toBe(
+        original,
+      );
+      const detail = await cases.getCaseDetail(fleetId, caseNo);
+      expect(detail.caseDetail.desc).toBe(reason);
+
+      const appRoot = resolve("apps/fleet-partner-portal-web");
+      let locale: "en" | "zh" = "en";
+      const load = createUiModuleLoader(appRoot, {
+        react: React,
+        "react/jsx-runtime": jsxRuntime,
+        "@drts/ui-web": canvas,
+        "server-only": {},
+        "@/app/statements/actions": { submitStatementDecision: vi.fn() },
+        "./api-client.server": {
+          getServerFleetPartnerClient: async () => ({
+            client: {
+              get: () => cases.getCaseDetail(fleetId, caseNo),
+              getList: () => cases.getCaseTimeline(fleetId, caseNo),
+            },
+            fleetPartnerId: fleetId,
+          }),
+        },
+        "@/lib/server-locale": { getServerLocale: async () => locale },
+        "next/navigation": { useRouter: () => ({ refresh: vi.fn() }) },
+      });
+      const { LanguageProvider } = load<{
+        LanguageProvider: React.ComponentType<
+          React.PropsWithChildren<{ defaultLocale: "en" | "zh" }>
+        >;
+      }>(resolve(appRoot, "lib/i18n.tsx"));
+      const { default: page } = load<{
+        default: (props: {
+          params: Promise<{ caseId: string }>;
+        }) => Promise<React.ReactElement>;
+      }>(resolve(appRoot, "app/cases/[caseId]/page.tsx"));
+
+      for (const [language, title, body, comment] of [
+        [
+          "zh",
+          "對帳爭議已建立",
+          `車行 ${fleetId} 對對帳單 ${statementId} 提出爭議（${actorId}）：${reason}`,
+          "評論",
+        ],
+        ["en", "Settlement dispute created", original, "Comment"],
+      ] as const) {
+        locale = language;
+        const tree = await page({
+          params: Promise.resolve({ caseId: caseNo }),
+        });
+        const markup = renderToStaticMarkup(
+          React.createElement(
+            LanguageProvider,
+            { defaultLocale: locale },
+            tree,
+          ),
+        );
+        const rows = markup.match(/<li\b[^>]*>.*?<\/li>/gs) ?? [];
+        const creationRow = rows.find((row) =>
+          row.includes(`>${title}</span>`),
+        );
+        expect(creationRow).toContain(body);
+        expect(creationRow).not.toContain(
+          locale === "en" ? "Operations" : "營運人員",
+        );
+        expect(
+          rows.find((row) => row.includes(`>${comment}</span>`)),
+        ).toContain(original);
+      }
+    });
+
     it("still derives fleet/responsibility directly from the settlement dispute record, not from order/driver attribution", async () => {
       const dispute = buildSettlementDisputeCase({
         fleetPartnerId: "fleet-settlement-unaffected",
@@ -1582,6 +1697,193 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         warmB,
       };
     }
+
+    it("shows structured replies and notes of unknown origin in both languages after a cross-instance readback", async () => {
+      const {
+        casesA,
+        complaintsA,
+        created,
+        fleetId,
+        confirmAttachment,
+        warmB,
+      } = await buildCrossInstanceCase();
+      const caseNo = created.caseNo;
+      const actor = "ops-structured";
+      await complaintsA.assignComplaintCase(caseNo, { assigneeId: actor });
+      const attachment = await confirmAttachment("evidence.pdf");
+      const content =
+        "[車行回覆 · quoted] Customer contacted (附件: evidence.pdf)";
+      const withEvidence = "Follow-up (附件: evidence.pdf)";
+      const rawText = `[車行回覆 · ${fleetId}] ${content}`;
+      const legacyText = `[車行回覆 · ${fleetId}] Earlier Fleet reply without attachments`;
+      // Historical submitReply used this exact note payload without relation metadata.
+      const legacyAttachment = await confirmAttachment("legacy-evidence.pdf");
+      const legacyWithEvidence = `[車行回覆 · ${fleetId}] Earlier Fleet reply (附件: legacy-evidence.pdf)`;
+      const legacyManifest = JSON.stringify([
+        {
+          attachmentId: legacyAttachment.attachmentId,
+          name: legacyAttachment.name,
+          size: legacyAttachment.size,
+          fileSize: legacyAttachment.fileSize,
+        },
+      ]);
+      await complaintsA.addComplaintCaseNote(caseNo, { note: legacyText });
+      await complaintsA.addComplaintCaseNote(caseNo, {
+        note: `${legacyWithEvidence}${MARKER}${legacyManifest}`,
+      });
+      await casesA.submitReply(fleetId, caseNo, "fleet-manager", {
+        content,
+        idempotencyKey: "reply-no-evidence",
+      });
+      await casesA.submitReply(fleetId, caseNo, "fleet-manager", {
+        content: withEvidence,
+        idempotencyKey: "reply-with-evidence",
+        attachmentIds: [attachment.attachmentId],
+      });
+      await complaintsA.addComplaintCaseNote(caseNo, { note: rawText });
+      await complaintsA.awaitSettlementPersistence(caseNo);
+      const local = await casesA.getCaseTimeline(fleetId, caseNo);
+      expect(local.find((entry) => entry.body === content)).toMatchObject({
+        actor: `fleet-manager (${fleetId})`,
+        presentation: { kind: "fleet_reply", body: content },
+      });
+
+      const { casesB, complaintsB } = warmB();
+      const canonical = await complaintsB.getComplaintTimelineForOps(caseNo, {
+        includeAttachmentManifest: true,
+      });
+      const genuine = canonical.find(
+        (entry) =>
+          entry.note === rawText && entry.fleetReplyAttachments?.length === 0,
+      )!;
+      const handwritten = canonical.find(
+        (entry) =>
+          entry.note === rawText && entry.fleetReplyAttachments === undefined,
+      )!;
+      const timeline = await casesB.getCaseTimeline(fleetId, caseNo);
+      expect(
+        timeline.find((entry) => entry.entryId === genuine.entryId),
+      ).toMatchObject({
+        body: rawText,
+        actor: "車行負責人",
+        presentation: {
+          kind: "fleet_reply",
+          body: content,
+          actorLabel: "fleet_manager",
+        },
+      });
+      expect(
+        timeline.find((entry) => entry.entryId === handwritten.entryId),
+      ).toMatchObject({
+        body: rawText,
+        actor: "車行負責人",
+        actorRealm: "tenant",
+        presentation: { kind: "complaint_note" },
+      });
+      expect(
+        timeline.find((entry) => entry.body.includes("Follow-up")),
+      ).toMatchObject({
+        body: `[車行回覆 · ${fleetId}] ${withEvidence} (附件: evidence.pdf)`,
+        presentation: { kind: "fleet_reply", body: withEvidence },
+        attachments: [
+          { attachmentId: attachment.attachmentId, name: "evidence.pdf" },
+        ],
+      });
+
+      const appRoot = resolve("apps/fleet-partner-portal-web");
+      let locale: "en" | "zh" = "en";
+      const load = createUiModuleLoader(appRoot, {
+        react: React,
+        "react/jsx-runtime": jsxRuntime,
+        "@drts/ui-web": canvas,
+        "server-only": {},
+        "@/app/statements/actions": { submitStatementDecision: vi.fn() },
+        "./api-client.server": {
+          getServerFleetPartnerClient: async () => ({
+            client: {
+              get: () => casesB.getCaseDetail(fleetId, caseNo),
+              getList: () => casesB.getCaseTimeline(fleetId, caseNo),
+            },
+            fleetPartnerId: fleetId,
+          }),
+        },
+        "@/lib/server-locale": { getServerLocale: async () => locale },
+        "next/navigation": { useRouter: () => ({ refresh: vi.fn() }) },
+      });
+      const { LanguageProvider } = load<{
+        LanguageProvider: React.ComponentType<
+          React.PropsWithChildren<{ defaultLocale: "en" | "zh" }>
+        >;
+      }>(resolve(appRoot, "lib/i18n.tsx"));
+      const { default: page } = load<{
+        default: (props: {
+          params: Promise<{ caseId: string }>;
+        }) => Promise<React.ReactElement>;
+      }>(resolve(appRoot, "app/cases/[caseId]/page.tsx"));
+
+      for (const labels of [
+        {
+          locale: "en",
+          reply: "Fleet reply",
+          manager: "Fleet manager",
+          comment: "Comment",
+          unknown: "Source unknown",
+          operations: "Operations",
+          attachments: "Attachments",
+        },
+        {
+          locale: "zh",
+          reply: "車行回覆",
+          manager: "車行負責人",
+          comment: "評論",
+          unknown: "來源不明",
+          operations: "營運人員",
+          attachments: "附件",
+        },
+      ] as const) {
+        locale = labels.locale;
+        const tree = await page({
+          params: Promise.resolve({ caseId: caseNo }),
+        });
+        const markup = renderToStaticMarkup(
+          React.createElement(
+            LanguageProvider,
+            { defaultLocale: locale },
+            tree,
+          ),
+        );
+        const rows = markup.match(/<li\b[^>]*>.*?<\/li>/gs) ?? [];
+        const genuineRow = rows.find(
+          (row) =>
+            row.includes(`>${labels.reply}</span>`) && row.includes(content),
+        );
+        const handwrittenRow = rows.find(
+          (row) =>
+            row.includes(`>${labels.comment}</span>`) && row.includes(rawText),
+        );
+        const attachmentRow = rows.find((row) => row.includes(withEvidence));
+        expect(genuineRow).toContain(`>${labels.manager}</span>`);
+        expect(genuineRow).not.toContain(rawText);
+        const legacyRow = rows.find((row) => row.includes(legacyText));
+        const legacyAttachmentRow = rows.find((row) =>
+          row.includes(legacyWithEvidence),
+        );
+        for (const row of [handwrittenRow, legacyRow, legacyAttachmentRow]) {
+          expect(row).toContain(`>${labels.comment}</span>`);
+          expect(row).toContain(`>${labels.unknown}</span>`);
+          expect(row).not.toContain(actor);
+          expect(row).not.toContain(`>${labels.operations}</span>`);
+          expect(row).not.toContain(`>${labels.manager}</span>`);
+        }
+        expect(legacyAttachmentRow).toContain(
+          `aria-label="${labels.attachments}"`,
+        );
+        expect(legacyAttachmentRow).toContain(">legacy-evidence.pdf ");
+        expect(attachmentRow).toContain(`aria-label="${labels.attachments}"`);
+        expect(attachmentRow).toContain(">evidence.pdf ");
+        expect(attachmentRow).not.toContain(`${withEvidence} (附件:`);
+      }
+    });
 
     it("returns a legitimate Ops note quoting manifest-shaped JSON losslessly through the real public Ops timeline", async () => {
       const complaints = new ComplaintService(new AuditNotificationService());

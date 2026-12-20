@@ -12,13 +12,36 @@ rework rules in [AI Collaboration Guide §0.7](../../../AI_COLLABORATION_GUIDE.m
 Keep finding-level verification evidence in the existing task artifact and
 reference it at handoff; use the lifecycle below without extra transitions.
 
-1. The owner works on its task branch and may push checkpoint commits. Checkpoints are recoverability evidence, not review candidates.
-2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`.
-3. The reviewer checks that exact SHA. Reviewers do not edit, commit, push, amend, rebase, or change the candidate branch. Approval records `REVIEWED_SHA`, which must exactly equal `CANDIDATE_SHA`.
+1. The owner works on its task branch and may push checkpoint commits. Checkpoints are recoverability evidence, not review candidates. Open the PR as a draft (`gh pr create --draft --base dev`): a draft runs only the checkpoint part of `ci-integ`, reported as `ci-integ (draft checkpoint)`, which is not candidate evidence.
+2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`. The GitHub bus then marks the draft ready, which starts the full CI. Do not run `gh pr ready` yourself, and do not wait for the full CI before handoff.
+3. The reviewer checks that exact SHA. Reviewers do not edit, commit, push, amend, rebase, or change the candidate branch. Approval records `REVIEWED_SHA`, which must exactly equal `CANDIDATE_SHA`. On a PR the `ui-*-e2e` jobs wait for this approval and the GitHub bus then releases them, so `ci-integ` is still pending during review. Do not wait for it, and do not approve the environment yourself.
 4. The GitHub bus records CI and merge only when the PR head is the same candidate SHA. A later push invalidates review/CI evidence and returns the task to `in_progress`.
 5. A merged task with `required_acceptance` enters `acceptance`; record each required key through `record-acceptance`. Tasks with no outstanding acceptance evidence become `done` automatically after the same-SHA merge.
 
+After a reviewer `reopen`, read every finding, fix them all locally, run the related tests, then push once and hand off. Do not push finding by finding. The exceptions are in [`worker-anchor-commit.md`](worker-anchor-commit.md), step 6.
+
 Never call `done` directly. Never use branch-only, a merged commit message, or a stale CI run as a substitute for candidate evidence.
+
+For a failed source candidate, verify the PR head and the failure before choosing a route.
+
+- For a confirmed upstream fix already tracked by an unfinished implementation task, use
+  `ai-status.sh progress <id> "<evidence>" --wait-for-task <upstream-id> [<another-id> ...]`.
+  This adds ordinary dependencies and keeps the failed CI evidence. When they finish, the owner
+  verifies the candidate again. Do this before calling `start`, which clears the original handoff.
+- For a rerun of an unapproved candidate where CI is the only obstacle, use
+  `ai-status.sh blocker <id> "<evidence>" <reviewer> --candidate-ci`. Use the assigned reviewer's
+  actual agent name. The Chair must verify the same PR, branch, SHA, generation, original handoff
+  and successful runs of the candidate's own workflows. Actions must associate the successful
+  recovery evidence with that PR. The Chair's reserved review slots use the same CI criterion,
+  and apply checks it again against GitHub. During a temporary merge conflict the task stays
+  blocked, its reserved slot eligibility is withdrawn, and the bus keeps observing the same
+  handoff. Every new open blocker on this route must explicitly identify the same CI candidate.
+  The historical single untyped blocker remains eligible for explicit review. Recovery returns
+  the candidate for independent review and grants no approval.
+- For missing write access or a different blocker, use a normal `blocker` with the exact files
+  and evidence. The task stays blocked on that issue after candidate CI recovers. Never infer
+  dependencies from status text. Three consecutive progress reports
+  with unchanged task state surface the wait for Chair review without granting extra access.
 
 During `acceptance` or after `done`, owner `progress` reports behave as `note`:
 they update the message while preserving the candidate, review, CI, merge,

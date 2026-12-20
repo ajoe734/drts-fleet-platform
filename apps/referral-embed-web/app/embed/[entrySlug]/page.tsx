@@ -44,7 +44,10 @@ export default async function PassengerEmbedPage({
   let liveData: Parameters<typeof PassengerEmbed>[0]["liveData"] = null;
 
   if (context.state === "handoff" && context.session?.identityActive) {
-    const screen = typeof query.screen === "string" ? query.screen : "book";
+    // Use the resolved (demo-gated) screen, not the raw query string, so a
+    // gated fixture ?screen= still loads the real active trip instead of
+    // silently skipping the live fetch.
+    const screen = context.screen;
     const shouldLoadActive =
       screen === "trip" ||
       screen === "receipt" ||

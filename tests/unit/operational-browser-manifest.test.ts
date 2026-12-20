@@ -252,6 +252,12 @@ describe("operational browser journeys manifest guard", () => {
         expect.objectContaining({
           baseUrlEnv: "DRTS_DEV_API_BASE_URL",
           path: "/api/tenant/bookings",
+          method: "POST",
+          body: expect.objectContaining({
+            businessDispatchSubtype: "enterprise_dispatch",
+            reservationWindowStart: "{{futureReservationWindowStart}}",
+            reservationWindowEnd: "{{futureReservationWindowEnd}}",
+          }),
           headers: expect.objectContaining({
             authorization: "Bearer {{tenantSessionToken}}",
             "x-tenant-id": "10000000-0000-0000-0000-000000000201",
@@ -372,6 +378,36 @@ describe("operational browser journeys manifest guard", () => {
       );
       expect(operation.expectedContentTypeIncludes).toBeTruthy();
     }
+  });
+
+  it("expects the content type the bank statement route actually returns", () => {
+    // The hosted journey runs only after a shared-dev deployment. #3874 turned
+    // this download from text into a signed PDF, and the stale expectation was
+    // not noticed until the next deployment failed on it.
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(
+          process.cwd(),
+          "tests/e2e/fixtures/operational-browser-journeys.json",
+        ),
+        "utf8",
+      ),
+    );
+    const route = readFileSync(
+      path.join(
+        process.cwd(),
+        "apps/bank-console-web/app/artifacts/statements/[id]/route.ts",
+      ),
+      "utf8",
+    );
+    const declared = [...route.matchAll(/"Content-Type": "([^";]+)/g)].map(
+      (match) => match[1],
+    );
+    const operation = manifest.journeys.find(
+      (journey: { id: string }) => journey.id === "bank-statement-download",
+    )?.operations[0];
+
+    expect(declared).toEqual([operation.expectedContentTypeIncludes]);
   });
 
   it("does not force statement download anchors through the native download attribute, which drops the per-origin identity-token header on a now-private Cloud Run service", () => {

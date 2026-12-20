@@ -12,6 +12,17 @@ import {
   appendFileSync,
 } from "node:fs";
 import { pathToFileURL } from "node:url";
+import {
+  assertNoSensitiveReceiptFields,
+  buildExporterExportReceipt,
+  buildViewerExportRefusalReceipt,
+  evaluateAgencyAccessAuditEvidence,
+  evaluatePlatformAdminAuditCheck,
+  extractDeidentifiedRoleBinding,
+  extractProvenRequestId,
+  findSensitiveReceiptLeaks,
+  parseStrictIsoTimestampMs,
+} from "./shared-dev-access-audit.mjs";
 
 export const OUT = ".artifacts/agency-shared";
 const PROJECT = "drts-dev-devcc-20260825";
@@ -23,7 +34,72 @@ export const check = (condition, code) => {
 };
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
+const LOCALE_REDIRECT_BOUNCE_CHECK_RE =
+  /^matrix:redirect-uri-bounce:[A-Za-z0-9_-]+$/;
+const LOCALE_SAFE_CHECK_PATH_RE =
+  /^checks\[(\d+)\]\.(cookieValue|noSessionCookie|token)$/;
+
+function isLocaleProbeName(name) {
+  return (
+    name === "locale" ||
+    (typeof name === "string" && /^locale-[a-z0-9-]+$/.test(name))
+  );
+}
+
+function isSafeLocaleMatrixCheckField(label, field, entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (field === "cookieValue") {
+    return (
+      label === "matrix:illegal-locale-cookie-fallback" &&
+      entry.cookieValue === "fr"
+    );
+  }
+  if (field === "noSessionCookie") {
+    return (
+      typeof label === "string" &&
+      LOCALE_REDIRECT_BOUNCE_CHECK_RE.test(label) &&
+      entry.noSessionCookie === true
+    );
+  }
+  if (field === "token") {
+    return (
+      label === "matrix:invite-token-preserved-across-locale" &&
+      entry.token === "matrix-harness-placeholder-token" &&
+      entry.syntheticPlaceholderToken === true
+    );
+  }
+  return false;
+}
+
+function hasDisallowedReceiptLeaks(name, value, { checkLabel } = {}) {
+  const leaks = findSensitiveReceiptLeaks(value);
+  if (!isLocaleProbeName(name)) return leaks.length > 0;
+  return leaks.some((leak) => {
+    if (leak.kind !== "forbidden-key") return true;
+    const path = String(leak.path ?? "");
+    if (typeof checkLabel === "string") {
+      if (
+        path !== "cookieValue" &&
+        path !== "noSessionCookie" &&
+        path !== "token"
+      ) {
+        return true;
+      }
+      return !isSafeLocaleMatrixCheckField(checkLabel, path, value);
+    }
+    const match = LOCALE_SAFE_CHECK_PATH_RE.exec(path);
+    if (!match) return true;
+    const idx = Number(match[1]);
+    const field = match[2];
+    const entry = Array.isArray(value?.checks) ? value.checks[idx] : null;
+    return !isSafeLocaleMatrixCheckField(entry?.check, field, entry);
+  });
+}
+
 export const save = (name, value) => {
+  if (hasDisallowedReceiptLeaks(name, value)) {
+    throw new Error("sensitive-field-detected-in-receipt");
+  }
   mkdirSync(OUT, { recursive: true });
   writeFileSync(`${OUT}/${name}.json`, `${JSON.stringify(value, null, 2)}\n`);
 };
@@ -65,6 +141,7 @@ export function validateSingleFixture(fixture) {
         .slice(0, 10) === fixture.serviceDate,
     "fixture-date",
   );
+  assertNoSensitiveReceiptFields(fixture);
   return {
     agencyId: fixture.agencyId,
     recordId: fixture.recordId,
@@ -245,9 +322,84 @@ export async function body(response, status = 200) {
     `http-${response.status()}-expected-${status}`,
   );
   const envelope = await response.json();
-  if (status >= 400) return envelope;
+  check(
+    Boolean(envelope) &&
+      typeof envelope === "object" &&
+      !Array.isArray(envelope),
+    "api-envelope-object-required",
+  );
+  if (status >= 400) {
+    check(envelope.data === undefined, "api-error-envelope-unexpected-data");
+    return envelope;
+  }
   check(envelope.data != null && !envelope.error, "api-data-envelope");
   return envelope.data;
+}
+
+export async function readApiResponse(
+  response,
+  status = 200,
+  { forwardedToApi = false } = {},
+) {
+  check(
+    response.status() === status,
+    `http-${response.status()}-expected-${status}`,
+  );
+  const envelope = await response.json();
+  check(
+    Boolean(envelope) &&
+      typeof envelope === "object" &&
+      !Array.isArray(envelope),
+    "api-envelope-object-required",
+  );
+  if (status < 400) {
+    check(envelope.data != null && !envelope.error, "api-data-envelope");
+  } else {
+    check(envelope.data === undefined, "api-error-envelope-unexpected-data");
+  }
+  const reqHeaders =
+    typeof response.request === "function"
+      ? (response.request()?.headers?.() ?? {})
+      : {};
+  const sentRequestId =
+    reqHeaders["x-request-id"] ?? reqHeaders["X-Request-Id"] ?? null;
+  const responseHeaders =
+    typeof response.headers === "function" ? (response.headers() ?? {}) : {};
+  const requestIdInfo = extractProvenRequestId({
+    sentRequestId,
+    forwardedToApi,
+    responseHeaders,
+    responseEnvelope: envelope,
+    status,
+  });
+  const nestedErrorCode =
+    envelope?.error &&
+    typeof envelope.error === "object" &&
+    !Array.isArray(envelope.error) &&
+    typeof envelope.error.code === "string" &&
+    envelope.error.code.trim()
+      ? envelope.error.code.trim()
+      : null;
+  const flatProxyErrorCode =
+    typeof envelope?.error === "string" && envelope.error.trim()
+      ? envelope.error.trim()
+      : null;
+  const errorCode = nestedErrorCode ?? flatProxyErrorCode;
+  const errorEnvelopeFormat =
+    nestedErrorCode !== null
+      ? "api-error-object"
+      : flatProxyErrorCode !== null
+        ? "flat-proxy-error-string"
+        : "missing";
+  return {
+    status,
+    envelope,
+    data: status >= 400 ? null : envelope.data,
+    errorCode,
+    errorEnvelopeFormat,
+    requestIdInfo,
+    observedAt: new Date().toISOString(),
+  };
 }
 
 export async function visit(page, path, cfg) {
@@ -405,7 +557,11 @@ export async function openRole(browser, role, cfg) {
           !session.identity.roles.includes("agency_exporter")),
       "role-session-permissions",
     );
-    return { context, page };
+    return {
+      context,
+      page,
+      roleBinding: extractDeidentifiedRoleBinding(role, session.identity),
+    };
   } catch (error) {
     await context.close();
     throw error;
@@ -426,6 +582,14 @@ export async function api(page, path) {
 }
 
 export function assertRecord(row, fixture) {
+  check(
+    Boolean(row) && typeof row === "object" && !Array.isArray(row),
+    "record-object-required",
+  );
+  check(
+    findSensitiveReceiptLeaks(row).length === 0,
+    "sensitive-field-detected-in-receipt",
+  );
   for (const [wire, key] of [
     ["record_id", "recordId"],
     ["order_id", "orderId"],
@@ -433,11 +597,40 @@ export function assertRecord(row, fixture) {
   ])
     check(row[wire] === fixture[key], `same-${key}-required`);
   check(
-    row.route &&
+    row.toll_minor === null ||
+      (typeof row.toll_minor === "number" &&
+        Number.isSafeInteger(row.toll_minor) &&
+        row.toll_minor >= 0),
+    "record-toll-minor-invalid",
+  );
+  check(
+    row.collected_fare_minor === null ||
+      (typeof row.collected_fare_minor === "number" &&
+        Number.isSafeInteger(row.collected_fare_minor) &&
+        row.collected_fare_minor >= 0),
+    "record-collected-fare-minor-invalid",
+  );
+  check(
+    row.pickup_at === null || parseStrictIsoTimestampMs(row.pickup_at) !== null,
+    "record-pickup-at-invalid",
+  );
+  check(
+    row.dropoff_at === null ||
+      parseStrictIsoTimestampMs(row.dropoff_at) !== null,
+    "record-dropoff-at-invalid",
+  );
+  check(
+    Boolean(row.route) &&
+      typeof row.route === "object" &&
+      !Array.isArray(row.route) &&
       typeof row.route.source === "string" &&
       typeof row.payment_status === "string" &&
-      Number.isFinite(Date.parse(row.retain_until)),
+      parseStrictIsoTimestampMs(row.retain_until) !== null,
     "record-provenance-payment-retention-required",
+  );
+  check(
+    parseStrictIsoTimestampMs(row.reserved_at) !== null,
+    "record-reserved-at-invalid",
   );
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Taipei",
@@ -618,13 +811,59 @@ export function assertCsv(bytes, manifestHash, row) {
   };
 }
 
-async function exportRecord(page, role, cfg, row) {
-  const { expect } = await import("@playwright/test");
-  await visit(
-    page,
-    `/trip-records/exports?${new URLSearchParams({ recordId: cfg.fixture.recordId, orderId: cfg.fixture.orderId, tripId: cfg.fixture.tripId })}`,
-    cfg,
+function assertExactExportScope(
+  actualScope,
+  expectedScope,
+  requiredCode,
+  mismatchCode,
+) {
+  check(
+    Boolean(actualScope) &&
+      typeof actualScope === "object" &&
+      !Array.isArray(actualScope),
+    requiredCode,
   );
+  const scopeMap = {
+    recordId: ["record_id", "recordId"],
+    orderId: ["order_id", "orderId"],
+    tripId: ["trip_id", "tripId"],
+  };
+  const allowedScopeWireKeys = new Set(Object.values(scopeMap).flat());
+  for (const [k, v] of Object.entries(actualScope)) {
+    if (v !== undefined) {
+      check(allowedScopeWireKeys.has(k), mismatchCode);
+    }
+  }
+  const normalized = {};
+  for (const [scopeKey, wireKeys] of Object.entries(scopeMap)) {
+    const present = wireKeys.filter((wk) => actualScope[wk] !== undefined);
+    check(present.length > 0, mismatchCode);
+    for (const wk of present) {
+      check(actualScope[wk] === expectedScope[scopeKey], mismatchCode);
+    }
+    normalized[scopeKey] = actualScope[present[0]];
+  }
+  return normalized;
+}
+
+export async function exportRecord(
+  page,
+  role,
+  cfg,
+  row,
+  expectImpl,
+  roleBinding = null,
+) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const forwardedToApi = cfg?.apiRequestIdForwarded === true;
+  const scope = {
+    recordId: cfg.fixture.recordId,
+    orderId: cfg.fixture.orderId,
+    tripId: cfg.fixture.tripId,
+  };
+  const EXPORT_POLL_CLOCK_SKEW_MS = 5_000;
+  await visit(page, `/trip-records/exports?${new URLSearchParams(scope)}`, cfg);
+  const previewStartedMs = Date.now();
   const preview = await clickResponse(
     page,
     "trip-records/export-jobs/preview",
@@ -635,7 +874,7 @@ async function exportRecord(page, role, cfg, row) {
         .click(),
   );
   if (role === "viewer") {
-    await body(preview, 403);
+    const previewRes = await readApiResponse(preview, 403, { forwardedToApi });
     await expect(pageAlerts(page)).toHaveText(
       "This account lacks export permission (agency_exporter), or the requested data does not belong to this agency.",
     );
@@ -651,62 +890,290 @@ async function exportRecord(page, role, cfg, row) {
           .getByRole("button", { name: "Create Export Job", exact: true })
           .click(),
     );
-    await body(denied, 403);
+    const createRes = await readApiResponse(denied, 403, { forwardedToApi });
     await expect(page.locator("main code")).toHaveCount(0);
-    return { previewStatus: 403, createStatus: 403, jobCreated: false };
+    return buildViewerExportRefusalReceipt({
+      agencyId: cfg.fixture.agencyId,
+      scope,
+      preview: { ...previewRes, forbiddenAlertVerified: true },
+      create: { ...createRes, uiJobIdDisplayed: false },
+    });
+  }
+  let expectedActorId =
+    roleBinding?.principalId ??
+    cfg?.roleBinding?.principalId ??
+    cfg?.roleBindings?.[role]?.principalId ??
+    null;
+  if (!expectedActorId && typeof page?.context === "function") {
+    const ctxReq = page.context()?.request;
+    if (typeof ctxReq?.get === "function") {
+      const session = await body(
+        await ctxReq.get(`${cfg.origin}/api/auth/session`, {
+          headers: cloudHeaders(),
+        }),
+      );
+      expectedActorId =
+        session?.identity?.principal_id ??
+        session?.identity?.principalId ??
+        session?.identity?.actor_id ??
+        session?.identity?.actorId ??
+        null;
+    }
   }
   check(
-    (await body(preview, 201)).record_count === 1,
-    "export-preview-one-record",
+    typeof expectedActorId === "string" && expectedActorId.trim().length > 0,
+    "exporter-role-binding-required",
+  );
+  const previewRes = await readApiResponse(preview, 201, { forwardedToApi });
+  const previewData = previewRes.data;
+  check(
+    Boolean(previewData) &&
+      typeof previewData === "object" &&
+      !Array.isArray(previewData),
+    "export-preview-view-required",
+  );
+  check(previewData.record_count === 1, "export-preview-one-record");
+  const verifiedPreviewScope = assertExactExportScope(
+    previewData.scope,
+    scope,
+    "export-preview-scope-required",
+    "export-preview-scope-mismatch",
+  );
+  check(previewData.format === "csv", "export-preview-format-invalid");
+  check(
+    previewData.purpose_required === true,
+    "export-preview-purpose-required-invalid",
+  );
+  const previewedAtMs = parseStrictIsoTimestampMs(previewData.previewed_at);
+  check(previewedAtMs !== null, "export-preview-timestamp-invalid");
+  const previewObservedMs = parseStrictIsoTimestampMs(previewRes.observedAt);
+  check(
+    previewObservedMs !== null &&
+      previewedAtMs >= previewStartedMs - EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-preview-timestamp-before-request",
+  );
+  check(
+    previewedAtMs <= previewObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-preview-timestamp-after-observed-at",
   );
   await page
     .getByLabel("Export Purpose (Required)", { exact: true })
     .fill(
       "Authorized shared-dev synthetic same-trip R11 acceptance; no customer data changes.",
     );
-  const created = await body(
+  const createStartedMs = Date.now();
+  const createRes = await readApiResponse(
     await clickResponse(page, "trip-records/export-jobs", "POST", () =>
       page
         .getByRole("button", { name: "Create Export Job", exact: true })
         .click(),
     ),
     201,
+    { forwardedToApi },
+  );
+  const createObservedMs = parseStrictIsoTimestampMs(createRes.observedAt);
+  const created = createRes.data;
+  check(
+    Boolean(created) && typeof created === "object" && !Array.isArray(created),
+    "export-create-view-required",
   );
   check(
     typeof created.job_id === "string" &&
       /^[A-Za-z0-9_-]+$/.test(created.job_id),
     "export-job-id",
   );
+  check(
+    ["pending", "running", "completed", "failed"].includes(created.status),
+    "export-create-status-invalid",
+  );
+  check(created.status !== "failed", "export-job-failed");
+  check(
+    typeof created.idempotent_replay === "boolean",
+    "export-create-idempotent-replay-invalid",
+  );
+  if (!created.idempotent_replay) {
+    check(
+      created.status === "pending",
+      "export-create-status-expected-pending",
+    );
+  }
+  const EXPORT_JOB_STATUS_RANK = {
+    pending: 0,
+    running: 1,
+    completed: 2,
+  };
+  let lastObservedStatusRank = EXPORT_JOB_STATUS_RANK[created.status];
   const path = `trip-records/export-jobs/${created.job_id}`;
+  const statusResponses = [];
   await expect
     .poll(
       async () => {
-        const job = await body(
+        const statusRes = await readApiResponse(
           await clickResponse(page, path, "GET", () =>
             page
               .getByRole("button", { name: "Refresh Status", exact: true })
               .click(),
           ),
+          200,
+          { forwardedToApi },
         );
+        const job = statusRes.data;
+        check(
+          Boolean(job) && typeof job === "object" && !Array.isArray(job),
+          "export-job-view-required",
+        );
+        check(job.job_id === created.job_id, "export-job-id-mismatch");
         check(
           job.agency_id === cfg.fixture.agencyId && job.record_count === 1,
           "export-job-owner-and-count",
         );
+        check(
+          typeof job.requested_by_actor_id === "string" &&
+            job.requested_by_actor_id === expectedActorId,
+          "export-job-actor-mismatch",
+        );
+        assertExactExportScope(
+          job.scope,
+          scope,
+          "export-job-scope-required",
+          "export-job-scope-mismatch",
+        );
+        check(
+          ["pending", "running", "completed", "failed"].includes(job.status),
+          "export-job-status-invalid",
+        );
+        check(job.status !== "failed", "export-job-failed");
+        const currentStatusRank = EXPORT_JOB_STATUS_RANK[job.status];
+        check(
+          currentStatusRank >= lastObservedStatusRank,
+          "export-job-status-regressed",
+        );
+        lastObservedStatusRank = currentStatusRank;
+        check(
+          typeof job.download_available === "boolean",
+          "export-job-download-available-required",
+        );
+        if (job.status !== "completed") {
+          check(
+            job.download_available === false,
+            "export-job-download-available-before-completed",
+          );
+        } else {
+          check(
+            job.download_available === true,
+            "export-job-download-available-expected-true",
+          );
+        }
+        const createdAtMs = parseStrictIsoTimestampMs(job.created_at);
+        check(createdAtMs !== null, "export-job-created-at-invalid");
+        const updatedAtMs = parseStrictIsoTimestampMs(job.updated_at);
+        check(updatedAtMs !== null, "export-job-updated-at-invalid");
+        check(
+          updatedAtMs >= createdAtMs,
+          "export-job-updated-at-before-created-at",
+        );
+        const statusObservedMs = parseStrictIsoTimestampMs(
+          statusRes.observedAt,
+        );
+        check(
+          statusObservedMs !== null &&
+            createdAtMs <= statusObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+          "export-job-created-at-after-observed-at",
+        );
+        check(
+          createObservedMs !== null &&
+            createdAtMs <= createObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+          "export-job-created-at-after-create-observed-at",
+        );
+        check(
+          updatedAtMs <= statusObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+          "export-job-updated-at-after-observed-at",
+        );
+        if (!created.idempotent_replay) {
+          check(
+            createdAtMs >= createStartedMs - EXPORT_POLL_CLOCK_SKEW_MS,
+            "export-job-created-at-before-create-request",
+          );
+        }
+        if (statusResponses.length > 0) {
+          const firstPoll = statusResponses[0];
+          const prevPoll = statusResponses[statusResponses.length - 1];
+          check(
+            createdAtMs === firstPoll.createdAtMs,
+            "export-job-created-at-changed-across-polls",
+          );
+          check(
+            updatedAtMs >= prevPoll.updatedAtMs,
+            "export-job-updated-at-regressed-across-polls",
+          );
+        }
+        statusResponses.push({
+          statusRes,
+          jobId: job.job_id,
+          createdAtMs,
+          updatedAtMs,
+        });
         return job.status;
       },
       { timeout: 60000 },
     )
     .toBe("completed");
-  const metadata = await body(
+  check(statusResponses.length > 0, "export-job-status-poll-required");
+  const downloadRes = await readApiResponse(
     await clickResponse(page, `${path}/download`, "GET", () =>
       page
         .getByRole("button", { name: "Get Download Link", exact: true })
         .click(),
     ),
+    200,
+    { forwardedToApi },
+  );
+  const lastPoll = statusResponses[statusResponses.length - 1];
+  const downloadObservedMs = parseStrictIsoTimestampMs(downloadRes.observedAt);
+  check(
+    downloadObservedMs !== null &&
+      lastPoll.createdAtMs <= downloadObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-job-created-at-after-download",
+  );
+  check(
+    lastPoll.updatedAtMs <= downloadObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-job-updated-at-after-download",
+  );
+  const metadata = downloadRes.data;
+  check(
+    Boolean(metadata) &&
+      typeof metadata === "object" &&
+      !Array.isArray(metadata),
+    "download-metadata-required",
   );
   check(
     metadata.record_count === 1 && metadata.job_id === created.job_id,
     "download-same-job",
+  );
+  check(
+    Boolean(metadata.download) &&
+      typeof metadata.download === "object" &&
+      !Array.isArray(metadata.download),
+    "download-controlled-metadata-required",
+  );
+  check(
+    typeof metadata.manifest_hash === "string" &&
+      /^[a-f0-9]{64}$/.test(metadata.manifest_hash),
+    "download-manifest-hash-invalid",
+  );
+  check(
+    typeof metadata.download.manifest_hash === "string" &&
+      /^[a-f0-9]{64}$/.test(metadata.download.manifest_hash),
+    "download-inner-manifest-hash-invalid",
+  );
+  check(
+    metadata.download.manifest_hash === metadata.manifest_hash,
+    "download-manifest-hash-mismatch",
+  );
+  check(
+    typeof metadata.download.download_url === "string" &&
+      metadata.download.download_url.length > 0,
+    "download-url-required",
   );
   const link = page.getByRole("link", {
     name: "Download (while signed link is valid)",
@@ -722,18 +1189,118 @@ async function exportRecord(page, role, cfg, row) {
   check(stream, "download-stream-required");
   const chunks = [];
   for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-  return {
+  const csvFacts = assertCsv(
+    Buffer.concat(chunks),
+    metadata.manifest_hash,
+    row,
+  );
+  const statusOperations = statusResponses.map((entry, idx) => ({
+    operationKey:
+      statusResponses.length === 1
+        ? "exporter:export_status"
+        : `exporter:export_status:${idx + 1}`,
+    ...(statusResponses.length > 1 ? { pollIndex: idx + 1 } : {}),
+    role: "exporter",
+    agencyId: cfg.fixture.agencyId,
+    action: "export_status",
+    resourceType: "trip_record_export",
+    expectedOutcome: "success",
+    expectedResourceId: entry.jobId,
+    expectedFilter: {},
+    expectedRowCount: 0,
+    expectedTotalCount: 1,
+    expectedManifestHash: null,
+    httpStatus: 200,
+    requestId: entry.statusRes.requestIdInfo.requestId,
+    requestIdProvenance: entry.statusRes.requestIdInfo.provenance,
+    observedAt: entry.statusRes.observedAt,
+  }));
+  return buildExporterExportReceipt({
+    agencyId: cfg.fixture.agencyId,
     jobId: created.job_id,
-    ...assertCsv(Buffer.concat(chunks), metadata.manifest_hash, row),
-  };
+    recordCount: 1,
+    scope,
+    createStatus: created.status,
+    idempotentReplay: created.idempotent_replay,
+    csvFacts,
+    operations: [
+      {
+        operationKey: "exporter:export_preview",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_preview",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: null,
+        expectedFilter: verifiedPreviewScope,
+        expectedRowCount: 0,
+        expectedTotalCount: 1,
+        expectedManifestHash: null,
+        httpStatus: 201,
+        requestId: previewRes.requestIdInfo.requestId,
+        requestIdProvenance: previewRes.requestIdInfo.provenance,
+        observedAt: previewRes.observedAt,
+      },
+      {
+        operationKey: "exporter:export_create",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_create",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: created.job_id,
+        expectedFilter: scope,
+        idempotentReplay: created.idempotent_replay,
+        expectedRowCount: 0,
+        expectedTotalCount: 1,
+        expectedManifestHash: null,
+        httpStatus: 201,
+        requestId: createRes.requestIdInfo.requestId,
+        requestIdProvenance: createRes.requestIdInfo.provenance,
+        observedAt: createRes.observedAt,
+      },
+      ...statusOperations,
+      {
+        operationKey: "exporter:export_download",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_download",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: created.job_id,
+        expectedFilter: {},
+        expectedRowCount: 1,
+        expectedTotalCount: 1,
+        expectedManifestHash: metadata.manifest_hash,
+        httpStatus: 200,
+        requestId: downloadRes.requestIdInfo.requestId,
+        requestIdProvenance: downloadRes.requestIdInfo.provenance,
+        observedAt: downloadRes.observedAt,
+      },
+    ],
+  });
 }
 
 export async function dailyDispatch(page, cfg, row) {
   const { expect } = await import("@playwright/test");
-  const validTime = (value) =>
-    typeof value === "string" &&
-    value.trim().length > 0 &&
-    Number.isFinite(Date.parse(value));
+  const validTime = (value) => {
+    if (typeof value !== "string") return false;
+    const m =
+      /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
+        value,
+      );
+    if (!m) return false;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const utc = new Date(Date.UTC(y, mo - 1, d));
+    return (
+      utc.getUTCFullYear() === y &&
+      utc.getUTCMonth() === mo - 1 &&
+      utc.getUTCDate() === d &&
+      Number.isFinite(Date.parse(value))
+    );
+  };
   const formatTaipei = (value) =>
     new Intl.DateTimeFormat("en-US", {
       timeZone: "Asia/Taipei",
@@ -924,6 +1491,17 @@ export async function probe(name, operation) {
   const record = async (label, action) => {
     try {
       const facts = await action();
+      if (
+        facts != null &&
+        hasDisallowedReceiptLeaks(name, facts, { checkLabel: label })
+      ) {
+        result.checks.push({
+          check: label,
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        return null;
+      }
       const status =
         facts?.status === "fail"
           ? "fail"
@@ -991,12 +1569,16 @@ export async function probe(name, operation) {
   check(result.status !== "fail", "probe-has-failed-checks");
 }
 
-async function main() {
+export async function main() {
   await probe("trip-record", async (browser, cfg, record) => {
+    const windowStartedAt = new Date().toISOString();
+    const roleBindings = {};
+    const operations = [];
     for (const role of ["viewer", "exporter"]) {
       let opened;
       await record(`${role}:normal-ui-login`, async () => {
         opened = await openRole(browser, role, cfg);
+        if (opened.roleBinding) roleBindings[role] = opened.roleBinding;
         return { role, sessionBound: true };
       });
       if (!opened) continue;
@@ -1023,10 +1605,23 @@ async function main() {
         await record(`${role}:R13-dated-daily-dispatch`, () =>
           dailyDispatch(opened.page, cfg, row),
         );
-        await record(`${role}:R11-controlled-export`, async () => {
-          check(row, "detail-prerequisite");
-          return exportRecord(opened.page, role, cfg, row);
-        });
+        const exportFacts = await record(
+          `${role}:R11-controlled-export`,
+          async () => {
+            check(row, "detail-prerequisite");
+            return exportRecord(
+              opened.page,
+              role,
+              cfg,
+              row,
+              undefined,
+              opened.roleBinding,
+            );
+          },
+        );
+        if (Array.isArray(exportFacts?.operations)) {
+          operations.push(...exportFacts.operations);
+        }
         if (cfg.secondFixture) {
           const secondCfg = { ...cfg, fixture: cfg.secondFixture };
           let secondRow;
@@ -1059,6 +1654,16 @@ async function main() {
         await opened.context.close();
       }
     }
+    await record("R11-access-audit-and-persistence", async () =>
+      evaluatePlatformAdminAuditCheck(cfg, {
+        window: {
+          startedAt: windowStartedAt,
+          finishedAt: new Date().toISOString(),
+        },
+        roleBindings,
+        operations,
+      }),
+    );
   });
 }
 
@@ -1329,6 +1934,302 @@ export async function selfTest() {
         pickup_at: null,
       }),
     /daily-dispatch-trip-correlation-fields-required/,
+  );
+  // Socket-free request-id provenance, refusal receipt separation & audit checks.
+  assert.equal(
+    extractProvenRequestId({
+      sentRequestId: "req-bff-1",
+      forwardedToApi: false,
+      responseEnvelope: { error: { trace_id: "trace-only" } },
+      status: 403,
+    }).requestId,
+    null,
+  );
+  assert.equal(
+    extractProvenRequestId({
+      sentRequestId: null,
+      forwardedToApi: true,
+      responseEnvelope: { data: {}, meta: { request_id: "random-uuid" } },
+      status: 200,
+    }).requestId,
+    null,
+  );
+  assert.equal(
+    extractProvenRequestId({
+      sentRequestId: "req-api-1",
+      forwardedToApi: true,
+      responseEnvelope: { data: {}, meta: { request_id: "req-api-1" } },
+      status: 200,
+    }).requestId,
+    "req-api-1",
+  );
+  const refusalReceipt = buildViewerExportRefusalReceipt({
+    agencyId: AGENCY,
+    scope: { recordId: "r1", orderId: "o1", tripId: "t1" },
+    preview: {
+      status: 403,
+      errorCode: "AUTH_SCOPE_DENIED",
+      requestIdInfo: {
+        requestId: null,
+        provenance: "unavailable-bff-proxy-strips-x-request-id",
+      },
+      observedAt: "2026-11-20T04:00:00.000Z",
+    },
+    create: {
+      status: 403,
+      errorCode: "AUTH_SCOPE_DENIED",
+      requestIdInfo: {
+        requestId: null,
+        provenance: "unavailable-bff-proxy-strips-x-request-id",
+      },
+      observedAt: "2026-11-20T04:00:01.000Z",
+    },
+  });
+  assert.throws(
+    () => buildViewerExportRefusalReceipt({ agencyId: AGENCY }),
+    /observed-viewer-refusal-required/,
+  );
+  assert.equal("jobCreated" in refusalReceipt, false);
+  assert.equal(refusalReceipt.status, "pending");
+  assert.equal(refusalReceipt.observedRefusal.status, "verified");
+  assert.equal(refusalReceipt.persistenceVerification.status, "pending");
+  assertNoSensitiveReceiptFields(refusalReceipt);
+
+  const runtimeSha = "c".repeat(40);
+  const window = {
+    startedAt: "2026-11-20T04:00:00.000Z",
+    finishedAt: "2026-11-20T04:01:00.000Z",
+  };
+  const viewerBinding = {
+    role: "viewer",
+    agencyId: AGENCY,
+    principalId: "principal-viewer",
+    membershipId: "membership-viewer",
+    sessionId: "sess-viewer",
+    roles: ["agency_viewer"],
+  };
+  const viewerCreateOp = {
+    operationKey: "viewer:export_create",
+    role: "viewer",
+    agencyId: AGENCY,
+    action: "export_create",
+    resourceType: "trip_record_export",
+    expectedOutcome: "denied",
+    expectedReasonCode: "AUTH_SCOPE_DENIED",
+    denialLayer: "guard",
+    expectedResourceId: null,
+    expectedFilter: {},
+    httpStatus: 403,
+    requestId: "req-viewer-create",
+    requestIdProvenance: "confirmed-x-request-id",
+    observedAt: "2026-11-20T04:00:10.000Z",
+  };
+  const viewerAuditRow = {
+    access_id: "acc-viewer-1",
+    occurred_at: "2026-11-20T04:00:09.800Z",
+    agency_id: AGENCY,
+    principal_id: "principal-viewer",
+    membership_id: "membership-viewer",
+    session_id: "sess-viewer",
+    action: "export_create",
+    resource_type: "trip_record_export",
+    route_key: "agency:trip-records:export:POST",
+    resource_id: null,
+    filter: {},
+    row_count: null,
+    total_count: null,
+    outcome: "denied",
+    reason_code: "AUTH_SCOPE_DENIED",
+    export_manifest_hash: null,
+    request_id: "req-viewer-create",
+    source_ip_prefix: "198.51.100.0/24",
+    user_agent_hash: "sha256:" + "0".repeat(64),
+  };
+  const validAuditEvidence = {
+    runtimeSha,
+    agencyId: AGENCY,
+    collectedAt: "2026-11-20T04:00:30.000Z",
+    window,
+    records: [viewerAuditRow],
+  };
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: validAuditEvidence,
+      persistenceEvidence: null,
+    }).status,
+    "pending",
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: {
+        ...validAuditEvidence,
+        runtimeSha: "d".repeat(40),
+      },
+      persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
+    }).status,
+    "fail",
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: validAuditEvidence,
+      persistenceEvidence: {
+        runtimeSha,
+        agencyId: AGENCY,
+        jobs: [
+          {
+            jobId: "JOB-bad",
+            agencyId: AGENCY,
+            requestedByPrincipalId: "principal-viewer",
+          },
+        ],
+      },
+    }).status,
+    "fail",
+  );
+  const minimalEmptyPersistenceRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
+  });
+  assert.equal(minimalEmptyPersistenceRes.status, "pending");
+  assert.equal(
+    minimalEmptyPersistenceRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    false,
+  );
+  const completeZeroJobsRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: {
+      runtimeSha,
+      agencyId: AGENCY,
+      collectedAt: "2026-11-20T04:00:30.000Z",
+      window,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY,
+        requestedByActorId: viewerBinding.principalId,
+      },
+      jobs: [],
+    },
+  });
+  assert.equal(completeZeroJobsRes.status, "pass");
+  assert.equal(
+    completeZeroJobsRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    true,
+  );
+  const incompleteFourStatusZeroJobsRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: {
+      runtimeSha,
+      agencyId: AGENCY,
+      collectedAt: "2026-11-20T04:00:30.000Z",
+      window,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY,
+        requestedByActorId: viewerBinding.principalId,
+        statuses: ["pending", "running", "completed", "failed"],
+      },
+      jobs: [],
+    },
+  });
+  assert.equal(incompleteFourStatusZeroJobsRes.status, "pending");
+  assert.equal(
+    incompleteFourStatusZeroJobsRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    false,
+  );
+  const sixStatusZeroJobsRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: {
+      runtimeSha,
+      agencyId: AGENCY,
+      collectedAt: "2026-11-20T04:00:30.000Z",
+      window,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY,
+        requestedByActorId: viewerBinding.principalId,
+        statuses: [
+          "pending",
+          "queued",
+          "running",
+          "completed",
+          "failed",
+          "expired",
+        ],
+      },
+      jobs: [],
+    },
+  });
+  assert.equal(sixStatusZeroJobsRes.status, "pass");
+  assert.equal(
+    sixStatusZeroJobsRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    true,
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [
+        {
+          ...viewerCreateOp,
+          expectedReasonCode: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+        },
+      ],
+      auditEvidence: {
+        ...validAuditEvidence,
+        records: [
+          {
+            ...viewerAuditRow,
+            reason_code: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+          },
+        ],
+      },
+      persistenceEvidence: null,
+    }).status,
+    "fail",
   );
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",

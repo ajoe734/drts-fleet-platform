@@ -37,8 +37,11 @@ describe("IncidentController", () => {
           expect.objectContaining({
             incidentId: incident.incidentId,
             matchingSuppression: expect.objectContaining({
-              active: true,
-              sourceIncidentId: incident.incidentId,
+              status: "active",
+              reason: "incident_hold",
+              suppressionId: `incident:${incident.incidentId}`,
+              driverId: "DRV-201",
+              releasedAt: null,
             }),
           }),
         ],

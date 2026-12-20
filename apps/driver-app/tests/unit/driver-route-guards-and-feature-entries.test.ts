@@ -220,6 +220,9 @@ vi.mock("@/lib/api-client", () => ({
     isFeatureEnabled: mocks.isFeatureEnabled,
     listDriverTasks: mocks.listDriverTasks,
     listUnifiedDriverTasks: mocks.listUnifiedDriverTasks,
+    listUnifiedDriverTasksWithMeta: async () => ({
+      items: await mocks.listUnifiedDriverTasks(),
+    }),
     getPlatformPresence: mocks.getPlatformPresence,
     listShifts: mocks.listShifts,
     getDriverSettings: mocks.getDriverSettings,
@@ -821,8 +824,13 @@ describe("DRV-AUTH-002: Route guards and feature entries agree with server autho
         .findAllByType("DL")
         .flatMap((node: any) => node.props.items);
       expect(facts.map((item: any) => item.label)).not.toContain("Token");
-      expect(facts.map((item: any) => item.value)).toEqual(
-        expect.arrayContaining(["可接單", "審核中"]),
+      expect(facts).toEqual(
+        expect.arrayContaining([
+          { label: "接單狀態", value: "可以接單" },
+          { label: "接單狀態", value: "暫停接單" },
+          { label: "資格", value: "符合資格" },
+          { label: "資格", value: "審核中" },
+        ]),
       );
       expect(
         facts.some((item: any) =>
@@ -844,7 +852,12 @@ describe("DRV-AUTH-002: Route guards and feature entries agree with server autho
       mocks.isDriverIdentityProvisioned.mockReturnValue(true);
       mocks.getPlatformPresence.mockResolvedValue({
         presences: [],
-        refreshMeta: { source: "sandbox" },
+        refresh: {
+          generatedAt: "2026-12-14T00:00:00.000Z",
+          staleAfterMs: 15_000,
+          dataFreshness: "fresh",
+          source: "sandbox",
+        },
       });
 
       let renderer: any;

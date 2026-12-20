@@ -75,6 +75,47 @@ it("renders an owned unfinished receipt and retries real Card reads through not-
   expect(view).toEqual(original);
 });
 
+it("keeps a retryRead failure visible when live polling re-maps an unchanged pending certificate", async () => {
+  // UC12 shared run 48748650488: offline, the user clicks retry, the real
+  // request fails, and live polling then re-maps the still-pending receipt
+  // into a brand-new fixture.certificate object with the same content. The
+  // card's sync effect used to key off that object's identity, so the
+  // identical-content re-render wiped the visible failure back to pending.
+  const view = authority("on_trip");
+  view.actions.canReadReceipt = true;
+  const fixture = mapPassengerRideAuthorityToFixture(
+    view,
+    view.order.orderId,
+    "receipt",
+  );
+  const transport = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError("synthetic network disconnect"));
+  vi.stubGlobal("fetch", transport);
+  const { rerender } = render(
+    <RideContent fixture={fixture} token={view.order.orderId} authMode="id" />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "重新讀取乘車證明" }));
+  await screen.findByText("無法讀取完整乘車證明");
+
+  const polledFixture = mapPassengerRideAuthorityToFixture(
+    view,
+    view.order.orderId,
+    "receipt",
+  );
+  expect(polledFixture.certificate).not.toBe(fixture.certificate);
+  expect(polledFixture.certificate).toEqual(fixture.certificate);
+  rerender(
+    <RideContent
+      fixture={polledFixture}
+      token={view.order.orderId}
+      authMode="id"
+    />,
+  );
+  expect(screen.getByText("無法讀取完整乘車證明")).toBeTruthy();
+  expect(transport).toHaveBeenCalledTimes(1);
+});
+
 it("keeps the original receipt scope denial and offers no retry", () => {
   const view = authority("on_trip");
   const transport = vi.fn();

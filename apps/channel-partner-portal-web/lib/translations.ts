@@ -43,6 +43,7 @@ const en: Dict = {
   "referral.nav.workspace": "Referral Channel",
   "referral.nav.dashboard": "Dashboard",
   "referral.nav.usage": "Usage",
+  "referral.nav.entryPreview": "Entry Setup",
   "referral.nav.revenue": "Revenue Share",
   "referral.nav.statements": "Statements",
 
@@ -194,7 +195,7 @@ const en: Dict = {
     "Consecutive quality drops below threshold trigger a partnership review workflow.",
 
   "data.fixtureNotice":
-    "Showing sample data. Real data will load once the /api/fleet-partner/* portal endpoints are available.",
+    "Unable to load referral partner data from the API. Live data is currently unavailable.",
 
   "service.realtime": "Realtime",
   "service.business": "Business dispatch",
@@ -289,15 +290,15 @@ const en: Dict = {
   "referral.statements.title": "Referral Statements",
   "referral.statements.subtitle":
     "Monthly statements where DRTS pays the partner revenue share",
-  "referral.statements.detailSubtitle":
-    "Statement lines and period totals",
+  "referral.statements.detailSubtitle": "Statement lines and period totals",
   "referral.statements.downloadArtifact": "Download statement (CSV)",
+  "referral.statements.downloadPdf": "Download statement (PDF)",
   "referral.statements.confirmReceipt": "Confirm receipt",
   "referral.statements.periodTotals": "Period totals",
   "referral.statements.artifact": "Statement document",
   "referral.statements.technicalDetails": "Technical & Audit Details",
   "referral.statements.artifactBody":
-    "Download the CSV to review the issued statement lines and totals.",
+    "Statement files use your partner’s settlement lines. PDF statements also include the period totals.",
   "referral.statements.direction": "Direction",
   "referral.statements.activeUsers": "Active users",
   "referral.statements.share": "Receivable share",
@@ -320,6 +321,55 @@ const en: Dict = {
   "referral.statement.status.published": "Published",
   "referral.statement.status.paid": "Paid",
   "referral.statement.status.due": "Due",
+  "referral.field.notProvided": "Not provided",
+  "referral.demoNotice":
+    "Explicit demo mode is enabled. Showing sample referral partner fixtures because the live API is unavailable.",
+  "referral.error.dashboardTitle": "Unable to load channel dashboard",
+  "referral.error.dashboardBody":
+    "The referral partner API request failed. No fallback or sample figures are shown—please verify backend connectivity and try again.",
+  "referral.error.revenueBody":
+    "Unable to load revenue share status from the API. Statement status reflects the dashboard summary only.",
+  "referral.error.usageTitle": "Unable to load usage details",
+  "referral.error.usageBody":
+    "The referral usage or statements API request failed. No fallback or sample records are shown—please verify backend connectivity and try again.",
+  "referral.entryPreview.title": "Channel Entry Configuration",
+  "referral.entryPreview.subtitle":
+    "Read-only preview of the formal channel entry binding resolved for your account",
+  "referral.entryPreview.slug": "Entry slug",
+  "referral.entryPreview.displayName": "Display name",
+  "referral.entryPreview.partnerCode": "Partner code",
+  "referral.entryPreview.partnerType": "Partner type",
+  "referral.entryPreview.programId": "Program",
+  "referral.entryPreview.tenantId": "Tenant",
+  "referral.entryPreview.entryUrl": "Entry URL",
+  "referral.entryPreview.authMode": "Auth mode",
+  "referral.entryPreview.eligibilityMode": "Eligibility mode",
+  "referral.entryPreview.dispatchSubtype": "Dispatch subtype",
+  "referral.entryPreview.createdAt": "Created",
+  "referral.entryPreview.updatedAt": "Last updated",
+  "referral.entryPreview.notFound": "Channel entry configuration not found",
+  "referral.entryPreview.authMode.tenant_portal_bearer":
+    "Tenant portal session",
+  "referral.entryPreview.authMode.partner_api_key": "Partner API key",
+  "referral.entryPreview.eligibilityMode.none": "None",
+  "referral.entryPreview.eligibilityMode.bank_card_inline":
+    "Issuing-bank card inline check",
+  "referral.entryPreview.eligibilityMode.reference_required":
+    "Reference required",
+  "referral.entryPreview.status.active": "Active",
+  "referral.entryPreview.status.inactive": "Inactive",
+  "referral.entryPreview.status.revoked": "Revoked",
+  "referral.entryPreview.dispatchSubtype.credit_card_airport_transfer":
+    "Credit card airport transfer",
+  "referral.entryPreview.dispatchSubtype.enterprise_dispatch":
+    "Enterprise dispatch",
+  "referral.entryPreview.dispatchSubtype.insurance_replacement_vehicle":
+    "Insurance replacement vehicle",
+  "referral.entryPreview.dispatchSubtype.travel_agency_transfer":
+    "Travel agency transfer",
+  "referral.error.entryPreviewTitle": "Unable to load entry configuration",
+  "referral.error.entryPreviewBody":
+    "The partner entry API request failed. No fallback or sample configuration is shown—please verify backend connectivity and try again.",
 
   "driver.status.available": "Available",
   "driver.status.on_trip": "On trip",
@@ -408,6 +458,7 @@ const zh: Dict = {
   "referral.nav.workspace": "渠道",
   "referral.nav.dashboard": "渠道總覽",
   "referral.nav.usage": "用量明細",
+  "referral.nav.entryPreview": "入口設定",
   "referral.nav.revenue": "分潤",
   "referral.nav.statements": "分潤對帳單",
   "dashboard.title": "車行營運總覽",
@@ -535,8 +586,7 @@ const zh: Dict = {
     "司機行為類申訴若責任歸屬車行，計入車行品質指標並可能觸發罰則。",
   "quality.note.3": "準點率與完成率以後端計算為準，車行端為唯讀檢視。",
   "quality.note.4": "品質指標連續低於門檻將進入合作檢討流程。",
-  "data.fixtureNotice":
-    "目前顯示為設計示意資料。/api/fleet-partner/* 夥伴入口端點上線後將改接真實資料。",
+  "data.fixtureNotice": "無法從 API 載入渠道夥伴資料，目前無法顯示即時資料。",
   "service.realtime": "即時叫車",
   "service.business": "商務派車",
   "service.airport": "機場接送",
@@ -627,11 +677,13 @@ const zh: Dict = {
     "每期一張 · 金額方向為 DRTS 支付分潤給渠道夥伴",
   "referral.statements.detailSubtitle": "對帳單明細與期別總計",
   "referral.statements.downloadArtifact": "下載對帳明細 (CSV)",
+  "referral.statements.downloadPdf": "下載對帳單 (PDF)",
   "referral.statements.confirmReceipt": "確認收訖",
   "referral.statements.periodTotals": "期別總計",
   "referral.statements.artifact": "對帳文件",
   "referral.statements.technicalDetails": "技術與稽核詳情",
-  "referral.statements.artifactBody": "下載 CSV 可查閱已開立的對帳明細與總計。",
+  "referral.statements.artifactBody":
+    "對帳文件依所屬通路的結算明細產生，PDF 另列本期總計。",
   "referral.statements.direction": "金流方向",
   "referral.statements.activeUsers": "活躍用戶",
   "referral.statements.share": "應收分潤",
@@ -653,6 +705,50 @@ const zh: Dict = {
   "referral.statement.status.published": "已開立",
   "referral.statement.status.paid": "已付款",
   "referral.statement.status.due": "待付款",
+  "referral.field.notProvided": "未提供",
+  "referral.demoNotice":
+    "已啟用明確示範模式（demo mode）。目前 API 無法連線，顯示渠道夥伴示意資料。",
+  "referral.error.dashboardTitle": "無法載入渠道總覽",
+  "referral.error.dashboardBody":
+    "渠道夥伴 API 請求失敗，為避免誤導不顯示示意資料。請確認後端連線後再試。",
+  "referral.error.revenueBody":
+    "無法從 API 載入分潤狀態，目前僅顯示渠道總覽回傳的對帳狀態。",
+  "referral.error.usageTitle": "無法載入用量明細",
+  "referral.error.usageBody":
+    "渠道用量或對帳單 API 請求失敗，為避免誤導不顯示示意資料。請確認後端連線後再試。",
+  "referral.entryPreview.title": "通路入口設定",
+  "referral.entryPreview.subtitle": "目前帳號綁定的正式通路入口設定（只讀預覽）",
+  "referral.entryPreview.slug": "入口代稱",
+  "referral.entryPreview.displayName": "顯示名稱",
+  "referral.entryPreview.partnerCode": "夥伴代碼",
+  "referral.entryPreview.partnerType": "夥伴類型",
+  "referral.entryPreview.programId": "方案",
+  "referral.entryPreview.tenantId": "租戶",
+  "referral.entryPreview.entryUrl": "入口網址",
+  "referral.entryPreview.authMode": "驗證模式",
+  "referral.entryPreview.eligibilityMode": "資格判定模式",
+  "referral.entryPreview.dispatchSubtype": "派遣子類別",
+  "referral.entryPreview.createdAt": "建立時間",
+  "referral.entryPreview.updatedAt": "最後更新",
+  "referral.entryPreview.notFound": "找不到通路入口設定",
+  "referral.entryPreview.authMode.tenant_portal_bearer": "租戶後台登入",
+  "referral.entryPreview.authMode.partner_api_key": "夥伴 API 金鑰",
+  "referral.entryPreview.eligibilityMode.none": "無",
+  "referral.entryPreview.eligibilityMode.bank_card_inline": "發卡行線上核驗",
+  "referral.entryPreview.eligibilityMode.reference_required": "需提供參照碼",
+  "referral.entryPreview.status.active": "啟用中",
+  "referral.entryPreview.status.inactive": "未啟用",
+  "referral.entryPreview.status.revoked": "已撤銷",
+  "referral.entryPreview.dispatchSubtype.credit_card_airport_transfer":
+    "信用卡機場接送",
+  "referral.entryPreview.dispatchSubtype.enterprise_dispatch": "企業派車",
+  "referral.entryPreview.dispatchSubtype.insurance_replacement_vehicle":
+    "保險代步車",
+  "referral.entryPreview.dispatchSubtype.travel_agency_transfer":
+    "旅行社接送",
+  "referral.error.entryPreviewTitle": "無法載入入口設定",
+  "referral.error.entryPreviewBody":
+    "渠道夥伴入口 API 請求失敗，為避免誤導不顯示示意資料。請確認後端連線後再試。",
   "driver.status.available": "可接單",
   "driver.status.on_trip": "執行中",
   "driver.status.break": "休息",

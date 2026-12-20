@@ -3761,7 +3761,36 @@ export function assertSafeOperationalDriverContactFixture(
   };
 }
 
+function setupBodyVariables(
+  setup: HttpRequestSetup,
+  variables: TemplateVariables,
+  now: () => number,
+): TemplateVariables {
+  if (setup.method !== "POST" || setup.path !== "/api/tenant/bookings") {
+    return variables;
+  }
+  const body = objectValue(setup.body);
+  const relativeStart =
+    body.reservationWindowStart === "{{futureReservationWindowStart}}";
+  const relativeEnd =
+    body.reservationWindowEnd === "{{futureReservationWindowEnd}}";
+  if (relativeStart !== relativeEnd) {
+    throw new Error("Relative reservation windows require both start and end");
+  }
+  if (!relativeStart) return variables;
+
+  // Round tomorrow's UTC instant up once, then derive the end from that start.
+  const hourMs = 60 * 60_000;
+  const startMs = Math.ceil((now() + 24 * hourMs) / 60_000) * 60_000;
+  return {
+    ...variables,
+    futureReservationWindowStart: new Date(startMs).toISOString(),
+    futureReservationWindowEnd: new Date(startMs + hourMs).toISOString(),
+  };
+}
+
 export interface SetupExecutorContext {
+  now?: () => number;
   request: APIRequestContext;
   record: (entry: Record<string, unknown>) => void;
 }
@@ -3989,7 +4018,10 @@ export async function runSetup(
     }
 
     const body = setup.body
-      ? materializeValue(setup.body, variables)
+      ? materializeValue(
+          setup.body,
+          setupBodyVariables(setup, variables, context.now ?? Date.now),
+        )
       : undefined;
 
     const setupUrl = new URL(

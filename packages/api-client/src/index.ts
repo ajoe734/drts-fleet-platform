@@ -1,5 +1,9 @@
 import type { TenantInvoiceMailView } from "@drts/contracts";
 import type {
+  OpsRevenueExportDescriptor,
+  OpsRevenueExportQuery,
+} from "@drts/contracts";
+import type {
   VoiceCallbackCreateRequest,
   VoiceContactCorrection,
   VoiceContactRolesView,
@@ -90,6 +94,12 @@ import type {
   CreatePlatformAdminUserCommand,
   CreatePlatformNoticeCommand,
   CreatePlatformPricingRuleCommand,
+  CreateSubsidyDraftCommand,
+  UpdateSubsidyDraftCommand,
+  PublishSubsidyRuleCommand,
+  SubsidyDraft,
+  PublishedSubsidyRule,
+  SubsidyRuleRecord,
   CreatePlatformTenantCommand,
   CreateRegulatoryReportJobCommand,
   CreateReportJobCommand,
@@ -132,11 +142,13 @@ import type {
   DriverRejectTaskCommand,
   DriverStartTaskCommand,
   DriverStatementRecord,
+  DriverTaskListResponse,
   DriverTaskRecord,
   DriverLeaveQueryFilter,
   DriverLeaveRecord,
   DriverQuizAttemptDetail,
   DriverTrainingRecord,
+  UnifiedDriverTaskListResponse,
   UnifiedDriverTaskView,
   EmptyStateEnvelope,
   FleetDriverRosterItem,
@@ -423,7 +435,13 @@ import type {
   UpdateStopPolicyCommand,
   PartnerNotificationDeliveryQuery,
   PartnerNotificationDeliveryRecord,
+  PlatformTenantModule,
 } from "@drts/contracts";
+
+export interface TenantEnabledModulesPayload {
+  tenantId: string;
+  enabledModules: PlatformTenantModule[];
+}
 
 export interface ApiClientConfig {
   baseUrl: string;
@@ -1651,6 +1669,18 @@ export class ApiClient {
     );
   }
 
+  async listDriverTasksWithMeta(filters?: {
+    orderId?: string;
+  }): Promise<DriverTaskListResponse> {
+    const query = filters?.orderId
+      ? `?orderId=${encodeURIComponent(filters.orderId)}`
+      : "";
+    const payload = await this.get<DriverTaskListResponse | DriverTaskRecord[]>(
+      `/api/driver/tasks${query}`,
+    );
+    return Array.isArray(payload) ? { items: payload } : payload;
+  }
+
   async listUnifiedDriverTasks(filters?: {
     driverId?: string;
   }): Promise<UnifiedDriverTaskView[]> {
@@ -1661,6 +1691,25 @@ export class ApiClient {
       ? `/api/driver/task-views?${query}`
       : "/api/driver/task-views";
     return this.getList<UnifiedDriverTaskView>(url);
+  }
+
+  async listUnifiedDriverTasksWithMeta(filters?: {
+    driverId?: string;
+  }): Promise<UnifiedDriverTaskListResponse> {
+    const params = new URLSearchParams();
+    if (filters?.driverId) params.set("driverId", filters.driverId);
+    const query = params.toString();
+    const url = query
+      ? `/api/driver/task-views?${query}`
+      : "/api/driver/task-views";
+    const payload = await this.get<
+      UnifiedDriverTaskListResponse | UnifiedDriverTaskView[]
+    >(url);
+    return Array.isArray(payload) ? { items: payload } : payload;
+  }
+
+  async getDriverTask(taskId: string): Promise<DriverTaskRecord> {
+    return this.get<DriverTaskRecord>(`/api/driver/tasks/${taskId}`);
   }
 
   async getUnifiedDriverTask(
@@ -1696,26 +1745,52 @@ export class ApiClient {
     );
   }
 
-  async acceptTask(taskId: string, command: DriverAcceptTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/accept`, { body: command });
-  }
-
-  async rejectTask(taskId: string, command: DriverRejectTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/reject`, { body: command });
-  }
-
-  async departTask(taskId: string, command: DriverDepartTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/depart`, { body: command });
-  }
-
-  async arrivedPickupTask(taskId: string, command: DriverArrivedPickupCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/arrived_pickup`, {
+  async acceptTask(
+    taskId: string,
+    command: DriverAcceptTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/accept`, {
       body: command,
     });
   }
 
-  async startTask(taskId: string, command: DriverStartTaskCommand) {
-    return this.post(`/api/driver/tasks/${taskId}/start`, { body: command });
+  async rejectTask(
+    taskId: string,
+    command: DriverRejectTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/reject`, {
+      body: command,
+    });
+  }
+
+  async departTask(
+    taskId: string,
+    command: DriverDepartTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/depart`, {
+      body: command,
+    });
+  }
+
+  async arrivedPickupTask(
+    taskId: string,
+    command: DriverArrivedPickupCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(
+      `/api/driver/tasks/${taskId}/arrived_pickup`,
+      {
+        body: command,
+      },
+    );
+  }
+
+  async startTask(
+    taskId: string,
+    command: DriverStartTaskCommand,
+  ): Promise<DriverTaskRecord> {
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/start`, {
+      body: command,
+    });
   }
 
   async completeTask(
@@ -1723,10 +1798,13 @@ export class ApiClient {
     command: DriverCompleteTaskCommand,
     options?: RequestOptions,
   ): Promise<DriverTaskRecord> {
-    return this.post(`/api/driver/tasks/${taskId}/complete`, {
-      body: command,
-      ...(options?.headers ? { headers: options.headers } : {}),
-    });
+    return this.post<DriverTaskRecord>(
+      `/api/driver/tasks/${taskId}/complete`,
+      {
+        body: command,
+        ...(options?.headers ? { headers: options.headers } : {}),
+      },
+    );
   }
 
   // ── Phase 2: Safety Operator ──
@@ -3074,20 +3152,81 @@ export class ApiClient {
 
   // ── Platform Earnings ──
 
-  async getPlatformEarningsSummary(): Promise<PlatformEarningsSummary> {
-    return this.get<PlatformEarningsSummary>("/api/platform-earnings/summary");
+  async getPlatformEarningsSummary(): Promise<
+    PlatformEarningsSummary & { refresh?: UiRefreshMetadata }
+  > {
+    return this.get<PlatformEarningsSummary & { refresh?: UiRefreshMetadata }>(
+      "/api/platform-earnings/summary",
+    );
   }
 
   async getPlatformEarningsByPlatform(
     period?: string,
-  ): Promise<PlatformEarningsByPlatformResponse> {
+  ): Promise<
+    PlatformEarningsByPlatformResponse & { refresh?: UiRefreshMetadata }
+  > {
     const url = period
       ? `/api/platform-earnings/by-platform?period=${encodeURIComponent(period)}`
       : "/api/platform-earnings/by-platform";
-    return this.get<PlatformEarningsByPlatformResponse>(url);
+    return this.get<
+      PlatformEarningsByPlatformResponse & { refresh?: UiRefreshMetadata }
+    >(url);
   }
 
   // ── Reporting & Filing ──
+
+  async getOpsRevenueExportDescriptor(): Promise<OpsRevenueExportDescriptor> {
+    return this.get<OpsRevenueExportDescriptor>(
+      "/api/ops/revenue/export/descriptor",
+    );
+  }
+
+  async downloadOpsRevenueExport(query: OpsRevenueExportQuery): Promise<Blob> {
+    const params = new URLSearchParams({
+      period: query.period,
+      serviceBucket: query.serviceBucket,
+      vehicleId: query.vehicleId,
+      referenceMs: String(query.referenceMs),
+      startMs: String(query.startMs),
+      endMs: String(query.endMs),
+      snapshot: query.snapshot,
+    });
+    const path = `/api/ops/revenue/export?${params}`;
+    const requestPath = this.pathTransform ? this.pathTransform(path) : path;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    try {
+      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+        method: "GET",
+        cache: "no-store",
+        redirect: "error",
+        headers: {
+          ...this.defaultHeaders,
+          Accept: "text/csv",
+          "X-Request-Id": createRequestToken(),
+        },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        const error = parseApiErrorEnvelope(body);
+        throw new ApiClientError({
+          statusCode: response.status,
+          code: error?.code ?? `HTTP_${response.status}`,
+          message: error?.message ?? "Revenue download failed.",
+          retryable: error?.retryable ?? false,
+          rawBody: body,
+        });
+      }
+      const content = await response.blob();
+      if (content.size === 0 || content.type.split(";")[0] !== "text/csv") {
+        throw new Error("Invalid revenue download.");
+      }
+      return content;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
 
   async createReportJob(
     command: CreateReportJobCommand,
@@ -3616,6 +3755,15 @@ export class ApiClient {
 
   async getTenantIntegrationReadinessSummary(): Promise<TenantIntegrationReadinessSummary> {
     return this.getTenantIntegrationReadiness();
+  }
+
+  async getTenantEnabledModules(
+    options?: RequestOptions,
+  ): Promise<TenantEnabledModulesPayload> {
+    return this.get<TenantEnabledModulesPayload>(
+      "/api/tenant/modules",
+      options,
+    );
   }
 
   async getNotificationPreferences(): Promise<TenantNotificationPreferences> {
@@ -4557,6 +4705,54 @@ export class ApiClient {
     return decodeManagedFareVersion(result.data);
   }
 
+  async listSubsidyRules() {
+    return this.getList<SubsidyRuleRecord>("/api/platform-admin/subsidy-rules");
+  }
+
+  async listSubsidyRuleVersions() {
+    return this.getList<PublishedSubsidyRule>(
+      "/api/platform-admin/subsidy-rules/versions",
+    );
+  }
+
+  async createSubsidyDraft(
+    command: CreateSubsidyDraftCommand,
+    idempotencyKey: string,
+  ) {
+    return this.post<SubsidyDraft>("/api/platform-admin/subsidy-rules", {
+      body: command,
+      idempotencyKey,
+    });
+  }
+
+  async updateSubsidyDraft(
+    version: number,
+    command: UpdateSubsidyDraftCommand,
+    idempotencyKey: string,
+  ) {
+    return this.patch<SubsidyDraft>(
+      `/api/platform-admin/subsidy-rules/${version}`,
+      { body: command, idempotencyKey },
+    );
+  }
+
+  async deleteSubsidyDraft(version: number, revision: number) {
+    return this.delete<SubsidyDraft>(
+      `/api/platform-admin/subsidy-rules/${version}?revision=${revision}`,
+    );
+  }
+
+  async publishSubsidyRule(
+    version: number,
+    command: PublishSubsidyRuleCommand,
+    idempotencyKey: string,
+  ) {
+    return this.post<PublishedSubsidyRule>(
+      `/api/platform-admin/subsidy-rules/${version}/publish`,
+      { body: command, idempotencyKey },
+    );
+  }
+
   async listPlatformPricingRules(): Promise<PlatformPricingRuleRecord[]> {
     return this.getList<PlatformPricingRuleRecord>(
       "/api/platform-admin/pricing-rules",
@@ -5042,8 +5238,10 @@ export class ApiClient {
     options?: {
       headers?: Record<string, string>;
     },
-  ) {
-    return this.post<SubmitDriverSosEventResult>("/api/driver/sos-events", {
+  ): Promise<SubmitDriverSosEventResult & { actionReceipt?: ActionReceipt }> {
+    return this.post<
+      SubmitDriverSosEventResult & { actionReceipt?: ActionReceipt }
+    >("/api/driver/sos-events", {
       body: command,
       ...(options?.headers ? { headers: options.headers } : {}),
     });

@@ -15,7 +15,9 @@ import {
 } from "@drts/ui-web";
 import { OpsLeaveStatusChip, OpsLeaveTypeChip } from "./leave-chips";
 import { fmtTaipei, type OpsLeaveRow } from "./leave-types";
-import { LEAVE_OPS_COPY, tLeave } from "./translations";
+import { formatLeaveRange } from "./leave-types";
+import { useTranslation } from "../../lib/i18n";
+import { LEAVE_OPS_TRANSLATIONS } from "./translations";
 
 export interface LeaveDetailViewProps {
   leave: OpsLeaveRow;
@@ -32,6 +34,8 @@ export function LeaveDetailView({
   theme,
   isSubmitting = false,
 }: LeaveDetailViewProps) {
+  const { locale } = useTranslation();
+  const copy = LEAVE_OPS_TRANSLATIONS[locale];
   const [reviewNotes, setReviewNotes] = useState<string>("");
 
   const handleApprove = async () => {
@@ -61,7 +65,7 @@ export function LeaveDetailView({
               <ActionButton
                 disabled={isSubmitting}
                 icon="check"
-                label={isSubmitting ? "處理中…" : "核准"}
+                label={isSubmitting ? copy.processing : copy.approve}
                 onClick={handleApprove}
                 size="md"
                 theme={theme}
@@ -71,7 +75,7 @@ export function LeaveDetailView({
                 danger
                 disabled={isSubmitting}
                 icon="x"
-                label={isSubmitting ? "處理中…" : "駁回"}
+                label={isSubmitting ? copy.processing : copy.reject}
                 onClick={handleReject}
                 size="md"
                 theme={theme}
@@ -80,7 +84,7 @@ export function LeaveDetailView({
             </div>
           ) : undefined
         }
-        subtitle={`${leave.zhRange} · 提交於 ${fmtTaipei(leave.createdAt)} (UTC+8) · ${leave.createdAt} UTC`}
+        subtitle={`${formatLeaveRange(leave.startTime, leave.endTime, locale)} · ${copy.submitted} ${fmtTaipei(leave.createdAt)} (UTC+8) · ${leave.createdAt} UTC`}
         theme={theme}
         title={
           <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
@@ -101,7 +105,7 @@ export function LeaveDetailView({
         }}
       >
         {/* Left Card: 申請內容 */}
-        <Card theme={theme} title={tLeave("requestContentTitle")}>
+        <Card theme={theme} title={copy.requestContentTitle}>
           <DL
             cols={2}
             items={[
@@ -143,13 +147,13 @@ export function LeaveDetailView({
           {leave.status === "pending" ? (
             <div style={{ marginTop: 14 }}>
               <Field
-                hint="選填，核准／駁回皆可填寫；會寫入 ReviewDriverLeaveCommand.reviewNotes（契約未強制駁回必填）"
-                label="審核備註 · reviewNotes"
+                hint={copy.notesHint}
+                label={copy.reviewNotes}
                 theme={theme}
               >
                 <input
                   onChange={(e) => setReviewNotes(e.target.value)}
-                  placeholder={LEAVE_OPS_COPY.reviewNotesPlaceholder}
+                  placeholder={copy.reviewNotesPlaceholder}
                   style={{
                     width: "100%",
                     boxSizing: "border-box",
@@ -198,15 +202,15 @@ export function LeaveDetailView({
 
         {/* Right Card: 班次重疊預覽 */}
         <Card
-          subtitle="核准後才會寫入 DriverLeaveRecord.impactedShiftIds"
+          subtitle={copy.overlapHint}
           theme={theme}
-          title={tLeave("shiftOverlapTitle")}
+          title={copy.shiftOverlapTitle}
         >
           {previewShifts.length === 0 ? (
             <EmptyState
-              body="此區間目前無重疊班次。"
+              body={copy.noOverlapBody}
               theme={theme}
-              title={tLeave("noShiftOverlapTitle")}
+              title={copy.noShiftOverlapTitle}
             />
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -241,7 +245,7 @@ export function LeaveDetailView({
                       fontWeight: 600,
                     }}
                   >
-                    {LEAVE_OPS_COPY.reassignNotice}
+                    {copy.reassignNotice}
                   </span>
                 </div>
               ))}
@@ -249,7 +253,7 @@ export function LeaveDetailView({
           )}
           <div style={{ marginTop: 10 }}>
             <Banner
-              body="核准後同步壓制該司機此區間之派單資格（driver_matching_suppressions），司機端自動下線。"
+              body={copy.dispatchSuppression}
               icon="info"
               theme={theme}
               tone="info"
@@ -269,7 +273,7 @@ export function LeaveDetailView({
               }}
               type="button"
             >
-              {LEAVE_OPS_COPY.backToQueue}
+              {copy.backToQueue}
             </button>
           </div>
         </Card>

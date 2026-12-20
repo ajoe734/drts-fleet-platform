@@ -1,0 +1,209 @@
+import {
+  check,
+  controlledArtifact,
+  digestBytes,
+  hash,
+  manifestBytes,
+  nat,
+  observedShape,
+  oneOf,
+  shape,
+} from "../evidence/format.mjs";
+import { verifyArtifactBytes } from "../evidence/store.mjs";
+import { createCorrelationHasher } from "../evidence/validate.mjs";
+import { decodeWavPcm16 } from "../sip-to-llm-sim/audio-synth.mjs";
+import { analyzeBidirectionalCall } from "./track-analysis.mjs";
+
+const callerSource = "ua_to_pbx_rtp";
+const assistantSource = "pbx_to_ua_rtp";
+const trackRefs = (source) =>
+  shape({
+    source: oneOf(source),
+    wav: controlledArtifact,
+    trace: controlledArtifact,
+  });
+
+function checkCapture(packets, callIdHash, channelIdHash) {
+  check(Array.isArray(packets), "packets", "missing_capture");
+  for (const packet of packets) {
+    check(
+      packet?.callIdHash === callIdHash &&
+        packet.channelIdHash === channelIdHash,
+      "packets",
+      "packet_correlation_mismatch",
+    );
+    check(
+      (packet.direction === "caller" && packet.source === callerSource) ||
+        (packet.direction === "callee" && packet.source === assistantSource),
+      "packets",
+      "packet_source_mismatch",
+    );
+    check(
+      packet.payload instanceof Uint8Array &&
+        Number.isFinite(packet.arrivalMs) &&
+        packet.arrivalMs >= 0,
+      "packets",
+      "invalid_capture_sample",
+    );
+  }
+}
+
+function projectTrack(context, role, direction, counters) {
+  const { media, packets, tracks, id, profile, rtp } = context;
+  const { analysis, description, wavBytes } = tracks[direction];
+  const { channelIdHash } = rtp;
+  const refs = media[role];
+  const path = `media.${role}`;
+  const firstArrival = packets.find((packet) => packet.direction === direction);
+  verifyArtifactBytes(refs.wav, wavBytes);
+  const ssrcHash = id("ssrc", String(analysis.ssrc));
+  const measured = {
+    packets: analysis.receivedPacketCount,
+    payloadBytes: analysis.receivedPacketCount * profile.samplesPerPacket,
+    lostPackets: analysis.lostPacketCount,
+    jitterUs: Math.round(analysis.jitterMs * 1000),
+    ssrcHash,
+  };
+  for (const [field, value] of Object.entries(measured)) {
+    check(
+      counters?.[field] === value,
+      `${path}.${field}`,
+      "rtp_counter_mismatch",
+    );
+  }
+
+  // The first arrival may be later in sequence space than the earliest
+  // frame. Both extrema are relative to this same unwrapped anchor.
+  const timestampAt = (sequence) =>
+    (firstArrival.timestamp +
+      (sequence - firstArrival.sequenceNumber) * profile.samplesPerPacket) >>>
+    0;
+  const span = {
+    firstSequence: analysis.minSequence & 0xffff,
+    lastSequence: analysis.maxSequence & 0xffff,
+    firstTimestamp: timestampAt(analysis.minSequence),
+    lastTimestamp: timestampAt(analysis.maxSequence),
+  };
+  // Each controlled track trace binds the independently collected lifecycle
+  // trace to one call, direction, sample origin and reconstructed WAV.
+  verifyArtifactBytes(
+    refs.trace,
+    manifestBytes({
+      runNamespaceHash: rtp.runNamespaceHash,
+      callIdHash: rtp.callIdHash,
+      channelIdHash,
+      externalMediaIdHash: rtp.externalMediaIdHash,
+      rtpTraceSha256: rtp.trace.sha256,
+      source: refs.source,
+      captureStartedMs: media[`${role}CaptureStartedMs`],
+      ...measured,
+      ...span,
+      wavSha256: refs.wav.sha256,
+    }),
+  );
+
+  const { pcm16Bytes } = decodeWavPcm16(wavBytes);
+  const samples = new DataView(
+    pcm16Bytes.buffer,
+    pcm16Bytes.byteOffset,
+    pcm16Bytes.byteLength,
+  );
+  let zeros = 0;
+  for (let offset = 0; offset < samples.byteLength; offset += 2) {
+    if (samples.getInt16(offset, true) === 0) zeros++;
+  }
+  return {
+    ...measured,
+    channelIdHash,
+    source: refs.source,
+    wav: refs.wav,
+    trace: refs.trace,
+    payloadType: profile.payloadType,
+    ...span,
+    durationMs: description.durationMs,
+    silencePpm: Math.round((zeros * 1_000_000) / (samples.byteLength / 2)),
+    clippedSamples: description.clippedSampleCount,
+  };
+}
+
+/** Project a merged PCMU capture into execution.observed.media. The collector
+ * supplies case-clock observations, controlled objects and independent RTP
+ * counters. No raw packet, run key or reconstructed audio leaves this entry. */
+export function buildTrackEvidence({
+  runKey,
+  runNamespaceHash,
+  correlation,
+  sip,
+  ari,
+  rtp,
+  packets,
+  media,
+}) {
+  const id = createCorrelationHasher(runKey);
+  hash(runNamespaceHash, "runNamespaceHash");
+  hash(correlation?.callIdHash, "correlation.callIdHash");
+  hash(correlation?.channelIdHash, "correlation.channelIdHash");
+  const { callIdHash, channelIdHash } = correlation;
+  observedShape({ sip, ari }, "observed");
+  check(
+    rtp?.runNamespaceHash === runNamespaceHash &&
+      rtp.callIdHash === callIdHash &&
+      sip.callIdHash === callIdHash &&
+      ari.callIdHash === callIdHash &&
+      media?.callIdHash === callIdHash &&
+      ari.channelIdHash === channelIdHash &&
+      rtp.channelIdHash === channelIdHash &&
+      rtp.externalMediaIdHash === ari.externalMediaIdHash &&
+      ari.externalMediaIdHash !== channelIdHash,
+    "rtp",
+    "capture_correlation_mismatch",
+  );
+  controlledArtifact(rtp.trace, "rtp.trace");
+  trackRefs(callerSource)(media.caller, "media.caller");
+  trackRefs(assistantSource)(media.assistant, "media.assistant");
+  nat(media.callerCaptureStartedMs, "media.callerCaptureStartedMs");
+  nat(media.assistantCaptureStartedMs, "media.assistantCaptureStartedMs");
+  checkCapture(packets, callIdHash, channelIdHash);
+  const { profile, tracks } = analyzeBidirectionalCall(packets);
+  check(
+    tracks.caller.description.sha256 !== tracks.callee.description.sha256,
+    "media",
+    "copied_track_audio",
+  );
+  const context = { id, media, packets, tracks, profile, rtp };
+  const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
+  const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
+  const result = { ...media, caller, assistant };
+  observedShape({ media: result }, "observed");
+  const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
+    result;
+  const firstAudio = sip.answeredMs + result.firstAssistantAudioMs;
+  check(
+    callerCaptureStartedMs >= sip.inviteMs &&
+      callerCaptureStartedMs + caller.durationMs <= sip.endedMs &&
+      assistantCaptureStartedMs >= sip.answeredMs &&
+      assistantCaptureStartedMs + assistant.durationMs <= sip.endedMs &&
+      firstAudio >= assistantCaptureStartedMs &&
+      assistantOutput &&
+      firstAudio <= assistantOutput.firstCapturedMs &&
+      assistantOutput.firstCapturedMs < assistantOutput.captureEndedMs &&
+      assistantOutput.captureEndedMs <=
+        assistantCaptureStartedMs + assistant.durationMs,
+    "media",
+    "unbound_capture_window",
+  );
+  const { pcm16Bytes } = decodeWavPcm16(tracks.callee.wavBytes);
+  const offset = (ms) => (ms - assistantCaptureStartedMs) * 16;
+  check(
+    digestBytes(
+      pcm16Bytes.subarray(
+        offset(assistantOutput.firstCapturedMs),
+        offset(assistantOutput.captureEndedMs),
+      ),
+    ) === assistantOutput.pcmSha256,
+    "media.assistantOutput",
+    "segment_digest_mismatch",
+  );
+  // Detach the validated manifest from mutable collector-owned objects.
+  return JSON.parse(manifestBytes(result));
+}

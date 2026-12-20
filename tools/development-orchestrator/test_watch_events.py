@@ -60,7 +60,7 @@ class WatcherBookkeepingTests(unittest.TestCase):
             mock.patch.object(watch_events, "queue_delivery_event", side_effect=AssertionError("watcher should not queue runtime events")),
             mock.patch.object(watch_events, "save_runtime_state"),
         ):
-            changed = watch_events.run_scan(config, state, replay=False, provider_capabilities={})
+            changed = watch_events.run_scan(config, state, replay=False)
 
         self.assertTrue(changed)
         self.assertNotIn("tasks", state)
@@ -212,6 +212,26 @@ class RenderWakeupMessageTests(unittest.TestCase):
             "providers": {agent_id: {"delivery_mode": "claude_cli"}},
         }
 
+    def test_external_ci_wait_yields_owner_slot_without_weakening_review(self) -> None:
+        config = self._config(agent_id="codex2")
+        event = {"task_id": "VOICE-CI-001", "task": {"id": "VOICE-CI-001", "candidate_sha": "a" * 40}}
+        for reason in ("owned_in_progress_dispatch", "acceptance_ready_dispatch", "review_ready_dispatch"):
+            with self.subTest(reason=reason), mock.patch.object(watch_events, "selected_shared_files", return_value=[]):
+                event["reason"] = reason
+                message = watch_events.render_wakeup_message(config, event, "codex2")
+                self.assertIn("本機檢查結束並讀取結果", message)
+                self.assertIn("不要用 `gh run watch`", message)
+                self.assertIn("原 run ID", message)
+                self.assertIn("只剩外部 CI 待查", message)
+                self.assertIn("progress VOICE-CI-001", message)
+                self.assertIn("結束本輪", message)
+                self.assertIn("不得宣告通過", message)
+                if reason == "review_ready_dispatch":
+                    self.assertIn("REVIEWED_SHA", message)
+                    self.assertIn("不要修改檔案", message)
+                else:
+                    self.assertIn("CANDIDATE_SHA", message)
+
     def test_report_only_dispatch_has_no_source_commit_workflow(self) -> None:
         config = self._config(agent_id="gemini")
         event = {"task_id": "REPORT-001", "reason": "owned_in_progress_dispatch",
@@ -249,6 +269,8 @@ class RenderWakeupMessageTests(unittest.TestCase):
         self.assertIn("Task-ID: BE-APR-NOTIFY-001", rendered)
         self.assertIn(str(watch_events.task_board_cli_path()), rendered)
         self.assertIn("tools/development-orchestrator/skills/worker-anchor-commit.md", rendered)
+        self.assertIn("審查退回後，每輪只 push 一次", rendered)
+        self.assertIn("即將 yield 或結束 session 時，先 push 保存進度", rendered)
         self.assertNotIn("{{branch_protocol}}", rendered)
 
     def test_owner_protocol_preserves_published_branch_and_pending_candidate(self) -> None:
@@ -262,12 +284,24 @@ class RenderWakeupMessageTests(unittest.TestCase):
         with mock.patch.object(watch_events, "selected_shared_files", return_value=[]):
             rendered = watch_events.render_wakeup_message(config, event, "codex2")
 
+        self.assertIn("--wait-for-task", rendered)
+        self.assertIn("--candidate-ci", rendered)
+        self.assertNotIn("Supervisor --candidate-ci", rendered)
+        event["reason"] = "review_ready_dispatch"
+        event["task"]["candidate_sha"] = "a" * 40
+        with mock.patch.object(watch_events, "selected_shared_files", return_value=[]):
+            review = watch_events.render_wakeup_message(config, event, "codex2")
+        self.assertNotIn("--wait-for-task", review)
+        self.assertNotIn("--candidate-ci", review)
         self.assertIn("refs/remotes/origin/codex2/uv-exec-015", rendered)
         self.assertIn("--track origin/codex2/uv-exec-015", rendered)
         self.assertIn("正在 review 或 CI 的候選保留原 SHA 等待結果", rendered)
         self.assertIn("包括 anchor commit）不得 rebase/amend 或 force push", rendered)
         self.assertIn("git merge origin/dev", rendered)
         self.assertIn("只有確認從未發布、沒有 PR/candidate", rendered)
+        self.assertIn("gh pr create --draft --base dev", rendered)
+        self.assertIn("不要在 handoff 前等它", rendered)
+        self.assertNotIn("gh pr create --draft", review)
         self.assertNotIn("git fetch origin && git rebase", rendered)
 
     def test_branch_setup_recovers_remote_anchor_when_local_branch_is_missing(self) -> None:

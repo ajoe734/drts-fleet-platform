@@ -11,7 +11,9 @@ import {
 } from "@drts/ui-web";
 import { OpsLeaveStatusChip, OpsLeaveTypeChip } from "./leave-chips";
 import { fmtTaipei, type OpsLeaveRow } from "./leave-types";
-import { LEAVE_OPS_COPY, tLeave } from "./translations";
+import { formatLeaveRange } from "./leave-types";
+import { useTranslation } from "../../lib/i18n";
+import { LEAVE_OPS_TRANSLATIONS } from "./translations";
 
 export interface LeaveHistoryViewProps {
   rows: OpsLeaveRow[];
@@ -24,6 +26,8 @@ export function LeaveHistoryView({
   theme,
   onSelectLeave,
 }: LeaveHistoryViewProps) {
+  const { locale } = useTranslation();
+  const copy = LEAVE_OPS_TRANSLATIONS[locale];
   const [dateFilter, setDateFilter] = useState("all");
   const [decisionFilter, setDecisionFilter] = useState("all");
 
@@ -35,12 +39,12 @@ export function LeaveHistoryView({
 
   const columns: CanvasTableColumn<OpsLeaveRow>[] = [
     {
-      h: "司機",
+      h: copy.driver,
       w: 150,
       r: (r) => <span style={{ fontWeight: 600 }}>{r.driver}</span>,
     },
     {
-      h: "申請單",
+      h: copy.request,
       w: 110,
       mono: true,
       r: (r) => (
@@ -57,30 +61,30 @@ export function LeaveHistoryView({
       ),
     },
     {
-      h: "假別",
+      h: copy.type,
       w: 110,
       r: (r) => <OpsLeaveTypeChip theme={theme} type={r.leaveType} />,
     },
     {
-      h: "結果",
+      h: copy.result,
       w: 110,
       r: (r) => <OpsLeaveStatusChip theme={theme} status={r.status} />,
     },
     {
-      h: "時段（UTC+8）",
+      h: copy.periodTaipei,
       w: 220,
-      r: (r) => r.zhRange,
+      r: (r) => formatLeaveRange(r.startTime, r.endTime, locale),
     },
     {
-      h: "審核人",
+      h: copy.reviewer,
       w: 150,
       r: (r) =>
         r.reviewedByPrincipalId || (
-          <span style={{ color: theme.textDim }}>{LEAVE_OPS_COPY.withdrawnByDriver}</span>
+          <span style={{ color: theme.textDim }}>{copy.withdrawnByDriver}</span>
         ),
     },
     {
-      h: "審核時間（UTC+8）",
+      h: copy.reviewedAt,
       w: 150,
       r: (r) =>
         r.reviewedAt ? (
@@ -103,7 +107,7 @@ export function LeaveHistoryView({
         ),
     },
     {
-      h: "備註",
+      h: copy.notes,
       w: 240,
       r: (r) => r.reviewNotes || <span style={{ color: theme.textDim }}>—</span>,
     },
@@ -126,9 +130,9 @@ export function LeaveHistoryView({
               }}
               value={dateFilter}
             >
-              <option value="all">{LEAVE_OPS_COPY.timeRangeAll}</option>
-              <option value="month">{LEAVE_OPS_COPY.timeRangeMonth}</option>
-              <option value="week">{LEAVE_OPS_COPY.timeRangeWeek}</option>
+              <option value="all">{copy.timeRangeAll}</option>
+              <option value="month">{copy.timeRangeMonth}</option>
+              <option value="week">{copy.timeRangeWeek}</option>
             </select>
             <select
               onChange={(e) => setDecisionFilter(e.target.value)}
@@ -142,24 +146,24 @@ export function LeaveHistoryView({
               }}
               value={decisionFilter}
             >
-              <option value="all">{LEAVE_OPS_COPY.decisionAll}</option>
-              <option value="approved">{LEAVE_OPS_COPY.decisionApproved}</option>
-              <option value="rejected">{LEAVE_OPS_COPY.decisionRejected}</option>
-              <option value="withdrawn">{LEAVE_OPS_COPY.decisionWithdrawn}</option>
+              <option value="all">{copy.decisionAll}</option>
+              <option value="approved">{copy.decisionApproved}</option>
+              <option value="rejected">{copy.decisionRejected}</option>
+              <option value="withdrawn">{copy.decisionWithdrawn}</option>
             </select>
           </div>
         }
-        subtitle="已決定 / 已終態假單稽核紀錄 — approved / rejected / withdrawn"
+        subtitle={copy.historySubtitle}
         theme={theme}
-        title={tLeave("historyTitle")}
+        title={copy.historyTitle}
       />
 
       <div style={{ padding: 24 }}>
         {filteredRows.length === 0 ? (
           <EmptyState
-            body="此篩選條件下沒有歷史紀錄。"
+            body={copy.emptyHistoryBody}
             theme={theme}
-            title={tLeave("noHistoryTitle")}
+            title={copy.noHistoryTitle}
           />
         ) : (
           <Card padding={0} theme={theme}>

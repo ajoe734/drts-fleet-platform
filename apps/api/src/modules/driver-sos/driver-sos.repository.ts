@@ -10,6 +10,11 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
+import {
+  parsePersistedSuppressionRow,
+  toPersistedSuppressionJsonb,
+  type PersistedDriverMatchingSuppression,
+} from "../incident/driver-ops-instruction";
 
 type DriverSosQueryExecutor = {
   query<T extends QueryResultRow>(
@@ -88,6 +93,7 @@ export interface PersistDriverSosSubmission {
   urgentAlertOutbox: DriverSosUrgentAlertOutboxRecord;
   incident: IncidentRecord;
   incidentTimelines: readonly IncidentTimelineEntry[];
+  persistedSuppression?: PersistedDriverMatchingSuppression | null;
 }
 
 export interface PersistDriverSosSubmissionResult extends PersistDriverSosSubmission {
@@ -483,8 +489,17 @@ export class DriverSosRepository {
       );
     }
 
-    const suppression = incident.matchingSuppression;
-    if (suppression && incident.relatedDriverId) {
+    const persistedSuppression =
+      submission.persistedSuppression ??
+      (incident.matchingSuppression && incident.relatedDriverId
+        ? parsePersistedSuppressionRow({
+            source_incident_id: incident.incidentId,
+            driver_id: incident.relatedDriverId,
+            updated_at: incident.updatedAt,
+            record: incident.matchingSuppression,
+          })
+        : null);
+    if (persistedSuppression && incident.relatedDriverId) {
       await executor.query(
         `
           INSERT INTO ops.phase1_driver_matching_suppressions (
@@ -509,12 +524,12 @@ export class DriverSosRepository {
         [
           incident.incidentId,
           incident.relatedDriverId,
-          suppression.active,
-          suppression.reasonCode,
-          suppression.expiresAt,
-          suppression.liftedAt,
+          persistedSuppression.active,
+          persistedSuppression.reasonCode,
+          persistedSuppression.expiresAt,
+          persistedSuppression.liftedAt,
           incident.updatedAt,
-          JSON.stringify(suppression),
+          JSON.stringify(toPersistedSuppressionJsonb(persistedSuppression)),
         ],
       );
     }

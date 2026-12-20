@@ -730,11 +730,18 @@ describe("locale intent and source mapping", () => {
       }
     }
     expect(Object.keys(plan.recipes)).toHaveLength(10);
-    expect(cases(manifest)).toHaveLength(26832);
-    const required = new Set(cases(manifest).map(recipeKey));
-    expect(required.size).toBe(4472);
+    // Each screen-role pair needs eight UI states, two locales and three widths.
+    const expectedRecipes = manifest.screens.reduce(
+      (count, screen) => count + screen.roles.length * 8,
+      0,
+    );
+    expect(expectedRecipes).toBeGreaterThanOrEqual(4472);
+    const inventoryCases = cases(manifest);
+    expect(inventoryCases).toHaveLength(expectedRecipes * 2 * 3);
+    const required = new Set(inventoryCases.map(recipeKey));
+    expect(required.size).toBe(expectedRecipes);
     expect([...required].filter((key) => !plan.recipes[key])).toHaveLength(
-      4462,
+      expectedRecipes - Object.keys(plan.recipes).length,
     );
     expect(plan.approvalRef).toBe("");
     expect(plan.expiresAt).toBe("1970-01-01T00:00:00Z");
