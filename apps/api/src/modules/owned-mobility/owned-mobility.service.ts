@@ -6244,13 +6244,7 @@ export class OwnedMobilityService
         // Legacy direct callers open jobs synchronously without a settings
         // reader. They do not run automatic offer selection. Keep the original
         // write tracking for cancellation and the HTTP job acknowledgement.
-        if (
-          !this.driverSettingsService &&
-          !options?.autonomous &&
-          (!prepared.shouldPersistOrder ||
-            !options?.required ||
-            !repository?.isEnabled?.())
-        ) {
+        if (!this.driverSettingsService && !options?.autonomous) {
           const pending = this.persistChanges(
             {
               ...prepared.changes,
