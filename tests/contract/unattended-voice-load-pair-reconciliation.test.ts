@@ -57,6 +57,7 @@ type Options = {
   changeRuntime?: boolean;
   reverseCases?: boolean;
   missingTiming?: boolean;
+  noSources?: boolean;
 };
 function fixture(
   keys: ReturnType<typeof signers>,
@@ -71,6 +72,7 @@ function fixture(
     changeRuntime,
     reverseCases,
     missingTiming,
+    noSources,
   }: Options = {},
 ) {
   const dir = mkdtempSync(join(scratch, "run-"));
@@ -284,7 +286,7 @@ function fixture(
     write("authority", envelope(approval, authority.privateKey)),
     "--hosted-evidence",
     write("report", envelope(report, executor.privateKey)),
-    ...records,
+    ...(noSources ? [] : records),
   ];
 
   const output = join(dir, "result");
@@ -327,5 +329,198 @@ describe("UV-EXEC-028-DEV-2 offline load inputs", () => {
     expect(n.holdout_sha256).toBe(burst.holdout_sha256);
     expect(n.policy_sha256).toBe(burst.policy_sha256);
     expect(n.input_manifest_sha256).not.toBe(burst.input_manifest_sha256);
+  });
+});
+
+type Run = ReturnType<typeof fixture>;
+const cli = join(
+  root,
+  "operations/verification/unattended-voice-load-pair-reconciliation.mjs",
+);
+const group = (run: Run) => ["--input", run.output, ...run.args];
+function check(
+  n: Run,
+  burst?: Run,
+  pass = false,
+  args = [...group(n), ...(burst ? group(burst) : [])],
+) {
+  const result = spawnSync(process.execPath, [cli, ...args], {
+    env: {
+      ...n.env,
+      UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY_N:
+        n.env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY,
+      UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY_BURST:
+        burst?.env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY,
+      TMPDIR: scratch,
+    },
+    encoding: "utf8",
+    timeout: 12000,
+  });
+  expect(result.stderr).toBe("");
+  expect(result.status, result.stdout.slice(0, 500)).toBe(pass ? 0 : 1);
+  const output = JSON.parse(result.stdout);
+  expect(output).toMatchObject({
+    mode: "offline_load_pair_reconciliation",
+    synthetic_or_offline: true,
+    scoring_status: "pending_source_verification",
+    comparable_inputs: pass,
+    actual_concurrency: "unknown",
+    live_outcomes: "unknown",
+    degradation: "unknown",
+  });
+  expect(result.stdout).not.toMatch(
+    /AUTH-UV|call-|batch-|PUBLIC KEY|live_pstn|booked|amount_micros|latency_p|actual_cost|secret|uv-load-pair-/,
+  );
+  return output;
+}
+
+describe("UV-EXEC-028-DEV-2 pair CLI", () => {
+  it("pairs all profiles by ID and cases by scenario in either input order", () => {
+    const keys = signers();
+    const profiles = [
+      "twm_llm_twm",
+      "openai_realtime",
+      "gemini_live",
+      "openai_provider_direct_sip",
+    ];
+    const n = fixture(keys, 1, { profiles });
+    const burst = fixture(keys, 1.5, {
+      profiles: [...profiles].reverse(),
+      reverseCases: true,
+      missingTiming: true,
+      attempt: 2,
+    });
+    const pair = check(n, burst, true);
+    expect(check(n, burst, true, [...group(burst), ...group(n)])).toEqual(pair);
+    expect(pair.runs).toHaveLength(2);
+    for (const [index, { result }] of [n, burst].entries()) {
+      expect(pair.runs[index]).toMatchObject({
+        run: result.run,
+        load_multiplier: result.load_multiplier,
+        authorization_sha256: result.authorization_sha256,
+        measurement_sha256: result.measurement_sha256,
+        source_registry_sha256: result.source_registry_sha256,
+      });
+    }
+    expect(pair.distinct_runs).toBe(true);
+    expect(pair.checks).toEqual({
+      schema_version: "match",
+      environment: "match",
+      candidate_sha: "match",
+      workflow_sha: "match",
+      holdout_sha256: "match",
+      policy_sha256: "match",
+      input_manifest_sha256: "match",
+    });
+    expect(
+      pair.profiles.map((p: { candidate_id: string }) => p.candidate_id),
+    ).toEqual([...profiles].sort());
+    for (const p of pair.profiles) {
+      expect(p.status).toBe("match");
+      expect(p.samples).toHaveLength(30);
+      expect(p.n).toMatchObject({
+        sample_count: 30,
+        missing_sources: ["gcp", "human"],
+      });
+      expect(p.burst.sample_count).toBe(30);
+      expect(p.samples[0]).toEqual({
+        scenario_id: "UV-HOLD-001",
+        input_audio_sha256: "match",
+        n_reported: ["first_audio_ms"],
+        burst_reported: [],
+      });
+      expect(p.samples[1].burst_reported).toEqual(["first_audio_ms"]);
+    }
+  });
+
+  it("identifies the specific changed audio even with both usage ledgers reconciled", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5, { changeAudio: true, reverseCases: true });
+    const pair = check(n, burst);
+    expect(pair.checks.input_manifest_sha256).toBe("mismatch");
+    expect(check(n, burst, false, [...group(burst), ...group(n)])).toEqual(
+      pair,
+    );
+    for (const p of pair.profiles) {
+      expect(p.profile).toBe("match");
+      expect(p.status).toBe("mismatch");
+      expect(p.samples[0]).toMatchObject({
+        scenario_id: "UV-HOLD-001",
+        input_audio_sha256: "mismatch",
+      });
+      expect(p.samples[1].input_audio_sha256).toBe("match");
+    }
+  });
+
+  it("distinguishes missing profiles from changed runtime versions", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5, {
+      profiles: ["openai_realtime", "gemini_live"],
+      changeRuntime: true,
+    });
+    expect(check(n, burst).profiles).toMatchObject([
+      { candidate_id: "gemini_live", n: null, status: "unknown" },
+      {
+        candidate_id: "openai_realtime",
+        profile: "mismatch",
+        status: "mismatch",
+      },
+      { candidate_id: "twm_llm_twm", burst: null, status: "unknown" },
+    ]);
+  });
+
+  it.each([
+    ["candidate_sha", { candidate: "c".repeat(40) }],
+    ["workflow_sha", { workflow: "e".repeat(40) }],
+  ] as const)(
+    "blocks separately authorized runs with different %s",
+    (key, options) => {
+      const keys = signers();
+      expect(
+        check(fixture(keys, 1), fixture(keys, 1.5, options)).checks[key],
+      ).toBe("mismatch");
+    },
+  );
+
+  it.each([1, 2])("rejects a reused run ID even at attempt %i", (attempt) => {
+    const keys = signers();
+    expect(
+      check(fixture(keys, 1), fixture(keys, 1.5, { runId: "123", attempt }))
+        .distinct_runs,
+    ).toBe(false);
+  });
+
+  it("reports absent, duplicate and unsupported loads without guessing sides", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const single = check(n);
+    expect(single.missing_loads).toEqual([1.5]);
+    expect(single.checks.candidate_sha).toBe("unknown");
+    expect(single.profiles[0]).toMatchObject({
+      status: "unknown",
+      burst: null,
+    });
+    expect(check(n, n)).toMatchObject({
+      duplicate_loads: [1],
+      missing_loads: [1.5],
+    });
+    expect(check(n, fixture(keys, 2)).runs).toContainEqual(
+      expect.objectContaining({ reason: "invalid_load" }),
+    );
+  });
+
+  it("keeps signed executor evidence without source receipts pending", () => {
+    const keys = signers();
+    const burst = fixture(keys, 1.5, { noSources: true });
+    const pair = check(fixture(keys, 1), burst);
+    expect(pair.runs[1]).toMatchObject({
+      status: "pending_source_verification",
+      source_registry_sha256: null,
+      missing: ["carrier", "provider", "gcp", "human"],
+    });
+    expect(pair.profiles[0].status).toBe("unknown");
+    expect(pair.profiles[0].samples[0].input_audio_sha256).toBe("unknown");
   });
 });
