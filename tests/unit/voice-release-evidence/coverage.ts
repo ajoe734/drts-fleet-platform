@@ -634,7 +634,8 @@ function measurementClaims(
     for (const entry of Array.isArray(values) ? values : [values]) {
       if (typeof entry !== "string") continue;
       const parsed = claim(entry);
-      const header = parsed?.key === "level" || parsed?.key === "evidence_class";
+      const header =
+        parsed?.key === "level" || parsed?.key === "evidence_class";
       if (header && !inHeader) group = undefined;
       inHeader = header;
       if (!group) {
@@ -671,22 +672,43 @@ function measurementClaims(
   return groups;
 }
 
+// A matching ref or digest binds the whole section, including conflicting
+// claims. A different primary can be an independent attempt on the same
+// workflow. With no primary, use the test run, never the deployment run.
+function appliesToAttempt(group: Measurement, receipt: LevelReceipt | NonPass) {
+  const { levels, claims } = group;
+  if (levels.size && !levels.has(receipt.level)) return false;
+  const primary = claims.filter(({ key }) => primaryKey(key));
+  if (levels.size && primary.length)
+    return primary.some(
+      ({ key, value }) => receipt.artifact?.[primaryKey(key)!] === value,
+    );
+  const runs = claims.filter(({ key }) => key === "run_id");
+  return !runs.length || runs.some(({ value }) => value === receipt.run_id);
+}
+
 function measurementGaps(
   groups: Measurement[],
   receipt: LevelReceipt | NonPass,
   pins: ReadonlyMap<string, string | undefined>,
 ) {
   const gaps: string[] = [];
-  for (const { claims, levels } of groups) {
+  for (const group of groups) {
+    const { claims, levels } = group;
     const bound = levels.has(receipt.level);
     // All declared selectors must agree. Reject both sides of a cross-use
     // even when one receipt's ref and the other's digest each exist.
     if (bound && levels.size > 1) gaps.push("artifact_binding");
-    const samePrimary = claims.some(({ key, value }) => {
-      const part = primaryKey(key);
-      return part && receipt.artifact?.[part] === value;
-    });
+    if (!appliesToAttempt(group, receipt)) continue;
     const unique = required.get(receipt.case_id)!.length === 1;
+    const deploymentBound =
+      bound ||
+      unique ||
+      claims.some(
+        ({ key, value }) =>
+          (key === "deployment.run_id" || key === "deployment_run_id") &&
+          value === receipt.deployment?.run_id,
+      );
     for (const { key, value } of claims) {
       if (
         key === "environment" &&
@@ -697,36 +719,32 @@ function measurementGaps(
         gaps.push(key);
       // Optional deployment versions are pinned even when the short
       // receipt omits them. checkDeployment checks the readback against F.
-      if (bound && key.startsWith("deployment.")) {
+      if (deploymentBound && key.startsWith("deployment.")) {
         const name = key.slice("deployment.".length);
         if (
+          !receipt.deployment ||
           (pins.has(name) && value !== pins.get(name)) ||
           (name === "product_ref" && value !== receipt.product_ref)
         )
           gaps.push("deployment");
       }
-      // Other attempts, including an independent SIP trace, may coexist.
-      // Only this primary identifies the test run and provider path.
-      if (!samePrimary) continue;
-      const part = primaryKey(key);
-      if (part && receipt.artifact?.[part] !== value)
-        gaps.push("artifact_binding");
-      if (
-        key === "provider_path" &&
-        receipt.level === "D2_formal_composition_live_provider" &&
-        value !== receipt.provider_path
-      )
-        gaps.push(key);
-      if (key === "run_id" && value !== receipt.run_id) gaps.push(key);
       // checkDeployment verifies these two receipt values against the
       // independent product-scoped readback, separately from F and test run.
       if (
-        ((key === "deployment.run_id" || key === "deployment_run_id") &&
+        deploymentBound &&
+        (((key === "deployment.run_id" || key === "deployment_run_id") &&
           value !== receipt.deployment?.run_id) ||
-        ((key === "deployed_sha" || key === "deployment.deployed_sha") &&
-          value !== receipt.deployment?.deployed_sha)
+          ((key === "deployed_sha" || key === "deployment.deployed_sha") &&
+            value !== receipt.deployment?.deployed_sha))
       )
         gaps.push("deployment");
+      if (!bound) continue;
+      const part = primaryKey(key);
+      if (part && receipt.artifact?.[part] !== value)
+        gaps.push("artifact_binding");
+      if (key === "provider_path" && value !== receipt.provider_path)
+        gaps.push(key);
+      if (key === "run_id" && value !== receipt.run_id) gaps.push(key);
     }
   }
   return gaps;
@@ -896,6 +914,7 @@ function ownerAdjudicatesOutcome(
 function effectGaps(
   spec: (typeof catalog.cases)[number],
   level: Level,
+  receipt: LevelReceipt | NonPass | undefined,
   groups: Measurement[],
   media: string | null | undefined,
 ) {
@@ -903,7 +922,8 @@ function effectGaps(
   // cannot borrow another layer's result or spread its non-execution.
   const entriesFor = (field: Measurement["field"]) =>
     groups.flatMap((group) =>
-      group.field === field && (!group.levels.size || group.levels.has(level))
+      group.field === field &&
+      (receipt ? appliesToAttempt(group, receipt) : !group.levels.size)
         ? group.entries
         : [],
     );
@@ -1327,6 +1347,7 @@ export function reconcileReleaseCoverage(
           ...effectGaps(
             spec,
             level,
+            source,
             observations[0]!.claims,
             record.observed_effects?.media_and_handoff_verified,
           ),
