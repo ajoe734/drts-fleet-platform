@@ -5333,3 +5333,112 @@ test("PR #4193 round-9 #1: lost-reply restart reconcileFault requires strictly p
     }
   }
 });
+
+test("PR #4193 round-10 #1: lost-reply restart reconcileFault rejects recovery checked_non_echo backed only by same-ms or late-reordered callee frames", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const newId = "9".repeat(64);
+  const newGen = 8;
+  const runRestart = async (kind, label, mutateCap, withCount) => {
+    const restartH = buildRestartConversationHarness(kind, 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+    const cap = restartH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap, restartH.trigger);
+    const observed = restartH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (!withCount) {
+      delete observed.recovery.receivedFrameCount;
+    }
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: restartH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return rRestart;
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const source of ["silent", "dc", "valid"]) {
+        for (const mode of ["early", "tie", "late", "reorder"]) {
+          const tag = `r10_restart:${kind}:${withCount}:${source}:${mode}`;
+          const t = await runRestart(
+            kind,
+            tag,
+            (cap, trigger) => {
+              const c = byDir(cap, "caller");
+              const d = byDir(cap, "callee");
+              const a = d[5];
+              const b = c[5];
+              for (const p of d.slice(4)) {
+                p.attribution = {
+                  callIdHash: trigger.callIdHash,
+                  playbackIdHash: newId,
+                  playbackGeneration: newGen,
+                };
+                p.payload =
+                  p === a || source === "valid"
+                    ? sineMuLawPayload(660)
+                    : source === "dc"
+                      ? new Uint8Array(160).fill(0x41)
+                      : silence();
+              }
+              b.payload = sineMuLawPayload(900);
+              b.speech = {
+                speechCandidate: true,
+                likelyEcho: false,
+                echoChecked: true,
+                referencePlaybackIdHash: newId,
+                referencePlaybackGeneration: newGen,
+              };
+              if (mode === "early") a.arrivalMs = 99;
+              if (mode === "late" || mode === "reorder") b.arrivalMs = 99;
+              if (mode === "reorder") swapSeqTs(a, d[4]);
+              sortPkts(cap.packets);
+              if (mode === "tie") {
+                const ix = cap.packets.indexOf(a);
+                assert.equal(cap.packets[ix + 1], b);
+                cap.packets.splice(ix, 2, b, a);
+              }
+            },
+            withCount,
+          );
+          const pass = source === "valid" || mode === "early";
+          if (pass) {
+            assert.equal(t.status, "succeeded", tag);
+          } else {
+            assert.equal(t.ok, false, tag);
+            assert.equal(t.status, "unknown", tag);
+          }
+        }
+      }
+    }
+  }
+});

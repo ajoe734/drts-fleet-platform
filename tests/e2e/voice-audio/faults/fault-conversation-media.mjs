@@ -615,16 +615,113 @@ function verifyCallerEchoObservations({
       }
 
       if (speech.echoChecked) {
-        if (refInfo === null) {
+        // Positive provenance for echoChecked=true, likelyEcho=false requires
+        // strictly prior callee frames (arrivalMs < entry.arrivalMs);
+        // simultaneous or late-reordered frames may only reveal contradictions,
+        // never establish reliable non-echo verification.
+        const calleeStrictlyBeforeEntry = allCalleeEntries.filter(
+          (c) => c.arrivalMs < entry.arrivalMs && c.packet.attribution,
+        );
+        const priorRef = resolveEchoReference(
+          entry,
+          calleeStrictlyBeforeEntry,
+          trigger,
+          allowFallbackLatestRef,
+        );
+        const latestPriorCallee = latestAttributedPlayback(
+          calleeStrictlyBeforeEntry,
+        );
+        const priorTargetRef = priorRef ?? latestPriorCallee;
+        const priorRefInfo = priorTargetRef
+          ? analyzeCapturedEchoReference(
+              calleeStrictlyBeforeEntry,
+              priorTargetRef,
+            )
+          : null;
+        if (priorRefInfo === null) {
           return makeFail(
             stage,
             "missing_echo_observations",
             faultVerified,
-            ["audible_assistant_playback_before_echo"],
+            [
+              "audible_assistant_playback_before_echo",
+              ...(stage === "recovery" ? ["echo_checked_recovery_frames"] : []),
+            ],
             measured,
           );
         }
-        if (observedEcho === undefined) {
+        const widerPriorTargetEcho =
+          targetRef !== null &&
+          samePlayback(
+            priorTargetRef,
+            targetRef.playbackIdHash,
+            targetRef.playbackGeneration,
+          )
+            ? observedEcho
+            : analyzeCapturedEchoReference(
+                calleeForEntry,
+                priorTargetRef,
+              )?.combinedRef.isLikelyEcho(pcmSamples);
+        let observedPriorNonEcho;
+        if (priorRefInfo.hasSequenceGap) {
+          // Legitimate reorder only (real gaps were already rejected by
+          // hasIncompleteReference above). Never stitch across a gap and never
+          // let prior-generation history qualify target audibility: require at
+          // least one contiguous strictly-prior target run to return false,
+          // no run to return true, and the complete wider reference to return false.
+          const targetResults = priorRefInfo.targetOnlyRefs.map((r) =>
+            r.isLikelyEcho(pcmSamples),
+          );
+          if (targetResults.some((res) => res === true)) {
+            observedPriorNonEcho = true;
+          } else if (
+            widerPriorTargetEcho === false &&
+            targetResults.some((res) => res === false)
+          ) {
+            observedPriorNonEcho = false;
+          } else {
+            observedPriorNonEcho = undefined;
+          }
+        } else {
+          observedPriorNonEcho =
+            priorRefInfo.combinedRef.isLikelyEcho(pcmSamples);
+        }
+        if (observedPriorNonEcho === true) {
+          return makeFail(
+            stage,
+            "contradictory_echo_observation",
+            faultVerified,
+            [],
+            measured,
+          );
+        }
+        if (
+          observedPriorNonEcho === undefined ||
+          widerPriorTargetEcho === undefined
+        ) {
+          const hasAudiblePriorTarget = calleeStrictlyBeforeEntry.some(
+            (c) =>
+              samePlayback(
+                c.packet.attribution,
+                priorTargetRef.playbackIdHash,
+                priorTargetRef.playbackGeneration,
+              ) && isAudibleFrame(c.packet, profile),
+          );
+          if (!hasAudiblePriorTarget) {
+            return makeFail(
+              stage,
+              "missing_echo_observations",
+              faultVerified,
+              [
+                "audible_assistant_playback_before_echo",
+                "reliable_echo_reference_observation",
+                stage === "recovery"
+                  ? "echo_checked_recovery_frames"
+                  : "verified_echo_frame_in_fault_window",
+              ],
+              measured,
+            );
+          }
           return makeFail(
             stage,
             "unreliable_echo_observation",
@@ -2326,12 +2423,23 @@ function assessBargeInMedia({
       entry.packet.speech;
     if (referencePlaybackIdHash === undefined) continue;
     const isFresh = entry.seq > maxPreRecoveryCallerSeq;
-    const calleeUpToEntry = upToRecoveryCalleeEntries.filter(
-      (c) => c.arrivalMs <= entry.arrivalMs && c.packet.attribution,
+    const calleeBeforeEntry = upToRecoveryCalleeEntries.filter(
+      (c) => c.arrivalMs < entry.arrivalMs && c.packet.attribution,
     );
+    const calleeAtSameMs = upToRecoveryCalleeEntries.filter(
+      (c) => c.arrivalMs === entry.arrivalMs && c.packet.attribution,
+    );
+    const latestAtSameMs = latestAttributedPlayback(calleeAtSameMs);
+    const matchesSameMsLatest =
+      latestAtSameMs !== null &&
+      samePlayback(
+        latestAtSameMs,
+        referencePlaybackIdHash,
+        referencePlaybackGeneration,
+      );
     if (
       referencePlaybackGeneration < trigger.playbackGeneration ||
-      calleeUpToEntry.length === 0
+      (calleeBeforeEntry.length === 0 && !matchesSameMsLatest)
     ) {
       return makeFail(
         "recovery",
@@ -2341,20 +2449,17 @@ function assessBargeInMedia({
         measured,
       );
     }
-    const hasAudibleRef = calleeUpToEntry.some(
-      (c) =>
-        samePlayback(
-          c.packet.attribution,
-          referencePlaybackIdHash,
-          referencePlaybackGeneration,
-        ) && isAudibleFrame(c.packet, profile),
-    );
-    const latestCallee = calleeUpToEntry[calleeUpToEntry.length - 1];
-    const matchesLatest = samePlayback(
-      latestCallee.packet.attribution,
-      referencePlaybackIdHash,
-      referencePlaybackGeneration,
-    );
+    const latestCallee =
+      calleeBeforeEntry.length > 0
+        ? calleeBeforeEntry[calleeBeforeEntry.length - 1]
+        : null;
+    const matchesLatest =
+      latestCallee !== null &&
+      samePlayback(
+        latestCallee.packet.attribution,
+        referencePlaybackIdHash,
+        referencePlaybackGeneration,
+      );
     const matchesFaultActive =
       latestFaultCallee !== null &&
       samePlayback(
@@ -2363,8 +2468,11 @@ function assessBargeInMedia({
         referencePlaybackGeneration,
       );
     if (
-      !hasAudibleRef ||
-      !(matchesLatest || (!isFresh && matchesFaultActive))
+      !(
+        matchesLatest ||
+        (!isFresh && matchesFaultActive) ||
+        matchesSameMsLatest
+      )
     ) {
       return makeFail(
         "recovery",
@@ -3099,15 +3207,26 @@ function assessEchoMedia({
   const latestFaultCallee = latestAttributedPlayback(faultCalleeEntries);
   for (const entry of allRecoveryWindowCallerEntries) {
     const isFresh = entry.seq > maxPreRecoveryCallerSeq;
-    const calleeUpToEntry = upToRecoveryCalleeEntries.filter(
-      (c) => c.arrivalMs <= entry.arrivalMs,
+    const calleeBeforeEntry = upToRecoveryCalleeEntries.filter(
+      (c) => c.arrivalMs < entry.arrivalMs,
+    );
+    const calleeAtSameMs = upToRecoveryCalleeEntries.filter(
+      (c) => c.arrivalMs === entry.arrivalMs,
     );
     const { referencePlaybackIdHash, referencePlaybackGeneration } =
       entry.packet.speech;
     if (referencePlaybackIdHash !== undefined) {
+      const latestAtSameMs = latestAttributedPlayback(calleeAtSameMs);
+      const matchesSameMsLatest =
+        latestAtSameMs !== null &&
+        samePlayback(
+          latestAtSameMs,
+          referencePlaybackIdHash,
+          referencePlaybackGeneration,
+        );
       if (
         referencePlaybackGeneration < trigger.playbackGeneration ||
-        calleeUpToEntry.length === 0
+        (calleeBeforeEntry.length === 0 && !matchesSameMsLatest)
       ) {
         return makeFail(
           "recovery",
@@ -3117,20 +3236,17 @@ function assessEchoMedia({
           measured,
         );
       }
-      const hasAudibleRef = calleeUpToEntry.some(
-        (c) =>
-          samePlayback(
-            c.packet.attribution,
-            referencePlaybackIdHash,
-            referencePlaybackGeneration,
-          ) && isAudibleFrame(c.packet, profile),
-      );
-      const latestCallee = calleeUpToEntry[calleeUpToEntry.length - 1];
-      const matchesLatest = samePlayback(
-        latestCallee.packet.attribution,
-        referencePlaybackIdHash,
-        referencePlaybackGeneration,
-      );
+      const latestCallee =
+        calleeBeforeEntry.length > 0
+          ? calleeBeforeEntry[calleeBeforeEntry.length - 1]
+          : null;
+      const matchesLatest =
+        latestCallee !== null &&
+        samePlayback(
+          latestCallee.packet.attribution,
+          referencePlaybackIdHash,
+          referencePlaybackGeneration,
+        );
       const matchesFaultActive =
         latestFaultCallee !== null &&
         samePlayback(
@@ -3139,8 +3255,11 @@ function assessEchoMedia({
           referencePlaybackGeneration,
         );
       if (
-        !hasAudibleRef ||
-        !(matchesLatest || (!isFresh && matchesFaultActive))
+        !(
+          matchesLatest ||
+          (!isFresh && matchesFaultActive) ||
+          matchesSameMsLatest
+        )
       ) {
         return makeFail(
           "recovery",
@@ -3161,7 +3280,7 @@ function assessEchoMedia({
       !entry.packet.speech.likelyEcho
     ) {
       const candidates = new Map();
-      for (const c of calleeUpToEntry) {
+      for (const c of calleeBeforeEntry) {
         const { playbackIdHash, playbackGeneration } = c.packet.attribution;
         if (playbackGeneration >= trigger.playbackGeneration) {
           candidates.set(`${playbackGeneration}:${playbackIdHash}`, {
@@ -3175,7 +3294,10 @@ function assessEchoMedia({
           "recovery",
           "missing_echo_observations",
           true,
-          ["audible_assistant_playback_before_echo"],
+          [
+            "audible_assistant_playback_before_echo",
+            "echo_checked_recovery_frames",
+          ],
           measured,
         );
       }
@@ -3189,23 +3311,6 @@ function assessEchoMedia({
         );
       }
       const only = [...candidates.values()][0];
-      const hasAudibleOnly = calleeUpToEntry.some(
-        (c) =>
-          samePlayback(
-            c.packet.attribution,
-            only.playbackIdHash,
-            only.playbackGeneration,
-          ) && isAudibleFrame(c.packet, profile),
-      );
-      if (!hasAudibleOnly) {
-        return makeFail(
-          "recovery",
-          "missing_echo_observations",
-          true,
-          ["audible_assistant_playback_before_echo"],
-          measured,
-        );
-      }
       resolvedRefByEntry.set(entry, only);
     }
   }

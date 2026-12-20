@@ -5557,3 +5557,111 @@ test("PR #4193 round-9 #1: assessExecutedRecovery requires strictly prior callee
     }
   }
 });
+
+test("PR #4193 round-10 #1: assessExecutedRecovery rejects recovery checked_non_echo backed only by same-ms or late-reordered callee frames", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const newId = "9".repeat(64);
+  const newGen = 8;
+  const runExec = async (kind, mutateCap, withCount) => {
+    const fx = buildConversationDispatchFixture(kind, 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap, fx.trigger);
+    const obs = fx.makeObserved(cap);
+    if (kind === "echo") {
+      delete obs.recovery.playbackIdHash;
+      delete obs.recovery.playbackGeneration;
+    }
+    if (!withCount) {
+      delete obs.recovery.receivedFrameCount;
+    }
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(record.dispatchedAtMs, 45);
+    assert.equal(calls, 1);
+    return res;
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const source of ["silent", "dc", "valid"]) {
+        for (const mode of ["early", "tie", "late", "reorder"]) {
+          const r = await runExec(
+            kind,
+            (cap, trigger) => {
+              const c = byDir(cap, "caller");
+              const d = byDir(cap, "callee");
+              const a = d[5];
+              const b = c[5];
+              for (const p of d.slice(4)) {
+                p.attribution = {
+                  callIdHash: trigger.callIdHash,
+                  playbackIdHash: newId,
+                  playbackGeneration: newGen,
+                };
+                p.payload =
+                  p === a || source === "valid"
+                    ? sineMuLawPayload(660)
+                    : source === "dc"
+                      ? new Uint8Array(160).fill(0x41)
+                      : silence();
+              }
+              b.payload = sineMuLawPayload(900);
+              b.speech = {
+                speechCandidate: true,
+                likelyEcho: false,
+                echoChecked: true,
+                referencePlaybackIdHash: newId,
+                referencePlaybackGeneration: newGen,
+              };
+              if (mode === "early") a.arrivalMs = 99;
+              if (mode === "late" || mode === "reorder") b.arrivalMs = 99;
+              if (mode === "reorder") swapSeqTs(a, d[4]);
+              sortPkts(cap.packets);
+              if (mode === "tie") {
+                const ix = cap.packets.indexOf(a);
+                assert.equal(cap.packets[ix + 1], b);
+                cap.packets.splice(ix, 2, b, a);
+              }
+            },
+            withCount,
+          );
+          const pass = source === "valid" || mode === "early";
+          const tag = `r10_exec:${kind}:${withCount}:${source}:${mode}`;
+          if (pass) {
+            assert.equal(r.ok, true, tag);
+          } else {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.firstFailedStage, "recovery", tag);
+            assert.equal(r.reason, "missing_recovery_proof", tag);
+            assert.equal(r.recoveryMs, 80, tag);
+            assert.equal(r.cleanup, "clean", tag);
+          }
+        }
+      }
+    }
+  }
+});

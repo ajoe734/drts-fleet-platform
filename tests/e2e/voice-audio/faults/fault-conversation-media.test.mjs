@@ -3476,3 +3476,238 @@ test("PR #4193 round-9 #1: positive likelyEcho provenance requires strictly prio
     }
   }
 });
+
+test("PR #4193 round-10 #1: recovery checked_non_echo requires strictly prior reliable callee provenance", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const source of ["silent", "dc", "valid"]) {
+        for (const mode of ["early", "tie", "late", "reorder"]) {
+          const fx =
+            kind === "echo" ? buildEchoFixture() : buildBargeInFixture();
+          const c = byDir(fx, "caller");
+          const d = byDir(fx, "callee");
+          const a = d[5];
+          const b = c[5];
+          c[4].payload = silencePayload();
+          c[4].speech = assessCallerSpeech(c[4].payload);
+          for (const p of d.slice(3)) {
+            p.attribution = buildAttr(NEW_PLAYBACK_ID, 8);
+            p.payload =
+              p === a || source === "valid"
+                ? sineMuLawPayload(660)
+                : source === "dc"
+                  ? new Uint8Array(160).fill(0x41)
+                  : silencePayload();
+          }
+          b.payload = sineMuLawPayload(900);
+          b.speech = {
+            speechCandidate: true,
+            likelyEcho: false,
+            echoChecked: true,
+            referencePlaybackIdHash: NEW_PLAYBACK_ID,
+            referencePlaybackGeneration: 8,
+          };
+          if (mode === "early") a.arrivalMs = 99;
+          if (mode === "late" || mode === "reorder") b.arrivalMs = 99;
+          if (mode === "reorder") swapSeqTs(a, d[4]);
+          fx.capture.packets = sortPackets(fx.capture.packets);
+          if (mode === "tie") {
+            const ix = fx.capture.packets.indexOf(a);
+            assert.equal(fx.capture.packets[ix + 1], b);
+            fx.capture.packets.splice(ix, 2, b, a);
+          }
+          const priorRef = new ConfirmationEchoReference([
+            Uint8Array.from(d.slice(0, 3).flatMap((p) => [...p.payload])),
+          ]);
+          for (const p of d
+            .slice(3)
+            .filter((p) => p.arrivalMs < b.arrivalMs)
+            .sort((x, y) => x.sequenceNumber - y.sequenceNumber)) {
+            priorRef.recordSent(p.payload);
+          }
+          const pass = source === "valid" || mode === "early";
+          assert.equal(
+            priorRef.isLikelyEcho(muLawToPcm16(b.payload)),
+            pass ? false : undefined,
+          );
+          assert.equal(
+            assessCallerSpeech(b.payload, priorRef).echoChecked,
+            pass,
+          );
+          if (!withCount) delete fx.recovery.receivedFrameCount;
+          const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+          assert.deepEqual(
+            assessConversationFaultMedia({ ...fx, nowMs: 120 }),
+            r,
+          );
+          const tag = `r10_direct:${kind}:${withCount}:${source}:${mode}`;
+          if (pass) {
+            assert.equal(r.ok, true, tag);
+          } else {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.faultVerified, true, tag);
+            assert.equal(r.recoveryVerified, false, tag);
+            assert.equal(r.stage, "recovery", tag);
+            assert.equal(
+              r.reason,
+              source === "silent"
+                ? "missing_echo_observations"
+                : "unreliable_echo_observation",
+              tag,
+            );
+            assert.ok(r.missingObservations.length > 0, tag);
+            assert.ok(
+              r.missingObservations.includes("echo_checked_recovery_frames"),
+              tag,
+            );
+            assert.ok(
+              r.missingObservations.includes(
+                source === "silent"
+                  ? "audible_assistant_playback_before_echo"
+                  : "reliable_echo_reference_observation",
+              ),
+              tag,
+            );
+          }
+        }
+      }
+    }
+
+    // Same-ms first NEW/8 frame (no prior NEW/8 frames): non-echo lacks prior provenance, replay contradicts
+    for (const isReplay of [false, true]) {
+      const fx = kind === "echo" ? buildEchoFixture() : buildBargeInFixture();
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      const a = d[5];
+      const b = c[5];
+      c[4].payload = silencePayload();
+      c[4].speech = assessCallerSpeech(c[4].payload);
+      for (const p of d.slice(0, 5)) {
+        p.attribution = buildAttr(OLD_PLAYBACK_ID, OLD_PLAYBACK_GEN);
+        p.payload = sineMuLawPayload(440);
+      }
+      a.attribution = buildAttr(NEW_PLAYBACK_ID, 8);
+      a.payload = sineMuLawPayload(660);
+      b.payload = isReplay ? a.payload.slice() : sineMuLawPayload(900);
+      b.speech = {
+        speechCandidate: true,
+        likelyEcho: false,
+        echoChecked: true,
+        referencePlaybackIdHash: NEW_PLAYBACK_ID,
+        referencePlaybackGeneration: 8,
+      };
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const ix = fx.capture.packets.indexOf(a);
+      assert.equal(fx.capture.packets[ix + 1], b);
+      fx.capture.packets.splice(ix, 2, b, a);
+      delete fx.recovery.receivedFrameCount;
+      const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+      assert.deepEqual(assessConversationFaultMedia({ ...fx, nowMs: 120 }), r);
+      const tag = `r10_same_ms_first_new8:${kind}:replay=${isReplay}`;
+      assert.equal(r.ok, false, tag);
+      assert.equal(r.faultVerified, true, tag);
+      assert.equal(r.stage, "recovery", tag);
+      if (isReplay) {
+        assert.equal(r.reason, "contradictory_echo_observation", tag);
+      } else {
+        assert.equal(r.reason, "missing_echo_observations", tag);
+        assert.ok(
+          r.missingObservations.includes(
+            "audible_assistant_playback_before_echo",
+          ),
+          tag,
+        );
+        assert.ok(
+          r.missingObservations.includes("echo_checked_recovery_frames"),
+          tag,
+        );
+      }
+    }
+
+    // Dropped callee packet gap: never bridge across gap
+    {
+      const fx = kind === "echo" ? buildEchoFixture() : buildBargeInFixture();
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      c[4].payload = silencePayload();
+      c[4].speech = assessCallerSpeech(c[4].payload);
+      for (const p of d.slice(3)) {
+        p.attribution = buildAttr(NEW_PLAYBACK_ID, 8);
+        p.payload = sineMuLawPayload(660);
+      }
+      const dropped = d[4];
+      fx.capture.packets = fx.capture.packets.filter((p) => p !== dropped);
+      c[5].payload = sineMuLawPayload(900);
+      c[5].speech = {
+        speechCandidate: true,
+        likelyEcho: false,
+        echoChecked: true,
+        referencePlaybackIdHash: NEW_PLAYBACK_ID,
+        referencePlaybackGeneration: 8,
+      };
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+      assert.deepEqual(assessConversationFaultMedia({ ...fx, nowMs: 120 }), r);
+      assert.equal(r.ok, false, kind);
+      assert.equal(r.faultVerified, true, kind);
+      assert.equal(r.stage, "recovery", kind);
+      assert.equal(
+        r.reason,
+        kind === "echo"
+          ? "missing_echo_observations"
+          : "unverified_barge_in_recovery",
+        kind,
+      );
+      assert.ok(
+        r.missingObservations.includes(
+          kind === "echo"
+            ? "complete_callee_echo_reference"
+            : "packet_loss_present",
+        ),
+        kind,
+      );
+    }
+
+    // Reverse callee-replaying-caller contradiction remains rejected
+    {
+      const fx = kind === "echo" ? buildEchoFixture() : buildBargeInFixture();
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      c[3].payload = sineMuLawPayload(950);
+      c[3].speech = assessCallerSpeech(
+        c[3].payload,
+        buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+      );
+      d[5].payload = c[3].payload.slice();
+      if (kind === "barge_in") {
+        d[5].attribution = buildAttr(NEW_PLAYBACK_ID, 8);
+      }
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+      assert.equal(r.ok, false, kind);
+      assert.equal(r.faultVerified, true, kind);
+      assert.equal(r.stage, "recovery", kind);
+      assert.equal(r.reason, "contradictory_echo_observation", kind);
+    }
+  }
+
+  // barge_in onset echoChecked: false positive control remains accepted
+  {
+    const fx = buildBargeInFixture();
+    byDir(fx, "caller")[2].speech = {
+      speechCandidate: true,
+      likelyEcho: false,
+      echoChecked: false,
+    };
+    const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    assert.deepEqual(assessConversationFaultMedia({ ...fx, nowMs: 120 }), r);
+    assert.equal(r.ok, true);
+  }
+});
