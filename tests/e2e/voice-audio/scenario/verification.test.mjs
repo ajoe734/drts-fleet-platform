@@ -3940,6 +3940,8 @@ test("C04 correction requires a fresh playback for either decision", () => {
       0,
       { ...p, atMs: 56 },
       { ...d, atMs: 57, decision: "correct" },
+      ...toolPair(original.callIdHash, "t3b", "prepare_booking", 60, 60),
+      ...toolPair(original.callIdHash, "t4b", "present_confirmation", 60, 60),
     );
     return { ...original, events };
   }
@@ -4165,9 +4167,128 @@ function correctedC04(original, fresh = true) {
     0,
     { ...p, atMs: 56 },
     { ...d, atMs: 57, decision: "correct" },
+    ...toolPair(original.callIdHash, "t3b", "prepare_booking", 60, 60),
+    ...toolPair(original.callIdHash, "t4b", "present_confirmation", 60, 60),
   );
   return { ...original, events };
 }
+
+test("C04 strict booking tools bind each accepted round and recorded outcomes", () => {
+  for (const mode of ["confirm", "reject"]) {
+    const check = (change) => {
+      const pair = c04Pair();
+      change(pair[mode].events, pair, pair[mode]);
+      const call = pair[mode];
+      const direct = verifyC04StopPoints({
+        confirmCall: pair.confirm,
+        rejectCall: pair.reject,
+      });
+      const aggregate = verifyScenarioRun({
+        caseId: "VA-B01",
+        callIdHash: call.callIdHash,
+        events: call.events,
+        confirmation: { ...call, mode },
+        requireCleanTeardown: true,
+      });
+      assert.equal(aggregate.passed, direct.passed);
+      return direct.passed;
+    };
+    assert.equal(
+      check((e) => {
+        e[11].atMs = e[12].atMs = 60;
+      }),
+      true,
+    );
+    assert.equal(
+      check((e) => {
+        e[11].atMs = e[12].atMs = 60;
+        e.splice(11, 0, ...e.splice(13, 1));
+      }),
+      false,
+    );
+    assert.equal(
+      check((e) => {
+        e.slice(9, 13).forEach((x) => {
+          x.atMs = 50;
+        });
+        e.splice(9, 0, ...e.splice(11, 2));
+      }),
+      false,
+    );
+    assert.equal(
+      check((e, pair, call) => {
+        pair[mode] = correctedC04(call);
+        const corrected = pair[mode].events;
+        const last = corrected.findLast(
+          (event) => event.type === "proposal_presented",
+        );
+        Object.assign(
+          corrected.find(
+            (event) =>
+              event.toolCallIdHash === "t4b" &&
+              event.type === "tool_call_completed",
+          ),
+          {
+            proposalIdHash: corrected[13].proposalIdHash,
+            proposalVersion: 1,
+            playbackIdHash: corrected[13].playbackIdHash,
+            playbackGeneration: corrected[13].playbackGeneration,
+          },
+        );
+        assert.equal(last.proposalVersion, 2);
+      }),
+      false,
+    );
+    assert.equal(
+      check((e) => {
+        Object.assign(e[16], {
+          apiOutcome: "ok",
+          confirmationDecision: mode === "confirm" ? "reject" : "confirm",
+        });
+      }),
+      false,
+    );
+    assert.equal(
+      check((e) => {
+        Object.assign(e[16], { apiOutcome: "ok", confirmationDecision: mode });
+      }),
+      true,
+    );
+    assert.equal(
+      check((e) => {
+        e[12].presentedProposal = {
+          proposalIdHash: e[13].proposalIdHash,
+          proposalVersion: 1,
+          playbackIdHash: "other",
+        };
+        e[12].apiOutcome = "ok";
+      }),
+      false,
+    );
+    assert.equal(
+      check((e) => {
+        e[12].presentedProposal = {
+          proposalIdHash: e[13].proposalIdHash,
+          proposalVersion: 1,
+          playbackIdHash: e[13].playbackIdHash,
+        };
+        e[12].apiOutcome = "ok";
+      }),
+      true,
+    );
+    const nonStrict = c04Pair()[mode];
+    nonStrict.events[11].atMs = nonStrict.events[12].atMs = 60;
+    nonStrict.events.splice(11, 0, ...nonStrict.events.splice(13, 1));
+    assert.equal(
+      verifyConfirmationStopPoint({
+        ...nonStrict,
+        mode,
+        requireBookingTools: false,
+      }).passed,
+      true,
+    );
+  }
+});
 
 test("C04 correction rounds, tool version and final reject sequence", () => {
   const { confirm, reject } = c04Pair();
@@ -4561,6 +4682,26 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     (e) => e.toolCallIdHash === "t6" && e.type === "tool_call_completed",
   ).proposalVersion = 2;
   assert.equal(check(wrongPresent), true);
+  const borrowedPlayback = structuredClone(original);
+  Object.assign(
+    borrowedPlayback.find((e) => e.atMs === 26),
+    { playbackIdHash: "pb1", playbackGeneration: 1 },
+  );
+  assert.equal(check(borrowedPlayback), false);
+  borrowedPlayback.splice(
+    borrowedPlayback.findIndex((e) => e.atMs === 30) + 1,
+    0,
+    ...toolPair(
+      callIdHash,
+      "t6b",
+      "present_confirmation",
+      30,
+      30,
+      "succeeded",
+      v2,
+    ),
+  );
+  assert.equal(check(borrowedPlayback), false);
   const rejected = structuredClone(original).filter(
     (e) => e.type !== "receipt_committed",
   );
@@ -4571,6 +4712,37 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   rejectedTool.outcome = "succeeded";
   delete rejectedTool.operationIdHash;
   const rejectOpts = { ...opts, expectedFinalDecision: "reject" };
+  const inferred = { ...opts, expectedFinalDecision: undefined };
+  assert.equal(
+    verifyProposalLifecycle({ ...inferred, events: rejected }).passed,
+    true,
+  );
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-C03",
+      callIdHash,
+      events: rejected,
+      proposal: inferred,
+      requireCleanTeardown: true,
+    }).passed,
+    true,
+  );
+  assert.equal(check(original.filter((e) => e.toolCallIdHash !== "t7")), false);
+  const missingInferred = rejected.filter((e) => e.toolCallIdHash !== "t7");
+  assert.equal(
+    verifyProposalLifecycle({ ...inferred, events: missingInferred }).passed,
+    false,
+  );
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-C03",
+      callIdHash,
+      events: missingInferred,
+      proposal: inferred,
+      requireCleanTeardown: true,
+    }).passed,
+    false,
+  );
   assert.equal(
     verifyProposalLifecycle({ ...rejectOpts, events: rejected }).passed,
     true,

@@ -550,9 +550,10 @@ function extractToolsForCall(timeline, callIdHash) {
 
   const startedById = new Map();
   const observedTools = [];
-  for (const event of timeline.acceptedEvents) {
+  for (const { event, sourceIndex } of timeline.acceptedOccurrences) {
     if (event.type === "tool_call_started") {
       startedById.set(event.toolCallIdHash, {
+        startedSourceIndex: sourceIndex,
         toolCallIdHash: event.toolCallIdHash,
         name: event.name,
         startedAtMs: event.atMs,
@@ -561,6 +562,8 @@ function extractToolsForCall(timeline, callIdHash) {
       const started = startedById.get(event.toolCallIdHash);
       startedById.delete(event.toolCallIdHash);
       observedTools.push({
+        sourceIndex,
+        startedSourceIndex: started?.startedSourceIndex,
         toolCallIdHash: event.toolCallIdHash,
         name: started?.name ?? null,
         outcome: event.outcome ?? null,
@@ -569,6 +572,9 @@ function extractToolsForCall(timeline, callIdHash) {
         operationIdHash: event.operationIdHash ?? null,
         playbackIdHash: event.playbackIdHash,
         playbackGeneration: event.playbackGeneration,
+        presentedProposal: event.presentedProposal,
+        apiOutcome: event.apiOutcome,
+        confirmationDecision: event.confirmationDecision,
         proposalIdHash: event.proposalIdHash,
         proposalVersion: event.proposalVersion,
         errorCode: event.errorCode ?? null,
@@ -733,53 +739,94 @@ function classifyConfirmationStage(call, activeProposal, acceptedEvents) {
   return "corrected_without_final_decision";
 }
 
-function hasCausalBookingToolSequence(
-  observedTools,
-  activeProposal,
-  mode = "confirm",
-) {
-  const resolves = observedTools.filter(
-    (t) => t.name === "resolve_location" && t.outcome === "succeeded",
-  );
-  const prepare = observedTools.find(
-    (t) => t.name === "prepare_booking" && t.outcome === "succeeded",
-  );
-  const present = observedTools.find(
-    (t) => t.name === "present_confirmation" && t.outcome === "succeeded",
-  );
-  const respond = observedTools.find(
-    (t) =>
-      t.name === "respond_to_confirmation" &&
-      (mode === "reject"
-        ? t.outcome === "succeeded"
-        : t.outcome === "committed") &&
-      t.startedAtMs > activeProposal.presentedAtMs &&
-      t.completedAtMs >= activeProposal.decidedAtMs &&
-      (t.proposalIdHash === undefined ||
-        t.proposalIdHash === activeProposal.proposalIdHash) &&
-      (t.proposalVersion === undefined ||
-        t.proposalVersion === activeProposal.lastVersion),
-  );
-  if (resolves.length === 0 || !prepare || !present || !respond) {
-    return false;
-  }
-  const hasTimestamps =
-    resolves[0].completedAtMs !== null &&
-    prepare.startedAtMs !== null &&
-    prepare.completedAtMs !== null &&
-    present.startedAtMs !== null &&
-    present.completedAtMs !== null &&
-    respond.completedAtMs !== null;
-  if (!hasTimestamps) return false; // A snapshot cannot establish tool causality.
-  const firstResolve = resolves[0];
+// An equal millisecond is not an equal occurrence: the reducer's accepted
+// source order determines whether a tool could have produced a readback.
+function toolPrecedesEvent(tool, event) {
   return (
-    firstResolve.completedAtMs <= prepare.startedAtMs &&
-    prepare.completedAtMs <= present.startedAtMs &&
-    present.completedAtMs <= activeProposal.presentedAtMs &&
-    respond.startedAtMs !== null &&
-    respond.startedAtMs > activeProposal.presentedAtMs &&
-    (activeProposal.decidedAtMs === undefined ||
-      activeProposal.decidedAtMs <= respond.completedAtMs)
+    tool.sourceIndex < event.sourceIndex && tool.completedAtMs <= event.atMs
+  );
+}
+
+function toolFollowsEvent(tool, event) {
+  return (
+    tool.startedSourceIndex > event.sourceIndex &&
+    tool.startedAtMs >= event.atMs
+  );
+}
+
+function presentMatchesReadback(tool, readback) {
+  return (
+    tool.name === "present_confirmation" &&
+    tool.outcome === "succeeded" &&
+    !tool.operationIdHash &&
+    (tool.proposalIdHash === undefined ||
+      tool.proposalIdHash === readback.proposalIdHash) &&
+    (tool.proposalVersion === undefined ||
+      tool.proposalVersion === readback.proposalVersion) &&
+    (tool.playbackIdHash === undefined ||
+      tool.playbackIdHash === readback.playbackIdHash) &&
+    (tool.playbackGeneration === undefined ||
+      tool.playbackGeneration === readback.playbackGeneration) &&
+    (tool.presentedProposal === undefined ||
+      (tool.presentedProposal?.proposalIdHash === readback.proposalIdHash &&
+        tool.presentedProposal?.proposalVersion === readback.proposalVersion &&
+        tool.presentedProposal?.playbackIdHash === readback.playbackIdHash)) &&
+    (tool.apiOutcome === undefined || tool.apiOutcome === "ok")
+  );
+}
+
+function hasCausalBookingToolSequence(observedTools, occurrences, mode) {
+  const readbacks = occurrences
+    .filter(({ event }) => event.type === "proposal_presented")
+    .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+  const decisions = occurrences
+    .filter(({ event }) => event.type === "confirmation_decided")
+    .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+  if (!readbacks.length) return false;
+  const resolves = observedTools.filter(
+    (tool) => tool.name === "resolve_location" && tool.outcome === "succeeded",
+  );
+  if (!resolves.length) return false;
+  let previous = null;
+  for (const readback of readbacks) {
+    const pairExists = observedTools.some(
+      (prepare) =>
+        prepare.name === "prepare_booking" &&
+        prepare.outcome === "succeeded" &&
+        (previous
+          ? toolFollowsEvent(prepare, previous)
+          : resolves.some(
+              (resolve) =>
+                resolve.sourceIndex < prepare.startedSourceIndex &&
+                resolve.completedAtMs <= prepare.startedAtMs,
+            )) &&
+        observedTools.some(
+          (present) =>
+            presentMatchesReadback(present, readback) &&
+            prepare.sourceIndex < present.startedSourceIndex &&
+            prepare.completedAtMs <= present.startedAtMs &&
+            toolPrecedesEvent(present, readback) &&
+            (!previous || toolFollowsEvent(present, previous)),
+        ),
+    );
+    if (!pairExists) return false;
+    previous = readback;
+  }
+  const last = readbacks.at(-1);
+  const finalDecision = decisions.at(-1);
+  return (
+    finalDecision?.decision === mode &&
+    observedTools.some(
+      (tool) =>
+        tool.name === "respond_to_confirmation" &&
+        tool.outcome === (mode === "reject" ? "succeeded" : "committed") &&
+        toolFollowsEvent(tool, last) &&
+        tool.completedAtMs >= finalDecision.atMs &&
+        (tool.proposalIdHash === undefined ||
+          tool.proposalIdHash === last.proposalIdHash) &&
+        (tool.proposalVersion === undefined ||
+          tool.proposalVersion === last.proposalVersion),
+    )
   );
 }
 
@@ -934,7 +981,8 @@ export function verifyConfirmationStopPoint({
       );
       if (
         presentationTool &&
-        (Boolean(presentationTool.operationIdHash) ||
+        (!presentMatchesReadback(presentationTool, presented) ||
+          Boolean(presentationTool.operationIdHash) ||
           (presentationTool.playbackIdHash !== undefined &&
             presentationTool.playbackIdHash !== presented.playbackIdHash) ||
           (presentationTool.playbackGeneration !== undefined &&
@@ -966,30 +1014,48 @@ export function verifyConfirmationStopPoint({
     if (
       observedTools.some(
         (tool) =>
-          tool.name === "respond_to_confirmation" &&
-          (tool.outcome === "replayed" ||
+          (tool.name === "respond_to_confirmation" &&
+            ((tool.confirmationDecision !== undefined &&
+              timeline.acceptedOccurrences
+                ?.filter(
+                  ({ event, sourceIndex }) =>
+                    event.type === "confirmation_decided" &&
+                    sourceIndex < tool.startedSourceIndex &&
+                    event.atMs <= tool.startedAtMs,
+                )
+                .at(-1)?.event.decision !== tool.confirmationDecision) ||
+              (tool.apiOutcome === "ok" &&
+                tool.confirmationDecision !== undefined &&
+                (tool.outcome === "committed"
+                  ? tool.confirmationDecision !== "confirm"
+                  : tool.confirmationDecision === "confirm")) ||
+              (tool.apiOutcome !== undefined &&
+                tool.apiOutcome !== "ok" &&
+                ["committed", "succeeded"].includes(tool.outcome)))) ||
+          ((tool.outcome === "replayed" ||
             tool.outcome === "succeeded" ||
             tool.outcome === "committed") &&
-          (tool.outcome === "replayed"
-            ? (tool.proposalIdHash !== undefined &&
-                tool.proposalIdHash !== activeProposal?.proposalIdHash) ||
-              (tool.proposalVersion !== undefined &&
-                tool.proposalVersion !== activeProposal?.lastVersion)
-            : corrections.some(
-                (correction) =>
-                  tool.completedAtMs >= correction.atMs &&
-                  tool.completedAtMs <=
-                    (proposalEvents.find(
-                      (e) =>
-                        e.type === "proposal_presented" &&
-                        e.atMs > correction.atMs,
-                    )?.atMs ?? Infinity) &&
-                  ((tool.proposalIdHash !== undefined &&
-                    tool.proposalIdHash !== correction.proposalIdHash) ||
-                    (tool.proposalVersion !== undefined &&
-                      tool.proposalVersion !== correction.proposalVersion)),
-              ) ||
-              (tool.outcome === "succeeded" && Boolean(tool.operationIdHash))),
+            (tool.outcome === "replayed"
+              ? (tool.proposalIdHash !== undefined &&
+                  tool.proposalIdHash !== activeProposal?.proposalIdHash) ||
+                (tool.proposalVersion !== undefined &&
+                  tool.proposalVersion !== activeProposal?.lastVersion)
+              : corrections.some(
+                  (correction) =>
+                    tool.completedAtMs >= correction.atMs &&
+                    tool.completedAtMs <=
+                      (proposalEvents.find(
+                        (e) =>
+                          e.type === "proposal_presented" &&
+                          e.atMs > correction.atMs,
+                      )?.atMs ?? Infinity) &&
+                    ((tool.proposalIdHash !== undefined &&
+                      tool.proposalIdHash !== correction.proposalIdHash) ||
+                      (tool.proposalVersion !== undefined &&
+                        tool.proposalVersion !== correction.proposalVersion)),
+                ) ||
+                (tool.outcome === "succeeded" &&
+                  Boolean(tool.operationIdHash)))),
       )
     )
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
@@ -1124,7 +1190,11 @@ export function verifyConfirmationStopPoint({
     if (
       requireBookingTools &&
       (!activeProposal ||
-        !hasCausalBookingToolSequence(observedTools, activeProposal))
+        !hasCausalBookingToolSequence(
+          observedTools,
+          timeline.acceptedOccurrences ?? [],
+          "confirm",
+        ))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
     }
@@ -1132,7 +1202,11 @@ export function verifyConfirmationStopPoint({
     if (
       requireBookingTools &&
       (!activeProposal ||
-        !hasCausalBookingToolSequence(observedTools, activeProposal, "reject"))
+        !hasCausalBookingToolSequence(
+          observedTools,
+          timeline.acceptedOccurrences ?? [],
+          "reject",
+        ))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
     }
@@ -1487,7 +1561,6 @@ export function verifyProposalLifecycle({
               event.proposalVersion === correction.proposalVersion),
         );
         const matchingFinalReject =
-          expectedFinalDecision === "reject" &&
           finalProposal?.decided &&
           finalProposal.decision === "reject" &&
           event.atMs >= finalProposal.decidedAtMs &&
@@ -1571,10 +1644,7 @@ export function verifyProposalLifecycle({
                     next.atMs,
                     next.sourceIndex,
                   ) &&
-                  (present.proposalIdHash === undefined ||
-                    present.proposalIdHash === next.proposalIdHash) &&
-                  (present.proposalVersion === undefined ||
-                    present.proposalVersion === next.proposalVersion),
+                  presentMatchesReadback(present, next),
               ),
           ),
       );
@@ -1586,7 +1656,7 @@ export function verifyProposalLifecycle({
     contradictoryCorrection ||
     missingRoundTools ||
     (hasToolRecording &&
-      expectedFinalDecision === "reject" &&
+      finalProposal?.decision === "reject" &&
       (!lastPresented ||
         !finalProposal?.decided ||
         !acceptedTools.some(
@@ -1602,7 +1672,7 @@ export function verifyProposalLifecycle({
               response.proposalVersion === finalProposal.lastVersion),
         ))) ||
     (hasToolRecording &&
-      expectedFinalDecision === "confirm" &&
+      finalProposal?.decision === "confirm" &&
       (committedEffects.length !== 1 || !finalReceiptEvent)) ||
     (effectTools.length > 0 &&
       (committedEffects.length !== 1 ||
@@ -1611,25 +1681,24 @@ export function verifyProposalLifecycle({
         finalReceiptEvent.atMs > committedEffects[0].atMs)) ||
     (hasToolRecording &&
       presentedVersions.some((version) => {
-        const prior = presentedVersions.findLast((p) => p.atMs < version.atMs);
-        const present = acceptedTools.findLast(
+        const prior = presentedVersions.findLast(
+          (p) => p.sourceIndex < version.sourceIndex && p !== version,
+        );
+        const candidates = acceptedTools.filter(
           (tool) =>
             tool.name === "present_confirmation" &&
             tool.outcome === "succeeded" &&
+            tool.sourceIndex < version.sourceIndex &&
             tool.atMs <= version.atMs &&
-            (!prior || tool.startedAtMs >= prior.atMs),
+            (!prior ||
+              (tool.startedSourceIndex > prior.sourceIndex &&
+                tool.startedAtMs >= prior.atMs)),
         );
+        // The same accepted completion must satisfy both the source-order
+        // window and every explicitly recorded proposal/playback field.
         return (
-          present &&
-          (present.operationIdHash !== undefined ||
-            (present.playbackIdHash !== undefined &&
-              present.playbackIdHash !== version.playbackIdHash) ||
-            (present.playbackGeneration !== undefined &&
-              present.playbackGeneration !== version.playbackGeneration) ||
-            (present.proposalIdHash !== undefined &&
-              present.proposalIdHash !== version.proposalIdHash) ||
-            (present.proposalVersion !== undefined &&
-              present.proposalVersion !== version.proposalVersion))
+          candidates.length > 0 &&
+          !candidates.some((tool) => presentMatchesReadback(tool, version))
         );
       })) ||
     effectTools.some(
