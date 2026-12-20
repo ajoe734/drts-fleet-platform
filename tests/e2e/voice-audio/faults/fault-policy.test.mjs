@@ -8,6 +8,8 @@ import {
   scheduleFaults,
 } from "./fault-policy.mjs";
 
+import { createFaultExecutionLedger, executeFault } from "./fault-execution.mjs";
+
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
 const root = new URL("../../../../", import.meta.url);
@@ -46,7 +48,23 @@ function loadReadback() {
 const readback = loadReadback();
 
 const callIdHash = "a".repeat(64);
-const scope = { callIdHash, sessionIdHash: "b".repeat(64), generation: 3 };
+const scope = {
+  callIdHash,
+  sessionIdHash: "b".repeat(64),
+  generation: 3,
+  connectionIdHash: "c".repeat(64),
+  turnId: "utt_r09_02",
+  providerTurnIdHash: "d".repeat(64),
+  apiTurnIdHash: "e".repeat(64),
+  itemIdHash: "1".repeat(64),
+  toolCallIdHash: "2".repeat(64),
+  taskRef: "task",
+  operationRef: "operation",
+  receiptId: "receipt",
+  confirmationId: "confirmation",
+  proposalVersion: 2,
+  playbackGeneration: 7,
+};
 const plan = {
   ...scope,
   seed: "r09",
@@ -64,7 +82,35 @@ const accepted = {
   type: "operation_accepted",
   operationRef: "operation",
   atMs: 20,
+  toolEvents: [
+    { ...scope, type: "argument_delta", sequence: 1 },
+    { ...scope, type: "arguments_complete", sequence: 2, toolName: "respond_to_confirmation" },
+    { ...scope, type: "tool_dispatched", toolName: "respond_to_confirmation" },
+    { ...scope, type: "tool_execution", toolName: "respond_to_confirmation", statusCode: 201, outcome: "ok" },
+    { ...scope, type: "tool_result_sent", sequence: 3, toolName: "respond_to_confirmation" },
+  ],
 };
+
+for (const [label, change] of [
+  ["connection", { connectionIdHash: "9".repeat(64) }],
+  ["turn", { turnId: "utt_r09_01" }],
+  ["connection and turn", { connectionIdHash: "9".repeat(64), turnId: "utt_r09_01" }],
+  ["original", {}],
+]) {
+  test("C06 accepted source " + label, async () => {
+    const ledger = createFaultExecutionLedger();
+    let calls = 0;
+    const event = { ...accepted, ...change };
+    const dispatch = () => {
+      const [trigger] = scheduleFaults(plan, [event], 20);
+      return executeFault(ledger, "run", trigger, { hangup: () => calls++ }, () => 20);
+    };
+    const record = dispatch();
+    await Promise.all([record.promise, dispatch().promise]);
+    const valid = label === "original";
+    assert.deepEqual([record.status, calls], valid ? ["succeeded", 1] : ["ineligible", 0]);
+  });
+}
 
 function observations() {
   const booking = {
