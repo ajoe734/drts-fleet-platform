@@ -326,7 +326,8 @@ export function assertRebookFollowupSequence(
 
     // Determine the entire expected set before looking at the returned rows.
     const append = entry !== "read" && !(success ? resolved : pending);
-    const count = Number(!!pending) + Number(!!resolved) + Number(append);
+    const count: number =
+      Number(!!pending) + Number(!!resolved) + Number(append);
     strictEqual(followups.length, count, "unexpected follow-up count");
     const opening = followups.find(
       (e) => e.eventType === "rebook_followup_pending",

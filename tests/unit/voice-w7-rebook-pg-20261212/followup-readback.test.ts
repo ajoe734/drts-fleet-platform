@@ -290,7 +290,7 @@ function journey() {
 
   const connect = vi.fn(async () => ({
     release: vi.fn(),
-    query: vi.fn(async (sql: string, _params?: unknown[]) => {
+    query: vi.fn(async (sql: string) => {
       if (sql.startsWith("BEGIN") || sql === "COMMIT") return { rows: [] };
       if (sql.includes("WITH sessions AS"))
         return { rows: [structuredClone(rows)] };
@@ -396,13 +396,13 @@ describe("independent SQL observation", () => {
     const first = await observe("failed");
     const replay = await observe("failed");
     expect(connect).toHaveBeenCalledTimes(2);
-    const [a, b] = await Promise.all(
+    const clients = await Promise.all(
       connect.mock.results.map((call) => call.value),
     );
-    expect(a).not.toBe(b);
+    expect(clients[0]).not.toBe(clients[1]);
     const key =
       "rebook_followup_a194c656bdf9195acde9a58bdd038f6485919c5af1520ea8776ebdb8aa73d2f8";
-    for (const client of [a, b]) {
+    for (const client of clients) {
       expect(client.query.mock.calls).toEqual([
         ["BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"],
         [
@@ -421,7 +421,7 @@ describe("independent SQL observation", () => {
         ],
         ["COMMIT"],
       ]);
-      const sql = client.query.mock.calls[2][0];
+      const sql = client.query.mock.calls[2]![0];
       expect(sql).toMatch(/voice_session_id = \$1 OR operation_ref = ANY/);
       expect(sql).toContain("public_projection->>'cancelOperationRef'");
       expect(sql).toContain("public_projection->>'createOperationRef'");
@@ -541,5 +541,147 @@ describe("follow-up identity and history", () => {
     expect(() =>
       assertRebookFollowupSequence(keys, [failed, overwritten]),
     ).toThrow("events row lost or changed");
+  });
+});
+
+describe("resolution and passenger reply", () => {
+  it("keeps tracking unconfirmed until each write is durable", async () => {
+    const { observe } = journey();
+    const before = await observe("drafting", "read");
+    const opened = await observe("drafting", "sync", "x".repeat(160));
+    const interim = await observe("committed", "read");
+    const resolved = await observe("committed", "lost_ack");
+    const recovered = await observe("committed", "read");
+    const history = [before, opened, interim, resolved, recovered];
+    assertRebookFollowupSequence(keys, history);
+    expect(before.result.response.followup).toBe(
+      "是否已登記後續追蹤仍待確認。",
+    );
+    expect(opened.followups[0]!.causationRef).toBeNull();
+    expect(interim.result.response.followup).toBe(
+      "已有追蹤紀錄，是否完成追蹤仍待確認。",
+    );
+    expect(recovered.result.progress).toMatchObject({
+      formalCaseAccepted: false,
+      caseIntakeStatus: "not_created",
+    });
+    interim.result.response = resolved.result.response;
+    expect(() => assertRebookFollowupSequence(keys, history)).toThrow(
+      "reply contradicts",
+    );
+  });
+
+  it("tracks a command rejection without claiming an order or formal intake", async () => {
+    const { observe } = journey();
+    const first = await observe("rejected", "lost_ack");
+    const replay = await observe("rejected");
+    assertRebookFollowupSequence(keys, [first, replay]);
+    expect(replay.result.response.message).toBe(
+      "原訂單已取消。建立新訂單的請求被拒絕。已登記後續追蹤。",
+    );
+  });
+
+  it.each([
+    ["missing", "follow-up count"],
+    ["duplicate", "follow-up count"],
+    ["orphan", "pending event lost"],
+    ["substituted opening", "pending event lost"],
+    ["causationRef", "unexpected resolved event"],
+    ["resolvedFromEventRef", "unexpected resolved event"],
+    ["replacementOrderId", "unexpected resolved event"],
+    ["creation", "unexpected resolved event"],
+    ["sequence", "resolution before opening"],
+    ["event id", "reused event id"],
+  ])("rejects a bad resolution (%s)", async (fault, reason) => {
+    const { observe } = journey();
+    const first = await observe("drafting");
+    const retry = await observe("committed");
+    const [opening, closing] = retry.followups;
+    if (!opening || !closing) throw new Error("incomplete fixture");
+    switch (fault) {
+      case "missing":
+        retry.followups.pop();
+        break;
+      case "duplicate":
+        retry.followups.push({
+          ...closing,
+          applicationEventId: "extra",
+          eventRef: "extra",
+          eventSequence: 9,
+        });
+        break;
+      case "orphan":
+        retry.followups[0] = closing;
+        break;
+      case "substituted opening":
+        opening.applicationEventId = "different";
+        break;
+      case "causationRef":
+        closing.causationRef = retry.executionRef;
+        break;
+      case "resolvedFromEventRef":
+        closing.publicProjection.resolvedFromEventRef = "other-open";
+        break;
+      case "replacementOrderId":
+        closing.publicProjection.replacementOrderId = "old";
+        break;
+      case "creation":
+        closing.publicProjection.creation = first.replacement;
+        break;
+      case "sequence":
+        closing.eventSequence = opening.eventSequence - 1;
+        break;
+      case "event id":
+        closing.applicationEventId = opening.applicationEventId;
+        break;
+    }
+    expect(() => assertRebookFollowupSequence(keys, [first, retry])).toThrow(
+      reason,
+    );
+  });
+
+  it("rejects a changed closing on replay even with a matching reported event", async () => {
+    const { observe } = journey();
+    const opened = await observe("drafting");
+    const resolved = await observe("committed");
+    const replay = await observe("committed");
+    replay.followups[1]!.applicationEventId = "new-id";
+    replay.result.progress.resolvedEvent!.applicationEventId = "new-id";
+    expect(() =>
+      assertRebookFollowupSequence(keys, [opened, resolved, replay]),
+    ).toThrow("resolved event lost or changed");
+  });
+
+  it.each([
+    ["eventAction", "recorded"],
+    ["pendingEvent", null],
+    ["formalCaseAccepted", true],
+    ["caseIntakeStatus", "accepted"],
+    ["needsFollowup", false],
+    ["creation", null],
+  ] as const)(
+    "rejects conflicting replay progress for %s",
+    async (field, value) => {
+      const { observe } = journey();
+      const first = await observe("failed");
+      const replay = await observe("failed");
+      Object.assign(replay.result.progress, { [field]: value });
+      expect(() => assertRebookFollowupSequence(keys, [first, replay])).toThrow(
+        "progress contradicts",
+      );
+    },
+  );
+
+  it.each([
+    ["cancellation", "原訂單取消失敗。"],
+    ["creation", "新訂單已建立。"],
+    ["followup", "後續追蹤已完成。"],
+    ["message", "原訂單已取消。新訂單建立失敗。案件已正式受理。"],
+  ] as const)("rejects a contradictory passenger %s", async (field, value) => {
+    const observed = await journey().observe("failed");
+    observed.result.response[field] = value;
+    expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+      "reply contradicts",
+    );
   });
 });
