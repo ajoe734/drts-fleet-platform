@@ -205,8 +205,16 @@ function orderedSteps(smoke) {
   return ordered;
 }
 
+function snapshotD1Outbox(outbox) {
+  if (outbox === null) return null;
+  return Object.freeze({
+    ...outbox,
+    disabled_consumers: Object.freeze([...outbox.disabled_consumers]),
+  });
+}
+
 // Keep the formal requirements independent of the caller's mutable case map.
-// Steps own checks and selections. Cases own levels, profiles and approvals.
+// Steps own checks and selections. Cases own levels, prerequisites and approvals.
 const { smoke: formalSmoke, cases: formalCases } = loadCaseMap();
 const REQUIRED_STEPS = orderedSteps(formalSmoke).map((step) => ({
   checks: Object.freeze(step.checks),
@@ -217,6 +225,7 @@ const REQUIRED_CASES = new Map(
     row.case_id,
     {
       evidenceLevels: Object.freeze(row.required_evidence_levels),
+      d1Outbox: snapshotD1Outbox(row.prerequisites.d1_dispatch_outbox),
       d2Profile: row.prerequisites.d2?.profile,
       d2Approvals: Object.freeze(approvalsFor(row, "d2")),
     },
@@ -328,14 +337,20 @@ function reverseCaseIdsForOrder(byId, order) {
 }
 
 function sameNonEmptySet(actual, expected) {
-  if (!expected?.length || actual.length !== expected.length) {
+  if (
+    !Array.isArray(actual) ||
+    !expected?.length ||
+    actual.length !== expected.length
+  ) {
     return false;
   }
   const remaining = new Set(expected);
   if (remaining.size !== expected.length) return false;
-  for (const value of actual) {
+  for (let index = 0; index < actual.length; index += 1) {
     // Each expected value can satisfy only one slot, even at equal lengths.
-    if (!remaining.delete(value)) return false;
+    if (!Object.hasOwn(actual, index) || !remaining.delete(actual[index])) {
+      return false;
+    }
   }
   return true;
 }
@@ -344,6 +359,26 @@ function matchesRequiredEvidenceLevels(entry) {
   return sameNonEmptySet(
     entry.required_evidence_levels,
     REQUIRED_CASES.get(entry.case_id)?.evidenceLevels,
+  );
+}
+
+function matchesRequiredD1Isolation(row) {
+  const expected = REQUIRED_CASES.get(row.case_id)?.d1Outbox;
+  const { prerequisites } = row;
+  const outbox = prerequisites?.d1_dispatch_outbox;
+  return (
+    expected != null &&
+    Object.hasOwn(row, "prerequisites") &&
+    isPlainObject(prerequisites) &&
+    Object.hasOwn(prerequisites, "d1_real_db") &&
+    prerequisites.d1_real_db === true &&
+    Object.hasOwn(prerequisites, "d1_dispatch_outbox") &&
+    isPlainObject(outbox) &&
+    ["database", "execution", "cleanup"].every(
+      (key) => Object.hasOwn(outbox, key) && outbox[key] === expected[key],
+    ) &&
+    Object.hasOwn(outbox, "disabled_consumers") &&
+    sameNonEmptySet(outbox.disabled_consumers, expected.disabled_consumers)
   );
 }
 
@@ -531,8 +566,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     support.case_id === PROVIDER_FAULT_D1_SUPPORT_CASE_ID &&
       supportRow.smoke_orders?.length === 1 &&
       matchesRequiredEvidenceLevels(support) &&
-      supportRow?.prerequisites?.d1_real_db === true &&
-      isPlainObject(supportRow?.prerequisites?.d1_dispatch_outbox),
+      matchesRequiredD1Isolation(supportRow),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
   requireRoleApprovals(
