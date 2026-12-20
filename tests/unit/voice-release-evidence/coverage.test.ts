@@ -2116,3 +2116,165 @@ it.each([
   });
   expect(item(input, "VA-R01", contract).verified).toBe(true);
 });
+
+it.each([
+  [
+    "VA-A06",
+    db,
+    "domain_receipts_verified",
+    ["migration=dry_run", "hosted_pg_run_and_job_ref=123/456"],
+  ],
+  [
+    "VA-A06",
+    db,
+    "domain_receipts_verified",
+    ["migration=dry_run", "workflow_conclusion=success"],
+  ],
+  [
+    "VA-A04",
+    d2,
+    "domain_receipts_verified",
+    ["effective_config_manifest=urn:test:config"],
+  ],
+  ["VA-R01", d2, "tool_calls_observed", ["workflow_conclusion=success"]],
+  ["VA-R05", d2, "media_and_handoff_verified", "workflow_conclusion=success"],
+  ["VA-R01", d2, "negative_assertions_checked", ["job_result=success"]],
+  ["VA-R01", d2, "tool_calls_observed", ["CI_WORKFLOW_STATUS : completed"]],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["artifact.immutable_ref=urn:test:db", "build_manifest_ref=urn:test:build"],
+  ],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["deployed_sha_and_workflow_run=abc/123"],
+  ],
+] as const)(
+  "separates workflow provenance from %s %s %s (%j)",
+  (id, level, field, value) => {
+    const input = example(id);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    Object.assign(effects, { [field]: value });
+    expect(item(input, id, level).gaps).toContain("observed_effects." + field);
+    Object.assign(effects, {
+      [field]:
+        typeof value === "string"
+          ? "timeline"
+          : [
+              ...value,
+              id === "VA-A06"
+                ? "pre_post_row_count_conservation=verified"
+                : "verified",
+            ],
+    });
+    expect(item(input, id, level).verified).toBe(true);
+  },
+);
+
+it.each([
+  ["merge_sha", "d".repeat(40)],
+  ["manifest_ref", "urn:test:other"],
+  ["pr_candidate_sha", "d".repeat(40)],
+  ["product_sha256", "e".repeat(64)],
+] as const)(
+  "checks explicit deployment readback %s without requiring it",
+  (key, value) => {
+    const input = example("VA-L01");
+    const readback = input.deployments[0]!;
+    Reflect.deleteProperty(readback, key);
+    expect(reconcileReleaseCoverage(input).verified).toBe(4);
+    readback[key] = value;
+    expect(item(input, "VA-L01", phone)).toMatchObject({
+      status: "unknown",
+      gaps: ["deployment"],
+    });
+    expect(reconcileReleaseCoverage(input).verified).toBe(3);
+  },
+);
+
+it.each([
+  "case_id=VA-R04",
+  "level=" + d2,
+  "evidence_class=live_provider",
+  "samples=0",
+  "samples=-1",
+  "samples=1.5",
+  "environment=offline",
+  "provider_path=formal_composition",
+  "execution=simulated",
+  "language_stratum=other",
+])(
+  "rejects a contradictory measured case claim %s alongside DB proof",
+  (claim) => {
+    const input = example("VA-A06");
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === "VA-A06",
+    )!.observed_effects!;
+    effects.domain_receipts_verified = [
+      "pre_post_row_count_conservation=verified",
+      "multi_order_and_action_dedup_proof=verified",
+      "case_id=VA-A06",
+      "level=" + db,
+      "evidence_class=real_db",
+      "samples=2",
+      "environment=isolated_hosted",
+      "execution=measured",
+    ];
+    expect(item(input, "VA-A06", db).verified).toBe(true);
+    effects.domain_receipts_verified.unshift(claim);
+    expect(item(input, "VA-A06", db).gaps).toContain(claim.split("=")[0]);
+  },
+);
+
+it("permits measured case claims from different required levels and runs", () => {
+  const input = example("VA-L01");
+  input.receipts.find((r) => r.level === phone)!.run_id = "456";
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-L01",
+  )!.observed_effects!;
+  effects.domain_receipts_verified.push(
+    "level=" + db,
+    "evidence_class=real_db",
+    "run_id=123",
+    "environment=isolated_hosted",
+    "level=" + phone,
+    "evidence_class=live_pstn_telephony",
+    "run_id=456",
+    "environment=deployed",
+  );
+  expect(reconcileReleaseCoverage(input).verified).toBe(4);
+});
+
+it.each([
+  ["VA-L07", "zero_side_effect_db_proof"],
+  ["VA-M07", "branch_a_booking_and_branch_b_handoff"],
+  ["VA-B12", "zero_side_effect_proof"],
+  ["VA-C06", "zero_false_commit_proof"],
+] as const)(
+  "requires the hosted observation for %s even when the effect is zero",
+  (id, key) => {
+    const input = id === "VA-M07" ? languageCases(id) : example(id);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    effects.domain_receipts_verified = [key + "=verified"];
+    expect(reconcileReleaseCoverage(input).verified).toBe(
+      input.receipts.length,
+    );
+    for (const entries of [[key + "=not_run"], []]) {
+      effects.domain_receipts_verified = entries;
+      expect(item(input, id, d2)).toMatchObject({
+        status: "unknown",
+        gaps: ["observed_effects.domain_receipts_verified"],
+      });
+      expect(reconcileReleaseCoverage(input).verified).toBe(
+        input.receipts.length - 1,
+      );
+    }
+  },
+);
