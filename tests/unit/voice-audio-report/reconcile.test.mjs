@@ -761,7 +761,7 @@ test("retains a first timeout and a later media-only run for the same candidate/
 });
 
 test("the formal report binds retries and failure stages to their own run, candidate and pinned scope", () => {
-  function retry(minute, candidateSha, scopeSeed, stage) {
+  function retry(minute, candidateSha, scopeSeed, stage, missingKey) {
     const runKey = `retry-${minute}`;
     const record = failRecord({ runKey, stage, withCorrelation: true });
     record.execution.checkpoints[0].atMs = 10;
@@ -772,7 +772,7 @@ test("the formal report binds retries and failure stages to their own run, candi
       trace: trace(`${runKey}-sip`),
     });
     record.failure.lastSuccessfulStage = "SIP_SIGNALING";
-    if (minute === 2) delete record.execution.correlation.channelIdHash;
+    if (missingKey) delete record.execution.correlation[missingKey];
     return attempt({
       candidateSha,
       profile: PROFILE_MEDIA,
@@ -785,7 +785,7 @@ test("the formal report binds retries and failure stages to their own run, candi
     });
   }
   const first = retry(1, CANDIDATE_A, "x", "WORKER_SESSION");
-  const partial = retry(2, CANDIDATE_A, "x", "RTP_INGRESS");
+  const partial = retry(2, CANDIDATE_A, "x", "RTP_INGRESS", "channelIdHash");
   const otherScope = retry(3, CANDIDATE_A, "y", "TOOL_SELECTION");
   const third = retry(4, CANDIDATE_A, "x", "PROVIDER_AUDIO");
   const otherCandidate = retry(5, CANDIDATE_B, "x", "OUTPUT_AUDIO");
@@ -861,10 +861,20 @@ test("a shared run never lends correlation to other cases or unexecuted records"
   }
   pins.planSha256 = manifestSha256(bundle.plan);
   bundle.run.planSha256 = pins.planSha256;
+  input.correlation = { callIdHash: "untrusted-call" };
+  input.transcript = "private transcript";
   const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
   assert.deepEqual(report.rejected, []);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /untrusted-call|private transcript|voice-evidence:\/\//,
+  );
   const byId = new Map(
     report.cases.map((item) => [item.caseId, item.attempts]),
+  );
+  assert.deepEqual(
+    byId.get("VA-L03")[0].correlation,
+    bundle.cases[0].execution.correlation,
   );
   const [partial] = byId.get("VA-B04");
   assert.deepEqual(partial.correlation, {
@@ -1422,6 +1432,10 @@ test("rejects a resubmitted run and a misbound candidate instead of inflating co
     "the resubmitted run must not be counted again",
   );
   assert.equal(result.rejected.length, 2);
+  assert.equal(result.rejected[0].candidateSha, original.candidateSha);
+  assert.equal(result.rejected[0].profile, original.profile);
+  assert.equal(result.rejected[1].candidateSha, null);
+  assert.equal(result.rejected[1].profile, null);
   assert.deepEqual(
     result.rejected.map((entry) => entry.code).sort(),
     ["candidate_misbound", "duplicate_run"].sort(),
@@ -2139,6 +2153,13 @@ test("a later live pass with its own verified artifacts, under the same profile,
     verifiedLiveRetest,
   ]);
   const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(reconciled.attempts[0].firstFailedStage, "TOOL_EXECUTION");
+  assert.deepEqual(
+    reconciled.attempts.map((entry) => entry.correlation),
+    [failing, verifiedLiveRetest].map(
+      (input) => input.bundle.cases[0].execution.correlation,
+    ),
+  );
   assert.equal(reconciled.attempts[1].formalStatus, "passed");
   assert.equal(reconciled.attempts[1].artifactsVerified, true);
   assert.deepEqual(reconciled.attempts[0].gaps, []);

@@ -721,7 +721,13 @@ function scopeReports(cases) {
  * result, including cases with zero attempts. Attempts must arrive in
  * increasing time order within each case and candidate SHA/profile/scope.
  * Across scopes, accepted attempts are reported chronologically and grouped
- * by their exact scope. The function performs no I/O beyond reading the
+ * by their exact scope. Each entry in attempts and byScope[].attempts carries
+ * its validated runIdHash. Its correlation is null without execution, or
+ * contains attemptIdHash and only the call, channel and worker session hashes
+ * supplied for that execution. Rejections before scope binding have null
+ * candidateSha and profile.
+ *
+ * The function performs no I/O beyond reading the
  * canonical case-map fixture (via `loadCaseMap()`, for denominator
  * cross-checking), and performs no scheduling, self assignment or self
  * approval.
