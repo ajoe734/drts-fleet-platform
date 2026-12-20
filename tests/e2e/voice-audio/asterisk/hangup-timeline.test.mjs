@@ -255,6 +255,27 @@ for (const outcome of ["completed", "interrupted"]) {
     assertTimeline(await checkBoth(harness), []);
   });
 
+  test(`${outcome} keeps SIP failure first when the channel ends early`, async () => {
+    for (const [endedMs, expected] of [
+      [8999, { status: "pass", reasons: [] }],
+      [9000, { status: "fail", reasons: [late] }],
+    ]) {
+      const harness = createHarness(outcome, endedMs);
+      harness.record.sip.endedMs = 9000;
+      harness.record.inCall.ari.channelEndedMs = 8999;
+      const { pure, run } = await checkBoth(harness);
+      for (const result of [pure, run]) {
+        assert.equal(result.status, "fail");
+        assert.deepEqual(result.correlation.sip.reasons, [
+          "sip_ari_timeline_disjoint",
+        ]);
+        assert.deepEqual(result.correlation.hangup, expected);
+        assert.equal(result.orphanCheck.zeroOrphans, true);
+      }
+      assert.equal(run.reason, "sip_correlation_failed");
+    }
+  });
+
   test(`${outcome} keeps both inclusive lower bounds`, async () => {
     assertTimeline(await checkBoth(createHarness(outcome, 179)), [
       "hangup_before_external_media_start",
@@ -311,12 +332,16 @@ test("RTP failure retains priority over a late hangup", async () => {
   assert.equal(rtpFailure.run.reason, "rtp_correlation_failed");
 });
 
-test("SIP failure retains priority over a late hangup", async () => {
-  const sip = createHarness("interrupted", 2521);
-  sip.record.sip.inviteMs = 101;
-  const sipFailure = await checkBoth(sip);
-  assert.deepEqual(sipFailure.run.correlation.hangup.reasons, [late]);
-  assert.equal(sipFailure.run.reason, "sip_correlation_failed");
+test("a missing SIP record cannot hide a late hangup or attest UA cleanup", async () => {
+  const harness = createHarness("interrupted", 2521);
+  delete harness.record.sip;
+  const { pure, run } = await checkBoth(harness);
+  assert.equal(pure.status, "fail");
+  assert.deepEqual(run.correlation.hangup.reasons, [late]);
+  assert.equal(run.correlation.sip.status, "missing_evidence");
+  assert.equal(run.reason, "hangup_correlation_failed");
+  assert.equal(run.zeroOrphans, false);
+  assert.deepEqual(run.orphanCheck.reasons, ["ua_session_unverified"]);
 });
 
 test("cleanup failure retains its measured residual and priority over a late hangup", async () => {
