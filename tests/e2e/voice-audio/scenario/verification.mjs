@@ -34,6 +34,7 @@ export const VERIFICATION_REASONS = Object.freeze({
   MISSING_CALL: "missing_call",
   SESSION_NOT_READY: "session_not_ready",
   NO_RECORDED_EVENTS: "no_recorded_events",
+  UNVERIFIABLE_EXECUTION_EVIDENCE: "unverifiable_execution_evidence",
   TIMELINE_REJECTION: "timeline_rejection",
   INCOMPLETE_TEARDOWN: "incomplete_teardown",
   MISSING_EXPECTED_TOOL: "missing_expected_tool",
@@ -238,41 +239,50 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     }
     const witnessed =
       executionResult && executorObservations.get(executionResult);
-    // Rejections belong to deliveries, not object identities: the same
-    // reference may be accepted first and rejected on its second delivery.
+    // A cloned/JSON-round-tripped executor result has no synchronous witness.
+    // Its raw tap is diagnostic, never proof that the executor accepted it.
+    if (executionResult?.reason && !witnessed) {
+      return {
+        hasInput: events.length > 0,
+        state: executionResult.state,
+        acceptedEvents: null,
+        callRejections: (executionResult.rejections ?? []).filter(
+          ({ event }) => !callIdHash || event?.callIdHash === callIdHash,
+        ),
+        replayedFromEvents: false,
+        insufficientEvidence: true,
+      };
+    }
     const rejectedCopies = new Set();
     if (witnessed) {
-      const remaining = new Map();
+      // Rejections carry original input references; match deliveries, not a
+      // Set of references. If the first delivery was already behind the
+      // observed clock it was rejected, not a later callback after stop.
       for (const { event } of executionResult.rejections ?? []) {
-        remaining.set(event, (remaining.get(event) ?? 0) + 1);
-      }
-      for (let i = witnessed.events.length - 1; i >= 0; i--) {
-        const { original, copy } = witnessed.events[i];
-        if ((remaining.get(original) ?? 0) > 0) {
-          rejectedCopies.add(copy);
-          remaining.set(original, remaining.get(original) - 1);
-        }
+        const candidates = witnessed.events.filter(
+          ({ original, copy }) =>
+            original === event && !rejectedCopies.has(copy),
+        );
+        const occurrence =
+          candidates[0]?.receivedAtMs > event.atMs
+            ? candidates[0]
+            : candidates.at(-1);
+        if (occurrence) rejectedCopies.add(occurrence.copy);
       }
     }
-    const replayable = (
-      witnessed
-        ? witnessed.events
-            .filter(({ copy }) => !rejectedCopies.has(copy))
-            .map(({ copy }) => copy)
-        : events
-    ).filter(
-      (event) =>
-        event &&
-        typeof event === "object" &&
-        !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(event.type),
+    const replayEntries = witnessed
+      ? witnessed.events.filter(({ copy }) => !rejectedCopies.has(copy))
+      : events.map((copy, rawIndex) => ({ copy, rawIndex }));
+    const eligible = replayEntries.filter(
+      ({ copy }) =>
+        copy &&
+        typeof copy === "object" &&
+        !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(copy.type) &&
+        detectForbiddenInjections({ events: [copy] }).ok,
     );
+    const replayable = eligible.map(({ copy }) => copy);
+    const sourcePositions = eligible.map(({ rawIndex }) => rawIndex);
     const replayed = runTimeline(replayable, createTimelineState());
-    const sourcePositions = [];
-    let rawIndex = 0;
-    for (const event of replayable) {
-      while (rawIndex < events.length && events[rawIndex] !== event) rawIndex++;
-      sourcePositions.push(rawIndex++);
-    }
     // executeCase advances its reducer on an internal alarm without sending a
     // source event. Advance the replayed state to that *observed execution*
     // time, but never invent a business event or report the tick as evidence.
@@ -335,9 +345,9 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       rejectionOccurrences: witnessed
         ? witnessed.events
             .filter(({ copy }) => rejectedCopies.has(copy))
-            .map(({ copy }) => ({
+            .map(({ copy, rawIndex }) => ({
               event: copy,
-              sourceIndex: events.indexOf(copy),
+              sourceIndex: rawIndex,
             }))
         : replayed.outcomes
             .map((outcome, index) => ({
@@ -1008,18 +1018,18 @@ export function verifyProposalLifecycle({
     ? (call?.proposals?.[targetProposalId] ?? null)
     : null;
 
-  const receipts = Object.entries(call?.receipts ?? {})
-    .filter(
-      ([, receipt]) =>
-        !targetProposalId || receipt.proposalIdHash === targetProposalId,
-    )
-    .map(([operationIdHash, receipt]) => ({ operationIdHash, ...receipt }));
+  // A receipt with no proposal binding is still a committed side effect on
+  // this call; filtering it out would manufacture a unique v2 receipt.
+  const receipts = Object.entries(call?.receipts ?? {}).map(
+    ([operationIdHash, receipt]) => ({ operationIdHash, ...receipt }),
+  );
 
   const staleReceipts = receipts.filter(
     (receipt) =>
       !finalProposal ||
       !finalProposal.decided ||
       finalProposal.decision !== "confirm" ||
+      receipt.proposalIdHash !== targetProposalId ||
       receipt.proposalVersion !== finalProposal.lastVersion,
   );
 
@@ -1070,6 +1080,19 @@ export function verifyProposalLifecycle({
     seenPlaybackIds.add(version.playbackIdHash);
   }
 
+  const decisionsFollowReadback = (timeline.acceptedEvents ?? [])
+    .filter(
+      (event) =>
+        event.type === "confirmation_decided" && matchesProposal(event),
+    )
+    .every((decision) =>
+      presentedVersions.some(
+        (version) =>
+          version.proposalVersion === decision.proposalVersion &&
+          version.proposalIdHash === decision.proposalIdHash &&
+          decision.atMs > version.atMs,
+      ),
+    );
   const hasCorrection = corrections.length > 0;
   const lastPresented = presentedVersions.at(-1);
   const lastCorrection = corrections.at(-1);
@@ -1106,6 +1129,13 @@ export function verifyProposalLifecycle({
     reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
   }
 
+  if (
+    !decisionsFollowReadback ||
+    (finalProposal?.decided &&
+      finalProposal.decidedAtMs <= finalProposal.presentedAtMs)
+  ) {
+    reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+  }
   if (reusedPlaybackId || !oldProposalInvalidated) {
     reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
   }
@@ -1138,7 +1168,8 @@ export function verifyProposalLifecycle({
       );
       if (boundReceipts.length === 0) {
         reasons.push(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT);
-      } else if (boundReceipts.length > 1) {
+      }
+      if (receipts.length > 1) {
         reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
       }
     }
@@ -1377,7 +1408,7 @@ export function verifyScenarioRun({
   requireCleanTeardown = false,
 } = {}) {
   const injection = detectForbiddenInjections({
-    events: events ?? [],
+    events: [...(events ?? []), ...(executionResult?.recordedEvidence ?? [])],
     commands: executionResult?.commands ?? [],
     sideEffects: confirmation?.sideEffects ?? null,
   });
@@ -1424,9 +1455,17 @@ export function verifyScenarioRun({
 
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
   const cleanTeardown = checkCleanTeardown(timeline.state, callIdHash);
+  const evidenceMismatch =
+    executionResult?.recordedEvidence &&
+    (events === undefined ||
+      JSON.stringify(events) !==
+        JSON.stringify(executionResult.recordedEvidence));
 
   const reasons = [
     ...injection.violations.map((v) => v.code),
+    ...(timeline.insufficientEvidence || evidenceMismatch
+      ? [VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE]
+      : []),
     ...(toolsResult?.reasons ?? []),
     ...(confirmationResult?.reasons ?? []),
     ...(proposalResult?.reasons ?? []),
@@ -1501,7 +1540,12 @@ export async function executeAndVerifyCase(
                 rawClock.now() < activeWait.deadline &&
                 observation.callIdHash === executionOptions.callIdHash
               ) {
-                deliveredEvents.push({ copy, original: observation });
+                deliveredEvents.push({
+                  copy,
+                  original: observation,
+                  rawIndex: recordedEvents.length - 1,
+                  receivedAtMs: rawClock.now(),
+                });
               }
               callbacks.event(observation);
               // A foreign BYE or rejected withdrawal does not terminate this
@@ -1533,6 +1577,9 @@ export async function executeAndVerifyCase(
     source: tappedSource,
     clock: guardedClock,
   });
+  // Serializable provenance survives structuredClone/JSON, including forbidden
+  // raw tap entries. It is diagnostic, not a claim of reducer acceptance.
+  execution.recordedEvidence = structuredClone(recordedEvents);
   executorObservations.set(execution, { events: deliveredEvents });
 
   const verification = verifyScenarioRun({

@@ -2780,3 +2780,241 @@ test("F9 independent identical receipts use their actual input occurrence", () =
     assert.ok(result.reasons.some((reason) => reason.startsWith("forbidden_")));
   }
 });
+
+test("F6 rejected correction followed by stopped identical callback is not accepted", async () => {
+  const callIdHash = "c03-stopped-repeat";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const correction = {
+    type: "confirmation_decided",
+    atMs: 20,
+    callIdHash,
+    ...v1,
+    decision: "correct",
+  };
+  const d = createOfflineDriver("VA-C03", callIdHash, {
+    verification: {
+      tools: false,
+      proposal: { proposalIdHash: "p", expectCorrection: true },
+    },
+  });
+  d.ready();
+  d.event("proposal_presented", 10, {
+    ...v1,
+    eventRef: "evt_c03_rb1",
+    expiresMs: 100,
+  });
+  d.audio(12, "utt_c03_01", v1);
+  d.to(21);
+  d.observer.playback();
+  d.observer.event(correction);
+  d.event("proposal_presented", 30, {
+    ...v2,
+    eventRef: "evt_c03_rb2",
+    expiresMs: 100,
+  });
+  d.audio(35, "wrong", v2);
+  d.observer.event(correction);
+  const r = await d.runPromise;
+  assert.equal(r.execution.reason, "unavailable_branch");
+  assert.deepEqual(r.verification.proposal.corrections, []);
+  assert.equal(r.verification.passed, false);
+});
+
+test("F6 offline executor snapshots cannot promote unaccepted raw tap", async () => {
+  const verification = {
+    tools: false,
+    handoff: {
+      attemptIdHash: "attempt-1",
+      expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+      strictNoRejections: true,
+    },
+  };
+  const d = createOfflineDriver("VA-H08", "snapshot", {
+    timeoutMs: 90,
+    verification,
+  });
+  d.ready();
+  d.audio(6, "utt_h08_01");
+  d.event("handoff_requested", 10, { ...baseLease, deadlineMs: 200 });
+  d.event("handoff_connected", 40, {
+    ...baseLease,
+    agentChannelIdHash: "isolated-agent-chan-1",
+  });
+  d.event("handoff_media_ack", 100, {
+    ...baseLease,
+    agentChannelIdHash: "isolated-agent-chan-1",
+    eventRef: "evt_h08_takeover",
+  });
+  const r = await d.runPromise;
+  assert.equal(r.verification.passed, false);
+  for (const copy of [
+    structuredClone(r.execution),
+    JSON.parse(JSON.stringify(r.execution)),
+  ]) {
+    const replay = verifyScenarioRun({
+      ...verification,
+      caseId: "VA-H08",
+      callIdHash: "snapshot",
+      events: r.recordedEvents,
+      executionResult: copy,
+    });
+    assert.equal(replay.passed, false);
+    assert.notEqual(replay.handoff.observedState, "connected");
+  }
+  const b = createOfflineDriver("VA-B01", "A", {
+    verification: { confirmation: { mode: "confirm" }, tools: false },
+  });
+  b.ready();
+  b.observer.end();
+  for (const event of buildB01ConfirmEvents("A").slice(5))
+    b.observer.event(event);
+  const stopped = await b.runPromise;
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: "A",
+      events: stopped.recordedEvents,
+      executionResult: structuredClone(stopped.execution),
+      tools: false,
+      confirmation: { mode: "confirm" },
+    }).passed,
+    false,
+  );
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: "A",
+      events: buildB01ConfirmEvents("A"),
+      tools: false,
+      confirmation: { mode: "confirm" },
+    }).passed,
+    true,
+  );
+});
+
+test("F6 injected executor tap cannot be hidden by replacing scoring events", async () => {
+  const d = createOfflineDriver("VA-B01", "A");
+  d.ready();
+  for (const e of buildB01ConfirmEvents("A").filter((event) =>
+    event.type.startsWith("tool_call_"),
+  )) {
+    d.event(
+      e.type,
+      e.atMs,
+      e.toolCallIdHash === "t5" && e.type === "tool_call_started"
+        ? { ...e, forcedByHarness: true }
+        : e,
+    );
+  }
+  d.observer.end();
+  const r = await d.runPromise;
+  for (const events of [
+    r.recordedEvents.filter((e) => !e.forcedByHarness),
+    [],
+    undefined,
+  ]) {
+    const result = verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: "A",
+      events,
+      executionResult: r.execution,
+    });
+    assert.equal(result.passed, false);
+    assert.ok(
+      result.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION),
+    );
+  }
+});
+
+test("C03 correction and final decision strictly follow readback; all same-call receipts count", () => {
+  const callIdHash = "c03-causal";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const first = [
+    ...readyEvents(callIdHash),
+    { type: "proposal_presented", callIdHash, atMs: 10, ...v1, expiresMs: 100 },
+  ];
+  const correct = {
+    type: "confirmation_decided",
+    callIdHash,
+    atMs: 20,
+    ...v1,
+    decision: "correct",
+  };
+  const second = {
+    type: "proposal_presented",
+    callIdHash,
+    atMs: 30,
+    ...v2,
+    expiresMs: 100,
+  };
+  const confirm = {
+    type: "confirmation_decided",
+    callIdHash,
+    atMs: 40,
+    ...v2,
+    decision: "confirm",
+  };
+  const receipt = {
+    type: "receipt_committed",
+    callIdHash,
+    atMs: 41,
+    proposalIdHash: "p",
+    proposalVersion: 2,
+    operationIdHash: "op",
+    receiptIdHash: "rc",
+  };
+  const opts = {
+    callIdHash,
+    proposalIdHash: "p",
+    expectCorrection: true,
+    expectedFinalDecision: "confirm",
+  };
+  assert.equal(
+    verifyProposalLifecycle({
+      ...opts,
+      events: [...first, correct, second, confirm, receipt],
+    }).passed,
+    true,
+  );
+  for (const events of [
+    [...first, { ...correct, atMs: 10 }, second, confirm, receipt],
+    [...first, correct, second, { ...confirm, atMs: 30 }, receipt],
+    [
+      ...first,
+      correct,
+      {
+        ...receipt,
+        atMs: 22,
+        proposalIdHash: undefined,
+        operationIdHash: "bad",
+        receiptIdHash: "bad",
+      },
+      second,
+      confirm,
+      receipt,
+    ],
+  ])
+    assert.equal(verifyProposalLifecycle({ ...opts, events }).passed, false);
+});
