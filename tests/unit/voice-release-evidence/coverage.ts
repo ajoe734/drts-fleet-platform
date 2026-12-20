@@ -441,21 +441,6 @@ const sourceFields = new Set([
   "line_ref",
   "language_stratum",
   "repository",
-  "workflow_id",
-  "workflow_sha",
-  "workflow_sha256",
-  "job_id",
-  "run_id",
-  "run_attempt",
-  "run_url",
-  "test_run_id",
-  "workflow_run_id",
-  "deployment_id",
-  "deployment_run_id",
-  "deploy_run_id",
-  "deployment.run_id",
-  "deployed_sha",
-  "deployment.deployed_sha",
   "execution",
   "executed_at",
   "environment",
@@ -464,18 +449,33 @@ const sourceFields = new Set([
   "case_id",
   "level",
   "evidence_class",
-  "artifact.immutable_ref",
-  "artifact.sha256",
-  "artifact_id",
-  "artifact_sha256",
-  "artifact_ref",
-  "immutable_ref",
-  "sha256",
-  "manifest_sha256",
 ]);
 
 function fieldKey(entry: string) {
   return entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
+}
+
+// The catalog also uses composite provenance names (hosted PG run/job
+// references, effective config manifests). Classify standalone field names
+// by their source components, without scanning prose or tool arguments.
+function sourceOnly(entry: string) {
+  const key = fieldKey(entry);
+  if (sourceFields.has(key)) return true;
+  if (!/^[a-z][\w.-]*$/.test(key)) return false;
+  return (
+    /^(?:ci|workflow|pipeline|job|run|deploy(?:ed|ment)?|artifact|manifest|checkout)(?:[_.-]|$)/.test(
+      key,
+    ) ||
+    /(?:^|[_.-])(?:ref|url|sha|sha256|id|manifest|conclusion|run|run_attempt)$/.test(
+      key,
+    ) ||
+    /[_.-](?:workflow|pipeline|job|run)[_.-](?:status|result|outcome)$/.test(
+      key,
+    ) ||
+    /^(?:status|result|outcome)\s*[:=]\s*(?:passed|success|succeeded|completed)$/i.test(
+      entry,
+    )
+  );
 }
 
 function recordSourceGaps(
@@ -618,21 +618,14 @@ function observedTool(entry: string) {
 // Source pins are checked separately. They cannot establish that a tool,
 // negative assertion or business effect was observed.
 function observedEffect(value: unknown) {
-  return (
-    typeof value === "string" &&
-    !sourceFields.has(fieldKey(value)) &&
-    observed(value)
-  );
+  return typeof value === "string" && !sourceOnly(value) && observed(value);
 }
 
 function observations(
   values: string[] | undefined,
   check: (entry: string) => boolean = observed,
 ) {
-  return (
-    !!values?.some((entry) => !sourceFields.has(fieldKey(entry))) &&
-    values.every(check)
-  );
+  return !!values?.some((entry) => !sourceOnly(entry)) && values.every(check);
 }
 
 // These fields describe business outcomes, not test verdicts. Leave their

@@ -2278,3 +2278,14 @@ it.each([
     }
   },
 );
+
+it("distinguishes a domain workflow trace from a workflow verdict", () => {
+  const input = example("VA-B11");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-B11",
+  )!.observed_effects!;
+  effects.domain_receipts_verified = ["result=success"];
+  expect(item(input, "VA-B11", db).verified).toBe(false);
+  effects.domain_receipts_verified.push("domain_workflow_trace=verified");
+  expect(item(input, "VA-B11", db).verified).toBe(true);
+});
