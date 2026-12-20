@@ -2,6 +2,7 @@ import type { ArtifactReceipt } from "../voice-langgeoqa-evidence/reconcile";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
+import plan from "../../fixtures/voice-customer-service/stratified-corpus-plan.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import type {
   EvidenceRecord,
@@ -1140,10 +1141,13 @@ function languageCases(...ids: string[]) {
     const caller = row.artifacts.find(
       (a) => a.kind === "controlled_audio_recording",
     );
-    function recording(key: string) {
+    function attach(
+      key: string,
+      kind: EvidenceArtifact["kind"] = "controlled_audio_recording",
+    ) {
       const immutable_ref = "urn:test:" + case_id + ":" + key;
       const artifact: EvidenceArtifact = {
-        kind: "controlled_audio_recording",
+        kind,
         immutable_ref,
         sha256: hash(immutable_ref),
         storage_tier: "controlled_external_evidence_store",
@@ -1153,23 +1157,26 @@ function languageCases(...ids: string[]) {
       input.store.set(immutable_ref, Buffer.from(immutable_ref));
       return artifact;
     }
-    const audio = caller ?? recording("caller");
-    const output = native ? recording("output") : audio;
+    const audio = caller ?? attach("caller");
+    const output = native ? attach("output") : audio;
+    if (!row.required_evidence_levels.includes(d2)) {
+      attach("trace", "tool_execution_trace");
+      row.observed_effects!.tool_calls_observed = [
+        ...spec.reproducible_inputs.expected_tools,
+      ];
+    }
     for (const a of row.artifacts) {
-      projections.set(a.immutable_ref, {
+      const p: ArtifactReceipt = {
         case_id,
         kind: a.kind,
         sha256: a.sha256,
         candidate_sha: input.frozen.merge_sha,
-      });
-    }
-    for (const r of input.receipts.filter((r) => r.case_id === case_id)) {
-      r.product_ref = product_ref;
-      if (r.deployment) r.deployment.run_id = run_id;
-      const p = projections.get(r.artifact.immutable_ref)!;
-      p.evidence_levels = [r.level];
-      if (r.level === d2) {
-        p.evidence_levels = [contract, d2];
+      };
+      projections.set(a.immutable_ref, p);
+      if (a.kind === "tool_execution_trace") {
+        p.evidence_levels = row.required_evidence_levels.filter(
+          (l) => l === contract || l === d2,
+        );
         p.critical_evidence_keys = spec.critical_evidence_keys;
         p.provenance = {
           synthetic_or_human: "human",
@@ -1183,6 +1190,12 @@ function languageCases(...ids: string[]) {
         };
         p.measurements = { location: true, pickup_qualification: true };
       }
+    }
+    for (const r of input.receipts.filter((r) => r.case_id === case_id)) {
+      r.product_ref = product_ref;
+      if (r.deployment) r.deployment.run_id = run_id;
+      const p = projections.get(r.artifact.immutable_ref)!;
+      if (r.level !== d2) p.evidence_levels = [r.level];
       if (r.level === phone)
         p.measurements = {
           critical_readback: true,
@@ -1190,6 +1203,14 @@ function languageCases(...ids: string[]) {
           output: true,
         };
       if (r.level === human) {
+        if (spec.stratification.language_stratum === "multi_stratum_cohort")
+          p.strata = plan.mandatory_language_strata.map((s) => ({
+            stratum_id: s.stratum_id,
+            human_samples: s.min_holdout_samples_required,
+            distinct_speakers: s.min_distinct_speakers_required,
+            minimum_raters_per_sample: 2,
+            excluded_samples_count: 0,
+          }));
         p.audio_sha256 = output.sha256;
         p.raters = ["one", "two"].map((reviewer_id) => ({
           reviewer_id,
@@ -1903,4 +1924,178 @@ it("delegates LangGeo consent to the original reader including prototype methods
     resolveArtifact: original.resolveArtifact,
   } as typeof original;
   expect(item(input, "VA-M06", phone).gaps).toContain("provenance");
+});
+
+it.each([
+  ["VA-R02", db, "domain_receipts_verified", ["run_id=123"]],
+  ["VA-R01", d2, "tool_calls_observed", ["run_id=123"]],
+  ["VA-R05", d2, "media_and_handoff_verified", "run_id=123"],
+  ["VA-A05", d2, "domain_receipts_verified", ["manifest_ref=urn:test:freeze"]],
+  [
+    "VA-A06",
+    db,
+    "domain_receipts_verified",
+    ["migration=dry_run", "run_id=123"],
+  ],
+  ["VA-L01", phone, "media_and_handoff_verified", "deployment_run_id=987"],
+  ["VA-R01", d2, "negative_assertions_checked", ["workflow_run_id=123"]],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["DEPLOYED_SHA : " + "c".repeat(40)],
+  ],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["deployed_product_sha256=" + hash("product")],
+  ],
+  ["VA-R02", db, "domain_receipts_verified", ["product_ref=test-product"]],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["artifact_sha256=" + hash("VA-R02/" + db)],
+  ],
+] as const)(
+  "rejects source metadata alone for %s %s %s (%j)",
+  (id, level, field, value) => {
+    const input = example(id);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    Object.assign(effects, { [field]: value });
+    expect(item(input, id, level)).toMatchObject({
+      status: "unknown",
+      gaps: expect.arrayContaining(["observed_effects." + field]),
+    });
+    Object.assign(effects, {
+      [field]: typeof value === "string" ? "timeline" : [...value, "verified"],
+    });
+    expect(item(input, id, level).verified).toBe(true);
+  },
+);
+
+it("keeps measured effects beside distinct test and deployment identities", () => {
+  const input = example("VA-L01");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-L01",
+  )!.observed_effects!;
+  effects.domain_receipts_verified.push(
+    "run_id=123",
+    "deployment_run_id=987",
+    "manifest_ref=urn:test:freeze",
+  );
+  expect(reconcileReleaseCoverage(input).verified).toBe(4);
+  effects.domain_receipts_verified.push("manifest_ref=urn:test:other");
+  expect(item(input, "VA-L01", db).gaps).toContain("manifest_ref");
+});
+
+it.each([
+  ["tool_calls_observed", ["not_run"]],
+  ["tool_calls_observed", ["simulated"]],
+  ["tool_calls_observed", ["resolve_location(query=x)=mock"]],
+  ["tool_calls_observed", ["run_id=123"]],
+  ["domain_receipts_verified", []],
+  ["domain_receipts_verified", ["receipt=not_run"]],
+  ["domain_receipts_verified", ["receipt=simulated"]],
+  ["domain_receipts_verified", ["manifest_ref=urn:test:freeze"]],
+] as const)(
+  "requires M05 cohort observations for both D3 levels (%s %j)",
+  (key, entries) => {
+    const input = languageCases("VA-M05");
+    const row = input.ledger.records.find((r) => r.case_id === "VA-M05")!;
+    expect(reconcileReleaseCoverage(input).verified).toBe(2);
+    row.observed_effects![key] = [...entries];
+    const result = reconcileReleaseCoverage(input).cases.find(
+      (c) => c.case_id === row.case_id,
+    )!;
+    expect(result.ownerGaps).toEqual([]);
+    expect(result.items.map((i) => i.level)).toEqual([phone, human]);
+    for (const i of result.items)
+      expect(i).toMatchObject({
+        status: "unknown",
+        gaps: ["observed_effects." + key],
+      });
+  },
+);
+
+it.each([
+  ["VA-A04", []],
+  ["VA-A04", ["db_receipt=mock"]],
+  ["VA-A04", ["receipt=in_memory_only"]],
+  ["VA-S02", []],
+  ["VA-S02", ["queue_receipt=not_run"]],
+  ["VA-S02", ["snapshot", "queue_receipt=failed"]],
+  ["VA-S02", ["queue_receipt=0"]],
+] as const)("requires hosted DB observations for %s (%j)", (id, receipts) => {
+  const input = example(id);
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  expect(item(input, id, d2).verified).toBe(true);
+  effects.domain_receipts_verified = [...receipts];
+  expect(item(input, id, d2)).toMatchObject({
+    status: "unknown",
+    gaps: ["observed_effects.domain_receipts_verified"],
+  });
+  expect(item(input, id, contract).verified).toBe(true);
+});
+
+it.each(["VA-A01", "VA-R01"])("permits %s without a DB obligation", (id) => {
+  const input = example(id);
+  input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!.domain_receipts_verified = [];
+  expect(item(input, id, d2).verified).toBe(true);
+});
+
+it.each([
+  "config_version",
+  "data_version",
+  "provider_profile_version",
+  "prompt_version",
+] as const)("rejects a consistently missing freeze field %s", (key) => {
+  const input = example("VA-L01");
+  for (const value of [
+    "opaque-missing-v1",
+    "missing",
+    "ABSENT",
+    "none",
+    "not_set",
+    "undefined",
+  ]) {
+    for (const source of [
+      input.frozen,
+      ...input.receipts,
+      ...input.deployments,
+    ])
+      source[key] = value;
+    if (key === "provider_profile_version" || key === "prompt_version")
+      input.ledger.records.find((r) => r.case_id === "VA-L01")!.scope[key] =
+        value;
+    const report = reconcileReleaseCoverage(input);
+    if (value === "opaque-missing-v1") expect(report.verified).toBe(4);
+    else {
+      expect(report.issues).toContain("freeze");
+      expect(report.verified).toBe(0);
+    }
+  }
+});
+
+it.each([
+  ["merge_sha", "e".repeat(40)],
+  ["manifest_ref", "urn:test:other"],
+] as const)("checks an optional receipt %s against F", (key, value) => {
+  const input = example("VA-R01");
+  const r = input.receipts.find((r) => r.level === d2)!;
+  Reflect.deleteProperty(r, key);
+  expect(item(input, "VA-R01", d2).verified).toBe(true);
+  Object.assign(r, { [key]: value });
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    status: "unknown",
+    gaps: ["source"],
+  });
+  expect(item(input, "VA-R01", contract).verified).toBe(true);
 });
