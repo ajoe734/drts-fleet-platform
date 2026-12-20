@@ -488,17 +488,28 @@ function recordGaps(
   return gaps;
 }
 
-// Reject an explicit non-result, including a simple key=value verdict.
-// Do not interpret nested domain outcomes (e.g. one loser in a CAS race).
+const unmeasured =
+  /^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight|simulated|missing|none|absent|in_memory_only)$/i;
+
+// A simple key=value verdict may contain nested business outcomes
+// (e.g. one loser in a CAS race). Only inspect the top-level result.
 function observed(value: unknown) {
   if (!known(value)) return false;
   const result = value.replace(/^[\w.-]+\s*[:=]\s*/, "");
   return (
     known(result) &&
-    !/^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight|simulated|blocked|fail(?:ed|ure)?|false|missing|none|absent|in_memory_only)$/i.test(
-      result,
-    )
+    !unmeasured.test(result) &&
+    !/^(?:blocked|fail(?:ed|ure)?|false)$/i.test(result)
   );
+}
+
+function observedTool(entry: string) {
+  // A tool can genuinely return a denial or a failed business operation.
+  // Only an explicit non-execution invalidates that call here.
+  const outcome = /^[\w.-]+\(.*\)\s*=\s*(.*)$/.exec(entry)?.[1];
+  return outcome === undefined
+    ? observed(entry)
+    : known(entry) && known(outcome) && !unmeasured.test(outcome);
 }
 
 // Source pins are checked separately. They cannot establish that a tool,
@@ -562,7 +573,7 @@ function effectGaps(
   if (
     (db || provider) &&
     expected_tools.length &&
-    !observations(effects?.tool_calls_observed)
+    !observations(effects?.tool_calls_observed, observedTool)
   )
     gaps.push("observed_effects.tool_calls_observed");
   // Confirmation and reconnect require receipts on D2 itself. Use the
