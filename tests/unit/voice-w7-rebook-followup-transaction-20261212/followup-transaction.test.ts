@@ -1,6 +1,7 @@
 import type { VoiceOperationReceiptView } from "@drts/contracts";
+import type { Pool } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DatabaseService } from "../../../apps/api/src/common/db";
+import { DatabaseService } from "../../../apps/api/src/common/db";
 import {
   VoiceBookingRepository,
   type VoiceApplicationEventRecord,
@@ -82,8 +83,8 @@ function signal() {
   return { promise, resolve };
 }
 
-// Keep the production withTransaction, receipt policy, event validation and
-// response builder. Only the client and repository data I/O are offline doubles.
+// Keep both transaction managers, including ambient client checkout and
+// savepoint translation. Only pool/client and repository data I/O are doubles.
 function fixture(events: VoiceApplicationEventRecord[] = []) {
   const receipts: Record<
     "cancellation" | "creation",
@@ -99,36 +100,43 @@ function fixture(events: VoiceApplicationEventRecord[] = []) {
     failAppend: false,
     failRead: false,
   };
-  const staged = new Map<VoiceQueryExecutor, VoiceApplicationEventRecord[]>();
-  function transaction(tx: VoiceQueryExecutor) {
-    const rows = staged.get(tx);
-    if (!rows) throw new Error("expected the current transaction");
-    return rows;
+  class Client {
+    staged: VoiceApplicationEventRecord[] | undefined;
+    savepoints: number[] = [];
+
+    async query(sql: string) {
+      log.push(sql);
+      if (sql === "BEGIN") this.staged = [];
+      else if (sql === readOnly) transaction(this);
+      else if (sql.startsWith("SAVEPOINT ")) {
+        this.savepoints.push(transaction(this).length);
+      } else if (sql.startsWith("ROLLBACK TO SAVEPOINT ")) {
+        transaction(this).length = this.savepoints.at(-1)!;
+      } else if (sql.startsWith("RELEASE SAVEPOINT ")) {
+        this.savepoints.pop();
+      } else if (sql === "COMMIT") {
+        await hooks.beforeCommit();
+        events.push(...transaction(this));
+        this.staged = undefined;
+        await hooks.afterCommit();
+      } else if (sql === "ROLLBACK") this.staged = undefined;
+      else throw new Error("unexpected SQL: " + sql);
+      return { rows: [], rowCount: 0, command: sql, oid: 0, fields: [] };
+    }
+
+    release() {
+      log.push("release");
+    }
   }
-  const repo = new VoiceBookingRepository({
-    isEnabled: () => true,
-    async connect() {
-      const client = {
-        async query(sql: string) {
-          log.push(sql);
-          if (sql === "BEGIN") staged.set(client, []);
-          else if (sql === readOnly) transaction(client);
-          else if (sql === "COMMIT") {
-            await hooks.beforeCommit();
-            events.push(...transaction(client));
-            staged.delete(client);
-            await hooks.afterCommit();
-          } else if (sql === "ROLLBACK") staged.delete(client);
-          else throw new Error("unexpected SQL: " + sql);
-          return { rows: [], rowCount: 0, command: sql, oid: 0, fields: [] };
-        },
-        release() {
-          log.push("release");
-        },
-      };
-      return client;
-    },
-  } as unknown as DatabaseService);
+  function transaction(tx: VoiceQueryExecutor) {
+    if (!(tx instanceof Client) || !tx.staged)
+      throw new Error("expected the current transaction");
+    return tx.staged;
+  }
+  const db = new DatabaseService({
+    connect: async () => new Client(),
+  } as unknown as Pool);
+  const repo = new VoiceBookingRepository(db);
   Object.assign(repo, {
     async findSessionById(id: string, tx: VoiceQueryExecutor) {
       transaction(tx);
@@ -204,6 +212,7 @@ function fixture(events: VoiceApplicationEventRecord[] = []) {
     },
   });
   return {
+    db,
     repo,
     events,
     receipts,
@@ -278,6 +287,46 @@ describe("VA-B11 follow-up transaction boundary", () => {
     });
     expect(f.events).toHaveLength(1);
   });
+
+  it.each(["sync", "read"] as const)(
+    "rejects %s inside an ambient transaction after creation rollback",
+    async (entry) => {
+      const f = fixture();
+      f.receipts.creation = null;
+      await expect(
+        f.repo.withTransaction(async () => {
+          throw new Error("creation aborted");
+        }),
+      ).rejects.toThrow("creation aborted");
+
+      const render = vi.spyOn(responses, "buildRebookFollowupResponse");
+      const outer = f.db.withTransaction(async () => {
+        const { progress, response } = await f[entry]();
+        throw new Error(
+          `abort outer after ${progress.eventAction}: ${response.followup} (${f.log.join(", ")})`,
+        );
+      });
+      await expect(outer).rejects.toThrow("independent transaction");
+      expect(render).not.toHaveBeenCalled();
+      expect(f.log).toEqual([
+        "BEGIN",
+        "ROLLBACK",
+        "release",
+        "BEGIN",
+        "ROLLBACK",
+        "release",
+      ]);
+      expect(f.events).toHaveLength(0);
+      expect(await f.read()).toMatchObject({
+        progress: { pendingEvent: null, eventAction: "none" },
+        response: { followup: "是否已登記後續追蹤仍待確認。" },
+      });
+      const retry = await f.sync();
+      expect(retry.progress.eventAction).toBe("recorded");
+      expect(f.events).toHaveLength(1);
+      expect((await f.read()).response).toEqual(retry.response);
+    },
+  );
 
   it("opens tracking after creation rolls back and recovers a lost reply on a new connection", async () => {
     const f = fixture();
