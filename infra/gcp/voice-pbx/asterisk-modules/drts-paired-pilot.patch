@@ -1,179 +1,46 @@
---- a/include/asterisk/bridge_features.h
-+++ b/include/asterisk/bridge_features.h
-@@ -57,0 +58,2 @@
-+	/*! Dedicated softmix bridge eligible for DRTS paired capture. */
-+	AST_BRIDGE_FLAG_DRTS_PAIRED = (1 << 11),
---- a/include/asterisk/frame.h
-+++ b/include/asterisk/frame.h
-@@ -147,0 +148,2 @@
-+	/*! The bridge write queue owns a private DRTS PCM annotation. */
-+	AST_FRFLAG_DRTS_PAIRED = (1 << 3),
---- a/main/channel.c
-+++ b/main/channel.c
-@@ -74,0 +75,3 @@
-+#include "asterisk/alaw.h"
-+#include "asterisk/ulaw.h"
-+#include "asterisk/drts_carrier_write.h"
-@@ -5112,0 +5116,44 @@
-+}
-+
-+static __thread struct drts_carrier_write *drts_carrier_write_probe;
-+
-+struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write)
-+{
-+	struct drts_carrier_write *previous = drts_carrier_write_probe;
-+
-+	drts_carrier_write_probe = write;
-+	return previous;
-+}
-+
-+struct drts_carrier_write *ast_drts_carrier_write_current(void)
-+{
-+	return drts_carrier_write_probe;
-+}
-+
-+int ast_drts_carrier_write_matches(const struct drts_carrier_write *write, const struct ast_frame *frame)
-+{
-+	const unsigned char *payload;
-+	int alaw;
-+	unsigned int i;
-+
-+	if (!write->expected_outbound || frame->frametype != AST_FRAME_VOICE ||
-+		frame->samples != DRTS_PAIRED_WINDOW_SAMPLES ||
-+		frame->datalen != DRTS_PAIRED_WINDOW_SAMPLES || !frame->data.ptr) {
-+		return 0;
-+	}
-+
-+	alaw = ast_format_cmp(frame->subclass.format, ast_format_alaw) == AST_FORMAT_CMP_EQUAL;
-+	if (!alaw && ast_format_cmp(frame->subclass.format, ast_format_ulaw) != AST_FORMAT_CMP_EQUAL) {
-+		return 0;
-+	}
-+
-+	payload = frame->data.ptr;
-+	for (i = 0; i < DRTS_PAIRED_WINDOW_SAMPLES; ++i) {
-+		unsigned char expected = alaw
-+			? AST_LIN2A(write->expected_outbound[i]) : AST_LIN2MU(write->expected_outbound[i]);
-+		if (payload[i] != expected) {
-+			return 0;
-+		}
-+	}
-+
-+	return 1;
---- a/main/bridge_channel.c
-+++ b/main/bridge_channel.c
-@@ -33,0 +34,2 @@
-+#include "asterisk/drts_carrier_write.h"
-+#include "asterisk/drts_paired_recording.h"
-@@ -2365,0 +2368,51 @@
-+/* The same AST_FRAME_VOICE and stream mapping used by ordinary bridge
-+ * audio carry this payload. Unlike bridge actions, voice is not deferred
-+ * behind collected DTMF. Strip private data before sending. */
-+static void bridge_channel_write_paired_voice(struct ast_channel *channel, int stream_num, struct ast_frame *fr)
-+{
-+	struct drts_paired_voice_frame *payload = fr->data.ptr;
-+	struct drts_carrier_write proof = { 0 };
-+	struct drts_carrier_write *previous;
-+	struct ast_bridge *bridge;
-+	struct ast_frame voice;
-+	int16_t expected[DRTS_PAIRED_WINDOW_SAMPLES];
-+	int authorized;
-+	int result;
-+
-+	if (!payload || fr->datalen != sizeof(*payload) || fr->samples != DRTS_PAIRED_WINDOW_SAMPLES) {
-+		return;
-+	}
-+
-+	voice = *fr;
-+	voice.datalen = sizeof(payload->outbound);
-+	voice.data.ptr = payload->outbound;
-+	voice.mallocd = 0;
-+	AST_LIST_NEXT(&voice, frame_list) = NULL;
-+	ast_clear_flag(&voice, AST_FRFLAG_DRTS_PAIRED);
-+
-+	bridge = ast_channel_get_bridge(channel);
-+	authorized = bridge && ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED) &&
-+		!strcmp(bridge->uniqueid, payload->bridge_id) &&
-+		!strcmp(ast_channel_uniqueid(channel), payload->carrier_id) &&
-+		ast_drts_paired_recording_is_armed(payload->bridge_id, payload->carrier_id, payload->peer_id) > 0;
-+	ao2_cleanup(bridge);
-+	if (!authorized) {
-+		ast_write_stream(channel, stream_num, &voice);
-+		return;
-+	}
-+
-+	memcpy(expected, payload->outbound, sizeof(expected));
-+	proof.carrier_id = payload->carrier_id;
-+	proof.expected_outbound = expected;
-+	previous = ast_drts_carrier_write_swap(&proof);
-+	result = ast_write_stream(channel, stream_num, &voice);
-+	ast_drts_carrier_write_swap(previous);
-+	if (result < 0 || proof.observations != 1 || !proof.matched) {
-+		ast_drts_paired_recording_written_slot(payload->bridge_id, payload->carrier_id, payload->peer_id,
-+			&payload->window, NULL, NULL, 0, 0);
-+		return;
-+	}
-+	ast_drts_paired_recording_written_slot(payload->bridge_id, payload->carrier_id, payload->peer_id,
-+		&payload->window, payload->inbound, expected, proof.sequence, proof.timestamp);
-+}
-+
-@@ -2470 +2523,5 @@
--		ast_write_stream(bridge_channel->chan, num, fr);
-+		if (fr->frametype == AST_FRAME_VOICE && ast_test_flag(fr, AST_FRFLAG_DRTS_PAIRED)) {
-+			bridge_channel_write_paired_voice(bridge_channel->chan, num, fr);
-+		} else {
-+			ast_write_stream(bridge_channel->chan, num, fr);
-+		}
---- a/res/res_stasis.c
-+++ b/res/res_stasis.c
-@@ -62,0 +63 @@
-+#include "asterisk/drts_paired_recording.h"
-@@ -825,0 +827 @@
-+	const int drts_paired = !strcmp(S_OR(type, ""), "drts_paired");
-@@ -850 +852,8 @@
--		if (!strcmp(requested_type, "mixing")) {
-+		if (!strcmp(requested_type, "drts_paired")) {
-+			/* A standalone type also fails closed on stock installations. */
-+			if (!drts_paired) {
-+				return NULL;
-+			}
-+			capabilities = AST_BRIDGE_CAPABILITY_MULTIMIX;
-+			flags |= AST_BRIDGE_FLAG_DRTS_PAIRED;
-+		} else if (!strcmp(requested_type, "mixing")) {
-@@ -881,0 +891,4 @@
-+		if (drts_paired) {
-+			ast_bridge_set_internal_sample_rate(bridge, DRTS_PAIRED_RATE_HZ);
-+			ast_bridge_set_mixing_interval(bridge, DRTS_PAIRED_INTERVAL_MS);
-+		}
-@@ -1132,0 +1146 @@
-+	struct timeval ended_at;
-@@ -1138,0 +1153 @@
-+	ended_at = ast_tvnow();
-@@ -1141 +1156 @@
--		"timestamp", ast_json_timeval(ast_tvnow(), NULL)
-+		"timestamp", ast_json_timeval(ended_at, NULL)
-@@ -1151,0 +1167 @@
-+		ast_drts_paired_recording_stasis_end(chan, &ended_at);
 --- a/bridges/bridge_softmix.c
 +++ b/bridges/bridge_softmix.c
-@@ -41,0 +42 @@
+@@ -39,6 +39,7 @@
+ #include "asterisk/test.h"
+ #include "asterisk/vector.h"
+ #include "asterisk/message.h"
 +#include "asterisk/drts_paired_recording.h"
-@@ -184 +185 @@
+ #include "bridge_softmix/include/bridge_softmix_internal.h"
+ 
+ /*! The minimum sample rate of the bridge. */
+@@ -181,10 +182,13 @@
+  * \retval pointer to buffer containing the exact number of samples requested on success.
+  * \retval NULL if no samples are present
+  */
 -static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples)
-+static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples, int *samples_read)
-@@ -186,2 +187,5 @@
+-{
 -	if ((ast_slinfactory_available(&sc->factory) >= num_samples) &&
 -		ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples)) {
++static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples, int *samples_read)
++{
 +	*samples_read = 0;
 +	if (ast_slinfactory_available(&sc->factory) >= num_samples) {
 +		*samples_read = ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples);
 +	}
 +	if (*samples_read) {
-@@ -820,0 +825,4 @@
+ 		sc->have_audio = 1;
+ 		return sc->our_buf;
+ 	}
+@@ -818,6 +822,10 @@
+ 	struct softmix_channel *sc;
+ 	struct softmix_bridge_data *softmix_data;
+ 
 +	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
 +		ast_drts_paired_recording_leg_departed(bridge->uniqueid,
 +			bridge_channel->chan);
 +	}
-@@ -1745,0 +1754,44 @@
+ 	softmix_data = bridge->tech_pvt;
+ 	sc = bridge_channel->tech_pvt;
+ 	if (!sc) {
+@@ -1743,6 +1751,50 @@
+ 	return 0;
+ }
+ 
 +/* A valid pair must be from the current collection pass. A suspended
 + * peer can retain have_audio and old PCM from an earlier tick. */
 +static int softmix_queue_paired_slot(const char *bridge_id,
@@ -218,11 +85,23 @@
 +	return 1;
 +}
 +
-@@ -1758,0 +1811,3 @@
+ /*!
+  * \brief Mixing loop.
+  *
+@@ -1756,6 +1808,9 @@
+ 	struct softmix_bridge_data *softmix_data = bridge->tech_pvt;
+ 	struct ast_timer *timer;
+ 	struct softmix_translate_helper trans_helper;
 +	struct drts_paired_clock paired_clock = { .fd = -1 };
 +	struct drts_paired_clock_window paired_window = { 0 };
 +	int paired_window_ready = 0;
-@@ -1774 +1829,12 @@
+ 	int16_t buf[MAX_DATALEN];
+ #ifdef BINAURAL_RENDERING
+ 	int16_t bin_buf[MAX_DATALEN];
+@@ -1771,7 +1826,18 @@
+ 	timer = softmix_data->timer;
+ 	timingfd = ast_timer_fd(timer);
+ 	softmix_translate_helper_init(&trans_helper, softmix_data->internal_rate);
 -	ast_timer_set_rate(timer, (1000 / softmix_data->internal_mixing_interval));
 +	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
 +		if (softmix_data->internal_rate == DRTS_PAIRED_RATE_HZ &&
@@ -236,32 +115,66 @@
 +	if (paired_clock.fd < 0) {
 +		ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
 +	}
-@@ -1787,0 +1854,3 @@
+ 
+ 	/* Give the mixing array room to grow, memory is cheap but allocations are expensive. */
+ 	if (softmix_mixing_array_init(&mixing_array, bridge->num_channels + 10,
+@@ -1785,6 +1851,9 @@
+ 	 */
+ 	while (!softmix_data->stop && bridge->num_active) {
+ 		struct ast_bridge_channel *bridge_channel;
 +		struct ast_bridge_channel *paired_contributors[2] = { NULL, NULL };
 +		unsigned int paired_contributor_count = 0;
 +		int paired_two_party_window;
-@@ -1839,0 +1909,4 @@
+ 		int timeout = -1;
+ 		struct ast_format *cur_slin = ast_format_cache_get_slin_by_rate(softmix_data->internal_rate);
+ 		unsigned int softmix_samples = SOFTMIX_SAMPLES(softmix_data->internal_rate, softmix_data->internal_mixing_interval);
+@@ -1837,9 +1906,14 @@
+ 			softmix_data->last_remb_update = ast_tvnow();
+ 		}
+ 
 +		paired_two_party_window = paired_window_ready && bridge->num_channels == 2 &&
 +			!bridge->softmix.binaural_active && softmix_data->internal_rate == DRTS_PAIRED_RATE_HZ &&
 +			softmix_samples == DRTS_PAIRED_WINDOW_SAMPLES;
 +
-@@ -1842,0 +1916 @@
+ 		/* Go through pulling audio from each factory that has it available */
+ 		AST_LIST_TRAVERSE(&bridge->channels, bridge_channel, entry) {
+ 			struct softmix_channel *sc = bridge_channel->tech_pvt;
 +			int samples_read;
-@@ -1867 +1941,5 @@
+ 
+ 			if (!sc) {
+ 				/* This channel failed to join successfully. */
+@@ -1864,7 +1938,11 @@
+ 
+ 			/* Try to get audio from the factory if available */
+ 			ast_mutex_lock(&sc->lock);
 -			if ((mixing_array.buffers[mixing_array.used_entries] = softmix_process_read_audio(sc, softmix_samples))) {
 +			if ((mixing_array.buffers[mixing_array.used_entries] = softmix_process_read_audio(sc, softmix_samples, &samples_read))) {
 +				if (paired_two_party_window && samples_read == (int) softmix_samples &&
 +					!sc->binaural && paired_contributor_count < ARRAY_LEN(paired_contributors)) {
 +					paired_contributors[paired_contributor_count++] = bridge_channel;
 +				}
-@@ -1891,0 +1970,4 @@
+ #ifdef BINAURAL_RENDERING
+ 				add_binaural_mixing(bridge, softmix_data, softmix_samples, &mixing_array, sc,
+ 						ast_channel_name(bridge_channel->chan));
+@@ -1889,9 +1967,14 @@
+ 		binaural_mixing(bridge, softmix_data, &mixing_array, bin_buf, ann_buf);
+ #endif
+ 
 +		if (paired_window_ready && paired_contributor_count != ARRAY_LEN(paired_contributors)) {
 +			ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, &paired_window, NULL, NULL, 0, 0);
 +		}
 +
-@@ -1894,0 +1977 @@
+ 		/* Next step go through removing the channel's own audio and creating a good frame... */
+ 		AST_LIST_TRAVERSE(&bridge->channels, bridge_channel, entry) {
+ 			struct softmix_channel *sc = bridge_channel->tech_pvt;
 +			int paired_queued = 0;
-@@ -1922,0 +2006,7 @@
+ 
+ 			if (!sc || bridge_channel->suspended) {
+ 				/* This channel failed to join successfully or is suspended. */
+@@ -1920,10 +2003,19 @@
+ 					ast_channel_rawwriteformat(bridge_channel->chan), sc,
+ 					softmix_data->default_sample_size);
+ 
 +			if (paired_contributor_count == ARRAY_LEN(paired_contributors)) {
 +				struct ast_bridge_channel *peer = paired_contributors[0] == bridge_channel
 +					? paired_contributors[1] : paired_contributors[0];
@@ -269,12 +182,20 @@
 +					&paired_window, sc, cur_slin);
 +			}
 +
-@@ -1926 +2016,3 @@
+ 			ast_mutex_unlock(&sc->lock);
+ 
+ 			/* A frame is now ready for the channel. */
 -			ast_bridge_channel_queue_frame(bridge_channel, &sc->write_frame);
 +			if (!paired_queued) {
 +				ast_bridge_channel_queue_frame(bridge_channel, &sc->write_frame);
 +			}
-@@ -1950,2 +2042,6 @@
+ 
+ 			if (remb_update) {
+ 				remb_send_report(bridge_channel, softmix_data, sc);
+@@ -1947,20 +2039,36 @@
+ 		/* cleanup any translation frame data from the previous mixing iteration. */
+ 		softmix_translate_helper_cleanup(&trans_helper);
+ 		/* Wait for the timing source to tell us to wake up and get things done */
 -		ast_waitfor_n_fd(&timingfd, 1, &timeout, NULL);
 -		if (ast_timer_ack(timer, 1) < 0) {
 +		if (paired_clock.fd >= 0) {
@@ -283,14 +204,23 @@
 +			ast_waitfor_n_fd(&timingfd, 1, &timeout, NULL);
 +		}
 +		if (paired_clock.fd < 0 && ast_timer_ack(timer, 1) < 0) {
-@@ -1957,0 +2054,6 @@
+ 			ast_log(LOG_ERROR, "Bridge %s: Failed to acknowledge timer in softmix.\n",
+ 				bridge->uniqueid);
+ 			ast_bridge_lock(bridge);
+ 			goto softmix_cleanup;
+ 		}
+ 		ast_bridge_lock(bridge);
 +		if (paired_clock.fd >= 0 && !paired_window_ready) {
 +			ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL, 0, 0);
 +			drts_paired_clock_close(&paired_clock);
 +			timingfd = ast_timer_fd(timer);
 +			ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
 +		}
-@@ -1963 +2065,7 @@
+ 
+ 		/* make sure to detect mixing interval changes if they occur. */
+ 		if (bridge->softmix.internal_mixing_interval
+ 			&& (bridge->softmix.internal_mixing_interval != softmix_data->internal_mixing_interval)) {
+ 			softmix_data->internal_mixing_interval = bridge->softmix.internal_mixing_interval;
 -			ast_timer_set_rate(timer, (1000 / softmix_data->internal_mixing_interval));
 +			if (paired_clock.fd >= 0) {
 +				ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL, 0, 0);
@@ -299,134 +229,53 @@
 +				timingfd = ast_timer_fd(timer);
 +			}
 +			ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
-@@ -1970,0 +2079 @@
+ 			update_all_rates = 1; /* if the interval changes, the rates must be adjusted as well just to be notified new interval.*/
+ 		}
+ 	}
+@@ -1968,6 +2076,7 @@
+ 	res = 0;
+ 
+ softmix_cleanup:
 +	drts_paired_clock_close(&paired_clock);
---- a/res/res_rtp_asterisk.c
-+++ b/res/res_rtp_asterisk.c
-@@ -37,0 +38 @@
-+#include "asterisk/drts_carrier_write.h"
-@@ -5292,0 +5294,2 @@
-+		struct drts_carrier_write *paired_write;
-+		int paired_matches = 0;
-@@ -5339,0 +5343,8 @@
-+		paired_write = ast_drts_carrier_write_current();
-+		if (paired_write && strcmp(paired_write->carrier_id, ast_rtp_instance_get_channel_id(instance))) {
-+			paired_write = NULL;
-+		}
-+		if (paired_write) {
-+			/* Inspect the plaintext before the RTP/SRTP transport can change it. */
-+			paired_matches = ast_drts_carrier_write_matches(paired_write, frame);
-+		}
-@@ -5340,0 +5352,10 @@
-+		if (paired_write && !ice && res >= packet_len) {
-+			/* UDP accepted the carrier datagram. Short, deferred and failed writes
-+			 * do not advance the witness for a pilot sample window. */
-+			if (paired_write->observations < 2) {
-+				paired_write->observations++;
-+			}
-+			paired_write->matched = paired_write->observations == 1 && paired_matches;
-+			paired_write->sequence = seqno;
-+			paired_write->timestamp = rtp->lastts;
-+		}
---- a/rest-api/api-docs/bridges.json
-+++ b/rest-api/api-docs/bridges.json
-@@ -42 +42 @@
--							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label).",
-+							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
-@@ -90 +90 @@
--							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label) to set.",
-+							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
+ 	softmix_translate_helper_destroy(&trans_helper);
+ 	softmix_mixing_array_destroy(&mixing_array, bridge->softmix.binaural_active);
+ 	return res;
+--- a/include/asterisk/bridge_features.h
++++ b/include/asterisk/bridge_features.h
+@@ -55,6 +55,8 @@
+ 	AST_BRIDGE_FLAG_TRANSFER_BRIDGE_ONLY = (1 << 9),
+ 	/*! Bridge is invisible to AMI/CLI/ARI/etc. */
+ 	AST_BRIDGE_FLAG_INVISIBLE = (1 << 10),
++	/*! Dedicated softmix bridge eligible for DRTS paired capture. */
++	AST_BRIDGE_FLAG_DRTS_PAIRED = (1 << 11),
+ };
+ 
+ /*! \brief Flags used for per bridge channel features */
 --- /dev/null
-+++ b/include/asterisk/drts_paired_recording.h
-@@ -0,0 +1,90 @@
-+#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
-+#define _ASTERISK_DRTS_PAIRED_RECORDING_H
++++ b/include/asterisk/drts_carrier_write.h
+@@ -0,0 +1,24 @@
++#ifndef _ASTERISK_DRTS_CARRIER_WRITE_H
++#define _ASTERISK_DRTS_CARRIER_WRITE_H
 +
-+#include "asterisk/channel.h"
++#include <stdint.h>
 +#include "asterisk/drts_paired_clock.h"
-+#include "asterisk/optional_api.h"
 +
-+struct ast_channel;
-+struct timeval;
++struct ast_frame;
 +
-+/* A by-value payload on the existing voice queue, stripped before the
-+ * codec or channel sees the frame. Outbound PCM must begin at offset zero. */
-+struct drts_paired_voice_frame {
-+	int16_t outbound[DRTS_PAIRED_WINDOW_SAMPLES];
-+	int16_t inbound[DRTS_PAIRED_WINDOW_SAMPLES];
-+	struct drts_paired_clock_window window;
-+	char bridge_id[AST_MAX_UNIQUEID];
-+	char carrier_id[AST_MAX_UNIQUEID];
-+	char peer_id[AST_MAX_UNIQUEID];
++/* This stack-owned witness is scoped to one write on the carrier thread.
++ * The input PCM remains owned by the caller for the duration. */
++struct drts_carrier_write {
++	const char *carrier_id;
++	const int16_t *expected_outbound;
++	unsigned int observations;
++	uint32_t timestamp;
++	uint16_t sequence;
++	int matched;
 +};
 +
-+/*
-+ * Called with the carrier channel and the same timestamp as its StasisEnd
-+ * message, after constructing the message and before publishing it. The
-+ * recorder must copy the timestamp and hold any channel reference it keeps.
-+ * This callback runs in the Stasis application thread and must not do disk IO.
-+ */
-+#ifdef OPTIONAL_API
-+AST_OPTIONAL_API(void, ast_drts_paired_recording_stasis_end,
-+	(struct ast_channel *channel, const struct timeval *timestamp),
-+	{ (void) channel; (void) timestamp; });
-+
-+/* A provider positively matches an armed post-consent carrier and peer
-+ * before the bridge exposes any PCM to the recorder. */
-+AST_OPTIONAL_API(int, ast_drts_paired_recording_is_armed,
-+	(const char *bridge_id, const char *carrier_id, const char *peer_id),
-+	{ (void) bridge_id; (void) carrier_id; (void) peer_id; return 0; });
-+
-+/* PCM is paired only after its exact G.711 carrier datagram was accepted.
-+ * Runs inline on the carrier thread, so consumers must copy without
-+ * blocking. Null audio marks an incomplete pair; a null clock marks loss
-+ * of the clock. Gap notices may also be issued by the mixer. */
-+AST_OPTIONAL_API(void, ast_drts_paired_recording_written_slot,
-+	(const char *bridge_id, const char *channel_id, const char *peer_id,
-+		const struct drts_paired_clock_window *window, const int16_t *inbound,
-+		const int16_t *outbound, uint16_t sequence, uint32_t timestamp),
-+	{ (void) bridge_id; (void) channel_id; (void) peer_id; (void) window;
-+		(void) inbound; (void) outbound; (void) sequence; (void) timestamp; });
-+/* Called as a real channel leaves the dedicated bridge. This is independent
-+ * of the later Stasis event. The provider must copy identifiers if needed. */
-+AST_OPTIONAL_API(void, ast_drts_paired_recording_leg_departed,
-+	(const char *bridge_id, struct ast_channel *channel),
-+	{ (void) bridge_id; (void) channel; });
-+#else
-+static inline void ast_drts_paired_recording_leg_departed(const char *bridge_id, struct ast_channel *channel)
-+{
-+	(void) bridge_id;
-+	(void) channel;
-+}
-+static inline int ast_drts_paired_recording_is_armed(
-+	const char *bridge_id, const char *carrier_id, const char *peer_id)
-+{
-+	(void) bridge_id;
-+	(void) carrier_id;
-+	(void) peer_id;
-+	return 0;
-+}
-+static inline void ast_drts_paired_recording_written_slot(
-+	const char *bridge_id, const char *channel_id, const char *peer_id,
-+	const struct drts_paired_clock_window *window, const int16_t *inbound, const int16_t *outbound,
-+	uint16_t sequence, uint32_t timestamp)
-+{
-+	(void) bridge_id;
-+	(void) channel_id;
-+	(void) peer_id;
-+	(void) window;
-+	(void) inbound;
-+	(void) outbound;
-+	(void) sequence;
-+	(void) timestamp;
-+}
-+static inline void ast_drts_paired_recording_stasis_end(
-+	struct ast_channel *channel, const struct timeval *timestamp)
-+{
-+	(void) channel;
-+	(void) timestamp;
-+}
-+#endif
++struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write);
++struct drts_carrier_write *ast_drts_carrier_write_current(void);
++int ast_drts_carrier_write_matches(const struct drts_carrier_write *write, const struct ast_frame *frame);
 +
 +#endif
 --- /dev/null
@@ -595,29 +444,388 @@
 +
 +#endif
 --- /dev/null
-+++ b/include/asterisk/drts_carrier_write.h
-@@ -0,0 +1,24 @@
-+#ifndef _ASTERISK_DRTS_CARRIER_WRITE_H
-+#define _ASTERISK_DRTS_CARRIER_WRITE_H
++++ b/include/asterisk/drts_paired_recording.h
+@@ -0,0 +1,90 @@
++#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
++#define _ASTERISK_DRTS_PAIRED_RECORDING_H
 +
-+#include <stdint.h>
++#include "asterisk/channel.h"
 +#include "asterisk/drts_paired_clock.h"
++#include "asterisk/optional_api.h"
 +
-+struct ast_frame;
++struct ast_channel;
++struct timeval;
 +
-+/* This stack-owned witness is scoped to one write on the carrier thread.
-+ * The input PCM remains owned by the caller for the duration. */
-+struct drts_carrier_write {
-+	const char *carrier_id;
-+	const int16_t *expected_outbound;
-+	unsigned int observations;
-+	uint32_t timestamp;
-+	uint16_t sequence;
-+	int matched;
++/* A by-value payload on the existing voice queue, stripped before the
++ * codec or channel sees the frame. Outbound PCM must begin at offset zero. */
++struct drts_paired_voice_frame {
++	int16_t outbound[DRTS_PAIRED_WINDOW_SAMPLES];
++	int16_t inbound[DRTS_PAIRED_WINDOW_SAMPLES];
++	struct drts_paired_clock_window window;
++	char bridge_id[AST_MAX_UNIQUEID];
++	char carrier_id[AST_MAX_UNIQUEID];
++	char peer_id[AST_MAX_UNIQUEID];
 +};
 +
-+struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write);
-+struct drts_carrier_write *ast_drts_carrier_write_current(void);
-+int ast_drts_carrier_write_matches(const struct drts_carrier_write *write, const struct ast_frame *frame);
++/*
++ * Called with the carrier channel and the same timestamp as its StasisEnd
++ * message, after constructing the message and before publishing it. The
++ * recorder must copy the timestamp and hold any channel reference it keeps.
++ * This callback runs in the Stasis application thread and must not do disk IO.
++ */
++#ifdef OPTIONAL_API
++AST_OPTIONAL_API(void, ast_drts_paired_recording_stasis_end,
++	(struct ast_channel *channel, const struct timeval *timestamp),
++	{ (void) channel; (void) timestamp; });
++
++/* A provider positively matches an armed post-consent carrier and peer
++ * before the bridge exposes any PCM to the recorder. */
++AST_OPTIONAL_API(int, ast_drts_paired_recording_is_armed,
++	(const char *bridge_id, const char *carrier_id, const char *peer_id),
++	{ (void) bridge_id; (void) carrier_id; (void) peer_id; return 0; });
++
++/* PCM is paired only after its exact G.711 carrier datagram was accepted.
++ * Runs inline on the carrier thread, so consumers must copy without
++ * blocking. Null audio marks an incomplete pair; a null clock marks loss
++ * of the clock. Gap notices may also be issued by the mixer. */
++AST_OPTIONAL_API(void, ast_drts_paired_recording_written_slot,
++	(const char *bridge_id, const char *channel_id, const char *peer_id,
++		const struct drts_paired_clock_window *window, const int16_t *inbound,
++		const int16_t *outbound, uint16_t sequence, uint32_t timestamp),
++	{ (void) bridge_id; (void) channel_id; (void) peer_id; (void) window;
++		(void) inbound; (void) outbound; (void) sequence; (void) timestamp; });
++/* Called as a real channel leaves the dedicated bridge. This is independent
++ * of the later Stasis event. The provider must copy identifiers if needed. */
++AST_OPTIONAL_API(void, ast_drts_paired_recording_leg_departed,
++	(const char *bridge_id, struct ast_channel *channel),
++	{ (void) bridge_id; (void) channel; });
++#else
++static inline void ast_drts_paired_recording_leg_departed(const char *bridge_id, struct ast_channel *channel)
++{
++	(void) bridge_id;
++	(void) channel;
++}
++static inline int ast_drts_paired_recording_is_armed(
++	const char *bridge_id, const char *carrier_id, const char *peer_id)
++{
++	(void) bridge_id;
++	(void) carrier_id;
++	(void) peer_id;
++	return 0;
++}
++static inline void ast_drts_paired_recording_written_slot(
++	const char *bridge_id, const char *channel_id, const char *peer_id,
++	const struct drts_paired_clock_window *window, const int16_t *inbound, const int16_t *outbound,
++	uint16_t sequence, uint32_t timestamp)
++{
++	(void) bridge_id;
++	(void) channel_id;
++	(void) peer_id;
++	(void) window;
++	(void) inbound;
++	(void) outbound;
++	(void) sequence;
++	(void) timestamp;
++}
++static inline void ast_drts_paired_recording_stasis_end(
++	struct ast_channel *channel, const struct timeval *timestamp)
++{
++	(void) channel;
++	(void) timestamp;
++}
++#endif
 +
 +#endif
+--- a/include/asterisk/frame.h
++++ b/include/asterisk/frame.h
+@@ -145,6 +145,8 @@
+ 	AST_FRFLAG_REQUEUED = (1 << 1),
+ 	/*! This frame contains a valid sequence number */
+ 	AST_FRFLAG_HAS_SEQUENCE_NUMBER = (1 << 2),
++	/*! The bridge write queue owns a private DRTS PCM annotation. */
++	AST_FRFLAG_DRTS_PAIRED = (1 << 3),
+ };
+ 
+ struct ast_frame_subclass {
+--- a/main/bridge_channel.c
++++ b/main/bridge_channel.c
+@@ -31,6 +31,8 @@
+  ***/
+ 
+ #include "asterisk.h"
++#include "asterisk/drts_carrier_write.h"
++#include "asterisk/drts_paired_recording.h"
+ 
+ #include <signal.h>
+ 
+@@ -2363,6 +2365,57 @@
+ 	}
+ }
+ 
++/* The same AST_FRAME_VOICE and stream mapping used by ordinary bridge
++ * audio carry this payload. Unlike bridge actions, voice is not deferred
++ * behind collected DTMF. Strip private data before sending. */
++static void bridge_channel_write_paired_voice(struct ast_channel *channel, int stream_num, struct ast_frame *fr)
++{
++	struct drts_paired_voice_frame *payload = fr->data.ptr;
++	struct drts_carrier_write proof = { 0 };
++	struct drts_carrier_write *previous;
++	struct ast_bridge *bridge;
++	struct ast_frame voice;
++	int16_t expected[DRTS_PAIRED_WINDOW_SAMPLES];
++	int authorized;
++	int result;
++
++	if (!payload || fr->datalen != sizeof(*payload) || fr->samples != DRTS_PAIRED_WINDOW_SAMPLES) {
++		return;
++	}
++
++	voice = *fr;
++	voice.datalen = sizeof(payload->outbound);
++	voice.data.ptr = payload->outbound;
++	voice.mallocd = 0;
++	AST_LIST_NEXT(&voice, frame_list) = NULL;
++	ast_clear_flag(&voice, AST_FRFLAG_DRTS_PAIRED);
++
++	bridge = ast_channel_get_bridge(channel);
++	authorized = bridge && ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED) &&
++		!strcmp(bridge->uniqueid, payload->bridge_id) &&
++		!strcmp(ast_channel_uniqueid(channel), payload->carrier_id) &&
++		ast_drts_paired_recording_is_armed(payload->bridge_id, payload->carrier_id, payload->peer_id) > 0;
++	ao2_cleanup(bridge);
++	if (!authorized) {
++		ast_write_stream(channel, stream_num, &voice);
++		return;
++	}
++
++	memcpy(expected, payload->outbound, sizeof(expected));
++	proof.carrier_id = payload->carrier_id;
++	proof.expected_outbound = expected;
++	previous = ast_drts_carrier_write_swap(&proof);
++	result = ast_write_stream(channel, stream_num, &voice);
++	ast_drts_carrier_write_swap(previous);
++	if (result < 0 || proof.observations != 1 || !proof.matched) {
++		ast_drts_paired_recording_written_slot(payload->bridge_id, payload->carrier_id, payload->peer_id,
++			&payload->window, NULL, NULL, 0, 0);
++		return;
++	}
++	ast_drts_paired_recording_written_slot(payload->bridge_id, payload->carrier_id, payload->peer_id,
++		&payload->window, payload->inbound, expected, proof.sequence, proof.timestamp);
++}
++
+ /*!
+  * \internal
+  * \brief Handle bridge channel write frame to channel.
+@@ -2467,7 +2520,11 @@
+ 
+ 		/* Write the frame to the channel. */
+ 		bridge_channel->activity = BRIDGE_CHANNEL_THREAD_SIMPLE;
+-		ast_write_stream(bridge_channel->chan, num, fr);
++		if (fr->frametype == AST_FRAME_VOICE && ast_test_flag(fr, AST_FRFLAG_DRTS_PAIRED)) {
++			bridge_channel_write_paired_voice(bridge_channel->chan, num, fr);
++		} else {
++			ast_write_stream(bridge_channel->chan, num, fr);
++		}
+ 		break;
+ 	}
+ 	bridge_frame_free(fr);
+--- a/main/channel.c
++++ b/main/channel.c
+@@ -72,6 +72,9 @@
+ #include "asterisk/bridge.h"
+ #include "asterisk/test.h"
+ #include "asterisk/stasis_channels.h"
++#include "asterisk/alaw.h"
++#include "asterisk/ulaw.h"
++#include "asterisk/drts_carrier_write.h"
+ #include "asterisk/max_forwards.h"
+ #include "asterisk/stream.h"
+ #include "asterisk/message.h"
+@@ -5165,6 +5168,50 @@
+ int ast_write(struct ast_channel *chan, struct ast_frame *fr)
+ {
+ 	return ast_write_stream(chan, -1, fr);
++}
++
++static __thread struct drts_carrier_write *drts_carrier_write_probe;
++
++struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write)
++{
++	struct drts_carrier_write *previous = drts_carrier_write_probe;
++
++	drts_carrier_write_probe = write;
++	return previous;
++}
++
++struct drts_carrier_write *ast_drts_carrier_write_current(void)
++{
++	return drts_carrier_write_probe;
++}
++
++int ast_drts_carrier_write_matches(const struct drts_carrier_write *write, const struct ast_frame *frame)
++{
++	const unsigned char *payload;
++	int alaw;
++	unsigned int i;
++
++	if (!write->expected_outbound || frame->frametype != AST_FRAME_VOICE ||
++		frame->samples != DRTS_PAIRED_WINDOW_SAMPLES ||
++		frame->datalen != DRTS_PAIRED_WINDOW_SAMPLES || !frame->data.ptr) {
++		return 0;
++	}
++
++	alaw = ast_format_cmp(frame->subclass.format, ast_format_alaw) == AST_FORMAT_CMP_EQUAL;
++	if (!alaw && ast_format_cmp(frame->subclass.format, ast_format_ulaw) != AST_FORMAT_CMP_EQUAL) {
++		return 0;
++	}
++
++	payload = frame->data.ptr;
++	for (i = 0; i < DRTS_PAIRED_WINDOW_SAMPLES; ++i) {
++		unsigned char expected = alaw
++			? AST_LIN2A(write->expected_outbound[i]) : AST_LIN2MU(write->expected_outbound[i]);
++		if (payload[i] != expected) {
++			return 0;
++		}
++	}
++
++	return 1;
+ }
+ 
+ int ast_write_stream(struct ast_channel *chan, int stream_num, struct ast_frame *fr)
+--- a/res/res_rtp_asterisk.c
++++ b/res/res_rtp_asterisk.c
+@@ -35,6 +35,7 @@
+  ***/
+ 
+ #include "asterisk.h"
++#include "asterisk/drts_carrier_write.h"
+ 
+ #include <arpa/nameser.h>
+ #include "asterisk/dns_core.h"
+@@ -5416,6 +5417,8 @@
+ 		int abs_send_time_id;
+ 		int packet_len;
+ 		unsigned char *rtpheader;
++		struct drts_carrier_write *paired_write;
++		int paired_matches = 0;
+ 
+ 		/* If the abs-send-time extension has been negotiated determine how much space we need */
+ 		abs_send_time_id = ast_rtp_instance_extmap_get_id(instance, AST_RTP_EXTENSION_ABS_SEND_TIME);
+@@ -5463,7 +5466,25 @@
+ 			}
+ 		}
+ 
++		paired_write = ast_drts_carrier_write_current();
++		if (paired_write && strcmp(paired_write->carrier_id, ast_rtp_instance_get_channel_id(instance))) {
++			paired_write = NULL;
++		}
++		if (paired_write) {
++			/* Inspect the plaintext before the RTP/SRTP transport can change it. */
++			paired_matches = ast_drts_carrier_write_matches(paired_write, frame);
++		}
+ 		res = rtp_sendto(instance, (void *)rtpheader, packet_len, 0, &remote_address, &ice);
++		if (paired_write && !ice && res >= packet_len) {
++			/* UDP accepted the carrier datagram. Short, deferred and failed writes
++			 * do not advance the witness for a pilot sample window. */
++			if (paired_write->observations < 2) {
++				paired_write->observations++;
++			}
++			paired_write->matched = paired_write->observations == 1 && paired_matches;
++			paired_write->sequence = seqno;
++			paired_write->timestamp = rtp->lastts;
++		}
+ 		if (res < 0) {
+ 			if (!ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT) || (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT) && (ast_test_flag(rtp, FLAG_NAT_ACTIVE) == FLAG_NAT_ACTIVE))) {
+ 				ast_debug_rtp(1, "(%p) RTP transmission error of packet %d to %s: %s\n",
+--- a/res/res_stasis.c
++++ b/res/res_stasis.c
+@@ -60,6 +60,7 @@
+ #include "asterisk/stasis_channels.h"
+ #include "asterisk/stasis_bridges.h"
+ #include "asterisk/stasis_endpoints.h"
++#include "asterisk/drts_paired_recording.h"
+ #include "asterisk/stasis_message_router.h"
+ #include "asterisk/strings.h"
+ #include "stasis/app.h"
+@@ -830,6 +831,7 @@
+ 	struct ast_bridge *bridge;
+ 	char *requested_type, *requested_types = ast_strdupa(S_OR(type, "mixing"));
+ 	int capabilities = 0;
++	const int drts_paired = !strcmp(S_OR(type, ""), "drts_paired");
+ 	int flags = AST_BRIDGE_FLAG_MERGE_INHIBIT_FROM | AST_BRIDGE_FLAG_MERGE_INHIBIT_TO
+ 		| AST_BRIDGE_FLAG_SWAP_INHIBIT_FROM | AST_BRIDGE_FLAG_SWAP_INHIBIT_TO
+ 		| AST_BRIDGE_FLAG_TRANSFER_BRIDGE_ONLY;
+@@ -854,7 +856,14 @@
+ 	while ((requested_type = strsep(&requested_types, ","))) {
+ 		requested_type = ast_strip(requested_type);
+ 
+-		if (!strcmp(requested_type, "mixing")) {
++		if (!strcmp(requested_type, "drts_paired")) {
++			/* A standalone type also fails closed on stock installations. */
++			if (!drts_paired) {
++				return NULL;
++			}
++			capabilities = AST_BRIDGE_CAPABILITY_MULTIMIX;
++			flags |= AST_BRIDGE_FLAG_DRTS_PAIRED;
++		} else if (!strcmp(requested_type, "mixing")) {
+ 			capabilities |= STASIS_BRIDGE_MIXING_CAPABILITIES;
+ 			flags |= AST_BRIDGE_FLAG_SMART;
+ 		} else if (!strcmp(requested_type, "holding")) {
+@@ -886,6 +895,10 @@
+ 
+ 	bridge = bridge_stasis_new(capabilities, flags, name, id, video_mode, send_sdp_label);
+ 	if (bridge) {
++		if (drts_paired) {
++			ast_bridge_set_internal_sample_rate(bridge, DRTS_PAIRED_RATE_HZ);
++			ast_bridge_set_mixing_interval(bridge, DRTS_PAIRED_INTERVAL_MS);
++		}
+ 		if (!ao2_link(app_bridges, bridge)) {
+ 			ast_bridge_destroy(bridge, 0);
+ 			bridge = NULL;
+@@ -1157,15 +1170,17 @@
+ 	struct stasis_message_sanitizer *sanitize = stasis_app_get_sanitizer();
+ 	struct ast_json *blob;
+ 	struct stasis_message *msg;
++	struct timeval ended_at;
+ 
+ 	if (sanitize && sanitize->channel
+ 		&& sanitize->channel(chan)) {
+ 		return 0;
+ 	}
+ 
++	ended_at = ast_tvnow();
+ 	blob = ast_json_pack("{s: s, s: o}",
+ 		"app", stasis_app_name(app),
+-		"timestamp", ast_json_timeval(ast_tvnow(), NULL)
++		"timestamp", ast_json_timeval(ended_at, NULL)
+ 		);
+ 	if (!blob) {
+ 		ast_log(LOG_ERROR, "Error packing JSON for StasisEnd message\n");
+@@ -1176,6 +1191,7 @@
+ 	app_unsubscribe_channel(app, chan);
+ 	msg = ast_channel_blob_create(chan, end_message_type(), blob);
+ 	if (msg) {
++		ast_drts_paired_recording_stasis_end(chan, &ended_at);
+ 		stasis_publish(ast_app_get_topic(app), msg);
+ 	}
+ 	ao2_cleanup(msg);
+--- a/rest-api/api-docs/bridges.json
++++ b/rest-api/api-docs/bridges.json
+@@ -39,7 +39,7 @@
+ 					"parameters": [
+ 						{
+ 							"name": "type",
+-							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label).",
++							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
+ 							"paramType": "query",
+ 							"required": false,
+ 							"allowMultiple": false,
+@@ -95,7 +95,7 @@
+ 					"parameters": [
+ 						{
+ 							"name": "type",
+-							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label) to set.",
++							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
+ 							"paramType": "query",
+ 							"required": false,
+ 							"allowMultiple": false,

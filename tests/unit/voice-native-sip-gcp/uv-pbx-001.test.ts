@@ -267,9 +267,7 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(result.files["gce-instance.yaml"]).toContain('name: "true"');
     expect(result.files["gce-instance.yaml"]).not.toMatch(/name: true(?!")/);
 
-    expect(result.files["reserved-ip-and-dns.yaml"]).toContain(
-      'name: "null"',
-    );
+    expect(result.files["reserved-ip-and-dns.yaml"]).toContain('name: "null"');
     expect(result.files["reserved-ip-and-dns.yaml"]).not.toMatch(
       /name: null(?!")/,
     );
@@ -322,6 +320,11 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     if (!result.ok) throw new Error("expected ok render result");
     const manifest = result.files["asterisk-build-manifest.yaml"];
     expect(manifest).toContain(`pinnedVersion: "${ASTERISK_PINNED_VERSION}"`);
+    expect(manifest).toContain('pinnedVersion: "22.12.0"');
+    expect(manifest).toContain('pinnedPackage: "asterisk-22.12.0.tar.gz"');
+    expect(manifest).toContain(
+      'upstreamArchiveSha256: "f8b2ba98aac6c4ff3376bc0a2868bea6ed577ca684efb7ec739ae6e8ce6e35e2"',
+    );
     expect(manifest).toContain("res_pjsip.so");
     expect(manifest).toContain("res_stasis.so");
     expect(manifest).toContain("res_http_websocket.so");
@@ -342,23 +345,27 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     const manifest = result.files["asterisk-build-manifest.yaml"];
     if (!manifest) throw new Error("expected rendered Asterisk manifest");
     const prefix = "requiredModules:";
-    const modulesLine = manifest.split("\n")
+    const modulesLine = manifest
+      .split("\n")
       .map((line) => line.trimStart())
       .find((line) => line.startsWith(prefix));
-    if (!modulesLine) throw new Error("expected requiredModules in Asterisk manifest");
+    if (!modulesLine)
+      throw new Error("expected requiredModules in Asterisk manifest");
     const modules = JSON.parse(modulesLine.slice(prefix.length));
-    expect(modules).toEqual(expect.arrayContaining([
-      "bridge_simple.so",
-      "bridge_softmix.so",
-      "res_ari_events.so",
-      "res_ari_model.so",
-      "res_pjsip_sdp_rtp.so",
-      "res_srtp.so",
-      "res_websocket_client.so",
-      "res_pjsip_endpoint_identifier_ip.so",
-      "res_pjsip_outbound_authenticator_digest.so",
-      "pbx_config.so",
-    ]));
+    expect(modules).toEqual(
+      expect.arrayContaining([
+        "bridge_simple.so",
+        "bridge_softmix.so",
+        "res_ari_events.so",
+        "res_ari_model.so",
+        "res_pjsip_sdp_rtp.so",
+        "res_srtp.so",
+        "res_websocket_client.so",
+        "res_pjsip_endpoint_identifier_ip.so",
+        "res_pjsip_outbound_authenticator_digest.so",
+        "pbx_config.so",
+      ]),
+    );
     expect(new Set(modules).size).toBe(modules.length);
   });
 

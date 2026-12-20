@@ -17,10 +17,8 @@ from common import (
     ROOT,
     agent_config_for,
     build_task_brief,
-    config_path,
     display_name_for,
     load_config,
-    load_json,
     load_status,
     new_runtime_id,
     relpath,
@@ -175,7 +173,6 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
     watcher = previous.get("watcher") if isinstance(previous.get("watcher"), dict) else {}
     previous_tasks = watcher.get("task_snapshots") or previous.get("tasks", {})
     current_tasks = current.get("tasks", {})
-    review_statuses = {value.lower() for value in config.get("events", {}).get("review_statuses", ["review"])}
 
     for task_id, task in current_tasks.items():
         old_task = previous_tasks.get(task_id)
@@ -393,6 +390,10 @@ def render_wakeup_message(
             "先做 task-scoped anchor commit 或正式 closeout commit。\n"
             "工作樹已有不相關修改不是跳過 commit 的理由；只 stage 你 own 的檔案，必要時切到乾淨 branch/worktree 再繼續。\n"
             "若安全 commit 或普通 non-force push 做不到，必須明確回報 `progress` / `blocker` 與原因，不能把工作描述成已完成。\n"
+            "若缺少必要寫入範圍，請用 `blocker <task-id> <檔案與理由> <指定reviewer帳號>` 交協調流程處理，勿重複回報相同 progress。\n"
+            "僅在現有候選 CI 失敗且已查證另有上游實作工單修復時，用 `progress <task-id> <證據> --wait-for-task <上游ID> ...` 等待，"
+            "上游完成後由 owner 重驗。若未核准的原候選只待同 SHA CI 重跑，可用 `blocker <task-id> <證據> <指定reviewer帳號> --candidate-ci`，"
+            "由 Chair 核對結果。不可推測相依、忽略其他阻礙或自行放行。\n"
             "完成實作時，先用 `CANDIDATE_SHA=$(git rev-parse HEAD)` 與 `CANDIDATE_BRANCH=$(git branch --show-current)` handoff；"
             "不要呼叫 `done`。CI、merge 與外部 acceptance 由 candidate lifecycle 寫入。"
         )
@@ -460,6 +461,10 @@ def build_branch_protocol_block(
         "立即 anchor commit：\n"
         f"  `git commit -m \"wip({task_id}): anchor <scope>\" -m \"LLM-Agent: {lane}\" "
         f"-m \"Task-ID: {task_id}\" -m \"Reviewer: <reviewer>\"`\n"
+        "- 審查退回後，每輪只 push 一次：先讀完全部審查意見，在本機改完所有項目並跑過相關測試，再普通 push 並 handoff。"
+        "這一輪的 anchor commit 先留在本機，不要逐項 push，也不要用 CI 找本機測得出的錯。"
+        "例外：即將 yield 或結束 session 時，先 push 保存進度；只能由 hosted CI 驗證的項目（例如 PostgreSQL、browser），"
+        "等本機能查的都完成後再 push。\n"
         "- 不要 `git stash` 帶有設計意圖的 diff。supervisor 把你切到別的 task 前，**先 commit**，不靠 stash。\n"
         f"- `{base_branch}` 前進時先 `git fetch origin`，查 remote branch、既有 PR 與 candidate/CI。"
         "正在 review 或 CI 的候選保留原 SHA 等待結果，不因 trunk 前進就改寫。\n"
@@ -469,6 +474,9 @@ def build_branch_protocol_block(
         f"- 只有確認從未發布、沒有 PR/candidate 的本地 branch 才可 `git rebase origin/{base_branch}`。"
         "若本地已與 published head 分歧，保留兩側 refs，回報 SHA 與差異並走 history recovery；"
         "不要再次 rebase、reset 或 force push。不要 `git stash pop` 在 moved trunk 上。\n"
+        f"- 開 PR 一律先開草稿：`gh pr create --draft --base {base_branch} ...`，不要自己執行 `gh pr ready`。"
+        "handoff 後 GitHub bus 會把 PR 轉為正式並啟動完整 CI。"
+        "草稿的 `ci-integ (draft checkpoint)` 沒有跑完整測試，不是候選證據；完整 CI 只在 handoff 後執行，不要在 handoff 前等它。\n"
         "- 完整協議與 trigger checklist：`tools/development-orchestrator/skills/worker-anchor-commit.md`。\n"
     )
 
@@ -546,7 +554,7 @@ def trim_seen_events(state: dict[str, Any], max_entries: int) -> None:
     state["seen_event_keys"] = dict(ordered[-max_entries:])
 
 
-def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool, provider_capabilities: dict[str, Any]) -> bool:
+def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> bool:
     status = load_status(config)
     snapshot = build_snapshot(config, status)
     is_first_run = not state.get("initialized_at")
@@ -595,17 +603,16 @@ def main() -> int:
     args = parse_args()
     config = load_config(args.config)
     state = load_runtime_state(config)
-    provider_capabilities = load_json(config_path(config, "provider_capabilities"), default={})
 
     poll_interval = args.poll_interval or float(config.get("watcher", {}).get("poll_interval_seconds", 2.0))
-    run_scan(config, state, replay=args.replay, provider_capabilities=provider_capabilities)
+    run_scan(config, state, replay=args.replay)
     if args.once:
         return 0
 
     while True:
         time.sleep(poll_interval)
         state = load_runtime_state(config)
-        run_scan(config, state, replay=False, provider_capabilities=provider_capabilities)
+        run_scan(config, state, replay=False)
 
 
 if __name__ == "__main__":

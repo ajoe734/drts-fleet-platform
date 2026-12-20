@@ -3,6 +3,7 @@ import {
   STATUS_TONES,
   type ToneRamp,
 } from "@drts/ui-tokens";
+import { t, type Locale } from "../../lib/translations";
 
 export interface UiCostLedgerItem {
   serviceType: string;
@@ -75,20 +76,23 @@ export function formatVoiceCost(
  * Derives UI view for SA §10.2 cohort metrics.
  * Separates autonomous intake rate from actual driver dispatch completion rate.
  */
-export function deriveCohortMetricsPresentation(params: {
-  windowStart: string;
-  windowEnd: string;
-  observationWindowClosed: boolean;
-  totalRealIngress: number;
-  callsEnteredAi: number;
-  expressedBookingIntent: number;
-  validBookingIntakes: number;
-  immediateDispatchOrders: number;
-  driverAcceptedOrders: number;
-  transferCalls: number;
-  errorBookings: number;
-  totalCostTwd: number;
-}): UiCohortMetricsView {
+export function deriveCohortMetricsPresentation(
+  params: {
+    windowStart: string;
+    windowEnd: string;
+    observationWindowClosed: boolean;
+    totalRealIngress: number;
+    callsEnteredAi: number;
+    expressedBookingIntent: number;
+    validBookingIntakes: number;
+    immediateDispatchOrders: number;
+    driverAcceptedOrders: number;
+    transferCalls: number;
+    errorBookings: number;
+    totalCostTwd: number;
+  },
+  locale: Locale = "zh",
+): UiCohortMetricsView {
   const coverageRate =
     params.totalRealIngress > 0
       ? (params.callsEnteredAi / params.totalRealIngress) * 100
@@ -118,13 +122,13 @@ export function deriveCohortMetricsPresentation(params: {
   let costPerIntakeStr = "--";
   if (params.validBookingIntakes > 0) {
     if (params.totalCostTwd <= 0) {
-      costPerIntakeStr = "N/A (尚無成本資料)";
+      costPerIntakeStr = t("callcenter.metrics.noCostData", locale);
     } else {
       const costPerIntake = params.totalCostTwd / params.validBookingIntakes;
       costPerIntakeStr = `${costPerIntake.toFixed(2)} TWD`;
     }
   } else {
-    costPerIntakeStr = "N/A (無受理單)";
+    costPerIntakeStr = t("callcenter.metrics.noValidIntakes", locale);
   }
 
   // Cost per successful dispatch: requires observation window closed (SA §10.2)
@@ -134,19 +138,24 @@ export function deriveCohortMetricsPresentation(params: {
 
   if (!params.observationWindowClosed) {
     costStatus = "pending_observation_window";
-    costPerDispatchStr = "待觀察窗口結算";
-    pendingReason =
-      "需等待固定觀察窗口結束，避免最近來電尚未派車造成偏差 (SA §10.2)";
+    costPerDispatchStr = t(
+      "callcenter.metrics.pendingObservationWindow",
+      locale,
+    );
+    pendingReason = t(
+      "callcenter.metrics.pendingObservationWindowReason",
+      locale,
+    );
   } else if (params.driverAcceptedOrders > 0) {
     if (params.totalCostTwd <= 0) {
-      costPerDispatchStr = "N/A (尚無成本資料)";
+      costPerDispatchStr = t("callcenter.metrics.noCostData", locale);
     } else {
       const costPerDispatch =
         params.totalCostTwd / params.driverAcceptedOrders;
       costPerDispatchStr = `${costPerDispatch.toFixed(2)} TWD`;
     }
   } else {
-    costPerDispatchStr = "N/A (無成功派車)";
+    costPerDispatchStr = t("callcenter.metrics.noSuccessfulDispatch", locale);
   }
 
   return {
@@ -171,7 +180,10 @@ export function deriveCohortMetricsPresentation(params: {
 /**
  * Transforms a backend VoiceCohortMetricsReport into a UiCohortMetricsView.
  */
-export function adaptCohortReportToUiView(report: any): UiCohortMetricsView {
+export function adaptCohortReportToUiView(
+  report: any,
+  locale: Locale = "zh",
+): UiCohortMetricsView {
   const windowStart = report?.cohortWindow?.windowStart ?? "";
   const windowEnd = report?.cohortWindow?.windowEnd ?? "";
   const windowLabel =
@@ -195,9 +207,9 @@ export function adaptCohortReportToUiView(report: any): UiCohortMetricsView {
     report?.unattendedEffectiveIntake?.numeratorValidIntakes === 0 ||
     report?.costPerEffectiveIntake?.denominatorValidIntakes === 0
   ) {
-    costPerIntakeStr = "N/A (無受理單)";
+    costPerIntakeStr = t("callcenter.metrics.noValidIntakes", locale);
   } else {
-    costPerIntakeStr = "N/A (尚無成本資料)";
+    costPerIntakeStr = t("callcenter.metrics.noCostData", locale);
   }
 
   let costPerDispatchStr = "--";
@@ -207,7 +219,10 @@ export function adaptCohortReportToUiView(report: any): UiCohortMetricsView {
       : "settled";
 
   if (costStatus === "pending_observation_window") {
-    costPerDispatchStr = "待觀察窗口結算";
+    costPerDispatchStr = t(
+      "callcenter.metrics.pendingObservationWindow",
+      locale,
+    );
   } else if (
     report?.costPerSuccessfulDispatch?.cost !== null &&
     report?.costPerSuccessfulDispatch?.cost !== undefined &&
@@ -218,9 +233,9 @@ export function adaptCohortReportToUiView(report: any): UiCohortMetricsView {
     report?.unattendedDispatchCompletion?.numeratorDriverAcceptedUniqueOrders === 0 ||
     report?.costPerSuccessfulDispatch?.denominatorDriverAcceptedOrders === 0
   ) {
-    costPerDispatchStr = "N/A (無成功派車)";
+    costPerDispatchStr = t("callcenter.metrics.noSuccessfulDispatch", locale);
   } else {
-    costPerDispatchStr = "N/A (尚無成本資料)";
+    costPerDispatchStr = t("callcenter.metrics.noCostData", locale);
   }
 
   return {
@@ -323,12 +338,15 @@ export function deriveDimensionalAlertPresentation(params: {
 /**
  * Derives UI presentation for human callback SLA tracking.
  */
-export function deriveCallbackSlaPresentation(params: {
-  totalCallbacks: number;
-  completedCount: number;
-  breachedCount: number;
-  averageFirstContactSeconds?: number | null | undefined;
-}): UiCallbackSlaSummary {
+export function deriveCallbackSlaPresentation(
+  params: {
+    totalCallbacks: number;
+    completedCount: number;
+    breachedCount: number;
+    averageFirstContactSeconds?: number | null | undefined;
+  },
+  locale: Locale = "zh",
+): UiCallbackSlaSummary {
   const completedWithinSla = Math.max(
     0,
     params.completedCount - params.breachedCount,
@@ -350,7 +368,9 @@ export function deriveCallbackSlaPresentation(params: {
   const avgMins =
     params.averageFirstContactSeconds !== null &&
     params.averageFirstContactSeconds !== undefined
-      ? `${(params.averageFirstContactSeconds / 60).toFixed(1)} 分鐘`
+      ? t("callcenter.metrics.callbackMinutes", locale, {
+          minutes: (params.averageFirstContactSeconds / 60).toFixed(1),
+        })
       : undefined;
 
   return {
@@ -470,6 +490,7 @@ export async function loadVoiceCohortAndUsage(
     serverCohort: UiCohortMetricsView | null;
     usageRecords: UiCostLedgerItem[];
   },
+  locale: Locale = "zh",
 ): Promise<VoiceMetricsLoadResult> {
   const cohortQuery = buildVoiceCohortQueryParams(window, dims);
   const usageQuery = buildVoiceUsageQueryParams(window, dims);
@@ -490,7 +511,7 @@ export async function loadVoiceCohortAndUsage(
     const raw = cohortSettled.value;
     serverCohort =
       raw && typeof raw === "object" && "allCallCoverage" in raw
-        ? adaptCohortReportToUiView(raw)
+        ? adaptCohortReportToUiView(raw, locale)
         : (raw as UiCohortMetricsView);
   } else {
     cohortStatus = previous.serverCohort ? "stale" : "unavailable";

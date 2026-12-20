@@ -47,6 +47,7 @@ const native = Object.fromEntries(
     "ActivityIndicator",
     "Switch",
     "Image",
+    "Modal",
   ].map((name) => [name, name]),
 );
 Object.assign(native, {
@@ -443,6 +444,11 @@ const click = async (label) => {
   )
     await open("trip");
 };
+// Owned completion now opens a confirm modal before submitting.
+async function clickComplete() {
+  await click("完成行程");
+  await click("確認完成");
+}
 // Like Playwright's getByTestId: the rendered host element whose testID
 // (data-testid on web) equals the id. More than one match is a strict-mode
 // error, as in the real browser locator.
@@ -688,7 +694,7 @@ async function run() {
           );
           await act(async () => field.props.onChangeText(value));
         }
-        await click("完成行程");
+        await clickComplete();
         assert.equal(commands.length, 1);
         const command = commands[0];
         assert.equal(command.path, `/api/driver/tasks/${task.taskId}/complete`);

@@ -18,9 +18,13 @@ import {
   View,
 } from "react-native";
 import {
+  type DriverMatchingSuppression,
+  type DriverOpsInstruction,
   type DriverTaskAction,
+  type DriverTaskListResponse,
   type EmptyStateEnvelope,
   type NotificationRecord,
+  PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODE_REGISTRY,
   type RefreshTier,
   type ResourceActionDescriptor,
@@ -30,6 +34,8 @@ import {
   type PlatformPresenceRecord,
   type PlatformPresenceSummary,
   type ShiftRecord,
+  type UiRefreshMetadata,
+  type UnifiedDriverTaskListResponse,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web/canvas-tokens";
@@ -44,6 +50,11 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+} from "../components/ops-instruction/driver-ops-instruction";
 import {
   buildFallbackUnifiedDriverTaskView,
   hasUnifiedTaskSyncIssue,
@@ -85,6 +96,9 @@ type WorkspaceRoute =
 
 type WorkspaceLoadResult = {
   taskViews: UnifiedDriverTaskView[];
+  taskRefresh: UiRefreshMetadata | null;
+  taskOpsInstructions: DriverOpsInstruction[];
+  taskMatchingSuppressions: DriverMatchingSuppression[];
   orderMap: Record<string, DriverTaskOrderSummary>;
   taskFallbackMode: boolean;
   taskLoadError: string | null;
@@ -218,6 +232,9 @@ const REFRESH_TIER_INTERVAL_MS: Record<RefreshTier, number | null> = {
 
 const INITIAL_WORKSPACE: WorkspaceLoadResult = {
   taskViews: [],
+  taskRefresh: null,
+  taskOpsInstructions: [],
+  taskMatchingSuppressions: [],
   orderMap: {},
   taskFallbackMode: false,
   taskLoadError: null,
@@ -563,6 +580,10 @@ function getPlatformTone(
     return "warn";
   }
 
+  if (record.status === "busy") {
+    return "warn";
+  }
+
   if (record.status === "online") {
     return "success";
   }
@@ -712,16 +733,73 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
 
   const loadTaskViews = async (): Promise<{
     tasks: UnifiedDriverTaskView[];
+    refresh: UiRefreshMetadata | null;
+    opsInstructions: DriverOpsInstruction[];
+    matchingSuppressions: DriverMatchingSuppression[];
     fallbackMode: boolean;
   }> => {
     try {
+      const clientWithMeta = client as typeof client & {
+        listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
+      };
+      if (typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function") {
+        const metaResult = await clientWithMeta.listUnifiedDriverTasksWithMeta();
+        if (Array.isArray(metaResult)) {
+          return {
+            tasks: metaResult,
+            refresh: null,
+            opsInstructions: [],
+            matchingSuppressions: [],
+            fallbackMode: false,
+          };
+        }
+        return {
+          tasks: metaResult.items ?? [],
+          refresh: metaResult.refresh ?? null,
+          opsInstructions: metaResult.opsInstructions ?? [],
+          matchingSuppressions: metaResult.matchingSuppressions ?? [],
+          fallbackMode: false,
+        };
+      }
       const tasks = await client.listUnifiedDriverTasks();
-      return { tasks, fallbackMode: false };
+      return {
+        tasks,
+        refresh: null,
+        opsInstructions: [],
+        matchingSuppressions: [],
+        fallbackMode: false,
+      };
     } catch (unifiedError) {
       try {
+        const clientWithLegacyMeta = client as typeof client & {
+          listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+        };
+        if (typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function") {
+          const legacyResponse =
+            await clientWithLegacyMeta.listDriverTasksWithMeta();
+          if (
+            legacyResponse &&
+            typeof legacyResponse === "object" &&
+            !Array.isArray(legacyResponse) &&
+            Array.isArray(legacyResponse.items)
+          ) {
+            return {
+              tasks: legacyResponse.items.map(
+                buildFallbackUnifiedDriverTaskView,
+              ),
+              refresh: legacyResponse.refresh ?? null,
+              opsInstructions: legacyResponse.opsInstructions ?? [],
+              matchingSuppressions: legacyResponse.matchingSuppressions ?? [],
+              fallbackMode: true,
+            };
+          }
+        }
         const legacyTasks = await client.listDriverTasks();
         return {
           tasks: legacyTasks.map(buildFallbackUnifiedDriverTaskView),
+          refresh: null,
+          opsInstructions: [],
+          matchingSuppressions: [],
           fallbackMode: true,
         };
       } catch {
@@ -747,6 +825,9 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
 
   if (tasksResult.status === "fulfilled") {
     next.taskViews = tasksResult.value.tasks;
+    next.taskRefresh = tasksResult.value.refresh;
+    next.taskOpsInstructions = tasksResult.value.opsInstructions;
+    next.taskMatchingSuppressions = tasksResult.value.matchingSuppressions;
     next.taskFallbackMode = tasksResult.value.fallbackMode;
 
     next.orderMap = await loadDriverOrderSummaries(
@@ -1150,6 +1231,7 @@ function PlatformHealthCard({
   reauthCount,
   degradedCount,
   forwardedPendingCount,
+  statusUncertain = false,
   onPress,
 }: {
   rows: PlatformWorkspaceRow[];
@@ -1158,6 +1240,7 @@ function PlatformHealthCard({
   reauthCount: number;
   degradedCount: number;
   forwardedPendingCount: number;
+  statusUncertain?: boolean;
   onPress: () => void;
 }) {
   useDriverLocale();
@@ -1189,7 +1272,9 @@ function PlatformHealthCard({
         <View>
           <Text style={styles.sectionEyebrow}>{driverMessage("m0304")}</Text>
           <Text style={styles.sectionTitle}>
-            {driverMessage("m1876", [onlineCount, totalCount])}
+            {statusUncertain
+              ? driverMessage("m1900")
+              : driverMessage("m1876", [onlineCount, totalCount])}
           </Text>
         </View>
       </View>
@@ -1656,7 +1741,66 @@ export default function WorkspaceIndex() {
     () => summarizeWorkspaceTasks(workspace.taskViews),
     [workspace.taskViews],
   );
-  const externalPresences = workspace.platformSummary?.presences ?? [];
+  const externalPresences = useMemo(
+    () =>
+      (workspace.platformSummary?.presences ?? []).filter(
+        (record) =>
+          record.bindingState !== "not_bound" || record.status === "busy",
+      ),
+    [workspace.platformSummary?.presences],
+  );
+  const hasBindablePlatforms = useMemo(() => {
+    const catalog = workspace.platformSummary?.bindablePlatforms ?? [];
+    if (catalog.length > 0) {
+      return true;
+    }
+    return (workspace.platformSummary?.presences ?? []).some(
+      (record) => record.platformCode === PLATFORM_CODE_FORWARDER_SANDBOX,
+    );
+  }, [workspace.platformSummary]);
+  const driverIncidentHeld = Boolean(
+    workspace.platformSummary?.driverSuppression?.incidentHeld ||
+      (workspace.platformSummary?.driverSuppression === undefined &&
+        externalPresences.some(
+          (record) => record.bindingState === "incident_hold",
+        )),
+  );
+  const driverOnLeave = Boolean(
+    workspace.platformSummary?.driverSuppression?.onLeave,
+  );
+  const realBusyOwnedBlock = Boolean(
+    (workspace.platformSummary?.ownedDispatchBlock?.reason === "busy" &&
+      workspace.platformSummary.ownedDispatchBlock.platformCode !==
+        PLATFORM_CODE_FORWARDER_SANDBOX) ||
+      externalPresences.some(
+        (record) =>
+          record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+          record.status === "busy",
+      ),
+  );
+  const hasOtherOwnedDispatchBlock = Boolean(
+    workspace.platformSummary?.ownedDispatchBlock &&
+      workspace.platformSummary.ownedDispatchBlock.platformCode !==
+        PLATFORM_CODE_FORWARDER_SANDBOX,
+  );
+  const hasDriverDispatchSuppression = Boolean(
+    driverIncidentHeld ||
+      driverOnLeave ||
+      realBusyOwnedBlock ||
+      hasOtherOwnedDispatchBlock,
+  );
+  const platformDispatchUncertain = Boolean(
+    workspace.platformLoadError || workspace.platformSummary === null,
+  );
+  const offShiftDispatchNote = driverIncidentHeld
+    ? driverMessage("m2037")
+    : driverOnLeave
+      ? driverMessage("m2045")
+      : realBusyOwnedBlock
+        ? driverMessage("m2039")
+        : hasOtherOwnedDispatchBlock || platformDispatchUncertain
+          ? driverMessage("m2046")
+          : driverMessage("m1848");
   const adapterStatuses = workspace.platformSummary?.adapterStatuses ?? [];
   const adapterStatusByCode = useMemo(
     () =>
@@ -1678,16 +1822,30 @@ export default function WorkspaceIndex() {
       key: "owned-drts",
       name: driverMessage("m1740"),
       summary: isDriverOnShift
-        ? driverMessage("m0119", [
-            formatClockLabel(workspace.activeShift?.clockedInAt),
-          ])
+        ? driverIncidentHeld
+          ? driverMessage("m2038")
+          : realBusyOwnedBlock
+            ? driverMessage("m2040")
+            : driverOnLeave
+              ? driverMessage("m2031")
+              : hasOtherOwnedDispatchBlock || platformDispatchUncertain
+                ? driverMessage("m2042")
+                : driverMessage("m0119", [
+                    formatClockLabel(workspace.activeShift?.clockedInAt),
+                  ])
         : driverMessage("m1641"),
       meta: workspace.shiftLoadError
         ? driverMessage("m1083")
         : workspace.shiftFeatureEnabled
           ? driverMessage("m1078", [formatShiftDuration(workspace.activeShift)])
           : driverMessage("m1081"),
-      tone: isDriverOnShift ? "success" : "neutral",
+      tone: isDriverOnShift
+        ? driverIncidentHeld
+          ? "danger"
+          : hasDriverDispatchSuppression || platformDispatchUncertain
+            ? "warn"
+            : "success"
+        : "neutral",
       forwarded: false,
     };
 
@@ -1703,15 +1861,17 @@ export default function WorkspaceIndex() {
           name: getPlatformName(record.platformCode),
           summary: record.reauthRequired
             ? driverMessage("m1513")
-            : record.eligibility === "pending"
-              ? driverMessage("m1439")
-              : record.eligibility === "ineligible"
-                ? driverMessage("m0451")
-                : `${
-                    record.status === "online"
-                      ? driverMessage("m0118")
-                      : driverMessage("m1640")
-                  } · ${formatClockLabel(latestAt ?? record.updatedAt)}`,
+            : record.status === "busy"
+              ? driverMessage("m1742")
+              : record.eligibility === "pending"
+                ? driverMessage("m1439")
+                : record.eligibility === "ineligible"
+                  ? driverMessage("m0451")
+                  : `${
+                      record.status === "online"
+                        ? driverMessage("m0118")
+                        : driverMessage("m1640")
+                    } · ${formatClockLabel(latestAt ?? record.updatedAt)}`,
           meta:
             adapter?.status === "degraded" || adapter?.status === "down"
               ? driverMessage("m1878")
@@ -1747,21 +1907,88 @@ export default function WorkspaceIndex() {
     return [ownedRow, ...forwardedRows];
   }, [
     adapterStatusByCode,
+    driverIncidentHeld,
+    driverOnLeave,
     externalPresences,
+    hasDriverDispatchSuppression,
+    hasOtherOwnedDispatchBlock,
     isDriverOnShift,
     locale,
+    platformDispatchUncertain,
+    realBusyOwnedBlock,
     workspace.activeShift,
     workspace.shiftFeatureEnabled,
     workspace.shiftLoadError,
   ]);
 
+  const ownedDispatchBlock =
+    workspace.platformSummary?.ownedDispatchBlock ?? null;
+  const isExternalPresenceLiveOnline = useCallback(
+    (record: PlatformPresenceRecord): boolean => {
+      if (
+        record.status !== "online" ||
+        record.reauthRequired ||
+        record.eligibility === "ineligible" ||
+        record.bindingState === "incident_hold" ||
+        record.bindingState === "suspended" ||
+        record.bindingState === "degraded" ||
+        record.canReceiveOrders === false ||
+        adapterStatusByCode[record.platformCode]?.status === "down"
+      ) {
+        return false;
+      }
+      if (
+        ownedDispatchBlock?.reason === "heartbeat_expired" &&
+        record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+        (record.platformCode === ownedDispatchBlock.platformCode ||
+          Boolean(record.accountId?.trim()))
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [adapterStatusByCode, ownedDispatchBlock],
+  );
+
   const onlinePlatformCount = useMemo(
     () =>
-      externalPresences.filter(
-        (record) => record.status === "online" && !record.reauthRequired,
-      ).length + (isDriverOnShift ? 1 : 0),
-    [externalPresences, isDriverOnShift],
+      externalPresences.filter((record) =>
+        isExternalPresenceLiveOnline(record),
+      ).length +
+      (isDriverOnShift &&
+      !hasDriverDispatchSuppression &&
+      !platformDispatchUncertain
+        ? 1
+        : 0),
+    [
+      externalPresences,
+      hasDriverDispatchSuppression,
+      isDriverOnShift,
+      isExternalPresenceLiveOnline,
+      platformDispatchUncertain,
+    ],
   );
+
+  // Authoritative dispatch readiness excludes test-only forwarder_sandbox and
+  // any backend-suppressed state so home prompts never advertise fleet standby
+  // or incoming dispatch while owned-fleet dispatch is blocked.
+  const dispatchReadyPlatformCount = useMemo(() => {
+    if (hasDriverDispatchSuppression || platformDispatchUncertain) {
+      return 0;
+    }
+    const liveRealPlatformCount = externalPresences.filter(
+      (record) =>
+        record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+        isExternalPresenceLiveOnline(record),
+    ).length;
+    return liveRealPlatformCount + (isDriverOnShift ? 1 : 0);
+  }, [
+    externalPresences,
+    hasDriverDispatchSuppression,
+    isDriverOnShift,
+    isExternalPresenceLiveOnline,
+    platformDispatchUncertain,
+  ]);
 
   const degradedPlatformCount = useMemo(
     () =>
@@ -1885,14 +2112,20 @@ export default function WorkspaceIndex() {
       };
     }
 
-    if (externalPresences.length === 0) {
+    if (externalPresences.length === 0 && !platformDispatchUncertain) {
       return {
         tone: "info",
-        // Nothing can bind an external platform account today (not the app,
-        // not the fleet), so this card only says so and offers no button.
-        // Same copy as the platform page.
+        // When no platform can be bound in-app (older API), explain that
+        // fleet dispatch needs no binding; when a bindable platform such as
+        // the test platform exists, scope the explanation accordingly.
         title: driverMessage("m1880"),
-        body: driverMessage("m1869"),
+        body: hasDriverDispatchSuppression
+          ? hasBindablePlatforms
+            ? driverMessage("m2035")
+            : driverMessage("m1891")
+          : hasBindablePlatforms
+            ? driverMessage("m2034")
+            : driverMessage("m1869"),
         action: null,
         envelope: createEmptyStateEnvelope("not_provisioned"),
       };
@@ -1929,7 +2162,9 @@ export default function WorkspaceIndex() {
     if (
       taskSummary.pendingCount === 0 &&
       taskSummary.orderedTasks.length === 0 &&
-      onlinePlatformCount > 0
+      !hasDriverDispatchSuppression &&
+      !platformDispatchUncertain &&
+      dispatchReadyPlatformCount > 0
     ) {
       return {
         tone: "info",
@@ -1964,9 +2199,13 @@ export default function WorkspaceIndex() {
     return null;
   }, [
     externalPresences,
+    hasBindablePlatforms,
+    hasDriverDispatchSuppression,
     locale,
     onlinePlatformCount,
+    dispatchReadyPlatformCount,
     degradedPlatformCount,
+    platformDispatchUncertain,
     taskSummary.activeTripTask,
     taskSummary.actionRequiredTask,
     taskSummary.orderedTasks.length,
@@ -2046,7 +2285,10 @@ export default function WorkspaceIndex() {
         key: "off-shift-pending",
         tone: "info",
         title: driverMessage("m0850"),
-        body: driverMessage("m1886"),
+        body:
+          hasDriverDispatchSuppression || platformDispatchUncertain
+            ? offShiftDispatchNote
+            : driverMessage("m1886"),
         action: createWorkspaceAction("/shift", "open_shift"),
         iconName: "time-outline",
       });
@@ -2054,8 +2296,11 @@ export default function WorkspaceIndex() {
 
     return items.slice(0, 3);
   }, [
+    hasDriverDispatchSuppression,
     isDriverOnShift,
     locale,
+    offShiftDispatchNote,
+    platformDispatchUncertain,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
     taskSummary.pendingCount,
@@ -2186,42 +2431,37 @@ export default function WorkspaceIndex() {
       !workspace.shiftLoadError &&
       !isDriverOnShift
     ) {
+      if (driverOnLeave) {
+        return {
+          state: "off_shift",
+          tone: driverIncidentHeld ? "danger" : "warn",
+          eyebrow: driverMessage("m0944"),
+          title: driverMessage("m1583"),
+          detail: driverMessage("m2045"),
+          meta: driverIncidentHeld ? driverMessage("m2037") : "",
+          primaryAction: createWorkspaceAction("/shift", "open_shift"),
+          secondaryAction: createWorkspaceAction(
+            "/platform-presence",
+            "open_platform_presence",
+          ),
+        };
+      }
       return {
         state: "off_shift",
-        tone: "accent",
+        tone: driverIncidentHeld
+          ? "danger"
+          : hasDriverDispatchSuppression || platformDispatchUncertain
+            ? "warn"
+            : "accent",
         eyebrow: driverMessage("m0944"),
         title: driverMessage("m0572"),
         detail: driverMessage("m0863"),
-        meta: driverMessage("m1848"),
+        meta: offShiftDispatchNote,
         primaryAction: createWorkspaceAction("/shift", "start_shift"),
         secondaryAction: createWorkspaceAction(
           "/platform-presence",
           "open_platform_presence",
         ),
-      };
-    }
-
-    if (onlinePlatformCount === 0) {
-      return {
-        state: "go_online",
-        tone: "info",
-        eyebrow: driverMessage("m0944"),
-        // Drivers cannot bind platforms or switch them online in the app, so
-        // this only explains and links to the read-only platform page. The
-        // 打卡 sentence is left out when the shift feature is off.
-        title: driverMessage("m1889"),
-        detail: workspace.shiftFeatureEnabled
-          ? driverMessage("m1890", [driverMessage("m1869")])
-          : driverMessage("m1891"),
-        meta: "",
-        primaryAction: createWorkspaceAction(
-          "/platform-presence",
-          "open_platform_presence",
-        ),
-        // No shift button when the shift feature is off, matching the tiles.
-        secondaryAction: workspace.shiftFeatureEnabled
-          ? createWorkspaceAction("/shift", "open_shift")
-          : null,
       };
     }
 
@@ -2241,6 +2481,86 @@ export default function WorkspaceIndex() {
       };
     }
 
+    if (hasDriverDispatchSuppression) {
+      return {
+        state: "go_online",
+        tone: driverIncidentHeld ? "danger" : "warn",
+        eyebrow: driverMessage("m0944"),
+        title: driverIncidentHeld
+          ? driverMessage("m2032")
+          : driverMessage("m2031"),
+        detail: driverIncidentHeld
+          ? driverMessage("m2037")
+          : driverOnLeave
+            ? driverMessage("m2045")
+            : realBusyOwnedBlock
+              ? driverMessage("m2039")
+              : isDriverOnShift
+                ? driverMessage("m2041")
+                : driverMessage("m2046"),
+        meta: "",
+        primaryAction: createWorkspaceAction(
+          "/platform-presence",
+          "open_platform_presence",
+        ),
+        secondaryAction: workspace.shiftFeatureEnabled
+          ? createWorkspaceAction("/shift", "open_shift")
+          : null,
+      };
+    }
+
+    if (platformDispatchUncertain) {
+      return {
+        state: "go_online",
+        tone: "warn",
+        eyebrow: driverMessage("m0944"),
+        title: isDriverOnShift
+          ? driverMessage("m0083")
+          : driverMessage("m1900"),
+        detail: isDriverOnShift
+          ? driverMessage("m2041")
+          : driverMessage("m2046"),
+        meta: "",
+        primaryAction: createWorkspaceAction(
+          "/platform-presence",
+          "open_platform_presence",
+        ),
+        secondaryAction: workspace.shiftFeatureEnabled
+          ? createWorkspaceAction("/shift", "open_shift")
+          : null,
+      };
+    }
+
+    if (dispatchReadyPlatformCount === 0) {
+      return {
+        state: "go_online",
+        tone: "info",
+        eyebrow: driverMessage("m0944"),
+        // Drivers cannot bind platforms or switch them online in the app, so
+        // this only explains and links to the read-only platform page. The
+        // 打卡 sentence is left out when the shift feature is off.
+        title: driverMessage("m1889"),
+        detail: workspace.shiftFeatureEnabled
+          ? driverMessage("m1890", [
+              hasBindablePlatforms
+                ? driverMessage("m2034")
+                : driverMessage("m1869"),
+            ])
+          : hasBindablePlatforms
+            ? driverMessage("m2035")
+            : driverMessage("m1891"),
+        meta: "",
+        primaryAction: createWorkspaceAction(
+          "/platform-presence",
+          "open_platform_presence",
+        ),
+        // No shift button when the shift feature is off, matching the tiles.
+        secondaryAction: workspace.shiftFeatureEnabled
+          ? createWorkspaceAction("/shift", "open_shift")
+          : null,
+      };
+    }
+
     return {
       state: "standing_by",
       tone: "accent",
@@ -2252,9 +2572,16 @@ export default function WorkspaceIndex() {
       secondaryAction: createWorkspaceAction("/earnings", "open_earnings"),
     };
   }, [
+    dispatchReadyPlatformCount,
+    driverIncidentHeld,
+    driverOnLeave,
+    hasBindablePlatforms,
+    hasDriverDispatchSuppression,
     isDriverOnShift,
     locale,
-    onlinePlatformCount,
+    offShiftDispatchNote,
+    platformDispatchUncertain,
+    realBusyOwnedBlock,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
     taskSummary.activeTripTask,
@@ -2316,14 +2643,19 @@ export default function WorkspaceIndex() {
         helper:
           reauthPlatforms.length > 0
             ? driverMessage("m0051", [reauthPlatforms.length])
-            : onlinePlatformCount > 0
-              ? driverMessage("m0050", [onlinePlatformCount])
-              : driverMessage("m0981"),
+            : platformDispatchUncertain
+              ? driverMessage("m0981")
+              : onlinePlatformCount > 0
+                ? driverMessage("m0050", [onlinePlatformCount])
+                : driverMessage("m0981"),
         action: createWorkspaceAction(
           "/platform-presence",
           "open_platform_presence",
         ),
-        tone: reauthPlatforms.length > 0 ? "warn" : "accent",
+        tone:
+          reauthPlatforms.length > 0 || platformDispatchUncertain
+            ? "warn"
+            : "accent",
       },
       {
         iconName: "cash-outline",
@@ -2354,6 +2686,7 @@ export default function WorkspaceIndex() {
   }, [
     locale,
     onlinePlatformCount,
+    platformDispatchUncertain,
     reauthPlatforms.length,
     taskSummary.activeTripTask,
     taskSummary.pendingCount,
@@ -2416,9 +2749,11 @@ export default function WorkspaceIndex() {
       (focusEmptyState.envelope.reason === "no_data" ||
         focusEmptyState.envelope.reason === "filtered_empty")
     ) &&
-    // The no-platform top card already says binding is not possible.
+    // The no-platform top card already says binding is not possible unless
+    // the top card is explaining an active dispatch suppression instead.
     !(
       heroAction.state === "go_online" &&
+      !hasDriverDispatchSuppression &&
       focusEmptyState.envelope.reason === "not_provisioned"
     );
 
@@ -2604,6 +2939,67 @@ export default function WorkspaceIndex() {
         />
       ) : null}
 
+      <DriverRefreshMetadataBar
+        refresh={workspace.platformSummary?.refresh ?? workspace.taskRefresh}
+        fallbackGeneratedAt={workspace.loadedAt}
+      />
+
+      <DriverMatchingSuppressionBanner
+        suppressions={Array.from(
+          new Map(
+            [
+              ...(workspace.platformSummary?.matchingSuppressions ?? []),
+              ...workspace.taskMatchingSuppressions,
+            ].map((item) => [item.suppressionId, item]),
+          ).values(),
+        )}
+      />
+
+      <DriverOpsInstructionList
+        instructions={Array.from(
+          new Map(
+            [
+              ...(workspace.platformSummary?.opsInstructions ?? []),
+              ...workspace.taskOpsInstructions,
+            ].map((item) => [item.instructionId, item]),
+          ).values(),
+        )}
+        canHandleAction={(instruction, descriptor) =>
+          (Boolean(instruction.platformCode) &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")) ||
+          Boolean(instruction.taskId || instruction.platformCode)
+        }
+        onActionPress={(instruction, descriptor) => {
+          if (
+            instruction.platformCode &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")
+          ) {
+            router.push({
+              pathname: "/platform-presence",
+              params: {
+                platformCode: instruction.platformCode,
+                action: descriptor.action,
+              },
+            });
+          } else if (instruction.taskId) {
+            router.push({
+              pathname: "/trip",
+              params: { taskId: instruction.taskId },
+            });
+          } else if (instruction.platformCode) {
+            navigateTo("/platform-presence");
+          }
+        }}
+      />
+
       {persistentSosNotification ? (
         <Banner
           theme={THEME}
@@ -2747,6 +3143,7 @@ export default function WorkspaceIndex() {
         reauthCount={reauthPlatforms.length}
         degradedCount={degradedPlatformCount}
         forwardedPendingCount={taskSummary.pendingPlatformCount}
+        statusUncertain={platformDispatchUncertain}
         onPress={navigate("/platform-presence")}
       />
 

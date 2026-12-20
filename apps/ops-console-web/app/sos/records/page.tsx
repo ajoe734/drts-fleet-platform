@@ -13,6 +13,7 @@ import {
   createOpsDispatchEventSource,
 } from "../../../lib/api-client";
 import { useTranslation } from "../../../lib/i18n";
+import { SosLoadError } from "../load-error";
 
 const theme = buildCanvasTheme({
   surface: "ops",
@@ -34,9 +35,11 @@ export default function SosRecordsPage() {
   const { locale, t } = useTranslation();
   const [records, setRecords] = useState<AuditLogRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadError, setHasLoadError] = useState(false);
   const intlLocale = (locale ?? "zh") === "en" ? "en-US" : "zh-TW";
 
   const fetchRecords = async () => {
+    setLoading(true);
     try {
       const client = getOpsClient();
       const res = await client.get<any>("/api/audit");
@@ -57,7 +60,9 @@ export default function SosRecordsPage() {
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
       setRecords(mapped);
+      setHasLoadError(false);
     } catch (err) {
+      setHasLoadError(true);
       console.error("Failed to fetch audit logs:", err);
     } finally {
       setLoading(false);
@@ -104,25 +109,33 @@ export default function SosRecordsPage() {
       />
 
       <div style={{ padding: 24 }}>
-        <Card
-          theme={theme}
-          padding={0}
-          title={
-            loading ? t("sos.common.loading") : t("sos.records.tableTitle")
-          }
-        >
-          <Table
-            theme={theme}
-            columns={[
-              { h: t("sos.field.auditId"), k: "id", w: 140, mono: true },
-              { h: t("sos.field.operator"), k: "operator", w: 120 },
-              { h: t("sos.field.action"), k: "action", w: 180, mono: true },
-              { h: t("sos.field.target"), k: "target", w: 160, mono: true },
-              { h: t("sos.field.time"), k: "time", w: 120, mono: true },
-            ]}
-            rows={renderedRecords}
+        {hasLoadError ? (
+          <SosLoadError
+            messageKey="sos.records.loadError"
+            retrying={loading}
+            onRetry={() => void fetchRecords()}
           />
-        </Card>
+        ) : (
+          <Card
+            theme={theme}
+            padding={0}
+            title={
+              loading ? t("sos.common.loading") : t("sos.records.tableTitle")
+            }
+          >
+            <Table
+              theme={theme}
+              columns={[
+                { h: t("sos.field.auditId"), k: "id", w: 140, mono: true },
+                { h: t("sos.field.operator"), k: "operator", w: 120 },
+                { h: t("sos.field.action"), k: "action", w: 180, mono: true },
+                { h: t("sos.field.target"), k: "target", w: 160, mono: true },
+                { h: t("sos.field.time"), k: "time", w: 120, mono: true },
+              ]}
+              rows={renderedRecords}
+            />
+          </Card>
+        )}
       </div>
     </div>
   );

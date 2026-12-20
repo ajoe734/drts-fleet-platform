@@ -1,3 +1,8 @@
+// Shared view models and demo/test-only fixtures for the Channel Partner Portal.
+// FX_REFERRAL_* constants must only be used by automated tests or when explicit
+// non-production demo mode (`DRTS_CHANNEL_PORTAL_DEMO_MODE=true`) is enabled;
+// they must never be silently substituted on live API failures.
+
 export type ReferralStatementStatus = "published" | "paid" | "due";
 
 export type ReferralDashboardFixture = {

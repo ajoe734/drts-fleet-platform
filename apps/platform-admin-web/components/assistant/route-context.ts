@@ -102,6 +102,7 @@ export const PLATFORM_ADMIN_ROUTE_REGISTRY = {
   notices: { href: "/notices" },
   audit: { href: "/audit" },
   "feature-flags": { href: "/feature-flags" },
+  "voice-governance": { href: "/voice-governance" },
 } as const;
 
 export type PlatformAdminRouteId = keyof typeof PLATFORM_ADMIN_ROUTE_REGISTRY;
@@ -596,6 +597,21 @@ export const PLATFORM_ADMIN_ROUTES: readonly AssistantRouteDescriptor[] = [
       { key: "flagKey", kind: "feature-flag" },
     ],
     baselineWarnings: [WRITE_AUTHORITY_WARNING, HIGH_RISK_ACTIONS_WARNING],
+  },
+  {
+    routeKey: "voice-governance",
+    pathTemplate: "/voice-governance",
+    section: "ops",
+    title: localizedText("assistant.route.voiceGovernance.title"),
+    tabs: ["kill-switches", "knowledge", "lines", "retention"],
+    defaultTab: "kill-switches",
+    refreshTier: "manual",
+    queryEntities: [],
+    baselineWarnings: [
+      WRITE_AUTHORITY_WARNING,
+      LEGAL_HOLD_WARNING,
+      HIGH_RISK_ACTIONS_WARNING,
+    ],
   },
 ] as const;
 

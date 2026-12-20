@@ -652,6 +652,7 @@ describe("tenant partner ingress handoff controller", () => {
     });
   });
 
+  // The real renderer subsets the CJK font before PDF.js can read the artifact.
   it("renders the authorised referral statement as a safe downloadable artifact", async () => {
     const statement: ReferralStatementRecord = {
       statementId: "referral-statement-demo-2026-06",
@@ -711,6 +712,105 @@ describe("tenant partner ingress handoff controller", () => {
     expect(Buffer.concat(chunks).toString("utf8")).toContain(
       "'=formula-not-executed",
     );
+
+    const beforePdf = JSON.stringify(statement);
+    const pdfFile = await controller.getPartnerReferralStatementArtifact(
+      null,
+      statement.period,
+      "req-pdf",
+      "pdf",
+    );
+    expect(pdfFile.getHeaders()).toMatchObject({
+      type: "application/pdf",
+      disposition: 'attachment; filename="referral-statement-demo-2026-06.pdf"',
+    });
+    const pdfChunks: Buffer[] = [];
+    for await (const chunk of pdfFile.getStream())
+      pdfChunks.push(Buffer.from(chunk));
+    const bytes = Buffer.concat(pdfChunks);
+    expect(bytes.subarray(0, 5).toString()).toBe("%PDF-");
+    const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const documentTask = getDocument({
+      data: new Uint8Array(bytes),
+      useSystemFonts: false,
+      disableFontFace: true,
+    });
+    try {
+      const pdf = await documentTask.promise;
+      const page = await pdf.getPage(1);
+      const text = (await page.getTextContent()).items
+        .map((item) => ("str" in item ? item.str : ""))
+        .join(" ");
+      expect(text).toContain("TWD 1500.00");
+      expect(text).toContain("TWD 225.00");
+      expect(text.replace(/\s/g, "")).toContain(
+        statement.artifactRef.manifestHash,
+      );
+      expect(text.replace(/\s/g, "")).toContain(statement.lines[0]!.tripId);
+    } finally {
+      await documentTask.destroy();
+    }
+    expect(JSON.stringify(statement)).toBe(beforePdf);
+    await expect(
+      controller.getPartnerReferralStatementArtifact(
+        null,
+        statement.period,
+        "req-invalid-format",
+        "xlsx",
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    statement.lines = [];
+    await expect(
+      controller.getPartnerReferralStatementArtifact(
+        null,
+        statement.period,
+        "req-empty",
+        "pdf",
+      ),
+    ).rejects.toMatchObject({ code: "REFERRAL_STATEMENT_NOT_FOUND" });
+  }, 20_000);
+
+  it("checks the authenticated partner entry before rendering a referral PDF", async () => {
+    const tenant = new TenantPartnerService(new AuditNotificationService());
+    const billing = { getReferralStatement: vi.fn() };
+    const controller = new TenantPartnerController(
+      tenant,
+      billing as unknown as BillingSettlementService,
+      {} as OwnedMobilityService,
+      new JwtAuthService(),
+      {} as never,
+    );
+    const identity: IdentityContext = {
+      actorType: "partner_api_key",
+      actorId: "partner-referral-demo-001",
+      realm: "partner",
+      authMode: "bootstrap_headers",
+      roleFamilies: ["partner"],
+      roles: ["partner"],
+      scopes: ["billing:read"],
+      tenantId: "wrong-tenant",
+      partnerId: "partner-referral-demo-001",
+      partnerProgramId: "program-referral-community",
+      partnerEntrySlug: "referral-demo-community",
+      supportedExecutionModes: ["discussion_planning"],
+    };
+    await expect(
+      controller.getPartnerReferralStatementArtifact(
+        null,
+        "2026-06",
+        "req-no-identity",
+        "pdf",
+      ),
+    ).rejects.toMatchObject({ code: "PARTNER_SCOPE_REQUIRED" });
+    await expect(
+      controller.getPartnerReferralStatementArtifact(
+        identity,
+        "2026-06",
+        "req-foreign",
+        "pdf",
+      ),
+    ).rejects.toMatchObject({ code: "PARTNER_SCOPE_MISMATCH" });
+    expect(billing.getReferralStatement).not.toHaveBeenCalled();
   });
 
   it("rejects cross-tenant SLA update when identity tenant does not match x-tenant-id", async () => {

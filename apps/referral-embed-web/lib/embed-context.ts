@@ -107,12 +107,19 @@ function toEmbedState(
   return "fallback";
 }
 
-function toEmbedScreen(value: string | undefined): EmbedScreen {
+function toEmbedScreen(
+  value: string | undefined,
+  demoMode: boolean,
+): EmbedScreen {
   if (
     value &&
     (EMBED_TRIP_FALLBACK_SCREENS as readonly string[]).includes(value)
   ) {
-    return value as EmbedTripFallbackScreen;
+    // The fallback-scenario screens render fixture trip data (see the
+    // "情境示範畫面" banner in FallbackTripScreen); outside demo mode a
+    // requested fixture screen must not leak a sample trip, so it falls
+    // through to the real active-trip screen instead.
+    return demoMode ? (value as EmbedTripFallbackScreen) : "trip";
   }
 
   switch (value) {
@@ -205,7 +212,7 @@ export async function resolveEmbedContext(input: {
     entry,
     session: session ? toPublicReferralEmbedSession(session) : null,
     state,
-    screen: toEmbedScreen(input.screen),
+    screen: toEmbedScreen(input.screen, demoMode),
     requestedScreen: input.screen ?? null,
     handoff: {
       apiKey: null,

@@ -61,6 +61,7 @@ type SubmitEmbeddedAirportBookingInput = {
   tenantSlug: string;
   partnerEntry?: PartnerChannelEntryRecord | null;
   partnerUserRef: string | null;
+  issuerSession?: string | null;
   referenceToken: string | null;
   cardLast4: string | null;
   cardholderName: string | null;
@@ -176,7 +177,7 @@ export async function submitEmbeddedAirportBooking(
   input: SubmitEmbeddedAirportBookingInput,
   dependencies: EmbedBookingDependencies = defaultDependencies,
 ): Promise<AirportTransferBookingResult> {
-  if (!input.partnerUserRef) {
+  if (!input.partnerUserRef && !input.issuerSession) {
     throw new Error(
       t("airport.embed.error.missingCredentials", undefined, input.locale),
     );
@@ -195,7 +196,8 @@ export async function submitEmbeddedAirportBooking(
 
   const handoff = await dependencies.createPartnerIngressHandoff({
     entrySlug: entry.entrySlug,
-    partnerUserRef: input.partnerUserRef,
+    partnerUserRef: input.partnerUserRef ?? "",
+    ...(input.issuerSession ? { issuerSession: input.issuerSession } : {}),
   });
 
   const session = createPartnerSessionFromIngressHandoff(handoff, entry);

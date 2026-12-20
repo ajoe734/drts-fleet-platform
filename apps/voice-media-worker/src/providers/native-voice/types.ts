@@ -35,6 +35,7 @@ export interface NativeVoiceTurnDetection {
   threshold: number;
   prefix_padding_ms?: number;
   silence_duration_ms: number;
+  create_response?: boolean;
 }
 
 export interface NativeVoiceProfile {
@@ -200,6 +201,7 @@ export interface RealtimeResponseCreatedEvent {
   response: {
     id: string;
     status: "in_progress";
+    metadata?: Record<string, string> | null;
   };
 }
 
@@ -276,6 +278,7 @@ export interface RealtimeResponseDoneEvent {
   response: {
     id: string;
     status: "completed" | "cancelled" | "failed" | "incomplete";
+    metadata?: Record<string, string> | null;
     status_details?: Record<string, unknown>;
     output: Array<{
       id: string;
@@ -408,6 +411,14 @@ export interface OpenAiRealtimeGaResponseCreateEvent {
   event_id?: string;
   type: "response.create";
   response?: {
+    /** Explicit input replaces conversation history for just this response. */
+    input?: Array<{
+      type: "message";
+      role: "user";
+      content: Array<{ type: "input_audio"; audio: string }>;
+    }>;
+    conversation?: "auto" | "none";
+    metadata?: Record<string, string>;
     output_modalities?: OpenAiRealtimeGaOutputModalities;
     instructions?: string;
     tools?: RealtimeToolDefinition[];

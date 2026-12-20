@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { writeFileSync, unlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 export async function getGoogleIdToken(
   audience: string,
@@ -56,6 +56,19 @@ export async function getGoogleIdToken(
 
 export type FetchLike = typeof fetch;
 
+// Allowlist only public v1 fields. A server-supplied key, download HMAC or
+// statement data hash must not become input to independent PDF verification.
+function readPdfManifest(headers: Headers) {
+  return {
+    version: headers.get("x-drts-pdf-signature-version"),
+    status: headers.get("x-drts-pdf-signature-status"),
+    algorithm: headers.get("x-drts-pdf-signature-algorithm"),
+    keyId: headers.get("x-drts-pdf-signature-key-id"),
+    sha256: headers.get("x-drts-artifact-sha256"),
+    signature: headers.get("x-drts-pdf-signature"),
+  };
+}
+
 export interface DownloadOutcome {
   errorData?: any;
   status: number;
@@ -64,6 +77,26 @@ export interface DownloadOutcome {
   errorCode: string | null;
   errorMessage: string | null;
   candidateSha: string | null;
+  pdfManifest: ReturnType<typeof readPdfManifest> | null;
+}
+
+// Only the configured live statement has this contract. The loopback harness
+// has no deployed SHA, and other document tracks check their own responses.
+function requireLiveStatementCandidate(url: string, received: string | null) {
+  const origin = process.env.SR_LIVE_DOC_LIVE_TARGET_ORIGIN;
+  const path = process.env.SR_LIVE_DOC_LIVE_STATEMENT_PATH;
+  if (!origin || !path) return;
+  const endpoint = origin + path;
+  if (url !== endpoint && !url.startsWith(`${endpoint}?`)) return;
+
+  const expected = process.env.CANDIDATE_SHA;
+  if (!expected?.trim()) throw new Error("Missing CANDIDATE_SHA");
+  if (!/^[a-f0-9]{40}$/.test(expected))
+    throw new Error("Invalid CANDIDATE_SHA");
+  if (!received?.trim())
+    throw new Error("Missing x-drts-candidate-sha on bank statement");
+  if (received !== expected)
+    throw new Error("Mismatch x-drts-candidate-sha on bank statement");
 }
 
 /**
@@ -81,11 +114,16 @@ export async function downloadArtifact(
   const contentType = res.headers.get("content-type");
   const candidateSha = res.headers.get("x-drts-candidate-sha");
   if (res.status >= 200 && res.status < 300) {
+    requireLiveStatementCandidate(url, candidateSha);
     const bytes = Buffer.from(await res.arrayBuffer());
     return {
       status: res.status,
       bytes,
       contentType,
+      pdfManifest:
+        contentType?.split(";")[0]?.trim().toLowerCase() === "application/pdf"
+          ? readPdfManifest(res.headers)
+          : null,
       errorCode: null,
       errorMessage: null,
       candidateSha,
@@ -108,6 +146,7 @@ export async function downloadArtifact(
     status: res.status,
     bytes: null,
     contentType,
+    pdfManifest: null,
     errorCode,
     errorMessage,
     candidateSha,
@@ -129,25 +168,26 @@ export interface IndependentVerifierOutcome {
   exitCode: number;
   ok: boolean;
   hashMatch: boolean | null;
-  /** `null` only when the artifact is UNSIGNED and no OpenSSL check was attempted. */
+  /** No signature result for an unreadable manifest or explicit UNSIGNED. */
   signatureVerified: boolean | null;
   signatureStatus: BankSignatureStatus;
+  diagnostic?: "INVALID_PDF_MANIFEST" | "INVALID_TEXT_MANIFEST";
   stdout: string;
   stderr: string;
 }
 
 export interface RunIndependentBankVerifierOptions {
-  /** Path to the existing, unmodified `verify_artifact.py` (SR-BANK-003). */
+  /** Path to the independent `verify_artifact.py` (SR-BANK-003). */
   verifierScriptPath: string;
   artifactBytes: Buffer;
+  pdfManifest?: DownloadOutcome["pdfManifest"];
   publicKeyPem?: string | null;
   pythonBin?: string;
 }
 
 /**
- * Executes independent artifact verification.
- * The reviewer explicitly requested real ECDSA signature verification for the bank statement
- * using the tenant public key, rather than just returning true or relying solely on the old RSA OpenSSL script.
+ * Pass the original bytes to SR-BANK-003. PDF metadata travels separately
+ * from the file and from the externally authorized public key.
  */
 export function runIndependentBankVerifier(
   options: RunIndependentBankVerifierOptions,
@@ -155,24 +195,37 @@ export function runIndependentBankVerifier(
   const {
     verifierScriptPath,
     artifactBytes,
+    pdfManifest,
     publicKeyPem,
     pythonBin = "python3",
   } = options;
 
-  const tempId = Math.random().toString(36).substring(2);
-  const artifactPath = join(tmpdir(), `artifact-${tempId}.txt`);
-  const pubkeyPath = join(tmpdir(), `pubkey-${tempId}.pem`);
-
+  let dir: string | undefined;
   try {
+    dir = mkdtempSync(join(tmpdir(), "bank-verifier-"));
+    const artifactPath = join(
+      dir,
+      pdfManifest ? "artifact.pdf" : "artifact.txt",
+    );
     writeFileSync(artifactPath, artifactBytes);
 
     const args = [verifierScriptPath, artifactPath];
+    if (pdfManifest) {
+      const manifestPath = join(dir, "pdf-manifest.json");
+      writeFileSync(manifestPath, JSON.stringify(pdfManifest));
+      args.push("--pdf-manifest", manifestPath);
+    }
     if (publicKeyPem) {
+      const pubkeyPath = join(dir, "trusted.pem");
       writeFileSync(pubkeyPath, publicKeyPem);
       args.push("--public-key", pubkeyPath);
     }
 
-    const result = spawnSync(pythonBin, args, { encoding: "utf-8" });
+    const result = spawnSync(pythonBin, args, {
+      encoding: "utf-8",
+      env: { PATH: process.env.PATH },
+      timeout: 10000,
+    });
     const stdout = result.stdout || "";
     const stderr = result.stderr || "";
 
@@ -191,28 +244,57 @@ export function runIndependentBankVerifier(
     const exitCode = result.status ?? 1;
     const ok = exitCode === 0;
 
-    const hashMatch = stdout.includes("SHA-256 Match:    PASSED");
+    // Parsing failed before either cryptographic check. Keep the original
+    // process result and never report a digest mismatch for an unparsed PDF.
+    if (
+      !ok &&
+      !stdout &&
+      (stderr.includes("INVALID_PDF_MANIFEST:") ||
+        stderr.includes("UnicodeDecodeError:") ||
+        stderr.includes("ValueError: Missing manifest delimiter in artifact"))
+    ) {
+      const diagnostic = stderr.includes("INVALID_PDF_MANIFEST:")
+        ? "INVALID_PDF_MANIFEST"
+        : "INVALID_TEXT_MANIFEST";
+      console.error(
+        `SR-BANK-003: ${diagnostic}. No independent signature verified.`,
+      );
+      return {
+        exitCode,
+        ok,
+        hashMatch: null,
+        signatureVerified: null,
+        signatureStatus: "UNKNOWN",
+        diagnostic,
+        stdout,
+        stderr,
+      };
+    }
+
+    const lines = stdout.split(/\r?\n/);
+    const hashMatch = lines.includes("[*] SHA-256 Match:    PASSED");
 
     let signatureStatus: BankSignatureStatus = "UNKNOWN";
-    if (stdout.includes("Signature Status: SIGNED")) signatureStatus = "SIGNED";
-    else if (stdout.includes("Signature Status: UNSIGNED"))
+    if (lines.includes("[*] Signature Status: SIGNED"))
+      signatureStatus = "SIGNED";
+    else if (lines.includes("[*] Signature Status: UNSIGNED"))
       signatureStatus = "UNSIGNED";
 
     let signatureVerified: boolean | null = null;
     if (signatureStatus === "SIGNED") {
-      signatureVerified = stdout.includes(
-        "OpenSSL Cryptographic Signature Verification: PASSED",
+      signatureVerified = lines.includes(
+        "[+] OpenSSL Cryptographic Signature Verification: PASSED (Verified OK)",
       );
-    } else if (signatureStatus === "UNSIGNED") {
-      if (stdout.includes("TAMPERED") || stdout.includes("Defect detected")) {
-        signatureVerified = false;
-      }
+    } else if (
+      signatureStatus === "UNSIGNED" &&
+      stdout.includes("Defect detected")
+    ) {
+      signatureVerified = false;
     }
 
     if (
-      stdout.includes("TAMPERED") ||
-      stdout.includes("FAILED (TAMPERED)") ||
-      stdout.includes("OpenSSL Signature Verification: FAILED")
+      lines.includes("[*] SHA-256 Match:    FAILED (TAMPERED)") ||
+      lines.includes("[!] OpenSSL Signature Verification: FAILED")
     ) {
       signatureStatus = "TAMPERED";
       signatureVerified = false;
@@ -238,16 +320,7 @@ export function runIndependentBankVerifier(
       stderr: error.message,
     };
   } finally {
-    try {
-      unlinkSync(artifactPath);
-    } catch {
-      /* ignore */
-    }
-    try {
-      unlinkSync(pubkeyPath);
-    } catch {
-      /* ignore */
-    }
+    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 }
 

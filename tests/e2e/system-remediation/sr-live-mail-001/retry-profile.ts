@@ -9,13 +9,70 @@ import {
 import { observeInvitationMailbox } from "./mailbox-observer";
 import type { UatEvidenceRecorder } from "../shared";
 
+type AttemptAcknowledgement = {
+  provider?: string;
+  response?: string;
+  provider_message_id?: string | null;
+  accepted_at?: string;
+};
 type Attempt = {
   attempt_id: string;
+  attempt_no: number;
   outcome: string;
   retryable: boolean;
   started_at: string;
-  finished_at: string;
+  finished_at: string | null;
+  error_code?: string | null;
+  acknowledgement?: AttemptAcknowledgement | null;
 };
+function nonEmptyString(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.length > 0 && value.trim() === value
+  );
+}
+function parseTimestamp(value: unknown): number {
+  return typeof value === "string" ? Date.parse(value) : Number.NaN;
+}
+function receiptIdentity(receipt: DeliveryReceipt) {
+  const deliveryId = receipt.readback?.delivery_id;
+  const tenantId = receipt.readback?.tenant_id;
+  assert(
+    nonEmptyString(deliveryId) && nonEmptyString(tenantId),
+    "Missing delivery_id or tenant_id in retry receipt",
+  );
+  return { deliveryId, tenantId };
+}
+function isValidRetryableNonSentAttempt(entry: Attempt): boolean {
+  return (
+    (entry.outcome === "failed" || entry.outcome === "uncertain") &&
+    entry.retryable === true &&
+    entry.acknowledgement == null
+  );
+}
+function assertAttemptSequence(list: Attempt[], message: string) {
+  assert(list.length > 0, message);
+  const seenIds = new Set<string>();
+  let previousFinishedAt = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < list.length; index++) {
+    const entry = list[index]!;
+    const startedAt = parseTimestamp(entry.started_at);
+    const finishedAt = parseTimestamp(entry.finished_at);
+    assert(
+      nonEmptyString(entry.attempt_id) &&
+        !seenIds.has(entry.attempt_id) &&
+        typeof entry.attempt_no === "number" &&
+        Number.isInteger(entry.attempt_no) &&
+        entry.attempt_no === index + 1 &&
+        Number.isFinite(startedAt) &&
+        Number.isFinite(finishedAt) &&
+        finishedAt >= startedAt &&
+        startedAt >= previousFinishedAt,
+      message,
+    );
+    seenIds.add(entry.attempt_id);
+    previousFinishedAt = finishedAt;
+  }
+}
 function attempts(receipt: DeliveryReceipt) {
   assert(
     Array.isArray(receipt.readback?.attempts),
@@ -24,16 +81,27 @@ function attempts(receipt: DeliveryReceipt) {
   return receipt.readback.attempts as Attempt[];
 }
 export function assertQueuedRetry(receipt: DeliveryReceipt) {
-  const last = attempts(receipt).at(-1);
-  const due = Date.parse(String(receipt.readback?.next_attempt_at));
+  const message =
+    "Need an actual queued retryable failure; an already-sent or permanent failure is not a retry observation";
+  const list = attempts(receipt);
+  const due = parseTimestamp(receipt.readback?.next_attempt_at);
   assert(
     receipt.status === "queued" &&
-      last?.outcome === "failed" &&
+      receipt.readback?.status === "queued" &&
+      !receipt.providerMessageId &&
+      nonEmptyString(receipt.readback?.delivery_id) &&
+      nonEmptyString(receipt.readback?.tenant_id),
+    message,
+  );
+  assertAttemptSequence(list, message);
+  const last = list.at(-1)!;
+  assert(
+    list.every(isValidRetryableNonSentAttempt) &&
+      last.outcome === "failed" &&
       last.retryable === true &&
-      last.attempt_id &&
       Number.isFinite(due) &&
-      due > Date.parse(last.finished_at),
-    "Need an actual queued retryable failure; an already-sent or permanent failure is not a retry observation",
+      due > parseTimestamp(last.finished_at),
+    message,
   );
   return due;
 }
@@ -42,21 +110,64 @@ export function assertBackgroundTransition(
   after: DeliveryReceipt,
 ) {
   const due = assertQueuedRetry(before);
+  const beforeIdentity = receiptIdentity(before);
+  const afterIdentity = receiptIdentity(after);
+  assert(
+    afterIdentity.deliveryId === beforeIdentity.deliveryId &&
+      afterIdentity.tenantId === beforeIdentity.tenantId,
+    "Background retry receipt delivery_id or tenant_id mismatch",
+  );
   const previous = attempts(before);
   const next = attempts(after);
-  const success = next.at(-1);
   assert(
     after.status === "sent" &&
-      after.providerMessageId &&
-      success?.outcome === "sent" &&
-      next.length > previous.length &&
-      Date.parse(success.started_at) >= due &&
-      previous.every(
-        (entry, index) =>
-          entry.attempt_id === next[index]?.attempt_id &&
-          entry.outcome === next[index]?.outcome,
-      ),
+      after.readback?.status === "sent" &&
+      after.readback?.next_attempt_at === null &&
+      Number.isFinite(parseTimestamp(after.readback?.sent_at)) &&
+      next.length > previous.length,
     "No durable, due-time background retry transition",
+  );
+  assertAttemptSequence(
+    next,
+    "Invalid, duplicate, or out-of-order background retry attempt sequence",
+  );
+  assert(
+    previous.every((entry, index) => {
+      const matched = next[index]!;
+      return (
+        entry.attempt_id === matched.attempt_id &&
+        entry.attempt_no === matched.attempt_no &&
+        entry.outcome === matched.outcome &&
+        entry.retryable === matched.retryable &&
+        entry.started_at === matched.started_at &&
+        entry.finished_at === matched.finished_at &&
+        (entry.error_code ?? null) === (matched.error_code ?? null) &&
+        entry.acknowledgement == null &&
+        matched.acknowledgement == null
+      );
+    }),
+    "Background retry receipt altered prior attempt history",
+  );
+  const added = next.slice(previous.length);
+  const intermediate = added.slice(0, -1);
+  const success = added.at(-1)!;
+  const sentAttempts = next.filter((entry) => entry.outcome === "sent");
+  assert(
+    sentAttempts.length === 1 &&
+      success.outcome === "sent" &&
+      success.retryable === false &&
+      (success.error_code ?? null) === null &&
+      intermediate.every(isValidRetryableNonSentAttempt) &&
+      parseTimestamp(added[0]!.started_at) >= due &&
+      parseTimestamp(success.started_at) >= due,
+    "No durable, due-time background retry transition",
+  );
+  const providerMessageId = success.acknowledgement?.provider_message_id;
+  assert(
+    nonEmptyString(after.providerMessageId) &&
+      nonEmptyString(providerMessageId) &&
+      providerMessageId === after.providerMessageId,
+    "Background retry sent receipt provider_message_id mismatch",
   );
 }
 

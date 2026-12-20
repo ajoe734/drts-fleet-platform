@@ -1,4 +1,7 @@
 import Expo
+#if canImport(FirebaseCore)
+import FirebaseCore
+#endif
 import React
 import ReactAppDependencyProvider
 
@@ -14,6 +17,12 @@ public class AppDelegate: ExpoAppDelegate {
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
   ) -> Bool {
     DRTSDriverMapConfig.configure()
+#if canImport(FirebaseCore)
+    if Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil,
+       FirebaseApp.app() == nil {
+      FirebaseApp.configure()
+    }
+#endif
     let delegate = ReactNativeDelegate()
     let factory = ExpoReactNativeFactory(delegate: delegate)
     delegate.dependencyProvider = RCTAppDependencyProvider()

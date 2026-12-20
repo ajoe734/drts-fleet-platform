@@ -129,6 +129,12 @@ export function BookingCommandPanel({
   const [pickupAddress, setPickupAddress] = useState(booking.pickup.address);
   const [dropoffAddress, setDropoffAddress] = useState(booking.dropoff.address);
   const [notes, setNotes] = useState(booking.notes ?? "");
+  const [direction, setDirection] = useState<"" | "pickup" | "dropoff">(
+    booking.direction ?? "",
+  );
+  const [flightNo, setFlightNo] = useState(booking.flightNo ?? "");
+  const airportTransfer =
+    booking.businessDispatchSubtype === "credit_card_airport_transfer";
   const [costCenter, setCostCenter] = useState(booking.costCenter ?? "");
   const [vehiclePreference, setVehiclePreference] = useState(
     booking.vehiclePreference ?? "",
@@ -218,8 +224,18 @@ export function BookingCommandPanel({
     setError(null);
     try {
       const commandPayload: UpdateTenantBookingCommand = {
-        pickup: { ...booking.pickup, address: pickupAddress },
-        dropoff: { ...booking.dropoff, address: dropoffAddress },
+        ...(pickupAddress.trim() !== booking.pickup.address.trim()
+          ? { pickup: { ...booking.pickup, address: pickupAddress.trim() } }
+          : {}),
+        ...(dropoffAddress.trim() !== booking.dropoff.address.trim()
+          ? { dropoff: { ...booking.dropoff, address: dropoffAddress.trim() } }
+          : {}),
+        ...(airportTransfer && direction && direction !== booking.direction
+          ? { direction }
+          : {}),
+        ...(airportTransfer && flightNo.trim() !== (booking.flightNo ?? "")
+          ? { flightNo: flightNo.trim() || null }
+          : {}),
         notes: notes.trim() ? notes.trim() : null,
         costCenter: costCenter.trim() ? costCenter.trim() : null,
         vehiclePreference: vehiclePreference.trim()
@@ -478,6 +494,45 @@ export function BookingCommandPanel({
                     type="text"
                   />
                 </label>
+                {airportTransfer ? (
+                  <>
+                    <label className="field-stack">
+                      <span>{t("newBooking.programField.direction")}</span>
+                      <select
+                        value={direction}
+                        onChange={(event) =>
+                          setDirection(
+                            event.target.value as "" | "pickup" | "dropoff",
+                          )
+                        }
+                      >
+                        <option
+                          value=""
+                          disabled={
+                            booking.direction === "pickup" ||
+                            booking.direction === "dropoff"
+                          }
+                        >
+                          {t("newBooking.option.notSet")}
+                        </option>
+                        <option value="pickup">
+                          {t("newBooking.option.pickup")}
+                        </option>
+                        <option value="dropoff">
+                          {t("newBooking.option.dropoff")}
+                        </option>
+                      </select>
+                    </label>
+                    <label className="field-stack">
+                      <span>{t("newBooking.programField.flightNo")}</span>
+                      <input
+                        value={flightNo}
+                        onChange={(event) => setFlightNo(event.target.value)}
+                        type="text"
+                      />
+                    </label>
+                  </>
+                ) : null}
                 <label className="field-stack">
                   <span>{t("bookingCommand.field.notes")}</span>
                   <textarea

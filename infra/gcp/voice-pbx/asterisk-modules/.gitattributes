@@ -1,0 +1,2 @@
+# Unified diff context prefixes upstream blank and tab-indented lines with a space.
+drts-paired-pilot.patch whitespace=-blank-at-eol,-space-before-tab

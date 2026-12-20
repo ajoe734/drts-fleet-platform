@@ -1,8 +1,36 @@
+import type {
+  PASSENGER_CONFIRMATION_ROWS,
+  PASSENGER_FEE_ROWS,
+  PASSENGER_FREE_CANCELLATION_NOTICE,
+} from "@drts/contracts";
+
 export type Locale = "en" | "zh";
 
 type Params = Record<string, string | number>;
 
 const en = {
+  "fees.readError":
+    "We could not load your current fee agreement. Please reload it.",
+  "fees.agreementError":
+    "Your agreement has not been confirmed. Please confirm the original version again.",
+  "fees.readbackError":
+    "Your fee agreement could not be verified. Please reload it.",
+  "fees.reload": "Reload fee agreement",
+  "book.fareQuoted": "About NT$ {min}–{max} (estimate only)",
+  "book.fareLoading": "Calculating fare",
+  "book.fareExpired": "Fare quote expired. Please recalculate.",
+  "book.farePending": "Fare not yet confirmed",
+  "book.recalculate": "Recalculate fare",
+  "book.unconfirmedRequest":
+    "Your booking is unconfirmed. Resending keeps the original request to prevent a duplicate ride.",
+  "book.submitting": "Submitting…",
+  "book.resend": "Resend original ride request",
+  "book.passengerDetails": "Passenger details",
+  "book.pendingVerification": "Pending verification",
+  "book.bootstrapError":
+    "The demo session could not be verified. Please return to the partner entry and try again.",
+  "book.tripDetails": "Trip",
+  "book.tripFields": "Pickup · Drop-off · Time",
   "fees.first": "First-use fee disclosure",
   "fees.title": "Fee disclosure",
   "fees.support": "Customer service: {phone}",
@@ -975,9 +1003,79 @@ const en = {
     "This booking request was not approved. Confirm that the trip remains within the supported service area.",
   "embed.negative.degraded":
     "Service is responding slowly right now. Recovery will continue after the system stabilizes.",
+  "embed.error.quoteExpired":
+    "The previous fare quote has expired. Recalculate the fare before confirming your ride.",
+  "embed.error.quoteMismatch":
+    "Trip details have changed. Recalculate the fare before confirming your ride.",
+  "embed.error.reauthBooking":
+    "Please re-verify your identity, then resend the original ride request; it has been kept for you.",
+  "embed.error.reauthQuote":
+    "Please re-verify your identity and consent before recalculating the fare.",
+  "embed.error.serviceArea":
+    "This route is not currently serviceable. Adjust the pickup or drop-off location and recalculate.",
+  "embed.error.validation":
+    "Check the trip details, pickup time, and contact information, then try again.",
+  "embed.error.bookingDefault":
+    "The ride request has not been confirmed yet. Resend the original request; it is kept to avoid duplicate bookings.",
+  "embed.error.quoteDefault":
+    "The fare could not be calculated right now. Tap to recalculate later.",
+  "embed.handoff.start": "Start booking",
+  "embed.handoff.sessionVerified": "Session verified",
+  "embed.handoff.sessionPending": "Set up a ride-booking session",
+  "embed.handoff.cardTitle": "Partner entry and ride-booking identity",
+  "embed.handoff.cardSubtitle": "Identity follows the current verified session",
+  "embed.handoff.rideIdentity": "Ride-booking identity",
+  "embed.handoff.identityVerified": "Verified",
+  "embed.handoff.identityPending": "Pending setup or re-verification",
+  "embed.handoff.partnerEntry": "Partner entry",
+  "embed.handoff.entryHost": "Entry host",
+  "embed.handoff.reference": "Reference",
+  "embed.common.notEstablished": "Not yet established",
+  "embed.handoff.banner":
+    "Your ride-booking identity is securely handed off from {appName}. First-time use still requires confirming consent. This embedded page never asks for your account or password.",
+  "embed.reauth.posture": "Re-verification required",
+  "embed.reauth.banner":
+    'To protect your resident account, return to {appName} and re-enter "Book a ride." This page never asks for your account or password.',
+  "embed.unsupported.posture": "Unsupported source · blocked",
+  "embed.unsupported.reasonTitle": "Reason",
+  "embed.unsupported.reasonBody":
+    "Ride booking can only be opened inside an authorized community app. The current source is not on the allowed entry-host list, so loading has been blocked for security reasons; no personal data was sent.",
+  "embed.consent.scope.tripManage.title": "Create and manage ride bookings",
+  "embed.consent.scope.tripManage.body":
+    "Place, look up, and cancel trips on your behalf",
+  "embed.consent.scope.pii.title": "Use required personal data",
+  "embed.consent.scope.pii.body":
+    "Pickup/drop-off addresses and contact phone, to match and reach you",
+  "embed.consent.scope.identityBind.title":
+    "Trips are bound to your resident identity",
+  "embed.consent.scope.identityBind.body":
+    "Active trips and receipts are bound to your resident identity; viewing them later requires the same verified identity",
+  "embed.consent.subtitle":
+    "First-time use · Please confirm the consent scope below · consent_required",
+  "embed.consent.banner":
+    "Rides are provided by DRTS Smart Transportation Technology · Personal data is used only to complete this trip, and consent can be withdrawn in the community app settings.",
 } as const;
 
 const zh: Record<keyof typeof en, string> = {
+  "fees.readError": "無法讀取目前費用同意紀錄，請重新讀取。",
+  "fees.agreementError": "費用同意尚未確認，請以原版本重新確認。",
+  "fees.readbackError": "費用同意回讀尚未確認，請重新讀取。",
+  "fees.reload": "重新讀取費用同意紀錄",
+  "book.fareQuoted": "約 NT$ {min}–{max}（試算，非保證價）",
+  "book.fareLoading": "車資試算中",
+  "book.fareExpired": "試算已過期，請重新試算",
+  "book.farePending": "車資尚未確認",
+  "book.recalculate": "重新試算",
+  "book.unconfirmedRequest":
+    "尚未確認叫車結果；重送將保留原要求，避免重複叫車。",
+  "book.submitting": "送出中…",
+  "book.resend": "重送原叫車要求",
+  "book.passengerDetails": "乘客資料",
+  "book.pendingVerification": "待驗證",
+  "book.bootstrapError":
+    "Demo 身分工作階段尚未建立完成。無法建立安全叫車工作階段，請重新從合作入口進入。",
+  "book.tripDetails": "行程",
+  "book.tripFields": "上車 · 下車 · 時間",
   "fees.first": "首次費用告知",
   "fees.title": "費用告知",
   "fees.support": "客服 {phone}",
@@ -1872,6 +1970,48 @@ const zh: Record<keyof typeof en, string> = {
   "embed.negative.denied":
     "此次叫車請求未通過，請確認行程仍在支援的服務範圍內。",
   "embed.negative.degraded": "服務目前回應較慢，系統恢復後會再繼續。",
+  "embed.error.quoteExpired": "原車資試算已失效，請重新試算後確認叫車。",
+  "embed.error.quoteMismatch": "行程內容已變更，請重新試算後確認叫車。",
+  "embed.error.reauthBooking":
+    "請重新驗證身分，再重送原叫車要求；原要求已保留。",
+  "embed.error.reauthQuote": "請重新驗證身分及同意事項後再試算。",
+  "embed.error.serviceArea":
+    "目前無法提供這段路線的服務，請調整上下車地點後重新試算。",
+  "embed.error.validation": "請檢查行程、用車時間與聯絡資料後再試一次。",
+  "embed.error.bookingDefault":
+    "尚未確認叫車結果，請重送原叫車要求；系統會保留原要求以避免重複叫車。",
+  "embed.error.quoteDefault": "目前無法試算車資，請稍後點選重新試算。",
+  "embed.handoff.start": "開始叫車",
+  "embed.handoff.sessionVerified": "工作階段已驗證",
+  "embed.handoff.sessionPending": "請建立叫車工作階段",
+  "embed.handoff.cardTitle": "合作入口與叫車身分",
+  "embed.handoff.cardSubtitle": "身分以目前已驗證工作階段為準",
+  "embed.handoff.rideIdentity": "叫車身分",
+  "embed.handoff.identityVerified": "已驗證",
+  "embed.handoff.identityPending": "待建立或重新驗證",
+  "embed.handoff.partnerEntry": "合作入口",
+  "embed.handoff.entryHost": "入口宿主",
+  "embed.handoff.reference": "參照",
+  "embed.common.notEstablished": "尚未建立",
+  "embed.handoff.banner":
+    "由 {appName} 安全帶入叫車身分；首次使用仍須確認同意事項。內嵌頁不會要求輸入帳號密碼。",
+  "embed.reauth.posture": "需重新驗證身分",
+  "embed.reauth.banner":
+    "為保護您的住戶帳號，請回到 {appName} 重新進入「叫車」。此頁不會要求輸入帳號或密碼。",
+  "embed.unsupported.posture": "不支援的來源 · 已封鎖",
+  "embed.unsupported.reasonTitle": "原因",
+  "embed.unsupported.reasonBody":
+    "叫車服務僅能於授權的社區 App 內開啟。目前來源不在白名單宿主（entryHost），基於安全考量已封鎖載入，未傳送任何個資。",
+  "embed.consent.scope.tripManage.title": "建立與管理叫車行程",
+  "embed.consent.scope.tripManage.body": "為您下單、查詢與取消行程",
+  "embed.consent.scope.pii.title": "使用必要個資",
+  "embed.consent.scope.pii.body": "上下車地址、聯絡電話以完成媒合與聯繫",
+  "embed.consent.scope.identityBind.title": "行程綁定住戶身分",
+  "embed.consent.scope.identityBind.body":
+    "將進行中行程與收據綁定您的住戶身分，需以同一身分驗證後查詢",
+  "embed.consent.subtitle": "首次使用 · 請確認以下同意範圍 · consent_required",
+  "embed.consent.banner":
+    "由智慧運輸科技 DRTS 提供接送 · 個資僅用於完成本次行程，可於社區 App 設定撤回授權。",
 };
 
 export const translations = { en, zh } as const;
@@ -1894,4 +2034,45 @@ export function t(
     result = result.replaceAll(`{${name}}`, String(value));
   }
   return result;
+}
+
+type FeeDisclosureText =
+  | (typeof PASSENGER_FEE_ROWS)[number][number]
+  | (typeof PASSENGER_CONFIRMATION_ROWS)[number]
+  | typeof PASSENGER_FREE_CANCELLATION_NOTICE;
+
+// Key translations by the canonical text so contract changes require a corresponding translation.
+const englishFeeDisclosure: Record<FeeDisclosureText, string> = {
+  車資: "Fare",
+  依核定運價含延滯計時:
+    "Approved tariff, including time spent in traffic delays",
+  預約費: "Reservation fee",
+  不另收: "No additional charge",
+  取消費: "Cancellation fee",
+  不收: "No charge",
+  等待費: "Waiting fee",
+  遺失物補償金: "Lost property compensation",
+  汙損清潔費: "Cleaning fee for soiling",
+  實支實付: "Actual expenses",
+  國道通行費: "Freeway tolls",
+  經同意後實收: "Actual tolls, with your consent",
+  優惠活動: "Promotions",
+  目前無: "None currently",
+  "車資依核定運價計費（含延滯計時）":
+    "The approved tariff applies, including time spent in traffic delays.",
+  "預約費、取消費、等待費：不另收":
+    "No additional reservation, cancellation or waiting fees.",
+  國道通行費經您同意行駛後實收:
+    "You pay the actual freeway tolls if you agree to take that route.",
+  車內汙損清潔費實支實付:
+    "Cleaning charges for soiling the vehicle cover actual expenses.",
+  "任何允許取消的時間均不收取消費，包括指派司機後；行程開始後仍依既有取消限制。":
+    "Cancellation is free whenever cancellation is permitted, including after driver assignment. Once the trip starts, the existing cancellation restrictions still apply.",
+};
+
+export function referralFeeText(
+  text: FeeDisclosureText,
+  locale: Locale,
+): string {
+  return locale === "en" ? englishFeeDisclosure[text] : text;
 }
