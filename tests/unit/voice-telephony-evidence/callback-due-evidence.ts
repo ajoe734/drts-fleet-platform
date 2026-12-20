@@ -295,6 +295,17 @@ export function validateCallbackDueEvidence(
   }
 
   const { persisted, api, voiceCallbacks, callcenter } = evidence;
+  const createdAt = instant(pgTime(persisted?.created_at));
+  function observationTime(layer: string, value: unknown) {
+    const observed = instant(value);
+    if (createdAt && observed && observed < createdAt)
+      report(
+        "OBSERVATION_BEFORE_CREATION",
+        layer + " was observed before the callback was created",
+      );
+    return observed;
+  }
+
   checkBinding("persisted", persisted, persisted?.task_id);
   checkBinding("api", api, api?.taskId);
   checkBinding("voiceCallbacks", voiceCallbacks, voiceCallbacks?.taskId);
@@ -303,7 +314,11 @@ export function validateCallbackDueEvidence(
   checkDue("API_DUE", api?.dueAt);
   checkDue("VOICE_CALLBACKS_DISPLAY", voiceCallbacks?.displayedDueAt);
   const display = callcenter?.display;
-  if (display === undefined || !instant(callcenter?.observedAt)) {
+  const displayedAt = observationTime(
+    "Callcenter display",
+    callcenter?.observedAt,
+  );
+  if (display === undefined || !displayedAt) {
     report(
       "MISSING_CALLCENTER_DISPLAY",
       "Missing callcenter relative deadline observation",
@@ -336,8 +351,8 @@ export function validateCallbackDueEvidence(
       persisted.status !== api.status ||
       (persisted.priority === null ? "normal" : persisted.priority) !==
         api.priority ||
-      !instant(api.createdAt) ||
-      instant(pgTime(persisted.created_at)) !== instant(api.createdAt))
+      !createdAt ||
+      createdAt !== instant(api.createdAt))
   ) {
     report(
       "CALLBACK_ROW_MISMATCH",
@@ -367,7 +382,7 @@ export function validateCallbackDueEvidence(
     ["CALLCENTER", evidence.callcenterSla],
   ] as const) {
     checkBinding(name, sla, sla?.taskId);
-    const now = instant(sla?.checkedAt);
+    const now = observationTime(name + " SLA", sla?.checkedAt);
     if (
       !sla ||
       !now ||

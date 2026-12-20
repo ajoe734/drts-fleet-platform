@@ -550,6 +550,17 @@ it("allows independent observation times at or after creation, including offset 
   expect(check()).toEqual([]);
 });
 
+it("checks creation down to PG microseconds for a specified deadline", () => {
+  const { evidence, check } = fixture(deadline);
+  const createdAt = "2026-12-20T00:00:00.000001Z";
+  evidence.persisted.created_at = evidence.api.createdAt = createdAt;
+  evidence.voiceCallbacks.order[0]!.createdAt = createdAt;
+  evidence.callcenter.observedAt = evidence.serviceSla.checkedAt = createdAt;
+  expect(check()).toEqual(["OBSERVATION_BEFORE_CREATION"]);
+  evidence.callcenterSla.checkedAt = "2026-12-20T08:00:00.000001+08:00";
+  expect(check()).toEqual([]);
+});
+
 it("rejects changed SLA inputs even if the decision happens to match", () => {
   const { evidence, check } = fixture(deadline);
   evidence.serviceSla.dueAt = null;
