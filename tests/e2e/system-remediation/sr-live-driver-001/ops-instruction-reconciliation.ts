@@ -466,6 +466,32 @@ function includesTaskProofInstruction(
   );
 }
 
+function includesPlatformOfflineInstruction(
+  summary: Json | undefined,
+  instruction: Instruction,
+): boolean {
+  if (!summary) return false;
+  return aliases(summary, "opsInstructions").some(
+    (list) =>
+      Array.isArray(list) &&
+      list.some((item: unknown) => {
+        if (!item || typeof item !== "object") return false;
+        const entry = item as Json;
+        if (
+          aliases(entry, "instructionId").includes(instruction.instructionId)
+        ) {
+          return true;
+        }
+        const entryDrivers = aliases(entry, "driverId");
+        return (
+          aliases(entry, "kind").includes("go_offline_required") &&
+          aliases(entry, "platformCode").includes(instruction.platformCode) &&
+          (!entryDrivers.length || entryDrivers.includes(instruction.driverId))
+        );
+      }),
+  );
+}
+
 function conflictsWithInstructionVersion(
   resource: Json,
   instruction: Instruction,
@@ -552,6 +578,32 @@ function checkPresenceResponse(
   const platformCodes = aliases(obj, "platformCode");
   const drivers = aliases(obj, "driverId");
   if (presenceSummary) drivers.push(...aliases(presenceSummary, "driverId"));
+  // PlatformPresenceSummary.matchingSuppressions has a separate status.
+  const suppressionStatus =
+    aliases(obj, "suppressionId").length > 0 &&
+    (obj.status === "active" || obj.status === "released");
+  const isInstructionObj =
+    "kind" in obj && aliases(obj, "instructionId").length > 0;
+  const sameDriver =
+    drivers.includes(instruction.driverId) &&
+    drivers.every((driver) => driver === instruction.driverId);
+  const samePlatform =
+    platformCodes.includes(instruction.platformCode) &&
+    platformCodes.every((code) => code === instruction.platformCode);
+  // deriveDriverOpsInstructions explicitly excludes status === "offline" when
+  // deriving go_offline_required. Reject a summary or offline write that
+  // carries this driver/platform's go_offline_required while already offline.
+  if (
+    !suppressionStatus &&
+    !isInstructionObj &&
+    container !== "readback" &&
+    !("data" in obj) &&
+    (relatedWrite || (obj.status === "offline" && sameDriver && samePlatform)) &&
+    (includesPlatformOfflineInstruction(obj, instruction) ||
+      includesPlatformOfflineInstruction(presenceSummary, instruction))
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
   // A separate request can report either the actionable presence at display
   // or the persisted result at readback, even in another capture's history.
   if (
@@ -565,10 +617,6 @@ function checkPresenceResponse(
   const atDisplay = !relatedWrite && queried === timeline.shown;
   const directResource =
     container === "resource" || (meta !== null && obj.meta === meta);
-  // PlatformPresenceSummary.matchingSuppressions has a separate status.
-  const suppressionStatus =
-    aliases(obj, "suppressionId").length > 0 &&
-    (obj.status === "active" || obj.status === "released");
   if (
     platformCodes.some((code) => code !== instruction.platformCode) ||
     drivers.some((driver) => driver !== instruction.driverId) ||
@@ -655,29 +703,31 @@ function checkPresenceResponse(
   const blocksGoOnline =
     bindings.some((state) => state !== "bound_offline") ||
     (recordedBinding !== undefined && recordedBinding !== "bound_offline");
-  for (const actions of aliases(obj, "availableActions")) {
-    if (
-      !Array.isArray(actions) ||
-      actions.some(
-        (item: unknown) =>
-          !item ||
-          typeof item !== "object" ||
-          !("action" in item) ||
-          (item.action !== "go_online" && item.action !== "unbind"),
-      )
-    ) {
-      return "OPS_ACTION_NOT_ENABLED";
-    }
-    if (
-      actions.some(
-        (item: unknown) =>
-          !!item &&
-          typeof item === "object" &&
-          (item as Json).action === "go_online" &&
-          (item as Json).enabled === true,
-      )
-    ) {
-      timeline.offlineGoOnlineEnabled = true;
+  if (!isInstructionObj) {
+    for (const actions of aliases(obj, "availableActions")) {
+      if (
+        !Array.isArray(actions) ||
+        actions.some(
+          (item: unknown) =>
+            !item ||
+            typeof item !== "object" ||
+            !("action" in item) ||
+            (item.action !== "go_online" && item.action !== "unbind"),
+        )
+      ) {
+        return "OPS_ACTION_NOT_ENABLED";
+      }
+      if (
+        actions.some(
+          (item: unknown) =>
+            !!item &&
+            typeof item === "object" &&
+            (item as Json).action === "go_online" &&
+            (item as Json).enabled === true,
+        )
+      ) {
+        timeline.offlineGoOnlineEnabled = true;
+      }
     }
   }
   if (blocksGoOnline && timeline.offlineGoOnlineEnabled) {
