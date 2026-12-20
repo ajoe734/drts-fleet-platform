@@ -540,9 +540,13 @@ export function assessRtpFaultMedia({
   const preEntries = [];
   const activeEntries = [];
   for (const entry of uniqueEntries) {
-    if (entry.arrivalMs < activeWindowStartMs) {
+    if (entry.arrivalMs < trigger.triggeredAtMs) {
       preEntries.push(entry);
-    } else if (entry.arrivalMs <= faultWindowEndMs) {
+    }
+    if (
+      entry.arrivalMs >= activeWindowStartMs &&
+      entry.arrivalMs <= faultWindowEndMs
+    ) {
       activeEntries.push(entry);
     }
   }
@@ -550,9 +554,13 @@ export function assessRtpFaultMedia({
   const otherPreEntries = [];
   const otherActiveEntries = [];
   for (const entry of otherUniqueEntries) {
-    if (entry.arrivalMs < activeWindowStartMs) {
+    if (entry.arrivalMs < trigger.triggeredAtMs) {
       otherPreEntries.push(entry);
-    } else if (entry.arrivalMs <= faultWindowEndMs) {
+    }
+    if (
+      entry.arrivalMs >= activeWindowStartMs &&
+      entry.arrivalMs <= faultWindowEndMs
+    ) {
       otherActiveEntries.push(entry);
     }
   }

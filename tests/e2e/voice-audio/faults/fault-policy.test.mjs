@@ -1261,3 +1261,27 @@ test("C06 API timeout cannot hide a second dispatch behind an unchanged DB recei
   delete data.recovery.dispatches;
   assert.equal(check().ok, false);
 });
+
+test("assessRecovery enforces options.dispatchedAtMs lower bound for non-RTP faults and preserves cleanup", () => {
+  const [trigger] = scheduleFaults(plan, [accepted], 72);
+  const data = observations();
+  data.fault.atMs = 21;
+  data.cleanup.openChannels = 1;
+  const early = assessRecovery(trigger, data, 72, readback, {
+    dispatchedAtMs: 22,
+  });
+  assert.equal(early.ok, false);
+  assert.equal(early.firstFailedStage, "fault");
+  assert.equal(early.reason, "fault_before_dispatch");
+  assert.equal(early.cleanup, "leaked");
+
+  data.cleanup.openChannels = 0;
+  assert.equal(
+    assessRecovery(trigger, data, 72, readback, { dispatchedAtMs: 21 }).ok,
+    true,
+  );
+  assert.equal(
+    assessRecovery(trigger, data, 72, readback, { dispatchedAtMs: 73 }).reason,
+    "invalid_fault",
+  );
+});

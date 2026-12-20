@@ -2992,3 +2992,387 @@ test("assessExecutedRecovery binds rtp_loss to verified bidirectional capture an
     "fault_before_dispatch",
   );
 });
+
+function buildRtpDispatchFixture(kind, dispatchAtMs = 85) {
+  const channelIdHash = "4".repeat(64);
+  const [trigger] = scheduleFaults(
+    {
+      ...scope,
+      channelIdHash,
+      seed: `dispatch-${kind}-${dispatchAtMs}`,
+      startedAtMs: 10,
+      triggerTimeoutMs: 20,
+      recoveryTimeoutMs: 200,
+      cleanupTimeoutMs: 10,
+      faults: [kind],
+      handoff: null,
+    },
+    [
+      {
+        ...scope,
+        type: "rtp_frame",
+        eventId: `frame-${kind}`,
+        direction: "caller",
+        channelIdHash,
+        atMs: 20,
+      },
+    ],
+    20,
+  );
+  const mk = (direction, ssrc, byteBase, seqOffset, arrivalMs) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: scope.callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: 1000 + seqOffset,
+    timestamp: 500000 + seqOffset * 160,
+    arrivalMs,
+    payload: new Uint8Array(160).fill(byteBase + seqOffset),
+  });
+  const baseCallee = (maxIndex = 7) =>
+    Array.from({ length: maxIndex + 1 }, (_, i) =>
+      mk("callee", 2222, 0xa0, i, i * 20),
+    );
+  const baseCaller = (maxIndex = 7) =>
+    Array.from({ length: maxIndex + 1 }, (_, i) =>
+      mk("caller", 1111, 0x20, i, i * 20),
+    );
+  const wrapCapture = (callerPackets, calleePackets = baseCallee()) => ({
+    callIdHash: scope.callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    packets: [...calleePackets, ...callerPackets].sort(
+      (a, b) => a.arrivalMs - b.arrivalMs,
+    ),
+  });
+  const faultType =
+    kind === "rtp_loss"
+      ? "packet_loss"
+      : kind === "rtp_jitter"
+        ? "packet_jitter"
+        : "packet_reorder";
+  const makeObserved = (
+    capture,
+    {
+      direction = "caller",
+      faultAtMs = dispatchAtMs,
+      recoveryAtMs = 140,
+      cleanupAtMs = 145,
+      faultExtra = {},
+      cleanupOverride = {},
+    } = {},
+  ) => {
+    const base = hangupObservations();
+    delete base.closed;
+    delete base.replay;
+    return {
+      ...base,
+      mediaCapture: capture,
+      fault: {
+        callIdHash: scope.callIdHash,
+        sessionIdHash: scope.sessionIdHash,
+        generation: scope.generation,
+        atMs: faultAtMs,
+        triggerId: trigger.triggerId,
+        type: faultType,
+        direction,
+        ...faultExtra,
+      },
+      recovery: {
+        ...base.recovery,
+        type: "audio_resumed",
+        triggerId: trigger.triggerId,
+        direction,
+        atMs: recoveryAtMs,
+        echoAssessment: "checked_non_echo",
+        booking: structuredClone(base.before.booking),
+      },
+      cleanup: {
+        ...base.cleanup,
+        atMs: cleanupAtMs,
+        ...cleanupOverride,
+      },
+    };
+  };
+  return { trigger, mk, baseCaller, baseCallee, wrapCapture, makeObserved };
+}
+
+test("assessExecutedRecovery enforces dispatchedAtMs lower bound for rtp_loss across pre-dispatch, clean, wrong-direction, wrong-window, and boundary cases", async () => {
+  const { trigger, baseCaller, baseCallee, wrapCapture, makeObserved } =
+    buildRtpDispatchFixture("rtp_loss", 85);
+  const ledger = freshLedger();
+  const record = executeFaultWithClock(
+    ledger,
+    runIdHash,
+    trigger,
+    { rtp_loss: () => "ack" },
+    () => 85,
+  );
+  await record.promise;
+  assert.equal(record.status, "succeeded");
+  assert.equal(record.dispatchedAtMs, 85);
+
+  const dropAt = (index) =>
+    wrapCapture(baseCaller().filter((_, i) => i !== index));
+  const drop40ms = dropAt(2); // seq 1002 @ 40ms (before dispatch=85)
+  const drop80ms = dropAt(4); // seq 1004 @ 80ms (just before dispatch=85)
+  const drop100ms = dropAt(5); // seq 1005 @ 100ms (after dispatch=85)
+  const clean = wrapCapture(baseCaller());
+  const calleeDrop100ms = wrapCapture(
+    baseCaller(),
+    baseCallee().filter((_, i) => i !== 5),
+  );
+  const missingPreTrigger = wrapCapture(
+    baseCaller().filter((p) => p.arrivalMs >= 20 && p.sequenceNumber !== 1005),
+    baseCallee().filter((p) => p.arrivalMs >= 20),
+  );
+  const afterRecoveryOnly = wrapCapture(
+    baseCaller(9).filter((p) => p.sequenceNumber !== 1008),
+    baseCallee(9),
+  );
+
+  // 40ms pre-dispatch drop must fail at fault stage with RTP_INGRESS
+  const preRes = assessExecutedRecovery(
+    record,
+    trigger,
+    makeObserved(drop40ms, { faultExtra: { lostPacketCount: 1 } }),
+    150,
+    readback,
+  );
+  assert.equal(preRes.ok, false);
+  assert.equal(preRes.firstFailedStage, "fault");
+  assert.equal(preRes.lastSuccessfulStage, "confirmation");
+  assert.equal(preRes.failureCategory, "RTP_INGRESS");
+  assert.equal(preRes.reason, "invalid_fault");
+  assert.equal(preRes.cleanup, "clean");
+
+  // Clean capture, wrong direction, wrong window, and 80ms boundary must fail
+  for (const [label, obs] of [
+    ["clean", makeObserved(clean, { faultExtra: { lostPacketCount: 1 } })],
+    [
+      "wrong_dir_obs",
+      makeObserved(drop100ms, {
+        direction: "callee",
+        faultExtra: { lostPacketCount: 1 },
+      }),
+    ],
+    [
+      "wrong_dir_track",
+      makeObserved(calleeDrop100ms, { faultExtra: { lostPacketCount: 1 } }),
+    ],
+    [
+      "missing_pre_trigger",
+      makeObserved(missingPreTrigger, { faultExtra: { lostPacketCount: 1 } }),
+    ],
+    [
+      "after_recovery_only",
+      makeObserved(afterRecoveryOnly, { faultExtra: { lostPacketCount: 1 } }),
+    ],
+    [
+      "boundary_80_before_85",
+      makeObserved(drop80ms, { faultExtra: { lostPacketCount: 1 } }),
+    ],
+  ]) {
+    const res = assessExecutedRecovery(record, trigger, obs, 150, readback);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.firstFailedStage, "fault", label);
+    assert.equal(res.reason, "invalid_fault", label);
+  }
+
+  // 100ms post-dispatch drop passes
+  const postRes = assessExecutedRecovery(
+    record,
+    trigger,
+    makeObserved(drop100ms, { faultExtra: { lostPacketCount: 1 } }),
+    150,
+    readback,
+  );
+  assert.equal(postRes.ok, true);
+  assert.equal(postRes.recoveryMs, 120);
+  assert.equal(postRes.cleanup, "clean");
+
+  // Same 80ms drop succeeds when dispatchedAtMs === 80 and fault.atMs === 80
+  const boundary = buildRtpDispatchFixture("rtp_loss", 80);
+  const boundaryRecord = executeFaultWithClock(
+    freshLedger(),
+    runIdHash,
+    boundary.trigger,
+    { rtp_loss: () => "ack" },
+    () => 80,
+  );
+  await boundaryRecord.promise;
+  assert.equal(
+    assessExecutedRecovery(
+      boundaryRecord,
+      boundary.trigger,
+      boundary.makeObserved(drop80ms, { faultExtra: { lostPacketCount: 1 } }),
+      150,
+      readback,
+    ).ok,
+    true,
+  );
+
+  // Early fault.atMs=84 (< dispatch=85) preserves fault_before_dispatch, cleanup, and earlier failures
+  for (const [label, obsOverrides, expectedCleanup] of [
+    ["clean_cleanup", {}, "clean"],
+    ["leaked_cleanup", { cleanupOverride: { openChannels: 1 } }, "leaked"],
+    ["missing_cleanup", null, "missing"],
+  ]) {
+    const obs = makeObserved(drop100ms, {
+      faultAtMs: 84,
+      faultExtra: { lostPacketCount: 1 },
+      ...(obsOverrides ?? {}),
+    });
+    if (obsOverrides === null) delete obs.cleanup;
+    const early = assessExecutedRecovery(record, trigger, obs, 150, readback);
+    assert.equal(early.ok, false, label);
+    assert.equal(early.firstFailedStage, "fault", label);
+    assert.equal(early.reason, "fault_before_dispatch", label);
+    assert.equal(early.cleanup, expectedCleanup, label);
+    assert.equal(early.recoveryMs, null, label);
+  }
+  for (const [field, expectedStage] of [
+    ["before", "baseline"],
+    ["confirmation", "confirmation"],
+  ]) {
+    const obs = makeObserved(drop100ms, {
+      faultAtMs: 84,
+      faultExtra: { lostPacketCount: 1 },
+    });
+    delete obs[field];
+    const res = assessExecutedRecovery(record, trigger, obs, 150, readback);
+    assert.equal(res.firstFailedStage, expectedStage, field);
+  }
+
+  // Trigger mismatch still reports execution_trigger_mismatch and preserves cleanup
+  const altTrigger = scheduleFaults(
+    {
+      ...scope,
+      generation: scope.generation + 1,
+      channelIdHash: "4".repeat(64),
+      seed: "dispatch-rtp_loss-85",
+      startedAtMs: 10,
+      triggerTimeoutMs: 20,
+      recoveryTimeoutMs: 200,
+      cleanupTimeoutMs: 10,
+      faults: ["rtp_loss"],
+      handoff: null,
+    },
+    [
+      {
+        ...scope,
+        generation: scope.generation + 1,
+        type: "rtp_frame",
+        eventId: "frame-rtp_loss",
+        direction: "caller",
+        channelIdHash: "4".repeat(64),
+        atMs: 20,
+      },
+    ],
+    20,
+  )[0];
+  const mismatch = assessExecutedRecovery(
+    record,
+    altTrigger,
+    makeObserved(drop100ms, {
+      faultExtra: { lostPacketCount: 1 },
+      cleanupOverride: { openBridges: 1 },
+    }),
+    150,
+    readback,
+  );
+  assert.equal(mismatch.firstFailedStage, "trigger");
+  assert.equal(mismatch.reason, "execution_trigger_mismatch");
+  assert.equal(mismatch.cleanup, "leaked");
+});
+
+test("assessExecutedRecovery enforces dispatchedAtMs lower bound for rtp_jitter and rtp_reorder", async () => {
+  // rtp_jitter
+  {
+    const { trigger, baseCaller, wrapCapture, makeObserved } =
+      buildRtpDispatchFixture("rtp_jitter", 85);
+    const record = executeFaultWithClock(
+      freshLedger(),
+      runIdHash,
+      trigger,
+      { rtp_jitter: () => "ack" },
+      () => 85,
+    );
+    await record.promise;
+    const preJitterCaller = baseCaller().map((p) =>
+      p.sequenceNumber === 1002 ? { ...p, arrivalMs: 48 } : p,
+    );
+    const postJitterCaller = baseCaller().map((p) =>
+      p.sequenceNumber === 1005 ? { ...p, arrivalMs: 108 } : p,
+    );
+    const preRes = assessExecutedRecovery(
+      record,
+      trigger,
+      makeObserved(wrapCapture(preJitterCaller)),
+      150,
+      readback,
+    );
+    assert.equal(preRes.ok, false);
+    assert.equal(preRes.firstFailedStage, "fault");
+    assert.equal(preRes.reason, "invalid_fault");
+    const postRes = assessExecutedRecovery(
+      record,
+      trigger,
+      makeObserved(wrapCapture(postJitterCaller)),
+      150,
+      readback,
+    );
+    assert.equal(postRes.ok, true);
+  }
+
+  // rtp_reorder
+  {
+    const { trigger, baseCaller, wrapCapture, makeObserved } =
+      buildRtpDispatchFixture("rtp_reorder", 85);
+    const record = executeFaultWithClock(
+      freshLedger(),
+      runIdHash,
+      trigger,
+      { rtp_reorder: () => "ack" },
+      () => 85,
+    );
+    await record.promise;
+    const preReorderCaller = baseCaller().map((p) =>
+      p.sequenceNumber === 1003
+        ? { ...p, arrivalMs: 40 }
+        : p.sequenceNumber === 1002
+          ? { ...p, arrivalMs: 60 }
+          : p,
+    );
+    const postReorderCaller = baseCaller().map((p) =>
+      p.sequenceNumber === 1006
+        ? { ...p, arrivalMs: 100 }
+        : p.sequenceNumber === 1005
+          ? { ...p, arrivalMs: 120 }
+          : p,
+    );
+    const preRes = assessExecutedRecovery(
+      record,
+      trigger,
+      makeObserved(wrapCapture(preReorderCaller)),
+      150,
+      readback,
+    );
+    assert.equal(preRes.ok, false);
+    assert.equal(preRes.firstFailedStage, "fault");
+    assert.equal(preRes.reason, "invalid_fault");
+    const postRes = assessExecutedRecovery(
+      record,
+      trigger,
+      makeObserved(wrapCapture(postReorderCaller)),
+      150,
+      readback,
+    );
+    assert.equal(postRes.ok, true);
+  }
+});

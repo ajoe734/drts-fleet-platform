@@ -535,6 +535,16 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
     return fail("fault", "invalid_fault");
   if (fault.atMs >= trigger.recoveryDeadlineMs)
     return fail("fault", "fault_timeout");
+  if (options?.dispatchedAtMs !== undefined) {
+    if (
+      options.dispatchedAtMs < trigger.triggeredAtMs ||
+      options.dispatchedAtMs >= trigger.recoveryDeadlineMs ||
+      options.dispatchedAtMs > nowMs
+    )
+      return fail("fault", "invalid_fault");
+    if (fault.atMs < options.dispatchedAtMs)
+      return fail("fault", "fault_before_dispatch");
+  }
   let rtpMedia = null;
   if (isRtpFault(trigger.kind)) {
     rtpMedia = assessRtpFaultMedia({
@@ -547,7 +557,13 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
         dispatchedAtMs: options.dispatchedAtMs,
       }),
     });
-    if (!rtpMedia.faultVerified) return fail("fault", "invalid_fault");
+    if (!rtpMedia.faultVerified)
+      return fail(
+        "fault",
+        rtpMedia.reason === "fault_before_dispatch"
+          ? "fault_before_dispatch"
+          : "invalid_fault",
+      );
   } else if (!observedFault(trigger.kind, fault)) {
     return fail("fault", "invalid_fault");
   }

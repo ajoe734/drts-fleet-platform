@@ -1776,4 +1776,32 @@ test("rework #6 (policy/media layer): dispatchedAtMs lower bound rejects pre-dis
     }).ok,
     true,
   );
+
+  // fault.atMs < dispatchedAtMs returns fault_before_dispatch while preserving cleanup
+  const earlyObs = makeObs(mkCap(5));
+  earlyObs.fault.atMs = 84;
+  earlyObs.cleanup.openChannels = 1;
+  const earlyRes = assessRecovery(trigger, earlyObs, 150, undefined, {
+    dispatchedAtMs: 85,
+  });
+  assert.equal(earlyRes.ok, false);
+  assert.equal(earlyRes.firstFailedStage, "fault");
+  assert.equal(earlyRes.reason, "fault_before_dispatch");
+  assert.equal(earlyRes.cleanup, "leaked");
+
+  // Missing pre-trigger packets (< triggeredAtMs=20) must be rejected even when dispatchedAtMs=85
+  const noPreTriggerCap = mkCap(5);
+  noPreTriggerCap.packets = noPreTriggerCap.packets.filter(
+    (packet) => packet.arrivalMs >= 20,
+  );
+  const noPreTriggerMedia = assessRtpFaultMedia({
+    trigger,
+    fault: makeObs(noPreTriggerCap).fault,
+    recovery: makeObs(noPreTriggerCap).recovery,
+    capture: noPreTriggerCap,
+    nowMs: 150,
+    dispatchedAtMs: 85,
+  });
+  assert.equal(noPreTriggerMedia.ok, false);
+  assert.equal(noPreTriggerMedia.reason, "missing_pre_trigger_window");
 });
