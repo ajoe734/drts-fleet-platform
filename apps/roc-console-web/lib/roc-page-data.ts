@@ -14,6 +14,10 @@ import type {
   UiRefreshMetadata,
 } from "@drts/contracts";
 import { t, type Locale } from "./translations";
+import {
+  rocEvidenceScope,
+  type RocEvidenceScope,
+} from "./roc-evidence-boundary";
 import { getServerRocClient } from "./api-client.server";
 import {
   FALLBACK_ALERTS,
@@ -97,7 +101,7 @@ export interface RocVehicleDetailPageData {
   vehicle: RocVehicleViewModel | null;
   alerts: RocAlertViewModel[];
   providerHealth: RocProviderHealthSnapshot;
-  evidenceFiles: RocEvidenceFile[];
+  evidenceFiles: (RocEvidenceFile & { evidenceScope: "simulation" })[];
   refresh: UiRefreshMetadata;
   usingFallback: boolean;
 }
@@ -150,6 +154,7 @@ export interface RocPageActionItem {
 }
 
 export interface RocEvidencePageItem {
+  evidenceScope: RocEvidenceScope;
   evidenceId: string;
   vehicleId: string;
   summary: string;
@@ -166,6 +171,7 @@ export interface RocEvidencePageData {
 }
 
 export interface RocReportPageItem {
+  evidenceScope: RocEvidenceScope;
   reportId: string;
   reportKind: string;
   subject: string;
@@ -358,7 +364,7 @@ export async function getRocVehicleDetailPageData(
     providerHealth: providerResult.payload.item,
     evidenceFiles: FALLBACK_EVIDENCE_FILES.filter(
       (file) => file.vehicleId === vehicleId,
-    ),
+    ).map((file) => ({ ...file, evidenceScope: "simulation" as const })),
     refresh: vehiclesResult.payload.refresh,
     usingFallback:
       vehiclesResult.usingFallback ||
@@ -513,6 +519,7 @@ function buildEvidenceItems(
   discrepancies: EvidenceDiscrepancyCase[],
   alerts: RocAlertViewModel[],
   locale: Locale,
+  evidenceScope: RocEvidenceScope,
 ): RocEvidencePageItem[] {
   return takeovers.map((item) => {
     const vehicle = vehicles.find(
@@ -523,7 +530,14 @@ function buildEvidenceItems(
         candidate.correlatedTakeoverCaseId === item.correlatedTakeoverCaseId,
     );
 
+    const sources: RocEvidenceSource[] = [
+      item.teslaEvent ? "tesla_provided" : "not_exposed_by_provider",
+      "operator_reported",
+    ];
+    if (item.rocTakeoverResponse) sources.push("roc_assessed");
+
     return {
+      evidenceScope,
       evidenceId:
         discrepancy?.discrepancyCaseId ?? item.correlatedTakeoverCaseId,
       vehicleId: item.vehicleId,
@@ -532,13 +546,7 @@ function buildEvidenceItems(
         item.safetyOperatorTakeoverReport.notes ??
         "Evidence package awaiting regulatory review.",
       freezeStatus: vehicle?.evidenceFreezeActive ? "active" : "clear",
-      sources: [
-        item.teslaEvent ? "tesla_provided" : "not_exposed_by_provider",
-        "operator_reported",
-        item.rocTakeoverResponse ? "roc_assessed" : "device_recorded",
-      ].filter(
-        (value, index, values) => values.indexOf(value) === index,
-      ) as RocEvidenceSource[],
+      sources,
       investigationLink:
         discrepancy?.investigationLink ?? item.investigationLink ?? null,
       availableActions: buildSupportedEvidenceActionItems(
@@ -570,6 +578,7 @@ export async function getRocEvidencePageData(
       discrepancies,
       alerts,
       locale,
+      rocEvidenceScope(takeoversResult, vehiclesResult, alertsResult),
     ),
     refresh: takeoversResult.payload.refresh,
     usingFallback:
@@ -587,14 +596,19 @@ export async function getRocReportsPageData(
     loadList("/api/roc/alerts", buildFallbackList(FALLBACK_ALERTS)),
   ]);
 
+  const evidenceScope = rocEvidenceScope(takeoversResult, alertsResult);
   const reports = takeoversResult.payload.items.map((item, index) => ({
+    evidenceScope,
     reportId: `roc-report-${String(index + 1).padStart(3, "0")}`,
     reportKind:
       item.discrepancyCaseIds.length > 0
         ? "takeover_discrepancy_package"
         : "takeover_case_summary",
     subject: `${item.vehicleId} · ${item.correlatedTakeoverCaseId}`,
-    windowLabel: formatShortTime(item.sourceTimestamps.safetyOccurredAt, locale),
+    windowLabel: formatShortTime(
+      item.sourceTimestamps.safetyOccurredAt,
+      locale,
+    ),
     status:
       item.discrepancyCaseIds.length > 0
         ? ("pending_review" as const)

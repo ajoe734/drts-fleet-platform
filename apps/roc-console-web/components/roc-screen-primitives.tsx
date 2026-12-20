@@ -9,6 +9,7 @@ import {
   type RocAlertViewModel,
   type RocVehicleViewModel,
 } from "../lib/roc-page-data";
+import { supportsRocEvidenceClaim } from "../lib/roc-evidence-boundary";
 import type { RocEvidenceSource } from "../lib/roc-fixtures";
 
 const EVIDENCE_TONE: Record<RocEvidenceSource, CanvasPillTone> = {
@@ -164,20 +165,22 @@ export function RocRefreshBanner({
   usingFallback: boolean;
   locale: Locale;
 }) {
-  if (!usingFallback && refresh.dataFreshness === "fresh") {
-    return null;
-  }
+  const simulation = supportsRocEvidenceClaim(
+    { refresh, usingFallback },
+    "simulation",
+  );
+  const messages = [
+    t(simulation ? "runtime.simulation" : "runtime.unverified", locale),
+    usingFallback && t("runtime.fallback", locale),
+    refresh.dataFreshness !== "fresh" && t("runtime.refreshHint", locale),
+  ];
 
   return (
     <CanvasBanner
       theme={rocTheme}
       tone={usingFallback ? "warn" : "info"}
       icon={usingFallback ? "warn" : "info"}
-      body={
-        usingFallback
-          ? t("runtime.fallback", locale)
-          : t("runtime.refreshHint", locale)
-      }
+      body={messages.filter(Boolean).join(" ")}
     />
   );
 }
