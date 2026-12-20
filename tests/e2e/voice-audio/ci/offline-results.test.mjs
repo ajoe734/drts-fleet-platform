@@ -1667,10 +1667,9 @@ test("Python's wasSuccessful/testsRun never substitute for a per-case recorded o
     probe.onlyA,
     "completed",
   );
-  assert.deepEqual(
-    onlyA.tests.map((row) => row.namePath.at(-1)),
-    [testA.split(".").pop()],
-  );
+  assert.deepEqual(onlyA.tests, [
+    { file, namePath: [testA], status: "passed" },
+  ]);
   const identities = collectPythonTestIdentities(file, probe.testIds);
   const plan = buildOfflinePlan({
     candidateSha,
@@ -1698,7 +1697,7 @@ test("Python's wasSuccessful/testsRun never substitute for a per-case recorded o
   const dupPlan = buildOfflinePlan({
     candidateSha,
     files: [file],
-    tests: [{ file, namePath: pythonNamePath(testA) }],
+    tests: collectPythonTestIdentities(file, [testA]),
     missingModules: [],
   });
   const dupVerdict = verifyOfflineReport(dupPlan, {
@@ -1722,16 +1721,10 @@ test("Python's wasSuccessful/testsRun never substitute for a per-case recorded o
     probe.full,
     "completed",
   );
-  const byLeaf = new Map(
-    full.tests.map((row) => [row.namePath.at(-1), row.status]),
-  );
-  assert.equal(byLeaf.get(testA.split(".").pop()), "passed");
-  assert.equal(byLeaf.get(testB.split(".").pop()), "skipped");
+  const byId = new Map(full.tests.map((row) => [row.namePath[0], row.status]));
+  assert.equal(byId.get(testA), "passed");
+  assert.equal(byId.get(testB), "skipped");
 });
-
-function pythonNamePath(testId) {
-  return testId.split(".");
-}
 
 test("a subtest whose own params repr nests parentheses, or combines a [msg] segment with nested parentheses, still folds onto its real parent id rather than failing to match at all", () => {
   const probe = runPythonProbe();
@@ -1746,7 +1739,7 @@ test("a subtest whose own params repr nests parentheses, or combines a [msg] seg
     "completed",
   );
   assert.equal(pair.tests.length, 1);
-  assert.deepEqual(pair.tests[0].namePath, pythonNamePath(pairId));
+  assert.deepEqual(pair.tests[0].namePath, [pairId]);
   assert.equal(pair.tests[0].status, "failed");
 
   const msgPair = mapPythonTestResults(
@@ -1756,7 +1749,7 @@ test("a subtest whose own params repr nests parentheses, or combines a [msg] seg
     "completed",
   );
   assert.equal(msgPair.tests.length, 1);
-  assert.deepEqual(msgPair.tests[0].namePath, pythonNamePath(msgPairId));
+  assert.deepEqual(msgPair.tests[0].namePath, [msgPairId]);
   assert.equal(msgPair.tests[0].status, "failed");
 });
 
@@ -1834,12 +1827,9 @@ test("Python's base TestResult never lists passes directly; status is derived fr
   };
 
   const identities = collectPythonTestIdentities(file, testIds);
-  // Only the module is an ancestor; `Class` and `method` are never
-  // truncated away, so two different modules sharing the same class/method
-  // name stay distinguishable by namePath, not merely by `file`.
   assert.deepEqual(
-    identities.find((row) => row.namePath.at(-1) === "test_passes").namePath,
-    [module, "SampleCase", "test_passes"],
+    identities,
+    testIds.map((id) => ({ file, namePath: [id] })),
   );
 
   const { tests, files } = mapPythonTestResults(
@@ -1848,13 +1838,11 @@ test("Python's base TestResult never lists passes directly; status is derived fr
     outcome,
     "completed",
   );
-  const byLeaf = new Map(tests.map((row) => [row.namePath.at(-1), row.status]));
-  assert.equal(byLeaf.get("test_passes"), "passed");
-  assert.equal(byLeaf.get("test_skips"), "skipped");
-  assert.equal(byLeaf.get("test_expected_failure"), "todo");
-  assert.equal(byLeaf.get("test_fails"), "failed");
-  assert.equal(byLeaf.get("test_errors"), "failed");
-  assert.equal(byLeaf.get("test_unexpected_success"), "failed");
+  const byId = new Map(tests.map((row) => [row.namePath[0], row.status]));
+  assert.deepEqual(
+    testIds.map((id) => byId.get(id)),
+    ["passed", "skipped", "todo", "failed", "failed", "failed"],
+  );
   assert.equal(files[0].status, "failed");
 
   const plan = buildOfflinePlan({
@@ -1890,8 +1878,8 @@ test("two modules sharing a class and method name keep distinct namePaths end to
 
   const identitiesA = collectPythonTestIdentities(fileA, testIdsA);
   const identitiesB = collectPythonTestIdentities(fileB, testIdsB);
-  assert.deepEqual(identitiesA[0].namePath, ["a", "Sample", "test_case"]);
-  assert.deepEqual(identitiesB[0].namePath, ["b", "Sample", "test_case"]);
+  assert.deepEqual(identitiesA[0].namePath, ["a.Sample.test_case"]);
+  assert.deepEqual(identitiesB[0].namePath, ["b.Sample.test_case"]);
 
   const mappedA = mapPythonTestResults(fileA, testIdsA, outcomeA, "completed");
   const mappedB = mapPythonTestResults(fileB, testIdsB, outcomeB, "completed");

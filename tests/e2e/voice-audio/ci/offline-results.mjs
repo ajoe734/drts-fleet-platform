@@ -701,7 +701,8 @@ function pythonId(id, path) {
 
 function pythonNamePath(testId) {
   pythonId(testId, "testId");
-  return testId.split(".");
+  // Dots can belong to a dynamic method name, including adjacent or final dots.
+  return [testId];
 }
 
 const pythonEvent = shape({ id: pythonId, run: nat }, { parentId: pythonId });

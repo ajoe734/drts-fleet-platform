@@ -16,7 +16,7 @@ const candidateSha = "ab".repeat(20);
 const short = "test_a";
 const long = "test_a extra";
 const id = (name) => `__main__.Sample.${name}`;
-const identity = (name) => ({ file, namePath: ["__main__", "Sample", name] });
+const identity = (name) => ({ file, namePath: [id(name)] });
 
 // Collection and execution use fresh interpreters. The execution suite can
 // omit, repeat or replace cases without changing the loader's snapshot.

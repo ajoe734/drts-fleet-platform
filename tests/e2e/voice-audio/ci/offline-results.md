@@ -224,8 +224,13 @@ testId}`，不帶 `status`；由於只讀 `testCase.options`／`.id`／`.name` �
 逐檔原樣傳入這四個參數。程序終態必填，測試列只取自執行結果。預收清單不參與
 父子關係判定，也不會過濾非預期案例。
 
-**直接案例**的字串是完整 ID。收集和執行都只按 `.` 拆成 `namePath`，保留模組、
-類別、方法及所有空白。`setattr` 可註冊 `test_a extra`，也能註冊看起來和子測試
+**直接案例**在預收、實跑和收據中都用 `namePath: [TestCase.id()]`。唯一的元素保留
+完整原生字串，包含模組、類別、所有空白及句點。例如 `["pkg.Sample.test_end."]`
+與 `["pkg.Sample.test_end"]` 是兩案。動態方法名可以含句點，無法單靠句點判定層級。
+空字串或全空白的 ID 仍拒絕。舊版分段列與新版的識別鍵不同，接線時須用同版轉換器
+重新預收、建立計畫及產生收據，不能沿用舊摘要。
+
+`setattr` 可註冊 `test_a extra`，也能註冊看起來和子測試
 完全相同的 `test_a extra (pair=(1, (2, 3)))`。不可從空白、括號或最長前綴猜測歸屬。
 同一 ID 實跑兩次就保留兩列。漏跑由核對端報 `missing_test`，同一案例重跑則報
 `duplicate_test`。
@@ -254,6 +259,30 @@ testId}`，不帶 `status`；由於只讀 `testCase.options`／`.id`／`.name` �
 - 類別或模組的 fixture 可能在開始案例之前或結束之後失敗。將 `errors` 或 `skipped`
   中的 `unittest.suite._ErrorHolder` 送為 `{fixtureId: item.id()}`，整檔強制
   `failed`，不新增案例。若完全沒有案例結果，仍拒絕為 `no_python_results`。
+
+#### VOICE-E2E-CI-001-DEV-12 驗證紀錄
+
+基準為 #4162 的 `3dfcf5836e8b3cb5b4b4bfa48dea51f2bb297e2d`。重現測試版
+`7f928a1f3a7c3dd94a771772d9f47ca347e833ef` 僅新增
+[python-dotted-identity.test.mjs](python-dotted-identity.test.mjs)，修正及回歸版本為
+`50807df4ebeefeb64a7dd8a4ae06304f2346d64a`。Node 22.23.2、Python 3.12.3、
+Vitest 4.1.4。工作樹證據位於 `.local/VOICE-E2E-CI-001-DEV-12/`，以程式版 SHA
+前九碼分目錄，退出碼見各目錄的 `exit.log`。交審 SHA 另由 handoff 記錄。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+timeout 30s node --test "$ci/python-dotted-identity.test.mjs"
+timeout 60s node --test "$ci"/{python-*-identity,offline-results,offline-receipt,discovery,discovery-paths}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收情境         | 原始碼與結果                                                                                                                                                                                                                                                     | 證據與範圍                                                                                                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 動態方法         | `setattr` 註冊三案，`unittest.defaultTestLoader.loadTestsFromTestCase` 取得原生 ID。`collectPythonTestIdentities` → `buildOfflinePlan` 舊版僅接受 `test_a extra`，另外兩案在 `namePath[3]` 報 `empty_value`。`pythonNamePath` 改用單一完整 ID 後三案皆可建計畫。 | `timeout 15s node .local/VOICE-E2E-CI-001-DEV-12/3dfcf5836/probe.mjs`。基準與修正目錄的 `probe.log` 分別退出 1、0。相同新增測試的 `dotted.tap` 從 1 過 5 敗變為 6 過 0 敗，均無略過。 |
+| 分母與缺案       | 獨立 Python 程序實跑，經 `mapPythonTestResults` → `verifyOfflineReport` 應跑、實跑、通過各 3。加入 `test_end` 和 `test_rate 1.5` 反序跑為 5/5。分別少跑 `test_end.` 或 `test_rate 1..5` 都為 2/3，`missing.tests` 列出完整缺案。                                 | 修正版 `dotted.tap` 第 1–3 案。檔案路徑與候選欄位為樣本，計畫在實跑前建立。                                                                                                           |
+| 重跑、跳過及失敗 | 重跑保留 4 列且重複者不計分。原生 skip、fail 各一輪，均只給其餘 2 案分數。空白 ID 及空白路徑元素仍拒絕。                                                                                                                                                         | 同檔第 4–6 案。未更動 `discovery.mjs` 的通用非空檢查。                                                                                                                                |
+| 原生歸屬與收據   | `python-case-identity.test.mjs`、`offline-results.test.mjs` 保留含空白 ID、子測試父案例及 fixture 失敗回歸。`offline-receipt.test.mjs` 以合成執行器輸入走正式編碼與收據核對，混合三種執行器全跑 5/5，漏跑時列出 `pkg.sample.Call.test_rate 1..5`。               | 修正版 `scoped.tap` 89/89，`ci.tap` 152/152，均退出 0，失敗、取消、略過與 todo 各 0。                                                                                                 |
+| 接回與待驗       | 母卡 `VOICE-E2E-CI-001` 的 COMPOSE 由上述預收、計畫及 `encodeOfflineReceipt`／`verifyOfflineReceipt` 接回。                                                                                                                                                      | 僅離線單元驗證。Codex2 獨審、同 SHA CI 及合併 dev 由候選流程記錄。母卡 hosted 與外部驗收保留。                                                                                        |
 
 #### VOICE-E2E-CI-001-DEV-11 驗證紀錄
 
