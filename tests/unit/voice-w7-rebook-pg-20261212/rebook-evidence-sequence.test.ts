@@ -828,6 +828,18 @@ describe("per-command evidence", () => {
     expect(() => f.check(f.steps)).toThrow("replacement readback source");
   });
 
+  it("rejects matching in-place edits to both sets of operation rows", async () => {
+    const f = await sequence();
+    f.check(f.steps);
+    for (const step of [f.retry, f.replay]) {
+      for (const rows of [step.rows, step.readback!.rows]) {
+        const link = rows.links.find((row) => row.resource_ref === created)!;
+        link.link_id = "another-link";
+      }
+    }
+    expect(() => f.check(f.steps)).toThrow("links row lost or changed");
+  });
+
   it("rejects both details from another task with the same operations", async () => {
     const a = await sequence();
     const b = await sequence("task_rebook_2");

@@ -70,7 +70,7 @@ const sources = new WeakMap<
     plan: Plan;
     response: VoiceToolExecutionResult;
     snapshot: Snapshot;
-    detailAtRead: Snapshot["detail"];
+    atRead: Snapshot;
   }
 >();
 
@@ -106,9 +106,9 @@ export async function readRebookReplacement(
     plan,
     response: responseAtCall,
     snapshot,
-    // #4197 intentionally ignores fields regenerated after preflight. Keep
-    // their actual committed values private to catch edits inside the pair.
-    detailAtRead: structuredClone(snapshot.detail),
+    // Preserve values as well as object identities. In particular, #4197's
+    // preflight hash cannot cover the refreshed validation reference.
+    atRead: structuredClone(snapshot),
   });
   return readback;
 }
@@ -287,15 +287,19 @@ export function assertRebookEvidenceSequence(
         source.snapshot.rows === readback.rows &&
         source.snapshot.detail === readback.detail &&
         isDeepStrictEqual(source.response, observation.response) &&
-        isDeepStrictEqual(source.detailAtRead, readback.detail),
+        isDeepStrictEqual(source.atRead.detail, readback.detail),
       "replacement readback source",
     );
     const { rows, detail } = source.snapshot;
     ok(!snapshots.has(rows), "reused replacement snapshot");
     snapshots.add(rows);
-    // #4191 and #4197 read operations on separate checkouts. Both must
-    // describe this same commit, including command IDs, in any SQL row order.
-    assertRebookAttemptSequence(keys, [observation, { rows, expected }]);
+    // Compare the independent #4191 checkout with #4197 both as returned
+    // and as submitted. #4044 checks retained rows regardless of SQL order.
+    for (const snapshot of [source.atRead, source.snapshot])
+      assertRebookAttemptSequence(keys, [
+        observation,
+        { rows: snapshot.rows, expected },
+      ]);
     const { cancellation, replacement } = observation;
     successes.push({ rows, expected, cancellation, replacement, detail });
   }
