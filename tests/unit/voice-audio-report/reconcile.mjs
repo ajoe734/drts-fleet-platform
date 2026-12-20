@@ -333,10 +333,14 @@ function recordAttempt(attempt, path, state, diagnostic) {
     attemptedAt,
     bundle,
     pins,
-    remediation,
     artifactVerification,
-    retestOf,
   } = attempt;
+  const remediation = Object.hasOwn(attempt, "remediation")
+    ? attempt.remediation
+    : undefined;
+  const retestOf = Object.hasOwn(attempt, "retestOf")
+    ? attempt.retestOf
+    : undefined;
   commitSha(candidateSha, `${path}.candidateSha`);
   check(
     typeof profile === "string" && profile.length > 0,
@@ -704,6 +708,7 @@ function scopeReports(cases, runCostsByScope) {
  * lastSuccessfulTraceSha256 identify the first failure and its preceding
  * success. Each digest is null when its stage is absent.
  * cases[].owner always names the canonical full_acceptance_owner.
+ * Only an attempt's own remediation and retestOf fields link a fix to a run.
  * On fail/blocked, attempt.remediation[caseId] supplies layer, owner,
  * fixTaskId, caseSha256 and retestScope. Only a consistent diagnosis
  * bound to this run's case is projected as the entry's remediation.
