@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { Socket } from "node:net";
+import { after, mock, test } from "node:test";
 import { buildUploadSummary, verifyUploadSummary } from "./upload-summary.mjs";
 import {
   LIVE,
@@ -12,7 +13,15 @@ import {
 } from "../evidence/format.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { verifyBundleArtifacts } from "../evidence/store.mjs";
-import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+
+const offline = () => assert.fail("unexpected network activity");
+const fetchGuard = mock.method(globalThis, "fetch", offline);
+const socketGuard = mock.method(Socket.prototype, "connect", offline);
+after(() => {
+  mock.restoreAll();
+  assert.equal(fetchGuard.mock.callCount(), 0);
+  assert.equal(socketGuard.mock.callCount(), 0);
+});
 
 const candidateSha = "ab".repeat(20);
 const id = createCorrelationHasher(Buffer.alloc(32, 17));
@@ -140,35 +149,6 @@ function fixture() {
   };
 }
 
-test("a verified digest and privacy scan alone do not bind the upload policy", async () => {
-  const { control, source, artifacts } = fixture();
-  const verified = await verifyBundleArtifacts(
-    source.bundle,
-    control.pins,
-    (uri) => artifacts.get(uri),
-  );
-  assert.equal(verified.runSha256, control.runSha256);
-  const original = {
-    workflowRunAttempt: "1",
-    runSha256: verified.runSha256,
-    retentionDays: 7,
-  };
-  for (const patch of [
-    { workflowRunAttempt: "2" },
-    { extra: "unapproved" },
-    { retentionDays: 8 },
-  ]) {
-    assert.equal(
-      scanObjectForDeniedPatterns({ ...original, ...patch }).ok,
-      true,
-    );
-  }
-  assert.equal(
-    scanObjectForDeniedPatterns({ ...original, transcript: "private" }).ok,
-    false,
-  );
-});
-
 function denied(result, reason, originalConclusion = "failure") {
   assert.deepEqual(result, {
     summaryVerified: false,
@@ -288,9 +268,7 @@ test("retention is a controller integer in [1, 7]", async () => {
       source,
       artifacts,
     );
-    assert.equal(result.summaryVerified, false);
-    assert.equal(result.reason, "invalid_control");
-    assert.ok(!Object.hasOwn(result, "upload"));
+    denied(result, "invalid_control");
   }
   delete control.retentionDays;
   denied(
@@ -352,4 +330,188 @@ test("both identities, actual checkout and bundle scope must match independent p
     ),
     "artifact_unverified",
   );
+});
+
+test("a new run or attempt has its own name and cannot reuse the old summary", async () => {
+  const { control, source, artifacts } = fixture();
+  const { upload } = await buildUploadSummary(control, source, artifacts);
+  for (const patch of [{ workflowRunId: "43" }, { workflowRunAttempt: "2" }]) {
+    const inputs = [
+      { ...control, ...patch },
+      { ...source, ...patch },
+      artifacts,
+    ];
+    const current = await buildUploadSummary(...inputs);
+    assert.notEqual(current.upload.name, upload.name);
+    denied(await verifyUploadSummary(...inputs, upload), "upload_mismatch");
+  }
+});
+
+test("recheck resolves all bytes again and never trusts an attestation or URI", async () => {
+  const { control, source, artifacts } = fixture();
+  const { upload } = await buildUploadSummary(control, source, artifacts);
+  const artifactVerification = await verifyBundleArtifacts(
+    source.bundle,
+    control.pins,
+    (uri) => artifacts.get(uri),
+  );
+  for (const claim of [
+    { artifactVerification },
+    { artifactsVerified: true },
+    { livePasses: 1 },
+    { raw_audio: "private" },
+  ]) {
+    denied(
+      await buildUploadSummary(control, { ...source, ...claim }, artifacts),
+      "source_mismatch",
+    );
+    denied(
+      await buildUploadSummary(
+        control,
+        { ...source, bundle: { ...source.bundle, ...claim } },
+        artifacts,
+      ),
+      "source_mismatch",
+    );
+    denied(
+      await buildUploadSummary({ ...control, ...claim }, source, artifacts),
+      "invalid_control",
+    );
+  }
+  const uri = source.bundle.cases[1].blocker.unblockEvidence.uri;
+  const replaced = new Map(artifacts);
+  replaced.set(uri, Buffer.from("private replacement"));
+  const missing = new Map(artifacts);
+  missing.delete(uri);
+  const extra = new Map(artifacts);
+  extra.set("https://example.invalid/private", Buffer.from("extra"));
+  for (const bytes of [
+    missing,
+    replaced,
+    extra,
+    undefined,
+    artifactVerification,
+  ]) {
+    denied(
+      await verifyUploadSummary(control, source, bytes, upload),
+      "artifact_unverified",
+    );
+  }
+  source.bundle.run.scope.pbxModuleManifest.uri =
+    "https://example.invalid/private";
+  denied(
+    await buildUploadSummary(control, source, artifacts),
+    "artifact_unverified",
+  );
+});
+
+test("a different internally consistent bundle under the same scope and plan cannot replace the pinned run", async () => {
+  const { control, source, artifacts } = fixture();
+  const { run, cases } = source.bundle;
+  cases[0].execution.correlation.attemptIdHash = hash("different attempt");
+  run.cases[0].caseSha256 = manifestSha256(cases[0]);
+  const other = await verifyBundleArtifacts(
+    source.bundle,
+    control.pins,
+    (uri) => artifacts.get(uri),
+  );
+  assert.notEqual(other.runSha256, control.runSha256);
+  denied(
+    await buildUploadSummary(control, source, artifacts),
+    "artifact_unverified",
+  );
+});
+
+test("the real scanner blocks denied patterns even inside allowed numeric IDs", async () => {
+  const { control, source, artifacts } = fixture();
+  const workflowRunId = "886912345678";
+  denied(
+    await buildUploadSummary(
+      { ...control, workflowRunId },
+      { ...source, workflowRunId },
+      artifacts,
+    ),
+    "privacy_denied",
+  );
+});
+
+test("cleanup must succeed and never supersedes a failure, cancellation, timeout or skip", async () => {
+  const { control, source, artifacts } = fixture();
+  for (const conclusion of ["failure", "cancelled", "timed_out", "skipped"]) {
+    const locked = { ...control, conclusion };
+    const result = await buildUploadSummary(locked, source, artifacts);
+    assert.equal(result.originalConclusion, conclusion);
+    assert.equal(result.livePasses, 0);
+    const summary = JSON.parse(result.upload.json);
+    assert.equal(summary.originalConclusion, conclusion);
+    assert.equal(summary.livePasses, 0);
+    for (const cleanupConclusion of [
+      "failure",
+      "skipped",
+      "timed_out",
+      undefined,
+    ]) {
+      denied(
+        await buildUploadSummary(
+          { ...locked, cleanupConclusion },
+          source,
+          artifacts,
+        ),
+        "invalid_control",
+        conclusion,
+      );
+    }
+    const missing = source.bundle.cases.pop();
+    denied(
+      await buildUploadSummary(locked, source, artifacts),
+      "artifact_unverified",
+      conclusion,
+    );
+    source.bundle.cases.push(missing);
+  }
+});
+
+test("an exception, unknown conclusion or missing input never escapes into output", async () => {
+  const { control, source, artifacts } = fixture();
+  const message = "private detail https://example.invalid/";
+  const bad = {
+    get bundle() {
+      throw new Error(message);
+    },
+  };
+  denied(await buildUploadSummary(control, bad, artifacts), "source_mismatch");
+  denied(
+    await buildUploadSummary(
+      { ...control, conclusion: message },
+      source,
+      artifacts,
+    ),
+    "invalid_control",
+    null,
+  );
+  denied(await buildUploadSummary(), "invalid_control", null);
+  denied(
+    await verifyUploadSummary(control, source, artifacts, bad),
+    "upload_mismatch",
+  );
+});
+
+test("source and controller changes while resolving objects cannot rewrite the verified summary", async () => {
+  const { control, source, artifacts } = fixture();
+  const expected = await buildUploadSummary(control, source, artifacts);
+  const pending = buildUploadSummary(control, source, artifacts);
+  source.bundle.run.scope.candidateSha = "c".repeat(40);
+  control.workflowRunAttempt = source.workflowRunAttempt = "2";
+  control.retentionDays = 8;
+  control.conclusion = "success";
+  assert.deepEqual(await pending, expected);
+});
+
+test("a bad proposal cannot be repaired in place during verification", async () => {
+  const { control, source, artifacts } = fixture();
+  const { upload } = await buildUploadSummary(control, source, artifacts);
+  const proposed = { ...upload, retentionDays: 8 };
+  const pending = verifyUploadSummary(control, source, artifacts, proposed);
+  proposed.retentionDays = 7;
+  denied(await pending, "upload_mismatch");
 });

@@ -51,7 +51,7 @@ async function prepare(control, source, artifacts, compare, proposed) {
   let reason = "invalid_control";
   let originalConclusion = null;
   try {
-    const locked = JSON.parse(manifestBytes(control));
+    const locked = structuredClone(control);
     conclusion(locked.conclusion, "conclusion");
     originalConclusion = locked.conclusion;
     controlShape(locked, "control");
@@ -66,7 +66,7 @@ async function prepare(control, source, artifacts, compare, proposed) {
     } = locked;
 
     reason = "source_mismatch";
-    const observed = JSON.parse(manifestBytes(source));
+    const observed = structuredClone(source);
     sourceShape(observed, "source");
     const { bundle } = observed;
     check(
@@ -77,6 +77,11 @@ async function prepare(control, source, artifacts, compare, proposed) {
       "source",
       reason,
     );
+
+    // Compare the proposal as supplied, even if its owner edits it during
+    // asynchronous resolution. Missing proposals never enter the build path.
+    reason = "upload_mismatch";
+    const proposedBytes = compare ? manifestBytes(proposed) : null;
 
     reason = "artifact_unverified";
     // Only the controller's staged bytes. Never fetch a URI, invoke a supplied
@@ -127,11 +132,7 @@ async function prepare(control, source, artifacts, compare, proposed) {
     // extended envelope. Return only our immutable reconstruction.
     if (compare) {
       reason = "upload_mismatch";
-      check(
-        manifestBytes(upload).equals(manifestBytes(proposed)),
-        "upload",
-        reason,
-      );
+      check(manifestBytes(upload).equals(proposedBytes), "upload", reason);
     }
     return { ...noCredit, originalConclusion, summaryVerified: true, upload };
   } catch {
