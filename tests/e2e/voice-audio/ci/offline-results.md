@@ -257,29 +257,37 @@ testId}`，不帶 `status`；由於只讀 `testCase.options`／`.id`／`.name` �
 
 #### VOICE-E2E-CI-001-DEV-11 驗證紀錄
 
-基準為 fetch 後的 `origin/dev` `9a8bb30747fac7815b3fc916050d6d2adac74d11`，
-包含 #4155（`7e16eeaac65b84868dec99353d71e68c4c916972`）。重現版
-`06ebe0902d61fe7270e51aec3c20c47ddf9da5ad` 只加測試。修正與新回歸版為
-`a0cc838ce17e661b3c51fd7f45bee79939e1b099`。Node 22.23.2 透過不同的
-`python3 -B -c` 程序分開預收及執行 Python 3.12.3 的真實 `unittest`。測試檔路徑與
-候選欄位為離線樣本，使用正式轉換、建計畫與核對函式。工作樹證據在
-`.local/VOICE-E2E-CI-001-DEV-11/`，以下命令從 repo 根目錄執行。
+原始基準 `9a8bb30747fac7815b3fc916050d6d2adac74d11` 已含 #4155
+（`7e16eeaac65b84868dec99353d71e68c4c916972`）。重現版
+`06ebe0902d61fe7270e51aec3c20c47ddf9da5ad` 只加測試，初次修正及新增回歸見
+`a0cc838ce17e661b3c51fd7f45bee79939e1b099`。從已推送的
+`42bdda44cbd844743b94da7c4950112b11dbc96c` 重現既有探針失敗後，合併
+`origin/dev` 的 `8af22fb3666c05851536366e6dca23717ebca70c`，探針修正見
+`6fee863f6a25bcc2143aad77256f09a42fb77f9f`。
+
+Node 22.23.2 透過不同的 `python3 -B -c` 程序分開預收及執行 Python 3.12.3 的
+真實 `unittest`。測試檔路徑與候選欄位為離線樣本，使用正式轉換、建計畫與核對函式。
+從 repo 根目錄執行下列命令。工作樹證據在 `.local/VOICE-E2E-CI-001-DEV-11/`，
+各版以 SHA 前九碼分目錄，退出碼見 `exit.log`。
 
 ```sh
 ci=tests/e2e/voice-audio/ci
 timeout 30s node --test "$ci/python-case-identity.test.mjs"
+timeout 45s node --test "$ci/offline-results.test.mjs"
 timeout 90s node --test "$ci"/*.test.mjs
 ```
 
-| 觸發情境               | 正式路徑與結果                                                                                                                                                                        | 證據與限制                                                                                            |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| 預收短名只跑長名       | 舊 `pythonSubtestParentId` 把 `test_a extra` 改成 `test_a`，誤報 1/1 通過。`pythonExecutionRows` 保留長名後，短名列入缺案，回報 `missing_test` 和 `unexpected_test`，執行與通過均為 0 | `9a8bb3074/before.tap` 第 1 案，退出 1。修正後 `a0cc838ce/focused.tap` 第 1 案，退出 0                |
-| 分別實跑、同前綴與反序 | 舊版單跑長名即錯。`collectPythonTestIdentities`、`mapPythonTestResults`、`buildOfflinePlan`、`verifyOfflineReport` 串接後，單跑各 1/1，兩種順序皆 2/2                                 | 同上兩份 TAP 第 2 案                                                                                  |
-| 原生歸屬與歧義         | 顯示 ID 與直接案例相同仍能歸回含空白父案例。巢狀參數、訊息、跳過與清理失敗按次合併，父 ID、執行序號或開始清單矛盾時拒絕                                                               | `a0cc838ce/focused.tap` 第 3–5、8 案                                                                  |
-| 重複與 fixture         | 直接案例或帶子測試的父案例重跑均保留兩列且不給分。`tearDownClass` 失敗只降級檔案                                                                                                      | 同上第 6–7 案。共 8 過、0 敗、0 略過                                                                  |
-| 既有呼叫端與整體回歸   | `offline-results.test.mjs` 的 `runPythonProbe` 僅保留 `t.id()`，遺失原生父關係及 fixture 類型。待補入寫入範圍並遷移後重驗                                                             | `a0cc838ce/ci.tap` 退出 1，143 過、3 敗（107–109）、0 略過。語法與 ESLint 退出 0，見同目錄 `exit.log` |
+| 觸發情境                   | 正式路徑與結果                                                                                                                                                                                                        | 證據與限制                                                                                              |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 預收短名只跑長名           | 舊 `pythonSubtestParentId` 把 `test_a extra` 改成 `test_a`，誤報 1/1 通過。`pythonExecutionRows` 保留長名後，短名列入缺案，回報 `missing_test` 和 `unexpected_test`，執行與通過均為 0                                 | `9a8bb3074/before.tap` 第 1 案，退出 1。修正後 `6fee863f6/focused.tap` 第 1 案，退出 0                  |
+| 分別實跑、同前綴與反序     | 舊版單跑長名即錯。`collectPythonTestIdentities`、`mapPythonTestResults`、`buildOfflinePlan`、`verifyOfflineReport` 串接後，單跑各 1/1，兩種順序皆 2/2                                                                 | 同上兩份 TAP 第 2 案                                                                                    |
+| 原生歸屬與歧義             | 顯示 ID 與直接案例相同仍能歸回含空白父案例。巢狀參數、訊息、跳過與清理失敗按次合併，父 ID、執行序號或開始清單矛盾時拒絕                                                                                               | `6fee863f6/focused.tap` 第 3–5、8 案。交審版第 8 案另驗移除父 ID 後拒絕                                 |
+| 重複與 fixture             | 直接案例或帶子測試的父案例重跑均保留兩列且不給分。`tearDownClass` 失敗只降級檔案                                                                                                                                      | 同上第 6–7 案。共 8 過、0 敗、0 略過                                                                    |
+| 既有探針的跳過與失敗子測試 | `offline-results.test.mjs` 的 `runPythonProbe` 原只傳 `t.id()`，跳過的父案例缺席，巢狀參數變成方法名。改以 `startTest`、`stopTest` 核實原生父物件，傳入 `started`、`run`、`parentId` 後分別得到 `skipped` 與 `failed` | `42bdda44c/ci.tap` 第 107–108 案失敗，`6fee863f6/probe.tap` 第 33–34 案通過                             |
+| 既有探針的 fixture 錯誤    | `_ErrorHolder` 原被算為第 2 案。依型別傳入 `{fixtureId}` 並核對原始事件，只留下 1 案通過，檔案失敗。未知程序終態仍拒絕                                                                                                | `42bdda44c/ci.tap` 第 109 案失敗，`6fee863f6/probe.tap` 第 35–36 案通過。共 41 過、0 敗、0 略過，退出 0 |
+| 離線整體回歸               | 舊探針 143 過、3 敗、0 略過。遷移後 146 過、0 敗、0 略過                                                                                                                                                              | `42bdda44c/ci.tap` 退出 1，`6fee863f6/ci.tap` 退出 0。交審 SHA 及同版重跑紀錄見任務 handoff             |
 
-以上介面取代下方舊版退修紀錄中的空白截斷做法。待完整回歸、Codex2 同版獨審、
+以上介面取代下方舊版退修紀錄中的空白截斷做法。待 Codex2 同版獨審、
 CI 及合併 dev 後，由原卡 `VOICE-E2E-CI-001` 從上述收據入口接回分母核對與外部驗收。
 本次不改共用 workflow，未執行 hosted 或通話驗收。
 

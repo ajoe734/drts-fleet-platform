@@ -236,6 +236,7 @@ test("conflicting parent evidence cannot give credit to a shorter prefix", () =>
   const { outcome } = run([short, long], [long, short], "skip");
   const [event] = outcome.skipped;
   for (const invalid of [
+    { skipped: [{ id: event.id, run: event.run }] },
     { skipped: [{ ...event, parentId: id(short) }] },
     { skipped: [{ ...event, id: id(short) + " (i=1)" }] },
     { skipped: [{ ...event, run: 1 }] },
