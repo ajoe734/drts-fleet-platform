@@ -431,7 +431,9 @@ function verifiedReplay(trigger, observed, readback) {
   }
 }
 
-function acknowledged(expected, actual, byMs) {
+function acknowledged(trigger, fault, recovery) {
+  const expected = trigger.handoff;
+  const actual = recovery.handoff;
   if (expected === null) return actual === null;
   return (
     actual?.handoffId === expected.handoffId &&
@@ -448,7 +450,9 @@ function acknowledged(expected, actual, byMs) {
     nat(actual.answeredMs) &&
     positive(actual.mediaAcknowledgedMs) &&
     actual.answeredMs < actual.mediaAcknowledgedMs &&
-    actual.mediaAcknowledgedMs <= byMs &&
+    (trigger.kind === "hangup"
+      ? actual.mediaAcknowledgedMs < fault.atMs
+      : actual.mediaAcknowledgedMs <= recovery.atMs) &&
     positive(actual.sessionVersion) &&
     positive(actual.callerToAgentPackets) &&
     positive(actual.agentToCallerPackets)
@@ -637,13 +641,7 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
   if (!verifiedReplay(trigger, observed, readback))
     return fail("receipt", "replay_mismatch", "TRANSACTION_RECEIPT");
   lastSuccessfulStage = "receipt";
-  if (
-    !acknowledged(
-      trigger.handoff,
-      recovery.handoff,
-      trigger.kind === "hangup" ? fault.atMs : recovery.atMs,
-    )
-  )
+  if (!acknowledged(trigger, fault, recovery))
     return fail("handoff", "unverified_connection", "HANDOFF");
   if (trigger.handoff) lastSuccessfulStage = "handoff";
   if (cleanup !== "clean")
