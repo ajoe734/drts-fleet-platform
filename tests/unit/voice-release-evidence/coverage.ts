@@ -485,7 +485,7 @@ function sourceField(key: string) {
 // business results such as domain_workflow_trace=verified and tool calls
 // intact, including their arguments and any nested results.
 const workflowVerdict =
-  /^(?:pass(?:ed)?|success|succeeded|completed|cancelled|neutral|timed_out|action_required|stale|queued|in_progress)$/i;
+  /^(?:pass(?:ed)?|success|succeeded|completed|cancelled|neutral|timed_out|action_required|stale)$/i;
 const reference =
   /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|(?:[\w.-]+\/)*actions\/runs\/\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
 
@@ -555,8 +555,65 @@ function consistentClaim(
   }
 }
 
+type Claim = NonNullable<ReturnType<typeof claim>>;
+
+// Keep repeated declarations. A shared array can identify several levels,
+// each with its own test run, environment and primary artifact.
+function measurementClaims(record: Partial<EvidenceRecord>) {
+  const groups: Claim[][] = [];
+  // Inspect standalone claims even on incomplete records. Never interpret
+  // tool parameters, nested business results or free text as source pins.
+  const effects = record.observed_effects;
+  for (const field of [
+    effects?.domain_receipts_verified,
+    effects?.tool_calls_observed,
+    effects?.negative_assertions_checked,
+    effects?.dialogue_summary,
+    effects?.media_and_handoff_verified,
+  ]) {
+    let group: Claim[] = [];
+    for (const entry of Array.isArray(field) ? field : [field]) {
+      if (typeof entry !== "string") continue;
+      const parsed = claim(entry);
+      if (!parsed) continue;
+      if (parsed.key === "level" && group.some((c) => c.key === "level"))
+        group = [];
+      if (!group.length) groups.push(group);
+      group.push(parsed);
+    }
+  }
+  return groups;
+}
+
+function measurementGaps(groups: Claim[][], receipt: LevelReceipt | NonPass) {
+  const gaps: string[] = [];
+  for (const group of groups) {
+    // Only the same primary can bind a path claim. An independent SIP
+    // attempt, even in the same workflow, cannot veto another D2 probe.
+    const samePrimary = group.some(
+      ({ key, value }) =>
+        ((key === "artifact.sha256" || key === "artifact_sha256") &&
+          value === receipt.artifact?.sha256) ||
+        ((key === "artifact.immutable_ref" || key === "artifact_ref") &&
+          value === receipt.artifact?.immutable_ref),
+    );
+    if (!samePrimary) continue;
+    for (const { key, value } of group) {
+      if (
+        key === "provider_path" &&
+        receipt.level === "D2_formal_composition_live_provider" &&
+        value !== receipt.provider_path
+      )
+        gaps.push(key);
+      if (key === "run_id" && value !== receipt.run_id) gaps.push(key);
+    }
+  }
+  return gaps;
+}
+
 function recordSourceGaps(
   record: Partial<EvidenceRecord>,
+  groups: Claim[][],
   frozen: Freeze | null,
   pins: ReadonlyMap<string, string | undefined>,
   productRef: string | undefined,
@@ -578,21 +635,8 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
-  // Inspect standalone claims even on incomplete records. Never interpret
-  // tool parameters, nested business results or free text as source pins.
-  const effects = record.observed_effects;
-  for (const field of [
-    effects?.domain_receipts_verified,
-    effects?.tool_calls_observed,
-    effects?.negative_assertions_checked,
-    effects?.dialogue_summary,
-    effects?.media_and_handoff_verified,
-  ]) {
-    for (const entry of Array.isArray(field) ? field : [field]) {
-      if (typeof entry !== "string") continue;
-      const parsed = claim(entry);
-      if (!parsed) continue;
-      const { key, value } = parsed;
+  for (const group of groups) {
+    for (const { key, value } of group) {
       if (
         (pins.has(key) && value !== pins.get(key)) ||
         (key === "product_ref" && value !== productRef) ||
@@ -1079,11 +1123,14 @@ export function reconcileReleaseCoverage(
       productScope(spec, frozen, ref, input.cutover);
     const observations = matches.map((raw) => {
       const r = raw as Partial<EvidenceRecord>;
+      const claims = measurementClaims(r);
       return {
+        claims,
         status: statusOf(r.status),
         levels: Array.isArray(r.evidence_levels) ? r.evidence_levels : [],
         gaps: recordSourceGaps(
           r,
+          claims,
           frozen,
           pins,
           productFor(r.scope?.product_ref),
@@ -1145,6 +1192,8 @@ export function reconcileReleaseCoverage(
           record?.scope.product_ref ?? entry.product_ref,
         );
         const sourceGaps = receiptSourceGaps(input, entry, frozen, productRef);
+        if (record)
+          sourceGaps.push(...measurementGaps(observations[0]!.claims, entry));
         missing.push(...sourceGaps);
         const current = !sourceGaps.length;
         if (current) {
