@@ -2675,6 +2675,8 @@ const runLink = "[run 48190712412](" + jobUrl.split("/job/")[0] + ")";
 
 it.each([
   runLink + " " + jobLink,
+  runLink + " / " + jobLink,
+  runLink + " result = `success`",
   "run 48190712412",
   "job 147919748304",
   "result=`success`",
@@ -2903,4 +2905,60 @@ it("separates mixed headers after a primary but keeps adjacent contradictions", 
     ...measurement(t).slice(1),
   ];
   expect(reconcileReleaseCoverage(input).verified).toBe(2);
+});
+
+it("keeps a zero-sample non-run and conflicting verdicts visible on the same primary", () => {
+  const id = "VA-C06";
+  const input = example(id);
+  const h = input.receipts.find((r) => r.level === human)!;
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  effects.domain_receipts_verified = [
+    "snapshot",
+    ...measurement(h),
+    "samples=0",
+    "human_rater_verdict=`not_run`",
+  ];
+  expect(item(input, id, human)).toMatchObject({
+    status: "not_run",
+    unexecuted: true,
+    verified: false,
+  });
+  effects.domain_receipts_verified.push("status=blocked");
+  expect(item(input, id, human)).toMatchObject({
+    status: "unknown",
+    measurementStatuses: ["not_run", "blocked"],
+    unexecuted: true,
+    verified: false,
+  });
+  expect(reconcileReleaseCoverage(input).verified).toBe(3);
+  h.checkout_sha = "e".repeat(40);
+  expect(item(input, id, human).unexecuted).toBe(false);
+});
+
+it("does not split conflicting selectors around a run without a separate primary", () => {
+  const id = "VA-C06";
+  const input = example(id);
+  const t = input.receipts.find((r) => r.level === phone)!;
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  effects.domain_receipts_verified = [
+    "snapshot",
+    "level=" + human,
+    "run_id=" + t.run_id,
+    ...measurement(t).slice(1),
+  ];
+  expect(reconcileReleaseCoverage(input).verified).toBe(2);
+});
+
+it("rejects a list of workflow references as a phone line", () => {
+  const id = "VA-L01";
+  const input = example(id);
+  const row = input.ledger.records.find((r) => r.case_id === id)!;
+  row.scope.line_ref = runLink + " " + jobLink;
+  expect(item(input, id, phone).gaps).toContain("scope.line_ref");
+  row.scope.line_ref = "run-tw-test-line-id";
+  expect(reconcileReleaseCoverage(input).verified).toBe(4);
 });
