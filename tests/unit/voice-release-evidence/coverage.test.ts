@@ -1117,8 +1117,8 @@ it("does not elect a negative status by submission order", () => {
 
 // Supply the projections consumed by the real language/geo reconciler.
 // Each product has a separate deployment readback under one freeze.
-function languageCases() {
-  const input = example("VA-M06", "VA-G04", "VA-G09");
+function languageCases(...ids: string[]) {
+  const input = example(...(ids.length ? ids : ["VA-M06", "VA-G04", "VA-G09"]));
   const projections = new Map<string, ArtifactReceipt>();
   input.frozen.product_ref = "general_taxi";
   const deployment = input.deployments[0]!;
@@ -1133,7 +1133,10 @@ function languageCases() {
     const native = case_id === "VA-M06";
     row.reviewer!.review_role = native
       ? "native_taiwanese_rater"
-      : "human_domain_evaluator";
+      : spec.required_environment.human_evaluator ===
+          "automated_and_reviewer_audit"
+        ? "independent_agent_reviewer"
+        : "human_domain_evaluator";
     const caller = row.artifacts.find(
       (a) => a.kind === "controlled_audio_recording",
     );
@@ -1572,4 +1575,146 @@ it("does not assign a multi-layer case failure to a layer without a verdict", ()
     gaps: expect.arrayContaining(["status.failed", "missing_receipt"]),
   });
   expect(item(input, record.case_id, d2).status).toBe("failed");
+});
+
+it("does not let a bidirectional reference override queued raw audio", () => {
+  const { input, row, receipt, b, call } = queuedCall();
+  row.artifacts.push(b);
+  row.observed_effects!.domain_receipts_verified.push(
+    "bidirectional_audio_recording_ref=" + b.immutable_ref,
+  );
+  receipt.artifact = b;
+  call.expectedRecordingSha256 = b.sha256;
+  expect(item(input, row.case_id, phone).gaps).toContain("artifact_binding");
+  receipt.artifact = row.artifacts.find((a) =>
+    a.immutable_ref.endsWith("/audio"),
+  )!;
+  call.expectedRecordingSha256 = receipt.artifact.sha256;
+  expect(item(input, row.case_id, phone).verified).toBe(true);
+});
+
+it("binds the connected recording even if raw audio was retained separately", () => {
+  const { input, row, b } = connectedCall();
+  row.observed_effects!.domain_receipts_verified.push(
+    "raw_audio_ref=" + b.immutable_ref,
+  );
+  expect(item(input, row.case_id, phone).verified).toBe(true);
+});
+
+it.each([
+  ["VA-R02", db],
+  ["VA-R05", d2],
+  ["VA-R06", db],
+  ["VA-R06", d2],
+  ["VA-A06", db],
+] as const)(
+  "requires a business receipt beyond the version for %s %s",
+  (id, level) => {
+    const input = example(id);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    effects.domain_receipts_verified = [
+      "candidate_version=" + input.frozen.merge_sha,
+    ];
+    expect(item(input, id, level).gaps).toContain(
+      "observed_effects.domain_receipts_verified",
+    );
+    effects.domain_receipts_verified.push("snapshot=verified");
+    expect(item(input, id, level).verified).toBe(true);
+  },
+);
+
+it.each(["none", "in_memory_only", "absent", "missing"])(
+  "rejects an explicit receipt=%s for real DB",
+  (value) => {
+    const input = example("VA-R02");
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === "VA-R02",
+    )!.observed_effects!;
+    effects.domain_receipts_verified = ["receipt=" + value];
+    expect(item(input, "VA-R02", db).gaps).toContain(
+      "observed_effects.domain_receipts_verified",
+    );
+  },
+);
+
+it.each([
+  ["skipped", "not_run"],
+  ["simulated", "simulated"],
+  ["preflight", "preflight"],
+  ["succeeded", "not_executed"],
+])("rejects unmeasured tool calls with arguments (%s, %s)", (first, second) => {
+  const input = example("VA-R01");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-R01",
+  )!.observed_effects!;
+  effects.tool_calls_observed = [
+    "resolve_location(query=x)=" + first,
+    "search_service_knowledge(query=y)=" + second,
+  ];
+  expect(item(input, "VA-R01", d2).gaps).toContain(
+    "observed_effects.tool_calls_observed",
+  );
+  effects.tool_calls_observed = [
+    "resolve_location(query=skipped)=succeeded",
+    "search_service_knowledge(query=y)=no_match",
+  ];
+  expect(item(input, "VA-R01", d2).verified).toBe(true);
+});
+
+it.each([
+  ["VA-H08", () => connectedCall().input],
+  ["VA-L01", () => example("VA-L01")],
+  ["VA-M06", () => languageCases()],
+] as const)("requires an actual line for %s PSTN", (id, build) => {
+  const input = build();
+  const scope = input.ledger.records.find((r) => r.case_id === id)!.scope;
+  expect(item(input, id, phone).verified).toBe(true);
+  for (const line of ["not_applicable", "unknown", "pending", "none", null]) {
+    scope.line_ref = line;
+    expect(item(input, id, phone).gaps).toContain("scope.line_ref");
+  }
+});
+
+it("allows a missing line without PSTN obligations", () => {
+  const input = languageCases("VA-G08", "VA-G11");
+  for (const row of input.ledger.records) row.scope.line_ref = null;
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+});
+
+function activationFailure() {
+  return phoneCase("VA-H07", "unavailable", [
+    "bridge_proof=true",
+    "missing_activation_ack_log=true",
+    "leg_cleanup_and_recovery_events=completed",
+    "zero_dual_audio_proof=confirmed",
+  ]);
+}
+
+it("allows the explicitly absent activation ack only for the expected failure", () => {
+  const { input, row } = activationFailure();
+  expect(item(input, row.case_id, db).verified).toBe(true);
+  row.observed_effects!.domain_receipts_verified.push(
+    "real_media_activation_ack=false",
+  );
+  expect(item(input, row.case_id, db).verified).toBe(true);
+  row.observed_effects!.negative_assertions_checked[0] = "negative_1=fail";
+  expect(item(input, row.case_id, db).verified).toBe(false);
+});
+
+it.each([
+  [activationFailure, "true"],
+  [activationFailure, "not_run"],
+  [connectedCall, "false"],
+] as const)("keeps the activation ack veto for %s with %s", (build, value) => {
+  const { input, row } = build();
+  row.observed_effects!.domain_receipts_verified.push(
+    "real_media_activation_ack=" + value,
+  );
+  const result = reconcileReleaseCoverage(input).cases.find(
+    (c) => c.case_id === row.case_id,
+  )!;
+  expect(result.ownerGaps.length).toBeGreaterThan(0);
+  expect(result.items.some((i) => i.verified)).toBe(false);
 });
