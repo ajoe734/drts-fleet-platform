@@ -4417,6 +4417,213 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     ),
   );
   assert.equal(check(replay), true);
+  for (const id of ["t4", "t6", "t7"])
+    assert.equal(
+      check(original.filter((e) => e.toolCallIdHash !== id)),
+      false,
+      id,
+    );
+  const noOperation = structuredClone(original);
+  const finalTool = noOperation.find(
+    (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t7",
+  );
+  finalTool.outcome = "succeeded";
+  delete finalTool.operationIdHash;
+  assert.equal(check(noOperation), false);
+  const prematureReplay = [...original];
+  prematureReplay.splice(
+    -4,
+    0,
+    ...toolPair(
+      callIdHash,
+      "t8",
+      "respond_to_confirmation",
+      40,
+      40,
+      "replayed",
+      { operationIdHash: "op", proposalIdHash: "p", proposalVersion: 2 },
+    ),
+  );
+  assert.equal(check(prematureReplay), false);
+  const multipleCorrections = structuredClone(original);
+  const secondPresentation = multipleCorrections.find(
+    (e) => e.type === "proposal_presented" && e.proposalVersion === 2,
+  );
+  const finalDecision = multipleCorrections.find(
+    (e) => e.type === "confirmation_decided" && e.decision === "confirm",
+  );
+  multipleCorrections.splice(
+    multipleCorrections.indexOf(finalDecision),
+    0,
+    { ...finalDecision, atMs: 31, decision: "correct" },
+    ...toolPair(
+      callIdHash,
+      "t9",
+      "respond_to_confirmation",
+      32,
+      33,
+      "succeeded",
+      { proposalIdHash: "p", proposalVersion: 2 },
+    ),
+    ...toolPair(callIdHash, "t10", "prepare_booking", 33, 34),
+    ...toolPair(callIdHash, "t11", "present_confirmation", 34, 35),
+    {
+      ...secondPresentation,
+      atMs: 36,
+      proposalVersion: 3,
+      playbackIdHash: "pb3",
+      playbackGeneration: 3,
+    },
+  );
+  for (const e of multipleCorrections.filter(
+    (e) =>
+      (e.type === "receipt_committed" ||
+        e.toolCallIdHash === "t7" ||
+        e === finalDecision) &&
+      e.proposalVersion === 2,
+  ))
+    e.proposalVersion = 3;
+  finalDecision.playbackIdHash = "pb3";
+  finalDecision.playbackGeneration = 3;
+  const withVersion = structuredClone(multipleCorrections);
+  withVersion.find(
+    (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t4",
+  ).proposalVersion = 1;
+  assert.equal(
+    check(withVersion),
+    true,
+    JSON.stringify(
+      verifyProposalLifecycle({ ...opts, events: withVersion }).reasons,
+    ),
+  );
+  const mismatched = structuredClone(withVersion);
+  mismatched.find(
+    (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t4",
+  ).proposalVersion = 3;
+  assert.equal(check(mismatched), false);
+});
+
+test("C04 every correction and replay must match the active round and operation", () => {
+  const { confirm, reject } = c04Pair();
+  const check = (events) =>
+    verifyC04StopPoints({
+      confirmCall: { ...correctedC04(confirm), events },
+      rejectCall: reject,
+    }).passed;
+  const aggregate = (events) =>
+    verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: confirm.callIdHash,
+      events,
+      confirmation: { ...confirm, mode: "confirm" },
+      requireCleanTeardown: true,
+    }).passed;
+  const good = correctedC04(confirm).events;
+  assert.equal(check(good), true);
+  assert.equal(aggregate(good), true);
+  for (const [index, outcome, version, operation] of [
+    [-2, "replayed", 1, "op-b01-1"],
+    [15, "succeeded", 1, "old-op"],
+  ]) {
+    const bad = [...good];
+    bad.splice(
+      index,
+      0,
+      ...toolPair(
+        confirm.callIdHash,
+        "x",
+        "respond_to_confirmation",
+        index === 15 ? 58 : 96,
+        index === 15 ? 59 : 99,
+        outcome,
+        {
+          operationIdHash: operation,
+          proposalIdHash: "prop-b01",
+          proposalVersion: version,
+        },
+      ),
+    );
+    assert.equal(check(bad), false);
+    assert.equal(aggregate(bad), false);
+    const safe = [...good];
+    safe.splice(
+      index,
+      0,
+      ...toolPair(
+        confirm.callIdHash,
+        "x",
+        "respond_to_confirmation",
+        index === 15 ? 58 : 96,
+        index === 15 ? 59 : 99,
+        outcome,
+        {
+          ...(index === 15 ? {} : { operationIdHash: operation }),
+          proposalIdHash: "prop-b01",
+          proposalVersion: index === 15 ? 1 : 2,
+        },
+      ),
+    );
+    assert.equal(check(safe), true);
+    assert.equal(aggregate(safe), true);
+  }
+  const invalid = structuredClone(good);
+  invalid.find((e) => e.decision === "correct").decision = "invalid";
+  assert.equal(check(invalid), false);
+  assert.equal(aggregate(invalid), false);
+});
+
+test("H08 strict mode counts a rejected ACK of the same attempt", () => {
+  const events = [
+    ...readyEvents("A"),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: 40,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: 80,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+  ];
+  const opts = {
+    callIdHash: "A",
+    attemptIdHash: "attempt-1",
+    expectedOutcome: "connected",
+    strictNoRejections: true,
+  };
+  assert.equal(verifyHandoffLifecycle({ ...opts, events }).passed, true);
+  for (const atMs of [39, 40]) {
+    const seq = events.toSpliced(-1, 0, { ...events.at(-1), atMs });
+    for (const input of [
+      { events: seq },
+      { executionResult: runTimeline(seq) },
+    ]) {
+      assert.equal(verifyHandoffLifecycle({ ...opts, ...input }).passed, false);
+      assert.equal(
+        verifyScenarioRun({
+          caseId: "VA-H08",
+          callIdHash: "A",
+          tools: false,
+          handoff: opts,
+          ...input,
+        }).passed,
+        false,
+      );
+    }
+  }
 });
 
 test("F9 rejected stale receipt must occur after accepted correction in recording order", () => {
