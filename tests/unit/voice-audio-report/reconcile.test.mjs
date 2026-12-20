@@ -672,7 +672,11 @@ test("retains a first timeout and a later media-only run for the same candidate/
     caseId: "VA-L03",
     runKey: "va-l03-attempt-1",
     attemptedAt: "2026-12-14T00:00:00.000Z",
-    record: failRecord({ runKey: "va-l03-attempt-1", stage: "PROVIDER_AUDIO" }),
+    record: failRecord({
+      runKey: "va-l03-attempt-1",
+      stage: "PROVIDER_AUDIO",
+      withCorrelation: true,
+    }),
   });
   const second = attempt({
     candidateSha: CANDIDATE_A,
@@ -697,6 +701,21 @@ test("retains a first timeout and a later media-only run for the same candidate/
   assert.equal(reconciled.attempts[0].underlyingStatus, "fail");
   assert.equal(reconciled.attempts[0].formalStatus, "failed");
   assert.equal(reconciled.attempts[0].harnessOutcome, "timeout");
+  assert.equal(reconciled.attempts[0].firstFailedStage, "PROVIDER_AUDIO");
+  assert.equal(reconciled.attempts[0].lastSuccessfulStage, null);
+  assert.equal(
+    reconciled.attempts[0].correlation?.callIdHash,
+    first.bundle.cases[0].execution.correlation.callIdHash,
+  );
+  for (const [index, input] of [first, second].entries()) {
+    const entry = reconciled.attempts[index];
+    assert.equal(entry.runIdHash, input.bundle.run.runIdHash);
+    assert.deepEqual(
+      entry.correlation,
+      input.bundle.cases[0].execution.correlation,
+    );
+    assert.ok(!entry.gaps.includes("missing_deidentified_correlation"));
+  }
   assert.equal(reconciled.attempts[1].underlyingStatus, "pass");
   assert.equal(reconciled.attempts[1].harnessOutcome, "success");
   // The second attempt technically succeeded on the media-only path, but a
@@ -739,6 +758,458 @@ test("retains a first timeout and a later media-only run for the same candidate/
   assert.equal(result.scopeReports.length, 1);
   assert.equal(result.scopeReports[0].denominator, 3);
   assert.equal(result.scopeReports[0].counts.not_run, 3);
+});
+
+test("the formal report preserves source semantic reviews independently of artifact verification", async () => {
+  const run = {
+    caseId: "VA-L03",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    runKey: "reviewed-live",
+  };
+  const record = livePassRecord(run);
+  const input = attempt({
+    ...run,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record,
+  });
+  const wav = record.execution.observed.media.assistant.wav.sha256;
+  for (const verified of [false, true]) {
+    if (verified) {
+      input.artifactVerification = await genuineArtifactVerificationFor(input);
+    }
+    const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+    assert.deepEqual(report.rejected, []);
+    const result = report.cases.find((item) => item.caseId === run.caseId);
+    const [entry] = result.attempts;
+    assert.deepEqual(entry.semanticReview, {
+      minIndependentRaters: 1,
+      raterCount: 1,
+      observedAssistantWavSha256: wav,
+      reviews: [
+        {
+          raterIdHash: hash("reviewed-live-rater"),
+          method: "independent_human",
+          verdict: "pass",
+          assistantWavSha256: wav,
+          matchesObservedAudio: true,
+        },
+      ],
+    });
+    assert.equal(entry.artifactsVerified, verified);
+    assert.equal(entry.formalStatus, "passed");
+    const [scope] = result.byScope;
+    assert.deepEqual(scope.attempts, result.attempts);
+    assert.equal(scope.gaps.includes("missing_verified_artifacts"), !verified);
+    assert.equal(scope.fullyAccepted, false);
+    assert.doesNotMatch(
+      JSON.stringify(report),
+      /voice-evidence:\/\/|assessment/,
+    );
+  }
+});
+
+test("a live plan allowing zero raters never turns run approval into a human verdict", () => {
+  const run = {
+    caseId: "VA-A01",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    runKey: "optional-review",
+  };
+  const record = livePassRecord(run);
+  delete record.semanticReviews;
+  const input = attempt({
+    ...run,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record,
+  });
+  const { bundle, pins } = input;
+  bundle.plan.cases[0].minIndependentRaters = 0;
+  // A second case in the same run does require and supply a human review.
+  const rated = { ...run, caseId: "VA-L03", runKey: "rated-peer" };
+  const peer = buildBundle({
+    scope: bundle.run.scope,
+    caseId: rated.caseId,
+    runKey: run.runKey,
+    record: livePassRecord(rated),
+  }).bundle;
+  bundle.plan.cases.push(peer.plan.cases[0]);
+  bundle.run.cases.push(peer.run.cases[0]);
+  bundle.cases.push(peer.cases[0]);
+  pins.planSha256 = manifestSha256(bundle.plan);
+  bundle.run.planSha256 = pins.planSha256;
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+  assert.deepEqual(report.rejected, []);
+  const [other] = report.cases.find((c) => c.caseId === rated.caseId).attempts;
+  assert.equal(other.semanticReview.minIndependentRaters, 1);
+  assert.equal(other.semanticReview.raterCount, 1);
+  const [entry] = report.cases.find((c) => c.caseId === run.caseId).attempts;
+  assert.equal(entry.underlyingStatus, "pass");
+  assert.deepEqual(entry.semanticReview, {
+    minIndependentRaters: 0,
+    raterCount: 0,
+    observedAssistantWavSha256:
+      record.execution.observed.media.assistant.wav.sha256,
+    reviews: [],
+  });
+});
+
+test("live pass review violations keep validateBundle rejection codes and leave no history", () => {
+  const unbound = "missing_or_unbound_human_review";
+  const violations = [
+    [
+      "duplicate",
+      "duplicate_identity",
+      (record, review) => {
+        record.semanticReviews.push({ ...review });
+      },
+    ],
+    [
+      "collector",
+      unbound,
+      (record, review) => {
+        review.raterIdHash = record.execution.collectorIdHash;
+      },
+    ],
+    [
+      "caller-audio",
+      unbound,
+      (record, review) => {
+        review.assistantWavSha256 =
+          record.execution.observed.media.caller.wav.sha256;
+      },
+    ],
+    [
+      "failed",
+      unbound,
+      (record) => {
+        record.semanticReviews[0].verdict = "fail";
+      },
+    ],
+    [
+      "missing",
+      unbound,
+      (record) => {
+        delete record.semanticReviews;
+      },
+    ],
+    [
+      "private",
+      "unknown_field",
+      (record) => {
+        record.semanticReviews[0].comment = "private assessment";
+      },
+    ],
+  ];
+  const inputs = violations.map(([runKey, code, mutate]) => {
+    const run = {
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+      runKey,
+    };
+    const record = livePassRecord(run);
+    mutate(record, record.semanticReviews[0]);
+    // Seal the changed record so the actual review rule is exercised.
+    const input = attempt({
+      ...run,
+      evidenceClass: LIVE,
+      attemptedAt: "2026-12-14T00:00:00.000Z",
+      record,
+    });
+    assert.throws(
+      () => validateBundle(input.bundle, input.pins),
+      { code },
+      runKey,
+    );
+    return input;
+  });
+  const report = reconcileMilestoneEvidence(loadCaseMap(), inputs);
+  assert.deepEqual(
+    report.rejected.map((r) => r.code),
+    violations.map(([, code]) => code),
+  );
+  assert.ok(report.cases.every((c) => c.attempts.length === 0));
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /private assessment|voice-evidence:\/\//,
+  );
+});
+
+test("failed attempts keep their own verdicts and audio across retries, reordered scopes and versions", () => {
+  function failure(minute, { noMedia, noReviews, reverse, ...options } = {}) {
+    const run = {
+      caseId: "VA-L03",
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+      runKey: `semantic-${minute}`,
+      ...options,
+    };
+    const record = failRecord({
+      runKey: run.runKey,
+      stage: "DIALOGUE_SEMANTICS",
+    });
+    const { execution, semanticReviews } = livePassRecord(run);
+    const { media } = execution.observed;
+    const [first] = semanticReviews;
+    const second = {
+      ...first,
+      raterIdHash: hash(`${run.runKey}-second`),
+      verdict: "fail",
+      assistantWavSha256: media.caller.wav.sha256,
+      assessment: trace(`${run.runKey}-second-assessment`),
+    };
+    if (!noMedia) record.execution.observed.media = media;
+    if (!noReviews) {
+      record.semanticReviews = reverse ? [second, first] : [first, second];
+    }
+    return attempt({
+      ...run,
+      evidenceClass: LIVE,
+      attemptedAt: `2026-12-14T00:0${minute}:00.000Z`,
+      record,
+    });
+  }
+  const first = failure(1);
+  const otherScope = failure(2, { scopeSeed: "different", noMedia: true });
+  const retry = failure(3, { noReviews: true });
+  const otherProfile = failure(4, {
+    profile: "another-live-profile",
+    reverse: true,
+  });
+  const otherVersion = failure(5, { candidateSha: CANDIDATE_B });
+  const inputs = [first, otherScope, retry, otherProfile, otherVersion];
+  const cases = loadCaseMap();
+  const report = reconcileMilestoneEvidence(cases, [
+    otherVersion,
+    otherProfile,
+    first,
+    retry,
+    otherScope,
+  ]);
+  assert.deepEqual(report.rejected, []);
+  const result = report.cases.find((c) => c.caseId === "VA-L03");
+  assert.deepEqual(report, reconcileMilestoneEvidence(cases, inputs));
+  assert.equal(result.byScope.length, 4);
+  assert.deepEqual(result.byScope[0].attempts, [
+    result.attempts[0],
+    result.attempts[2],
+  ]);
+  for (const [index, input] of inputs.entries()) {
+    const record = input.bundle.cases[0];
+    const entry = result.attempts[index];
+    assert.equal(entry.runIdHash, record.runIdHash);
+    assert.equal(entry.formalStatus, "failed");
+    assert.equal(entry.artifactsVerified, false);
+    const review = entry.semanticReview;
+    assert.equal(review.raterCount, input === retry ? 0 : 2);
+    const identity = ({ raterIdHash, verdict, assistantWavSha256 }) => [
+      raterIdHash,
+      verdict,
+      assistantWavSha256,
+    ];
+    assert.deepEqual(
+      review.reviews.map(identity),
+      (record.semanticReviews ?? []).map(identity),
+    );
+    const scope = result.byScope.find(
+      (s) => s.scopeSha256 === input.pins.scopeSha256,
+    );
+    assert.equal(scope.fullyAccepted, false);
+    assert.deepEqual(
+      scope.attempts.find((a) => a.runIdHash === record.runIdHash),
+      entry,
+    );
+  }
+  const bindings = result.attempts.map((a) =>
+    a.semanticReview.reviews.map((r) => r.matchesObservedAudio),
+  );
+  assert.deepEqual(bindings, [
+    [true, false],
+    [null, null],
+    [],
+    [false, true],
+    [true, false],
+  ]);
+});
+
+test("the formal report binds retries and failure stages to their own run, candidate and pinned scope", () => {
+  function retry(minute, candidateSha, scopeSeed, stage, missingKey) {
+    const runKey = `retry-${minute}`;
+    const record = failRecord({ runKey, stage, withCorrelation: true });
+    record.execution.checkpoints[0].atMs = 10;
+    record.execution.checkpoints.unshift({
+      stage: "SIP_SIGNALING",
+      atMs: 0,
+      result: "pass",
+      trace: trace(`${runKey}-sip`),
+    });
+    record.failure.lastSuccessfulStage = "SIP_SIGNALING";
+    if (missingKey) delete record.execution.correlation[missingKey];
+    return attempt({
+      candidateSha,
+      profile: PROFILE_MEDIA,
+      evidenceClass: DETERMINISTIC,
+      caseId: "VA-L03",
+      runKey,
+      scopeSeed,
+      attemptedAt: `2026-12-14T00:0${minute}:00.000Z`,
+      record,
+    });
+  }
+  const first = retry(1, CANDIDATE_A, "x", "WORKER_SESSION");
+  const partial = retry(2, CANDIDATE_A, "x", "RTP_INGRESS", "channelIdHash");
+  const otherScope = retry(3, CANDIDATE_A, "y", "TOOL_SELECTION");
+  const third = retry(4, CANDIDATE_A, "x", "PROVIDER_AUDIO");
+  const otherCandidate = retry(5, CANDIDATE_B, "x", "OUTPUT_AUDIO");
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [
+    otherCandidate,
+    first,
+    partial,
+    third,
+    otherScope,
+  ]);
+  assert.deepEqual(report.rejected, []);
+  const result = report.cases.find((item) => item.caseId === "VA-L03");
+  assert.equal(result.formalStatus, "per_scope");
+  assert.equal(result.byScope.length, 3);
+  const chronological = [first, partial, otherScope, third, otherCandidate];
+  assert.equal(result.attempts.length, chronological.length);
+  for (const [index, input] of chronological.entries()) {
+    const entry = result.attempts[index];
+    const record = input.bundle.cases[0];
+    assert.equal(entry.candidateSha, input.candidateSha);
+    assert.equal(entry.profile, input.profile);
+    assert.equal(entry.scopeSha256, input.pins.scopeSha256);
+    assert.equal(entry.runIdHash, record.runIdHash);
+    assert.deepEqual(entry.correlation, record.execution.correlation);
+    assert.equal(entry.firstFailedStage, record.failure.firstFailedStage);
+    assert.equal(entry.lastSuccessfulStage, "SIP_SIGNALING");
+    assert.equal(
+      entry.gaps.includes("missing_deidentified_correlation"),
+      input === partial,
+    );
+    const scope = result.byScope.find(
+      (item) => item.scopeSha256 === entry.scopeSha256,
+    );
+    assert.deepEqual(
+      scope.attempts.find((item) => item.runIdHash === entry.runIdHash),
+      entry,
+    );
+  }
+  assert.deepEqual(
+    result.byScope[0].attempts.map((entry) => entry.runIdHash),
+    [first, partial, third].map((input) => input.bundle.run.runIdHash),
+  );
+});
+
+test("a shared run never lends correlation to other cases or unexecuted records", () => {
+  const runKey = "shared-run";
+  const options = {
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    runKey,
+  };
+  const input = attempt({
+    ...options,
+    caseId: "VA-L03",
+    record: failRecord({
+      runKey,
+      stage: "PROVIDER_AUDIO",
+      withCorrelation: true,
+    }),
+  });
+  const { bundle, pins } = input;
+  for (const [caseId, record] of [
+    ["VA-B04", failRecord({ runKey: "partial", stage: "SIP_SIGNALING" })],
+    ["VA-S03", blockedRecord({})],
+    ["VA-A01", { version: VERSION, status: "not_run" }],
+  ]) {
+    const other = attempt({ ...options, caseId, record }).bundle;
+    bundle.plan.cases.push(other.plan.cases[0]);
+    bundle.run.cases.push(other.run.cases[0]);
+    bundle.cases.push(other.cases[0]);
+  }
+  pins.planSha256 = manifestSha256(bundle.plan);
+  bundle.run.planSha256 = pins.planSha256;
+  input.correlation = { callIdHash: "untrusted-call" };
+  input.transcript = "private transcript";
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+  assert.deepEqual(report.rejected, []);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /untrusted-call|private transcript|voice-evidence:\/\//,
+  );
+  const byId = new Map(
+    report.cases.map((item) => [item.caseId, item.attempts]),
+  );
+  for (const { caseId, status } of bundle.cases) {
+    const [entry] = byId.get(caseId);
+    assert.equal(entry.underlyingStatus, status);
+    assert.deepEqual(entry.semanticReview, {
+      minIndependentRaters: 0,
+      raterCount: 0,
+      observedAssistantWavSha256: null,
+      reviews: [],
+    });
+  }
+  assert.deepEqual(
+    byId.get("VA-L03")[0].correlation,
+    bundle.cases[0].execution.correlation,
+  );
+  const [partial] = byId.get("VA-B04");
+  assert.deepEqual(partial.correlation, {
+    attemptIdHash: hash("partial-attempt"),
+  });
+  assert.ok(partial.gaps.includes("missing_deidentified_correlation"));
+  for (const id of ["VA-S03", "VA-A01"]) {
+    const [entry] = byId.get(id);
+    assert.equal(entry.runIdHash, bundle.run.runIdHash);
+    assert.equal(entry.correlation, null);
+    assert.ok(!entry.gaps.includes("missing_deidentified_correlation"));
+  }
+  assert.equal(
+    report.cases.filter((item) => item.attempts.length === 0).length,
+    82,
+  );
+});
+
+test("rejected inputs cannot echo raw identifiers or call content into the report", () => {
+  const runKey = "rejected-call";
+  const record = failRecord({
+    runKey,
+    stage: "DATA_PRIVACY",
+    withCorrelation: true,
+  });
+  record.execution.correlation.callIdHash = "raw-call-content";
+  const badHash = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record,
+  });
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [
+    badHash,
+    { ...badHash, candidateSha: "raw-candidate", profile: "raw transcript" },
+  ]);
+  assert.deepEqual(
+    report.rejected.map((entry) => entry.code),
+    ["invalid_format", "invalid_format"],
+  );
+  assert.ok(report.cases.every((item) => item.attempts.length === 0));
+  assert.equal(report.rejected[1].candidateSha, null);
+  assert.equal(report.rejected[1].profile, null);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /raw-call-content|raw-candidate|raw transcript/,
+  );
 });
 
 test("keeps each candidate SHA's own status separate instead of letting a later or earlier SHA's result bleed across versions", () => {
@@ -1246,6 +1717,10 @@ test("rejects a resubmitted run and a misbound candidate instead of inflating co
     "the resubmitted run must not be counted again",
   );
   assert.equal(result.rejected.length, 2);
+  assert.equal(result.rejected[0].candidateSha, original.candidateSha);
+  assert.equal(result.rejected[0].profile, original.profile);
+  assert.equal(result.rejected[1].candidateSha, null);
+  assert.equal(result.rejected[1].profile, null);
   assert.deepEqual(
     result.rejected.map((entry) => entry.code).sort(),
     ["candidate_misbound", "duplicate_run"].sort(),
@@ -1963,6 +2438,13 @@ test("a later live pass with its own verified artifacts, under the same profile,
     verifiedLiveRetest,
   ]);
   const reconciled = result.cases.find((entry) => entry.caseId === "VA-L03");
+  assert.equal(reconciled.attempts[0].firstFailedStage, "TOOL_EXECUTION");
+  assert.deepEqual(
+    reconciled.attempts.map((entry) => entry.correlation),
+    [failing, verifiedLiveRetest].map(
+      (input) => input.bundle.cases[0].execution.correlation,
+    ),
+  );
   assert.equal(reconciled.attempts[1].formalStatus, "passed");
   assert.equal(reconciled.attempts[1].artifactsVerified, true);
   assert.deepEqual(reconciled.attempts[0].gaps, []);
