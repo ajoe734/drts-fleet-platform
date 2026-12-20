@@ -445,9 +445,110 @@ def _has_sibling_check_conflict(
     return None
 
 
+def _validate_pr_entries(
+    prs: Any,
+    *,
+    repo_slug: str,
+    head_sha: str | None = None,
+    head_branch: str | None = None,
+    pr_number: int | None = None,
+) -> tuple[tuple[int, ...] | None, dict[int, int], int | None, str | None]:
+    """Validate GitHub pull_requests entries for internal and repo consistency.
+
+    Returns ``(sorted_pr_numbers, pr_ids_by_number, repo_id, error_reason)``.
+    """
+    if not isinstance(prs, list):
+        return None, {}, None, None
+    numbers: list[int] = []
+    pr_ids: dict[int, int] = {}
+    repo_id: int | None = None
+    all_numbers_valid = True
+    for pr in prs:
+        if not isinstance(pr, dict):
+            all_numbers_valid = False
+            continue
+        pr_num = pr.get("number")
+        has_valid_num = _is_positive_int(pr_num)
+        if has_valid_num:
+            numbers.append(pr_num)
+        else:
+            all_numbers_valid = False
+        raw_pr_id = pr.get("id")
+        if raw_pr_id is not None:
+            if not _is_positive_int(raw_pr_id):
+                return None, {}, None, "identity_mismatch_pull_requests"
+            if has_valid_num:
+                if pr_num in pr_ids and pr_ids[pr_num] != raw_pr_id:
+                    return None, {}, None, "identity_mismatch_pull_requests"
+                pr_ids[pr_num] = raw_pr_id
+        pr_url = pr.get("url")
+        if pr_url is not None:
+            if not isinstance(pr_url, str):
+                return None, {}, None, "identity_mismatch_repo"
+            pr_match = _PR_API_URL_RE.fullmatch(pr_url.strip())
+            if not pr_match or pr_match.group("repo") != repo_slug:
+                return None, {}, None, "identity_mismatch_repo"
+            if _parse_positive_int_str(pr_match.group("number")) != pr_num:
+                return None, {}, None, "identity_mismatch_pull_requests"
+        pr_html_url = pr.get("html_url")
+        if pr_html_url is not None:
+            if not isinstance(pr_html_url, str):
+                return None, {}, None, "identity_mismatch_repo"
+            pr_html_match = _PR_URL_RE.fullmatch(pr_html_url.strip())
+            if not pr_html_match or pr_html_match.group("repo") != repo_slug:
+                return None, {}, None, "identity_mismatch_repo"
+            if _parse_positive_int_str(pr_html_match.group("number")) != pr_num:
+                return None, {}, None, "identity_mismatch_pull_requests"
+        pr_head = pr.get("head")
+        if pr_head is not None:
+            if not isinstance(pr_head, dict):
+                return None, {}, None, "identity_mismatch_pull_requests"
+            pr_head_sha = pr_head.get("sha")
+            if pr_head_sha is not None and head_sha is not None:
+                if not isinstance(pr_head_sha, str) or pr_head_sha != head_sha:
+                    return None, {}, None, "identity_mismatch_pull_requests"
+            pr_head_ref = pr_head.get("ref")
+            if pr_head_ref is not None and head_branch is not None:
+                clean_ref = _non_empty_str(pr_head_ref)
+                if clean_ref is None:
+                    return None, {}, None, "identity_mismatch_pull_requests"
+                if (pr_number is None or pr_num == pr_number) and clean_ref != head_branch:
+                    return None, {}, None, "identity_mismatch_pull_requests"
+            pr_head_repo = pr_head.get("repo")
+            if pr_head_repo is not None:
+                ok, parsed_repo_id = _validate_repo_dict(pr_head_repo, repo_slug)
+                if not ok:
+                    return None, {}, None, "identity_mismatch_repo"
+                if parsed_repo_id is not None:
+                    if repo_id is not None and parsed_repo_id != repo_id:
+                        return None, {}, None, "identity_mismatch_repo"
+                    repo_id = parsed_repo_id
+        pr_base = pr.get("base")
+        if pr_base is not None:
+            if not isinstance(pr_base, dict):
+                return None, {}, None, "identity_mismatch_pull_requests"
+            pr_base_repo = pr_base.get("repo")
+            if pr_base_repo is not None:
+                ok, parsed_repo_id = _validate_repo_dict(pr_base_repo, repo_slug)
+                if not ok:
+                    return None, {}, None, "identity_mismatch_repo"
+                if parsed_repo_id is not None:
+                    if repo_id is not None and parsed_repo_id != repo_id:
+                        return None, {}, None, "identity_mismatch_repo"
+                    repo_id = parsed_repo_id
+    return (
+        tuple(sorted(numbers)) if all_numbers_valid else None,
+        pr_ids,
+        repo_id,
+        None,
+    )
+
+
 def _has_unassociated_pr_run_conflict(
     runs_by_id: dict[int, dict[str, Any]],
     *,
+    repo_slug: str,
+    pr_number: int | None,
     target_run_id: int,
     target_workflow_id: int,
     target_created_at: datetime,
@@ -455,19 +556,30 @@ def _has_unassociated_pr_run_conflict(
     head_branch: str,
     draft_run_ids: set[int],
     observed_run_ids: set[int],
-) -> bool:
-    """Reject when an unassociated same-head/branch PR run cannot be ruled out."""
+) -> str | None:
+    """Reject when an unassociated or contradictory PR run cannot be ruled out."""
     for other_id, other_run in runs_by_id.items():
         if other_id == target_run_id or other_id in draft_run_ids:
             continue
         if other_run.get("head_sha") != head_sha or other_run.get("head_branch") != head_branch:
             continue
         other_event = _non_empty_str(other_run.get("event"))
+        raw_prs = other_run.get("pull_requests")
+        other_prs, _, _, pr_err = _validate_pr_entries(
+            raw_prs,
+            repo_slug=repo_slug,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            pr_number=pr_number,
+        )
         if other_event not in _PR_EVENT_NAMES:
+            if raw_prs is not None and pr_err is not None:
+                return pr_err
             continue
-        other_prs = _extract_pr_numbers(other_run.get("pull_requests"))
+        if pr_err is not None:
+            return pr_err
         if other_prs is None:
-            return True
+            return "unassociated_pull_request_run"
         if other_prs:
             continue
         if other_run.get("workflow_id") == target_workflow_id:
@@ -476,14 +588,334 @@ def _has_unassociated_pr_run_conflict(
                 target_created_at,
                 target_run_id,
             ):
-                return True
+                return "unassociated_pull_request_run"
         elif other_id not in observed_run_ids:
             if (
                 _norm_upper(other_run.get("status")) != "COMPLETED"
                 or _norm_upper(other_run.get("conclusion")) not in SUCCESSFUL_WORKFLOW_CONCLUSIONS
             ):
-                return True
-    return False
+                return "unassociated_pull_request_run"
+    return None
+
+
+def _has_later_rerun_conflict(
+    runs_by_id: dict[int, dict[str, Any]],
+    checks: list[dict[str, Any]],
+    *,
+    target_run_id: int,
+    target_workflow_id: int,
+    target_event: str,
+    target_pr_numbers: tuple[int, ...],
+    target_effective_start: datetime,
+    target_updated_ats: tuple[datetime, ...],
+    head_sha: str,
+    head_branch: str,
+    pr_number: int | None,
+    draft_run_ids: set[int],
+) -> str | None:
+    """Reject when an earlier-created same-workflow run had a later rerun."""
+    checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
+    for check in checks:
+        cid = _extract_run_id(check.get("detailsUrl"))
+        if cid is not None:
+            checks_by_run_id.setdefault(cid, []).append(check)
+
+    for other_id, other_run in runs_by_id.items():
+        if other_id == target_run_id or other_id in draft_run_ids:
+            continue
+        if other_run.get("head_sha") != head_sha or other_run.get("head_branch") != head_branch:
+            continue
+        if other_run.get("workflow_id") != target_workflow_id:
+            continue
+
+        other_event = _non_empty_str(other_run.get("event"))
+        other_prs = _extract_pr_numbers(other_run.get("pull_requests"))
+        same_context = other_event == target_event and other_prs == target_pr_numbers
+        same_pr_stream = other_event in _PR_EVENT_NAMES and (
+            other_prs is None
+            or not other_prs
+            or (pr_number is not None and pr_number in other_prs)
+        )
+        if not same_context and not same_pr_stream:
+            continue
+
+        other_attempt = other_run.get("run_attempt")
+        if other_attempt is not None and not _is_positive_int(other_attempt):
+            return "invalid_workflow_run_metadata"
+        is_rerun = (_is_positive_int(other_attempt) and other_attempt >= 2) or (
+            other_run.get("previous_attempt_url") is not None
+        )
+        if not is_rerun:
+            if other_attempt == 1:
+                continue
+            if other_attempt is None and other_run.get("run_started_at") is not None:
+                other_started = _parse_iso_utc(other_run.get("run_started_at"))
+                if other_started is None:
+                    return "missing_or_invalid_run_timestamps"
+                if (
+                    target_updated_ats
+                    and other_started > max(target_updated_ats)
+                    and not (
+                        _norm_upper(other_run.get("status")) == "COMPLETED"
+                        and _norm_upper(other_run.get("conclusion")) == "SUCCESS"
+                    )
+                ):
+                    return "run_superseded_by_later_rerun"
+            continue
+
+        other_created = _parse_iso_utc(other_run.get("created_at"))
+        if other_created is None:
+            return "incomplete_workflow_context"
+        other_started: datetime | None = None
+        if other_run.get("run_started_at") is not None:
+            other_started = _parse_iso_utc(other_run.get("run_started_at"))
+            if other_started is None or other_started < other_created:
+                return "missing_or_invalid_run_timestamps"
+        other_updated: datetime | None = None
+        if other_run.get("updated_at") is not None:
+            other_updated = _parse_iso_utc(other_run.get("updated_at"))
+            if (
+                other_updated is None
+                or other_updated < other_created
+                or (other_started is not None and other_updated < other_started)
+            ):
+                return "missing_or_invalid_run_timestamps"
+
+        other_checks = checks_by_run_id.get(other_id, [])
+        other_check_starts = [
+            parsed
+            for c in other_checks
+            if (parsed := _parse_iso_utc(c.get("startedAt"))) is not None
+        ]
+        latest_other_check_start = max(other_check_starts) if other_check_starts else None
+
+        if other_started is not None:
+            is_later_rerun = other_started >= target_effective_start
+        elif (
+            latest_other_check_start is not None
+            and latest_other_check_start >= target_effective_start
+        ):
+            is_later_rerun = True
+        elif other_updated is not None:
+            is_later_rerun = (
+                any(other_updated > upd for upd in target_updated_ats)
+                if target_updated_ats
+                else (other_updated >= target_effective_start)
+            )
+        else:
+            is_later_rerun = True
+
+        if not is_later_rerun:
+            continue
+
+        if other_event in _PR_EVENT_NAMES and (other_prs is None or not other_prs):
+            return "unassociated_pull_request_run"
+
+        other_run_clean_success = (
+            _norm_upper(other_run.get("status")) == "COMPLETED"
+            and _norm_upper(other_run.get("conclusion")) == "SUCCESS"
+        )
+        other_checks_clean = all(
+            _norm_upper(c.get("status")) == "COMPLETED"
+            and _norm_upper(c.get("conclusion")) in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+            for c in other_checks
+        )
+        if not other_run_clean_success or not other_checks_clean:
+            return "run_superseded_by_later_rerun"
+
+    return None
+
+
+def _validate_observed_action_links_and_known_runs(
+    checks: list[dict[str, Any]],
+    runs_by_id: dict[int, dict[str, Any]],
+    *,
+    repo_slug: str,
+    head_sha: str,
+    head_branch: str,
+    pr_number: int | None,
+    target_run_id: int,
+    surviving_run_ids: set[int],
+    superseded_run_ids: set[int],
+    draft_run_ids: set[int],
+) -> tuple[str | None, set[int]]:
+    """Verify repo identity for adopted Actions links and known same-head runs."""
+    for check in checks:
+        if _is_draft_checkpoint_check(check):
+            continue
+        raw_url = check.get("detailsUrl")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        url_text = raw_url.strip()
+        match = _ANY_RUN_URL_RE.fullmatch(url_text)
+        if match:
+            c_repo = match.group("repo")
+            c_run_id = _parse_positive_int_str(match.group("run_id"))
+            if c_run_id is not None and (
+                c_run_id in draft_run_ids or c_run_id in superseded_run_ids
+            ):
+                continue
+            if c_repo != repo_slug:
+                return "identity_mismatch_repo", set()
+            if c_run_id is None:
+                return "invalid_job_details_url", set()
+            continue
+        html_match = _RUN_HTML_URL_RE.fullmatch(url_text)
+        if html_match:
+            c_repo = html_match.group("repo")
+            c_run_id = _parse_positive_int_str(html_match.group("run_id"))
+            if c_run_id is not None and (
+                c_run_id in draft_run_ids or c_run_id in superseded_run_ids
+            ):
+                continue
+            if c_repo != repo_slug:
+                return "identity_mismatch_repo", set()
+
+    known_repo_ids: set[int] = set()
+    for rid, run in runs_by_id.items():
+        if rid == target_run_id or rid in draft_run_ids:
+            continue
+        if run.get("head_sha") != head_sha or run.get("head_branch") != head_branch:
+            continue
+        raw_attempt = run.get("run_attempt")
+        run_attempt = raw_attempt if _is_positive_int(raw_attempt) else None
+
+        html_url = run.get("html_url")
+        if html_url is not None:
+            if not isinstance(html_url, str):
+                return "identity_mismatch_repo", set()
+            h_match = _RUN_HTML_URL_RE.fullmatch(html_url.strip())
+            if (
+                not h_match
+                or h_match.group("repo") != repo_slug
+                or _parse_positive_int_str(h_match.group("run_id")) != rid
+            ):
+                return "identity_mismatch_repo", set()
+            h_attempt = h_match.group("attempt")
+            if (
+                h_attempt is not None
+                and run_attempt is not None
+                and _parse_positive_int_str(h_attempt) != run_attempt
+            ):
+                return "identity_mismatch_attempt", set()
+
+        api_url = run.get("url")
+        if api_url is not None:
+            if not isinstance(api_url, str):
+                return "identity_mismatch_repo", set()
+            a_match = _RUN_API_URL_RE.fullmatch(api_url.strip())
+            if (
+                not a_match
+                or a_match.group("repo") != repo_slug
+                or _parse_positive_int_str(a_match.group("run_id")) != rid
+            ):
+                return "identity_mismatch_repo", set()
+
+        for repo_field in ("repository", "head_repository"):
+            repo_obj = run.get(repo_field)
+            if repo_obj is not None:
+                ok, parsed_repo_id = _validate_repo_dict(repo_obj, repo_slug)
+                if not ok:
+                    return "identity_mismatch_repo", set()
+                if parsed_repo_id is not None:
+                    known_repo_ids.add(parsed_repo_id)
+
+        for field, pattern in (
+            ("jobs_url", _RUN_JOBS_API_URL_RE),
+            ("logs_url", _RUN_LOGS_API_URL_RE),
+        ):
+            sub_url = run.get(field)
+            if sub_url is not None:
+                if not isinstance(sub_url, str):
+                    return "identity_mismatch_repo", set()
+                sub_match = pattern.fullmatch(sub_url.strip())
+                if not sub_match:
+                    if f"/actions/runs/{rid}/attempts/" in sub_url:
+                        return "identity_mismatch_attempt", set()
+                    return "identity_mismatch_repo", set()
+                if (
+                    sub_match.group("repo") != repo_slug
+                    or _parse_positive_int_str(sub_match.group("run_id")) != rid
+                ):
+                    return "identity_mismatch_repo", set()
+                url_attempt = sub_match.group("attempt")
+                if (
+                    url_attempt is not None
+                    and run_attempt is not None
+                    and _parse_positive_int_str(url_attempt) != run_attempt
+                ):
+                    return "identity_mismatch_attempt", set()
+
+        prev_attempt_url = run.get("previous_attempt_url")
+        if prev_attempt_url is not None:
+            if not isinstance(prev_attempt_url, str):
+                return "identity_mismatch_attempt", set()
+            prev_match = _RUN_PREV_ATTEMPT_API_URL_RE.fullmatch(prev_attempt_url.strip())
+            if not prev_match:
+                return "identity_mismatch_attempt", set()
+            if (
+                prev_match.group("repo") != repo_slug
+                or _parse_positive_int_str(prev_match.group("run_id")) != rid
+            ):
+                return "identity_mismatch_repo", set()
+
+        for field, pattern in _RUN_ACTION_SUB_API_URL_RES.items():
+            sub_url = run.get(field)
+            if sub_url is not None:
+                if not isinstance(sub_url, str):
+                    return "identity_mismatch_repo", set()
+                sub_match = pattern.fullmatch(sub_url.strip())
+                if (
+                    not sub_match
+                    or sub_match.group("repo") != repo_slug
+                    or _parse_positive_int_str(sub_match.group("run_id")) != rid
+                ):
+                    return "identity_mismatch_repo", set()
+
+        workflow_url = run.get("workflow_url")
+        if workflow_url is not None:
+            if not isinstance(workflow_url, str):
+                return "identity_mismatch_repo", set()
+            wf_match = _WORKFLOW_API_URL_RE.fullmatch(workflow_url.strip())
+            if not wf_match or wf_match.group("repo") != repo_slug:
+                return "identity_mismatch_repo", set()
+            raw_wf_id = run.get("workflow_id")
+            if _is_positive_int(raw_wf_id) and (
+                _parse_positive_int_str(wf_match.group("workflow_id")) != raw_wf_id
+            ):
+                return "identity_mismatch_repo", set()
+
+        check_suite_url = run.get("check_suite_url")
+        if check_suite_url is not None:
+            if not isinstance(check_suite_url, str):
+                return "identity_mismatch_repo", set()
+            cs_match = _CHECK_SUITE_API_URL_RE.fullmatch(check_suite_url.strip())
+            if not cs_match or cs_match.group("repo") != repo_slug:
+                return "identity_mismatch_repo", set()
+            url_suite_id = _parse_positive_int_str(cs_match.group("suite_id"))
+            if url_suite_id is None:
+                return "identity_mismatch_run", set()
+            raw_suite_id = run.get("check_suite_id")
+            if _is_positive_int(raw_suite_id) and url_suite_id != raw_suite_id:
+                return "identity_mismatch_run", set()
+
+        if rid in surviving_run_ids and run.get("pull_requests") is not None:
+            _, _, pr_repo_id, pr_err = _validate_pr_entries(
+                run.get("pull_requests"),
+                repo_slug=repo_slug,
+                head_sha=head_sha,
+                head_branch=head_branch,
+                pr_number=pr_number,
+            )
+            if pr_err is not None:
+                return pr_err, set()
+            if pr_repo_id is not None:
+                known_repo_ids.add(pr_repo_id)
+
+        if len(known_repo_ids) > 1:
+            return "identity_mismatch_repo", set()
+
+    return None, known_repo_ids
 
 
 def _validate_repo_dict(repo_obj: Any, repo_slug: str) -> tuple[bool, int | None]:
@@ -673,72 +1105,66 @@ def _validate_run_identity(
             return "identity_mismatch_run", {}
         run_number = raw_run_number
 
+    head_commit_tree_id: str | None = None
+    head_commit = run.get("head_commit")
+    if head_commit is not None:
+        if not isinstance(head_commit, dict):
+            return "identity_mismatch_sha", {}
+        hc_id = head_commit.get("id")
+        if hc_id is not None and (not isinstance(hc_id, str) or hc_id != head_sha):
+            return "identity_mismatch_sha", {}
+        hc_tree = head_commit.get("tree_id")
+        if hc_tree is not None:
+            head_commit_tree_id = _non_empty_str(hc_tree)
+            if head_commit_tree_id is None:
+                return "identity_mismatch_sha", {}
+
+    workflow_path: str | None = None
+    raw_path = run.get("path")
+    if raw_path is not None:
+        workflow_path = _non_empty_str(raw_path)
+        if workflow_path is None:
+            return "identity_mismatch_workflow", {}
+
+    node_id: str | None = None
+    raw_node_id = run.get("node_id")
+    if raw_node_id is not None:
+        node_id = _non_empty_str(raw_node_id)
+        if node_id is None:
+            return "identity_mismatch_run", {}
+
+    check_suite_node_id: str | None = None
+    raw_cs_node_id = run.get("check_suite_node_id")
+    if raw_cs_node_id is not None:
+        check_suite_node_id = _non_empty_str(raw_cs_node_id)
+        if check_suite_node_id is None:
+            return "identity_mismatch_run", {}
+
     pr_ids: dict[int, int] = {}
     prs = run.get("pull_requests")
     if isinstance(prs, list):
-        for pr in prs:
-            if not isinstance(pr, dict):
-                continue
-            pr_num = pr.get("number")
-            raw_pr_id = pr.get("id")
-            if raw_pr_id is not None:
-                if not _is_positive_int(raw_pr_id):
-                    return "identity_mismatch_pull_requests", {}
-                if _is_positive_int(pr_num):
-                    pr_ids[pr_num] = raw_pr_id
-            pr_url = pr.get("url")
-            if pr_url is not None:
-                if not isinstance(pr_url, str):
-                    return "identity_mismatch_repo", {}
-                pr_match = _PR_API_URL_RE.fullmatch(pr_url.strip())
-                if (
-                    not pr_match
-                    or pr_match.group("repo") != repo_slug
-                    or _parse_positive_int_str(pr_match.group("number")) != pr_num
-                ):
-                    return "identity_mismatch_repo", {}
-            pr_head = pr.get("head")
-            if pr_head is not None:
-                if not isinstance(pr_head, dict):
-                    return "identity_mismatch_pull_requests", {}
-                pr_head_sha = pr_head.get("sha")
-                if pr_head_sha is not None:
-                    if not isinstance(pr_head_sha, str) or pr_head_sha != head_sha:
-                        return "identity_mismatch_pull_requests", {}
-                pr_head_ref = pr_head.get("ref")
-                if pr_head_ref is not None:
-                    clean_ref = _non_empty_str(pr_head_ref)
-                    if clean_ref is None:
-                        return "identity_mismatch_pull_requests", {}
-                    if (pr_number is None or pr_num == pr_number) and clean_ref != head_branch:
-                        return "identity_mismatch_pull_requests", {}
-                pr_head_repo = pr_head.get("repo")
-                if pr_head_repo is not None:
-                    ok, parsed_repo_id = _validate_repo_dict(pr_head_repo, repo_slug)
-                    if not ok:
-                        return "identity_mismatch_repo", {}
-                    if parsed_repo_id is not None:
-                        if repo_id is not None and parsed_repo_id != repo_id:
-                            return "identity_mismatch_repo", {}
-                        repo_id = parsed_repo_id
-            pr_base = pr.get("base")
-            if pr_base is not None:
-                if not isinstance(pr_base, dict):
-                    return "identity_mismatch_pull_requests", {}
-                pr_base_repo = pr_base.get("repo")
-                if pr_base_repo is not None:
-                    ok, parsed_repo_id = _validate_repo_dict(pr_base_repo, repo_slug)
-                    if not ok:
-                        return "identity_mismatch_repo", {}
-                    if parsed_repo_id is not None:
-                        if repo_id is not None and parsed_repo_id != repo_id:
-                            return "identity_mismatch_repo", {}
-                        repo_id = parsed_repo_id
+        _, pr_ids, pr_repo_id, pr_err = _validate_pr_entries(
+            prs,
+            repo_slug=repo_slug,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            pr_number=pr_number,
+        )
+        if pr_err is not None:
+            return pr_err, {}
+        if pr_repo_id is not None:
+            if repo_id is not None and pr_repo_id != repo_id:
+                return "identity_mismatch_repo", {}
+            repo_id = pr_repo_id
 
     return None, {
         "repo_id": repo_id,
         "check_suite_id": check_suite_id,
         "run_number": run_number,
+        "head_commit_tree_id": head_commit_tree_id,
+        "path": workflow_path,
+        "node_id": node_id,
+        "check_suite_node_id": check_suite_node_id,
         "pr_ids": pr_ids,
     }
 
@@ -815,102 +1241,122 @@ def _validate_job_payload(
     run_created_at: datetime | None = None,
     run_started_at: datetime | None = None,
     run_updated_ats: tuple[datetime, ...] = (),
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any], str | None]:
     if not isinstance(job, dict):
-        return None, "malformed_job_payload"
+        return None, {}, "malformed_job_payload"
 
     if job.get("id") != job_id or not _is_positive_int(job.get("id")):
-        return None, "identity_mismatch_job"
+        return None, {}, "identity_mismatch_job"
     if job.get("run_id") != run_id or not _is_positive_int(job.get("run_id")):
-        return None, "identity_mismatch_run"
+        return None, {}, "identity_mismatch_run"
     if job.get("run_attempt") != run_attempt or not _is_positive_int(job.get("run_attempt")):
-        return None, "identity_mismatch_attempt"
+        return None, {}, "identity_mismatch_attempt"
     if job.get("head_sha") != head_sha:
-        return None, "identity_mismatch_sha"
+        return None, {}, "identity_mismatch_sha"
     if job.get("head_branch") != head_branch:
-        return None, "identity_mismatch_branch"
+        return None, {}, "identity_mismatch_branch"
     if _non_empty_str(job.get("workflow_name")) != workflow_name:
-        return None, "identity_mismatch_workflow"
+        return None, {}, "identity_mismatch_workflow"
     if _non_empty_str(job.get("name")) != check_name:
-        return None, "identity_mismatch_name"
+        return None, {}, "identity_mismatch_name"
+
+    job_node_id: str | None = None
+    raw_node_id = job.get("node_id")
+    if raw_node_id is not None:
+        job_node_id = _non_empty_str(raw_node_id)
+        if job_node_id is None:
+            return None, {}, "identity_mismatch_job"
 
     html_url_parts = _extract_job_url_parts(job.get("html_url"))
     if html_url_parts != (repo_slug, run_id, job_id):
-        return None, "identity_mismatch_repo"
+        return None, {}, "identity_mismatch_repo"
 
     api_url = job.get("url")
     if api_url is not None:
         if not isinstance(api_url, str):
-            return None, "identity_mismatch_repo"
+            return None, {}, "identity_mismatch_repo"
         match = _JOB_API_URL_RE.fullmatch(api_url.strip())
         if (
             not match
             or match.group("repo") != repo_slug
             or _parse_positive_int_str(match.group("job_id")) != job_id
         ):
-            return None, "identity_mismatch_repo"
+            return None, {}, "identity_mismatch_repo"
 
     run_url = job.get("run_url")
     if run_url is not None:
         if not isinstance(run_url, str):
-            return None, "identity_mismatch_repo"
+            return None, {}, "identity_mismatch_repo"
         match = _RUN_API_URL_RE.fullmatch(run_url.strip())
         if (
             not match
             or match.group("repo") != repo_slug
             or _parse_positive_int_str(match.group("run_id")) != run_id
         ):
-            return None, "identity_mismatch_repo"
+            return None, {}, "identity_mismatch_repo"
 
     check_run_url = job.get("check_run_url")
     if check_run_url is not None:
         if not isinstance(check_run_url, str):
-            return None, "identity_mismatch_repo"
+            return None, {}, "identity_mismatch_repo"
         match = _CHECK_RUN_API_URL_RE.fullmatch(check_run_url.strip())
         if (
             not match
             or match.group("repo") != repo_slug
             or _parse_positive_int_str(match.group("job_id")) != job_id
         ):
-            return None, "identity_mismatch_repo"
+            return None, {}, "identity_mismatch_repo"
 
     job_status = _norm_upper(job.get("status"))
     job_conclusion = _norm_upper(job.get("conclusion"))
 
     if job_conclusion in FAILED_WORKFLOW_CONCLUSIONS:
-        return None, "job_failed_or_cancelled"
+        return None, {}, "job_failed_or_cancelled"
     if job_status in IN_FLIGHT_WORKFLOW_STATUSES and not job_conclusion:
-        return None, "job_still_running"
+        return None, {}, "job_still_running"
     if job_status in IN_FLIGHT_WORKFLOW_STATUSES and job_conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
-        return None, "unresolved_job_status_conflict"
+        return None, {}, "unresolved_job_status_conflict"
     if job_status != "COMPLETED":
-        return None, "job_not_completed"
+        return None, {}, "job_not_completed"
     if job_conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
-        return None, "job_conclusion_unconfirmed"
+        return None, {}, "job_conclusion_unconfirmed"
     if job_conclusion != expected_conclusion:
-        return None, "source_conflict_conclusion"
+        return None, {}, "source_conflict_conclusion"
 
     started_at = _parse_iso_utc(job.get("started_at"))
     completed_at = _parse_iso_utc(job.get("completed_at"))
     if started_at is None or completed_at is None or completed_at < started_at:
-        return None, "missing_or_invalid_job_timestamps"
+        return None, {}, "missing_or_invalid_job_timestamps"
+
+    job_created_at: datetime | None = None
+    raw_created_at = job.get("created_at")
+    if raw_created_at is not None:
+        job_created_at = _parse_iso_utc(raw_created_at)
+        if job_created_at is None:
+            return None, {}, "missing_or_invalid_job_timestamps"
+        if job_created_at > started_at or job_created_at > completed_at:
+            return None, {}, "source_conflict_timestamp"
+        if run_created_at is not None and job_created_at < run_created_at:
+            return None, {}, "source_conflict_timestamp"
+        if any(job_created_at > upd for upd in run_updated_ats):
+            return None, {}, "source_conflict_timestamp"
 
     if run_created_at is not None and started_at < run_created_at:
-        return None, "source_conflict_timestamp"
+        return None, {}, "source_conflict_timestamp"
     if run_started_at is not None and started_at < run_started_at:
-        return None, "source_conflict_timestamp"
+        return None, {}, "source_conflict_timestamp"
     if any(completed_at > upd for upd in run_updated_ats):
-        return None, "source_conflict_timestamp"
+        return None, {}, "source_conflict_timestamp"
 
     if check_started_raw not in (None, ""):
         check_started_at = _parse_iso_utc(check_started_raw)
         if check_started_at is None or check_started_at != started_at:
-            return None, "source_conflict_timestamp"
+            return None, {}, "source_conflict_timestamp"
 
     if check_completed_raw not in (None, ""):
         check_completed_at = _parse_iso_utc(check_completed_raw)
         if check_completed_at is None or check_completed_at != completed_at:
-            return None, "source_conflict_timestamp"
+            return None, {}, "source_conflict_timestamp"
 
     normalized_steps = _normalize_steps(
         job,
@@ -918,23 +1364,30 @@ def _validate_job_payload(
         job_completed=completed_at,
     )
     if normalized_steps is None:
-        return None, "source_conflict_steps"
+        return None, {}, "source_conflict_steps"
 
-    return {
-        "id": job["id"],
-        "run_id": job["run_id"],
-        "run_attempt": job["run_attempt"],
-        "head_sha": job["head_sha"],
-        "head_branch": job["head_branch"],
-        "workflow_name": job["workflow_name"].strip(),
-        "name": job["name"].strip(),
-        "html_url": job["html_url"].strip(),
-        "status": job_status,
-        "conclusion": job_conclusion,
-        "started_at": started_at,
-        "completed_at": completed_at,
-        "steps": normalized_steps,
-    }, None
+    return (
+        {
+            "id": job["id"],
+            "run_id": job["run_id"],
+            "run_attempt": job["run_attempt"],
+            "head_sha": job["head_sha"],
+            "head_branch": job["head_branch"],
+            "workflow_name": job["workflow_name"].strip(),
+            "name": job["name"].strip(),
+            "html_url": job["html_url"].strip(),
+            "status": job_status,
+            "conclusion": job_conclusion,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "steps": normalized_steps,
+        },
+        {
+            "node_id": job_node_id,
+            "created_at": job_created_at,
+        },
+        None,
+    )
 
 
 def _validate_attempt_jobs_payload(
@@ -983,6 +1436,7 @@ def _validate_attempt_other_jobs(
     run_attempt: int,
     job_id: int,
     target_started_at: datetime,
+    target_node_id: str | None = None,
     run_created_at: datetime | None = None,
     run_started_at: datetime | None = None,
     run_updated_ats: tuple[datetime, ...] = (),
@@ -1047,10 +1501,18 @@ def _validate_attempt_other_jobs(
             if rc_completed is None or rc_completed != target_job_norm["completed_at"]:
                 return "source_conflict_timestamp"
 
+    seen_node_ids: set[str] = {target_node_id} if target_node_id is not None else set()
     for other in attempt_jobs:
         other_id = other["id"]
         if other_id == job_id:
             continue
+
+        other_raw_node_id = other.get("node_id")
+        if other_raw_node_id is not None:
+            other_node_id = _non_empty_str(other_raw_node_id)
+            if other_node_id is None or other_node_id in seen_node_ids:
+                return "attempt_job_identity_mismatch"
+            seen_node_ids.add(other_node_id)
 
         if (
             other.get("run_id") != run_id
@@ -1135,6 +1597,19 @@ def _validate_attempt_other_jobs(
             if run_started_at is not None and other_completed < run_started_at:
                 return "source_conflict_attempt_sibling_job"
             if any(other_completed > upd for upd in run_updated_ats):
+                return "source_conflict_attempt_sibling_job"
+        other_raw_created = other.get("created_at")
+        if other_raw_created is not None:
+            other_created = _parse_iso_utc(other_raw_created)
+            if other_created is None:
+                return "source_conflict_attempt_sibling_job"
+            if run_created_at is not None and other_created < run_created_at:
+                return "source_conflict_attempt_sibling_job"
+            if other_started is not None and other_created > other_started:
+                return "source_conflict_attempt_sibling_job"
+            if other_completed is not None and other_created > other_completed:
+                return "source_conflict_attempt_sibling_job"
+            if any(other_created > upd for upd in run_updated_ats):
                 return "source_conflict_attempt_sibling_job"
 
         if _normalize_steps(
@@ -1460,8 +1935,10 @@ def reconcile_contradictory_action_checks(
         if run_id in superseded_run_ids:
             _reject("run_superseded")
             continue
-        if _has_unassociated_pr_run_conflict(
+        pr_run_err = _has_unassociated_pr_run_conflict(
             runs_by_id,
+            repo_slug=repo_slug,
+            pr_number=pr_number,
             target_run_id=run_id,
             target_workflow_id=obs_workflow_id,
             target_created_at=obs_created_at,
@@ -1469,8 +1946,31 @@ def reconcile_contradictory_action_checks(
             head_branch=head_branch,
             draft_run_ids=draft_run_ids,
             observed_run_ids=observed_run_ids,
+        )
+        if pr_run_err is not None:
+            _reject(pr_run_err)
+            continue
+        known_links_err, known_repo_ids = _validate_observed_action_links_and_known_runs(
+            checks,
+            runs_by_id,
+            repo_slug=repo_slug,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            pr_number=pr_number,
+            target_run_id=run_id,
+            surviving_run_ids=surviving_run_ids,
+            superseded_run_ids=superseded_run_ids,
+            draft_run_ids=draft_run_ids,
+        )
+        if known_links_err is not None:
+            _reject(known_links_err)
+            continue
+        if (
+            obs_meta.get("repo_id") is not None
+            and known_repo_ids
+            and obs_meta["repo_id"] not in known_repo_ids
         ):
-            _reject("unassociated_pull_request_run")
+            _reject("identity_mismatch_repo")
             continue
         obs_run_status = _norm_upper(obs_run.get("status"))
         obs_run_conclusion = _norm_upper(obs_run.get("conclusion"))
@@ -1492,6 +1992,30 @@ def reconcile_contradictory_action_checks(
                 or (obs_run_started_at is not None and obs_updated_at < obs_run_started_at)
             ):
                 _reject("missing_or_invalid_run_timestamps")
+                continue
+
+        if obs_run_attempt == 1 or obs_run_started_at is not None:
+            obs_effective_start = (
+                obs_run_started_at
+                if (obs_run_attempt >= 2 and obs_run_started_at is not None)
+                else obs_created_at
+            )
+            later_rerun_err = _has_later_rerun_conflict(
+                runs_by_id,
+                checks,
+                target_run_id=run_id,
+                target_workflow_id=obs_workflow_id,
+                target_event=obs_event,
+                target_pr_numbers=obs_pr_numbers,
+                target_effective_start=obs_effective_start,
+                target_updated_ats=(obs_updated_at,) if obs_updated_at is not None else (),
+                head_sha=head_sha,
+                head_branch=head_branch,
+                pr_number=pr_number,
+                draft_run_ids=draft_run_ids,
+            )
+            if later_rerun_err is not None:
+                _reject(later_rerun_err)
                 continue
 
         check_started_at = _parse_iso_utc(check.get("startedAt"))
@@ -1561,6 +2085,13 @@ def reconcile_contradictory_action_checks(
             _reject("identity_mismatch_repo")
             continue
         if (
+            live_meta.get("repo_id") is not None
+            and known_repo_ids
+            and live_meta["repo_id"] not in known_repo_ids
+        ):
+            _reject("identity_mismatch_repo")
+            continue
+        if (
             obs_meta.get("check_suite_id") is not None
             and live_meta.get("check_suite_id") is not None
             and obs_meta["check_suite_id"] != live_meta["check_suite_id"]
@@ -1571,6 +2102,34 @@ def reconcile_contradictory_action_checks(
             obs_meta.get("run_number") is not None
             and live_meta.get("run_number") is not None
             and obs_meta["run_number"] != live_meta["run_number"]
+        ):
+            _reject("identity_mismatch_run")
+            continue
+        if (
+            obs_meta.get("head_commit_tree_id") is not None
+            and live_meta.get("head_commit_tree_id") is not None
+            and obs_meta["head_commit_tree_id"] != live_meta["head_commit_tree_id"]
+        ):
+            _reject("identity_mismatch_sha")
+            continue
+        if (
+            obs_meta.get("path") is not None
+            and live_meta.get("path") is not None
+            and obs_meta["path"] != live_meta["path"]
+        ):
+            _reject("identity_mismatch_workflow")
+            continue
+        if (
+            obs_meta.get("node_id") is not None
+            and live_meta.get("node_id") is not None
+            and obs_meta["node_id"] != live_meta["node_id"]
+        ):
+            _reject("identity_mismatch_run")
+            continue
+        if (
+            obs_meta.get("check_suite_node_id") is not None
+            and live_meta.get("check_suite_node_id") is not None
+            and obs_meta["check_suite_node_id"] != live_meta["check_suite_node_id"]
         ):
             _reject("identity_mismatch_run")
             continue
@@ -1642,12 +2201,35 @@ def reconcile_contradictory_action_checks(
             _reject("run_not_completed_success")
             continue
 
+        live_effective_start = (
+            effective_run_started_at
+            if (obs_run_attempt >= 2 and effective_run_started_at is not None)
+            else live_created_at
+        )
+        later_rerun_err = _has_later_rerun_conflict(
+            runs_by_id,
+            checks,
+            target_run_id=run_id,
+            target_workflow_id=obs_workflow_id,
+            target_event=obs_event,
+            target_pr_numbers=obs_pr_numbers,
+            target_effective_start=live_effective_start,
+            target_updated_ats=run_updated_ats,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            pr_number=pr_number,
+            draft_run_ids=draft_run_ids,
+        )
+        if later_rerun_err is not None:
+            _reject(later_rerun_err)
+            continue
+
         # Endpoint 2: Authoritative single job.
         job_payload, job_err = _call_gh_json(["api", f"repos/{repo_slug}/actions/jobs/{job_id}"])
         if job_err is not None:
             _reject(job_err)
             continue
-        job_norm, job_validation_err = _validate_job_payload(
+        job_norm, job_opt_meta, job_validation_err = _validate_job_payload(
             job_payload,
             repo_slug=repo_slug,
             head_sha=head_sha,
@@ -1688,7 +2270,7 @@ def reconcile_contradictory_action_checks(
         if attempt_job_raw is None:
             _reject("missing_job_in_attempt_jobs")
             continue
-        attempt_job_norm, attempt_job_err = _validate_job_payload(
+        attempt_job_norm, attempt_job_opt_meta, attempt_job_err = _validate_job_payload(
             attempt_job_raw,
             repo_slug=repo_slug,
             head_sha=head_sha,
@@ -1714,6 +2296,20 @@ def reconcile_contradictory_action_checks(
             else:
                 _reject("source_conflict_attempt_jobs")
             continue
+        if (
+            job_opt_meta.get("node_id") is not None
+            and attempt_job_opt_meta.get("node_id") is not None
+            and job_opt_meta["node_id"] != attempt_job_opt_meta["node_id"]
+        ):
+            _reject("identity_mismatch_job")
+            continue
+        if (
+            job_opt_meta.get("created_at") is not None
+            and attempt_job_opt_meta.get("created_at") is not None
+            and job_opt_meta["created_at"] != attempt_job_opt_meta["created_at"]
+        ):
+            _reject("source_conflict_timestamp")
+            continue
 
         other_jobs_err = _validate_attempt_other_jobs(
             attempt_jobs,
@@ -1729,6 +2325,11 @@ def reconcile_contradictory_action_checks(
             run_attempt=obs_run_attempt,
             job_id=job_id,
             target_started_at=job_norm["started_at"],
+            target_node_id=(
+                job_opt_meta.get("node_id")
+                if job_opt_meta.get("node_id") is not None
+                else attempt_job_opt_meta.get("node_id")
+            ),
             run_created_at=live_created_at,
             run_started_at=effective_run_started_at,
             run_updated_ats=run_updated_ats,
