@@ -136,6 +136,7 @@ function pendingRecord(key, trigger, nowMs, queryDeadlineMs = null) {
     dispatchedAtMs: null,
     phase: "reconciliation",
     queryDeadlineMs,
+    superseded: new Set(),
   });
   return record;
 }
@@ -182,6 +183,14 @@ function expireUndispatched(record, settledAtMs, confirmedAtMs = settledAtMs) {
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
 // A late boundary result cannot overwrite the original deadline verdict.
 function markTimedOutIfPending(record, nowMs) {
+  // Replays of the same pinned schedule share one cleanup deadline. A
+  // caller may still hold any earlier unknown reply, even after a later
+  // query succeeded. Retain only those awaiting cleanup until that cutoff.
+  const attempt = attempts.get(record);
+  if (nowMs >= record.cleanupDeadlineMs && attempt?.superseded.size) {
+    for (const earlier of attempt.superseded) earlier.cleanup = "timeout";
+    attempt.superseded.clear();
+  }
   if (nowMs < record.waitDeadlineMs) return;
   // A reply can settle the promise without settling cleanup. Keep its
   // diagnostic and dispatch evidence when the deadline signal arrives.
@@ -192,7 +201,6 @@ function markTimedOutIfPending(record, nowMs) {
   if (record.status !== "pending") return;
   // Until ownership is confirmed another worker may already have dispatched,
   // even if our own first read was empty or hasn't started yet.
-  const attempt = attempts.get(record);
   if (attempt.phase !== "boundary") {
     const reason =
       attempt.phase === "finish"
@@ -521,6 +529,9 @@ export function executeFault(
   if (existing) {
     const previous = attempts.get(existing);
     const attempt = attempts.get(record);
+    markTimedOutIfPending(existing, nowMs);
+    attempt.superseded = previous.superseded;
+    if (existing.cleanup === "pending") attempt.superseded.add(existing);
     attempt.claimId = previous.claimId;
     attempt.dispatchedAtMs = previous.dispatchedAtMs;
     if (previous.dispatchedAtMs !== null) {
@@ -677,37 +688,22 @@ export function awaitFaultSettlement(record, deadlineSignal) {
   ]);
 }
 
-// Bounded cleanup sweep. For every settled record it fixes `cleanup` to
-// `"clean"` or `"timeout"` depending on whether settlement happened before
-// `cleanupDeadlineMs`. For a record still `"pending"` once `nowMs` reaches
-// its `cleanupDeadlineMs`, the outcome is not known -- the boundary call may
-// still complete later and could still succeed or fail -- so the record
-// moves to `"unknown"` rather than being guessed at or discarded; a late
-// boundary result is retained separately as `lateResult` without overwriting
-// the timeout verdict or its last successful stage.
-//
-// A sweep never deletes a durable claim. "Bounded" here means each
-// record's cleanup status is settled within its own `cleanupDeadlineMs`
-// window, not that the ledger's size is capped.
+// Sweep every outstanding record but report the current state once per key.
+// A later read-only query may still be pending after the cleanup cutoff.
+// Sweeping never releases a claim or discards a late boundary result.
 export function sweepFaultLedger(ledger, nowMs) {
   assertLedger(ledger);
   if (!nat(nowMs)) throw new TypeError("invalid_now");
   const report = { clean: [], timedOut: [], unknown: [], pending: [] };
   for (const record of ledger.byKey.values()) {
-    if (
+    const pending =
       record.status === "pending" ||
-      (record.status === "unknown" && record.cleanup === "pending")
-    ) {
-      markTimedOutIfPending(record, nowMs);
+      (record.status === "unknown" && record.cleanup === "pending");
+    markTimedOutIfPending(record, nowMs);
+    if (pending) {
       report[record.status].push(record.key);
       continue;
     }
-    if (record.cleanup === "pending")
-      record.cleanup =
-        record.settledAtMs !== null &&
-        record.settledAtMs < record.cleanupDeadlineMs
-          ? "clean"
-          : "timeout";
     (record.cleanup === "timeout" ? report.timedOut : report.clean).push(
       record.key,
     );

@@ -2463,6 +2463,34 @@ test("a contradictory stop cannot pin a foreign receipt's dispatch time", async 
   assert.equal(h.calls(), 1);
 });
 
+test("bulk cleanup closes older unknowns even when the latest receipt succeeded", async () => {
+  const h = await lostHangup();
+  const { receipt } = h.row;
+  delete h.row.receipt;
+  const second = await h.replay(h.initial, 72);
+  h.row.receipt = receipt;
+  const recovered = await h.replay(h.initial, 73);
+  assert.equal(recovered.status, "succeeded");
+  assert.equal(h.first.cleanup, "pending");
+  assert.equal(second.cleanup, "pending");
+  for (const now of [80, 85]) {
+    const report = sweepFaultLedger(h.initial, now);
+    assert.deepEqual(report, {
+      clean: [recovered.key],
+      timedOut: [],
+      unknown: [],
+      pending: [],
+    });
+    for (const record of [h.first, second]) {
+      assert.equal(record.cleanup, "timeout");
+      assert.equal(record.reason, "receipt_pending");
+      assert.equal(record.dispatchedAtMs, 20);
+    }
+    assert.equal(recovered.cleanup, "clean");
+  }
+  assert.equal(h.calls(), 1);
+});
+
 test("bounded post-deadline replay reads a timely receipt asynchronously", async () => {
   const h = await lostHangup();
   const store = { ...h.store, read: async (key) => h.store.read(key) };
