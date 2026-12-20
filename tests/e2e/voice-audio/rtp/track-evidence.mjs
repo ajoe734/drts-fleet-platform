@@ -174,7 +174,18 @@ function bindInterruptCutoff(result, { packets, sip, ari }, selector) {
 
   // The meter checks both playback ID/generation pairs against per-frame
   // attribution and the call ID against every packet, including duplicates.
-  const measured = measureInterruptCutoff(packets, { ...selector });
+  // Use the meter's property lookups, including inherited and non-enumerable
+  // values. A spread would silently discard an explicit profile override.
+  const selection = snapshotFields(selector, [
+    "callIdHash",
+    "oldPlaybackIdHash",
+    "oldPlaybackGeneration",
+    "newPlaybackIdHash",
+    "newPlaybackGeneration",
+    "cutoffDeadlineMs",
+    "profile",
+  ]);
+  const measured = measureInterruptCutoff(packets, selection);
   check(
     measured.callIdHash === result.callIdHash,
     path,
@@ -366,6 +377,10 @@ export function buildTrackEvidence({
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
+  // A collector can also expose its claim through a non-enumerable getter.
+  if (!Object.hasOwn(result, "bargeInCutoffMs") && "bargeInCutoffMs" in media) {
+    result.bargeInCutoffMs = media.bargeInCutoffMs;
+  }
   bindInterruptCutoff(result, { packets, sip, ari }, interruptSelector);
   observedShape({ media: result }, "observed");
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
