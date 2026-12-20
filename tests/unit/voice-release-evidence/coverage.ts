@@ -404,9 +404,32 @@ function receiptValues(record: Partial<EvidenceRecord>, key: string): string[] {
     .map((entry) => entry.slice(prefix.length));
 }
 
+// A checkout observes the frozen merge, not the separately reviewed PR head.
+// Use the same keys to identify metadata and to check its value.
+function sourcePins(frozen: Freeze | null) {
+  const pins = new Map<string, string | undefined>([
+    ["candidate_version", frozen?.merge_sha],
+    ["candidate_sha", frozen?.merge_sha],
+    ["checkout_sha", frozen?.merge_sha],
+    ["merge_sha", frozen?.merge_sha],
+    ["pr_candidate_sha", frozen?.pr_candidate_sha],
+    ["tool_schema_version", catalog.tool_contract_version],
+  ]);
+  for (const key of versionKeys) pins.set(key, frozen?.[key]);
+  return pins;
+}
+
+const sourceFields = sourcePins(null);
+
+function sourceField(entry: string) {
+  const key = entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
+  return sourceFields.has(key) ? key : undefined;
+}
+
 function recordSourceGaps(
   record: Partial<EvidenceRecord>,
   frozen: Freeze | null,
+  pins: ReadonlyMap<string, string | undefined>,
   productRef: string | undefined,
   language: string,
 ) {
@@ -426,12 +449,28 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
-  if (
-    receiptValues(record, "candidate_version").some(
-      (value) => value !== frozen?.merge_sha,
-    )
-  )
-    gaps.push("candidate_version");
+  // Inspect standalone claims even on incomplete records. Never interpret
+  // tool parameters, nested business results or free text as source pins.
+  const effects = record.observed_effects;
+  for (const field of [
+    effects?.domain_receipts_verified,
+    effects?.tool_calls_observed,
+    effects?.negative_assertions_checked,
+    effects?.dialogue_summary,
+    effects?.media_and_handoff_verified,
+  ]) {
+    for (const entry of Array.isArray(field) ? field : [field]) {
+      if (typeof entry !== "string") continue;
+      const key = sourceField(entry);
+      const separator = entry.search(/[:=]/);
+      if (
+        key &&
+        separator >= 0 &&
+        entry.slice(separator + 1).trim() !== pins.get(key)
+      )
+        gaps.push(key);
+    }
+  }
   const scope = record.scope;
   if (
     !matches(scope?.language_stratum, language) ||
@@ -525,21 +564,6 @@ function observedTool(entry: string) {
 
 // Source pins are checked separately. They cannot establish that a tool,
 // negative assertion or business effect was observed.
-const sourceFields = new Set([
-  "candidate_version",
-  "candidate_sha",
-  "pr_candidate_sha",
-  "merge_sha",
-  "checkout_sha",
-  "tool_schema_version",
-  ...versionKeys,
-]);
-
-function sourceField(entry: string) {
-  const key = entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
-  return sourceFields.has(key) ? key : undefined;
-}
-
 function observedEffect(value: unknown) {
   return typeof value === "string" && !sourceField(value) && observed(value);
 }
@@ -843,6 +867,7 @@ export function reconcileReleaseCoverage(
   const issues: string[] = [];
   const { ledger, receipts } = input;
   const frozen = matchesFreeze(ledger, input.frozen) ? input.frozen : null;
+  const pins = sourcePins(frozen);
   if (!frozen) issues.push("freeze");
   const rows = indexBy(ledger.records, (raw) => {
     const id = (raw as { case_id?: unknown } | null)?.case_id;
@@ -903,6 +928,7 @@ export function reconcileReleaseCoverage(
         gaps: recordSourceGaps(
           r,
           frozen,
+          pins,
           productFor(r.scope?.product_ref),
           spec.stratification.language_stratum,
         ),
