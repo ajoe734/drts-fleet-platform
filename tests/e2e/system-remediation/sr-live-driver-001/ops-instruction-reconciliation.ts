@@ -388,15 +388,141 @@ function taskStatuses({ obj, container }: OpsResponseLayer): unknown[] {
   return statuses;
 }
 
+interface OpsTimeline {
+  shown: bigint;
+  submitted: bigint;
+  created: bigint;
+  displayed: bigint;
+  readbackAt: bigint;
+  completedAt?: bigint;
+  lastIncompleteAt?: bigint;
+}
+
+function checkProofResponse(
+  layer: OpsResponseLayer,
+  instruction: Instruction,
+  timeline: OpsTimeline,
+  parseUtc: ParseUtc,
+  {
+    sameCapture,
+    relatedWrite,
+    hasReceipt,
+    queried,
+  }: {
+    sameCapture: boolean;
+    relatedWrite: boolean;
+    hasReceipt: boolean;
+    queried: bigint | null | undefined;
+  },
+): string | null {
+  const { obj, meta } = layer;
+  const taskIds = aliases(obj, "taskId");
+  const orderIds = aliases(obj, "orderId");
+  const identifiesTask =
+    taskIds.includes(instruction.taskId) ||
+    orderIds.includes(instruction.orderId);
+  if (!sameCapture && !identifiesTask) return null;
+
+  // A PlatformPresenceRecord (including a read without a receipt)
+  // describes a driver binding independently of the order's origin.
+  const platforms = aliases(obj, "platformCode");
+  const presenceQuery =
+    aliases(obj, "driverId").length > 0 &&
+    PLATFORM_CODES.some((code) => platforms.includes(code)) &&
+    (aliases(obj, "bindingState").length > 0 ||
+      aliases(obj, "canReceiveOrders").length > 0 ||
+      obj.status === "offline" ||
+      obj.status === "online" ||
+      obj.status === "busy");
+  const sameTask = relatedWrite || identifiesTask;
+  // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have
+  // a null sourcePlatform. A forwarded mirror cannot execute complete.
+  if (
+    aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
+    aliases(obj, "sourcePlatform").some(
+      (code) => code !== null && code !== "drts",
+    ) ||
+    ((sameTask || (!hasReceipt && !presenceQuery)) &&
+      platforms.some((code) => code !== null && code !== "drts"))
+  )
+    return "OPS_RESOURCE_MISMATCH";
+  if (!sameTask) return null;
+
+  const statuses = taskStatuses(layer);
+  const incomplete = statuses.some((status) => status !== "completed");
+  if (
+    taskIds.some((id) => id !== instruction.taskId) ||
+    orderIds.some((id) => id !== instruction.orderId) ||
+    aliases(obj, "driverId").some((id) => id !== instruction.driverId) ||
+    (relatedWrite && incomplete)
+  )
+    return "OPS_RESOURCE_MISMATCH";
+
+  // Historical snapshots may predate the enclosing capture or be listed
+  // out of order. Compare the latest incomplete snapshot after collecting
+  // all explicit completion times, even if they come from another response.
+  if (!relatedWrite && statuses.length) {
+    if (
+      (meta && "timestamp" in meta && queried === null) ||
+      (queried != null &&
+        queried < timeline.displayed &&
+        statuses.includes("completed"))
+    ) {
+      return "INVALID_OPS_READBACK_TIMELINE";
+    }
+    if (
+      queried != null &&
+      incomplete &&
+      (timeline.lastIncompleteAt === undefined ||
+        queried > timeline.lastIncompleteAt)
+    ) {
+      timeline.lastIncompleteAt = queried;
+    }
+  }
+
+  // Trip submits completedAt with the command. finalizeCompletion persists
+  // that value before the audit used to construct the successful receipt.
+  for (const raw of [
+    ...aliases(obj, "completedAt"),
+    ...aliases(obj, "completedAtUtc"),
+  ]) {
+    if (
+      raw === null &&
+      !relatedWrite &&
+      !statuses.includes("completed") &&
+      (queried == null || queried < timeline.created)
+    )
+      continue;
+    const completed = parseUtc(raw);
+    if (
+      completed === null ||
+      incomplete ||
+      completed <= timeline.shown ||
+      completed < timeline.submitted ||
+      completed > timeline.created ||
+      (queried != null && completed > queried)
+    ) {
+      return "INVALID_TASK_STATUS_TRANSITION";
+    }
+    if (
+      timeline.completedAt !== undefined &&
+      timeline.completedAt !== completed
+    ) {
+      return "INCONSISTENT_TASK_COMPLETED_AT";
+    }
+    timeline.completedAt = completed;
+  }
+  return null;
+}
+
 function checkRetainedResponse(
   layer: OpsResponseLayer,
   receipt: Json,
   detail: OpsDetail,
-  created: bigint,
-  displayed: bigint,
-  readbackAt: bigint,
+  timeline: OpsTimeline,
   parseUtc: ParseUtc,
 ): string | null {
+  const { created, displayed, readbackAt } = timeline;
   const { obj, meta, source } = layer;
   const instruction = detail.instruction.value;
   const sameCapture = !source || matchesCapture(source, detail.screen);
@@ -477,64 +603,14 @@ function checkRetainedResponse(
   }
   const queried =
     meta && "timestamp" in meta ? parseUtc(meta.timestamp) : layer.observedAtUs;
-  const taskIds = aliases(obj, "taskId");
-  const orderIds = aliases(obj, "orderId");
-  const identifiesTask =
-    taskIds.includes(instruction.taskId) ||
-    orderIds.includes(instruction.orderId);
-  if (
-    instruction.kind === "proof_required" &&
-    (sameCapture || identifiesTask)
-  ) {
-    // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
-    // null sourcePlatform. A forwarded mirror cannot execute complete.
-    // A separate PlatformPresenceRecord (including a read without a
-    // receipt) describes a driver binding, not this order's origin.
-    const platforms = aliases(obj, "platformCode");
-    const presenceQuery =
-      aliases(obj, "driverId").length > 0 &&
-      PLATFORM_CODES.some((code) => platforms.includes(code)) &&
-      (aliases(obj, "bindingState").length > 0 ||
-        aliases(obj, "canReceiveOrders").length > 0 ||
-        obj.status === "offline" ||
-        obj.status === "online" ||
-        obj.status === "busy");
-    const describesTask =
-      relatedWrite || identifiesTask || (copies.length === 0 && !presenceQuery);
-    const statuses = taskStatuses(layer);
-    const incomplete = statuses.some((status) => status !== "completed");
-    if (
-      ((relatedWrite || identifiesTask) &&
-        (taskIds.some((id) => id !== instruction.taskId) ||
-          orderIds.some((id) => id !== instruction.orderId) ||
-          aliases(obj, "driverId").some(
-            (id) => id !== instruction.driverId,
-          ))) ||
-      (relatedWrite && incomplete) ||
-      aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
-      aliases(obj, "sourcePlatform").some(
-        (code) => code !== null && code !== "drts",
-      ) ||
-      (describesTask &&
-        platforms.some((code) => code !== null && code !== "drts"))
-    ) {
-      return "OPS_RESOURCE_MISMATCH";
-    }
-    // History may predate the enclosing capture. Order each query by its
-    // own timestamp and keep earlier steps of the same task's lifecycle.
-    if (!relatedWrite && identifiesTask && statuses.length) {
-      if (
-        queried === null ||
-        (queried !== undefined &&
-          queried < displayed &&
-          statuses.includes("completed"))
-      ) {
-        return "INVALID_OPS_READBACK_TIMELINE";
-      }
-      if (queried != null && queried >= created && incomplete) {
-        return "INVALID_TASK_STATUS_TRANSITION";
-      }
-    }
+  if (instruction.kind === "proof_required") {
+    const issue = checkProofResponse(layer, instruction, timeline, parseUtc, {
+      sameCapture,
+      relatedWrite,
+      hasReceipt: copies.length > 0,
+      queried,
+    });
+    if (issue) return issue;
   }
   if (instruction.kind === "go_offline_required") {
     // A separate request can report the same driver/platform snapshot,
@@ -577,6 +653,7 @@ export function checkOpsReadback(
   readbackAt: bigint | null,
   parseUtc: ParseUtc,
   responseLayers: OpsResponseLayer[] = [],
+  recordCompletedAt?: (atUs: bigint) => void,
 ): string | null {
   const { screen } = detail;
   if (
@@ -612,10 +689,12 @@ export function checkOpsReadback(
   ) {
     return "OPS_RECEIPT_MISMATCH";
   }
+  const shown = parseUtc(detail.instruction.observedAt);
   const created = parseUtc(receipt.createdAt);
   const submitted = parseUtc(screen.submittedAt);
   const displayed = parseUtc(screen.displayedAt);
   if (
+    shown === null ||
     created === null ||
     submitted === null ||
     displayed === null ||
@@ -626,19 +705,33 @@ export function checkOpsReadback(
     return "INVALID_OPS_READBACK_TIMELINE";
   }
   // Compare retained API responses only against a validated projection.
+  const timeline: OpsTimeline = {
+    shown,
+    submitted,
+    created,
+    displayed,
+    readbackAt,
+  };
   for (const layer of responseLayers) {
     const issue = checkRetainedResponse(
       layer,
       receipt,
       detail,
-      created,
-      displayed,
-      readbackAt,
+      timeline,
       parseUtc,
     );
     if (issue) return issue;
   }
   // Check the observation only after classifying the retained response.
   // A wrong request on the write is a receipt conflict, not a query.
-  return readbackAt < displayed ? "INVALID_OPS_READBACK_TIMELINE" : null;
+  if (readbackAt < displayed) return "INVALID_OPS_READBACK_TIMELINE";
+  if (
+    timeline.lastIncompleteAt !== undefined &&
+    timeline.lastIncompleteAt >= (timeline.completedAt ?? created)
+  ) {
+    return "INVALID_TASK_STATUS_TRANSITION";
+  }
+  if (timeline.completedAt !== undefined)
+    recordCompletedAt?.(timeline.completedAt);
+  return null;
 }

@@ -24723,6 +24723,19 @@ export function evaluateLiveDriverEvidence(
       ref.opsReadback.atUs,
       parseUtcTimestampUs,
       opsLayers,
+      (completedAtUs) => {
+        // Include retained completion facts in the same-order checks below,
+        // alongside direct observations, acceptance, cleanup and readback.
+        const observations =
+          explicitCompletedAtByPlatform.get(ref.platform) ?? [];
+        observations.push({
+          scenario: ref.scenario,
+          path: ref.fieldPath,
+          endUs: ref.utcEndUs,
+          completedAtUs,
+        });
+        explicitCompletedAtByPlatform.set(ref.platform, observations);
+      },
     );
     if (issue) {
       pushError(
