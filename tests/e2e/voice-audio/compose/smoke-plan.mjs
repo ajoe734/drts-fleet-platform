@@ -21,7 +21,10 @@ export const SMOKE_STEP_IDS = Object.freeze([
 const NOT_RUN = "not_run";
 const NON_MUTATING_TOOL_LOOP_CHECK = "non_mutating_tool_loop";
 const BOOKING_RECEIPT_CHECK = "booking_receipt";
-const RECEIPT_REUSE_PATTERN = /^same_booking_receipt_as_step_(\d+)$/;
+const BOOKING_HAPPY_PATH_STEP = "booking_happy_path";
+const DISPATCH_READBACK_STEP = "dispatch_readback";
+const RECEIPT_REUSE_CANDIDATE_PATTERN = /same_booking_receipt/i;
+const RECEIPT_REUSE_PATTERN = /^same_booking_receipt_as_step_([1-9]\d*)$/;
 const D2_LIVE = "D2_formal_composition_live_provider";
 const PROVIDER_API_FAULT_STEP = "provider_api_fault";
 
@@ -97,9 +100,24 @@ function variantEntry(variant, byId, approvalRequirements) {
 }
 
 function receiptReuseOrders(step) {
-  return step.checks
-    .filter((check) => RECEIPT_REUSE_PATTERN.test(check))
-    .map((check) => Number(RECEIPT_REUSE_PATTERN.exec(check)[1]));
+  const orders = [];
+  for (const check of step.checks) {
+    if (
+      typeof check !== "string" ||
+      !RECEIPT_REUSE_CANDIDATE_PATTERN.test(check)
+    ) {
+      continue;
+    }
+    const match = RECEIPT_REUSE_PATTERN.exec(check);
+    requireValue(match !== null, `invalid_receipt_binding:${step.id}`);
+    const order = Number(match[1]);
+    requireValue(
+      Number.isSafeInteger(order),
+      `invalid_receipt_binding:${step.id}`,
+    );
+    orders.push(order);
+  }
+  return orders;
 }
 
 function orderedSteps(smoke) {
@@ -151,14 +169,34 @@ function requireToolLoopPrecedesBooking(plan) {
   }
 }
 
-// Acceptance item 2: step 3 may only reuse step 2's booking receipt. It must
-// not also carry its own booking-creation check, the referenced step must be
-// strictly earlier, and the referenced step must actually create a receipt.
+function sameNonEmptyCaseIds(leftStep, rightStep) {
+  const leftIds = leftStep.cases.map((entry) => entry.case_id);
+  const rightIds = rightStep.cases.map((entry) => entry.case_id);
+  return (
+    leftIds.length > 0 &&
+    leftIds.length === rightIds.length &&
+    new Set(leftIds).size === leftIds.length &&
+    leftIds.every((caseId, index) => caseId === rightIds[index])
+  );
+}
+
+// Acceptance item 2: step 3 (dispatch_readback) must carry exactly one formal
+// receipt reuse reference pointing at step 2 (booking_happy_path), bind the
+// same non-empty booking case(s) as step 2, and never create its own booking.
+// Any other step carrying receipt reuse checks must likewise avoid creating
+// its own booking, duplicate references, malformed tokens, or out-of-order /
+// non-booking targets.
 function requireReceiptReuseIsBinding(plan) {
   const byOrder = new Map(plan.map((step) => [step.order, step]));
+  const bookingStep = plan.find((step) => step.id === BOOKING_HAPPY_PATH_STEP);
+  requireValue(bookingStep, `missing_smoke_step:${BOOKING_HAPPY_PATH_STEP}`);
+  const dispatchStep = plan.find((step) => step.id === DISPATCH_READBACK_STEP);
+  requireValue(dispatchStep, `missing_smoke_step:${DISPATCH_READBACK_STEP}`);
+
   for (const step of plan) {
     const reuses = receiptReuseOrders(step);
-    if (reuses.length === 0) continue;
+    const isDispatchReadback = step.id === DISPATCH_READBACK_STEP;
+    if (!isDispatchReadback && reuses.length === 0) continue;
     requireValue(
       !step.checks.includes(BOOKING_RECEIPT_CHECK),
       `invalid_receipt_binding:${step.id}`,
@@ -172,6 +210,19 @@ function requireReceiptReuseIsBinding(plan) {
       requireValue(
         referencedOrder < step.order &&
           referenced.checks.includes(BOOKING_RECEIPT_CHECK),
+        `invalid_receipt_binding:${step.id}`,
+      );
+    }
+    requireValue(
+      new Set(reuses).size === reuses.length,
+      `invalid_receipt_binding:${step.id}`,
+    );
+    if (isDispatchReadback) {
+      requireValue(
+        reuses.length === 1 &&
+          reuses[0] === bookingStep.order &&
+          bookingStep.order === step.order - 1 &&
+          sameNonEmptyCaseIds(bookingStep, step),
         `invalid_receipt_binding:${step.id}`,
       );
     }
