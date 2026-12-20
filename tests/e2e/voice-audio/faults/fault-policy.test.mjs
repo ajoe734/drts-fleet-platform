@@ -1032,6 +1032,202 @@ for (const [kind, on, fault] of [
   );
 }
 
+test("PR #4181 rework: assessRecovery enforces findings 1-5 for echo and barge_in with deterministic replay", () => {
+  const newId = "9".repeat(64);
+  const newGen = scope.playbackGeneration + 1;
+  const thirdId = "7".repeat(64);
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+
+  const setup = (kind) => {
+    const fx = conversationCaptureForPolicy(kind);
+    const { data } = activeCall(
+      kind,
+      "assistant_audio_started",
+      kind === "barge_in"
+        ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+        : { type: "echo_observed" },
+      {
+        type: "audio_resumed",
+        receivedFrameCount: 2,
+        echoAssessment: "checked_non_echo",
+        ...(kind === "barge_in"
+          ? { playbackIdHash: fx.newId, playbackGeneration: fx.newGen }
+          : {}),
+      },
+      { channelIdHash: "4".repeat(64) },
+    );
+    data.mediaCapture = fx.capture;
+    data.fault.atMs = 25;
+    data.recovery.atMs = 60;
+    data.cleanup.atMs = 65;
+    const [trigger] = scheduleFaults(
+      { ...plan, faults: [kind], channelIdHash: "4".repeat(64) },
+      [
+        {
+          ...accepted,
+          type: "assistant_audio_started",
+          channelIdHash: "4".repeat(64),
+        },
+      ],
+      68,
+    );
+    return { trigger, data, fx };
+  };
+
+  // Finding 1: echo wrong gen / fabricated ref / future ref / 8->7 regression
+  for (const [label, mutate] of [
+    [
+      "wrong_gen",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[2].speech = {
+          ...c[2].speech,
+          referencePlaybackIdHash: scope.playbackIdHash,
+          referencePlaybackGeneration: newGen,
+        };
+      },
+    ],
+    [
+      "fabricated_ref",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[2].speech = {
+          ...c[2].speech,
+          referencePlaybackIdHash: thirdId,
+          referencePlaybackGeneration: 999,
+        };
+      },
+    ],
+    [
+      "future_ref",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        const c = byDir(cap, "caller");
+        d[3].attribution = {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+        };
+        c[2].speech = {
+          ...c[2].speech,
+          referencePlaybackIdHash: newId,
+          referencePlaybackGeneration: newGen,
+        };
+      },
+    ],
+    [
+      "gen_regression",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        d[2].attribution = {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+        };
+      },
+    ],
+  ]) {
+    const { trigger, data } = setup("echo");
+    mutate(data.mediaCapture);
+    const res = assessRecovery(trigger, data, 68, readback);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.lastSuccessfulStage, "fault", label);
+    assert.equal(res.firstFailedStage, "recovery", label);
+    assert.equal(res.reason, "missing_recovery_proof", label);
+    assert.equal(res.recoveryMs, 40, label);
+    assert.equal(res.cleanup, "clean", label);
+    assert.deepEqual(assessRecovery(trigger, data, 68, readback), res, label);
+  }
+
+  // Finding 2: echo same-payload opposite verdict both directions
+  for (const [label, mutate] of [
+    [
+      "c2_eq_c1",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[2].payload = c[1].payload.slice();
+      },
+    ],
+    [
+      "c1_eq_c2",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[1].payload = c[2].payload.slice();
+      },
+    ],
+  ]) {
+    const { trigger, data } = setup("echo");
+    mutate(data.mediaCapture);
+    const res = assessRecovery(trigger, data, 68, readback);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.lastSuccessfulStage, "fault", label);
+    assert.equal(res.firstFailedStage, "recovery", label);
+    assert.equal(res.reason, "missing_recovery_proof", label);
+    assert.equal(res.cleanup, "clean", label);
+  }
+
+  // Finding 5: echo recovery-only deleted speech preserves fault stage, recoveryMs, and cleanup
+  {
+    const { trigger, data } = setup("echo");
+    delete byDir(data.mediaCapture, "caller")[2].speech;
+    const res = assessRecovery(trigger, data, 68, readback);
+    assert.equal(res.ok, false);
+    assert.equal(res.lastSuccessfulStage, "fault");
+    assert.equal(res.firstFailedStage, "recovery");
+    assert.equal(res.reason, "missing_recovery_proof");
+    assert.equal(res.recoveryMs, 40);
+    assert.equal(res.cleanup, "clean");
+  }
+
+  // Finding 3: barge_in reordered pre-dispatch onset frame
+  {
+    const { trigger, data } = setup("barge_in");
+    const c = byDir(data.mediaCapture, "caller");
+    c[1].arrivalMs = 24;
+    c[2].arrivalMs = 20;
+    data.mediaCapture.packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+    data.fault.atMs = 25;
+    const res = assessRecovery(trigger, data, 68, readback, {
+      dispatchedAtMs: 22,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.firstFailedStage, "fault");
+    assert.equal(res.reason, "fault_before_dispatch");
+    assert.equal(res.cleanup, "clean");
+  }
+
+  // Finding 4: barge_in unchecked recovery speech rejected; echoChecked=false onset accepted
+  {
+    const { trigger, data } = setup("barge_in");
+    const c = byDir(data.mediaCapture, "caller");
+    const d = byDir(data.mediaCapture, "callee");
+    c[2].payload = d[1].payload.slice();
+    c[2].speech = {
+      speechCandidate: true,
+      echoChecked: false,
+      likelyEcho: false,
+    };
+    const res = assessRecovery(trigger, data, 68, readback);
+    assert.equal(res.ok, false);
+    assert.equal(res.lastSuccessfulStage, "fault");
+    assert.equal(res.firstFailedStage, "recovery");
+    assert.equal(res.reason, "missing_recovery_proof");
+    assert.equal(res.cleanup, "clean");
+  }
+  {
+    const { trigger, data } = setup("barge_in");
+    byDir(data.mediaCapture, "caller")[1].speech.echoChecked = false;
+    const res = assessRecovery(trigger, data, 68, readback);
+    assert.equal(res.ok, true);
+    assert.equal(res.lastSuccessfulStage, "cleanup");
+    assert.equal(res.recoveryMs, 40);
+  }
+});
+
 for (const [kind, selfReported] of [
   ["rtp_loss", { type: "packet_loss", lostPacketCount: 1 }],
   ["rtp_jitter", { type: "packet_jitter", jitterMs: 0.96875 }],

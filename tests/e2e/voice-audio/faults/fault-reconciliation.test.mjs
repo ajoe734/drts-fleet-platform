@@ -10,7 +10,7 @@ import {
   sweepFaultLedger,
 } from "./fault-execution.mjs";
 import { assessRtpFaultMedia } from "./fault-media-evidence.mjs";
-import { scheduleFaults } from "./fault-policy.mjs";
+import { assessRecovery, scheduleFaults } from "./fault-policy.mjs";
 import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
 function schedule(overrides = {}) {
@@ -3479,3 +3479,273 @@ for (const kind of ["barge_in", "echo"]) {
     assert.equal(h.calls.length, 1);
   });
 }
+
+test("PR #4181 rework: all three formal entry points enforce findings 1-5 with deterministic replay", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const oldId = "3".repeat(64);
+  const oldGen = 7;
+  const newId = "9".repeat(64);
+  const newGen = 8;
+  const thirdId = "7".repeat(64);
+  const callIdHash = "a".repeat(64);
+  const sortCap = (cap) => {
+    cap.packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  };
+
+  async function runCase(label, kind, mutateCap, opts = {}) {
+    // Entry 1 & 2: assessRecovery -> assessExecutedRecovery
+    const execH = buildRestartConversationHarness(kind, 45);
+    const execRecord = await execH.send().promise;
+    assert.equal(execRecord.status, "succeeded", label);
+    assert.equal(execH.calls.length, 1, label);
+
+    // Entry 3: independent lost-reply restart reconcileFault
+    const restartH = buildRestartConversationHarness(kind, 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+
+    const cap = execH.makeCapture({ faultEventMs: 60 });
+    if (kind === "echo") {
+      const c = byDir(cap, "caller");
+      c[3].speech = {
+        ...c[3].speech,
+        referencePlaybackIdHash: oldId,
+        referencePlaybackGeneration: oldGen,
+      };
+      c[5].speech = {
+        ...c[5].speech,
+        referencePlaybackIdHash: oldId,
+        referencePlaybackGeneration: oldGen,
+      };
+    }
+    if (mutateCap) mutateCap(cap);
+
+    const observed = execH.makeObserved(cap, {
+      faultAtMs: opts.faultAtMs ?? 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (opts.recoveryExtra) {
+      Object.assign(observed.recovery, opts.recoveryExtra);
+    }
+
+    const rPolicy = assessRecovery(
+      execH.trigger,
+      observed,
+      120,
+      {},
+      {
+        dispatchedAtMs: 45,
+      },
+    );
+    const rExec = assessExecutedRecovery(
+      execRecord,
+      execH.trigger,
+      observed,
+      120,
+      {},
+    );
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: restartH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() => "never").promise;
+    assert.equal(restartH.calls.length, 1, label);
+    // Replay determinism check on policy entry
+    assert.deepEqual(
+      assessRecovery(execH.trigger, observed, 120, {}, { dispatchedAtMs: 45 }),
+      rPolicy,
+      label,
+    );
+    return { rPolicy, rExec, rRestart };
+  }
+
+  for (const [label, mutate] of [
+    [
+      "F1a_echo_wrong_gen",
+      (cap) => {
+        byDir(cap, "caller")[5].speech.referencePlaybackGeneration = newGen;
+      },
+    ],
+    [
+      "F1b_echo_third_999",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[5].speech.referencePlaybackIdHash = thirdId;
+        c[5].speech.referencePlaybackGeneration = 999;
+      },
+    ],
+    [
+      "F1c_echo_future_at_100",
+      (cap) => {
+        byDir(cap, "callee")[5].attribution = {
+          callIdHash,
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+        };
+        const c = byDir(cap, "caller");
+        c[4].payload = new Uint8Array(160).fill(0x35);
+        c[4].speech = {
+          speechCandidate: true,
+          echoChecked: true,
+          likelyEcho: false,
+          referencePlaybackIdHash: newId,
+          referencePlaybackGeneration: newGen,
+        };
+      },
+    ],
+    [
+      "F1d_echo_8_to_7",
+      (cap) => {
+        byDir(cap, "callee")[3].attribution = {
+          callIdHash,
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+        };
+      },
+    ],
+    [
+      "F2a_echo_c5_eq_c3",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[5].payload = c[3].payload.slice();
+      },
+    ],
+    [
+      "F2b_echo_c3_eq_c5",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = c[5].payload.slice();
+      },
+    ],
+    [
+      "F5_echo_delete_recovery_speech",
+      (cap) => {
+        delete byDir(cap, "caller")[5].speech;
+      },
+    ],
+  ]) {
+    const { rPolicy, rExec, rRestart } = await runCase(label, "echo", mutate);
+    for (const r of [rPolicy, rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.lastSuccessfulStage, "fault", label);
+      assert.equal(r.firstFailedStage, "recovery", label);
+      assert.equal(r.reason, "missing_recovery_proof", label);
+      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(rRestart.ok, false, label);
+    assert.equal(rRestart.status, "unknown", label);
+    assert.equal(rRestart.reason, "missing_recovery_proof", label);
+  }
+
+  // F3: barge_in reordered pre-dispatch frame
+  {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      "F3_barge_in_reordered_pre_dispatch",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].arrivalMs = 52;
+        c[4].arrivalMs = 40;
+        sortCap(cap);
+      },
+      { faultAtMs: 55 },
+    );
+    for (const r of [rPolicy, rExec]) {
+      assert.equal(r.ok, false);
+      assert.equal(r.firstFailedStage, "fault");
+      assert.equal(r.reason, "fault_before_dispatch");
+      assert.equal(r.cleanup, "clean");
+    }
+    assert.equal(rRestart.ok, false);
+    assert.equal(rRestart.status, "unknown");
+    assert.equal(rRestart.reason, "fault_before_dispatch");
+  }
+
+  // F4: barge_in unchecked recovery speech
+  {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      "F4_barge_in_unchecked_recovery_speech",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[4].payload = byDir(cap, "callee")[1].payload.slice();
+        c[4].speech = {
+          speechCandidate: true,
+          echoChecked: false,
+          likelyEcho: false,
+        };
+      },
+    );
+    for (const r of [rPolicy, rExec]) {
+      assert.equal(r.ok, false);
+      assert.equal(r.lastSuccessfulStage, "fault");
+      assert.equal(r.firstFailedStage, "recovery");
+      assert.equal(r.reason, "missing_recovery_proof");
+      assert.equal(r.recoveryMs, 80);
+      assert.equal(r.cleanup, "clean");
+    }
+    assert.equal(rRestart.ok, false);
+    assert.equal(rRestart.status, "unknown");
+    assert.equal(rRestart.reason, "missing_recovery_proof");
+  }
+
+  // Positive control 1: echo clean 7 -> 8 transition with explicit recovery reference
+  {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      "CTRL_echo_clean_7_to_8",
+      "echo",
+      (cap) => {
+        for (const p of byDir(cap, "callee")) {
+          if (p.arrivalMs >= 80) {
+            p.attribution = {
+              callIdHash,
+              playbackIdHash: newId,
+              playbackGeneration: newGen,
+            };
+          }
+        }
+        byDir(cap, "caller")[5].speech = {
+          ...byDir(cap, "caller")[5].speech,
+          referencePlaybackIdHash: newId,
+          referencePlaybackGeneration: newGen,
+        };
+      },
+      { recoveryExtra: { playbackIdHash: newId, playbackGeneration: newGen } },
+    );
+    assert.equal(rPolicy.ok, true);
+    assert.equal(rExec.ok, true);
+    assert.equal(rRestart.ok, true);
+    assert.equal(rRestart.status, "succeeded");
+  }
+
+  // Positive control 2: barge_in onset echoChecked=false with verified recovery
+  {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      "CTRL_barge_in_onset_unchecked",
+      "barge_in",
+      (cap) => {
+        byDir(cap, "caller")[3].speech.echoChecked = false;
+      },
+    );
+    assert.equal(rPolicy.ok, true);
+    assert.equal(rExec.ok, true);
+    assert.equal(rRestart.ok, true);
+    assert.equal(rRestart.status, "succeeded");
+  }
+});
