@@ -137,6 +137,7 @@ function snapshot({
   task = fixTaskId,
   missing = false,
   extra = false,
+  runSuffix = "",
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -487,7 +488,7 @@ function snapshot({
     const fullRecord = {
       ...record,
       caseId,
-      runIdHash: hash(`${runKey}-run`),
+      runIdHash: hash(`${runKey}-run${runSuffix}`),
       scopeSha256: pins.scopeSha256,
     };
     const caseSha256 = manifestSha256(fullRecord);
@@ -629,6 +630,13 @@ it.each(["lost failure", "changed profile"])(
     expect(drift.finding).toEqual(originalReview.finding);
     const consistency = drift.review.scopeConsistency;
     expect(consistency).toBeDefined();
+    expect(originalReview.review.scopeConsistency.cases).toContainEqual(
+      expect.objectContaining({
+        caseId,
+        status: "matched",
+        groups: [expect.objectContaining({ runBinding: "matched", gaps: [] })],
+      }),
+    );
     expect(consistency.cases).toHaveLength(86);
     expect(JSON.stringify(consistency)).not.toContain("private-alternate");
     const row = consistency.cases.find(
@@ -659,6 +667,52 @@ it.each(["lost failure", "changed profile"])(
     }
   },
 );
+
+it("separates run hashes from equal times and formal statuses", async () => {
+  const audio = snapshot();
+  const changed = attemptsFrom(snapshot({ runSuffix: "-other" }));
+  const { review } = await check(audio, release(current, current, changed), 0);
+  const row = review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === "VA-L03",
+  );
+  expect(row.audioStatus).toBe("per_scope");
+  expect(
+    row.groups.map((g: { candidateSha: string }) => g.candidateSha),
+  ).toEqual([original, current]);
+  for (const group of row.groups) {
+    expect(group.audio.formalStatuses).toEqual(group.release.formalStatuses);
+    expect(group).toMatchObject({
+      status: "mismatch",
+      runBinding: "unknown",
+      gaps: ["run_id_mismatch"],
+    });
+  }
+});
+
+it("does not trust the surviving history after a duplicate run rejection", async () => {
+  const audio = snapshot();
+  const attempts = attemptsFrom(audio);
+  const duplicate = release(current, current, [...attempts, attempts[0]]);
+  const { review } = await check(audio, duplicate, 0);
+  expect(review.scopeConsistency.gaps).toEqual(["release_audio_rejected"]);
+  expect(
+    review.scopeConsistency.cases.filter(
+      (row: { status: string }) => row.status === "matched",
+    ),
+  ).toEqual([]);
+  expect(
+    review.scopeConsistency.cases.find(
+      (row: { caseId: string }) => row.caseId === "VA-B04",
+    ),
+  ).toMatchObject({
+    status: "unknown",
+    audioStatus: "passed",
+    releaseD2: { verified: false, unexecuted: true, status: "not_run" },
+    groups: [
+      { runBinding: "unknown", release: { formalStatuses: ["passed"] } },
+    ],
+  });
+});
 
 it("keeps the exact two-case retest when only the release SHA changes", async () => {
   const audio = snapshot();
@@ -761,17 +815,38 @@ it("keeps paired history unknown for missing, inconsistent and unreadable freeze
   const unreadable = await check(audio, directory(), 2);
   expect(unreadable.finding.gaps).toContain("release_input_error");
   expect(unreadable.report).toEqual(absent.report);
+  expect(unreadable.review.scopeConsistency.gaps).toContain(
+    "release_input_error",
+  );
+  expect(unreadable.review.scopeConsistency.cases).toHaveLength(86);
+  expect(
+    unreadable.review.scopeConsistency.cases.find(
+      (row: { caseId: string }) => row.caseId === "VA-B04",
+    ),
+  ).toMatchObject({
+    status: "unknown",
+    releaseD2: null,
+    gaps: ["missing_release_d2"],
+    groups: [{ audio: { latestFormalStatus: "passed" }, release: null }],
+  });
 });
 
 it("preserves the original report's input issues and never credits an incomplete snapshot", async () => {
-  const { report, finding } = await check(
-    snapshot({ missing: true }),
-    release(current),
+  const audio = snapshot({ missing: true });
+  const { report, finding, review } = await check(
+    audio,
+    release(current, current, attemptsFrom(audio)),
     2,
   );
   expect(report.inputIssues).not.toHaveLength(0);
   expect(finding.gaps).toContain("audio_input_error");
   expect(finding.gaps).toContain("unverified_failure_artifacts");
+  expect(review.scopeConsistency.gaps).toEqual(["audio_input_error"]);
+  expect(
+    review.scopeConsistency.cases.some(
+      (row: { status: string }) => row.status === "matched",
+    ),
+  ).toBe(false);
 });
 
 it("retains the full denominator without attempts and propagates fatal reader errors without paths", async () => {
@@ -792,6 +867,23 @@ it("retains the full denominator without attempts and propagates fatal reader er
   ]);
   const empty = await runRefreezeReview([dir]);
   expect(empty.status).toBe(1);
+  const rows = JSON.parse(empty.stdout).refreezeReview.scopeConsistency.cases;
+  expect(
+    rows.filter((row: { status: string }) => row.status === "unknown"),
+  ).toHaveLength(77);
+  expect(
+    rows.filter((row: { status: string }) => row.status === "not_applicable"),
+  ).toHaveLength(9);
+  for (const id of ["VA-A07", "VA-A08"])
+    expect(
+      rows.find((row: { caseId: string }) => row.caseId === id),
+    ).toMatchObject({
+      status: "not_applicable",
+      audioStatus: "not_applicable",
+      releaseD2: null,
+      groups: [],
+      gaps: [],
+    });
   expect(JSON.parse(empty.stdout)).toMatchObject({
     denominator: 86,
     counts: { not_run: 77, not_applicable: 9 },
@@ -826,6 +918,9 @@ it("runs the same two readers at the CLI boundary", () => {
   expect(result.status, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({
     denominator: 86,
-    refreezeReview: { findings: [{ versionStatus: "aligned", fixTaskId }] },
+    refreezeReview: {
+      findings: [{ versionStatus: "aligned", fixTaskId }],
+      scopeConsistency: { denominator: 86 },
+    },
   });
 }, 25000);
