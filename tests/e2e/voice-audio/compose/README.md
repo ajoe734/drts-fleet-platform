@@ -55,7 +55,7 @@ const result = await runLifecycle({
   runId, // non-empty string, unique per invocation
   stages, // [{ id, acquire(ctx), release(resource, info), timeoutMs }, ...]
   scheduler, // { now(), setTimer(delayMs, cb), clearTimer(token) }
-  overallTimeoutMs, // positive integer bound on the whole run
+  overallTimeoutMs, // positive integer budget through resource handoff
   cancellation, // optional createLifecycleCancellation(); caller can cancel() mid-run
   onStageSettled, // optional (report) => void|Promise, called after each stage settles
 });
@@ -66,11 +66,21 @@ const result = await runLifecycle({
   the run's own overall budget even if its own `timeoutMs` is larger, and a
   stage reached after the overall deadline has already elapsed is skipped
   (`overall_deadline_elapsed`) without ever calling `acquire`.
+- **The budget includes the final observer.** After awaiting the last
+  `onStageSettled`, `runLifecycle` can return `ready` only when
+  `settledAtMs < startedAtMs + overallTimeoutMs`. The deadline check and
+  the ready result use the same clock reading. If an otherwise successful
+  run reaches or passes the deadline, the last stage stays `acquired`.
+  The run records `overall_deadline_elapsed` against that stage's ID and
+  unwinds the stack. Both `resources` and `dispose` are then `null`.
 - **The first failure wins.** Once a stage times out, is rejected by its own
   `acquire`, or is cancelled, every later stage is reported `skipped` and
   never attempted. `result.firstFailure` is fixed at that point and is never
   replaced by a later cleanup failure or by the failing stage's own
-  late-arriving settlement.
+  late-arriving settlement. At handoff, an existing failure (including
+  `on_stage_settled_failed`) takes precedence over cancellation, which in
+  turn takes precedence over expiry. A cancelled run still reports
+  `status: "cancelled"` even if an earlier failure owns `firstFailure`.
 - **Reverse-order cleanup on failure.** Everything already in
   `result.stages` as `acquired` is released via its own `stage.release` in
   the reverse of acquisition order. One resource's `release` throwing never
@@ -105,12 +115,12 @@ implementing the same `now`/`setTimer`/`clearTimer` contract (e.g. a thin
 wrapper over real timers); `runLifecycle` never assumes which one it is
 given.
 
-`onStageSettled(report)` is the only seam from which a caller can act
-between two stages — `runLifecycle` otherwise never yields control between
-them. `run.mjs` can use it for progress evidence; the offline tests use it to
-advance the manual scheduler at an exact point between two stages (see "a
-stage reached after the overall deadline already elapsed" in
-`lifecycle.test.mjs`).
+`onStageSettled(report)` receives a private snapshot after each stage.
+The caller can record progress without changing the recorded stage outcome.
+The tests advance the clock here to cover both the next stage's admission
+and the final handoff. The budget limits when ownership can transfer.
+The observer, cleanup and any late acquisitions are still awaited and may
+finish after the deadline.
 
 ## Reuse boundary
 
@@ -160,14 +170,43 @@ composition module and its interface.
 
 ```sh
 d=tests/e2e/voice-audio/compose
-timeout 30s node --test "$d/lifecycle.test.mjs"
-timeout 90s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 30s node --test "$d/lifecycle-final-deadline.test.mjs"
+timeout 30s node --test "$d"/lifecycle*.test.mjs "$d"/resource-pin*.test.mjs
+timeout 30s node --test "$d"/*.test.mjs
+timeout 90s node --expose-gc --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
 timeout 15s node --check "$d/lifecycle.mjs"
-timeout 15s node --check "$d/lifecycle.test.mjs"
+timeout 15s node --check "$d/lifecycle-final-deadline.test.mjs"
 timeout 30s node_modules/.bin/prettier --check "$d"
 timeout 60s node_modules/.bin/eslint "$d" --max-warnings=0
 git diff --check origin/dev...HEAD
 ```
+
+### Final handoff regression (`VOICE-E2E-COMPOSE-001-DEV-8`)
+
+The [seven cases](./lifecycle-final-deadline.test.mjs) call
+[`runLifecycle`](./lifecycle.mjs) with immediate synthetic resources,
+`createManualScheduler()`, a 20 ms stage timeout and a 10 ms overall budget.
+Node v22.23.2 loaded the original module from `git show b3c3cfd6e:tests/e2e/voice-audio/compose/lifecycle.mjs`
+for the comparison. The focused run went from 4 passed and 3 failed (exit 1)
+to 7 passed (exit 0) at `a99325e99`. No cases were skipped.
+
+| Check                                                          | Original result               | Corrected result                                                                                                        |
+| -------------------------------------------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Async final observer at 9, 10 and 11 ms                        | All three returned `ready`    | Only 9 ms transfers ownership. At 10 and 11 ms the run fails and releases once.                                         |
+| Two observers spend 4 and 6 ms from a 50 ms start              | Returned `ready` at 60 ms     | Both snapshots stay isolated. Cleanup attempts B then A once each and records B's release error separately from expiry. |
+| Cancellation, observer rejection and prior acquisition failure | Original first cause retained | Same reasons and error identities after expiry.                                                                         |
+
+The lifecycle and resource pin tests passed 70/70 and the full COMPOSE
+directory passed 91/91 (exit 0). The broader voice run passed 1,262 and
+failed 10 (exit 1, zero skipped). The same ten [media receipt tests](../ci/media-receipt.test.mjs)
+failed on the baseline. [The existing diagnosis](../ci/upload-summary.md)
+describes the JSON array passed to a track analyzer requiring `Uint8Array`.
+
+After Codex review, required CI and merge to `dev`, `VOICE-E2E-COMPOSE-001`
+uses this check through the same `run.mjs` call to `runLifecycle` before
+starting the call timeline. Hosted acceptance stays with that parent task.
+
+### Original verification (`VOICE-E2E-COMPOSE-001-DEV-2`)
 
 18 `node --test` cases in `lifecycle.test.mjs` cover: normal completion with
 idempotent `dispose()`; a plain `acquire` rejection stopping the next stage

@@ -18,6 +18,10 @@ ENV['RCT_USE_RN_DEP'] ||= '1' if podfile_properties['ios.buildReactNativeFromSou
 ENV['RCT_USE_PREBUILT_RNCORE'] ||= '1' if podfile_properties['ios.buildReactNativeFromSource'] != 'true' && podfile_properties['newArchEnabled'] != 'false'
 platform :ios, podfile_properties['ios.deploymentTarget'] || '15.1'
 driver_google_maps_key = ENV.fetch('GOOGLE_MAPS_IOS_KEY', '').strip
+driver_push_enabled = Dir.chdir(File.expand_path('..', __dir__)) do
+  resolver = "require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.extra.driverNativeNotifications.iosConfigured"
+  JSON.parse(Pod::Executable.execute_command('node', ['--print', resolver], true).strip)
+end
 
 prepare_react_native_project!
 
@@ -46,10 +50,25 @@ target 'DRTSDriverApp' do
     ]
   end
 
-  config = use_native_modules!(config_command)
+  if driver_push_enabled
+    $RNFirebaseAsStaticFramework = true
+    use_frameworks! :linkage => :static
+  else
+    use_frameworks! :linkage => podfile_properties['ios.useFrameworks'].to_sym if podfile_properties['ios.useFrameworks']
+    use_frameworks! :linkage => ENV['USE_FRAMEWORKS'].to_sym if ENV['USE_FRAMEWORKS']
+  end
 
-  use_frameworks! :linkage => podfile_properties['ios.useFrameworks'].to_sym if podfile_properties['ios.useFrameworks']
-  use_frameworks! :linkage => ENV['USE_FRAMEWORKS'].to_sym if ENV['USE_FRAMEWORKS']
+  # RNFBMessaging registers for remote notifications on launch, even before JS
+  # imports it. Omit both pods entirely when this build has no matching plist.
+  modules = list_native_modules!(config_command)
+  firebase_packages = %w[@react-native-firebase/app @react-native-firebase/messaging]
+  if driver_push_enabled
+    missing = firebase_packages - modules[:ios_packages].map { |package| package[:name] }
+    raise "Missing driver push modules: #{missing.join(', ')}" unless missing.empty?
+  else
+    modules[:ios_packages].reject! { |package| firebase_packages.include?(package[:name]) }
+  end
+  config = link_native_modules!(modules)
 
   use_react_native!(
     :path => config[:reactNativePath],
@@ -68,5 +87,18 @@ target 'DRTSDriverApp' do
       :mac_catalyst_enabled => false,
       :ccache_enabled => ccache_enabled?(podfile_properties),
     )
+    # As in the passenger app, RNFB imports non-modular React headers.
+    installer.pods_project.targets.each do |pod_target|
+      next unless driver_push_enabled && pod_target.name.start_with?('RNFB')
+      pod_target.build_configurations.each do |build_config|
+        build_config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
+        build_config.build_settings['DEFINES_MODULE'] = 'NO'
+      end
+    end
+    Dir.chdir(File.expand_path('..', __dir__)) do
+      prepare = "require('./app.config.ts').prepareDriverIosPush(process.argv[1], JSON.parse(process.argv[2]))"
+      output = installer.sandbox.root + 'DRTSDriverPush'
+      Pod::Executable.execute_command('node', ['--require', 'tsx/cjs', '--eval', prepare, output.to_s, driver_push_enabled.to_s], true)
+    end
   end
 end

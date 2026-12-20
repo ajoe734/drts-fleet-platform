@@ -133,7 +133,7 @@ function inCallRecord(runNamespaceHash, ids, overrides = {}) {
       channelStartedMs: 100,
       bridgeJoinedMs: 140,
       externalMediaStartedMs: 180,
-      channelEndedMs: 2500,
+      channelEndedMs: 2520,
       timeline: artifact(`ari-${runNamespaceHash}`),
       ...ariOverrides,
     },

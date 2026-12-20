@@ -158,6 +158,20 @@ test("rejects empty, incomplete, duplicate, unqualified or result-derived expect
   }
 });
 
+test("matching collection rows cannot admit a noncanonical path into the plan", () => {
+  for (const file of [
+    root + "/ci.v2/../語音.test.mjs",
+    root + "/ci.v2//語音.test.mjs",
+    root + "/ci.v2/語音.hosted.test.mjs",
+    root + "-other/ci.v2/語音.test.mjs",
+  ]) {
+    const input = selection();
+    input.files.push(file);
+    input.tests.push({ file, namePath: ["check"] });
+    assert.throws(() => buildOfflinePlan(input), /non_offline_file/);
+  }
+});
+
 test("a complete reordered report passes offline with outstanding modules intact", () => {
   const actual = report();
   const before = structuredClone(actual);

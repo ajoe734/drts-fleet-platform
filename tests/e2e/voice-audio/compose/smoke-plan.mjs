@@ -21,9 +21,40 @@ export const SMOKE_STEP_IDS = Object.freeze([
 const NOT_RUN = "not_run";
 const NON_MUTATING_TOOL_LOOP_CHECK = "non_mutating_tool_loop";
 const BOOKING_RECEIPT_CHECK = "booking_receipt";
-const RECEIPT_REUSE_PATTERN = /^same_booking_receipt_as_step_(\d+)$/;
+const BOOKING_HAPPY_PATH_STEP = "booking_happy_path";
+const DISPATCH_READBACK_STEP = "dispatch_readback";
+const RECEIPT_REUSE_CANDIDATE_PATTERN = /same_booking_receipt/i;
+const RECEIPT_REUSE_PATTERN = /^same_booking_receipt_as_step_([1-9]\d*)$/;
+const D1_CONTRACT = "D1_contract_unit";
+const D1_DB = "D1_real_db";
 const D2_LIVE = "D2_formal_composition_live_provider";
+const D4_PILOT = "D4_pilot_cutover";
+const D2_PROFILE_EVIDENCE_CLASS = "D2_sip_audio_live_provider";
+const DISPATCH_POOL = "isolated_dispatch_pool";
+const DISPATCH_OUTBOX_ONLY = "isolated_dispatch_outbox_only";
+const LIVE_EXECUTION_APPROVALS = Object.freeze([
+  "isolated_hosted_runner",
+  "audio_provenance",
+  "live_provider_budget",
+]);
 const PROVIDER_API_FAULT_STEP = "provider_api_fault";
+const PROVIDER_FAULT_D2_CASE_ID = "VA-R06";
+const PROVIDER_FAULT_D1_SUPPORT_CASE_ID = "VA-R04";
+const API_TIMEOUT_FAULT_VARIANT_ID = "d2_api_timeout_fault_variant";
+const PROVIDER_FAULT_D1_EVIDENCE_LEVELS = Object.freeze([D1_CONTRACT, D1_DB]);
+const PROVIDER_FAULT_D1_SUPPORT_APPROVALS = Object.freeze([
+  "isolated_hosted_runner",
+  DISPATCH_OUTBOX_ONLY,
+]);
+const PROVIDER_FAULT_VARIANT_APPROVALS = Object.freeze([
+  ...LIVE_EXECUTION_APPROVALS,
+  DISPATCH_POOL,
+]);
+const PROVIDER_FAULT_REQUIRED_CHECKS = Object.freeze([
+  "live_provider_disconnect_and_recovery",
+  API_TIMEOUT_FAULT_VARIANT_ID,
+  "no_duplicate_side_effect",
+]);
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -43,25 +74,56 @@ function approvalsFor(row, layer) {
   return approvals;
 }
 
+function mapDense(list, errorMessage, mapper) {
+  requireValue(Array.isArray(list), errorMessage);
+  const items = [];
+  for (let index = 0; index < list.length; index += 1) {
+    requireValue(Object.hasOwn(list, index), errorMessage);
+    items.push(mapper(list[index], index));
+  }
+  return items;
+}
+
 function requireKnownApprovals(approvals, approvalRequirements, path) {
-  for (const key of approvals) {
+  for (let index = 0; index < approvals.length; index += 1) {
+    const key = approvals[index];
     requireValue(
-      Object.hasOwn(approvalRequirements, key),
-      `unknown_reference:${path}:${key}`,
+      Object.hasOwn(approvals, index) &&
+        typeof key === "string" &&
+        Object.hasOwn(approvalRequirements, key),
+      `unknown_reference:${path}:${String(key)}`,
     );
   }
 }
 
 function referenceEntry(caseId, layer, role, byId, approvalRequirements) {
-  requireValue(byId.has(caseId), `missing_case:${caseId}`);
+  requireValue(
+    typeof caseId === "string" && caseId.length > 0 && byId.has(caseId),
+    `missing_case:${String(caseId)}`,
+  );
   const row = byId.get(caseId);
+  const requiredEvidenceLevels = mapDense(
+    row.required_evidence_levels,
+    `invalid_evidence_levels:${caseId}`,
+    (level) => {
+      requireValue(
+        typeof level === "string" && level.length > 0,
+        `invalid_evidence_levels:${caseId}`,
+      );
+      return level;
+    },
+  );
+  requireValue(
+    new Set(requiredEvidenceLevels).size === requiredEvidenceLevels.length,
+    `invalid_evidence_levels:${caseId}`,
+  );
   const approvals = approvalsFor(row, layer);
   requireKnownApprovals(approvals, approvalRequirements, caseId);
   requireNotRun(row.harness_status, caseId);
   return {
     case_id: caseId,
     role,
-    required_evidence_levels: [...row.required_evidence_levels],
+    required_evidence_levels: requiredEvidenceLevels,
     execution_status: row.harness_status,
     pending_approvals: [...approvals],
   };
@@ -73,8 +135,10 @@ function variantEntry(variant, byId, approvalRequirements) {
     "unknown_reference:variant_id",
   );
   requireValue(
-    byId.has(variant.reference_case_id),
-    `missing_case:${variant.reference_case_id}`,
+    typeof variant.reference_case_id === "string" &&
+      variant.reference_case_id.length > 0 &&
+      byId.has(variant.reference_case_id),
+    `missing_case:${String(variant.reference_case_id)}`,
   );
   requireValue(
     Array.isArray(variant.unverified_approvals),
@@ -97,9 +161,30 @@ function variantEntry(variant, byId, approvalRequirements) {
 }
 
 function receiptReuseOrders(step) {
-  return step.checks
-    .filter((check) => RECEIPT_REUSE_PATTERN.test(check))
-    .map((check) => Number(RECEIPT_REUSE_PATTERN.exec(check)[1]));
+  const orders = [];
+  for (let index = 0; index < step.checks.length; index += 1) {
+    requireValue(
+      Object.hasOwn(step.checks, index),
+      `invalid_receipt_binding:${step.id}`,
+    );
+    const check = step.checks[index];
+    requireValue(
+      typeof check === "string" && check.trim().length > 0,
+      `invalid_receipt_binding:${step.id}`,
+    );
+    if (!RECEIPT_REUSE_CANDIDATE_PATTERN.test(check)) {
+      continue;
+    }
+    const match = RECEIPT_REUSE_PATTERN.exec(check);
+    requireValue(match !== null, `invalid_receipt_binding:${step.id}`);
+    const order = Number(match[1]);
+    requireValue(
+      Number.isSafeInteger(order),
+      `invalid_receipt_binding:${step.id}`,
+    );
+    orders.push(order);
+  }
+  return orders;
 }
 
 function orderedSteps(smoke) {
@@ -151,14 +236,146 @@ function requireToolLoopPrecedesBooking(plan) {
   }
 }
 
-// Acceptance item 2: step 3 may only reuse step 2's booking receipt. It must
-// not also carry its own booking-creation check, the referenced step must be
-// strictly earlier, and the referenced step must actually create a receipt.
-function requireReceiptReuseIsBinding(plan) {
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// requireKnownApprovals already checked the catalog. Step 9 also needs
+// each role's own set, with every required key present exactly once.
+function requireRoleApprovals(approvals, required, path, scopeError) {
+  requireValue(
+    approvals.every((key) => required.includes(key)),
+    scopeError,
+  );
+  requireValue(
+    approvals.length === required.length &&
+      required.every((key) => approvals.includes(key)),
+    `missing_approval:${path}`,
+  );
+}
+
+function hasValidSmokeOrders(orders) {
+  if (!Array.isArray(orders)) return false;
+  const seen = new Set();
+  for (let index = 0; index < orders.length; index += 1) {
+    if (!Object.hasOwn(orders, index)) return false;
+    const value = orders[index];
+    if (
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > SMOKE_STEP_IDS.length ||
+      seen.has(value)
+    ) {
+      return false;
+    }
+    seen.add(value);
+  }
+  return true;
+}
+
+// Count conflicting references even if another slot is malformed. The
+// binding checks take precedence over the general format error below.
+function hasSmokeOrder(row, order) {
+  const orders = row.smoke_orders;
+  if (!Array.isArray(orders)) return false;
+  for (let index = 0; index < orders.length; index += 1) {
+    if (Object.hasOwn(orders, index) && orders[index] === order) return true;
+  }
+  return false;
+}
+
+function formalCaseIdsForOrder(byId, order) {
+  const d2 = [];
+  const support = [];
+  for (const row of byId.values()) {
+    if (!hasSmokeOrder(row, order)) continue;
+    // Classify every reverse reference, including rows the step omitted.
+    requireValue(
+      Array.isArray(row.required_evidence_levels),
+      `invalid_evidence_levels:${row.case_id}`,
+    );
+    const ids = row.required_evidence_levels.includes(D2_LIVE) ? d2 : support;
+    ids.push(row.case_id);
+  }
+  return { d2, support };
+}
+
+function sameCaseIdSet(actualIds, expectedIds) {
+  if (expectedIds.length === 0 || actualIds.length !== expectedIds.length) {
+    return false;
+  }
+  const expected = new Set(expectedIds);
+  if (expected.size !== expectedIds.length) return false;
+  for (let index = 0; index < actualIds.length; index += 1) {
+    if (!expected.has(actualIds[index])) return false;
+  }
+  return true;
+}
+
+function denseNonEmptyCaseIds(step) {
+  if (!Array.isArray(step?.cases) || step.cases.length === 0) return null;
+  const ids = [];
+  const seen = new Set();
+  for (let index = 0; index < step.cases.length; index += 1) {
+    if (!Object.hasOwn(step.cases, index)) return null;
+    const entry = step.cases[index];
+    const caseId = entry?.case_id;
+    if (typeof caseId !== "string" || caseId.length === 0 || seen.has(caseId)) {
+      return null;
+    }
+    seen.add(caseId);
+    ids.push(caseId);
+  }
+  return ids;
+}
+
+function sameNonEmptyBookingCases(bookingStep, dispatchStep, byId) {
+  const bookingIds = denseNonEmptyCaseIds(bookingStep);
+  const dispatchIds = denseNonEmptyCaseIds(dispatchStep);
+  if (!bookingIds || !dispatchIds || bookingIds.length !== dispatchIds.length) {
+    return false;
+  }
+  for (let index = 0; index < bookingIds.length; index += 1) {
+    if (bookingIds[index] !== dispatchIds[index]) return false;
+    const bookingEntry = bookingStep.cases[index];
+    const dispatchEntry = dispatchStep.cases[index];
+    if (
+      !hasValidSmokeOrders(byId.get(bookingIds[index]).smoke_orders) ||
+      !bookingEntry.required_evidence_levels.includes(D2_LIVE) ||
+      !dispatchEntry.required_evidence_levels.includes(D2_LIVE) ||
+      !bookingEntry.pending_approvals.includes(DISPATCH_POOL) ||
+      !dispatchEntry.pending_approvals.includes(DISPATCH_POOL)
+    ) {
+      return false;
+    }
+  }
+  const booking = formalCaseIdsForOrder(byId, bookingStep.order);
+  const dispatch = formalCaseIdsForOrder(byId, dispatchStep.order);
+  return (
+    booking.support.length === 0 &&
+    dispatch.support.length === 0 &&
+    sameCaseIdSet(bookingIds, booking.d2) &&
+    sameCaseIdSet(dispatchIds, dispatch.d2)
+  );
+}
+
+// Acceptance item 2: step 3 (dispatch_readback) must carry exactly one formal
+// receipt reuse reference pointing at step 2 (booking_happy_path), bind the
+// same non-empty booking case(s) as step 2, and never create its own booking.
+// Any other step carrying receipt reuse checks must likewise avoid creating
+// its own booking, duplicate references, malformed tokens, or out-of-order /
+// non-booking targets.
+function requireReceiptReuseIsBinding(plan, byId) {
   const byOrder = new Map(plan.map((step) => [step.order, step]));
+  const bookingStep = plan.find((step) => step.id === BOOKING_HAPPY_PATH_STEP);
+  requireValue(bookingStep, `missing_smoke_step:${BOOKING_HAPPY_PATH_STEP}`);
+  const dispatchStep = plan.find((step) => step.id === DISPATCH_READBACK_STEP);
+  requireValue(dispatchStep, `missing_smoke_step:${DISPATCH_READBACK_STEP}`);
+
   for (const step of plan) {
     const reuses = receiptReuseOrders(step);
-    if (reuses.length === 0) continue;
+    const isDispatchReadback = step.id === DISPATCH_READBACK_STEP;
+    if (!isDispatchReadback && reuses.length === 0) continue;
     requireValue(
       !step.checks.includes(BOOKING_RECEIPT_CHECK),
       `invalid_receipt_binding:${step.id}`,
@@ -175,32 +392,128 @@ function requireReceiptReuseIsBinding(plan) {
         `invalid_receipt_binding:${step.id}`,
       );
     }
+    requireValue(
+      new Set(reuses).size === reuses.length,
+      `invalid_receipt_binding:${step.id}`,
+    );
+    if (isDispatchReadback) {
+      requireValue(
+        reuses.length === 1 &&
+          reuses[0] === bookingStep.order &&
+          bookingStep.order === step.order - 1 &&
+          sameNonEmptyBookingCases(bookingStep, step, byId),
+        `invalid_receipt_binding:${step.id}`,
+      );
+    }
   }
 }
 
 // Acceptance item 3: step 9 must keep the R06 live-provider disconnect case,
 // the R04 D1-only support evidence, and the API-timeout variant distinct,
 // and must not let R04 drift into the D2 obligation it does not carry.
-function requireProviderFaultScopePreserved(plan) {
+function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   const fault = plan.find((step) => step.id === PROVIDER_API_FAULT_STEP);
   requireValue(fault, `missing_smoke_step:${PROVIDER_API_FAULT_STEP}`);
+  requireValue(
+    expectedD2Profile === D2_PROFILE_EVIDENCE_CLASS,
+    `invalid_provider_fault_scope:${PROVIDER_API_FAULT_STEP}`,
+  );
+
+  // 1. Check VA-R04 first so a D2 promotion still reports d1_scope_drift.
   requireValue(
     fault.support_cases.length === 1,
     `missing_d1_support:${PROVIDER_API_FAULT_STEP}`,
   );
   const [support] = fault.support_cases;
+  const supportRow = byId.get(support.case_id);
   requireValue(
-    !support.required_evidence_levels.includes(D2_LIVE),
+    !support.required_evidence_levels.includes(D2_LIVE) &&
+      supportRow?.prerequisites?.d2 === null &&
+      Array.isArray(supportRow?.unverified_approvals?.d2) &&
+      supportRow.unverified_approvals.d2.length === 0,
     `d1_scope_drift:${support.case_id}`,
   );
+  requireValue(
+    support.case_id === PROVIDER_FAULT_D1_SUPPORT_CASE_ID &&
+      supportRow.smoke_orders?.length === 1 &&
+      sameCaseIdSet(
+        support.required_evidence_levels,
+        PROVIDER_FAULT_D1_EVIDENCE_LEVELS,
+      ) &&
+      supportRow?.prerequisites?.d1_real_db === true &&
+      isPlainObject(supportRow?.prerequisites?.d1_dispatch_outbox),
+    `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
+  );
+  requireRoleApprovals(
+    support.pending_approvals,
+    PROVIDER_FAULT_D1_SUPPORT_APPROVALS,
+    `${support.case_id}:d1`,
+    `d1_scope_drift:${support.case_id}`,
+  );
+
+  // 2. Unique required D2 live-provider disconnect case (VA-R06)
+  requireValue(
+    fault.cases.length === 1,
+    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
+  );
+  const [requiredCase] = fault.cases;
+  const requiredRow = byId.get(requiredCase.case_id);
+  const formal = formalCaseIdsForOrder(byId, fault.order);
+  requireValue(
+    requiredCase.case_id === PROVIDER_FAULT_D2_CASE_ID &&
+      requiredRow.smoke_orders?.length === 1 &&
+      requiredCase.case_id !== support.case_id &&
+      requiredCase.required_evidence_levels.includes(D2_LIVE) &&
+      !requiredCase.required_evidence_levels.includes(D4_PILOT) &&
+      isPlainObject(requiredRow?.prerequisites?.d2) &&
+      requiredRow.prerequisites.d2.profile === expectedD2Profile &&
+      sameCaseIdSet([requiredCase.case_id], formal.d2),
+    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
+  );
+  requireValue(
+    sameCaseIdSet([support.case_id], formal.support),
+    `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
+  );
+  requireRoleApprovals(
+    requiredCase.pending_approvals,
+    LIVE_EXECUTION_APPROVALS,
+    `${requiredCase.case_id}:d2`,
+    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
+  );
+
+  // 3. Unique selectable API-timeout D2 variant bound to VA-R04 (not VA-R06)
   requireValue(
     fault.variants.length === 1,
     `missing_variant:${PROVIDER_API_FAULT_STEP}`,
   );
   const [variant] = fault.variants;
   requireValue(
-    variant.reference_case_id === support.case_id,
+    variant.id === API_TIMEOUT_FAULT_VARIANT_ID,
+    `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
+  );
+  requireValue(
+    variant.reference_case_id === support.case_id &&
+      variant.reference_case_id === PROVIDER_FAULT_D1_SUPPORT_CASE_ID &&
+      variant.reference_case_id !== requiredCase.case_id,
     `invalid_receipt_binding:${variant.id}`,
+  );
+  requireValue(
+    variant.profile === expectedD2Profile,
+    `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
+  );
+  requireRoleApprovals(
+    variant.pending_approvals,
+    PROVIDER_FAULT_VARIANT_APPROVALS,
+    variant.id,
+    `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
+  );
+
+  // 4. Step 9 required checks binding disconnect, timeout variant, and side-effect guard
+  requireValue(
+    PROVIDER_FAULT_REQUIRED_CHECKS.every((check) =>
+      fault.checks.includes(check),
+    ) && new Set(fault.checks).size === fault.checks.length,
+    `missing_checks:${PROVIDER_API_FAULT_STEP}`,
   );
 }
 
@@ -215,7 +528,17 @@ export function buildSmokePlan(caseMap) {
       typeof caseMap.approval_requirements === "object",
     "missing_approval_requirements",
   );
-  const byId = new Map(caseMap.cases.map((row) => [row.case_id, row]));
+  const byId = new Map();
+  for (let index = 0; index < caseMap.cases.length; index += 1) {
+    requireValue(Object.hasOwn(caseMap.cases, index), "missing_cases");
+    const row = caseMap.cases[index];
+    requireValue(
+      typeof row?.case_id === "string" && row.case_id.length > 0,
+      "missing_cases",
+    );
+    requireValue(!byId.has(row.case_id), `duplicate_case_id:${row.case_id}`);
+    byId.set(row.case_id, row);
+  }
   const ordered = orderedSteps(caseMap.smoke);
 
   const plan = ordered.map((step) => {
@@ -224,26 +547,34 @@ export function buildSmokePlan(caseMap) {
       Array.isArray(step.checks) && step.checks.length > 0,
       `missing_checks:${step.id}`,
     );
-    const cases = step.d2_case_ids.map((caseId) =>
-      referenceEntry(
-        caseId,
-        "d2",
-        "required",
-        byId,
-        caseMap.approval_requirements,
-      ),
+    const cases = mapDense(
+      step.d2_case_ids,
+      `missing_case:${step.id}`,
+      (caseId) =>
+        referenceEntry(
+          caseId,
+          "d2",
+          "required",
+          byId,
+          caseMap.approval_requirements,
+        ),
     );
-    const supportCases = step.d1_support_case_ids.map((caseId) =>
-      referenceEntry(
-        caseId,
-        "d1",
-        "d1_support",
-        byId,
-        caseMap.approval_requirements,
-      ),
+    const supportCases = mapDense(
+      step.d1_support_case_ids,
+      `missing_case:${step.id}`,
+      (caseId) =>
+        referenceEntry(
+          caseId,
+          "d1",
+          "d1_support",
+          byId,
+          caseMap.approval_requirements,
+        ),
     );
-    const variants = (step.d2_variants ?? []).map((variant) =>
-      variantEntry(variant, byId, caseMap.approval_requirements),
+    const variants = mapDense(
+      step.d2_variants ?? [],
+      `missing_variant:${step.id}`,
+      (variant) => variantEntry(variant, byId, caseMap.approval_requirements),
     );
     return {
       order: step.order,
@@ -257,8 +588,18 @@ export function buildSmokePlan(caseMap) {
   });
 
   requireToolLoopPrecedesBooking(plan);
-  requireReceiptReuseIsBinding(plan);
-  requireProviderFaultScopePreserved(plan);
+  requireReceiptReuseIsBinding(plan, byId);
+  requireProviderFaultScopePreserved(
+    plan,
+    byId,
+    caseMap.d2_profile?.evidence_class,
+  );
+  for (const row of byId.values()) {
+    requireValue(
+      hasValidSmokeOrders(row.smoke_orders),
+      `invalid_smoke_orders:${row.case_id}`,
+    );
+  }
 
   return plan;
 }

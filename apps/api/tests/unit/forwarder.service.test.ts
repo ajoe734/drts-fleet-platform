@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type {
+  ForwardedOrderAcceptRelayClaim,
+  ForwardedOrderRecord,
+} from "@drts/contracts";
+
+import type { PersistForwarderChanges } from "../../src/modules/forwarder/forwarder.repository";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
+import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import {
   GRAB_TAIWAN_PLATFORM_CODE,
@@ -100,13 +107,18 @@ function createForwarderRepositoryMock() {
       forwardedOrders: [],
       adapterHealth: [],
     })),
-    persistChanges: vi.fn(async () => undefined),
-    findOrderByIdentity: vi.fn(async () => null),
+    persistChanges: vi
+      .fn<(changes: PersistForwarderChanges) => Promise<void>>()
+      .mockResolvedValue(undefined),
+    findOrderByIdentity: vi.fn(
+      async (): Promise<ForwardedOrderRecord | null> => null,
+    ),
     reportPersistenceFailure: vi.fn(),
   };
 }
 
 function createService(options?: {
+  auditService?: AuditNotificationService;
   adapter?: ForwarderAdapterInterface;
   eligibleDriverIds?: string[];
   eligibleCandidatesResolver?: (serviceBucket: string) => Array<{
@@ -139,7 +151,7 @@ function createService(options?: {
       (vehicleId: string) => DEFAULT_VEHICLE_LICENSE_TYPES[vehicleId] ?? null,
     ),
   };
-  const auditNotificationService = {
+  const auditNotificationService = options?.auditService ?? {
     recordAuditLog: vi.fn(),
   };
   const adapter = options?.adapter ?? createAdapter();
@@ -1916,6 +1928,571 @@ describe("ForwarderService", () => {
       },
     );
     expect(stdBroadcast.candidateDriverIds).toEqual([driverId]);
+  });
+
+  describe("acceptForwardedOrder second repository read", () => {
+    function gate() {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    }
+
+    const driverId = "driver-001";
+    function accept(
+      controller: ForwarderController,
+      id: string,
+      requestId: string,
+    ) {
+      return controller.acceptForwardedOrder(
+        id,
+        {
+          authMode: "bootstrap_headers",
+          actorType: "driver_user",
+          actorId: driverId,
+          realm: "driver",
+          tenantId: null,
+          roleFamilies: ["driver"],
+          roles: ["driver"],
+          scopes: ["driver:write"],
+          requestId: null,
+        },
+        { expectedOfferEpoch: 1 },
+        requestId,
+      );
+    }
+
+    const uncertain = {
+      status: 502,
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      response: { error: { details: { persisted: false } } },
+    };
+
+    async function setup(
+      writes:
+        | "ok"
+        | "fallback only"
+        | "both fail"
+        | "visible fallback fails" = "ok",
+    ) {
+      let row: ForwardedOrderRecord | null = null;
+      const pendingVisible = gate();
+      const writeAck = gate();
+      const fallbackVisible = gate();
+      const fallbackAck = gate();
+      const repository = {
+        ...createForwarderRepositoryMock(),
+        isEnabled: () => true,
+        withTransaction: async () => ({ executed: false }),
+        findOrderByMirrorId: async () => structuredClone(row),
+        claimAcceptRelay: async (claim: ForwardedOrderAcceptRelayClaim) => {
+          row!.acceptRelayClaim = {
+            ...claim,
+            state: "claimed",
+            claimedAt: row!.updatedAt,
+          };
+          return "acquired";
+        },
+        markAcceptRelayDispatched: async () => {
+          row!.acceptRelayClaim!.state = "dispatched";
+          return structuredClone(row);
+        },
+      };
+      repository.findOrderByIdentity.mockImplementation(async () =>
+        structuredClone(row),
+      );
+      repository.persistChanges.mockImplementation(
+        async ({ forwardedOrders }) => {
+          if (!forwardedOrders?.[0]) return;
+          const next = forwardedOrders[0];
+          if (writes === "both fail" && next.status === "sync_failed")
+            throw new Error("fallback failed");
+          row = structuredClone(next);
+          if (
+            row.status === "sync_failed" &&
+            writes === "visible fallback fails"
+          ) {
+            fallbackVisible.release();
+            await fallbackAck.promise;
+            throw new Error("fallback ACK lost");
+          }
+          if (row.status === "accept_pending") {
+            pendingVisible.release();
+            await writeAck.promise;
+            if (writes !== "ok") throw new Error("write ACK lost");
+          }
+        },
+      );
+      const adapter = createAdapter();
+      function instance() {
+        const auditService = new AuditNotificationService();
+        const { service } = createService({
+          adapter,
+          auditService,
+          eligibleDriverIds: [driverId],
+          forwarderRepository: repository,
+        });
+        return {
+          service,
+          auditService,
+          controller: new ForwarderController(service, auditService),
+        };
+      }
+      const { service, auditService, controller } = instance();
+      const { mirrorOrderId: id } = await service.ingestExternalOrder({
+        platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+        externalOrderId: "second-read",
+        payload: { serviceBucket: "standard_taxi" },
+      });
+      await service.broadcastOrder(id, { candidateDriverIds: [driverId] });
+      return {
+        service,
+        auditService,
+        controller,
+        instance,
+        fallbackVisible,
+        fallbackAck,
+        adapter,
+        repository,
+        id,
+        pendingVisible,
+        writeAck,
+        read: () => structuredClone(row!),
+        holdColdRead() {
+          const captured = gate();
+          const resume = gate();
+          vi.spyOn(repository, "findOrderByMirrorId").mockImplementationOnce(
+            async () => {
+              const snapshot = structuredClone(row);
+              captured.release();
+              await resume.promise;
+              return snapshot;
+            },
+          );
+          return { captured: captured.promise, release: resume.release };
+        },
+      };
+    }
+
+    async function startRelay(
+      controller: ForwarderController,
+      adapter: ForwarderAdapterInterface,
+      id: string,
+    ) {
+      const entered = gate();
+      const dispatch = gate();
+      vi.mocked(adapter.accept).mockImplementationOnce(
+        async ({ externalOrderId }) => {
+          entered.release();
+          await dispatch.promise;
+          return {
+            acknowledged: true,
+            platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+            externalOrderId,
+            detail: "ok",
+          };
+        },
+      );
+      const first = accept(controller, id, "first");
+      await entered.promise;
+      return { first, dispatch };
+    }
+
+    it.each([
+      ["first", "pending", false],
+      ["first", "pending", true],
+      ["first", "fallback", false],
+      ["second", "fallback", false],
+      ["second", "fallback", true],
+    ] as const)(
+      "waits for ACK when the %s service read sees %s (intervening GET %s)",
+      async (readNumber, phase, interveningGet) => {
+        const {
+          controller,
+          service,
+          adapter,
+          repository,
+          id,
+          read,
+          pendingVisible,
+          writeAck,
+          fallbackVisible,
+          fallbackAck,
+        } = await setup(
+          phase === "pending" ? "both fail" : "visible fallback fails",
+        );
+        const { first, dispatch } = await startRelay(controller, adapter, id);
+        const find = repository.findOrderByIdentity;
+        find.mockImplementationOnce(async () => read()); // controller visibility
+        if (readNumber === "second")
+          find.mockImplementationOnce(async () => read());
+        find.mockImplementationOnce(async () => {
+          const broadcast = read();
+          dispatch.release();
+          await pendingVisible.promise;
+          const pending = read();
+          if (phase === "fallback") {
+            writeAck.release();
+            await fallbackVisible.promise;
+          }
+          if (interveningGet) {
+            await service.getDriverTaskViewForRead(driverId, id);
+            return phase === "pending" ? broadcast : pending;
+          }
+          return read();
+        });
+
+        const second = accept(controller, id, "second");
+        const results = Promise.allSettled([first, second]);
+        const settled = vi.fn();
+        void second.then(settled, settled);
+        await (phase === "pending" ? pendingVisible : fallbackVisible).promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const earlyResponse = settled.mock.calls.length > 0;
+        writeAck.release();
+        fallbackAck.release();
+        await results;
+
+        expect(earlyResponse).toBe(false);
+        await expect(first).rejects.toMatchObject(uncertain);
+        await expect(second).rejects.toMatchObject(uncertain);
+        await expect(accept(controller, id, "retry")).rejects.toMatchObject(
+          uncertain,
+        );
+        expect(service.getOrder(id)).toMatchObject({
+          status: "sync_failed",
+          lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
+        });
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      "both fail",
+      "visible fallback fails",
+      "fallback only",
+      "ok",
+    ] as const)(
+      "merges a delayed cold POST lookup after the first POST settles (%s)",
+      async (writes) => {
+        const fixture = await setup(writes);
+        const {
+          instance,
+          id,
+          adapter,
+          holdColdRead,
+          pendingVisible,
+          writeAck,
+          fallbackAck,
+          read,
+        } = fixture;
+        const { service, controller } = instance();
+        const firstRead = holdColdRead();
+        const first = accept(controller, id, "first");
+        await firstRead.captured;
+        const secondRead = holdColdRead();
+        const second = accept(controller, id, "second");
+        await secondRead.captured;
+        firstRead.release();
+        await pendingVisible.promise;
+        writeAck.release();
+        fallbackAck.release();
+        async function checkResult(result: typeof first) {
+          if (writes === "both fail" || writes === "visible fallback fails") {
+            await expect(result).rejects.toMatchObject(uncertain);
+            expect(service.getOrder(id)).toMatchObject({
+              status: "sync_failed",
+              lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
+            });
+          } else {
+            await expect(result).resolves.toMatchObject({
+              data: {
+                outcome: writes === "ok" ? "accept_pending" : "sync_failed",
+                actionReceipt: {
+                  auditId: read().driverActionAudits![0]!.auditId,
+                  requestId: "first",
+                },
+              },
+            });
+          }
+        }
+        await checkResult(first);
+        secondRead.release();
+        await checkResult(second);
+        await checkResult(accept(controller, id, "retry"));
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ["in flight", "ok"],
+      ["in flight", "fallback only"],
+      ["committed", "ok"],
+      ["in flight", "both fail"],
+      ["delayed snapshot", "both fail"],
+      ["delayed snapshot", "fallback only"],
+      ["delayed cold GET", "both fail"],
+      ["delayed cold GET", "fallback only"],
+    ] as const)(
+      "rejoins the same round with the first relay %s and writes %s",
+      async (timing, writes) => {
+        const fixture = await setup(writes);
+        const {
+          instance,
+          adapter,
+          repository,
+          id,
+          pendingVisible,
+          writeAck,
+          read,
+        } = fixture;
+        const coldRead =
+          timing === "delayed cold GET" ? fixture.holdColdRead() : undefined;
+        const { service, controller, auditService } = coldRead
+          ? instance()
+          : fixture;
+        const coldGet =
+          coldRead && service.getDriverTaskViewForRead(driverId, id);
+        await coldRead?.captured;
+        const { first, dispatch } = await startRelay(controller, adapter, id);
+        const snapshots: string[] = [];
+        repository.findOrderByIdentity
+          .mockImplementationOnce(async () => read()) // controller visibility
+          .mockImplementationOnce(async () => {
+            const broadcast = read();
+            snapshots.push(broadcast.status);
+            return broadcast;
+          })
+          .mockImplementationOnce(async () => {
+            dispatch.release();
+            if (timing === "committed") {
+              writeAck.release();
+              await first;
+            } else {
+              await pendingVisible.promise;
+            }
+            const pending = read();
+            snapshots.push(pending.status);
+            if (timing === "delayed snapshot" || coldRead) {
+              // The query saw the pending row, but returns after relay cleanup.
+              writeAck.release();
+              await Promise.allSettled([first]);
+              coldRead?.release();
+              await coldGet;
+            }
+            return pending;
+          });
+        const second = accept(controller, id, "second");
+        const results = Promise.allSettled([first, second]);
+        let settledBeforeAck = false;
+        if (timing === "in flight") {
+          await pendingVisible.promise;
+          // Drain the read's continuations while the writer still awaits its ACK.
+          const settled = vi.fn();
+          void second.then(settled, settled);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          settledBeforeAck = settled.mock.calls.length > 0;
+          writeAck.release();
+        }
+        await results;
+        if (coldGet) expect((await coldGet).localStatus).toBe("sync_failed");
+        expect(snapshots).toEqual(["broadcasted", "accept_pending"]);
+        expect(settledBeforeAck).toBe(false);
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
+        if (writes === "both fail") {
+          for (const result of [first, second]) {
+            await expect(result).rejects.toMatchObject(uncertain);
+          }
+          expect(service.getOrder(id)).toMatchObject({
+            status: "sync_failed",
+            lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
+          });
+          await expect(accept(controller, id, "retry")).rejects.toMatchObject(
+            uncertain,
+          );
+          expect(adapter.accept).toHaveBeenCalledTimes(1);
+          return;
+        }
+        const outcome = writes === "ok" ? "accept_pending" : "sync_failed";
+        const persisted = await repository.findOrderByMirrorId();
+        expect(persisted?.status).toBe(outcome);
+        expect(persisted?.driverActionAudits).toEqual([
+          expect.objectContaining({
+            driverId,
+            offerEpoch: 1,
+            action: "accept",
+            actionName: "relay_driver_accept",
+            requestId: "first",
+            auditId: expect.any(String),
+          }),
+        ]);
+        const auditId = persisted!.driverActionAudits![0]!.auditId;
+        const hot = await accept(controller, id, "retry");
+        const cold = await accept(instance().controller, id, "cold");
+        for (const response of [await first, await second, hot, cold]) {
+          expect(response.data).toMatchObject({
+            outcome,
+            actionReceipt: { auditId, requestId: "first" },
+          });
+        }
+        if (writes === "fallback only") {
+          expect(auditService.getAuditLogsSnapshot()).toContainEqual(
+            expect.objectContaining({
+              actionName: "mark_forwarder_sync_failed",
+              auditId: expect.not.stringMatching(auditId),
+              requestId: "first",
+              resourceId: id,
+            }),
+          );
+        }
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
+        expect(service.getCanonicalAcceptRequestId(id, driverId, 1)).toBe(
+          "first",
+        );
+        await expect(
+          service.relayDriverAccept(id, { driverId }, "direct", 1),
+        ).rejects.toMatchObject({ code: "FORWARDED_ORDER_NOT_BROADCASTED" });
+      },
+    );
+
+    const binding = {
+      action: "accept" as const,
+      actionName: "relay_driver_accept",
+      driverId,
+      offerEpoch: 2,
+      requestId: "original",
+      auditId: "audit-original",
+    };
+    it.each([
+      ["another driver", { acceptedDriverId: "driver-002" }],
+      ["cancelled offer", { status: "cancelled_by_platform" }],
+      ["missing receipt", { driverActionAudits: [] }],
+      [
+        "another driver's receipt",
+        { driverActionAudits: [{ ...binding, driverId: "driver-002" }] },
+      ],
+      [
+        "wrong action",
+        { driverActionAudits: [{ ...binding, action: "reject" }] },
+      ],
+      [
+        "failed sync receipt",
+        {
+          driverActionAudits: [
+            { ...binding, actionName: "mark_forwarder_sync_failed" },
+          ],
+        },
+      ],
+      ["blank audit", { driverActionAudits: [{ ...binding, auditId: " " }] }],
+      [
+        "blank request",
+        { driverActionAudits: [{ ...binding, requestId: "" }] },
+      ],
+      [
+        "prior round receipt",
+        { driverActionAudits: [{ ...binding, offerEpoch: 1 }] },
+      ],
+    ] satisfies [string, Partial<ForwardedOrderRecord>][])(
+      "preserves the conflict for %s",
+      async (_, override) => {
+        const { service, adapter, repository, id, read } = await setup();
+        const broadcast = { ...read(), offerEpoch: 2 };
+        repository.findOrderByIdentity
+          .mockResolvedValueOnce(broadcast)
+          .mockResolvedValueOnce({
+            ...broadcast,
+            status: "accept_pending",
+            acceptedDriverId: driverId,
+            driverActionAudits: [binding],
+            ...override,
+          });
+        await expect(
+          service.acceptForwardedOrder(
+            id,
+            driverId,
+            "retry",
+            broadcast.offerEpoch,
+          ),
+        ).rejects.toMatchObject({ code: "FORWARDED_ORDER_NOT_BROADCASTED" });
+        expect(adapter.accept).not.toHaveBeenCalled();
+      },
+    );
+
+    const receipt = { ...binding, offerEpoch: 1 };
+    describe.each(["first", "second"])(
+      "pending on the %s service read",
+      (phase) => {
+        it.each([
+          ["missing", []],
+          ["blank audit", [{ ...receipt, auditId: " " }]],
+          ["blank request", [{ ...receipt, requestId: " " }]],
+          [
+            "failed sync",
+            [{ ...receipt, actionName: "mark_forwarder_sync_failed" }],
+          ],
+          ["valid", [receipt]],
+        ] satisfies [string, ForwardedOrderRecord["driverActionAudits"]][])(
+          "checks the %s receipt on entry and retry without another relay",
+          async (kind, driverActionAudits) => {
+            const { controller, adapter, repository, id, read, auditService } =
+              await setup();
+            const broadcast = read();
+            const find = repository.findOrderByIdentity;
+            find.mockResolvedValueOnce(broadcast); // controller visibility
+            if (phase === "second") find.mockResolvedValueOnce(broadcast);
+            find.mockResolvedValue({
+              ...broadcast,
+              status: "accept_pending",
+              acceptedDriverId: driverId,
+              updatedAt: new Date(
+                Date.parse(broadcast.updatedAt) + 1,
+              ).toISOString(),
+              driverActionAudits,
+            });
+            const before = auditService.getAuditLogsSnapshot();
+            for (const requestId of ["second", "retry"]) {
+              const response = accept(controller, id, requestId);
+              if (kind === "valid") {
+                await expect(response).resolves.toMatchObject({
+                  data: {
+                    outcome: "accept_pending",
+                    actionReceipt: {
+                      auditId: receipt.auditId,
+                      requestId: receipt.requestId,
+                    },
+                  },
+                });
+              } else {
+                await expect(response).rejects.toMatchObject({
+                  status: 409,
+                  code: "FORWARDED_ORDER_NOT_BROADCASTED",
+                });
+              }
+            }
+            expect(auditService.getAuditLogsSnapshot()).toEqual(before);
+            expect(adapter.accept).not.toHaveBeenCalled();
+          },
+        );
+      },
+    );
+
+    it("rejects a superseded offer before joining a newer receipt", async () => {
+      const { service, adapter, repository, id, read } = await setup();
+      repository.findOrderByIdentity
+        .mockResolvedValueOnce(read())
+        .mockResolvedValueOnce({
+          ...read(),
+          status: "accept_pending",
+          acceptedDriverId: driverId,
+          offerEpoch: 2,
+          driverActionAudits: [binding],
+        });
+      await expect(
+        service.acceptForwardedOrder(id, driverId, "retry", 1),
+      ).rejects.toMatchObject({ code: "FORWARDED_OFFER_SUPERSEDED" });
+      expect(adapter.accept).not.toHaveBeenCalled();
+    });
   });
 
   it("coalesces concurrent same-driver acceptForwardedOrder calls while preserving re-dispatch and failure recovery (R5-G)", async () => {

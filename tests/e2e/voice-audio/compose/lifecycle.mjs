@@ -15,6 +15,8 @@
 // never observe or release each other's resources: isolation is structural,
 // not a check this module has to perform.
 
+import { deserialize, serialize } from "node:v8";
+
 export const STAGE_STATUSES = Object.freeze([
   "acquired",
   "skipped",
@@ -328,6 +330,22 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
   return { outcomePromise, lateHandled };
 }
 
+function observerSnapshot(report) {
+  const { reason } = report;
+  if (typeof reason !== "object" && typeof reason !== "function") {
+    return { ...report };
+  }
+
+  // cancel(why) can supply mutable data shared with firstFailure. Serialize
+  // by value because structuredClone can leave shared memory writable.
+  try {
+    return { ...report, reason: deserialize(serialize(reason)) };
+  } catch {
+    // Still notify once for an opaque cause. Keep the original on the result.
+    return { ...report, reason: "cancelled" };
+  }
+}
+
 // The single entry point this module hands to `run.mjs`. Acquires `stages`
 // in order under a bounded per-stage deadline (`stage.timeoutMs`) and a
 // bounded overall deadline (`overallTimeoutMs`); on the first failure,
@@ -338,11 +356,10 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
 //
 // `onStageSettled(report)` is an optional observability hook invoked (and
 // awaited, if it returns a promise) right after each stage's report is
-// recorded and before the next stage's preconditions are checked. A hook
-// failure stops acquisition without changing the stage's own outcome. `run.mjs`
-// can use it for progress evidence; it is also the only seam from which a
-// caller can safely act between two stages (e.g. advance a test scheduler),
-// since this function otherwise never yields control between them.
+// recorded and before the next stage's preconditions are checked. The hook
+// receives a private snapshot. Its failure stops acquisition without changing
+// the stage's own outcome. `run.mjs` can use it for progress evidence or to
+// act between stages (e.g. advance a test scheduler).
 export async function runLifecycle({
   runId,
   stages,
@@ -388,7 +405,7 @@ export async function runLifecycle({
     if (status !== "acquired") recordFailure(id, reason, stageError);
     if (!onStageSettled) return;
     try {
-      await onStageSettled(report);
+      await onStageSettled(observerSnapshot(report));
     } catch (error) {
       recordFailure(id, "on_stage_settled_failed", error);
     }
@@ -443,26 +460,31 @@ export async function runLifecycle({
     }
   }
 
-  // The final observer has no next stage to check cancellation. Decide who
-  // owns the stack without yielding again. Only a lost race can arrive late.
-  if (!firstFailure && cancellation.cancelled) {
-    recordFailure(acquiredStack.at(-1).id, cancellation.reason ?? "cancelled");
-  }
+  // No next stage checks cancellation or the budget after the final observer.
+  // Use the same instant for the deadline check and the ready handoff.
   if (!firstFailure) {
-    return {
-      runId,
-      status: "ready",
-      startedAtMs,
-      settledAtMs: scheduler.now(),
-      stages: stageReports,
-      firstFailure: null,
-      cleanup: [],
-      lateArrivals: [],
-      resources: new Map(
-        acquiredStack.map((entry) => [entry.id, entry.resource]),
-      ),
-      dispose: createDisposer(acquiredStack),
-    };
+    const lastStageId = acquiredStack.at(-1).id;
+    const settledAtMs = scheduler.now();
+    if (cancellation.cancelled) {
+      recordFailure(lastStageId, cancellation.reason ?? "cancelled");
+    } else if (settledAtMs >= overallDeadlineMs) {
+      recordFailure(lastStageId, "overall_deadline_elapsed");
+    } else {
+      return {
+        runId,
+        status: "ready",
+        startedAtMs,
+        settledAtMs,
+        stages: stageReports,
+        firstFailure: null,
+        cleanup: [],
+        lateArrivals: [],
+        resources: new Map(
+          acquiredStack.map((entry) => [entry.id, entry.resource]),
+        ),
+        dispose: createDisposer(acquiredStack),
+      };
+    }
   }
 
   const [cleanupReports, lateSettled] = await Promise.all([

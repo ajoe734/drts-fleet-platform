@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -11810,15 +11811,26 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
 
     const base = buildPositiveMatrix();
     const repo = new AgencyAccessLogRepository();
+    // Random UUIDs can resemble phone numbers to the receipt scanner.
+    // Keep the repository's named import in sync only during these appends.
+    const uuid = vi.spyOn(crypto, "randomUUID");
     vi.useFakeTimers();
     try {
-      for (const { accessId, occurredAt, ...rest } of base.auditEvidence
-        .records) {
+      syncBuiltinESMExports();
+      for (const [
+        index,
+        { accessId, occurredAt, ...rest },
+      ] of base.auditEvidence.records.entries()) {
         void accessId;
+        const id =
+          `abcdefab-cdef-4abc-8abc-abcdefabcde${index.toString(16)}` as const;
+        uuid.mockReturnValueOnce(id);
         vi.setSystemTime(new Date(occurredAt));
-        await repo.append(rest);
+        expect((await repo.append(rest)).accessId).toBe(id);
       }
     } finally {
+      uuid.mockRestore();
+      syncBuiltinESMExports();
       vi.useRealTimers();
     }
     const page = await repo.list({

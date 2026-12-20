@@ -283,6 +283,9 @@ export function checkPreStart(preStart, path, runNamespaceHash) {
       "loaded module set does not match the pinned required module set",
     );
   }
+  if (preStart.timingTest.module !== PINS.requiredTimingModule) {
+    reasons.push("timing test did not use the pinned timing module");
+  }
   if (preStart.timingTest.timedOut) {
     reasons.push("timing test did not complete within the bounded wait");
   }
