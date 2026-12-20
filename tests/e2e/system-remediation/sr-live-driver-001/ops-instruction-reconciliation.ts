@@ -2,6 +2,7 @@ import {
   PLATFORM_CODES,
   type ActionReceipt,
   type DriverOpsInstruction,
+  type PlatformBindingState,
   type ResourceActionDescriptor,
 } from "@drts/contracts";
 import type { DriverScenarioRecordInput } from "./evidence";
@@ -257,6 +258,63 @@ function aliases(obj: Json, key: string): unknown[] {
   return values;
 }
 
+export function matchesOpsRequest(meta: unknown, requestId: string): boolean {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const requests = aliases(meta as Json, "requestId");
+  return requests.length > 0 && requests.every((id) => id === requestId);
+}
+
+// Only the platform record returned by this mutation owns the offline
+// status. Session, binding and outer readback statuses retain their meanings.
+export function isOfflinePresenceResult(
+  obj: Json,
+  meta: unknown,
+  detail: OpsDetail | null | undefined,
+): boolean {
+  if (!detail || detail.screen.action !== "go_offline") return false;
+  const { screen, instruction } = detail;
+  return (
+    obj.status === "offline" &&
+    aliases(obj, "platformCode").includes(instruction.value.platformCode) &&
+    aliases(obj, "driverId").includes(screen.driverId) &&
+    (matchesOpsRequest(meta, screen.requestId) ||
+      aliases(obj, "actionReceipt").some((copy) =>
+        matchesOpsRequest(copy, screen.requestId),
+      ))
+  );
+}
+
+// computeBindingState can prioritize suspension, reauthentication or
+// adapter health over bound_offline, but bound_online requires a live status.
+const offlineBindingStates = new Set<unknown>([
+  "not_bound",
+  "bound_offline",
+  "reauth_required",
+  "suspended",
+  "incident_hold",
+  "degraded",
+] satisfies PlatformBindingState[]);
+
+function contradictsOfflineWrite(obj: Json, instruction: Instruction): boolean {
+  const platformCodes = aliases(obj, "platformCode");
+  return (
+    platformCodes.some((code) => code !== instruction.platformCode) ||
+    aliases(obj, "driverId").some(
+      (driver) => driver !== instruction.driverId,
+    ) ||
+    aliases(obj, "bindingState").some(
+      (state) => !offlineBindingStates.has(state),
+    ) ||
+    aliases(obj, "canReceiveOrders").some((flag) => flag !== false) ||
+    // The attachment wrapper has a separate readback status (e.g. confirmed).
+    ("status" in obj &&
+      !("observed_at_utc" in obj) &&
+      !("data" in obj) &&
+      (platformCodes.length > 0 || aliases(obj, "actionReceipt").length > 0) &&
+      obj.status !== "offline")
+  );
+}
+
 function checkRetainedResponse(
   { obj, meta, source }: OpsResponseLayer,
   receipt: Json,
@@ -277,14 +335,8 @@ function checkRetainedResponse(
     ) {
       return "OPS_RESOURCE_MISMATCH";
     }
-  } else if (
-    sameCapture &&
-    aliases(obj, "platformCode").some(
-      (code) => code !== instruction.platformCode,
-    )
-  ) {
-    return "OPS_RESOURCE_MISMATCH";
   }
+  let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
   const copies = aliases(obj, "actionReceipt");
   // ApiSuccessEnvelope also permits the receipt on meta itself.
   if (meta) copies.push(...aliases(meta, "actionReceipt"));
@@ -335,12 +387,21 @@ function checkRetainedResponse(
       }
     }
     if (!sameCapture) return "OPS_CAPTURE_MISMATCH";
+    relatedWrite = true;
     if (meta && "timestamp" in meta) {
       const responded = parseUtc(meta.timestamp);
       if (responded === null || responded < created) {
         return "INVALID_OPS_READBACK_TIMELINE";
       }
     }
+  }
+  if (
+    sameCapture &&
+    relatedWrite &&
+    instruction.kind === "go_offline_required" &&
+    contradictsOfflineWrite(obj, instruction)
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
   }
   return null;
 }

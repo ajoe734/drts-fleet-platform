@@ -5,6 +5,7 @@ import { redactPii } from "../shared/pii-redactor";
 import {
   checkOpsDetail,
   checkOpsReadback,
+  isOfflinePresenceResult,
   type OpsDetail,
   type OpsReadback,
   type OpsResponseLayer,
@@ -4834,6 +4835,7 @@ interface SosTimelineContext {
 }
 
 interface StructuredObservationContext {
+  opsDetail?: OpsDetail | null | undefined;
   platform: NativePlatform;
   deviceAlias: string;
   os: string;
@@ -5157,6 +5159,10 @@ function collectOpsLayers(
         "source_platform" in obj ||
         "platformCode" in obj ||
         "platform_code" in obj ||
+        "bindingState" in obj ||
+        "binding_state" in obj ||
+        "canReceiveOrders" in obj ||
+        "can_receive_orders" in obj ||
         (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
     )
     .map(({ obj, meta }) => ({ obj, meta, source }));
@@ -9255,6 +9261,7 @@ function inspectStructuredPayloadObject(
   ctx: StructuredObservationContext,
   metaTsUs: bigint | null,
   options?: {
+    responseMeta?: unknown;
     isAttachmentServerReadback?: boolean;
     isScenarioDetailContainer?: boolean;
     wrapperDepth?: number;
@@ -10421,6 +10428,16 @@ function inspectStructuredPayloadObject(
             ) {
               return "auth_session_not_active";
             }
+          } else if (
+            statusKey === "status" &&
+            container === payload &&
+            isOfflinePresenceResult(
+              container,
+              options?.responseMeta,
+              ctx.opsDetail,
+            )
+          ) {
+            continue;
           } else if (!allowedAuthStatuses.has(normStatus)) {
             return "auth_session_not_active";
           }
@@ -13403,6 +13420,7 @@ function validateStructuredEnvelopeLayers(
         ctx,
         effectiveCeilingUs,
         {
+          responseMeta: obj.meta,
           isAttachmentServerReadback: false,
         },
       );
@@ -13558,7 +13576,7 @@ function validateEmbeddedScenarioContainer(
       env.payload,
       ctx,
       metaTsUs,
-      { isAttachmentServerReadback: false },
+      { isAttachmentServerReadback: false, responseMeta: container.meta },
     );
     if (dataIssue !== null) {
       return dataIssue;
@@ -13756,6 +13774,7 @@ function inspectSingleStructuredObservation(
   }
 
   return inspectStructuredPayloadObject(parsedObs.payload, ctx, metaTsUs, {
+    responseMeta: isRecord(parsedObs.root) ? parsedObs.root.meta : undefined,
     isAttachmentServerReadback: options?.isEmbeddedNonEnvelopeFragment === true,
   });
 }
@@ -20578,6 +20597,11 @@ export function evaluateLiveDriverEvidence(
         : "";
       const detailKey =
         SCENARIO_DETAIL_KEY_MAP[scenarioName as LifecycleScenarioName];
+      const checkedOps =
+        rec.ops_detail === undefined
+          ? null
+          : checkOpsDetail(rec, parseUtcTimestampUs, isValidReferenceId);
+      const opsDetail = typeof checkedOps === "string" ? undefined : checkedOps;
       const pushDetailRec = isRecord(rec.push_detail) ? rec.push_detail : null;
       const sosDetailRec = isRecord(rec.sos_detail) ? rec.sos_detail : null;
       const navDetailRec = isRecord(rec.navigation_detail)
@@ -20701,6 +20725,7 @@ export function evaluateLiveDriverEvidence(
             const structuredIssue = inspectStructuredObservation(
               String(rec[textField]),
               {
+                opsDetail,
                 platform: plat,
                 deviceAlias: scenarioDeviceAlias,
                 os: scenarioOs,
@@ -21366,6 +21391,7 @@ export function evaluateLiveDriverEvidence(
           }
         };
         const embeddedAuthCtx: StructuredObservationContext = {
+          opsDetail,
           platform: plat,
           deviceAlias: scenarioDeviceAlias,
           os: scenarioOs,
@@ -21974,7 +22000,6 @@ export function evaluateLiveDriverEvidence(
 
       // Absent captures are allowed on other rows. Invalid captures already
       // have a diagnostic and cannot be joined to a server receipt.
-      let opsDetail: OpsDetail | null | undefined = null;
       if (rec.opsDetail !== undefined) {
         pushError(
           "INVALID_OPS_DETAIL",
@@ -21983,15 +22008,10 @@ export function evaluateLiveDriverEvidence(
           "Use only the canonical ops_detail for an operations capture.",
         );
       }
-      if (rec.ops_detail !== undefined) {
+      if (checkedOps !== null) {
         opsPlatforms.add(plat);
-        const checked = checkOpsDetail(
-          rec,
-          parseUtcTimestampUs,
-          isValidReferenceId,
-        );
+        const checked = checkedOps;
         if (typeof checked === "string") {
-          opsDetail = undefined;
           pushError(
             checked,
             "background_offline_sos_evidence",
@@ -21999,7 +22019,6 @@ export function evaluateLiveDriverEvidence(
             `Scenario ${compositeKey} cannot establish a completed operations action (${checked}).`,
           );
         } else {
-          opsDetail = checked;
           const { banner, driverId } = checked.screen;
           for (const id of [banner.actionId, banner.auditId]) {
             const key = normalizeUuidRefForComparison(id);
@@ -22746,6 +22765,7 @@ export function evaluateLiveDriverEvidence(
               inspectStructuredObservation(
                 String(parsedArtifact.observed_server_or_recipient),
                 {
+                  opsDetail: ref.opsDetail,
                   platform: ref.platform,
                   deviceAlias: ref.deviceAlias,
                   os: ref.os,
@@ -22853,6 +22873,7 @@ export function evaluateLiveDriverEvidence(
                 inspectStructuredObservation(
                   String(parsedArtifact.observed_client),
                   {
+                    opsDetail: ref.opsDetail,
                     platform: ref.platform,
                     deviceAlias: ref.deviceAlias,
                     os: ref.os,
@@ -23703,6 +23724,7 @@ export function evaluateLiveDriverEvidence(
                   }
                 };
                 const attEmbeddedAuthCtx: StructuredObservationContext = {
+                  opsDetail: ref.opsDetail,
                   platform: ref.platform,
                   deviceAlias: ref.deviceAlias,
                   os: ref.os,
@@ -24265,6 +24287,7 @@ export function evaluateLiveDriverEvidence(
                 }
               }
               const srObsContext: StructuredObservationContext = {
+                opsDetail: ref.opsDetail,
                 platform: ref.platform,
                 deviceAlias: ref.deviceAlias,
                 os: ref.os,
@@ -24391,7 +24414,10 @@ export function evaluateLiveDriverEvidence(
                     srEnvelope.payload,
                     srObsContext,
                     effectiveSrCeilingUs,
-                    { isAttachmentServerReadback: false },
+                    {
+                      isAttachmentServerReadback: false,
+                      responseMeta: sr.meta,
+                    },
                   )
                 : null;
               if (srDataIssue !== null) {
