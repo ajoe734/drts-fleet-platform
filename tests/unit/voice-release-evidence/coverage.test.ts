@@ -682,7 +682,10 @@ it("isolates a foreign ledger non-run and keeps its original status", () => {
 
 // Minimal single-case bundles go through the actual Audio-SIP report and
 // its canonical case map. No synthetic report or injected verdict.
-function audioExample(status: "not_run" | "blocked" | "fail") {
+function audioExample(
+  status: "not_run" | "blocked" | "fail",
+  attemptedAt = "2026-12-14T00:00:00.000Z",
+) {
   const {
     VERSION: version,
     DETERMINISTIC,
@@ -697,7 +700,6 @@ function audioExample(status: "not_run" | "blocked" | "fail") {
   const receipt = input.receipts.find((r) => r.level === d2)!;
   const candidateSha = input.frozen.merge_sha;
   const profile = "media-only-deterministic-fixture";
-  const attemptedAt = "2026-12-14T00:00:00.000Z";
   const scope = {
     candidateSha,
     profile,
@@ -745,7 +747,7 @@ function audioExample(status: "not_run" | "blocked" | "fail") {
   };
   const scopeSha256 = manifestSha256(scope);
   const planSha256 = manifestSha256(plan);
-  const runIdHash = hash("run");
+  const runIdHash = hash(attemptedAt);
   const stage = "SIP_SIGNALING";
   const trace = artifactRef(hash("checkpoint"));
   const record = {
@@ -760,7 +762,7 @@ function audioExample(status: "not_run" | "blocked" | "fail") {
     ...(status === "fail" && {
       execution: {
         startedAt: attemptedAt,
-        endedAt: "2026-12-14T00:00:05.000Z",
+        endedAt: new Date(Date.parse(attemptedAt) + 5000).toISOString(),
         collectorIdHash: hash("collector"),
         hostedExecution: artifactRef(hash("execution")),
         correlation: { attemptIdHash: hash("attempt") },
@@ -876,14 +878,18 @@ it("does not attribute a mismatched ledger scope or duplicate source to F", () =
   });
 });
 
-// Synthetic connected call with two real byte sequences. Only A is named
-// by the bridge and the independent call verification.
-function connectedCall() {
-  const input = example("VA-H08");
-  const row = input.ledger.records.find((r) => r.case_id === "VA-H08")!;
-  const spec = catalog.cases.find((s) => s.case_id === row.case_id)!;
+// Synthetic byte store and call records for the real telephony batch check.
+function phoneCase(
+  id: string,
+  media: string,
+  domain: string[],
+  tools?: string[],
+) {
+  const input = example(id);
+  const row = input.ledger.records.find((r) => r.case_id === id)!;
+  const spec = catalog.cases.find((s) => s.case_id === id)!;
   const receipt = input.receipts.find((r) => r.level === phone)!;
-  const base = "evidence://telephony-dev-fixture/VA-H08/";
+  const base = "evidence://telephony-dev-fixture/" + id + "/";
   const artifact = (
     kind: EvidenceArtifact["kind"],
     ref: string,
@@ -903,28 +909,30 @@ function connectedCall() {
     "manifest://frozen-f4-20261215";
   const audit = artifact(
     "static_audit_report",
-    input.frozen.manifest_ref + "/VA-H08",
+    input.frozen.manifest_ref + "/" + id,
   );
-  row.artifacts = [
-    artifact("tool_execution_trace", base + "trace"),
-    b,
-    a,
-    artifact("db_receipt_snapshot", base + "db"),
-    audit,
-  ];
-  receipt.artifact = a;
+  const trace = artifact("tool_execution_trace", base + "trace");
+  const snapshot = artifact("db_receipt_snapshot", base + "db");
+  row.artifacts = [trace, a, snapshot, audit];
+  for (const r of input.receipts)
+    r.artifact =
+      r.level === phone
+        ? a
+        : row.artifacts.find((x) => x.kind === r.artifact.kind)!;
   row.observed_effects = {
-    dialogue_summary: "connected",
-    tool_calls_observed: spec.reproducible_inputs.expected_tools,
+    dialogue_summary: media,
+    tool_calls_observed: tools ?? spec.reproducible_inputs.expected_tools,
     domain_receipts_verified: [
       "candidate_version=" + row.candidate_sha,
-      "same_attempt_lease_rebind=same_attempt",
-      "db_human_owner=human",
-      "real_media_activation_ack=true",
-      "bidirectional_audio_recording_ref=" + a.immutable_ref,
-      "agent_ui_receipt_view=visible",
+      ...domain,
+      ...(media === "connected"
+        ? [
+            "real_media_activation_ack=true",
+            "bidirectional_audio_recording_ref=" + a.immutable_ref,
+          ]
+        : []),
     ],
-    media_and_handoff_verified: "status=connected",
+    media_and_handoff_verified: "status=" + media,
     negative_assertions_checked: spec.negative_cases.map(
       (_, i) => "negative_" + (i + 1) + "=pass",
     ),
@@ -945,7 +953,24 @@ function connectedCall() {
       expectedRecordingSha256: a.sha256,
     },
   } satisfies CoverageInput["calls"];
-  return { input: { ...input, calls, receipts: [receipt] }, receipt, b, audit };
+  return {
+    input: { ...input, calls },
+    row,
+    receipt,
+    b,
+    audit,
+    call: calls[id]!,
+  };
+}
+
+function connectedCall() {
+  const fixture = phoneCase("VA-H08", "connected", [
+    "same_attempt_lease_rebind=same_attempt",
+    "db_human_owner=human",
+    "agent_ui_receipt_view=visible",
+  ]);
+  fixture.row.artifacts.unshift(fixture.b);
+  return fixture;
 }
 
 it("binds H08 to the recording verified by the call owner regardless of attachment order", () => {
@@ -1252,3 +1277,254 @@ it("does not replace a missing ledger with a positive source or lose a pinned fa
     gaps: expect.arrayContaining(["missing_record"]),
   });
 });
+
+function queuedCall() {
+  const fixture = phoneCase(
+    "VA-H01",
+    "queued",
+    [
+      "raw_audio_ref=evidence://telephony-dev-fixture/VA-H01/audio",
+      "model_handoff_tool_call=true",
+      "queue_receipt=queued",
+    ],
+    [
+      "request_handoff(initiated_by=customer_request,reason_summary=x,customer_goal=y)=queued",
+    ],
+  );
+  Object.assign(fixture.call, {
+    bridgeEstablished: false,
+    ackBeforeBidirectionalMedia: false,
+    bidirectionalMediaConfirmed: false,
+  });
+  return fixture;
+}
+
+it.each([
+  "sameCase",
+  "sameCandidateSha",
+  "sameAttempt",
+  "independentlyReviewed",
+  "recordingDigestMatches",
+] as const)(
+  "requires %s on a recording pin even before a bridge exists",
+  (flag) => {
+    const { input, row, call } = queuedCall();
+    expect(item(input, row.case_id, phone).gaps).toEqual([]);
+    Object.assign(call, { [flag]: false });
+    expect(item(input, row.case_id, phone).gaps).toContain("artifact_binding");
+  },
+);
+
+it("does not let unrelated verification select another queued recording", () => {
+  const { input, row, receipt, b, call } = queuedCall();
+  const withoutPin = { ...input, calls: {} };
+  expect(item(withoutPin, row.case_id, phone).verified).toBe(true);
+  row.artifacts.push(b);
+  expect(item(input, row.case_id, phone).verified).toBe(true);
+  receipt.artifact = b;
+  expect(item(withoutPin, row.case_id, phone).gaps).toContain(
+    "artifact_binding",
+  );
+  Object.assign(call, {
+    sameCandidateSha: false,
+    sameAttempt: false,
+    sameCase: false,
+    independentlyReviewed: false,
+    expectedRecordingSha256: b.sha256,
+  });
+  expect(item(input, row.case_id, phone).gaps).toContain("artifact_binding");
+});
+
+it.each([d2, human])("rejects a G04 audit projected only for %s", (level) => {
+  const input = languageCases();
+  const r = input.receipts.find(
+    (r) => r.case_id === "VA-G04" && r.level === contract,
+  )!;
+  const p = input.langGeo.resolveArtifact(
+    r.case_id,
+    r.artifact.kind,
+    r.artifact.immutable_ref,
+  )!;
+  expect(item(input, r.case_id, contract).verified).toBe(true);
+  p.evidence_levels = [level];
+  expect(item(input, r.case_id, contract).gaps).toContain("artifact_binding");
+  expect(item(input, r.case_id, d2).verified).toBe(true);
+});
+
+function postHangup() {
+  return phoneCase(
+    "VA-R09",
+    "closed",
+    [
+      "call_hangup_and_recording_closure=closed",
+      "operation_terminal_receipt=failed",
+      "notification_or_case_tracking_proof=succeeded",
+      "operation_ref=op_r09_01",
+    ],
+    [
+      "respond_to_confirmation",
+      "get_operation_status(operation_ref=op_r09_01)=succeeded",
+    ],
+  );
+}
+
+it.each([
+  ["R09 failed operation", postHangup],
+  [
+    "H09 failed late receipt",
+    () =>
+      phoneCase(
+        "VA-H09",
+        "connected",
+        [
+          "output_fence_drop_log=true",
+          "owner_changed_rejection=rejected",
+          "preserved_late_receipt_in_agent_ui=failed",
+        ],
+        ["get_operation_status(operation_ref=op_h09_accepted_01)=succeeded"],
+      ),
+  ],
+  [
+    "H10 blocked escalation",
+    () =>
+      phoneCase("VA-H10", "queued", [
+        "contact_ref_source_and_scope=callback_contact",
+        "callback_proposal_and_confirmation=confirmed",
+        "db_durable_callback_receipt=succeeded",
+        "scope_escalation_denial=blocked",
+      ]),
+  ],
+] as const)("honors the telephony verdict for %s", (_, build) => {
+  const { input, row } = build();
+  const result = reconcileReleaseCoverage(input).cases.find(
+    (c) => c.case_id === row.case_id,
+  )!;
+  expect(result.ownerGaps).toEqual([]);
+  expect(result.items.filter((i) => !i.verified)).toEqual([]);
+});
+
+it.each([
+  "notification_or_case_tracking_proof=failed",
+  "operation_terminal_receipt=pending",
+])("keeps the R09 owner veto on %s", (entry) => {
+  const { input, row } = postHangup();
+  row.observed_effects!.domain_receipts_verified.push(entry);
+  const result = reconcileReleaseCoverage(input).cases.find(
+    (c) => c.case_id === row.case_id,
+  )!;
+  expect(result.ownerGaps.length).toBeGreaterThan(0);
+  expect(result.items.some((i) => i.verified)).toBe(false);
+});
+
+it.each([false, true])(
+  "keeps a failed D2 separate from D1 (explicit non-run %s)",
+  (explicit) => {
+    const input = example("VA-R01");
+    const row = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
+    row.status = "failed";
+    row.full_service_still_unverified = true;
+    row.reviewer!.verdict = "rejected";
+    row.observed_effects!.discrepancies = ["provider response timeout"];
+    row.evidence_levels = [d2];
+    row.artifacts = row.artifacts.filter(
+      (a) => a.kind === "tool_execution_trace",
+    );
+    const r = input.receipts.find((r) => r.level === d2)!;
+    r.status = "failed";
+    const receipts: CoverageInput["receipts"] = explicit
+      ? [r, { case_id: row.case_id, level: contract, status: "not_run" }]
+      : [r];
+    const result = reconcileReleaseCoverage({ ...input, receipts }).cases.find(
+      (c) => c.case_id === row.case_id,
+    )!;
+    expect(result.gaps).toContain("status.failed");
+    expect(result.items.find((i) => i.level === d2)?.status).toBe("failed");
+    expect(result.items.find((i) => i.level === contract)).toMatchObject({
+      status: explicit ? "not_run" : "unknown",
+      unexecuted: explicit,
+      verified: false,
+    });
+  },
+);
+
+it.each(["stale", "latest", "missing", "independent"])(
+  "keeps formal audio history with a %s D2 receipt",
+  (binding) => {
+    const { input, receipt } = audioExample("fail");
+    const later = audioExample("blocked", "2026-12-15T00:00:00.000Z");
+    input.audioAttempts.push(...later.input.audioAttempts);
+    if (binding === "latest") receipt.audio = later.receipt.audio!;
+    if (binding === "missing") input.receipts = [];
+    if (binding === "independent") input.receipts = example("VA-R01").receipts;
+    const report = reconcileReleaseCoverage(input);
+    expect(report.audioRejected).toEqual([]);
+    const result = report.cases
+      .find((c) => c.case_id === "VA-R01")!
+      .items.find((i) => i.level === d2)!;
+    expect(result).toMatchObject({
+      audioScopes: [
+        {
+          candidateSha: input.frozen.merge_sha,
+          profile: receipt.audio!.profile,
+          scopeSha256: receipt.audio!.scopeSha256,
+          latestFormalStatus: "blocked",
+          attempts: [
+            {
+              attemptedAt: input.audioAttempts[0]!.attemptedAt,
+              formalStatus: "failed",
+            },
+            {
+              attemptedAt: input.audioAttempts[1]!.attemptedAt,
+              formalStatus: "blocked",
+            },
+          ],
+        },
+      ],
+      verified: binding === "independent",
+    });
+    if (binding === "stale") expect(result.gaps).toContain("audio.unresolved");
+    if (binding === "latest") expect(result.status).toBe("blocked");
+    if (binding === "independent") expect(result.status).toBe("verified");
+  },
+);
+
+it("retains a single formal failure with no receipt", () => {
+  const { input } = audioExample("fail");
+  expect(item({ ...input, receipts: [] }, "VA-R01", d2)).toMatchObject({
+    verified: false,
+    audioScopes: [
+      { latestFormalStatus: "failed", attempts: [{ formalStatus: "failed" }] },
+    ],
+    gaps: expect.arrayContaining(["missing_receipt"]),
+  });
+});
+
+it("checks every explicit candidate_version even before a matching receipt", () => {
+  const input = example("VA-R02");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-R02",
+  )!.observed_effects!;
+  effects.domain_receipts_verified.push(
+    "candidate_version=" + input.frozen.merge_sha,
+  );
+  expect(item(input, "VA-R02", db).verified).toBe(true);
+  effects.domain_receipts_verified.unshift(
+    "candidate_version=" + "e".repeat(40),
+  );
+  expect(item(input, "VA-R02", db).gaps).toContain("candidate_version");
+});
+
+it.each([
+  ["VA-H08", phone, "not_applicable"],
+  ["VA-R05", d2, null],
+  ["VA-R05", d2, "nan_tw_taiwanese"],
+] as const)(
+  "matches the applicable language for %s %s against %s",
+  (id, level, language) => {
+    const input = id === "VA-H08" ? connectedCall().input : example(id);
+    expect(item(input, id, level).verified).toBe(true);
+    input.ledger.records.find((r) => r.case_id === id)!.scope.language_stratum =
+      language;
+    expect(item(input, id, level).gaps).toContain("scope");
+  },
+);
