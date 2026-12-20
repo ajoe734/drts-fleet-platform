@@ -9514,13 +9514,25 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 );
               });
 
-              it("allows a later retry even when the previous attempt has its own observation time", () => {
+              it("keeps a later retry separate from another request's observation time", () => {
                 expectAllowed(
                   runHistoryForIndex(6, (R, _, E) => [
+                    makePriorFailure(R),
                     {
                       ...makePriorFailure(R),
+                      request_id: "REQ-OTHER-01",
                       retry_success: JSON.stringify(E),
                     },
+                  ]),
+                );
+              });
+
+              it("accepts an independent successful response for the same request", () => {
+                expectAllowed(
+                  runHistoryForIndex(6, (R, _, E) => [
+                    makePriorFailure(R),
+                    { request_id: R.requestId, response: { status_code: 204 } },
+                    { response: { status_code: 200 }, body: E },
                   ]),
                 );
               });
