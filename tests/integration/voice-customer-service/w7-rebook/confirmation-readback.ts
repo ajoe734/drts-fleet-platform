@@ -16,7 +16,10 @@ import {
   type RebookProjectionObservation,
 } from "./operation-projection";
 
-type Keys = RebookFollowupKeys & { leaseEpoch: number };
+// Use the verified preflight keys from #4191 and the trusted session lease.
+export type RebookConfirmationKeys = RebookFollowupKeys & {
+  leaseEpoch: number;
+};
 type Role = "cancellation" | "replacement";
 type Presentation = {
   confirmationId: string;
@@ -44,7 +47,7 @@ type Presentation = {
  * after markProposalReadbackCompleted, BEFORE respond_to_confirmation. Never
  * derive either identity or playback boundary from the resulting DB rows. */
 export function captureRebookConfirmation(
-  keys: Keys,
+  keys: RebookConfirmationKeys,
   role: Role,
   { proposal: p, confirmationId, readbackPlaybackId }: Presentation,
   utterance: NativeConfirmationUtterance,
@@ -231,15 +234,19 @@ export async function readRebookConfirmations(
     steps.map(({ proposal }) => proposal.operation_ref),
     steps.map(({ ticket }) => ticket.readback_playback_id),
   ]);
-  strictEqual(rows.length, 1, "expected one confirmation snapshot");
-  return rows[0]!;
+  const [snapshot] = rows;
+  ok(rows.length === 1 && snapshot, "expected one confirmation snapshot");
+  return snapshot;
 }
 
 export type RebookConfirmationObservation = RebookProjectionObservation & {
   confirmationRows: RebookConfirmationRows;
 };
 
-function assertPair(keys: Keys, { cancellation, replacement }: Pair) {
+function assertPair(
+  keys: RebookConfirmationKeys,
+  { cancellation, replacement }: Pair,
+) {
   for (const [role, step] of [
     ["cancellation", cancellation],
     ["replacement", replacement],
@@ -303,7 +310,7 @@ function assertPair(keys: Keys, { cancellation, replacement }: Pair) {
 }
 
 function assertSnapshot(
-  keys: Keys,
+  keys: RebookConfirmationKeys,
   pair: Pair,
   rows: RebookConfirmationRows,
   observation?: RebookProjectionObservation,
@@ -336,7 +343,7 @@ function assertSnapshot(
   );
 
   // V0088 and V0092. Only a successful replacement can own these writes.
-  // The original order and its audit retain their original create identity.
+  // Neither rebook answer may be attached to the original order or audit.
   if (observation?.expected.state === "succeeded") {
     const { intent_id, confirmation_id } = pair.replacement.ticket;
     const order_id = observation.expected.orderId;
@@ -418,14 +425,17 @@ function assertSnapshot(
  * VOICE-W7-REBOOK-PG-20261212, w7-r03-rebook.integration.test.ts:
  * keep both captures. Read armed via readRebookConfirmations(h.read(), pair)
  * immediately before answering the replacement. After each call attach a
- * fresh read to the same #4104 operation observation used by #4191 and #4197.
+ * fresh read as confirmationRows to the same #4104 operation observation
+ * used by assertRebookFollowupSequence and assertReplacementRequirements.
+ * Keep one continuous caller leg for the two distinct answers. The original
+ * journey's commit() hides the presentation and cannot supply these captures.
  * The hosted test must still show #3817's injected command_receipt write
  * throw, the same answer retried, and both responses' own booking_ref.
  * A classified #3887 refusal instead commits consumption and a failure event
  * after ROLLBACK TO SAVEPOINT. It ends this path without a retry.
  */
 export function assertRebookConfirmationSequence(
-  keys: Keys,
+  keys: RebookConfirmationKeys,
   pair: Pair,
   armed: RebookConfirmationRows,
   attempts: readonly RebookConfirmationObservation[],

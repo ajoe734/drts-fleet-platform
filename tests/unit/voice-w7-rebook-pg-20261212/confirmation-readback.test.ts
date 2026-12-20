@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import type { Pool } from "pg";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import {
@@ -361,10 +362,27 @@ describe("VA-B11 per-proposal confirmation readback", () => {
     replay.confirmationRows.confirmations.reverse();
     check();
   });
+
+  it("uses the replacement's own generation when playback advanced after cancellation", async () => {
+    const slot = structuredClone(presented.replacement);
+    slot.utterance.playbackGeneration++;
+    const advanced = { ...pair, replacement: capture("replacement", slot) };
+    const { armed, attempts } = await journey();
+    for (const rows of [armed, ...attempts.map((a) => a.confirmationRows)]) {
+      const ticket = rows.confirmations[1]!;
+      ticket.playback_generation = slot.utterance.playbackGeneration;
+      if (ticket.answer)
+        ticket.answer.playbackGeneration = ticket.playback_generation;
+    }
+    assertRebookConfirmationSequence(keys, advanced, armed, attempts);
+  });
 });
 
 describe("independent presentation and playback boundaries", () => {
   it("binds both identities in a single h.read() query and rejects missing or split results", async () => {
+    expectTypeOf<Pool>().toExtend<
+      Parameters<typeof readRebookConfirmations>[0]
+    >();
     const rows = snapshot("armed");
     const query = vi
       .fn<Parameters<typeof readRebookConfirmations>[0]["query"]>()
@@ -408,6 +426,25 @@ describe("independent presentation and playback boundaries", () => {
     slot.utterance.playbackGeneration++;
     expect(captured).toEqual(pair.replacement);
   });
+
+  it.each(["proposalId", "confirmationId", "readbackPlaybackId"] as const)(
+    "requires separate %s values before comparing database observations",
+    async (field) => {
+      const slot = structuredClone(presented.replacement);
+      const first = presented.cancellation;
+      if (field === "proposalId")
+        slot.proposal.proposalId = first.proposal.proposalId;
+      else {
+        slot[field] = first[field];
+        slot.utterance.confirmationId = slot.confirmationId;
+      }
+      const reused = { ...pair, replacement: capture("replacement", slot) };
+      const { armed, attempts } = await journey();
+      expect(() =>
+        assertRebookConfirmationSequence(keys, reused, armed, attempts),
+      ).toThrow("reused");
+    },
+  );
 
   it.each([
     { status: "consumed" },
