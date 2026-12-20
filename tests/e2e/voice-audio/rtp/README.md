@@ -327,3 +327,36 @@ timeout 15s git diff --check "$base"
 ```
 
 待 Codex2 獨審新候選並核對同版 CI 與 dev 合併結果。原卡 `VOICE-E2E-RTP-001` 仍需以授權 hosted UA 的雙向擷取呼叫 `analyzeBidirectionalCall`，核對同一通話的來源與回程音訊。共用入口由 `VOICE-E2E-COMPOSE-001` 接線，以上離線結果不涵蓋 C05 真實通話驗收。
+
+## VOICE-E2E-RTP-001-DEV-13 雙向 PCMU 封包至分軌 WAV
+
+[packet-codec-roundtrip.test.mjs](./packet-codec-roundtrip.test.mjs) 從兩段 PCM16LE 開始，依序呼叫 [audio-synth.mjs](../sip-to-llm-sim/audio-synth.mjs) 的 `pcm16LeToUlaw`、`packetizeUlaw20ms` 及 [sip-rtp-ua.mjs](../sip-to-llm-sim/sip-rtp-ua.mjs) 的 `encodeRtpPacket`、`decodeRtpPacket`。測試的 `receive` 確認解碼成功後只附加 `{ ...decoded, direction, arrivalMs }`。兩方向依到達時間合併，直接交給 [track-analysis.mjs](./track-analysis.mjs) 的 `analyzeBidirectionalCall`。分軌使用實際解碼的 SSRC、PT、序號、時間戳及負載。marker 在封包層核對。
+
+### 固定向量與驗收結果
+
+基準為本輪抓取的 `origin/dev` `65c7f71423349c0529b14c843e54ba6ed1b90e9c`，已核對包含 #4173（`2cfaac2810efc291f53abed8eab557a0a87083f4`）。既有遺失率測試 4/4 通過。首個雙向案例見 `2eab2dd78a62f8344873c8123cd814d151f7ed7f`，完整測試見 `0b207e26a07189913f22a82a61795b51e4a6495a`。本次補上跨模組回歸，未發現需修改的編解碼器缺陷。
+
+每幀將一個指定樣本與零交替 80 次。caller 的 `1000, 2000, 3000, 4000` 分別對應 μ-law `ce bf b7 af`，解碼為 `988, 1980, 3004, 4092`。callee 的 `-500, -1500, -2500, -3500` 對應 `5c 46 3b 33`，解碼為 `-492, -1500, -2492, -3516`。零對應 `ff`。固定值以 Python 3.12.3 的 `audioop.lin2ulaw`、`audioop.ulaw2lin` 獨立核對，完整 WAV 的 SHA-256 由 `wave` 寫入單聲道 8 kHz、16 位元資料後核對。測試執行時只需 Node.js。
+
+| 情境           | 正式入口與核對結果                                                                                                                                                                                                                                                          |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 雙向乾淨擷取   | 各 4 包，每包 12 bytes 標頭加 160 samples（20 ms）。逐包比對原始 bytes 和解碼欄位，PT 0、首包 marker、兩個不同 SSRC、序號 `65534, 65535, 0, 1`、時間戳 `ffffff00, ffffffa0, 00000040, 000000e0` 均吻合。                                                                    |
+| 缺口與重複     | caller 缺序號 0，重複的 65535 帶不同音訊，保留首次內容。callee 缺 65535 和 0。兩軌分別實收 3、2 包，遺失率 1/4、2/4，原位補 1、2 幀靜音。                                                                                                                                   |
+| 延遲補到       | 補到後兩軌各實收 4 包，遺失率與補值均歸零。caller、callee 各重複 1 包，重排分別為 1、2 包。三種擷取均以 `decodeWavPcm16` 核對每軌 640 個樣本、80 ms、PCM 與完整 WAV 的 SHA-256。補到後兩軌雜湊各自回復至乾淨值。                                                            |
+| 錯誤封包與回程 | 11 bytes 標頭由 `decodeRtpPacket` 回傳 `null`。PT 8 和 159 bytes 負載可解碼，進入 `analyzeBidirectionalCall` 後分別拋出 `unexpected_payload_type`、`invalid_payload_sample_count`。同一回程混用 SSRC 或全為靜音分別拋出 `mixed_ssrc_in_track:callee`、`empty_echo:callee`。 |
+
+Node.js `v22.23.2` 實跑新增 6/6、既有 256/256，合跑 262/262。另以 Vitest `4.1.4` 跑播放截止量測 6/6。各組均為 0 失敗、0 略過，以下命令均退出 0。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+f="$d/packet-codec-roundtrip.test.mjs"
+timeout 30s node --test --test-reporter=spec "$f"
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 30s node --check "$f"
+timeout 60s node_modules/.bin/eslint --max-warnings=0 "$f"
+timeout 60s node_modules/.bin/prettier --check "$f" "$d/README.md"
+timeout 15s git diff --check 65c7f71423349c0529b14c843e54ba6ed1b90e9c
+```
+
+待 Codex2 獨審同一候選、必要 CI 通過並合併 dev 後，將本測試路徑與合併 SHA 交回 `VOICE-E2E-RTP-001`。母卡在 `receive` 所示的接點使用授權環境的真實封包、來源方向及到達時間，再交給 `analyzeBidirectionalCall`。本次只做記憶體內的離線驗證，未啟動 UA、PBX、服務、瀏覽器或容器，不計入 hosted、Asterisk 或 C05 驗收。
