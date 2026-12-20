@@ -4400,6 +4400,60 @@ test("Codex e5a4030: paired and standalone B01 bind readback, utterance and pres
   }
 });
 
+test("Codex f573ca3: B01 requests belong to the matching tool and corrected decisions to one caller leg", () => {
+  const check = (pair, mode, expected) => {
+    const call = pair[mode];
+    call.caseId = "VA-B01";
+    const pairResult = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const direct = verifyConfirmationStopPoint({ ...call, mode });
+    const aggregate = verifyScenarioRun({
+      ...call,
+      confirmation: { ...call, mode },
+      requireCleanTeardown: true,
+    });
+    for (const result of [pairResult[`${mode}Result`], direct, aggregate])
+      assert.equal(result.passed, expected, JSON.stringify(result.reasons));
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const original = c04Pair();
+    check(original, mode, true);
+    for (const mutate of [
+      (e) => {
+        e[6].requestIdHash = "resolve";
+        e[mode === "confirm" ? 17 : 16][
+          mode === "confirm" ? "originatingRequestIdHash" : "requestIdHash"
+        ] = mode === "confirm" ? "resolve" : "respond";
+        if (mode === "reject") e[14].requestIdHash = "other";
+      },
+      (e) => {
+        e[6].requestIdHash = e[14].requestIdHash = "resolve";
+      },
+    ]) {
+      const pair = c04Pair();
+      mutate(pair[mode].events);
+      assert.equal(runTimeline(pair[mode].events).rejections.length, 0);
+      check(pair, mode, false);
+    }
+    const corrected = c04Pair();
+    corrected[mode] = correctedC04(corrected[mode]);
+    const decisions = corrected[mode].events.filter(
+      (e) => e.type === "confirmation_decided",
+    );
+    decisions[0].callerChannelIdHash = "caller-1";
+    decisions[1].callerChannelIdHash = "caller-2";
+    check(corrected, mode, false);
+    decisions[1].callerChannelIdHash = "caller-1";
+    check(corrected, mode, true);
+  }
+  const matched = c04Pair();
+  matched.confirm.events[16].requestIdHash =
+    matched.confirm.events[17].originatingRequestIdHash = "submit";
+  check(matched, "confirm", true);
+});
+
 test("Codex2 a789c014: corrected B01 versions and prepare types bind both entry points", () => {
   const check = (pair, mode, expected) => {
     const call = pair[mode];
@@ -5368,6 +5422,46 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
       "duplicate request without receipt list",
     );
   }
+  // Codex f573ca3: a receipt or decision cannot borrow a resolve request;
+  // a v1 present beginning after its readback cannot be rescued by v2.
+  for (const [label, mutate] of [
+    ["receipt borrows resolve", (e) => {
+      e[6].requestIdHash = e[23].originatingRequestIdHash = "resolve";
+    }],
+    ["decision borrows resolve", (e) => {
+      e[6].requestIdHash = e[20].requestIdHash = "resolve";
+    }],
+    ["late v1 present", (e) => {
+      Object.assign(e[10], {
+        proposalIdHash: "p",
+        proposalVersion: 1,
+        playbackIdHash: "pb1",
+      });
+      e[9].atMs = 11;
+      e[10].atMs = 12;
+      e.sort((a, b) => a.atMs - b.atMs);
+    }],
+    ["different caller leg", (e) => {
+      e[12].callerChannelIdHash = "caller-1";
+      e[20].callerChannelIdHash = "caller-2";
+    }],
+    ["invalid readback ref type", (e) => {
+      e[11].eventRef = 42;
+    }],
+  ]) {
+    const events = structuredClone(original);
+    mutate(events);
+    assert.equal(runTimeline(events).rejections.length, 0, label);
+    assert.equal(check(events), false, label);
+  }
+  const sameChannel = structuredClone(original);
+  sameChannel[12].callerChannelIdHash =
+    sameChannel[20].callerChannelIdHash = "caller-1";
+  assert.equal(check(sameChannel), true);
+  const validRequest = structuredClone(original);
+  validRequest[21].requestIdHash =
+    validRequest[23].originatingRequestIdHash = "submit";
+  assert.equal(check(validRequest), true);
   // Codex2 a3f9d4d: final caller speech and replay requests cannot borrow
   // the previous readback or duplicate a single request in the receipt.
   for (const fields of [
@@ -7665,4 +7759,55 @@ test("Codex 3cb38e5: H08 cannot claim ACK when executor never reached ACK wait",
     }).passed,
     false,
   );
+});
+
+test("Codex f573ca3: independent H08 ACK reference belongs to takeover, not later audio", () => {
+  const opts = {
+    attemptIdHash: "attempt-1",
+    expectedOutcome: "connected",
+    strictNoRejections: true,
+  };
+  const original = [
+    ...readyEvents("A"),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: 40,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: 80,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+  ];
+  for (const ref of [undefined, "evt_h08_takeover", "evt_h08_two_way", "evt_b01_rb"]) {
+    for (const useReducer of [false, true]) {
+      const events = structuredClone(original);
+      if (ref !== undefined) events.at(-1).eventRef = ref;
+      const input = useReducer ? { executionResult: runTimeline(events) } : { events };
+      assert.equal(
+        verifyScenarioRun({
+          caseId: "VA-H08",
+          callIdHash: "A",
+          tools: false,
+          handoff: opts,
+          ...input,
+        }).passed,
+        ref === undefined || ref === "evt_h08_takeover",
+        String(ref),
+      );
+    }
+  }
 });

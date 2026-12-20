@@ -816,6 +816,58 @@ function successfulToolContradictsApi(tool) {
   );
 }
 
+// Optional request IDs are owned by their recorded tool, including a start-
+// only ID. A decision or receipt cannot borrow an ID already assigned to a
+// resolve/prepare/present tool, even if its own response omitted the ID.
+function recordedRequestOwnershipMatches(tools, decisions, receipts = []) {
+  const ownerByRequest = new Map();
+  for (const tool of tools) {
+    for (const id of [tool.startedRequestIdHash, tool.completedRequestIdHash]) {
+      if (id !== undefined) ownerByRequest.set(id, tool);
+    }
+  }
+  for (const tool of tools.filter(
+    (t) => t.name === "respond_to_confirmation" && t.outcome !== "replayed",
+  )) {
+    const decision = decisions.findLast(
+      (d) =>
+        d.sourceIndex < tool.sourceIndex &&
+        d.atMs <= (tool.completedAtMs ?? tool.atMs),
+    );
+    if (!decision || decision.requestIdHash === undefined) continue;
+    if (
+      (tool.requestIdHash !== undefined &&
+        decision.requestIdHash !== tool.requestIdHash) ||
+      (ownerByRequest.has(decision.requestIdHash) &&
+        ownerByRequest.get(decision.requestIdHash) !== tool)
+    )
+      return false;
+  }
+  for (const receipt of receipts) {
+    const id = receipt.originatingRequestIdHash;
+    if (id === undefined) continue;
+    const commit = tools.find(
+      (tool) =>
+        tool.name === "respond_to_confirmation" &&
+        tool.outcome === "committed" &&
+        tool.operationIdHash === receipt.operationIdHash,
+    );
+    if (
+      (commit?.requestIdHash !== undefined && id !== commit.requestIdHash) ||
+      (ownerByRequest.has(id) && ownerByRequest.get(id) !== commit)
+    )
+      return false;
+  }
+  return true;
+}
+
+function consistentCallerChannel(decisions) {
+  const channels = decisions
+    .map((decision) => decision.callerChannelIdHash)
+    .filter((channel) => channel !== undefined);
+  return new Set(channels).size <= 1;
+}
+
 function presentMatchesReadback(tool, readback) {
   return (
     tool.name === "present_confirmation" &&
@@ -1001,6 +1053,14 @@ function readbackProjectionMatches(
 // A case/round reference is optional in independent D1 recordings, but a
 // supplied reference cannot identify a different case or correction round.
 function readbackReferencesMatch(readbacks, caseId) {
+  if (
+    readbacks.some(
+      (readback) =>
+        readback.eventRef !== undefined &&
+        (typeof readback.eventRef !== "string" || !readback.eventRef),
+    )
+  )
+    return false;
   const inferredCaseId =
     caseId ??
     (readbacks.some((readback) => readback.eventRef?.startsWith("evt_c03_"))
@@ -1427,9 +1487,13 @@ export function verifyConfirmationStopPoint({
     const acceptedDecisions = (timeline.acceptedOccurrences ?? [])
       .filter(({ event }) => event.type === "confirmation_decided")
       .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+    const acceptedReceipts = (timeline.acceptedOccurrences ?? [])
+      .filter(({ event }) => event.type === "receipt_committed")
+      .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
     if (
       !readbackReferencesMatch(acceptedReadbacks, caseId) ||
       !distinctRecordedUtterances(acceptedDecisions) ||
+      !consistentCallerChannel(acceptedDecisions) ||
       !executorReadbacksObserved(
         executionResult,
         caseId,
@@ -1456,6 +1520,11 @@ export function verifyConfirmationStopPoint({
     )
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     if (
+      !recordedRequestOwnershipMatches(
+        observedTools,
+        acceptedDecisions,
+        acceptedReceipts,
+      ) ||
       observedTools.some(
         (tool) =>
           !recordedResponseMatches(
@@ -1972,6 +2041,7 @@ export function verifyProposalLifecycle(input = {}) {
   );
   const decisionsFollowReadback =
     distinctRecordedUtterances(lifecycleDecisions) &&
+    consistentCallerChannel(lifecycleDecisions) &&
     lifecycleDecisions
       .filter(
         (event) =>
@@ -2164,6 +2234,13 @@ export function verifyProposalLifecycle(input = {}) {
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
     !readbackReferencesMatch(presentedVersions, input.caseId) ||
+    !recordedRequestOwnershipMatches(
+      acceptedTools,
+      acceptedDecisions,
+      (timeline.acceptedOccurrences ?? [])
+        .filter(({ event }) => event.type === "receipt_committed")
+        .map(({ event, sourceIndex }) => ({ ...event, sourceIndex })),
+    ) ||
     !executorReadbacksObserved(
       executionResult,
       caseId,
@@ -2268,6 +2345,16 @@ export function verifyProposalLifecycle(input = {}) {
           effectTools,
           ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
         ))) ||
+    (hasToolRecording &&
+      presentedVersions.some(
+        (version) =>
+          !acceptedTools.some(
+            (tool) =>
+              presentMatchesReadback(tool, version) &&
+              tool.sourceIndex < version.sourceIndex &&
+              tool.atMs <= version.atMs,
+          ),
+      )) ||
     (hasToolRecording &&
       presentedVersions.some((version) => {
         const prior = presentedVersions.findLast(
@@ -2421,6 +2508,7 @@ function resolveHandoffAttempt(state, callIdHash, attemptIdHash) {
  * D3 real human agent service.
  */
 export function verifyHandoffLifecycle({
+  caseId = null,
   callIdHash,
   attemptIdHash,
   events,
@@ -2523,6 +2611,19 @@ export function verifyHandoffLifecycle({
         reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
       }
     } else if (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED) {
+      // Independent recordings may omit the reference, but an explicitly
+      // named VA-H08 ACK must be the takeover step for this same attempt.
+      if (
+        caseId === "VA-H08" &&
+        timeline.acceptedEvents?.some(
+          (event) =>
+            event.type === "handoff_media_ack" &&
+            event.attemptIdHash === resolvedAttemptId &&
+            event.eventRef !== undefined &&
+            event.eventRef !== "evt_h08_takeover",
+        )
+      )
+        reasons.push(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK);
       // The reducer may have accepted an ACK for this attempt while the
       // executor is still waiting for a different eventRef. Only its guarded
       // target (not a later tap or a pending two-way audio step) decides ACK.
@@ -2695,6 +2796,7 @@ export function verifyScenarioRun({
   const handoffResult = handoff
     ? verifyHandoffLifecycle({
         ...handoff,
+        caseId,
         callIdHash,
         events,
         executionResult,
