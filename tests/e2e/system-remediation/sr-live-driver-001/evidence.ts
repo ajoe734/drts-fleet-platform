@@ -5120,6 +5120,7 @@ function collectOpsLayers(
     value: unknown;
     parent: OpsResponseLayer["meta"];
     isResource: boolean;
+    presenceSummary?: Record<string, unknown>;
     enclosingCaptureConflict?: boolean;
     observedAtUs: bigint | null;
   }> = [{ value: root, parent: null, isResource: false, observedAtUs: null }];
@@ -5189,6 +5190,9 @@ function collectOpsLayers(
         meta,
         source,
         enclosingCaptureConflict,
+        ...(current.presenceSummary && {
+          presenceSummary: current.presenceSummary,
+        }),
         container:
           obj === attachmentReadback
             ? "readback"
@@ -5219,6 +5223,8 @@ function collectOpsLayers(
           value: child,
           parent: key === "server_readback" ? null : meta,
           isResource: key === "data" || key === "task" || key === "order",
+          // The summary identifies its presence rows, never adapter health.
+          ...(key === "presences" && { presenceSummary: obj }),
           enclosingCaptureConflict,
           observedAtUs,
         });

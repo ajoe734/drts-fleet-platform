@@ -273,6 +273,7 @@ export function checkOpsDetail(
 
 export interface OpsResponseLayer {
   source?: Json;
+  presenceSummary?: Json;
   enclosingCaptureConflict?: boolean;
   obj: Json;
   meta: Json | null;
@@ -366,27 +367,61 @@ const offlineBindingStates = new Set<unknown>([
   "degraded",
 ] satisfies PlatformBindingState[]);
 
-function contradictsOfflineState(
-  { obj, container }: OpsResponseLayer,
+function checkPresenceResponse(
+  { obj, container, presenceSummary }: OpsResponseLayer,
   instruction: Instruction,
-): boolean {
+  timeline: OpsTimeline,
+  relatedWrite: boolean,
+  queried: bigint | null | undefined,
+): string | null {
   const platformCodes = aliases(obj, "platformCode");
-  return (
+  const drivers = aliases(obj, "driverId");
+  if (presenceSummary) drivers.push(...aliases(presenceSummary, "driverId"));
+  // A separate request can report either the actionable presence at display
+  // or the persisted result at readback, even in another capture's history.
+  if (
+    !relatedWrite &&
+    ((queried !== timeline.shown && queried !== timeline.readbackAt) ||
+      !drivers.includes(instruction.driverId) ||
+      !platformCodes.includes(instruction.platformCode))
+  ) {
+    return null;
+  }
+  const atDisplay = !relatedWrite && queried === timeline.shown;
+  if (
     platformCodes.some((code) => code !== instruction.platformCode) ||
-    aliases(obj, "driverId").some(
-      (driver) => driver !== instruction.driverId,
-    ) ||
-    aliases(obj, "bindingState").some(
-      (state) => !offlineBindingStates.has(state),
-    ) ||
-    aliases(obj, "canReceiveOrders").some((flag) => flag !== false) ||
+    drivers.some((driver) => driver !== instruction.driverId) ||
     // The attachment wrapper has a separate readback status (e.g. confirmed).
     ("status" in obj &&
       container !== "readback" &&
       !("data" in obj) &&
       (platformCodes.length > 0 || aliases(obj, "actionReceipt").length > 0) &&
-      obj.status !== "offline")
-  );
+      obj.status !== (atDisplay ? "online" : "offline"))
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
+  const bindings = aliases(obj, "bindingState");
+  if (atDisplay) {
+    if (
+      bindings.some(
+        (state) => state === "bound_offline" || state === "not_bound",
+      )
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+    if (
+      aliases(obj, "driverSelfServiceBinding").includes(false) ||
+      contradictsAction(obj, "go_offline")
+    ) {
+      return "OPS_ACTION_NOT_ENABLED";
+    }
+  } else if (
+    bindings.some((state) => !offlineBindingStates.has(state)) ||
+    aliases(obj, "canReceiveOrders").some((flag) => flag !== false)
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
+  return null;
 }
 
 function taskStatuses({ obj, container }: OpsResponseLayer): unknown[] {
@@ -617,7 +652,7 @@ function checkRetainedResponse(
   timeline: OpsTimeline,
   parseUtc: ParseUtc,
 ): string | null {
-  const { created, displayed, readbackAt } = timeline;
+  const { created, displayed } = timeline;
   const { obj, meta, source } = layer;
   const instruction = detail.instruction.value;
   const sameCapture = !source || matchesCapture(source, detail.screen);
@@ -742,18 +777,14 @@ function checkRetainedResponse(
     if (issue) return issue;
   }
   if (instruction.kind === "go_offline_required") {
-    // A separate request can report the same driver/platform snapshot,
-    // even if retained in the history of another event.
-    const sameSnapshot =
-      queried === readbackAt &&
-      aliases(obj, "driverId").includes(instruction.driverId) &&
-      aliases(obj, "platformCode").includes(instruction.platformCode);
-    if (
-      (relatedWrite || sameSnapshot) &&
-      contradictsOfflineState(layer, instruction)
-    ) {
-      return "OPS_RESOURCE_MISMATCH";
-    }
+    const issue = checkPresenceResponse(
+      layer,
+      instruction,
+      timeline,
+      relatedWrite,
+      queried,
+    );
+    if (issue) return issue;
   }
   if (!relatedWrite) return null;
   // Both mutation handlers await the audited write before generating the
