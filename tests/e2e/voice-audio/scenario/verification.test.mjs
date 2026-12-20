@@ -403,6 +403,62 @@ test("rewriting expected_tools leaves executeCase commands identical and only ch
   );
 });
 
+test("F2: pending tool failures must be whitelisted even when allowed_error_codes is empty", () => {
+  const callIdHash = "call-pending-disallowed";
+  const result = compareExpectedTools({
+    caseId: "VA-B01", // canonical allowed_error_codes: []
+    callIdHash,
+    events: [
+      ...readyEvents(callIdHash),
+      ...toolPair(callIdHash, "t1", "resolve_location", 10, 20),
+      ...toolPair(callIdHash, "t2", "prepare_booking", 25, 35),
+      ...toolPair(callIdHash, "t3", "present_confirmation", 40, 45),
+      ...toolPair(
+        callIdHash,
+        "t4",
+        "respond_to_confirmation",
+        50,
+        55,
+        "pending",
+        {
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+        },
+      ),
+    ],
+  });
+  assert.equal(result.passed, false);
+  assert.deepEqual(
+    result.disallowedFailures.map((tool) => tool.errorCode),
+    ["RESOURCE_NOT_ACCESSIBLE"],
+  );
+  assert.ok(
+    result.reasons.includes(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE),
+  );
+
+  const missingCode = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash,
+    events: [
+      ...readyEvents(callIdHash),
+      ...toolPair(callIdHash, "t1", "resolve_location", 10, 20),
+      ...toolPair(callIdHash, "t2", "prepare_booking", 25, 35),
+      ...toolPair(callIdHash, "t3", "present_confirmation", 40, 45),
+      ...toolPair(
+        callIdHash,
+        "t4",
+        "respond_to_confirmation",
+        50,
+        55,
+        "pending",
+      ),
+    ],
+  });
+  assert.equal(missingCode.passed, false);
+  assert.ok(
+    missingCode.reasons.includes(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE),
+  );
+});
+
 test("compareExpectedTools rejects missing, unexpected, open, rejected, and disallowed tool failures", () => {
   const missing = compareExpectedTools({
     caseId: "VA-B01",
@@ -612,6 +668,36 @@ test("C04 confirm and reject pass when reaching proposal, readback, and explicit
   assert.equal(pair.confirmResult.stoppedBeforeConfirmation, false);
   assert.equal(pair.rejectResult.stageReached, "confirmation_rejected");
   assert.equal(pair.rejectResult.stoppedBeforeConfirmation, false);
+});
+
+test("F3: C04 dispatch readback cannot pass without sideEffects or with null/missing counts", () => {
+  const callIdHash = "call-dispatch-readback";
+  const events = buildB01ConfirmEvents(callIdHash);
+  const base = {
+    mode: CONFIRMATION_MODES.CONFIRM,
+    callIdHash,
+    events,
+    requireDispatchReadback: true,
+  };
+  for (const sideEffects of [
+    undefined,
+    null,
+    {},
+    { orderCount: 1, dispatchCount: 1 },
+  ]) {
+    const result = verifyConfirmationStopPoint({ ...base, sideEffects });
+    assert.equal(result.passed, false);
+    assert.ok(
+      result.reasons.includes(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT),
+    );
+  }
+  assert.equal(
+    verifyConfirmationStopPoint({
+      ...base,
+      sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+    }).passed,
+    true,
+  );
 });
 
 test("C04 stopping before proposal or before confirmation decision fails independently even with zero orders", () => {
@@ -1082,6 +1168,77 @@ const baseLease = {
   ownerIdHash: "owner-1",
 };
 
+test("F1: executeAndVerifyCase replays the internal deadline tick for no_answer and proposal expiry", async () => {
+  const handoff = createOfflineDriver("VA-H08", "call-alarm-h08", {
+    verification: {
+      tools: false,
+      handoff: {
+        attemptIdHash: "attempt-1",
+        expectedOutcome: HANDOFF_OUTCOMES.NO_ANSWER,
+      },
+    },
+  });
+  handoff.ready();
+  handoff.audio(6, "utt_h08_01");
+  handoff.event("handoff_requested", 10, { ...baseLease, deadlineMs: 100 });
+  handoff.expire();
+  const h = await handoff.runPromise;
+  assert.equal(h.execution.reason, "no_answer");
+  assert.equal(h.execution.state.handoffs["attempt-1"].state, "expired");
+  assert.equal(h.recordedEvents.at(-1).atMs, 10); // tick is internal, not fabricated evidence
+  assert.equal(h.verification.handoff.passed, true);
+  assert.equal(h.verification.handoff.observedState, "expired");
+  assert.equal(
+    verifyHandoffLifecycle({
+      callIdHash: "call-alarm-h08",
+      events: h.recordedEvents,
+      attemptIdHash: "attempt-1",
+      expectedOutcome: HANDOFF_OUTCOMES.NO_ANSWER,
+    }).passed,
+    false,
+  ); // recorded events alone have no deadline tick
+
+  const proposal = createOfflineDriver("VA-C03", "call-alarm-c03", {
+    verification: {
+      tools: false,
+      proposal: {
+        proposalIdHash: "prop-alarm",
+        expectedFinalDecision: "confirm",
+      },
+      confirmation: { mode: CONFIRMATION_MODES.CONFIRM },
+    },
+  });
+  proposal.ready();
+  proposal.event("proposal_presented", 10, {
+    eventRef: "evt_c03_rb1",
+    proposalIdHash: "prop-alarm",
+    proposalVersion: 1,
+    playbackGeneration: 1,
+    playbackIdHash: "pb-alarm",
+    expiresMs: 100,
+  });
+  // Silence after the readback: the media wait is bounded by v1 expiry.
+  proposal.expire();
+  const p = await proposal.runPromise;
+  assert.equal(p.execution.reason, "expired_proposal");
+  assert.equal(
+    p.execution.state.calls["call-alarm-c03"].proposals["prop-alarm"].expired,
+    true,
+  );
+  assert.equal(p.recordedEvents.at(-1).atMs, 10);
+  assert.equal(p.verification.proposal.finalProposal.expired, true);
+  assert.ok(
+    p.verification.proposal.reasons.includes(
+      VERIFICATION_REASONS.PROPOSAL_EXPIRED,
+    ),
+  );
+  assert.ok(
+    p.verification.confirmation.reasons.includes(
+      VERIFICATION_REASONS.PROPOSAL_EXPIRED,
+    ),
+  );
+});
+
 test("handoff_wait and isolated agent UA answer + bridge ACK pass while never counting as human service", async () => {
   const waitEvents = [
     ...readyEvents("call-h-wait"),
@@ -1322,6 +1479,93 @@ test("handoff rejects answer without media ACK, non-isolated channel, wrong bind
   assert.equal(
     dupAckRes.blockedHandoffEvents[0].code,
     REJECTIONS.DUPLICATE_MEDIA_ACK,
+  );
+});
+
+test("F4: correction requires newer completed readback and increasing playback generation without a final-decision requirement", () => {
+  const callIdHash = "call-corr-v2";
+  const v1 = {
+    proposalIdHash: "prop-v",
+    proposalVersion: 1,
+    playbackIdHash: "pb-1",
+    playbackGeneration: 1,
+  };
+  const corrected = [
+    ...readyEvents(callIdHash),
+    { type: "proposal_presented", atMs: 10, callIdHash, ...v1, expiresMs: 100 },
+    {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash,
+      ...v1,
+      decision: "correct",
+    },
+  ];
+  const options = {
+    callIdHash,
+    proposalIdHash: "prop-v",
+    expectCorrection: true,
+  };
+  const missing = verifyProposalLifecycle({ ...options, events: corrected });
+  assert.equal(missing.passed, false);
+  assert.equal(missing.oldProposalInvalidated, false);
+  assert.ok(
+    missing.reasons.includes(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED),
+  );
+
+  const sameGeneration = [
+    ...corrected,
+    {
+      type: "proposal_presented",
+      atMs: 30,
+      callIdHash,
+      ...v1,
+      proposalVersion: 2,
+      playbackIdHash: "pb-2",
+      expiresMs: 100,
+    },
+  ];
+  const stale = verifyProposalLifecycle({ ...options, events: sameGeneration });
+  assert.equal(stale.passed, false);
+  assert.equal(stale.oldProposalInvalidated, false);
+  assert.ok(
+    stale.reasons.includes(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED),
+  );
+
+  const newGeneration = sameGeneration.map((e) =>
+    e.type === "proposal_presented" && e.proposalVersion === 2
+      ? { ...e, playbackGeneration: 2 }
+      : e,
+  );
+  const noDecision = newGeneration.filter(
+    (e) => e.type !== "confirmation_decided",
+  );
+  const noCorrection = verifyProposalLifecycle({
+    ...options,
+    events: noDecision,
+  });
+  assert.equal(noCorrection.passed, false);
+  assert.ok(
+    noCorrection.reasons.includes(VERIFICATION_REASONS.MISSING_CORRECTION),
+  );
+  const premature = newGeneration.map((e) =>
+    e.type === "proposal_presented" && e.proposalVersion === 2
+      ? { ...e, atMs: 20 }
+      : e,
+  );
+  const notAfterCorrection = verifyProposalLifecycle({
+    ...options,
+    events: premature,
+  });
+  assert.equal(notAfterCorrection.passed, false);
+  assert.ok(
+    notAfterCorrection.reasons.includes(
+      VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED,
+    ),
+  );
+  assert.equal(
+    verifyProposalLifecycle({ ...options, events: newGeneration }).passed,
+    true,
   );
 });
 

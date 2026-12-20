@@ -239,6 +239,20 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
         !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(event.type),
     );
     const replayed = runTimeline(replayable, createTimelineState());
+    // executeCase advances its reducer on an internal alarm without sending a
+    // source event. Advance the replayed state to that *observed execution*
+    // time, but never invent a business event or report the tick as evidence.
+    const executionAtMs = executionResult?.state?.atMs;
+    if (
+      replayable.length > 0 &&
+      Number.isSafeInteger(executionAtMs) &&
+      executionAtMs > replayed.state.atMs
+    ) {
+      replayed.state = runTimeline(
+        [{ type: "tick", atMs: executionAtMs }],
+        replayed.state,
+      ).state;
+    }
     const acceptedEvents = replayed.outcomes
       .filter(
         (outcome) =>
@@ -388,12 +402,8 @@ export function compareExpectedTools({
     if (tool.outcome === "failed" || tool.outcome === "denied") {
       return !tool.errorCode || !effectiveAllowedErrors.has(tool.errorCode);
     }
-    if (
-      tool.outcome === "pending" &&
-      tool.errorCode &&
-      effectiveAllowedErrors.size > 0
-    ) {
-      return !effectiveAllowedErrors.has(tool.errorCode);
+    if (tool.outcome === "pending") {
+      return !effectiveAllowedErrors.has(tool.errorCode ?? "OPERATION_PENDING");
     }
     return false;
   });
@@ -628,20 +638,20 @@ export function verifyConfirmationStopPoint({
     } else if (matchingReceipts.length > 1) {
       reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
     }
-    if (sideEffects) {
-      if (sideEffects.orderCount !== 1) {
-        reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
-      }
-      if ((sideEffects.unexpectedWrites ?? 0) > 0) {
-        reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
-      }
-      if (
-        requireDispatchReadback &&
-        ((sideEffects.dispatchCount ?? 0) !== 1 ||
-          (sideEffects.driverTaskCount ?? 0) < 1)
-      ) {
-        reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
-      }
+    if (
+      sideEffects?.orderCount !== 1 &&
+      (sideEffects || requireDispatchReadback)
+    ) {
+      reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+    }
+    if ((sideEffects?.unexpectedWrites ?? 0) > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (
+      requireDispatchReadback &&
+      (sideEffects?.dispatchCount !== 1 || !(sideEffects?.driverTaskCount >= 1))
+    ) {
+      reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
     }
     if (
       requireBookingTools &&
@@ -839,18 +849,32 @@ export function verifyProposalLifecycle({
     seenPlaybackIds.add(version.playbackIdHash);
   }
 
-  const hasCorrection = corrections.length > 0 || presentedVersions.length > 1;
+  const hasCorrection = corrections.length > 0;
+  const lastPresented = presentedVersions.at(-1);
+  const lastCorrection = corrections.at(-1);
+  const completeCorrection =
+    presentedVersions.length >= 2 &&
+    lastCorrection !== undefined &&
+    lastPresented.atMs > lastCorrection.atMs &&
+    presentedVersions.every((version, index) => {
+      if (index === 0) return true;
+      const previous = presentedVersions[index - 1];
+      return (
+        version.proposalVersion > previous.proposalVersion &&
+        (previous.playbackGeneration === null ||
+          version.playbackGeneration === null ||
+          version.playbackGeneration > previous.playbackGeneration)
+      );
+    });
   const oldProposalInvalidated =
     !reusedPlaybackId &&
     staleReceipts.length === 0 &&
     (!expectCorrection ||
-      !finalProposal ||
-      presentedVersions.length <= 1 ||
-      presentedVersions.every(
-        (v, idx) =>
-          idx === presentedVersions.length - 1 ||
-          v.proposalVersion < finalProposal.lastVersion,
-      ));
+      (completeCorrection &&
+        Boolean(finalProposal) &&
+        presentedVersions
+          .slice(0, -1)
+          .every((v) => v.proposalVersion < finalProposal.lastVersion)));
 
   const reasons = injection.violations.map((v) => v.code);
   if (!timeline.hasInput) {
@@ -883,14 +907,6 @@ export function verifyProposalLifecycle({
       reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
     } else if (finalProposal.decision !== "confirm") {
       reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
-    }
-    if (
-      expectCorrection &&
-      corrections.length > 0 &&
-      presentedVersions.length > 0 &&
-      presentedVersions.at(-1).atMs <= corrections.at(-1).atMs
-    ) {
-      reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
     }
     if (requireReceiptForConfirm) {
       const boundReceipts = receipts.filter(
