@@ -680,9 +680,12 @@ function phonePrimary(
   // the retained raw recording is the one named by the queue evidence.
   const call = telephony ? calls?.[record.case_id] : undefined;
   if (telephony) {
+    // Only a connected status invokes the owner's bridge checks by itself.
+    // An extra receipt on a queued call cannot change the primary.
     const ref =
-      receiptValues(record, "bidirectional_audio_recording_ref").at(-1) ??
-      receiptValues(record, "raw_audio_ref").at(-1);
+      record.observed_effects?.media_and_handoff_verified === "status=connected"
+        ? receiptValues(record, "bidirectional_audio_recording_ref").at(-1)
+        : receiptValues(record, "raw_audio_ref").at(-1);
     if (
       ref !== undefined &&
       (member.kind !== "controlled_audio_recording" ||
