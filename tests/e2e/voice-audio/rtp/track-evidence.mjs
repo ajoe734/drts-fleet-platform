@@ -188,7 +188,11 @@ function firstArrivals(packets, direction) {
   });
 }
 
-function checkCaptureWindow(packets, sip, ari, media, selector) {
+function checkInterruptWindow(fits) {
+  check(fits, "media.bargeInCutoffMs", "interrupt_window_exceeds_sip_window");
+}
+
+function checkCaptureWindow(packets, sip, ari, media, withInterrupt) {
   const { inviteMs, answeredMs, endedMs } = sip;
   check(
     inviteMs <= answeredMs && answeredMs < endedMs,
@@ -210,30 +214,25 @@ function checkCaptureWindow(packets, sip, ari, media, selector) {
   // Only signed arrival differences transfer to the case clock. An anchor
   // may follow the event being checked (e.g. first audio after onset).
   function remainingAt(arrivalMs) {
-    return Math.min(
-      ...bounds.map(([caseMs, packet]) => {
-        const spanMs = arrivalMs - packet.arrivalMs;
-        const remainingMs = endedMs - caseMs - spanMs;
-        // A decimal translation can round the endpoints in opposite
-        // directions. Compare the excess directly, never round an integer.
-        if (
-          remainingMs < 0 &&
-          !Number.isInteger(spanMs) &&
-          -remainingMs <= arrivalMs * (Number.EPSILON / 2)
-        )
-          return 0;
-        return remainingMs;
-      }),
-    );
+    const remainingFrom = ([caseMs, packet]) => {
+      const spanMs = arrivalMs - packet.arrivalMs;
+      const remainingMs = endedMs - caseMs - spanMs;
+      // A decimal translation can round the endpoints in opposite
+      // directions. Compare the excess directly, never round an integer.
+      const roundoffMs = Number.isInteger(spanMs)
+        ? 0
+        : arrivalMs * (Number.EPSILON / 2);
+      return remainingMs < 0 && -remainingMs <= roundoffMs ? 0 : remainingMs;
+    };
+    return Math.min(...bounds.map(remainingFrom));
   }
 
-  bindInterruptCutoff(media, { packets, sip, caller, remainingAt }, selector);
-  check(
-    remainingAt(packets.at(-1).arrivalMs) >= 0,
-    "packets",
-    "arrival_span_exceeds_sip_window",
-  );
-  return firstAudio;
+  // Include both directions and all retransmissions. Keep the interrupt
+  // diagnostic for a cutoff whose observation would extend past hangup.
+  const fits = remainingAt(packets.at(-1).arrivalMs) >= 0;
+  if (withInterrupt) checkInterruptWindow(fits);
+  else check(fits, "packets", "arrival_span_exceeds_sip_window");
+  return { firstAudio, caller, remainingAt };
 }
 
 function callerOnsetOffsetMs(caller, { bargeInStartMs, precisionMs }) {
@@ -313,12 +312,10 @@ function bindInterruptCutoff(
   // Only first receipts prove coverage. Every arrival, even a retry in
   // either direction, must still fit after the caller's speech onset.
   const lastReceiptDelayMs = packets.at(-1).arrivalMs - bargeInStartMs;
-  check(
+  checkInterruptWindow(
     bargeInCutoffMs <= remainingMs &&
       measured.cutoffDeadlineMs <= remainingMs &&
       lastReceiptDelayMs <= remainingMs,
-    path,
-    "interrupt_window_exceeds_sip_window",
   );
   check(
     !claimed || result.bargeInCutoffMs === bargeInCutoffMs,
@@ -465,19 +462,20 @@ export function buildTrackEvidence({
   trackRefs(assistantSource)(media.assistant, "media.assistant");
   nat(media.callerCaptureStartedMs, "media.callerCaptureStartedMs");
   nat(media.assistantCaptureStartedMs, "media.assistantCaptureStartedMs");
+  const withInterrupt = interruptSelector != null;
   const packets = checkCapture(
     rawPackets,
     callIdHash,
     channelIdHash,
-    interruptSelector != null,
+    withInterrupt,
   );
   const { profile, tracks } = analyzeBidirectionalCall(packets);
-  const firstAudio = checkCaptureWindow(
+  const captureWindow = checkCaptureWindow(
     packets,
     sip,
     ari,
     media,
-    interruptSelector,
+    withInterrupt,
   );
   check(
     tracks.caller.description.sha256 !== tracks.callee.description.sha256,
@@ -488,7 +486,13 @@ export function buildTrackEvidence({
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
+  bindInterruptCutoff(
+    result,
+    { packets, sip, ...captureWindow },
+    interruptSelector,
+  );
   observedShape({ media: result }, "observed");
+  const { firstAudio } = captureWindow;
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
     result;
   check(

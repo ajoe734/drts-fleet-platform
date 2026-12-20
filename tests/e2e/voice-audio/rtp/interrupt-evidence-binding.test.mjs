@@ -954,3 +954,22 @@ test("a reordered audible callee frame after a gap is a first receipt, not a dup
     code: "arrival_span_exceeds_sip_window",
   });
 });
+
+test("answer bounds a caller-first capture even when bridge join and caller sample zero are earlier", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 0,
+    callerLeadIn: [0],
+    arrivals: [20, 40, 60, 80, 130],
+  });
+  delete input.interruptSelector;
+  input.ari.bridgeJoinedMs = 8;
+  input.sip.endedMs = 140;
+  assert.deepEqual(
+    buildTrackEvidence(input).caller.wav,
+    input.media.caller.wav,
+  );
+  input.sip.endedMs--;
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "arrival_span_exceeds_sip_window",
+  });
+});

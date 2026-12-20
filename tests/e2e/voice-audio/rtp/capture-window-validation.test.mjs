@@ -179,17 +179,20 @@ if (import.meta.main) {
     unchanged(fixture(0, 10000.25));
     unchanged(fixture(758, 10000.25));
     outsideCall(fixture(758.125, 10000.25));
+    outsideCall(fixture(778.125, 10000.25));
   });
 
   for (const offset of [100.4, 100.9, 24.07, 88.015, 3214.1]) {
     test(`a common ${offset} ms shift preserves the 880 ms boundary`, () => {
       unchanged(fixture(758, offset));
       outsideCall(fixture(758.001, offset));
+      outsideCall(fixture(778.001, offset));
     });
   }
 
   test("rejects the next representable arrival after the decimal boundary", () => {
     const input = fixture(758, 120.4);
+    unchanged(input);
     input.packets.at(-1).arrivalMs = 1040.4000000000003;
     outsideCall(input);
   });
@@ -198,6 +201,7 @@ if (import.meta.main) {
     unchanged(fixture(757.875));
     unchanged(fixture(758));
     outsideCall(fixture(758.125));
+    outsideCall(fixture(778.125));
   });
 
   test("a nonzero invite still allows capture time zero at the caller boundary", () => {
