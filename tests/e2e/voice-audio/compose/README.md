@@ -186,6 +186,23 @@ level first. Step 9 keeps its dedicated errors for adding D4 to VA-R06,
 changing VA-R04's two D1 levels or promoting VA-R04 to D2. Other changes
 to the required set raise `invalid_evidence_levels:<case-id>`.
 
+## Live provider profile for selected D2 cases
+
+For every required D2 selection, [`buildSmokePlan`](./smoke-plan.mjs) checks
+both the evidence levels and `prerequisites.d2.profile`. The private
+`REQUIRED_CASES` map takes the profile for each case ID from `formalCases`
+at module load. The input row must supply its own D2 prerequisites and the
+exact string `D2_sip_audio_live_provider`. The evidence level
+`D2_formal_composition_live_provider` cannot substitute for this profile.
+The check leaves the returned plan and its digest unchanged.
+
+`requireD2Profile` reports `invalid_d2_profile:<case-id>` and attaches
+`case_id` to the error. Step 9 calls the same check inside
+`requireProviderFaultScopePreserved` so VA-R06 keeps
+`invalid_provider_fault_case:provider_api_fault` with `case_id` set to
+`VA-R06`. VA-R04 still requires null D2 prerequisites as D1 support.
+Its separate API-timeout variant keeps its own live profile check.
+
 ## Pending approvals for selected cases
 
 At the same selection point, `buildSmokePlan(caseMap)` checks each D2 case
@@ -233,6 +250,65 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### D2 prerequisites by case (`VOICE-E2E-COMPOSE-001-DEV-17`)
+
+The starting `origin/dev` was `70d9d0ef2019c08dd31622cfb515890e578d1049`,
+including #4204 (`09afe396717c1e8d9f26724678457b87ab38fe30`). The
+[regression tests](./smoke-d2-profile-coverage.test.mjs) deduplicate
+`loadCaseMap().smoke` by `d2_case_ids`, reload the formal map for every
+mutation and call `buildSmokePlan`. Step 1 has no D2 cases. Steps 2 and 3
+share VA-B01.
+
+Each cell shows the planner's decision before → after changing the code.
+The second mutation sets only `profile` to `D2_deterministic_media_only`.
+
+| Step    | Case                    | Null D2 prerequisites | Deterministic profile |
+| ------- | ----------------------- | --------------------- | --------------------- |
+| 2 and 3 | VA-B01                  | accept → reject       | accept → reject       |
+| 4       | VA-C04                  | accept → reject       | accept → reject       |
+| 5       | VA-G01                  | accept → reject       | accept → reject       |
+| 5       | VA-G04                  | accept → reject       | accept → reject       |
+| 5       | VA-G05                  | accept → reject       | accept → reject       |
+| 6       | VA-M01                  | accept → reject       | accept → reject       |
+| 6       | VA-M02                  | accept → reject       | accept → reject       |
+| 7       | VA-H01                  | accept → reject       | accept → reject       |
+| 7       | VA-H04                  | accept → reject       | accept → reject       |
+| 7       | VA-H08                  | accept → reject       | accept → reject       |
+| 8       | VA-R09                  | accept → reject       | accept → reject       |
+| 9       | VA-R06                  | reject → reject       | reject → reject       |
+| 10      | VA-B02                  | accept → reject       | accept → reject       |
+| 10      | VA-B03                  | accept → reject       | accept → reject       |
+| 10      | VA-B04                  | accept → reject       | accept → reject       |
+| All     | Invalid inputs accepted | 14 → 0                | 14 → 0                |
+
+Missing profiles, array-wrapped strings and evidence levels used as profiles
+each went from 14 accepted to zero. VA-B01 and VA-R06 also reject missing
+D2 keys, arrays carrying a profile and inherited profiles. VA-R06 now reports
+its ID even when the variant is missing. Step 9 scope, support, case and
+variant errors still take priority over a bad step 4 profile. Both versions
+kept all ten steps, cases, support and variants at `not_run` with formal
+and reordered inputs.
+
+```sh
+timeout 30s node --test --test-reporter=tap tests/e2e/voice-audio/compose/smoke-d2-profile-coverage.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/smoke*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/case-map/case-map.test.mjs tests/e2e/voice-audio/ci/hosted-plan.test.mjs
+```
+
+Node v22.23.2 ran the focused file at `7ecc1f656` (12 passed, 75 failed,
+exit 1) and `a383f41e0` (87 passed, exit 0). The original failures comprise
+74 accepted inputs and one missing VA-R06 error ID. At `a383f41e0` all smoke
+tests passed 644/644, COMPOSE including smoke passed 714/714 and case-map
+plus offline hosted-plan passed 40/40. All three commands exited 0.
+No tests were skipped.
+
+After independent Codex review and CI on the submitted SHA and merge to
+`dev`, `VOICE-E2E-COMPOSE-001` picks up validation through its existing
+`run.mjs` selection call to `loadSmokePlan()` or `buildSmokePlan(caseMap)`.
+The parent still owns hosted authorization and per-case execution evidence.
+These offline tests grant no hosted acceptance credit.
 
 ### Evidence levels by case (`VOICE-E2E-COMPOSE-001-DEV-16`)
 
