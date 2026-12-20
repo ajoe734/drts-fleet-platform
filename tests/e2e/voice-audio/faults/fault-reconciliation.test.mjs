@@ -1766,6 +1766,9 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       expectedReason,
       expectedMediaReason,
       verifyMedia = false,
+      expectedActiveLostCount,
+      expectedFullLostCount = expectedActiveLostCount,
+      faultExtra = {},
       eventAtMs = 20,
     },
   ) {
@@ -1778,6 +1781,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       );
       const observed = makeObserved(wrapCapture(callerPkts, calleePkts), {
         faultAtMs,
+        faultExtra,
       });
       const media = assessRtpFaultMedia({
         trigger,
@@ -1788,6 +1792,18 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         nowMs: now,
       });
       assert.equal(media.ok, expectedOk, `media:${label}`);
+      if (expectedActiveLostCount !== undefined) {
+        assert.equal(
+          media.measured?.activeWindow.lostPacketCount,
+          expectedActiveLostCount,
+          `media:active-loss:${label}`,
+        );
+        assert.equal(
+          media.measured?.fullTrack.caller.analysis.lostPacketCount,
+          expectedFullLostCount,
+          `media:full-loss:${label}`,
+        );
+      }
       if (!expectedOk) {
         assert.equal(media.stage, expectedStage, `media:${label}`);
         assert.equal(
@@ -1813,7 +1829,10 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       const res = assessExecutedRecovery(
         first,
         trigger,
-        makeObserved(wrapCapture(callerPkts, calleePkts), { faultAtMs }),
+        makeObserved(wrapCapture(callerPkts, calleePkts), {
+          faultAtMs,
+          faultExtra,
+        }),
         now,
       );
       assert.equal(res.ok, expectedOk, `ack:${label}`);
@@ -1845,6 +1864,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         booking,
         observed: makeObserved(wrapCapture(callerPkts, calleePkts), {
           faultAtMs,
+          faultExtra,
         }),
       };
       h.advance(now);
@@ -2655,6 +2675,217 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
           })),
           false,
         );
+      }
+    }
+  }
+
+  // Codex c8fede4: the immediately following sequence may arrive after the
+  // fault window, while a still-higher sequence already proves advancement
+  // inside it. Count every genuinely absent sequence before judging recovery.
+  for (const seq of [undefined, 1002, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_loss", 40, seq, 40);
+    const d = h0.baseCallee();
+    for (const arrival of [120, 139, 140, 141, 145, 150, null]) {
+      for (const silent of [true, false]) {
+        const doubleGap = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs: i === 6 && arrival !== null ? arrival : p.arrivalMs,
+            payload:
+              silent && i >= 6
+                ? new Uint8Array(160).fill(0xff)
+                : new Uint8Array(p.payload),
+          }))
+          .filter(
+            (_, i) => i !== 2 && i !== 5 && (arrival !== null || i !== 6),
+          );
+        const expectedOk = seq !== 1001 && !silent;
+        await verifyBothPaths(
+          `round10:double-gap:${seq}:${arrival}:${silent}`,
+          {
+            kind: "rtp_loss",
+            sent: 40,
+            seq,
+            now: 150,
+            faultAtMs: 60,
+            callerPkts: doubleGap,
+            calleePkts: d,
+            expectedOk,
+            expectedStage: seq === 1001 ? "fault" : "recovery",
+            expectedReason:
+              seq === 1001 ? "invalid_fault" : "missing_recovery_proof",
+            expectedMediaReason:
+              seq === 1001 ? "unverified_rtp_fault" : "silent_recovery_audio",
+            expectedActiveLostCount:
+              seq === 1001 ? undefined : arrival === null ? 3 : 2,
+            verifyMedia: true,
+            eventAtMs: 40,
+          },
+        );
+      }
+    }
+    for (const arrival of [140, 141]) {
+      for (const reported of [1, 2]) {
+        const doubleGap = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs: i === 6 ? arrival : p.arrivalMs,
+          }))
+          .filter((_, i) => i !== 2 && i !== 5);
+        await verifyBothPaths(
+          `round10:reported:${seq}:${arrival}:${reported}`,
+          {
+            kind: "rtp_loss",
+            sent: 40,
+            seq,
+            now: 150,
+            faultAtMs: 60,
+            callerPkts: doubleGap,
+            calleePkts: d,
+            faultExtra: { lostPacketCount: reported },
+            expectedOk: seq !== 1001 && reported === 2,
+            expectedStage: "fault",
+            expectedReason: "invalid_fault",
+            expectedMediaReason:
+              seq === 1001
+                ? "unverified_rtp_fault"
+                : "self_reported_metric_mismatch",
+            verifyMedia: true,
+            eventAtMs: 40,
+          },
+        );
+      }
+    }
+    // A late gap-fill is not missing at all; a higher sequence only seen
+    // outside the cutoff does not prove the second gap happened in-window.
+    if (seq !== 1001) {
+      for (const [label, arrival5, arrival6, arrival7, expectedCount] of [
+        ["late-fill", 145, 120, 140, 1],
+        ["late-advance", null, 145, 150, 1],
+      ]) {
+        const packets = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 5 && arrival5 !== null
+                ? arrival5
+                : i === 6
+                  ? arrival6
+                  : i === 7
+                    ? arrival7
+                    : p.arrivalMs,
+          }))
+          .filter((_, i) => i !== 2 && (arrival5 !== null || i !== 5));
+        await verifyBothPaths(`round10:${label}:${seq}`, {
+          kind: "rtp_loss",
+          sent: 40,
+          seq,
+          now: 150,
+          faultAtMs: 60,
+          callerPkts: packets,
+          calleePkts: d,
+          expectedOk: true,
+          expectedActiveLostCount: expectedCount,
+          expectedFullLostCount: label === "late-advance" ? 2 : 1,
+          verifyMedia: true,
+          eventAtMs: 40,
+        });
+        await verifyBothPaths(`round10:${label}:wrong-count:${seq}`, {
+          kind: "rtp_loss",
+          sent: 40,
+          seq,
+          now: 150,
+          faultAtMs: 60,
+          callerPkts: packets,
+          calleePkts: d,
+          faultExtra: { lostPacketCount: 2 },
+          expectedOk: false,
+          expectedStage: "fault",
+          expectedReason: "invalid_fault",
+          expectedMediaReason: "self_reported_metric_mismatch",
+          verifyMedia: true,
+          eventAtMs: 40,
+        });
+      }
+    }
+    for (const arrival of [60, 95, 139, 140, 141, 145, 150, null]) {
+      for (const missingTrigger of [true, false]) {
+        const singleGap = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs: i === 3 && arrival !== null ? arrival : p.arrivalMs,
+          }))
+          .filter(
+            (_, i) =>
+              (!missingTrigger || i !== 2) && (arrival !== null || i !== 3),
+          );
+        const expectedOk = seq !== 1001 && (missingTrigger || arrival === null);
+        await verifyBothPaths(
+          `round10:single-gap:${seq}:${arrival}:${missingTrigger}`,
+          {
+            kind: "rtp_loss",
+            sent: 40,
+            seq,
+            now: 150,
+            faultAtMs: 60,
+            callerPkts: singleGap,
+            calleePkts: d,
+            expectedOk,
+            expectedStage: "fault",
+            expectedReason: "invalid_fault",
+            verifyMedia: true,
+            eventAtMs: 40,
+          },
+        );
+      }
+    }
+  }
+
+  // Delayed/reordered packets still use their actual active-window arrival;
+  // do not treat an impairment at the recovery instant as already recovered.
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    for (const seq of [undefined, 1002, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 40, seq, 40);
+      for (const arrival of [139, 140, 141, 145, 150, null]) {
+        const packets = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 2
+                ? 90
+                : i === 3 && arrival !== null
+                  ? arrival
+                  : p.arrivalMs,
+          }))
+          .filter((_, i) => arrival !== null || i !== 3);
+        const expectedOk = seq !== 1001 && arrival !== 140;
+        const expectedStage = seq === 1001 ? "fault" : "recovery";
+        await verifyBothPaths(`round10:${kind}:${seq}:${arrival}`, {
+          kind,
+          sent: 40,
+          seq,
+          now: 150,
+          faultAtMs: 60,
+          callerPkts: packets,
+          calleePkts: h0.baseCallee(),
+          expectedOk,
+          expectedStage,
+          expectedReason:
+            expectedStage === "fault"
+              ? "invalid_fault"
+              : "missing_recovery_proof",
+          expectedMediaReason:
+            expectedStage === "fault"
+              ? "unverified_rtp_fault"
+              : "missing_recovery_audio",
+          verifyMedia: true,
+          eventAtMs: 40,
+        });
       }
     }
   }

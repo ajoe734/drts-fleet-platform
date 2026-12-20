@@ -754,14 +754,27 @@ export function assessRtpFaultMedia({
   let activeLostPacketCount = 0;
   let maxActiveLostSeq = -Infinity;
   let maxActiveLostNominalMs = -Infinity;
+  // The full track proves which sequences never arrived (including late
+  // gap-fills). Separately, an in-window *higher* expanded sequence proves
+  // the receiver had advanced past each absent sequence by the cutoff. The
+  // immediate full-track successor can itself be late while a later sequence
+  // was already observed; conversely, a successor seen only after the cutoff
+  // cannot establish an in-window loss.
+  let maxSeqSeenInFaultWindow = -Infinity;
+  for (const entry of entriesThroughFaultWindow) {
+    if (
+      entry.arrivalMs >= activeWindowStartMs &&
+      entry.seq > maxSeqSeenInFaultWindow
+    )
+      maxSeqSeenInFaultWindow = entry.seq;
+  }
   for (let i = 1; i < entriesBySeq.length; i += 1) {
     const pred = entriesBySeq[i - 1];
     const succ = entriesBySeq[i];
     if (succ.seq - pred.seq <= 1) continue;
-    if (succ.arrivalMs > faultWindowEndMs) continue;
     for (let s = pred.seq + 1; s < succ.seq; s += 1) {
       if (s < verifiedEventSeq) continue;
-      if (s <= maxPreActiveSeq) continue;
+      if (s <= maxPreActiveSeq || s >= maxSeqSeenInFaultWindow) continue;
       const lossTime = nominalMs(s);
       if (
         lossTime >= activeWindowStartMs - JITTER_TOLERANCE_MS &&
