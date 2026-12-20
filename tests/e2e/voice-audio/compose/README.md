@@ -141,6 +141,29 @@ finish after the deadline.
   ExternalMedia lifecycle, and the provider session) as one stage apiece,
   rather than this module reimplementing any of them.
 
+## Required checks for the ten smoke steps
+
+At the selection stage of `VOICE-E2E-COMPOSE-001`, the parent `run.mjs` can
+call [`loadSmokePlan()`](./smoke-plan.mjs) or pass its existing case map to
+`buildSmokePlan(caseMap)`. Both return the ten steps in
+[acceptance §4.2 order](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#42-再擴為既有-10-smoke).
+Steps, cases, support cases and variants all remain `not_run`. The parent
+task owns execution and hosted acceptance.
+
+At module load, `orderedSteps` binds each order to its ID using an independent
+[`loadCaseMap().smoke`](../case-map/case-map.mjs) result. `requireStepChecks`
+then checks each input step against its own required names. Check order can
+vary. Moving a check to another step or repeating a different check leaves
+the original requirement unmet. The planner reports `missing_checks:<step-id>`
+unless an existing tool-loop, receipt, variant or case-binding error takes
+priority.
+
+Step 3 must reuse step 2's booking receipt and still include
+`dispatch_job_and_driver_task_or_offer`. Step 4 may add
+`same_booking_receipt_as_step_2` alongside its own checks. Step 9 still
+rejects duplicate checks and exclusively selects the API-timeout variant.
+VA-R06 remains the D2 case and VA-R04 provides D1 support.
+
 ## How `VOICE-E2E-COMPOSE-001` wires this in
 
 Per the execution plan, COMPOSE's job is to "串唯一測試入口、readiness、資源隔離、
@@ -167,6 +190,43 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### Required smoke checks (`VOICE-E2E-COMPOSE-001-DEV-13`)
+
+The [regression tests](./smoke-required-checks.test.mjs) call
+`buildSmokePlan` on fresh case maps. Node v22.23.2 ran the same 35 tests
+against the original module from `66ee69736` (includes `cc65d9ce6`) and
+the fix at `1c774c703`. The original passed 11 and failed 24 (exit 1).
+The fix passed all 35 (exit 0). Both runs skipped zero tests.
+
+| Input                                                         | Original result                  | Corrected result                           |
+| ------------------------------------------------------------- | -------------------------------- | ------------------------------------------ |
+| Reverse the input steps                                       | Ten ordered steps, all `not_run` | Same checks and statuses                   |
+| Remove one required check at a time                           | 21 accepted, 6 rejected          | 27 rejected, original six errors preserved |
+| Swap step 2 confirmation and step 3 dispatch readback         | Accepted                         | Rejected at step 2                         |
+| Replace step 7 teardown with a duplicate                      | Accepted                         | Rejected at step 7                         |
+| Add a valid step 2 receipt reference to step 4                | Accepted                         | Accepted with reordered checks             |
+| Replace a step 4 check with that reference                    | Accepted                         | Rejected at step 4                         |
+| Omit a step 4 check alongside a variant, case or step 9 error | Specific error for each conflict | Same three errors                          |
+
+The first checkpoint (`d77917b3f`) masked those last three errors with
+`missing_checks:barge_in`. The fix keeps step 9 validation inside
+`requireProviderFaultScopePreserved` and checks the remaining steps at
+the end of `buildSmokePlan`.
+
+```sh
+timeout 30s node --test tests/e2e/voice-audio/compose/smoke-required-checks.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/smoke*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/case-map/case-map.test.mjs tests/e2e/voice-audio/ci/hosted-plan.test.mjs
+```
+
+The smoke suite passed 290/290. The full COMPOSE directory passed 360/360,
+including smoke. The case-map and offline hosted-plan tests passed 40/40.
+Each command exited 0 with zero skipped. Codex review, CI and merge to
+`dev` are tracked against the submitted candidate separately.
+
+### Lifecycle and resource checks
 
 ```sh
 d=tests/e2e/voice-audio/compose
