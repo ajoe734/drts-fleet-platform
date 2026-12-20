@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import {
+  authorityFields, authorizedToolEvent, sameAuthority, validAuthority,
+} from "./fault-authority.mjs";
+
 // These are observations from the caller, never actions or tool results.
 // The scheduling event is deliberately distinct from proof of the fault.
 const rules = {
@@ -62,6 +66,31 @@ const inScope = (event, plan, generation = plan.generation) =>
   event.generation === generation &&
   nat(event.atMs);
 
+const isToolEvent = (type) =>
+  type === "operation_accepted" || type === "receipt_committed";
+const isToolFault = (kind) => isToolEvent(rules[kind][0]);
+
+// Only the scheduler can attest that a trigger passed the source checks.
+// Retain the immutable projection, not the observer's trace. Weak keys let
+// unregistered prefixes expire with their callers.
+const scheduled = new WeakMap();
+
+function pinTrigger(trigger) {
+  if (trigger.status === "triggered") {
+    const snapshot = Object.freeze({
+      ...trigger, handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
+    });
+    scheduled.set(trigger, snapshot);
+    scheduled.set(snapshot, snapshot);
+  }
+  return trigger;
+}
+
+export function scheduledSnapshot(trigger) {
+  const snapshot = scheduled.get(trigger);
+  return snapshot && isDeepStrictEqual(trigger, snapshot) ? snapshot : null;
+}
+
 function deadline(start, timeout) {
   if (!nat(start) || !positive(timeout) || !nat(start + timeout))
     throw new RangeError("invalid_timeout");
@@ -95,6 +124,8 @@ export function scheduleFaults(plan, events, nowMs) {
     !Array.isArray(faults) ||
     !faults.length ||
     new Set(faults).size !== faults.length ||
+    !faults.every((kind) => FAULT_KINDS.includes(kind)) ||
+    (faults.some(isToolFault) && !validAuthority(plan)) ||
     !handoffPin(handoff)
   )
     throw new TypeError("invalid_fault_plan");
@@ -121,8 +152,7 @@ export function scheduleFaults(plan, events, nowMs) {
     seen.set(event.eventId, event);
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
     if (
-      ["operation_accepted", "receipt_committed"].includes(event.type) &&
-      event.operationRef !== operationRef
+      isToolEvent(event.type) && !authorizedToolEvent(plan, event)
     )
       continue;
     if (!candidates.has(event.type)) candidates.set(event.type, []);
@@ -131,7 +161,6 @@ export function scheduleFaults(plan, events, nowMs) {
 
   return faults
     .map((kind) => {
-      if (!FAULT_KINDS.includes(kind)) throw new TypeError("unknown_fault");
       const [on] = rules[kind];
       const digest = createHash("sha256")
         .update(JSON.stringify([seed, kind]))
@@ -145,7 +174,11 @@ export function scheduleFaults(plan, events, nowMs) {
       const recoveryDeadlineMs = event
         ? deadline(event.atMs, plan.recoveryTimeoutMs)
         : null;
-      return {
+      return pinTrigger({
+        ...(isToolEvent(on) && {
+          ...authorityFields(plan),
+          replyPending: event?.replyPending === true,
+        }),
         kind,
         on,
         occurrence,
@@ -169,7 +202,7 @@ export function scheduleFaults(plan, events, nowMs) {
           recoveryDeadlineMs ?? triggerDeadlineMs,
           plan.cleanupTimeoutMs,
         ),
-      };
+      });
     })
     .sort(
       (a, b) =>
@@ -283,6 +316,11 @@ function hasClosure(booking) {
   );
 }
 
+function originalCheckpoint(row, trigger) {
+  return inScope(row, trigger) &&
+    (!isToolFault(trigger.kind) || sameAuthority(trigger, row));
+}
+
 function verifiedReplay(trigger, observed, readback) {
   const { before, fault, closed, replay, recovery } = observed;
   if (trigger.kind !== "hangup")
@@ -295,9 +333,9 @@ function verifiedReplay(trigger, observed, readback) {
     );
 
   if (
-    !inScope(closed, trigger) ||
+    !originalCheckpoint(closed, trigger) ||
     closed.atMs < fault.atMs ||
-    !inScope(replay, trigger) ||
+    !originalCheckpoint(replay, trigger) ||
     replay.atMs < closed.atMs ||
     replay.atMs > recovery.atMs ||
     replay.operationRef !== trigger.operationRef ||
@@ -379,7 +417,7 @@ function observedRecovery(trigger, fault, recovery, booking) {
         snapshot.operationRef === trigger.operationRef &&
         snapshot.receiptId === booking.receiptId &&
         snapshot.orderId === booking.orderId &&
-        inScope(staleConfirmation, trigger) &&
+        originalCheckpoint(staleConfirmation, trigger) &&
         staleConfirmation.atMs > fault.atMs &&
         staleConfirmation.atMs <= recovery.atMs &&
         staleConfirmation.outcome === "rejected" &&
@@ -422,6 +460,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   });
 
   if (
+    !scheduledSnapshot(trigger) ||
     trigger.status !== "triggered" ||
     trigger.on !== rules[trigger.kind][0] ||
     !id(trigger.callIdHash) ||
@@ -449,14 +488,17 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   lastSuccessfulStage = "trigger";
 
   if (
-    !inScope(before, trigger) ||
+    !originalCheckpoint(before, trigger) ||
     before.atMs > trigger.triggeredAtMs ||
-    !before.booking
+    !before.booking ||
+    (isToolFault(trigger.kind) &&
+      (before.booking.operationRef !== trigger.operationRef ||
+       before.booking.receiptId !== trigger.receiptId))
   )
     return fail("baseline", "missing_booking", "TRANSACTION_RECEIPT");
   lastSuccessfulStage = "baseline";
   if (
-    !inScope(confirmation, trigger) ||
+    !originalCheckpoint(confirmation, trigger) ||
     confirmation.decision !== "confirm" ||
     !id(confirmation.confirmationId) ||
     confirmation.confirmationId !== before.booking.confirmationId ||
@@ -474,7 +516,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   const expired = nowMs >= trigger.recoveryDeadlineMs;
   if (!fault) return fail("fault", expired ? "fault_timeout" : "missing_fault");
   if (
-    !inScope(fault, trigger) ||
+    !originalCheckpoint(fault, trigger) ||
     fault.type !== effect ||
     fault.triggerId !== trigger.triggerId ||
     fault.atMs < trigger.triggeredAtMs ||
