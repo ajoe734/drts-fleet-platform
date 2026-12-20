@@ -2463,6 +2463,20 @@ test("a contradictory stop cannot pin a foreign receipt's dispatch time", async 
   assert.equal(h.calls(), 1);
 });
 
+test("contradictory commit times cannot corroborate a recovery receipt", async () => {
+  const h = await lostHangup();
+  const ledger = createLedger(h.store, readback);
+  for (const committedAtMs of [19, 86, "79", null]) {
+    h.row.completion.committedAtMs = committedAtMs;
+    const conflict = await h.replay(ledger, 85);
+    assert.equal(conflict.status, "unknown");
+    assert.equal(conflict.ok, false);
+  }
+  h.row.completion.committedAtMs = 79;
+  assert.equal((await h.replay(ledger, 85)).status, "succeeded");
+  assert.equal(h.calls(), 1);
+});
+
 test("bulk cleanup closes older unknowns even when the latest receipt succeeded", async () => {
   const h = await lostHangup();
   const { receipt } = h.row;
