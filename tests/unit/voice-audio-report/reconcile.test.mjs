@@ -3020,8 +3020,7 @@ test("a verified tagged retest pass is never enough on its own once a later, unt
   // But a *later* attempt, same candidate SHA/profile/case, never tagged as
   // a retest of anything, is what is actually governing right now -- and it
   // never submitted its own `artifactVerification`. Checking only the
-  // tagged retest's verified bytes (as an earlier version of
-  // `remediationFulfilled` did) would let this later, unverified-bytes pass
+  // tagged retest's verified bytes would let this later, unverified pass
   // stand in as "the" current, accepted result on the strength of an
   // artifact verification that was never run against it.
   const laterUnverifiedUntaggedPass = attempt({
@@ -4342,6 +4341,10 @@ for (const status of ["fail", "blocked", "not_run"]) {
         (scope) => scope.candidateSha === CANDIDATE_A,
       );
       const pendingOnAttempt = a03.attempts[0].gaps.includes(gap);
+      assert.equal(
+        a03.attempts[0].retestEvidence.length,
+        pendingOnAttempt ? 0 : 1,
+      );
       assert.equal(originalScope.gaps.includes(gap), pendingOnAttempt);
       return pendingOnAttempt;
     }

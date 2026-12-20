@@ -42,6 +42,7 @@ export function buildRetestIndex(caseHistories, requiresD2Report) {
         scopeSha256,
         retestOfFixTaskId: fixTaskId,
         attemptedAt,
+        runIdHash,
       } = entry;
       if (!fixTaskId) continue;
       const lastRegression = regressions.get(candidateProfileKey(entry));
@@ -61,26 +62,49 @@ export function buildRetestIndex(caseHistories, requiresD2Report) {
           candidateSha,
           profile,
           fixTaskId,
-          passedAt: new Map(),
+          scopeSha256,
+          passes: new Map(),
         });
       }
-      rememberLatest(groups.get(key).passedAt, caseId, attemptedAt);
+      const { passes } = groups.get(key);
+      const previous = passes.get(caseId);
+      if (!previous || attemptedAt > previous.attemptedAt) {
+        passes.set(caseId, { caseId, runIdHash, attemptedAt });
+      }
     }
   }
   return [...groups.values()];
 }
 
-export function remediationFulfilled(entry, retestGroups) {
-  if (!entry.remediation) return false;
+// Report all complete groups, but only the cases named by this claim.
+// A newer tagged pass replaces the time and run hash together within its group.
+export function matchRetestEvidence(entry, retestGroups) {
+  if (!entry.remediation) return [];
   const { fixTaskId, retestScope } = entry.remediation;
-  return retestGroups.some(
-    (group) =>
-      group.fixTaskId === fixTaskId &&
-      group.profile === entry.profile &&
-      group.candidateSha !== entry.candidateSha &&
-      retestScope.every((caseId) => {
-        const passedAt = group.passedAt.get(caseId);
-        return passedAt !== undefined && passedAt > entry.attemptedAt;
-      }),
+  const required = new Set(retestScope);
+  const matches = [];
+  for (const group of retestGroups) {
+    const { candidateSha, profile, scopeSha256, passes } = group;
+    if (
+      group.fixTaskId !== fixTaskId ||
+      profile !== entry.profile ||
+      candidateSha === entry.candidateSha
+    )
+      continue;
+
+    const cases = [];
+    for (const caseId of required) {
+      const pass = passes.get(caseId);
+      if (!pass || pass.attemptedAt <= entry.attemptedAt) break;
+      cases.push({ ...pass });
+    }
+    if (cases.length === required.size) {
+      matches.push({ fixTaskId, candidateSha, profile, scopeSha256, cases });
+    }
+  }
+  return matches.sort(
+    (a, b) =>
+      a.candidateSha.localeCompare(b.candidateSha) ||
+      a.scopeSha256.localeCompare(b.scopeSha256),
   );
 }
