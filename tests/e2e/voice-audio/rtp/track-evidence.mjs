@@ -48,6 +48,29 @@ function checkCapture(packets, callIdHash, channelIdHash) {
   }
 }
 
+function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
+  check(
+    inviteMs <= answeredMs && answeredMs < endedMs,
+    "sip",
+    "invalid_sip_lifecycle",
+  );
+  // The analyzer has verified a nonempty, arrival-ordered merged capture.
+  // Include duplicates and compare durations since the two clocks may differ.
+  const lastMs = packets.at(-1).arrivalMs;
+  const spanMs = lastMs - packets[0].arrivalMs;
+  // A common decimal shift can round the two arrivals in opposite directions.
+  // Allow less than one representable step at lastMs, never a whole ms.
+  // Compare the excess directly so adding the bound cannot round it up.
+  const roundoffMs = Number.isInteger(spanMs)
+    ? 0
+    : lastMs * (Number.EPSILON / 2);
+  check(
+    spanMs - (endedMs - inviteMs) <= roundoffMs,
+    "packets",
+    "arrival_span_exceeds_sip_window",
+  );
+}
+
 function projectTrack(context, role, direction, counters) {
   const { media, packets, tracks, id, profile, rtp } = context;
   const { analysis, description, wavBytes } = tracks[direction];
@@ -165,6 +188,7 @@ export function buildTrackEvidence({
   nat(media.assistantCaptureStartedMs, "media.assistantCaptureStartedMs");
   checkCapture(packets, callIdHash, channelIdHash);
   const { profile, tracks } = analyzeBidirectionalCall(packets);
+  checkCaptureWindow(packets, sip);
   check(
     tracks.caller.description.sha256 !== tracks.callee.description.sha256,
     "media",
