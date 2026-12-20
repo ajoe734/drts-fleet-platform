@@ -39,13 +39,13 @@ const verified = {
     ...step,
     intentId: "cancel-1",
     operationRef: "op_cancel_rebook_1",
-    effect: "cancel_booking",
+    effect: "cancel_booking" as const,
   },
   creation: {
     ...step,
     intentId: "create-1",
     operationRef: "op_new_rebook_1",
-    effect: "create_booking",
+    effect: "create_booking" as const,
   },
 } satisfies VerifiedRebookPreflight;
 
