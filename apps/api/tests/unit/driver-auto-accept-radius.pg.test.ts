@@ -17,7 +17,10 @@ import { DriverSettingsController } from "../../src/modules/driver-settings/driv
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { DriverSettingsRepository } from "../../src/modules/driver-settings/driver-settings.repository";
 import { DriverSettingsService } from "../../src/modules/driver-settings/driver-settings.service";
-import { ForwarderRepository } from "../../src/modules/forwarder/forwarder.repository";
+import {
+  ForwardedOrderWriteConflictError,
+  ForwarderRepository,
+} from "../../src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { lockOwnedAvailability } from "../../src/modules/driver-settings/owned-auto-accept";
@@ -50,10 +53,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }
     }
 
-    it("serializes a new accepted mirror and owned eligibility for the same driver in either order", async () => {
-      // Separate pools ensure the second writer cannot inherit the first
-      // transaction via DatabaseService's ambient transaction context.
-      const peer = new DatabaseService();
+    async function mirrorFor(driverId: string) {
       const audit = new AuditNotificationService();
       const adapter = new SandboxAdapter();
       const forwarder = new ForwarderService(
@@ -65,19 +65,55 @@ describe.skipIf(!process.env.DATABASE_URL)(
         audit,
         [adapter],
       );
-      const driverId = randomUUID();
-      const otherDriverId = randomUUID();
-      const vehicleId = randomUUID();
-      const mirrorFor = async (id: string) => ({
+      return {
         ...(await forwarder.ingestExternalOrder({
           platformCode: adapter.platformCode,
           externalOrderId: randomUUID(),
           payload: { serviceBucket: "standard_taxi" },
         })),
-        candidateDriverIds: [id],
-        acceptedDriverId: id,
+        candidateDriverIds: [driverId],
+        acceptedDriverId: driverId,
         status: "accept_pending" as const,
+      };
+    }
+
+    it("protects the native result from a late ACK but accepts a later offer epoch", async () => {
+      await isolated(async () => {
+        const repository = new ForwarderRepository(database);
+        const mirror = await mirrorFor(randomUUID());
+        const confirmed = {
+          ...mirror,
+          offerEpoch: 2,
+          status: "confirmed_by_platform" as const,
+        };
+        await repository.persistChanges({ forwardedOrders: [confirmed] });
+        const lateAck = {
+          ...mirror,
+          offerEpoch: 2,
+          updatedAt: new Date(Date.parse(mirror.updatedAt) + 1).toISOString(),
+        };
+        await expect(
+          repository.persistChanges({ forwardedOrders: [lateAck] }),
+        ).rejects.toBeInstanceOf(ForwardedOrderWriteConflictError);
+        expect(
+          await repository.findOrderByMirrorId(mirror.mirrorOrderId),
+        ).toEqual(confirmed);
+
+        const next = { ...lateAck, offerEpoch: 3 };
+        await repository.persistChanges({ forwardedOrders: [next] });
+        expect(
+          await repository.findOrderByMirrorId(mirror.mirrorOrderId),
+        ).toEqual(next);
       });
+    });
+
+    it("serializes a new accepted mirror and owned eligibility for the same driver in either order", async () => {
+      // Separate pools ensure the second writer cannot inherit the first
+      // transaction via DatabaseService's ambient transaction context.
+      const peer = new DatabaseService();
+      const driverId = randomUUID();
+      const otherDriverId = randomUUID();
+      const vehicleId = randomUUID();
       try {
         const mirror = await mirrorFor(driverId);
         const other = await mirrorFor(otherDriverId);
