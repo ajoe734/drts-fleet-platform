@@ -180,8 +180,9 @@ function nodeLocationConflicts(start, end) {
   );
 }
 
-function enqueueMatches(item, start, terminal, terminalType) {
+function enqueueMatches(item, start, terminal, terminalType, maxSeq) {
   return (
+    (maxSeq === undefined || item.seq < maxSeq) &&
     !nodeLocationConflicts(item, start) &&
     !nodeLocationConflicts(item, terminal) &&
     (item.type === undefined ||
@@ -197,20 +198,38 @@ function consumeMatchingEnqueue(
   terminal,
   terminalType,
   strictFifo,
+  maxSeq,
 ) {
   const queue = enqueued.get(key);
   if (!queue || queue.length === 0) return { matched: false, item: undefined };
   if (strictFifo) {
-    if (!enqueueMatches(queue[0], start, terminal, terminalType)) {
+    if (!enqueueMatches(queue[0], start, terminal, terminalType, maxSeq)) {
       return { matched: false, item: undefined };
     }
     return { matched: true, item: queue.shift() };
   }
   const index = queue.findIndex((item) =>
-    enqueueMatches(item, start, terminal, terminalType),
+    enqueueMatches(item, start, terminal, terminalType, maxSeq),
   );
   if (index === -1) return { matched: false, item: undefined };
   return { matched: true, item: queue.splice(index, 1)[0] };
+}
+
+function nodeEnqTypeKey(key, type) {
+  return `${key}\u0000${type ?? ""}`;
+}
+
+function completedSignature(item) {
+  return JSON.stringify([
+    item.type ?? null,
+    item.line ?? null,
+    item.column ?? null,
+    item.testNumber ?? null,
+    item.hasSkip,
+    item.hasTodo,
+    item.hasError,
+    item.durationMs ?? null,
+  ]);
 }
 
 function completeMatches(item, start, terminal, terminalType, nesting) {
@@ -227,7 +246,10 @@ function completeMatches(item, start, terminal, terminalType, nesting) {
           item.testNumber === terminal.testNumber))) &&
     item.hasSkip === Object.hasOwn(terminal, "skip") &&
     item.hasTodo === Object.hasOwn(terminal, "todo") &&
-    item.hasError === Boolean(terminal?.details?.error)
+    item.hasError === Boolean(terminal?.details?.error) &&
+    (item.durationMs == null ||
+      terminal?.details?.duration_ms == null ||
+      item.durationMs === terminal.details.duration_ms)
   );
 }
 
@@ -364,46 +386,58 @@ function isNodeTopLevelHookFail(event, cwd) {
 }
 
 // Walk `events` once in chronological order, recording `test:enqueue` and
-// `test:complete` entries as they arrive and tracking each file's active
-// frames in a per-file stack indexed by `nesting` depth. Every nested
-// `test:start` must have a live open parent at `nesting - 1` (no lingering
-// closed-parent ancestry), so an orphan child can never inherit a closed
-// sibling suite's name. Pairing a `test:pass` or `test:fail` requires an open
-// frame at the exact same `(file, nesting, name)` with no conflicting source
-// location (`line`/`column`), valid per-parent `testNumber` (unique per parent
-// scope, and matching the parent's child index for `nesting > 0`; `nesting ===
-// 0` only enforces per-file-root uniqueness because multi-file `isolation:
-// "none"` continues top-level numbering across files), and consistency against
+// `test:complete` entries (with event sequence index) as they arrive and
+// tracking each file's active frames in a per-file stack indexed by `nesting`
+// depth. Every nested `test:start` must have a live open parent at
+// `nesting - 1` (no lingering closed-parent ancestry), so an orphan child can
+// never inherit a closed sibling suite's name. Pairing a `test:pass` or
+// `test:fail` requires an open frame at the exact same `(file, nesting, name)`
+// with no conflicting source location (`line`/`column`), valid per-parent
+// `testNumber` (unique per parent scope, and matching the parent's child index
+// for `nesting > 0`; `nesting === 0` only enforces per-file-root uniqueness
+// because multi-file `isolation: "none"` continues top-level numbering across
+// files), consistent `test:plan` child counts (`plannedParent.startedChildren
+// === data.count` when `test:plan` arrives and `parentScope.startedChildren <=
+// parentScope.plannedChildren` on subsequent starts), and consistency against
 // any observed `test:complete` entries for that key (matching source location,
-// type, `skip`/`todo`/`error` flags, single-use consumption, and `test:complete`
-// `testNumber` vs `childIndex` for `nesting > 0` even when the terminal omits
-// `testNumber`; `nesting === 0` skips `testNumber` equality because in
-// multi-file isolated runs Node's parent runner renumbers `nesting === 0`
-// terminal events globally while child `test:complete` keeps file-local
-// numbering).
+// type, `skip`/`todo`/`error` flags, `duration_ms` when present on both sides,
+// single-use consumption, and `test:complete` `testNumber` vs `childIndex` for
+// `nesting > 0` even when the terminal omits `testNumber`; `nesting === 0`
+// skips `testNumber` equality because in multi-file isolated runs Node's
+// parent runner renumbers `nesting === 0` terminal events globally while child
+// `test:complete` keeps file-local numbering). Duplicate `test:complete` events
+// emitted by Node's parent-runner bubble-up (identical signature with no
+// additional unmatched `test:enqueue` of that key and type) are deduplicated
+// so one child's completion can never be reused for a second occurrence.
 //
-// Enqueue entries are consumed at terminal time (or post-loop for unfinished
-// `nesting > 0` frames; unfinished `nesting === 0` frames consume strict FIFO
-// when closed) so concurrent cross-parent suites that enqueue in reverse order
-// of `test:start` match their own typed entry instead of stealing another
-// parent's entry. `nesting === 0` shares one file-root parent so it consumes
-// strict FIFO to reject same-parent suite-to-leaf spoofing. Nested `cancelled`
-// terminals (`status === "cancelled" && data.nesting > 0`) do not consume
-// enqueue entries so a child cancelled by its parent's throwing `before()`
-// before it could be enqueued cannot exhaust a sibling parent's sole enqueue.
-// Unfinished frames that observed child starts or a matching `test:plan`
-// resolve against `"suite"` enqueues in a first pass before remaining
-// unfinished frames fall back to any matching enqueue entry. Terminating a parent at depth `d`,
-// starting a new node at depth `<= d`, or closing the file via its per-file
-// `test:summary` closes any unclosed deeper/prior starts so a later suite can
-// never consume an earlier suite's open child start. Any `test:start` arriving
-// after a file's per-file `test:summary` is rejected outright so no
-// post-summary wrapper can manufacture leaf credit. Any malformed leaf terminal
-// event or terminal event without a matching active frame is rejected outright
-// instead of being silently dropped. Non-leaf `test:fail` events missing
-// `data.file` and top-level `hookFailed` failures (which carry no `test:start`)
-// are deferred to `nodeFileOutcomes`, which preserves their exact validation
-// and contradiction checks.
+// Enqueue entries are consumed at terminal time (or when a parent closes an
+// unfinished frame with a single unambiguous enqueue type seen prior to
+// `closeSeq`, retiring its matching prior `test:complete` entry as well; or
+// post-loop bounded by `entry.closedSeq`) so concurrent cross-parent suites
+// that enqueue in reverse order of `test:start` match their own typed entry
+// while closed parents never donate or leak evidence to later siblings.
+// `nesting === 0` shares one file-root parent so it consumes strict FIFO to
+// reject same-parent suite-to-leaf spoofing. Nested `cancelled` terminals
+// (`status === "cancelled" && data.nesting > 0`) defer enqueue consumption to
+// a post-loop surplus-reclamation pass (Pass 0): a child cancelled by its
+// parent's throwing `before()` before it could be enqueued cannot exhaust a
+// sibling parent's sole enqueue, while a suite that WAS enqueued before its
+// parent timed out still reclaims its surplus enqueue instead of swallowing a
+// later unfinished test. Remaining unfinished frames that observed child
+// starts or a matching `test:plan` resolve against `"suite"` enqueues in
+// Pass 1 (bounded by `entry.closedSeq`) before remaining unfinished frames
+// fall back to any matching enqueue entry in Pass 2 (bounded by
+// `entry.closedSeq`). Terminating a parent at depth `d`, starting a new node
+// at depth `<= d`, or closing the file via its per-file `test:summary` closes
+// any unclosed deeper/prior starts so a later suite can never consume an
+// earlier suite's open child start. Any `test:start` arriving after a file's
+// per-file `test:summary` is rejected outright so no post-summary wrapper can
+// manufacture leaf credit. Any malformed leaf terminal event or terminal event
+// without a matching active frame is rejected outright instead of being
+// silently dropped. Non-leaf `test:fail` events missing `data.file` and
+// top-level `hookFailed` failures (which carry no `test:start`) are deferred
+// to `nodeFileOutcomes`, which preserves their exact validation and
+// contradiction checks.
 //
 // Row identity comes from the paired terminal event's own `details.type` (kept
 // iff `=== "test"`) when a terminal event exists, falling back to the consumed
@@ -415,7 +449,9 @@ function isNodeTopLevelHookFail(event, cwd) {
 function nodeTestRows(events, files, cwd) {
   const enqueued = new Map();
   const enqueuedFiles = new Set();
+  const pendingCompleteEnqueues = new Map();
   const completed = new Map();
+  const seenCompleted = new Map();
   const openFrames = new Map();
   const rootScopes = new Map();
   const summarizedFiles = new Set();
@@ -428,11 +464,13 @@ function nodeTestRows(events, files, cwd) {
     }
     return scope;
   };
-  const closeUnfinishedFrames = (frames, fromDepth) => {
+  const closeUnfinishedFrames = (frames, fromDepth, closeSeq) => {
     if (!frames) return;
     for (let depth = fromDepth; depth < frames.length; depth += 1) {
       const closing = frames[depth];
-      if (closing && closing.terminal === undefined && closing.nesting === 0) {
+      if (!closing || closing.terminal !== undefined) continue;
+      closing.closedSeq = closeSeq;
+      if (closing.nesting === 0) {
         const match = consumeMatchingEnqueue(
           enqueued,
           closing.key,
@@ -440,13 +478,44 @@ function nodeTestRows(events, files, cwd) {
           undefined,
           undefined,
           true,
+          closeSeq,
         );
         if (match.matched) closing.enqueuedType = match.item.type;
+        continue;
+      }
+      const queue = enqueued.get(closing.key);
+      if (!queue || queue.length === 0) continue;
+      const matchingIndices = [];
+      const matchingTypes = new Set();
+      for (let i = 0; i < queue.length; i += 1) {
+        if (enqueueMatches(queue[i], closing, undefined, undefined, closeSeq)) {
+          matchingIndices.push(i);
+          matchingTypes.add(queue[i].type);
+        }
+      }
+      if (matchingIndices.length > 0 && matchingTypes.size === 1) {
+        const claimed = queue.splice(matchingIndices[0], 1)[0];
+        closing.enqueuedType = claimed.type;
+        const completedList = completed.get(closing.key);
+        if (completedList && completedList.length > 0) {
+          const retireIndex = completedList.findIndex(
+            (item) =>
+              item.seq < closeSeq &&
+              !nodeLocationConflicts(item, closing) &&
+              (item.type === undefined ||
+                claimed.type === undefined ||
+                item.type === claimed.type) &&
+              (item.testNumber == null ||
+                item.testNumber === closing.childIndex),
+          );
+          if (retireIndex !== -1) completedList.splice(retireIndex, 1);
+        }
       }
     }
     frames.length = fromDepth;
   };
-  for (const event of events) {
+  for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
+    const event = events[eventIndex];
     const data = event?.data;
     if (event.type === "test:enqueue") {
       if (
@@ -459,8 +528,20 @@ function nodeTestRows(events, files, cwd) {
         enqueuedFiles.add(file);
         const key = nodeEventKey(file, data.nesting, data.name);
         const queue = enqueued.get(key) ?? [];
-        queue.push({ type: data.type, line: data.line, column: data.column });
+        queue.push({
+          type: data.type,
+          line: data.line,
+          column: data.column,
+          seq: eventIndex,
+        });
         enqueued.set(key, queue);
+        if (data.type !== undefined) {
+          const enqTypeKey = nodeEnqTypeKey(key, data.type);
+          pendingCompleteEnqueues.set(
+            enqTypeKey,
+            (pendingCompleteEnqueues.get(enqTypeKey) ?? 0) + 1,
+          );
+        }
       }
       continue;
     }
@@ -474,8 +555,7 @@ function nodeTestRows(events, files, cwd) {
         const file = resolveKnownFile(files, cwd, data.file);
         check(file !== undefined, "events", "unknown_file");
         const key = nodeEventKey(file, data.nesting, data.name);
-        const list = completed.get(key) ?? [];
-        list.push({
+        const item = {
           type: data.details?.type,
           line: data.line,
           column: data.column,
@@ -483,7 +563,31 @@ function nodeTestRows(events, files, cwd) {
           hasSkip: Object.hasOwn(data, "skip"),
           hasTodo: Object.hasOwn(data, "todo"),
           hasError: Boolean(data.details?.error),
-        });
+          durationMs: data.details?.duration_ms,
+          seq: eventIndex,
+        };
+        const sig = completedSignature(item);
+        const enqTypeKey = nodeEnqTypeKey(key, item.type);
+        const pending = pendingCompleteEnqueues.get(enqTypeKey) ?? 0;
+        let seenSet = seenCompleted.get(key);
+        if (
+          enqueuedFiles.has(file) &&
+          item.type !== undefined &&
+          pending <= 0 &&
+          seenSet?.has(sig)
+        ) {
+          continue;
+        }
+        if (pending > 0 && item.type !== undefined) {
+          pendingCompleteEnqueues.set(enqTypeKey, pending - 1);
+        }
+        if (!seenSet) {
+          seenSet = new Set();
+          seenCompleted.set(key, seenSet);
+        }
+        seenSet.add(sig);
+        const list = completed.get(key) ?? [];
+        list.push(item);
         completed.set(key, list);
       }
       continue;
@@ -498,6 +602,17 @@ function nodeTestRows(events, files, cwd) {
         check(file !== undefined, "events", "unknown_file");
         const plannedParent = openFrames.get(file)?.[data.nesting - 1];
         if (plannedParent && !nodeLocationConflicts(plannedParent, data)) {
+          if (Number.isInteger(data.count)) {
+            check(
+              data.count >= 0 &&
+                plannedParent.startedChildren === data.count &&
+                (plannedParent.plannedChildren === undefined ||
+                  plannedParent.plannedChildren === data.count),
+              "events",
+              "unpaired_terminal_event",
+            );
+            plannedParent.plannedChildren = data.count;
+          }
           plannedParent.sawChildPlan = true;
         }
       }
@@ -507,7 +622,7 @@ function nodeTestRows(events, files, cwd) {
       if (typeof data?.file === "string") {
         const file = resolveKnownFile(files, cwd, data.file);
         check(file !== undefined, "events", "unknown_file");
-        closeUnfinishedFrames(openFrames.get(file), 0);
+        closeUnfinishedFrames(openFrames.get(file), 0, eventIndex);
         openFrames.delete(file);
         summarizedFiles.add(file);
       }
@@ -525,10 +640,16 @@ function nodeTestRows(events, files, cwd) {
       check(!summarizedFiles.has(file), "events", "post_summary_test_event");
       const frames = openFrames.get(file) ?? [];
       check(frames.length >= data.nesting, "events", "orphan_test_start");
-      closeUnfinishedFrames(frames, data.nesting);
+      closeUnfinishedFrames(frames, data.nesting, eventIndex);
       const parentScope =
         data.nesting === 0 ? getRootScope(file) : frames[data.nesting - 1];
       parentScope.startedChildren += 1;
+      check(
+        parentScope.plannedChildren === undefined ||
+          parentScope.startedChildren <= parentScope.plannedChildren,
+        "events",
+        "unpaired_terminal_event",
+      );
 
       const key = nodeEventKey(file, data.nesting, data.name);
       const entry = {
@@ -542,7 +663,10 @@ function nodeTestRows(events, files, cwd) {
         parentScope,
         childIndex: parentScope.startedChildren,
         startedChildren: 0,
+        plannedChildren: undefined,
         sawChildPlan: false,
+        closedSeq: undefined,
+        hadMatchingEnqueueAtTerminal: false,
         seenChildTestNumbers: new Set(),
         enqueuedType: undefined,
         terminal: undefined,
@@ -600,7 +724,11 @@ function nodeTestRows(events, files, cwd) {
       "events",
       "unpaired_terminal_event",
     );
-    if (status !== "cancelled" || data.nesting === 0) {
+    if (status === "cancelled" && data.nesting > 0) {
+      entry.hadMatchingEnqueueAtTerminal = (enqueued.get(entry.key) ?? []).some(
+        (item) => enqueueMatches(item, entry, data, terminalType),
+      );
+    } else {
       const enqueueMatch = consumeMatchingEnqueue(
         enqueued,
         entry.key,
@@ -624,8 +752,42 @@ function nodeTestRows(events, files, cwd) {
       type: terminalType,
       status,
     };
-    closeUnfinishedFrames(frames, data.nesting + 1);
+    closeUnfinishedFrames(frames, data.nesting + 1, eventIndex);
     frames.length = data.nesting;
+  }
+  for (const frames of openFrames.values()) {
+    closeUnfinishedFrames(frames, 0, events.length);
+  }
+  const unresolvedByKey = new Map();
+  for (const entry of started) {
+    if (
+      entry.terminal?.type === undefined &&
+      entry.enqueuedType === undefined
+    ) {
+      unresolvedByKey.set(entry.key, (unresolvedByKey.get(entry.key) ?? 0) + 1);
+    }
+  }
+  for (const entry of started) {
+    if (
+      entry.terminal?.status === "cancelled" &&
+      entry.enqueuedType === undefined &&
+      entry.nesting > 0 &&
+      entry.hadMatchingEnqueueAtTerminal
+    ) {
+      const queue = enqueued.get(entry.key);
+      const unresolved = unresolvedByKey.get(entry.key) ?? 0;
+      if (queue && queue.length > unresolved) {
+        const match = consumeMatchingEnqueue(
+          enqueued,
+          entry.key,
+          entry,
+          undefined,
+          entry.terminal.type,
+          false,
+        );
+        if (match.matched) entry.enqueuedType = match.item.type;
+      }
+    }
   }
   for (const entry of started) {
     if (
@@ -640,6 +802,7 @@ function nodeTestRows(events, files, cwd) {
         undefined,
         "suite",
         entry.nesting === 0,
+        entry.closedSeq,
       );
       if (match.matched) entry.enqueuedType = match.item.type;
     }
@@ -657,6 +820,7 @@ function nodeTestRows(events, files, cwd) {
         undefined,
         undefined,
         entry.nesting === 0,
+        entry.closedSeq,
       );
       if (match.matched) entry.enqueuedType = match.item.type;
     }
