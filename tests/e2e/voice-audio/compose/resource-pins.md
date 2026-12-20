@@ -1,6 +1,6 @@
 # Frozen scope vs. actually acquired resource, before COMPOSE starts a call
 
-`VOICE-E2E-COMPOSE-001-DEV-3` and `VOICE-E2E-COMPOSE-001-DEV-4` under `VOICE-E2E-COMPOSE-001`
+`VOICE-E2E-COMPOSE-001-DEV-3`, `VOICE-E2E-COMPOSE-001-DEV-4` and `VOICE-E2E-COMPOSE-001-DEV-6` under `VOICE-E2E-COMPOSE-001`
 ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
 §§2 and 3.2). The original card owns the single `run.mjs` entry point and hosted
 acceptance. Before starting a call, COMPOSE must check acquired resources
@@ -150,11 +150,20 @@ What happens on drift, entirely via `lifecycle.mjs`'s own existing contract:
 1. The wrapped `acquire` calls the real `acquireResource`, then
    `observeResources`, then `compareResourcePins`.
 2. If `observeResources` itself throws, or the comparison is not
-   `consistent`, the just-acquired resource is released **once**, right
-   there (`releaseResource(resource, { lateArrival: false })`), and
-   `acquire` rejects with a `ResourcePinDriftError` carrying `stageId`,
-   `reason` and the full per-field `fields` record (or `null` for
-   `no_observation`).
+   `consistent`, the just-acquired resource is released **once** (never
+   retried), right there (`releaseResource(resource, { lateArrival: false })`),
+   and `acquire` rejects with a `ResourcePinDriftError` carrying `stageId`,
+   `reason`, the full per-field `fields` record (or `null` for
+   `no_observation`), optional `cause` (when `observeResources` threw),
+   `releaseStatus` (`"released"` or `"release_failed"`, reusing
+   `lifecycle.mjs`'s cleanup vocabulary; `null` when constructed without a
+   release outcome), and `releaseError` (the thrown/rejected release error or
+   `null`). If `releaseResource` itself throws or rejects, it never overwrites
+   the primary `ResourcePinDriftError` — both on normal failure
+   (`result.firstFailure.error`) and on late completion after timeout
+   (`result.lateArrivals[i].error` with `status: "late_failed"`).
+   `error.message` stays strictly `resource_pin_drift:<stageId>:<reason>` and
+   never prints raw sensitive values or raw error text.
 3. `runLifecycle` sees an ordinary `acquire` rejection: this stage is
    reported `failed`, every later stage is reported `skipped` and its own
    `acquire` is **never called** ("subsequent call stages execute zero
@@ -165,6 +174,70 @@ What happens on drift, entirely via `lifecycle.mjs`'s own existing contract:
    reports `status: "ready"` and `result.dispose()` releases every resource
    exactly once, in reverse order, idempotently on a repeated call — all
    unchanged `lifecycle.mjs` behavior this module only rides on top of.
+
+## Drift-release dual diagnostics verification (VOICE-E2E-COMPOSE-001-DEV-6)
+
+The starting `origin/dev` was `74534bd705fe938cea150376f76ac97a7d835a32`.
+Previously, `createPinnedResourceStage` ran a bare
+`await releaseResource(resource, { lateArrival: false });` before throwing
+`ResourcePinDriftError`; when `releaseResource` threw or rejected, it replaced
+the primary drift verdict. The bare overwrite path was removed in
+[`resource-pins.mjs`](./resource-pins.mjs): `releaseResource` is still called
+once (no retry, no new entry point), its outcome is captured as
+`releaseStatus` / `releaseError` on `ResourcePinDriftError`, and
+`observeResources` errors stay separately on `error.cause`.
+
+The offline regressions live in
+[`resource-pin-release-failure.test.mjs`](./resource-pin-release-failure.test.mjs)
+and run through the real `createPinnedResourceStage` and `runLifecycle` with
+`createManualScheduler(0)` and synthetic `validScope()` fixtures (no live
+services, Docker, PBX, database, browser, or real sensitive values).
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test --test-reporter=tap "$d/resource-pin-release-failure.test.mjs"
+timeout 30s node --test --test-reporter=tap "$d"/*.test.mjs
+timeout 90s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 15s node --check "$d/resource-pins.mjs"
+timeout 15s node --check "$d/resource-pin-release-failure.test.mjs"
+timeout 30s node_modules/.bin/prettier --check "$d"
+timeout 60s node_modules/.bin/eslint "$d" --max-warnings=0
+git diff --check
+```
+
+With Node `v22.23.2`:
+
+- Baseline `74534bd705fe938cea150376f76ac97a7d835a32` with the new test file:
+  7 tests, 2 pass, 5 fail, 0 cancelled, 0 skipped (exit 1). Cases 1, 2, 3 and 5
+  failed because the release error overwrote `ResourcePinDriftError`; case 4
+  failed because `releaseStatus` was `undefined`. TAP:
+  `.local/voice-e2e-compose-001-dev-6/74534bd70-baseline-repro.tap`.
+- Fixed `resource-pin-release-failure.test.mjs`: 7 tests, 7 pass, 0 fail,
+  0 cancelled, 0 skipped (exit 0). TAP:
+  `.local/voice-e2e-compose-001-dev-6/fixed-release-failure.tap`.
+- Full `compose/*.test.mjs` regression: 75 tests (7 release-failure,
+  5 snapshot, 13 pins, 18 lifecycle, 11 observer-cleanup, 21 smoke-plan),
+  75 pass, 0 fail, 0 cancelled, 0 skipped (exit 0). TAP:
+  `.local/voice-e2e-compose-001-dev-6/compose-regression.tap`.
+- Wider offline suite (`tests/e2e/voice-audio/*/*.test.mjs` and
+  `tests/fixtures/voice-audio-e2e/*.test.mjs`): 1078 tests, 1064 pass, 0 fail,
+  0 cancelled, 14 skipped (exit 0).
+- `node --check`, Prettier (`--check`), ESLint (`--max-warnings=0`) and
+  `git diff --check` all exited 0.
+
+| Trigger / Acceptance                                                                | Source location                                                           | Baseline (`74534bd70`) → Fixed result                                                                                                                                                                                                       | Verification command / evidence                                                                                                                          | Pending / limits                                                   |
+| ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `observeResources` returns `null` and async `releaseResource` rejects               | `resource-pins.mjs` `createPinnedResourceStage` / `ResourcePinDriftError` | `firstFailure.error` overwritten (not `ResourcePinDriftError`) → `no_observation`, `fields: null`, `cause: undefined`, `releaseStatus: "release_failed"`, `releaseError` preserved; `message` stays `resource_pin_drift:B:no_observation`   | `resource-pin-release-failure.test.mjs` case 1; baseline exit 1 (2/7 pass) → fixed exit 0 (7/7 pass, 0 skip); `.local/voice-e2e-compose-001-dev-6/*.tap` | `Codex2` review, hosted CI, dev merge, parent hosted acceptance    |
+| Wrong `apiImageDigest`, sync `releaseResource` throw, and earlier `A2` release fail | `resource-pins.mjs` `createPinnedResourceStage` + `lifecycle.mjs`         | `firstFailure.error` overwritten → `apiImageDigest_mismatch`, frozen `fields`, `releaseError` preserved; release order `B`, `A2`, `A1` once each; `C` skipped (0 starts); `cleanup` records `A2` `release_failed` and `A1` `released`       | `resource-pin-release-failure.test.mjs` case 2; baseline exit 1 → fixed exit 0                                                                           | Same as above                                                      |
+| `observeResources` throws and `releaseResource` rejects                             | `resource-pins.mjs` `ResourcePinDriftError` `cause` / `releaseError`      | `firstFailure.error` overwritten → `no_observation`, `fields: null`, `cause === observeErr`, `releaseError === releaseErr`, `cause !== releaseError`; `B` released once; `C` skipped; `A` released                                          | `resource-pin-release-failure.test.mjs` case 3; baseline exit 1 → fixed exit 0                                                                           | Same as above                                                      |
+| Drift with successful `releaseResource` (`runNamespaceHash` `cross_run`)            | `resource-pins.mjs` `ResourcePinDriftError`                               | `releaseStatus` was `undefined` → `releaseStatus: "released"`, `releaseError: null`, single release                                                                                                                                         | `resource-pin-release-failure.test.mjs` case 4; baseline exit 1 → fixed exit 0                                                                           | Same as above                                                      |
+| Late timeout completion with drift and release failure; control with matching pins  | `resource-pins.mjs` `createPinnedResourceStage` + `lifecycle.mjs`         | Drift case overwritten in `lateArrivals` → `late_failed` with `ResourcePinDriftError` (`configSha256_mismatch`, `releaseError`), single release `{ lateArrival: false }`; match control keeps `late_release_failed` `{ lateArrival: true }` | `resource-pin-release-failure.test.mjs` cases 5–6; baseline case 5 fail, case 6 pass → fixed both pass                                                   | Same as above                                                      |
+| Normal acquisition and repeated `dispose()`                                         | `resource-pins.mjs` + `lifecycle.mjs` `createDisposer`                    | Preserved: `status: "ready"`, reverse-order release `B`, `A` once each, second `dispose()` returns the same promise/report                                                                                                                  | `resource-pin-release-failure.test.mjs` case 7 + `compose/*.test.mjs` (75/75 pass, 0 skip) + wider suite (1064 pass, 0 fail, 14 skip)                    | Offline only; no Asterisk, PostgreSQL, Docker, provider or browser |
+
+After `Codex2` independent review, required CI, and merge to `dev` on the same
+candidate SHA, `VOICE-E2E-COMPOSE-001` consumes these stages from its planned
+`run.mjs` entry point into [`runLifecycle`](./lifecycle.mjs) before starting a
+call. All live/hosted acceptance remains owned by `VOICE-E2E-COMPOSE-001`.
 
 ## Stage snapshot verification (VOICE-E2E-COMPOSE-001-DEV-4)
 
