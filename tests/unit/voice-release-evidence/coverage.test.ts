@@ -1,3 +1,4 @@
+import type { ArtifactReceipt } from "../voice-langgeoqa-evidence/reconcile";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
@@ -873,4 +874,346 @@ it("does not attribute a mismatched ledger scope or duplicate source to F", () =
     status: "unknown",
     gaps: expect.arrayContaining(["scope", "source", "duplicate_receipt"]),
   });
+});
+
+// Synthetic connected call with two real byte sequences. Only A is named
+// by the bridge and the independent call verification.
+function connectedCall() {
+  const input = example("VA-H08", "VA-H07");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-H08")!;
+  const spec = catalog.cases.find((s) => s.case_id === row.case_id)!;
+  const receipt = input.receipts.find((r) => r.level === phone)!;
+  const base = "evidence://telephony-dev-fixture/VA-H08/";
+  const artifact = (
+    kind: EvidenceArtifact["kind"],
+    ref: string,
+  ): EvidenceArtifact => {
+    input.store.set(ref, Buffer.from(ref));
+    return {
+      kind,
+      immutable_ref: ref,
+      sha256: hash(ref),
+      pii_redacted: true,
+      storage_tier: "controlled_external_evidence_store",
+    };
+  };
+  const a = artifact("controlled_audio_recording", base + "audio");
+  const b = artifact("controlled_audio_recording", base + "other");
+  input.frozen.manifest_ref = input.ledger.frozen_candidate_f_manifest_ref =
+    "manifest://frozen-f4-20261215";
+  const audit = artifact(
+    "static_audit_report",
+    input.frozen.manifest_ref + "/VA-H08",
+  );
+  row.artifacts = [
+    artifact("tool_execution_trace", base + "trace"),
+    b,
+    a,
+    artifact("db_receipt_snapshot", base + "db"),
+    audit,
+  ];
+  receipt.artifact = a;
+  row.observed_effects = {
+    dialogue_summary: "connected",
+    tool_calls_observed: spec.reproducible_inputs.expected_tools,
+    domain_receipts_verified: [
+      "candidate_version=" + row.candidate_sha,
+      "same_attempt_lease_rebind=same_attempt",
+      "db_human_owner=human",
+      "real_media_activation_ack=true",
+      "bidirectional_audio_recording_ref=" + a.immutable_ref,
+      "agent_ui_receipt_view=visible",
+    ],
+    media_and_handoff_verified: "status=connected",
+    negative_assertions_checked: spec.negative_cases.map(
+      (_, i) => "negative_" + (i + 1) + "=pass",
+    ),
+    discrepancies: [],
+  };
+  const calls = {
+    [row.case_id]: {
+      sameCase: true,
+      sameCandidateSha: true,
+      sameAttempt: true,
+      sameLease: true,
+      bridgeEstablished: true,
+      ackBeforeBidirectionalMedia: true,
+      bidirectionalMediaConfirmed: true,
+      recordingDigestMatches: true,
+      independentlyReviewed: true,
+      tier: phone,
+      expectedRecordingSha256: a.sha256,
+    },
+  } satisfies CoverageInput["calls"];
+  return { input: { ...input, calls, receipts: [receipt] }, receipt, b, audit };
+}
+
+it("binds H08 to the recording verified by the call owner regardless of attachment order", () => {
+  const { input, receipt, b } = connectedCall();
+  expect(item(input, "VA-H08", phone).gaps).toEqual([]);
+  receipt.artifact = b;
+  expect(item(input, "VA-H08", phone).gaps).toContain("artifact_binding");
+});
+
+it("preserves the H08 batch veto even if H07 also lacks a reviewer", () => {
+  const { input, audit } = connectedCall();
+  const sibling = input.ledger.records.find((r) => r.case_id === "VA-H07")!;
+  sibling.artifacts = [{ ...audit }];
+  sibling.reviewer = null;
+  expect(item(input, "VA-H08", phone).verified).toBe(true);
+  sibling.artifacts[0]!.sha256 = "c".repeat(64);
+  const result = reconcileReleaseCoverage(input).cases.find(
+    (c) => c.case_id === "VA-H08",
+  )!;
+  expect(result.ownerGaps).toContain(
+    "CROSS_RECORD_ARTIFACT_REFERENCE_CONFLICT",
+  );
+  expect(result.gaps).toContain("conflicting_ref");
+  expect(result.items.some((i) => i.verified)).toBe(false);
+});
+
+it("isolates malformed batch entries and retains recognizable sibling claims", () => {
+  const { input, audit } = connectedCall();
+  const records = input.ledger.records.filter((r) => r.case_id !== "VA-H07");
+  for (const artifacts of [
+    null,
+    {},
+    [null],
+    [null, { ...audit, sha256: "c".repeat(64) }],
+  ]) {
+    const mixed = {
+      ...input,
+      ledger: {
+        ...input.ledger,
+        records: [null, ...records, { case_id: "VA-H07", artifacts }],
+      },
+    };
+    expect(item(mixed, "VA-H08", phone).verified).toBe(
+      !(Array.isArray(artifacts) && artifacts.length > 1),
+    );
+  }
+});
+
+it.each([
+  ["VA-R02", db, "domain_receipts_verified", ["not_run"]],
+  ["VA-R01", d2, "tool_calls_observed", ["skipped"]],
+  ["VA-R01", d2, "tool_calls_observed", ["trace", "preflight"]],
+  ["VA-R01", d2, "negative_assertions_checked", ["negative_1=fail"]],
+  [
+    "VA-R01",
+    d2,
+    "negative_assertions_checked",
+    ["negative_1=pass", "negative_2=failed"],
+  ],
+  ["VA-R05", d2, "media_and_handoff_verified", null],
+  ["VA-R06", d2, "media_and_handoff_verified", "not_run"],
+  ["VA-R06", d2, "domain_receipts_verified", []],
+  ["VA-R06", d2, "domain_receipts_verified", ["snapshot=skipped"]],
+] as const)("rejects incomplete %s %s %s (%j)", (id, level, key, value) => {
+  const input = example(id);
+  expect(item(input, id, level).verified).toBe(true);
+  Object.assign(
+    input.ledger.records.find((r) => r.case_id === id)!.observed_effects!,
+    { [key]: value },
+  );
+  expect(item(input, id, level)).toMatchObject({
+    verified: false,
+    status: "unknown",
+    gaps: expect.arrayContaining(["observed_effects." + key]),
+  });
+});
+
+it("checks the D4 receipt run against the event pins independently of missing event bytes", () => {
+  const input = example("VA-A07");
+  const receipt = input.receipts[0]!;
+  const cutover = {
+    ...input.frozen,
+    ...receipt.deployment!,
+    candidate_sha: receipt.candidate_sha,
+    scope: input.ledger.records.find((r) => r.case_id === "VA-A07")!
+      .scope as Record<keyof EvidenceRecord["scope"], string>,
+    workflow_sha256: hash("missing"),
+  };
+  const withPins = { ...input, cutover };
+  expect(item(withPins, "VA-A07", pilot).gaps).toContain("source");
+  receipt.run_id = cutover.run_id;
+  expect(item(withPins, "VA-A07", pilot).gaps).not.toContain("source");
+});
+
+it("does not attribute measured failures without provenance to F", () => {
+  const input = example("VA-R01");
+  const r = input.receipts.find((r) => r.level === d2)!;
+  const failed = { ...r, status: "failed" as const } as Partial<LevelReceipt> &
+    Pick<LevelReceipt, "case_id" | "level"> & { status: "failed" };
+  delete failed.candidate_sha;
+  delete failed.checkout_sha;
+  delete failed.pr_candidate_sha;
+  expect(item({ ...input, receipts: [failed] }, "VA-R01", d2)).toMatchObject({
+    receiptStatuses: ["failed"],
+    status: "unknown",
+    gaps: expect.arrayContaining(["source"]),
+  });
+});
+it("retains an executed ledger failure with missing F only in raw statuses", () => {
+  const input = example("VA-R01");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
+  row.status = "failed";
+  row.full_service_still_unverified = true;
+  row.candidate_sha = null;
+  const result = reconcileReleaseCoverage(input).cases.find(
+    (c) => c.case_id === row.case_id,
+  )!;
+  expect(result.statuses).toEqual(["failed"]);
+  expect(result.gaps).toContain("candidate_sha");
+  expect(result.items.every((i) => i.status === "unknown")).toBe(true);
+});
+
+it("does not elect a negative status by submission order", () => {
+  const input = example("VA-R01");
+  const receipt = input.receipts.find((r) => r.level === d2)!;
+  const receipts: LevelReceipt[] = [
+    { ...receipt, status: "failed", run_id: "121" },
+    { ...receipt, status: "blocked", run_id: "122" },
+  ];
+  for (const ordered of [receipts, [...receipts].reverse()]) {
+    expect(item({ ...input, receipts: ordered }, "VA-R01", d2)).toMatchObject({
+      status: "unknown",
+      receiptStatuses: ordered.map((r) => r.status),
+      verified: false,
+    });
+  }
+});
+
+// Supply the projections consumed by the real language/geo reconciler.
+// Each product has a separate deployment readback under one freeze.
+function languageCases() {
+  const input = example("VA-M06", "VA-G04", "VA-G09");
+  const projections = new Map<string, ArtifactReceipt>();
+  input.frozen.product_ref = "general_taxi";
+  const deployment = input.deployments[0]!;
+  input.deployments = [];
+  for (const row of input.ledger.records.filter((r) => r.status === "passed")) {
+    const { case_id } = row;
+    const spec = catalog.cases.find((c) => c.case_id === case_id)!;
+    const product_ref = spec.reproducible_inputs.session_setup.product_scope;
+    row.scope.product_ref = product_ref;
+    const run_id = String(900 + input.deployments.length);
+    input.deployments.push({ ...deployment, product_ref, run_id });
+    const native = case_id === "VA-M06";
+    row.reviewer!.review_role = native
+      ? "native_taiwanese_rater"
+      : "human_domain_evaluator";
+    const caller = row.artifacts.find(
+      (a) => a.kind === "controlled_audio_recording",
+    );
+    function recording(key: string) {
+      const immutable_ref = "urn:test:" + case_id + ":" + key;
+      const artifact: EvidenceArtifact = {
+        kind: "controlled_audio_recording",
+        immutable_ref,
+        sha256: hash(immutable_ref),
+        storage_tier: "controlled_external_evidence_store",
+        pii_redacted: true,
+      };
+      row.artifacts.push(artifact);
+      input.store.set(immutable_ref, Buffer.from(immutable_ref));
+      return artifact;
+    }
+    const audio = caller ?? recording("caller");
+    const output = native ? recording("output") : audio;
+    for (const a of row.artifacts) {
+      projections.set(a.immutable_ref, {
+        case_id,
+        kind: a.kind,
+        sha256: a.sha256,
+        candidate_sha: input.frozen.merge_sha,
+      });
+    }
+    for (const r of input.receipts.filter((r) => r.case_id === case_id)) {
+      r.product_ref = product_ref;
+      if (r.deployment) r.deployment.run_id = run_id;
+      const p = projections.get(r.artifact.immutable_ref)!;
+      p.evidence_levels = [r.level];
+      if (r.level === d2) {
+        p.evidence_levels = [contract, d2];
+        p.critical_evidence_keys = spec.critical_evidence_keys;
+        p.provenance = {
+          synthetic_or_human: "human",
+          modality_origin: "human_pstn_recording",
+          replay: false,
+          real_human_audio_acquired: true,
+          consent_and_license_status: "licensed",
+          annotation_status: "adjudicated_dual_rater",
+          partition: "final_holdout",
+          audio_sha256: audio.sha256,
+        };
+        p.measurements = { location: true, pickup_qualification: true };
+      }
+      if (r.level === phone)
+        p.measurements = {
+          critical_readback: true,
+          understanding: true,
+          output: true,
+        };
+      if (r.level === human) {
+        p.audio_sha256 = output.sha256;
+        p.raters = ["one", "two"].map((reviewer_id) => ({
+          reviewer_id,
+          qualification: spec.required_environment.human_evaluator,
+          double_blind: true,
+          intelligibility: 5,
+          naturalness: 4,
+          critical_content_fidelity: 5,
+          critical_distortion: false,
+        }));
+        p.measurements = { understanding: true, output: true };
+      }
+    }
+  }
+  const langGeo: CoverageInput["langGeo"] = {
+    resolveArtifact: (_id, _kind, ref) => projections.get(ref),
+    isConsentCurrent: (_id, _digest, license) => license === "licensed",
+  };
+  return { ...input, langGeo };
+}
+
+it("keeps M06 rating output and caller audio separate from the PSTN proof", () => {
+  const input = languageCases();
+  const r = input.receipts.find(
+    (r) => r.case_id === "VA-M06" && r.level === phone,
+  )!;
+  expect(item(input, r.case_id, phone).gaps).toEqual([]);
+  for (const a of input.ledger.records
+    .find((row) => row.case_id === r.case_id)!
+    .artifacts.filter((a) => a.kind === "controlled_audio_recording")) {
+    r.artifact = a;
+    expect(item(input, r.case_id, phone).gaps).toContain("artifact_binding");
+    expect(item(input, r.case_id, human).verified).toBe(true);
+  }
+});
+
+it("allows M06, G04 and G09 product scopes to coexist on one candidate", () => {
+  const input = languageCases();
+  const report = reconcileReleaseCoverage(input);
+  expect(
+    report.cases
+      .filter((c) => ["VA-M06", "VA-G04", "VA-G09"].includes(c.case_id))
+      .map((c) => c.ownerGaps),
+  ).toEqual([[], [], []]);
+  expect(report.verified).toBe(input.receipts.length);
+  const r = input.receipts.find(
+    (r) => r.case_id === "VA-G04" && r.level === phone,
+  )!;
+  const readback = input.deployments.find(
+    (d) => d.run_id === r.deployment!.run_id,
+  )!;
+  readback.product_ref = input.frozen.product_ref;
+  expect(item(input, r.case_id, phone).gaps).toContain("deployment");
+  r.product_ref = readback.product_ref;
+  expect(item(input, r.case_id, phone).gaps).toContain("source");
+  input.ledger.records.find(
+    (row) => row.case_id === r.case_id,
+  )!.scope.product_ref = r.product_ref;
+  expect(item(input, r.case_id, phone).gaps).toContain("scope");
+  expect(item(input, "VA-G09", phone).verified).toBe(true);
 });
