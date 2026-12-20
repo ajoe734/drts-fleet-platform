@@ -430,18 +430,21 @@ function checkPresenceResponse(
     return "OPS_RESOURCE_MISMATCH";
   }
   const bindings = aliases(obj, "bindingState");
-  if (atDisplay) {
+  // Both the enabled action and setOffline require a bound account with
+  // self-service enabled. A subsequent query may already reflect an unbind.
+  if (atDisplay || relatedWrite) {
+    if (bindings.includes("not_bound")) return "OPS_RESOURCE_MISMATCH";
     if (
-      bindings.some(
-        (state) => state === "bound_offline" || state === "not_bound",
-      )
+      aliases(obj, "driverSelfServiceBinding").some((flag) => flag !== true)
     ) {
+      return "OPS_ACTION_NOT_ENABLED";
+    }
+  }
+  if (atDisplay) {
+    if (bindings.includes("bound_offline")) {
       return "OPS_RESOURCE_MISMATCH";
     }
-    if (
-      aliases(obj, "driverSelfServiceBinding").includes(false) ||
-      contradictsAction(obj, "go_offline")
-    ) {
+    if (contradictsAction(obj, "go_offline")) {
       return "OPS_ACTION_NOT_ENABLED";
     }
   } else if (
