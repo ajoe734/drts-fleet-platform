@@ -4836,3 +4836,182 @@ test("PR #4193 round-6 #1-#2: all three entry points reject reordered barge_in r
     );
   }
 });
+
+test("PR #4193 round-7 #1: all three entry points reject callee replay of sub-VAD audible caller frames and preserve controls", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const runCase = async (label, kind, mutateCap, withCount) => {
+    const execH = buildRestartConversationHarness(kind, 45);
+    const execRecord = await execH.send().promise;
+    assert.equal(execRecord.status, "succeeded", label);
+    assert.equal(execH.calls.length, 1, label);
+
+    const restartH = buildRestartConversationHarness(kind, 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+
+    const cap = execH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    sortPkts(cap.packets);
+    const observed = execH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (!withCount) {
+      delete observed.recovery.receivedFrameCount;
+    }
+
+    const rPolicy = assessRecovery(
+      execH.trigger,
+      observed,
+      120,
+      {},
+      { dispatchedAtMs: 45 },
+    );
+    const rExec = assessExecutedRecovery(
+      execRecord,
+      execH.trigger,
+      observed,
+      120,
+      {},
+    );
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: execH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return { rPolicy, rExec, rRestart };
+  };
+  const assertReject = (res, label) => {
+    for (const r of [res.rPolicy, res.rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.lastSuccessfulStage, "fault", label);
+      assert.equal(r.firstFailedStage, "recovery", label);
+      assert.equal(r.reason, "missing_recovery_proof", label);
+      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(res.rRestart.status, "unknown", label);
+    assert.equal(res.rRestart.ok, false, label);
+  };
+  const assertPass = (res, label) => {
+    assert.equal(res.rPolicy.ok, true, label);
+    assert.equal(res.rExec.ok, true, label);
+    assert.equal(res.rRestart.status, "succeeded", label);
+  };
+
+  for (const kind of ["barge_in", "echo"]) {
+    for (const withCount of [true, false]) {
+      for (const amplitude of [500, 600]) {
+        for (const variant of ["independent", "silence", "copy", "gain"]) {
+          const tag = `${kind}_${withCount}_${amplitude}_${variant}`;
+          const res = await runCase(
+            tag,
+            kind,
+            (cap) => {
+              const c = byDir(cap, "caller");
+              const d = byDir(cap, "callee");
+              const b = c[4];
+              b.arrivalMs -= 1;
+              b.payload = sineMuLawPayload(900, 0, amplitude);
+              b.speech = {
+                speechCandidate: amplitude === 600,
+                echoChecked: amplitude === 600,
+                likelyEcho: false,
+              };
+              for (let j = 4; j <= 5; j += 1) {
+                d[j].payload = silence();
+              }
+              d[5].payload =
+                variant === "copy"
+                  ? b.payload.slice()
+                  : variant === "gain"
+                    ? sineMuLawPayload(900, 0, 10000)
+                    : variant === "independent"
+                      ? sineMuLawPayload(660, 0, 10000)
+                      : silence();
+            },
+            withCount,
+          );
+          if (variant === "independent") {
+            assertPass(res, tag);
+          } else {
+            assertReject(res, tag);
+          }
+        }
+      }
+
+      // Control: true silent caller frame at 79ms with independent recovery
+      assertPass(
+        await runCase(
+          `${kind}_ctrl_true_silence_${withCount}`,
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            const b = c[4];
+            b.arrivalMs -= 1;
+            b.payload = silence();
+            b.speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) {
+              d[j].payload = silence();
+            }
+            d[5].payload = sineMuLawPayload(660, 0, 10000);
+          },
+          withCount,
+        ),
+        `${kind}_ctrl_true_silence_${withCount}`,
+      );
+
+      // Control: attenuated callee-originated caller frame below VAD threshold
+      assertPass(
+        await runCase(
+          `${kind}_ctrl_callee_originated_sub_vad_${withCount}`,
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            const b = c[4];
+            b.arrivalMs -= 1;
+            b.payload = sineMuLawPayload(440, 4 * 160, 500);
+            b.speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) {
+              d[j].payload = silence();
+            }
+            d[5].payload = sineMuLawPayload(440, 5 * 160, 10000);
+          },
+          withCount,
+        ),
+        `${kind}_ctrl_callee_originated_sub_vad_${withCount}`,
+      );
+    }
+  }
+});

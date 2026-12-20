@@ -990,25 +990,41 @@ function hasCalleeReplayingCallerContradiction(
   allCalleeEntries,
   profile,
 ) {
-  const audibleCallee = allCalleeEntries
-    .filter((c) => c.packet.attribution && isAudibleFrame(c.packet, profile))
-    .map((c) => ({ arrivalMs: c.arrivalMs, pcm: pcmKey(c.packet) }));
+  const attributedCallee = allCalleeEntries
+    .filter((c) => c.packet.attribution)
+    .map((c) => ({
+      ...c,
+      audible: isAudibleFrame(c.packet, profile),
+      pcm: pcmKey(c.packet),
+    }));
 
   const nonEchoCaller = [];
   for (const entry of allCallerEntries) {
     const speech = entry.packet.speech;
-    if (
-      !speech.speechCandidate ||
-      speech.likelyEcho ||
-      !isAudibleFrame(entry.packet, profile)
-    ) {
+    if (speech.likelyEcho || !isAudibleFrame(entry.packet, profile)) {
       continue;
     }
     const pcm = pcmKey(entry.packet);
-    const originatedAtCallee = audibleCallee.some(
-      (c) => c.arrivalMs <= entry.arrivalMs && c.pcm === pcm,
+    const priorCallee = attributedCallee.filter(
+      (c) => c.arrivalMs <= entry.arrivalMs,
     );
-    if (originatedAtCallee) continue;
+    if (priorCallee.some((c) => c.audible && c.pcm === pcm)) continue;
+    if (priorCallee.some((c) => c.audible)) {
+      const orderedPriorCallee = [...priorCallee].sort((a, b) => a.seq - b.seq);
+      const forwardRefs = splitContiguousSequenceRuns(orderedPriorCallee).map(
+        (run) => {
+          const ref = new ConfirmationEchoReference();
+          for (const item of run) ref.recordSent(item.packet.payload);
+          return ref;
+        },
+      );
+      if (
+        evaluateRefList(forwardRefs, muLawToPcm16(entry.packet.payload)) ===
+        true
+      ) {
+        continue;
+      }
+    }
     nonEchoCaller.push({ ...entry, pcm });
   }
   if (nonEchoCaller.length === 0) return false;
@@ -1023,9 +1039,16 @@ function hasCalleeReplayingCallerContradiction(
     if (priorCaller.some((c) => c.pcm === dPcm)) return true;
 
     const orderedCaller = [...priorCaller].sort((a, b) => a.seq - b.seq);
-    const reverseRef = new ConfirmationEchoReference();
-    for (const c of orderedCaller) reverseRef.recordSent(c.packet.payload);
-    if (reverseRef.isLikelyEcho(muLawToPcm16(dEntry.packet.payload)) === true) {
+    const reverseRefs = splitContiguousSequenceRuns(orderedCaller).map(
+      (run) => {
+        const ref = new ConfirmationEchoReference();
+        for (const item of run) ref.recordSent(item.packet.payload);
+        return ref;
+      },
+    );
+    if (
+      evaluateRefList(reverseRefs, muLawToPcm16(dEntry.packet.payload)) === true
+    ) {
       return true;
     }
   }

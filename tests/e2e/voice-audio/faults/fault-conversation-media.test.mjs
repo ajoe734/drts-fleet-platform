@@ -2964,3 +2964,148 @@ test("PR #4193 round-6 #1-#2: full recovery-window callee replay checks stay ind
     }
   }
 });
+
+test("PR #4193 round-7 #1: sub-VAD audible caller frames cannot be replayed as non-echo recovery while preserving silence, callee-originated, and low-volume no-replay controls", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  const runDirect = (fx, withCount) => {
+    if (!withCount) {
+      delete fx.recovery.receivedFrameCount;
+    }
+    fx.capture.packets = sortPackets(fx.capture.packets);
+    const r1 = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    const r2 = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    assert.deepEqual(r1, r2);
+    return r1;
+  };
+
+  for (const kind of ["barge_in", "echo"]) {
+    const buildFx = () =>
+      kind === "barge_in" ? buildBargeInFixture() : buildEchoFixture();
+
+    for (const withCount of [true, false]) {
+      for (const amplitude of [500, 600]) {
+        for (const variant of ["independent", "silence", "copy", "gain"]) {
+          const fx = buildFx();
+          const c = byDir(fx, "caller");
+          const d = byDir(fx, "callee");
+          const b = c[3];
+          b.arrivalMs -= 1;
+          b.payload = sineMuLawPayload(900, 0, amplitude);
+          b.speech = assessCallerSpeech(
+            b.payload,
+            buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+          );
+          assert.equal(
+            b.speech.speechCandidate,
+            amplitude === 600,
+            `${kind}:${withCount}:${amplitude}:${variant}:vad`,
+          );
+          for (let j = 3; j <= 5; j += 1) {
+            d[j].payload = silencePayload();
+          }
+          d[4].payload =
+            variant === "copy"
+              ? b.payload.slice()
+              : variant === "gain"
+                ? sineMuLawPayload(900, 0, 10000)
+                : variant === "independent"
+                  ? sineMuLawPayload(660, 0, 10000)
+                  : silencePayload();
+          if (variant === "copy") {
+            assert.deepEqual(
+              muLawToPcm16(b.payload),
+              muLawToPcm16(d[4].payload),
+            );
+          }
+          const reverseRef = buildEchoRef([b.payload]);
+          if (variant === "copy" || variant === "gain") {
+            assert.equal(
+              reverseRef.isLikelyEcho(muLawToPcm16(d[4].payload)),
+              true,
+            );
+          }
+          const r = runDirect(fx, withCount);
+          const tag = `${kind}:${withCount}:${amplitude}:${variant}`;
+          if (variant === "independent") {
+            assert.equal(r.ok, true, tag);
+            assert.equal(r.measured?.recoveryWindow?.silentFrameCount, 2, tag);
+          } else if (variant === "silence") {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.faultVerified, true, tag);
+            assert.equal(r.stage, "recovery", tag);
+            assert.equal(
+              r.reason,
+              kind === "barge_in"
+                ? "unverified_barge_in_recovery"
+                : "silent_recovery_audio",
+              tag,
+            );
+          } else {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.faultVerified, true, tag);
+            assert.equal(r.stage, "recovery", tag);
+            assert.equal(r.reason, "contradictory_echo_observation", tag);
+          }
+        }
+      }
+
+      // Control: true silent caller frame at 79ms with independent callee recovery
+      {
+        const fx = buildFx();
+        const c = byDir(fx, "caller");
+        const d = byDir(fx, "callee");
+        const b = c[3];
+        b.arrivalMs -= 1;
+        b.payload = silencePayload();
+        b.speech = assessCallerSpeech(
+          b.payload,
+          buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+        );
+        assert.equal(b.speech.speechCandidate, false);
+        for (let j = 3; j <= 5; j += 1) {
+          d[j].payload = silencePayload();
+        }
+        d[4].payload = sineMuLawPayload(660, 0, 10000);
+        const r = runDirect(fx, withCount);
+        assert.equal(r.ok, true, `${kind}:ctrl_true_silence:${withCount}`);
+      }
+
+      // Control: attenuated callee-originated caller frame below VAD threshold
+      {
+        const fx = buildFx();
+        const c = byDir(fx, "caller");
+        const d = byDir(fx, "callee");
+        const b = c[3];
+        b.arrivalMs -= 1;
+        b.payload = sineMuLawPayload(440, 3 * 160, 500);
+        b.speech = assessCallerSpeech(
+          b.payload,
+          buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+        );
+        assert.deepEqual(b.speech, {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        });
+        assert.equal(
+          buildEchoRef(d.slice(0, 3).map((p) => p.payload)).isLikelyEcho(
+            muLawToPcm16(b.payload),
+          ),
+          true,
+        );
+        for (let j = 3; j <= 5; j += 1) {
+          d[j].payload = silencePayload();
+        }
+        d[4].payload = sineMuLawPayload(440, 4 * 160, 10000);
+        const r = runDirect(fx, withCount);
+        assert.equal(
+          r.ok,
+          true,
+          `${kind}:ctrl_callee_originated_sub_vad:${withCount}`,
+        );
+      }
+    }
+  }
+});

@@ -2852,3 +2852,244 @@ test("PR #4193 round-6 #1-#2: assessRecovery checks full recovery-window callee 
     );
   }
 });
+
+test("PR #4193 round-7 #1: assessRecovery rejects callee replay of sub-VAD audible caller frames and preserves controls", () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const newId = "9".repeat(64);
+  const newGen = oldGen + 1;
+  const channelIdHash = "4".repeat(64);
+  const times = [0, 20, 40, 60, 80, 100];
+
+  const setup = (kind) => {
+    const oldFrames = times.map((_, idx) =>
+      sineMuLawPayload(440, idx * 160, 10000),
+    );
+    const newFrames = times.map((_, idx) =>
+      sineMuLawPayload(660, idx * 160, 10000),
+    );
+    const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
+    const mk = (direction, ssrc, idx, ms, payload, extra = {}) => ({
+      direction,
+      source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      ssrc,
+      payloadType: 0,
+      sequenceNumber: (direction === "caller" ? 2000 : 1000) + idx,
+      timestamp: (direction === "caller" ? 800000 : 500000) + idx * 160,
+      arrivalMs: ms,
+      payload,
+      ...extra,
+    });
+    const callee = times.map((ms, idx) =>
+      mk(
+        "callee",
+        2222,
+        idx,
+        ms,
+        kind === "barge_in" && ms > 60 ? newFrames[idx] : oldFrames[idx],
+        {
+          attribution: {
+            callIdHash: scope.callIdHash,
+            playbackIdHash: kind === "barge_in" && ms > 60 ? newId : oldId,
+            playbackGeneration:
+              kind === "barge_in" && ms > 60 ? newGen : oldGen,
+          },
+        },
+      ),
+    );
+    const caller = times.map((ms, idx) => {
+      if (ms === 60) {
+        return mk(
+          "caller",
+          1111,
+          idx,
+          ms,
+          kind === "echo" ? oldFrames[1].slice() : callerWave(idx),
+          {
+            speech: {
+              speechCandidate: true,
+              echoChecked: true,
+              likelyEcho: kind === "echo",
+            },
+          },
+        );
+      }
+      if (kind === "echo" && ms === 100) {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+    const { data } = activeCall(
+      kind,
+      "assistant_audio_started",
+      kind === "barge_in"
+        ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+        : { type: "echo_observed" },
+      {
+        type: "audio_resumed",
+        receivedFrameCount: 2,
+        echoAssessment: "checked_non_echo",
+        ...(kind === "barge_in"
+          ? { playbackIdHash: newId, playbackGeneration: newGen }
+          : {}),
+      },
+      { channelIdHash },
+    );
+    data.mediaCapture = {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets: sortPkts([...caller, ...callee]),
+    };
+    data.fault.atMs = 65;
+    data.recovery.atMs = 100;
+    data.cleanup.atMs = 110;
+    const [trigger] = scheduleFaults(
+      {
+        ...plan,
+        faults: [kind],
+        channelIdHash,
+        recoveryTimeoutMs: 120,
+        cleanupTimeoutMs: 20,
+      },
+      [
+        {
+          ...accepted,
+          type: "assistant_audio_started",
+          channelIdHash,
+        },
+      ],
+      20,
+    );
+    return { trigger, data };
+  };
+
+  const run = (s, withCount) => {
+    if (!withCount) {
+      delete s.data.recovery.receivedFrameCount;
+    }
+    sortPkts(s.data.mediaCapture.packets);
+    return assessRecovery(s.trigger, s.data, 120, readback, {
+      dispatchedAtMs: 45,
+    });
+  };
+  const assertReject = (r, label) => {
+    assert.equal(r.ok, false, label);
+    assert.equal(r.lastSuccessfulStage, "fault", label);
+    assert.equal(r.firstFailedStage, "recovery", label);
+    assert.equal(r.reason, "missing_recovery_proof", label);
+    assert.equal(r.recoveryMs, 80, label);
+    assert.equal(r.cleanup, "clean", label);
+  };
+
+  for (const kind of ["barge_in", "echo"]) {
+    for (const withCount of [true, false]) {
+      for (const amplitude of [500, 600]) {
+        for (const variant of ["independent", "silence", "copy", "gain"]) {
+          const s = setup(kind);
+          const c = byDir(s.data.mediaCapture, "caller");
+          const d = byDir(s.data.mediaCapture, "callee");
+          const b = c[4];
+          b.arrivalMs -= 1;
+          b.payload = sineMuLawPayload(900, 0, amplitude);
+          b.speech = {
+            speechCandidate: amplitude === 600,
+            echoChecked: amplitude === 600,
+            likelyEcho: false,
+          };
+          for (let j = 4; j <= 5; j += 1) {
+            d[j].payload = silence();
+          }
+          d[5].payload =
+            variant === "copy"
+              ? b.payload.slice()
+              : variant === "gain"
+                ? sineMuLawPayload(900, 0, 10000)
+                : variant === "independent"
+                  ? sineMuLawPayload(660, 0, 10000)
+                  : silence();
+          const r = run(s, withCount);
+          const tag = `${kind}:${withCount}:${amplitude}:${variant}`;
+          if (variant === "independent") {
+            assert.equal(r.ok, true, tag);
+          } else {
+            assertReject(r, tag);
+          }
+        }
+      }
+
+      // Control: true silent caller frame at 79ms with independent recovery
+      {
+        const s = setup(kind);
+        const c = byDir(s.data.mediaCapture, "caller");
+        const d = byDir(s.data.mediaCapture, "callee");
+        const b = c[4];
+        b.arrivalMs -= 1;
+        b.payload = silence();
+        b.speech = {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        };
+        for (let j = 4; j <= 5; j += 1) {
+          d[j].payload = silence();
+        }
+        d[5].payload = sineMuLawPayload(660, 0, 10000);
+        assert.equal(
+          run(s, withCount).ok,
+          true,
+          `${kind}:ctrl_true_silence:${withCount}`,
+        );
+      }
+
+      // Control: attenuated callee-originated caller frame below VAD threshold
+      {
+        const s = setup(kind);
+        const c = byDir(s.data.mediaCapture, "caller");
+        const d = byDir(s.data.mediaCapture, "callee");
+        const b = c[4];
+        b.arrivalMs -= 1;
+        b.payload = sineMuLawPayload(440, 4 * 160, 500);
+        b.speech = {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        };
+        for (let j = 4; j <= 5; j += 1) {
+          d[j].payload = silence();
+        }
+        d[5].payload = sineMuLawPayload(440, 5 * 160, 10000);
+        assert.equal(
+          run(s, withCount).ok,
+          true,
+          `${kind}:ctrl_callee_originated_sub_vad:${withCount}`,
+        );
+      }
+    }
+  }
+});
