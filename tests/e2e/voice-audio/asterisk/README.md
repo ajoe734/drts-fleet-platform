@@ -10,9 +10,10 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-5`** separates cancellation and process exit from measured cleanup in [`runAsteriskLifecycle`](./lifecycle.mjs). See [pre-call cancellation](#pre-call-cancellation) and the [offline verification record](#dev-5-cancellation-verification).
 - **`VOICE-E2E-ASTERISK-001-DEV-6`** requires distinct caller and ExternalMedia channels in [`checkInCall`](./readiness.mjs). See the [channel identity tests](#dev-6-channel-identity-verification).
 - **`VOICE-E2E-ASTERISK-001-DEV-7`** checks the measured timing module and the order of SIP and ARI events. See the [offline contract tests](#dev-7-timing-module-and-call-timeline).
+- **`VOICE-E2E-ASTERISK-001-DEV-8`** isolates the [active call observer](#active-call-observer) from the ARI record used for correlation. See the [observer tests](#dev-8-observer-isolation).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
-> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. Every test in [`resource-identity.test.mjs`](./resource-identity.test.mjs), [`cancellation-evidence.test.mjs`](./cancellation-evidence.test.mjs), [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs), [`lifecycle.test.mjs`](./lifecycle.test.mjs), [`runtime.test.mjs`](./runtime.test.mjs), and [`readiness.test.mjs`](./readiness.test.mjs) runs offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
+> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
 
 ---
 
@@ -64,7 +65,7 @@ Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `wait
 - Exports: `RUNTIME_STATUSES` (`["starting", "ready", "failed", "cancelled", "stopped"]`), `startRuntime(request)`, `cancelRuntime(runNamespaceHash)`, `stopRuntime(runNamespaceHash)`, `inspectRuntime(runNamespaceHash)`.
 - Enforces `isolation.environment === "isolated_hosted"`, single-use `runNamespaceHash`, fail-closed `foreignAtSpawn` process handle self-reporting, PID/object reuse prevention, bounded readiness wait via `checkBuild`/`checkPreStart`, and bounded idempotent `SIGTERM` -> `SIGKILL` release. See [`runtime.md`](./runtime.md) for the full state machine and race-hardening specification.
 
-### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7`)
+### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8`)
 
 - Exports:
   - `LIFECYCLE_STATUSES`: `Object.freeze(["pass", "fail", "blocked", "cancelled"])`
@@ -128,6 +129,14 @@ Execution guarantees:
 - **Pre-ready cancellation** calls `cancelRuntime(runNamespaceHash)` when the signal fires during startup. The UA stays idle. See the cancellation contract below.
 - **Guaranteed teardown & stop**: Once `startRuntime` reaches `"ready"`, `stopRuntime(runNamespaceHash)` always runs in `finally` even if `ua.*`, `onCallActive`, or `probes.*` throws; failures in `stopRuntime` surface as `status: "fail", reason: "runtime_stop_failed"`.
 
+#### Active call observer
+
+After `probeInCall` resolves, the coordinator captures the record for `verifyLifecycleEvidence`, then awaits `onCallActive({ runNamespaceHash, candidateSha, callIdHash, handle, inCall, inspectRuntime })` if supplied. The hook receives a writable copy, including separate `ari` and `ari.timeline` objects. Neither edits to this copy nor later edits to the probe's original object affect verification. An absent observation stays `undefined`. The hook's return value has no effect on evidence.
+
+Supply plain data records, arrays and scalars for evidence. [`captureEvidence`](./lifecycle.mjs) reads each own string field once per snapshot, including non-enumerable fields. Functions and non-record objects such as class instances become invalid `null` values. The coordinator also keeps private copies of build and pre-start evidence before calling the UA, gives `ua.startCall` its own pre-start copy, and captures SIP, RTP, hangup and cleanup results as each arrives.
+
+Each adapter receives its own context with the same live UA `handle`. `inspectRuntime()` returns current status and candidate SHA. The caller can still abort the original signal during the hook. Cancellation passes its reason to `ua.abortCall`, and a thrown or rejected hook records `on_call_active_failed` with the original detail. Both paths use `interrupted`, run the configured teardown once and stop the runtime in `finally`. Correlation still runs, and a stop failure retains priority.
+
 #### Pre-call cancellation
 
 When a cancellation succeeds, `ok` is false, `status` is `cancelled`, `callOutcome` is `cancelled_before_call`, and `uaCalled` is false. The runtime fields record process state independently of the resource counters. Omitting `probePostCancel` leaves `counts: null` and **both** `zeroOrphans` flags false.
@@ -190,6 +199,40 @@ Once the UA has started, normal and interrupted calls continue to use `probePost
 ---
 
 ## Offline Verification & Results
+
+### DEV-8 observer isolation
+
+[The observer suite](./lifecycle-observer-isolation.test.mjs) follows [the lifecycle harness](./lifecycle.test.mjs) with an in-memory process, UA and probes. It exercises the real `runAsteriskLifecycle`, runtime, readiness and correlation checks. The existing hook callers in [lifecycle](./lifecycle.test.mjs) and [RTP](./rtp-correlation.test.mjs) tests use runtime inspection or cancellation.
+
+The initial `origin/dev` base was `5621687e845d47608f97a56a9273dfe8f25c1b8d` (#4126). The branch incorporated `395af1e4034a2cdf8cb3c574a22f246fe107143c` (#4128) before handoff. Both bases have identical Asterisk and evidence trees. Loading each base's `lifecycle.mjs` from `git show` with Node's module loader yielded 4 passes and 17 failures (exit 1) against the final 21 observer tests.
+
+Run the first command at test-only commit `80ff511080c9e55a7f0c7f95befa4c369dc38375` and at fix `7106afb695ca7480a3c26804c5fd26e9920d5095` to compare the same four calls. Only `ari.callIdHash` changes after the hook awaits one event-loop turn.
+
+| ARI ID from probe | Hook action             | Original verdict | Fixed verdict |
+| ----------------- | ----------------------- | ---------------- | ------------- |
+| Matching          | No hook                 | pass             | pass          |
+| Matching          | Replace with another ID | fail             | pass          |
+| Mismatched        | No hook                 | fail             | fail          |
+| Mismatched        | Replace with UA ID      | pass             | fail          |
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 30s node --test --test-name-pattern='ARI matrix' "$d/lifecycle-observer-isolation.test.mjs"
+timeout 30s node --test "$d/lifecycle-observer-isolation.test.mjs"
+timeout 60s node --expose-gc --test --test-concurrency=1 "$d"/*.test.mjs
+timeout 60s node --test "$v/compose/lifecycle.test.mjs" "$v/evidence/evidence.test.mjs" "$v/rtp/track-evidence.test.mjs"
+```
+
+| Trigger or acceptance                                                              | Implementation and observations                                                                                                                                 | Node 22.23.2 offline evidence                                                                                                                            |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reversed ID after await                                                            | `runAsteriskLifecycle` gives the hook a separate snapshot. Mismatches retain `sip_correlation_failed` with the SIP, RTP and hangup mismatch codes.              | Matrix 2 passed, 2 failed (exit 1) → 4 passed (exit 0)                                                                                                   |
+| Synchronous edits, deferred edits during teardown, retained probe or UA references | `captureEvidence` separates nested records before later callbacks. Even edits during process exit cannot clear an orphan or repair a mismatch.                  | First 18 tests at `fd73da886458ed244e07dfea3c3cf2521941d097` had 14 failures (exit 1) → 18 passed at `1a04e5c83af17d222c785478dea801eef5086db7` (exit 0) |
+| Hook throws, rejects or cancels                                                    | `abortCall` receives the live handle and reason. Each case verifies one teardown, one SIGTERM, stopped state, zero orphans and the original correlation result. | Both error cases and both cancellation cases pass in the observer suite                                                                                  |
+| Hidden getter, invalid ID type, replaced context handle                            | Using the same snapshot routine for both copies preserves own fields and validation errors. Fresh contexts protect subsequent adapters.                         | Final 21 tests with `1a04e5c83` had 3 failures (exit 1) → 21 passed at `7106afb69` (exit 0)                                                              |
+| Full regression                                                                    | Asterisk including the observer suite, then COMPOSE lifecycle, evidence and RTP track checks                                                                    | 321/321 and 189/189 passed (both exit 0). No skipped tests in any run above.                                                                             |
+
+Codex review and full CI must match the handoff SHA before merge to `dev`. After merge, `VOICE-E2E-ASTERISK-001` uses `runAsteriskLifecycle` → `verifyLifecycleEvidence` in its hosted Asterisk stage. The original card retains all hosted acceptance, including real SIP/PBX, bidirectional RTP/WAV through the production Worker and measured zero-orphan cleanup after hangup and interruption.
 
 ### DEV-7 timing module and call timeline
 
