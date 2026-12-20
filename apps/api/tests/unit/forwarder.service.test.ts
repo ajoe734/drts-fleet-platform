@@ -2096,7 +2096,7 @@ describe("ForwarderService", () => {
       action: "accept" as const,
       actionName: "relay_driver_accept",
       driverId,
-      offerEpoch: 1,
+      offerEpoch: 2,
       requestId: "original",
       auditId: "audit-original",
     };
@@ -2125,13 +2125,15 @@ describe("ForwarderService", () => {
         "blank request",
         { driverActionAudits: [{ ...binding, requestId: "" }] },
       ],
-      ["prior round receipt", { offerEpoch: 2 }],
+      [
+        "prior round receipt",
+        { driverActionAudits: [{ ...binding, offerEpoch: 1 }] },
+      ],
     ] satisfies [string, Partial<ForwardedOrderRecord>][])(
       "preserves the conflict for %s",
       async (_, override) => {
         const { service, adapter, repository, id, read } = await setup();
-        const broadcast = read();
-        if (override.offerEpoch === 2) broadcast.offerEpoch = 2;
+        const broadcast = { ...read(), offerEpoch: 2 };
         repository.findOrderByIdentity
           .mockResolvedValueOnce(broadcast)
           .mockResolvedValueOnce({
@@ -2162,7 +2164,7 @@ describe("ForwarderService", () => {
           status: "accept_pending",
           acceptedDriverId: driverId,
           offerEpoch: 2,
-          driverActionAudits: [{ ...binding, offerEpoch: 2 }],
+          driverActionAudits: [binding],
         });
       await expect(
         service.acceptForwardedOrder(id, driverId, "retry", 1),

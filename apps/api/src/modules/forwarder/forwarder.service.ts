@@ -3335,8 +3335,10 @@ export class ForwarderService implements OnModuleInit {
           entry.actionName === "relay_driver_accept" &&
           entry.driverId === command.driverId &&
           entry.offerEpoch === currentOfferEpoch &&
-          entry.auditId?.trim() &&
-          entry.requestId?.trim(),
+          typeof entry.auditId === "string" &&
+          entry.auditId.trim().length > 0 &&
+          typeof entry.requestId === "string" &&
+          entry.requestId.trim().length > 0,
       )
     ) {
       // The writer has already cleaned up its promise. The caller still
