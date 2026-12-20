@@ -11,12 +11,40 @@ import {
   assessExecutedRecovery,
   awaitFaultSettlement,
   cancelFault,
-  createFaultExecutionLedger,
+  createFaultExecutionLedger as createLedger,
   executeFault as executeFaultWithClock,
   FaultExecutionCancelled,
   getFaultRecord,
   sweepFaultLedger,
 } from "./fault-execution.mjs";
+
+// One isolated store survives replacement of every ledger. Clone at the
+// adapter boundary so neither object identity nor promises survive a restart.
+function isolatedStore() {
+  const rows = new Map();
+  return {
+    rows,
+    claim(row) {
+      if (rows.has(row.key)) return false;
+      rows.set(row.key, structuredClone(row));
+      return true;
+    },
+    finish(key, completion) {
+      const row = rows.get(key);
+      if (!row || row.claimId !== completion.claimId || row.completion)
+        return false;
+      row.completion = structuredClone(completion);
+      return true;
+    },
+    read(key) {
+      return structuredClone(rows.get(key) ?? null);
+    },
+  };
+}
+
+function createFaultExecutionLedger() {
+  return createLedger(isolatedStore(), readback);
+}
 
 const runIdHash = "f".repeat(64);
 const callIdHash = "a".repeat(64);
@@ -263,6 +291,7 @@ test("a new occurrence is refused once the recovery deadline has passed, but an 
       { hangup: boundary },
       lateNowMs,
     );
+    await record.promise;
     assert.equal(record.status, "ineligible");
     assert.equal(record.reason, "recovery_timeout");
     assert.equal(record.dispatched, false);
@@ -509,6 +538,7 @@ test("cancelling in the gap between registration and dispatch leaves a tombstone
     "call_ended_before_dispatch",
   );
   assert.equal(cancelled, record);
+  await cancelled.promise;
   assert.equal(cancelled.status, "cancelled");
   assert.equal(cancelled.reason, "call_ended_before_dispatch");
 
@@ -1151,9 +1181,11 @@ test("a single executed trigger still composes with the official recovery assess
 });
 
 test("README integration uses separate integer scheduling and assessment times", async () => {
-  const ledger = createFaultExecutionLedger();
   const boundary = countingBoundary();
   const run = async (events, scheduleMs, executeMs, assessmentMs) => {
+    // Each example starts an independent run. A clock cannot roll back from
+    // a persisted expiry at 72 to a new dispatch at 20 in the same store.
+    const ledger = createFaultExecutionLedger();
     const schedule = scheduleFaults(hangupPlan, events, scheduleMs);
     const records = schedule.map((trigger) =>
       executeFaultWithClock(

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFaultExecutionLedger, executeFault } from "./fault-execution.mjs";
+import {
+  createFaultExecutionLedger,
+  executeFault,
+} from "./fault-execution.mjs";
 import { scheduleFaults } from "./fault-policy.mjs";
 
 // One isolated store survives replacement of every ledger. Clone at the
@@ -12,6 +15,13 @@ function isolatedStore() {
     claim(row) {
       if (rows.has(row.key)) return false;
       rows.set(row.key, structuredClone(row));
+      return true;
+    },
+    finish(key, completion) {
+      const row = rows.get(key);
+      if (!row || row.claimId !== completion.claimId || row.completion)
+        return false;
+      row.completion = structuredClone(completion);
       return true;
     },
     read(key) {

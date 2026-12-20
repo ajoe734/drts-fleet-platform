@@ -1,0 +1,157 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { assessRecovery, scheduledSnapshot } from "./fault-policy.mjs";
+
+const nat = (value) => Number.isSafeInteger(value) && value >= 0;
+const id = (value) => typeof value === "string" && value.trim().length > 0;
+
+// Bind the three operations to one authority for the whole ledger. No
+// default process-local map: losing the ledger must never release a claim.
+export function bindFaultStore(store, readback) {
+  for (const method of ["read", "claim", "finish"]) {
+    if (typeof store?.[method] !== "function")
+      throw new TypeError("invalid_fault_store");
+  }
+  return Object.freeze({
+    read: store.read.bind(store),
+    claim: store.claim.bind(store),
+    finish: store.finish.bind(store),
+    readback,
+  });
+}
+
+// The UUID correlates one attempt with the independent observation. It is
+// never a lease that can be reacquired. Only the atomic insert winner may
+// dispatch, even when a subsequent read finds no result for this claim.
+export function newClaim(key, trigger, atMs, action) {
+  return Object.freeze({
+    key,
+    claimId: randomUUID(),
+    trigger,
+    atMs,
+    action,
+  });
+}
+
+export function pendingReconciliation(reason, nowMs, trigger) {
+  return {
+    status: "unknown",
+    ok: false,
+    reason,
+    firstFailedStage: "reconciliation",
+    cleanup: nowMs >= trigger.cleanupDeadlineMs ? "timeout" : "pending",
+  };
+}
+
+function stopped(status, atMs, trigger, dispatchedAtMs = null) {
+  const dispatched = dispatchedAtMs !== null;
+  return {
+    status,
+    ok: false,
+    reason: status === "ineligible" ? "recovery_timeout" : status,
+    firstFailedStage: dispatched
+      ? "boundary"
+      : status === "ineligible"
+        ? "dispatch"
+        : null,
+    lastSuccessfulStage: dispatched ? "dispatched" : "registered",
+    dispatched,
+    dispatchedAtMs,
+    settledAtMs: atMs,
+    cleanup: atMs >= trigger.cleanupDeadlineMs ? "timeout" : "clean",
+  };
+}
+
+// The store joins the original claim to a separately observed boundary
+// receipt. A local completion, even "succeeded", cannot attest recovery.
+// Never pass a deserialized schedule to assessRecovery as a trusted trigger.
+export function reconcileFault(row, expected, nowMs, readback) {
+  const { key, trigger, claimId, dispatchedAtMs } = expected;
+  const unknown = (reason) => pendingReconciliation(reason, nowMs, trigger);
+  if (
+    !scheduledSnapshot(trigger) ||
+    row?.key !== key ||
+    !id(row.claimId) ||
+    (claimId != null && row.claimId !== claimId) ||
+    !isDeepStrictEqual(row.trigger, trigger) ||
+    !nat(row.atMs) ||
+    row.atMs < trigger.triggeredAtMs ||
+    row.atMs > nowMs
+  )
+    return unknown("claim_mismatch");
+
+  if (row.action === "cancelled" || row.action === "ineligible") {
+    if (
+      row.receipt != null ||
+      row.completion != null ||
+      (row.action === "ineligible" && row.atMs < trigger.recoveryDeadlineMs)
+    )
+      return unknown("claim_mismatch");
+    return stopped(row.action, row.atMs, trigger);
+  }
+  if (row.action !== "dispatch" || row.atMs >= trigger.recoveryDeadlineMs)
+    return unknown("claim_mismatch");
+
+  const { completion, receipt } = row;
+  const validDispatch = (atMs) =>
+    nat(atMs) &&
+    row.atMs <= atMs &&
+    atMs < trigger.recoveryDeadlineMs &&
+    (dispatchedAtMs == null || dispatchedAtMs === atMs);
+  if (completion != null) {
+    const { status, dispatchedAtMs: sent, settledAtMs: end } = completion;
+    if (
+      completion.claimId !== row.claimId ||
+      !nat(end) ||
+      end < row.atMs ||
+      end > nowMs ||
+      (sent !== null && (!validDispatch(sent) || end < sent))
+    )
+      return unknown("completion_mismatch");
+    if (
+      status === "cancelled" ||
+      (status === "failed" && sent !== null) ||
+      (status === "ineligible" &&
+        sent === null &&
+        end >= trigger.recoveryDeadlineMs)
+    )
+      return stopped(status, end, trigger, sent);
+    if (!["succeeded", "unknown"].includes(status) || sent === null)
+      return unknown("completion_mismatch");
+  }
+
+  if (receipt == null) return unknown("receipt_pending");
+  const { observed, booking, dispatchedAtMs: sent, settledAtMs: end } = receipt;
+  if (
+    receipt.status !== "succeeded" ||
+    receipt.key !== key ||
+    receipt.claimId !== row.claimId ||
+    !isDeepStrictEqual(receipt.trigger, trigger) ||
+    !validDispatch(sent) ||
+    !nat(end) ||
+    end < sent ||
+    end > nowMs ||
+    end >= trigger.cleanupDeadlineMs ||
+    (completion != null && completion.dispatchedAtMs !== sent) ||
+    (completion?.status === "succeeded" && completion.settledAtMs !== end) ||
+    !booking ||
+    !isDeepStrictEqual(booking, observed?.before?.booking) ||
+    !nat(observed?.fault?.atMs) ||
+    observed.fault.atMs < sent
+  )
+    return unknown("receipt_mismatch");
+  const assessment = assessRecovery(trigger, observed, nowMs, readback);
+  if (!assessment.ok) return unknown(assessment.reason);
+  return {
+    status: "succeeded",
+    ok: true,
+    reason: null,
+    firstFailedStage: null,
+    lastSuccessfulStage: "settled",
+    dispatched: true,
+    dispatchedAtMs: sent,
+    settledAtMs: end,
+    cleanup: "clean",
+    outcome: assessment,
+  };
+}
