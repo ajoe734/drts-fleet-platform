@@ -152,3 +152,28 @@ test("a final observer rejecting after expiry keeps its own error", async () => 
   assert.equal(result.firstFailure.error, error);
   assert.deepEqual(releases, [{ resource: "A", lateArrival: false }]);
 });
+
+test("a prior acquisition failure survives cancellation and expiry in the final observer", async () => {
+  const { options, scheduler, releases } = setup("A", "B");
+  const cancellation = createLifecycleCancellation();
+  const error = new Error("B unavailable");
+  options.stages[1].acquire = () => Promise.reject(error);
+  const result = await runLifecycle({
+    ...options,
+    cancellation,
+    async onStageSettled({ id }) {
+      if (id === "B") {
+        await Promise.resolve();
+        scheduler.advance(11);
+        cancellation.cancel("stop");
+      }
+    },
+  });
+
+  assert.equal(result.status, "cancelled");
+  assertNoHandoff(result);
+  assert.equal(result.firstFailure.stageId, "B");
+  assert.equal(result.firstFailure.reason, "acquire_rejected");
+  assert.equal(result.firstFailure.error, error);
+  assert.deepEqual(releases, [{ resource: "A", lateArrival: false }]);
+});
