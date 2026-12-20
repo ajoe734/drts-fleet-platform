@@ -6711,10 +6711,14 @@ it.each([false, true])(
         ? [toolCall.args]
         : [],
     );
-    expect(searches.map((args) => args.field)).toEqual(stops.map((s) => s.field));
+    expect(searches.map((args) => args.field)).toEqual(
+      stops.map((s) => s.field),
+    );
     for (const args of searches) expect(args).not.toHaveProperty("task_ref");
     expect(new Set(stops.map((s) => s.task_ref)).size).toBe(stops.length);
-    expect(new Set(stops.map((s) => s.location_task_ref)).size).toBe(stops.length);
+    expect(new Set(stops.map((s) => s.location_task_ref)).size).toBe(
+      stops.length,
+    );
     expect(f.store.writes).toHaveLength(2 * stops.length);
     expect(f.store.writes.at(-1)!.content).toMatchObject({
       activeTaskRef: current.task_ref,
@@ -6741,18 +6745,21 @@ it.each([false, true])(
       tasks: stops.map((s) => ({
         task_ref: s.task_ref,
         status: "collecting",
-        locations: [{
-          field: s.field,
-          task_ref: s.task_ref,
-          location_task_ref: s.location_task_ref,
-          resolution_version: s.resolution_version,
-          location_ref: s.location_ref,
-        }],
+        locations: [
+          {
+            field: s.field,
+            task_ref: s.task_ref,
+            location_task_ref: s.location_task_ref,
+            resolution_version: s.resolution_version,
+            location_ref: s.location_ref,
+          },
+        ],
       })),
     });
     wire.propose("resumed", "book", "prepare_booking", {
       pickup_location_ref: projection.tasks[0]!.locations![0]!.location_ref,
-      dropoff_location_ref: projection.tasks.at(-1)!.locations![0]!.location_ref,
+      dropoff_location_ref:
+        projection.tasks.at(-1)!.locations![0]!.location_ref,
       timing: { mode: "on_demand" },
       passenger_count: 1,
     });

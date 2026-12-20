@@ -259,6 +259,10 @@ class NativeTasks {
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Map<Task, string>();
   private readonly locations = new Map<string, LocationBinding>();
+  private readonly mergedStops = new Map<
+    string,
+    Record<LocationBinding["field"], string>
+  >();
   private readonly pendingLocations = new Map<string, Task>();
   private readonly collectingBookings = new Set<string>();
   private readonly deferredReceipts = new Set<Task>();
@@ -418,6 +422,8 @@ class NativeTasks {
           (editingTrip || !known || goal === known),
       );
       this.targets.set(task.taskRef, goal);
+      if (interrupted || !this.mergedStops.has(task.taskRef))
+        this.rememberMergedStops(task.taskRef, revalidation);
       // A later prepare replaces this task object. Its new proposal
       // cannot inherit permission to reuse an older connection's ID.
       if (task.activeProposalRef && this.retired.has(task.activeProposalRef)) {
@@ -463,6 +469,40 @@ class NativeTasks {
     return receipt ?? this.pendingLocations.values().next().value;
   }
 
+  // A prepared booking can use two independent collecting placeholders.
+  // Follow only the exact selections the API accepted, never the most recent
+  // search for that field. A correction changes location_ref but not its row.
+  private rememberMergedStops(taskRef: string, call: VoiceAgentToolCall) {
+    if (call.name !== "prepare_booking") return;
+    this.mergedStops.delete(taskRef);
+    const source = (field: LocationBinding["field"]) => {
+      const matches = [...this.locations].filter(
+        ([, location]) =>
+          location.field === field &&
+          location.locationRef === call.args[`${field}_location_ref`] &&
+          location.taskRef !== taskRef &&
+          this.collectingBookings.has(location.taskRef),
+      );
+      return matches.length === 1 ? matches[0] : undefined;
+    };
+    const pickup = source("pickup");
+    const dropoff = source("dropoff");
+    if (pickup && dropoff && pickup[1].taskRef !== dropoff[1].taskRef)
+      this.mergedStops.set(taskRef, { pickup: pickup[0], dropoff: dropoff[0] });
+  }
+
+  private invalidateLocation(ref: string, binding: LocationBinding) {
+    const invalidate = (taskRef: string) => {
+      const task = this.known.get(taskRef);
+      if (!task) return;
+      this.restoredDrafts.delete(task);
+      if (task.activeProposalRef) this.retire(task.activeProposalRef);
+    };
+    invalidate(binding.taskRef);
+    for (const [taskRef, stops] of this.mergedStops)
+      if (stops[binding.field] === ref) invalidate(taskRef);
+  }
+
   // Only search without a task can mint a collecting booking. A supplied
   // string must never turn into a second server-issued task via a geo edit.
   private recordLocation(
@@ -503,8 +543,7 @@ class NativeTasks {
       return;
     this.locations.set(ref, binding);
     if (!known) this.collectingBookings.add(taskRef);
-    if (known) this.restoredDrafts.delete(known);
-    if (known?.activeProposalRef) this.retire(known.activeProposalRef);
+    this.invalidateLocation(ref, binding);
     const task: Task = known ?? {
       taskRef,
       kind: "booking",
@@ -597,9 +636,7 @@ class NativeTasks {
               data.operational_status === "needs_input")
           : !binding.locationRef && data.operational_status === "not_checked");
       if (!matchesInterrupted) return;
-      const known = this.known.get(binding.taskRef);
-      if (known?.activeProposalRef) this.retire(known.activeProposalRef);
-      if (known) this.restoredDrafts.delete(known);
+      this.invalidateLocation(ref, binding);
     }
     this.locations.set(ref, binding);
     const clues = Array.isArray(data.current_clues)
@@ -653,7 +690,7 @@ class NativeTasks {
   projectPreparation(
     task: Task,
     call: VoiceAgentToolCall,
-    locations: NonNullable<ReturnType<NativeTasks["restoreLocation"]>>[],
+    verified: NonNullable<ReturnType<NativeTasks["restoreLocation"]>>[],
   ) {
     const taskRef = task.taskRef;
     if (
@@ -661,21 +698,32 @@ class NativeTasks {
       call.name !== "prepare_booking_change"
     )
       return { revalidation: call };
-    const fields = new Set(
+    const locations = verified.filter((l) => l.task_ref === taskRef);
+    const merged = this.mergedStops.get(taskRef);
+    const ownFields = new Set(
       [...this.locations.values()]
         .filter((l) => l.taskRef === taskRef)
         .map((l) => l.field),
     );
-    if (!fields.size) return { revalidation: call };
+    if (!ownFields.size && !merged) return { revalidation: call };
     const stops: Record<string, unknown> = {
       ...(call.name === "prepare_booking" ? call.args : call.args.changes),
     };
     let complete = true;
-    for (const field of fields) {
+    for (const field of ["pickup", "dropoff"] as const) {
+      if (!ownFields.has(field) && !merged) continue;
       const key = field + "_location_ref";
       // Resolving another stop does not authorize adding it to a change.
       if (call.name === "prepare_booking_change" && !stops[key]) continue;
-      const matches = locations.filter((l) => l.field === field);
+      const matches =
+        merged && !ownFields.has(field)
+          ? verified.filter(
+              (l) =>
+                l.field === field &&
+                l.location_task_ref === merged[field] &&
+                this.collectingBookings.has(l.task_ref),
+            )
+          : locations.filter((l) => l.field === field);
       const match = matches.length === 1 ? matches[0] : undefined;
       const current =
         match && "location_ref" in match ? match.location_ref : undefined;
@@ -819,6 +867,7 @@ class NativeTasks {
     };
     this.bind(task, effect);
     this.collectingBookings.delete(task_ref);
+    this.rememberMergedStops(task_ref, call);
     const target = preparationTarget(call);
     if (target) this.targets.set(task.taskRef, target);
     this.fresh.set(proposal_ref, task);
@@ -1673,10 +1722,11 @@ export class NativeProviderRecovery {
         kind,
         missing_fields: task.missingFields,
       };
-      const locations = verified.filter(
-        (l) => l.task_ref === taskRef && Date.parse(l.expires_at) > Date.now(),
-      );
       if (operationRef == null) {
+        const locations = verified.filter(
+          (l) =>
+            l.task_ref === taskRef && Date.parse(l.expires_at) > Date.now(),
+        );
         requireValid(
           task.status === "collecting" || task.status === "abandoned",
         );
@@ -1701,7 +1751,11 @@ export class NativeProviderRecovery {
       projection.push({
         ...details,
         ...(revalidation
-          ? this.tasks.projectPreparation(task, revalidation, locations)
+          ? this.tasks.projectPreparation(
+              task,
+              revalidation,
+              verified.filter((l) => Date.parse(l.expires_at) > Date.now()),
+            )
           : {}),
         operation_ref: operationRef,
         status,
