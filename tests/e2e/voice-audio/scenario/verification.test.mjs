@@ -4360,14 +4360,25 @@ test("Codex 8fea3cb: C04 cross-call tool requests and provider sessions are inde
           label,
         );
       }
+      const result = verifyC04StopPoints({
+        confirmCall: calls.confirm,
+        rejectCall: calls.reject,
+      });
       assert.equal(
-        verifyC04StopPoints({
-          confirmCall: calls.confirm,
-          rejectCall: calls.reject,
-        }).passed,
+        result.passed,
         expected,
         `${label} executor=${fromExecutor}`,
       );
+      if (!expected) {
+        assert.ok(
+          result.reasons.includes(
+            label.startsWith("providerSessionIdHash")
+              ? VERIFICATION_REASONS.REUSED_PROVIDER_SESSION_ACROSS_C04_RUNS
+              : VERIFICATION_REASONS.REUSED_REQUEST_ACROSS_C04_RUNS,
+          ),
+          label,
+        );
+      }
     }
   };
   evaluate(c04Pair(), true, "missing optional IDs");
@@ -4403,6 +4414,15 @@ test("Codex 8fea3cb: C04 cross-call tool requests and provider sessions are inde
     ).requestIdHash = "shared-t3";
   }
   evaluate(pair, false, "shared t3 with other tools individually correlated");
+  const receiptCrossTool = c04Pair();
+  receiptCrossTool.confirm.events[17].originatingRequestIdHash =
+    "receipt-request";
+  receiptCrossTool.reject.events[10].requestIdHash = "receipt-request";
+  evaluate(
+    receiptCrossTool,
+    false,
+    "receipt request borrowed by another call's tool",
+  );
   const distinctSessions = c04Pair();
   for (const [mode, call] of Object.entries(distinctSessions)) {
     for (const event of call.events.filter((e) => e.toolCallIdHash === "t3")) {
@@ -4426,9 +4446,10 @@ test("Codex 8fea3cb: ACK ends AI authority to start even a successful rejection 
     strictNoRejections: true,
     expectedOutcome: "connected",
   };
-  for (const [atMs, expected] of [
-    [70, false],
-    [91, true],
+  for (const [atMs, deadlineMs, expected] of [
+    [70, 105, false],
+    [70, 79, false],
+    [91, 105, true],
   ]) {
     const pair = c04Pair();
     const call = pair.reject;
@@ -4452,7 +4473,7 @@ test("Codex 8fea3cb: ACK ends AI authority to start even a successful rejection 
       {
         ...event("handoff_requested", atMs),
         callerChannelIdHash: "caller",
-        deadlineMs: 105,
+        deadlineMs,
       },
       event("handoff_connected", atMs + 1),
       event("handoff_media_ack", atMs + 2),
