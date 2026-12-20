@@ -88,6 +88,8 @@ for (const root of [
       ];
       const files = discoverOfflineFiles(trackedFiles);
       assert.deepEqual(files, [dotted, plain, python, unicode]);
+      const reversed = discoverOfflineFiles(trackedFiles.toReversed());
+      assert.deepEqual(reversed, files);
       const selection = {
         candidateSha,
         files,
@@ -98,7 +100,7 @@ for (const root of [
       assert.deepEqual(
         buildOfflinePlan({
           ...selection,
-          files: discoverOfflineFiles(trackedFiles.toReversed()),
+          files: reversed,
           tests: collectedTests.toReversed(),
         }),
         snapshot,
@@ -169,8 +171,10 @@ for (const root of [
           () => discoverOfflineFiles([...input, wrapper]),
           /duplicate_identity/,
         );
+        const withoutSource = input.filter((path) => path !== source);
         assert.throws(
-          () => discoverOfflineFiles([other, wrapper, root + "/語音.test.mjs"]),
+          () =>
+            discoverOfflineFiles([...withoutSource, root + "/語音.test.mjs"]),
           /missing_wrapped_suite/,
         );
       }

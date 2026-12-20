@@ -51,7 +51,8 @@ function isSuitePath(file) {
 
   // Keep Git's spelling for identity. Normalizing would alias distinct inputs.
   const parts = file.slice(root.length).split("/");
-  if (parts.some((part) => !part || part === "." || part === "..")) return false;
+  if (parts.some((part) => !part || part === "." || part === ".."))
+    return false;
   return /^(?:.+\.test\.(?:mjs|ts)|test_.+\.py)$/su.test(parts.at(-1));
 }
 
