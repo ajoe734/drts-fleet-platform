@@ -806,6 +806,10 @@ class RestoreDrillTest(unittest.TestCase):
                 self.assertGreater(len([call for call in self.calls() if call[1:3] == ["logging", "read"]]), before)
                 self.assertEqual(receipt["remaining_drill_instances"], [])
                 self.assertTrue(any(r["destination"] == self.target for r in receipt["create_audit_records"]))
+        drill.write(self.output, {})  # Existing but empty is not an absent receipt.
+        with self.assertRaises(drill.DrillError):
+            sweep.sweep(self.target, self.output, sweep_file)
+        self.assertEqual(json.loads(sweep_file.read_text())["failure_code"], "sweep_evidence_mismatch")
         for change, value in (("candidate_sha", "0" * 40), ("run_url", "https://example.test/other"),
                               ("run_attempt", "2")):
             with self.subTest(identity=change):
