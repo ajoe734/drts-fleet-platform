@@ -1071,123 +1071,353 @@ def _has_unadopted_associated_pr_run_conflict(
     return None
 
 
-def _later_rerun_other_checks_clean(
+def _validate_run_observed_checks(
+    check_entries: list[tuple[int, dict[str, Any], int, int | None]],
+    *,
+    run_name: str | None,
+    run_attempt: Any,
+    run_created: datetime | None,
+    run_started: datetime | None,
+    run_updated: datetime | None,
+    run_completed: bool,
+    run_conclusion: str,
+    candidate_index_set: set[int] | frozenset[int] = frozenset(),
+    later_rerun_mode: bool = False,
+) -> tuple[str | None, set[int], set[int]]:
+    """Validate observed Actions checks belonging to a retained run or later rerun."""
+    deferred_g1: set[int] = set()
+    deferred_ts: set[int] = set()
+    by_job_id: dict[
+        int,
+        list[tuple[int, int, str | None, str | None, str, str, datetime | None, datetime | None]],
+    ] = {}
+    for chk_idx, chk, chk_job_id, url_attempt in check_entries:
+        if (
+            url_attempt is not None
+            and _is_positive_int(run_attempt)
+            and url_attempt != run_attempt
+        ):
+            return "identity_mismatch_attempt", set(), set()
+        chk_wf_raw = chk.get("workflowName")
+        if chk_wf_raw is not None:
+            if not isinstance(chk_wf_raw, str):
+                return "identity_mismatch_workflow", set(), set()
+            chk_wf = chk_wf_raw.strip()
+            if chk_wf and run_name is not None and chk_wf != run_name:
+                return "identity_mismatch_workflow", set(), set()
+        chk_started: datetime | None = None
+        chk_started_raw = chk.get("startedAt")
+        if chk_started_raw not in (None, ""):
+            chk_started = _parse_iso_utc(chk_started_raw)
+            if chk_started is None:
+                return "source_conflict_timestamp", set(), set()
+        chk_completed: datetime | None = None
+        chk_completed_raw = chk.get("completedAt")
+        if chk_completed_raw not in (None, ""):
+            chk_completed = _parse_iso_utc(chk_completed_raw)
+            if chk_completed is None:
+                return "source_conflict_timestamp", set(), set()
+        if (
+            chk_started is not None
+            and chk_completed is not None
+            and chk_completed < chk_started
+        ):
+            return "source_conflict_timestamp", set(), set()
+        for ts in (chk_started, chk_completed):
+            if ts is None:
+                continue
+            if run_created is not None and ts < run_created:
+                return "source_conflict_timestamp", set(), set()
+            if run_completed and run_updated is not None and ts > run_updated:
+                return "source_conflict_timestamp", set(), set()
+        raw_chk_name = chk.get("name")
+        if not isinstance(raw_chk_name, str) or not raw_chk_name.strip():
+            return "missing_check_identity", set(), set()
+        if _is_draft_checkpoint_name_variant(raw_chk_name):
+            return "draft_checkpoint_run", set(), set()
+        if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
+            return "identity_mismatch_name", set(), set()
+        row = (
+            chk_idx,
+            chk_job_id,
+            raw_chk_name,
+            _non_empty_str(chk_wf_raw),
+            _norm_upper(chk.get("status")),
+            _norm_upper(chk.get("conclusion")),
+            chk_started,
+            chk_completed,
+        )
+        by_job_id.setdefault(chk_job_id, []).append(row)
+
+    job_agg: dict[
+        int,
+        tuple[str | None, str | None, set[str], str, datetime | None, datetime | None],
+    ] = {}
+    for jid, rows in by_job_id.items():
+        names = {r[2] for r in rows}
+        wf_names = {r[3] for r in rows}
+        statuses = {r[4] for r in rows}
+        conclusions = {r[5] for r in rows}
+        started_set = {r[6] for r in rows if r[6] is not None}
+        completed_set = {r[7] for r in rows if r[7] is not None}
+        if (
+            len(names) > 1
+            or len(wf_names) > 1
+            or len(conclusions) > 1
+            or len(started_set) > 1
+            or len(completed_set) > 1
+        ):
+            return "source_conflict_sibling_check", set(), set()
+        agg_started = next(iter(started_set), None)
+        agg_completed = next(iter(completed_set), None)
+        if (
+            agg_started is not None
+            and agg_completed is not None
+            and agg_completed < agg_started
+        ):
+            return "source_conflict_timestamp", set(), set()
+        rep_name = next(iter(names))
+        rep_wf = next(iter(wf_names))
+        rep_conclusion = next(iter(conclusions))
+        if len(statuses) > 1:
+            inflight_indices = {
+                r[0] for r in rows if r[4] in IN_FLIGHT_WORKFLOW_STATUSES
+            }
+            if (
+                statuses <= ({"COMPLETED"} | IN_FLIGHT_WORKFLOW_STATUSES)
+                and rep_conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+                and inflight_indices
+                and inflight_indices.issubset(candidate_index_set)
+            ):
+                deferred_g1.update(inflight_indices)
+            else:
+                return "source_conflict_sibling_check", set(), set()
+        job_agg[jid] = (
+            rep_name,
+            rep_wf,
+            statuses,
+            rep_conclusion,
+            agg_started,
+            agg_completed,
+        )
+
+    by_name_job_ids: dict[
+        str, list[tuple[int, str | None, set[str], datetime | None, datetime | None]]
+    ] = {}
+    for jid, (
+        rep_name,
+        rep_wf,
+        rep_statuses,
+        _rep_conclusion,
+        agg_started,
+        agg_completed,
+    ) in job_agg.items():
+        by_name_job_ids.setdefault(rep_name or "", []).append(
+            (jid, rep_wf, rep_statuses, agg_started, agg_completed)
+        )
+
+    valid_prev_attempt_job_ids: set[int] = set()
+    for rep_name, summaries in by_name_job_ids.items():
+        if len(summaries) <= 1:
+            continue
+        if not rep_name or not (
+            _is_positive_int(run_attempt)
+            and run_attempt >= 2
+            and len(summaries) <= run_attempt
+        ):
+            return "source_conflict_sibling_check", set(), set()
+        if len({s[1] for s in summaries}) > 1:
+            return "source_conflict_sibling_check", set(), set()
+        if any(s[3] is None for s in summaries):
+            return "source_conflict_sibling_check", set(), set()
+        if len({s[3] for s in summaries}) != len(summaries):
+            return "source_conflict_sibling_check", set(), set()
+        ordered = sorted(summaries, key=lambda s: s[3])
+        for i in range(len(ordered) - 1):
+            prev_jid, _, prev_statuses, prev_started, prev_completed = ordered[i]
+            next_started = ordered[i + 1][3]
+            if (
+                prev_statuses != {"COMPLETED"}
+                or prev_completed is None
+                or prev_completed > next_started
+                or (
+                    run_started is not None
+                    and (prev_started >= run_started or prev_completed > run_started)
+                )
+            ):
+                return "source_conflict_sibling_check", set(), set()
+            valid_prev_attempt_job_ids.add(prev_jid)
+
+    current_attempt_jids = [
+        jid for jid in job_agg if jid not in valid_prev_attempt_job_ids
+    ]
+    if valid_prev_attempt_job_ids:
+        current_starts: list[datetime] = []
+        if run_started is not None:
+            current_starts.append(run_started)
+        for jid in current_attempt_jids:
+            _, _, _, _, agg_started, agg_completed = job_agg[jid]
+            if agg_started is not None:
+                current_starts.append(agg_started)
+            elif agg_completed is not None:
+                current_starts.append(agg_completed)
+        if current_starts:
+            earliest_current_start = min(current_starts)
+            for prev_jid in valid_prev_attempt_job_ids:
+                prev_started, prev_completed = job_agg[prev_jid][4], job_agg[prev_jid][5]
+                if (
+                    prev_started is None
+                    or prev_completed is None
+                    or prev_started >= earliest_current_start
+                    or prev_completed > earliest_current_start
+                ):
+                    return "source_conflict_sibling_check", set(), set()
+
+    if later_rerun_mode:
+        for jid in current_attempt_jids:
+            rep_name, _, _, rep_conclusion, _, _ = job_agg[jid]
+            if _mandatory_check_invalid_conclusion_reason(rep_name) is not None:
+                if rep_conclusion != "SUCCESS":
+                    return "run_superseded_by_later_rerun", set(), set()
+                if run_completed and run_conclusion != "SUCCESS":
+                    return "run_superseded_by_later_rerun", set(), set()
+        if valid_prev_attempt_job_ids and run_started is None:
+            for prev_jid in valid_prev_attempt_job_ids:
+                rep_name, _, _, rep_conclusion, _, _ = job_agg[prev_jid]
+                if (
+                    _mandatory_check_invalid_conclusion_reason(rep_name) is not None
+                    and rep_conclusion != "SUCCESS"
+                ):
+                    return "run_superseded_by_later_rerun", set(), set()
+
+    is_rerun = _is_positive_int(run_attempt) and run_attempt >= 2
+    needs_attempt_ts_basis = (
+        is_rerun or run_attempt is None or run_started is not None
+    )
+    deferred_ts_jids: set[int] = set()
+    for jid in current_attempt_jids:
+        _, _, _, rep_conclusion, agg_started, agg_completed = job_agg[jid]
+        if run_started is not None:
+            for ts in (agg_started, agg_completed):
+                if ts is not None and ts < run_started:
+                    return "source_conflict_timestamp", set(), set()
+        if needs_attempt_ts_basis:
+            if rep_conclusion != "SKIPPED" and (
+                agg_started is None or agg_completed is None
+            ):
+                cand_rows = {
+                    r[0] for r in by_job_id[jid] if r[0] in candidate_index_set
+                }
+                if cand_rows:
+                    deferred_ts.update(cand_rows)
+                    deferred_ts_jids.add(jid)
+                else:
+                    return "source_conflict_timestamp", set(), set()
+    if needs_attempt_ts_basis and current_attempt_jids:
+        if not any(
+            job_agg[jid][4] is not None
+            or job_agg[jid][5] is not None
+            or jid in deferred_ts_jids
+            for jid in current_attempt_jids
+        ):
+            return "source_conflict_timestamp", set(), set()
+
+    if not later_rerun_mode:
+        for jid in current_attempt_jids:
+            rep_name, _, _, rep_conclusion, _, _ = job_agg[jid]
+            mandatory_reason = _mandatory_check_invalid_conclusion_reason(rep_name)
+            if mandatory_reason is not None:
+                if rep_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+                    return mandatory_reason, set(), set()
+                if run_completed and run_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
+                    return mandatory_reason, set(), set()
+
+    return None, deferred_g1, deferred_ts
+
+
+def _validate_later_rerun_other_checks(
     other_checks: list[dict[str, Any]],
     *,
+    other_id: int,
+    other_run: dict[str, Any],
     other_attempt: Any,
+    other_created: datetime | None,
     other_started: datetime | None,
-) -> bool:
-    """True when a later rerun's checks are completed clean and mandatory effective rows succeeded."""
+    other_updated: datetime | None,
+    repo_slug: str | None = None,
+) -> str | None:
+    """Validate observed checks on an identified later rerun using retained-run checks."""
+    if not other_checks:
+        return None
     for c in other_checks:
         if (
             _norm_upper(c.get("status")) != "COMPLETED"
             or _norm_upper(c.get("conclusion")) not in SUCCESSFUL_WORKFLOW_CONCLUSIONS
         ):
-            return False
+            return "run_superseded_by_later_rerun"
 
-    non_success_mandatory = [
-        c
-        for c in other_checks
-        if _mandatory_check_invalid_conclusion_reason(c.get("name")) is not None
-        and _norm_upper(c.get("conclusion")) != "SUCCESS"
-    ]
-    if not non_success_mandatory:
-        return True
+    raw_run_name = other_run.get("name")
+    other_run_name = _non_empty_str(raw_run_name)
+    if raw_run_name is not None and other_run_name is None:
+        return "identity_mismatch_workflow"
+    other_run_raw_path = other_run.get("path")
+    other_run_path = _non_empty_str(other_run_raw_path)
 
-    if not (_is_positive_int(other_attempt) and other_attempt >= 2 and other_started is not None):
-        return False
-
-    by_job_id: dict[
-        int,
-        tuple[
-            set[str],
-            set[str | None],
-            set[str],
-            set[datetime],
-            set[datetime],
-        ],
-    ] = {}
-    for c in other_checks:
-        if _mandatory_check_invalid_conclusion_reason(c.get("name")) is None:
-            continue
-        url_parts = _extract_job_url_parts(c.get("detailsUrl"))
-        if url_parts is None:
-            return False
-        jid = url_parts[2]
-        c_started = _parse_iso_utc(c.get("startedAt"))
-        c_completed = _parse_iso_utc(c.get("completedAt"))
-        bucket = by_job_id.setdefault(jid, (set(), set(), set(), set(), set()))
-        bucket[0].add(c["name"])
-        bucket[1].add(_non_empty_str(c.get("workflowName")))
-        bucket[2].add(_norm_upper(c.get("conclusion")))
-        if c_started is not None:
-            bucket[3].add(c_started)
-        if c_completed is not None:
-            bucket[4].add(c_completed)
-
-    job_agg: dict[
-        int,
-        tuple[str, str | None, str, datetime | None, datetime | None],
-    ] = {}
-    by_name: dict[
-        str,
-        list[tuple[int, str | None, str, datetime | None, datetime | None]],
-    ] = {}
-    for jid, (names, wf_names, conclusions, started_set, completed_set) in by_job_id.items():
+    check_entries: list[tuple[int, dict[str, Any], int, int | None]] = []
+    for c_idx, c in enumerate(other_checks):
+        raw_chk_name = c.get("name")
+        if _is_draft_checkpoint_name_variant(raw_chk_name):
+            return "draft_checkpoint_run"
+        if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
+            return "identity_mismatch_name"
+        if _is_non_actions_check_type(c):
+            return "non_actions_check_type"
+        raw_url = c.get("detailsUrl")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return "invalid_job_details_url"
+        parsed = _parse_github_actions_check_url(raw_url.strip())
+        if parsed is None or parsed["repo"] is None:
+            return "invalid_job_details_url"
+        if repo_slug is not None and parsed["repo"] != repo_slug:
+            return "identity_mismatch_repo"
         if (
-            len(names) != 1
-            or len(wf_names) > 1
-            or len(conclusions) != 1
-            or len(started_set) > 1
-            or len(completed_set) > 1
+            parsed["attempt"] is not None
+            and _is_positive_int(other_attempt)
+            and parsed["attempt"] != other_attempt
         ):
-            return False
-        rep_name = next(iter(names))
-        rep_wf = next(iter(wf_names), None)
-        rep_conclusion = next(iter(conclusions))
-        agg_started = next(iter(started_set), None)
-        agg_completed = next(iter(completed_set), None)
-        job_agg[jid] = (rep_name, rep_wf, rep_conclusion, agg_started, agg_completed)
-        by_name.setdefault(rep_name, []).append(
-            (jid, rep_wf, rep_conclusion, agg_started, agg_completed)
-        )
-
-    valid_prev_jids: set[int] = set()
-    for _rep_name, summaries in by_name.items():
-        if all(s[2] == "SUCCESS" for s in summaries):
-            continue
-        if len(summaries) < 2 or len(summaries) > other_attempt:
-            return False
-        if len({s[1] for s in summaries}) > 1:
-            return False
-        if any(s[3] is None for s in summaries):
-            return False
-        if len({s[3] for s in summaries}) != len(summaries):
-            return False
-        ordered = sorted(summaries, key=lambda s: s[3])  # type: ignore[arg-type, return-value]
-        for i in range(len(ordered) - 1):
-            prev_jid, _, _, prev_started, prev_completed = ordered[i]
-            next_started = ordered[i + 1][3]
+            return "identity_mismatch_attempt"
+        if (
+            not parsed["canonical"]
+            or parsed["run_id"] != other_id
+            or parsed["job_id"] is None
+        ):
+            return "invalid_job_details_url"
+        expected_wf = _mandatory_check_expected_workflow(raw_chk_name)
+        if expected_wf is not None:
+            exp_wf_name, exp_wf_path = expected_wf
+            chk_wf_raw = c.get("workflowName")
             if (
-                prev_started is None
-                or prev_completed is None
-                or next_started is None
-                or prev_completed > next_started
-                or prev_started >= other_started
-                or prev_completed > other_started
+                not isinstance(chk_wf_raw, str)
+                or _non_empty_str(chk_wf_raw) != exp_wf_name
+                or other_run_name != exp_wf_name
+                or (other_run_raw_path is not None and other_run_path != exp_wf_path)
             ):
-                return False
-            valid_prev_jids.add(prev_jid)
-        last_jid, _, last_conclusion, last_started, _ = ordered[-1]
-        if last_conclusion != "SUCCESS" or last_started is None or last_started < other_started:
-            return False
-        if last_jid in valid_prev_jids:
-            return False
+                return "identity_mismatch_workflow"
+        check_entries.append((c_idx, c, parsed["job_id"], parsed["attempt"]))
 
-    for jid, (_rep_name, _rep_wf, rep_conclusion, _agg_started, _agg_completed) in job_agg.items():
-        if rep_conclusion != "SUCCESS" and jid not in valid_prev_jids:
-            return False
-    return True
+    err, _, _ = _validate_run_observed_checks(
+        check_entries,
+        run_name=other_run_name,
+        run_attempt=other_attempt,
+        run_created=other_created,
+        run_started=other_started,
+        run_updated=other_updated,
+        run_completed=_norm_upper(other_run.get("status")) == "COMPLETED",
+        run_conclusion=_norm_upper(other_run.get("conclusion")),
+        candidate_index_set=frozenset(),
+        later_rerun_mode=True,
+    )
+    return err
 
 
 def _has_later_rerun_conflict(
@@ -1204,13 +1434,17 @@ def _has_later_rerun_conflict(
     head_branch: str,
     pr_number: int | None,
     draft_run_ids: set[int],
+    repo_slug: str | None = None,
 ) -> str | None:
     """Reject when an earlier-created same-workflow run had a later rerun."""
     checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     for check in checks:
-        cid = _extract_run_id(check.get("detailsUrl"))
-        if cid is not None:
-            checks_by_run_id.setdefault(cid, []).append(check)
+        raw_url = check.get("detailsUrl")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        parsed = _parse_github_actions_check_url(raw_url.strip())
+        if parsed is not None and parsed["run_id"] is not None:
+            checks_by_run_id.setdefault(parsed["run_id"], []).append(check)
 
     for other_id, other_run in runs_by_id.items():
         if other_id == target_run_id or other_id in draft_run_ids:
@@ -1290,13 +1524,20 @@ def _has_later_rerun_conflict(
             _norm_upper(other_run.get("status")) == "COMPLETED"
             and _norm_upper(other_run.get("conclusion")) == "SUCCESS"
         )
-        other_checks_clean = _later_rerun_other_checks_clean(
-            other_checks,
-            other_attempt=other_attempt,
-            other_started=other_started,
-        )
-        if not other_run_clean_success or not other_checks_clean:
+        if not other_run_clean_success:
             return "run_superseded_by_later_rerun"
+        other_checks_err = _validate_later_rerun_other_checks(
+            other_checks,
+            other_id=other_id,
+            other_run=other_run,
+            other_attempt=other_attempt,
+            other_created=other_created,
+            other_started=other_started,
+            other_updated=other_updated,
+            repo_slug=repo_slug,
+        )
+        if other_checks_err is not None:
+            return other_checks_err
 
     return None
 
@@ -1316,6 +1557,7 @@ def _has_surviving_workflows_later_rerun_conflict(
     head_branch: str,
     pr_number: int | None,
     draft_run_ids: set[int],
+    repo_slug: str | None = None,
 ) -> str | None:
     """Check every retained non-draft workflow run for a later unresolved rerun."""
     for surv_id in sorted(surviving_run_ids):
@@ -1337,6 +1579,7 @@ def _has_surviving_workflows_later_rerun_conflict(
                 head_branch=head_branch,
                 pr_number=pr_number,
                 draft_run_ids=draft_run_ids,
+                repo_slug=repo_slug,
             )
             if err is not None:
                 return err
@@ -1380,6 +1623,7 @@ def _has_surviving_workflows_later_rerun_conflict(
             head_branch=head_branch,
             pr_number=pr_number,
             draft_run_ids=draft_run_ids,
+            repo_slug=repo_slug,
         )
         if err is not None:
             return err
@@ -1762,236 +2006,22 @@ def _validate_observed_action_links_and_known_runs(
             if ts_err is not None:
                 return ts_err, {}
             surv_completed = _norm_upper(run.get("status")) == "COMPLETED"
-            parsed_retained: list[
-                tuple[int, int, str | None, str | None, str, str, datetime | None, datetime | None]
-            ] = []
-            by_job_id: dict[
-                int,
-                list[tuple[int, int, str | None, str | None, str, str, datetime | None, datetime | None]],
-            ] = {}
-            for chk_idx, chk, chk_job_id, url_attempt in retained_checks_by_run_id.get(rid, ()):
-                if (
-                    url_attempt is not None
-                    and run_meta.get("run_attempt") is not None
-                    and url_attempt != run_meta["run_attempt"]
-                ):
-                    return "identity_mismatch_attempt", {}
-                chk_wf_raw = chk.get("workflowName")
-                if chk_wf_raw is not None:
-                    if not isinstance(chk_wf_raw, str):
-                        return "identity_mismatch_workflow", {}
-                    chk_wf = chk_wf_raw.strip()
-                    if chk_wf and surv_run_name is not None and chk_wf != surv_run_name:
-                        return "identity_mismatch_workflow", {}
-                chk_started: datetime | None = None
-                chk_started_raw = chk.get("startedAt")
-                if chk_started_raw not in (None, ""):
-                    chk_started = _parse_iso_utc(chk_started_raw)
-                    if chk_started is None:
-                        return "source_conflict_timestamp", {}
-                chk_completed: datetime | None = None
-                chk_completed_raw = chk.get("completedAt")
-                if chk_completed_raw not in (None, ""):
-                    chk_completed = _parse_iso_utc(chk_completed_raw)
-                    if chk_completed is None:
-                        return "source_conflict_timestamp", {}
-                if (
-                    chk_started is not None
-                    and chk_completed is not None
-                    and chk_completed < chk_started
-                ):
-                    return "source_conflict_timestamp", {}
-                for ts in (chk_started, chk_completed):
-                    if ts is None:
-                        continue
-                    if surv_created is not None and ts < surv_created:
-                        return "source_conflict_timestamp", {}
-                    if surv_completed and surv_updated is not None and ts > surv_updated:
-                        return "source_conflict_timestamp", {}
-                raw_chk_name = chk.get("name")
-                if not isinstance(raw_chk_name, str) or not raw_chk_name.strip():
-                    return "missing_check_identity", {}
-                if _is_draft_checkpoint_name_variant(raw_chk_name):
-                    return "draft_checkpoint_run", {}
-                if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
-                    return "identity_mismatch_name", {}
-                row = (
-                    chk_idx,
-                    chk_job_id,
-                    raw_chk_name,
-                    _non_empty_str(chk_wf_raw),
-                    _norm_upper(chk.get("status")),
-                    _norm_upper(chk.get("conclusion")),
-                    chk_started,
-                    chk_completed,
-                )
-                parsed_retained.append(row)
-                by_job_id.setdefault(chk_job_id, []).append(row)
-
-            job_agg: dict[
-                int,
-                tuple[str | None, str | None, set[str], str, datetime | None, datetime | None],
-            ] = {}
-            for jid, rows in by_job_id.items():
-                names = {r[2] for r in rows}
-                wf_names = {r[3] for r in rows}
-                statuses = {r[4] for r in rows}
-                conclusions = {r[5] for r in rows}
-                started_set = {r[6] for r in rows if r[6] is not None}
-                completed_set = {r[7] for r in rows if r[7] is not None}
-                if (
-                    len(names) > 1
-                    or len(wf_names) > 1
-                    or len(conclusions) > 1
-                    or len(started_set) > 1
-                    or len(completed_set) > 1
-                ):
-                    return "source_conflict_sibling_check", {}
-                agg_started = next(iter(started_set), None)
-                agg_completed = next(iter(completed_set), None)
-                if (
-                    agg_started is not None
-                    and agg_completed is not None
-                    and agg_completed < agg_started
-                ):
-                    return "source_conflict_timestamp", {}
-                rep_name = next(iter(names))
-                rep_wf = next(iter(wf_names))
-                rep_conclusion = next(iter(conclusions))
-                if len(statuses) > 1:
-                    inflight_indices = {
-                        r[0] for r in rows if r[4] in IN_FLIGHT_WORKFLOW_STATUSES
-                    }
-                    if (
-                        statuses <= ({"COMPLETED"} | IN_FLIGHT_WORKFLOW_STATUSES)
-                        and rep_conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS
-                        and inflight_indices
-                        and inflight_indices.issubset(candidate_index_set)
-                    ):
-                        deferred_g1_indices.update(inflight_indices)
-                    else:
-                        return "source_conflict_sibling_check", {}
-                job_agg[jid] = (
-                    rep_name,
-                    rep_wf,
-                    statuses,
-                    rep_conclusion,
-                    agg_started,
-                    agg_completed,
-                )
-
-            by_name_job_ids: dict[
-                str, list[tuple[int, str | None, set[str], datetime | None, datetime | None]]
-            ] = {}
-            for jid, (
-                rep_name,
-                rep_wf,
-                rep_statuses,
-                _rep_conclusion,
-                agg_started,
-                agg_completed,
-            ) in job_agg.items():
-                by_name_job_ids.setdefault(rep_name or "", []).append(
-                    (jid, rep_wf, rep_statuses, agg_started, agg_completed)
-                )
-
-            valid_prev_attempt_job_ids: set[int] = set()
-            surv_attempt = run_meta.get("run_attempt")
-            for rep_name, summaries in by_name_job_ids.items():
-                if len(summaries) <= 1:
-                    continue
-                if not rep_name or not (
-                    _is_positive_int(surv_attempt)
-                    and surv_attempt >= 2
-                    and len(summaries) <= surv_attempt
-                ):
-                    return "source_conflict_sibling_check", {}
-                if len({s[1] for s in summaries}) > 1:
-                    return "source_conflict_sibling_check", {}
-                if any(s[3] is None for s in summaries):
-                    return "source_conflict_sibling_check", {}
-                if len({s[3] for s in summaries}) != len(summaries):
-                    return "source_conflict_sibling_check", {}
-                ordered = sorted(summaries, key=lambda s: s[3])
-                for i in range(len(ordered) - 1):
-                    prev_jid, _, prev_statuses, prev_started, prev_completed = ordered[i]
-                    next_started = ordered[i + 1][3]
-                    if (
-                        prev_statuses != {"COMPLETED"}
-                        or prev_completed is None
-                        or prev_completed > next_started
-                        or (
-                            surv_started is not None
-                            and (prev_started >= surv_started or prev_completed > surv_started)
-                        )
-                    ):
-                        return "source_conflict_sibling_check", {}
-                    valid_prev_attempt_job_ids.add(prev_jid)
-
-            is_surv_rerun = _is_positive_int(surv_attempt) and surv_attempt >= 2
-            needs_attempt_ts_basis = (
-                is_surv_rerun or surv_attempt is None or surv_started is not None
+            surv_err, surv_deferred_g1, surv_deferred_ts = _validate_run_observed_checks(
+                retained_checks_by_run_id.get(rid, []),
+                run_name=surv_run_name,
+                run_attempt=run_meta.get("run_attempt"),
+                run_created=surv_created,
+                run_started=surv_started,
+                run_updated=surv_updated,
+                run_completed=surv_completed,
+                run_conclusion=_norm_upper(run.get("conclusion")),
+                candidate_index_set=candidate_index_set,
+                later_rerun_mode=False,
             )
-            current_attempt_jids = [
-                jid for jid in job_agg if jid not in valid_prev_attempt_job_ids
-            ]
-            if valid_prev_attempt_job_ids:
-                surv_current_starts: list[datetime] = []
-                if surv_started is not None:
-                    surv_current_starts.append(surv_started)
-                for jid in current_attempt_jids:
-                    _, _, _, _, agg_started, agg_completed = job_agg[jid]
-                    if agg_started is not None:
-                        surv_current_starts.append(agg_started)
-                    elif agg_completed is not None:
-                        surv_current_starts.append(agg_completed)
-                if surv_current_starts:
-                    earliest_surv_start = min(surv_current_starts)
-                    for prev_jid in valid_prev_attempt_job_ids:
-                        prev_started, prev_completed = job_agg[prev_jid][4], job_agg[prev_jid][5]
-                        if (
-                            prev_started is None
-                            or prev_completed is None
-                            or prev_started >= earliest_surv_start
-                            or prev_completed > earliest_surv_start
-                        ):
-                            return "source_conflict_sibling_check", {}
-            deferred_ts_jids: set[int] = set()
-            for jid in current_attempt_jids:
-                _, _, _, rep_conclusion, agg_started, agg_completed = job_agg[jid]
-                if surv_started is not None:
-                    for ts in (agg_started, agg_completed):
-                        if ts is not None and ts < surv_started:
-                            return "source_conflict_timestamp", {}
-                if needs_attempt_ts_basis:
-                    if rep_conclusion != "SKIPPED" and (
-                        agg_started is None or agg_completed is None
-                    ):
-                        cand_rows = {
-                            r[0] for r in by_job_id[jid] if r[0] in candidate_index_set
-                        }
-                        if cand_rows:
-                            deferred_ts_indices.update(cand_rows)
-                            deferred_ts_jids.add(jid)
-                        else:
-                            return "source_conflict_timestamp", {}
-            if needs_attempt_ts_basis and current_attempt_jids:
-                if not any(
-                    job_agg[jid][4] is not None
-                    or job_agg[jid][5] is not None
-                    or jid in deferred_ts_jids
-                    for jid in current_attempt_jids
-                ):
-                    return "source_conflict_timestamp", {}
-            surv_run_conclusion = _norm_upper(run.get("conclusion"))
-            for jid in current_attempt_jids:
-                rep_name, _, _, rep_conclusion, _, _ = job_agg[jid]
-                mandatory_reason = _mandatory_check_invalid_conclusion_reason(rep_name)
-                if mandatory_reason is not None:
-                    if rep_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
-                        return mandatory_reason, {}
-                    if surv_completed and surv_run_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
-                        return mandatory_reason, {}
+            if surv_err is not None:
+                return surv_err, {}
+            deferred_g1_indices.update(surv_deferred_g1)
+            deferred_ts_indices.update(surv_deferred_ts)
         elif rid in superseded_run_ids:
             sup_checks = superseded_checks_by_run_id.get(rid, ())
             if sup_checks:
@@ -3674,6 +3704,7 @@ def reconcile_contradictory_action_checks(
             head_branch=head_branch,
             pr_number=pr_number,
             draft_run_ids=draft_run_ids,
+            repo_slug=repo_slug,
         )
         if later_rerun_err is not None:
             _reject(later_rerun_err)
@@ -3973,6 +4004,7 @@ def reconcile_contradictory_action_checks(
             head_branch=head_branch,
             pr_number=pr_number,
             draft_run_ids=draft_run_ids,
+            repo_slug=repo_slug,
         )
         if later_rerun_err is not None:
             _reject(later_rerun_err)

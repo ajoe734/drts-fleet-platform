@@ -11047,6 +11047,305 @@ class GitHubJobReconciliationTests(unittest.TestCase):
                     failed_run_id=CI_RUN_ID,
                 )
 
+    def test_u1_later_rerun_observed_checks_identity_time_and_job_id_consistency(
+        self,
+    ) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        _, base_v, base_integ_check = _make_pr_view_payload()["statusCheckRollup"]
+        prefix = "2026-12-16T21:"
+        ci_a2 = dict(base_ci, run_attempt=2, run_started_at=STARTED_AT)
+        earlier_ci_id = CI_RUN_ID - 1
+        earlier_integ_id = INTEG_RUN_ID - 1
+        job_id_main = 157432011777
+        job_id_other = 157432011778
+        job_id_prior = 157432011776
+
+        def _trigger_integ(o: dict[str, Any]) -> None:
+            o["statusCheckRollup"][0].update(status="COMPLETED")
+            o["statusCheckRollup"][2].update(status="IN_PROGRESS")
+
+        targets = [
+            (
+                "integ_trigger_ci",
+                base_integ,
+                earlier_integ_id,
+                dict(base_integ_check),
+                None,
+                None,
+                ("12:10Z", "14:10Z"),
+            ),
+            (
+                "smoke_trigger_integ",
+                base_ci,
+                earlier_ci_id,
+                dict(base_v, name="Smoke acceptance", status="COMPLETED", conclusion="SUCCESS"),
+                ci_a2,
+                _trigger_integ,
+                ("12:10Z", "14:10Z"),
+            ),
+            (
+                "smoke_trigger_ci",
+                base_ci,
+                earlier_ci_id,
+                dict(base_v, name="Smoke acceptance", status="COMPLETED", conclusion="SUCCESS"),
+                ci_a2,
+                None,
+                ("12:10Z",),
+            ),
+        ]
+
+        for tgt_label, base_run, rid, base_chk, ci_override, mutator, made_values in targets:
+            def _make_rerun(made: str, b_run: dict[str, Any] = base_run, r_id: int = rid) -> dict[str, Any]:
+                r = _make_run_payload(
+                    run_id=r_id,
+                    workflow_id=b_run["workflow_id"],
+                    name=b_run["name"],
+                    run_attempt=2,
+                    created_at=prefix + made,
+                    updated_at=prefix + "17:40Z",
+                    status="completed",
+                    conclusion="success",
+                )
+                r["run_started_at"] = prefix + "17:00Z"
+                return r
+
+            run_sample = _make_rerun("12:10Z")
+            w = dict(
+                base_chk,
+                detailsUrl=_make_job_url(run_id=rid, job_id=job_id_main),
+                startedAt=prefix + "17:20Z",
+                completedAt=prefix + "17:29Z",
+            )
+            k = dict(w, name="Repo classification", conclusion="SKIPPED")
+            j = dict(k, detailsUrl=_make_job_url(run_id=rid, job_id=job_id_other))
+
+            neg_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+                ("u1_mix", [w, k], "source_conflict_sibling_check"),
+                ("u1_time_started", [w, dict(w, startedAt=prefix + "17:15Z")], "source_conflict_sibling_check"),
+                ("u1_time_completed", [w, dict(w, completedAt=prefix + "17:30Z")], "source_conflict_sibling_check"),
+                ("u1_run_url_mandatory", [dict(w, detailsUrl=run_sample["html_url"])], "invalid_job_details_url"),
+                ("u1_run_url_non_mandatory", [w, dict(k, detailsUrl=run_sample["html_url"])], "invalid_job_details_url"),
+                ("u1_old_mandatory", [dict(w, startedAt=prefix + "15:20Z", completedAt=prefix + "15:29Z")], "source_conflict_timestamp"),
+                ("u1_old_non_mandatory", [w, dict(j, startedAt=prefix + "15:20Z", completedAt=prefix + "15:29Z")], "source_conflict_timestamp"),
+                ("u1_missing_started_at_success", [dict(w, startedAt=None)], "source_conflict_timestamp"),
+                ("u1_missing_completed_at_success", [dict(w, completedAt=None)], "source_conflict_timestamp"),
+                ("u1_non_mandatory_same_job_conflict", [w, j, dict(j, name="Unit tests", conclusion="SUCCESS")], "source_conflict_sibling_check"),
+                ("u1_non_mandatory_status_context", [w, dict(j, __typename="StatusContext", state="SUCCESS")], "non_actions_check_type"),
+                ("u1_non_mandatory_wrong_workflow", [w, dict(j, workflowName="Other Workflow")], "identity_mismatch_workflow"),
+                ("u1_non_mandatory_blank_name", [w, dict(j, name="   ")], "missing_check_identity"),
+                (
+                    "u1_same_name_two_jobs_in_attempt2",
+                    [
+                        dict(
+                            w,
+                            detailsUrl=_make_job_url(run_id=rid, job_id=job_id_prior),
+                            startedAt=prefix + "17:15Z",
+                            completedAt=prefix + "17:18Z",
+                        ),
+                        w,
+                    ],
+                    "source_conflict_sibling_check",
+                ),
+            ]
+
+            for case_label, rows, exp_reason in neg_cases:
+                for made in made_values:
+                    for rev in (False, True):
+                        with self.subTest(
+                            target=tgt_label,
+                            case=case_label,
+                            made=made,
+                            reverse=rev,
+                        ):
+                            rounds = self._run_multi_endpoint_four_rounds(
+                                ci_run=ci_override,
+                                extra_runs=[_make_rerun(made)],
+                                extra_checks=rows,
+                                pr_view_mutator=mutator,
+                                reverse_checks=rev,
+                            )
+                            self._assert_multi_round_outcome(
+                                rounds,
+                                expected_before_status="running",
+                                expected_after_status="running",
+                                expected_recovery=False,
+                                expected_verified=[False],
+                                expected_reasons=[exp_reason],
+                                failed_run_id=rid,
+                                expected_contradictory_status="IN_PROGRESS",
+                            )
+
+            # Direct zero-API-call checks for made="12:10Z" core U1 shapes
+            for case_label, rows, exp_reason in (
+                ("mix", [w, k], "source_conflict_sibling_check"),
+                ("time", [w, dict(w, startedAt=prefix + "17:15Z")], "source_conflict_sibling_check"),
+                ("runURL", [dict(w, detailsUrl=run_sample["html_url"])], "invalid_job_details_url"),
+                ("old", [dict(w, startedAt=prefix + "15:20Z", completedAt=prefix + "15:29Z")], "source_conflict_timestamp"),
+            ):
+                with self.subTest(target=tgt_label, case=f"u1_direct_zero_api_{case_label}"):
+                    obs = _make_observation(
+                        ci_run=ci_override,
+                        extra_runs=[_make_rerun("12:10Z")],
+                        extra_checks=rows,
+                    )
+                    if mutator is not None:
+                        mutator(obs)
+                    raw = copy.deepcopy(obs)
+                    fake_gh, calls = _make_fake_gh_json()
+                    rec = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+                    self.assertEqual(obs, raw)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(rec["jobReconciliation"][0]["verified"], False)
+                    self.assertEqual(rec["jobReconciliation"][0]["reason"], exp_reason)
+
+            # Positive controls: ok distinct IDs, dup identical rows (both 12:10Z and 14:10Z)
+            for case_label, rows in (
+                ("u1_pos_ok_distinct_job_ids", [w, j]),
+                ("u1_pos_dup_identical_rows", [w, dict(w)]),
+            ):
+                for made in made_values:
+                    for rev in (False, True):
+                        with self.subTest(
+                            target=tgt_label,
+                            case=case_label,
+                            made=made,
+                            reverse=rev,
+                        ):
+                            rounds = self._run_multi_endpoint_four_rounds(
+                                ci_run=ci_override,
+                                extra_runs=[_make_rerun(made)],
+                                extra_checks=rows,
+                                pr_view_mutator=mutator,
+                                reverse_checks=rev,
+                            )
+                            self._assert_multi_round_outcome(
+                                rounds,
+                                expected_before_status="running",
+                                expected_after_status="success",
+                                expected_recovery=True,
+                                expected_verified=[True],
+                                expected_reasons=["authoritative_job_completed"],
+                                failed_run_id=rid,
+                            )
+
+            # Positive control: truly old history (attempt 1 & attempt 2 finished strictly before target),
+            # including bare run URL on truly old history.
+            for attempt, use_bare in ((1, False), (2, False), (1, True)):
+                old_run = _make_run_payload(
+                    run_id=rid,
+                    workflow_id=base_run["workflow_id"],
+                    name=base_run["name"],
+                    run_attempt=attempt,
+                    created_at=prefix + "12:10Z",
+                    updated_at=prefix + "12:30Z",
+                    status="completed",
+                    conclusion="failure",
+                )
+                if attempt >= 2:
+                    old_run["run_started_at"] = prefix + "12:15Z"
+                old_chk = dict(
+                    base_chk,
+                    conclusion="FAILURE",
+                    detailsUrl=(
+                        old_run["html_url"]
+                        if use_bare
+                        else _make_job_url(run_id=rid, job_id=job_id_main)
+                    ),
+                    startedAt=prefix + "12:16Z",
+                    completedAt=prefix + "12:25Z",
+                )
+                for rev in (False, True):
+                    with self.subTest(
+                        target=tgt_label,
+                        case=f"u1_pos_truly_old_history_a{attempt}_bare_{use_bare}",
+                        reverse=rev,
+                    ):
+                        rounds = self._run_multi_endpoint_four_rounds(
+                            ci_run=ci_override,
+                            extra_runs=[old_run],
+                            extra_checks=[old_chk],
+                            pr_view_mutator=mutator,
+                            reverse_checks=rev,
+                        )
+                        self._assert_multi_round_outcome(
+                            rounds,
+                            expected_before_status="running",
+                            expected_after_status="success",
+                            expected_recovery=True,
+                            expected_verified=[True],
+                            expected_reasons=["authoritative_job_completed"],
+                            failed_run_id=rid,
+                        )
+
+            # Positive control: T1 legitimate supersession (attempt 1 SKIPPED -> attempt 2 SUCCESS + Repo classification SKIPPED)
+            t1_rows = [
+                dict(
+                    w,
+                    detailsUrl=_make_job_url(run_id=rid, job_id=job_id_prior),
+                    conclusion="SKIPPED",
+                    startedAt=prefix + "12:15Z",
+                    completedAt=prefix + "12:20Z",
+                ),
+                w,
+                j,
+            ]
+            for rev in (False, True):
+                with self.subTest(
+                    target=tgt_label,
+                    case="u1_pos_t1_legit_supersession",
+                    reverse=rev,
+                ):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_override,
+                        extra_runs=[_make_rerun("12:10Z")],
+                        extra_checks=t1_rows,
+                        pr_view_mutator=mutator,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="running",
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=rid,
+                    )
+
+            # Positive control: unrelated external check alongside valid later rerun
+            external_status_context = {
+                "__typename": "StatusContext",
+                "name": "codecov/project",
+                "workflowName": "",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": prefix + "17:20Z",
+                "completedAt": prefix + "17:29Z",
+                "detailsUrl": f"https://app.codecov.io/gh/{FOREIGN_REPO}/pull/{PR_NUMBER}",
+            }
+            for rev in (False, True):
+                with self.subTest(
+                    target=tgt_label,
+                    case="u1_pos_unrelated_external_check",
+                    reverse=rev,
+                ):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_override,
+                        extra_runs=[_make_rerun("12:10Z")],
+                        extra_checks=[w, j, external_status_context],
+                        pr_view_mutator=mutator,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="running",
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=rid,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
