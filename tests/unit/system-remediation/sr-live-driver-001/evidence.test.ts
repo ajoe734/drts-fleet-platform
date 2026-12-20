@@ -6435,17 +6435,19 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
         describe("offline readback query", () => {
           it.each([
-            ["2026-12-13T10:11:45.000000Z", true],
-            ["2026-12-13T10:11:44.999999Z", false],
+            [2, loginPayload.driverId, "2026-12-13T10:11:45.000000Z", true],
+            [4, loginPayload.driverId, "2026-12-13T10:11:45Z", true],
+            [2, "TEST-DRIVER-99", "2026-12-13T10:11:45Z", false],
+            [2, loginPayload.driverId, "2026-12-13T10:11:44.999999Z", false],
           ] as const)(
-            "compares a separate camelCase query at %s",
-            (timestamp, conflict) => {
+            "compares a separate camelCase query in row %i for %s at %s",
+            (index, driverId, timestamp, conflict) => {
               const result = runRound9Case(undefined, (idx, payload) => {
-                if (idx !== 2) return false;
+                if (idx !== index) return false;
                 payload.history = [
                   {
                     data: {
-                      driverId: loginPayload.driverId,
+                      driverId,
                       platformCode: "uber",
                       canReceiveOrders: true,
                     },
@@ -6455,7 +6457,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 return true;
               });
               if (conflict) expectRejected(result, "OPS_RESOURCE_MISMATCH");
-              else expect(result.errors).toEqual([]);
+              else {
+                expect(result.errors).toEqual([]);
+                expect(result.passed).toBe(true);
+              }
             },
           );
 
