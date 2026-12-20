@@ -10067,3 +10067,260 @@ test("Codex 894bfb0: withdrawal cannot borrow another queue or owner", () => {
     }
   }
 });
+
+// Codex 2448cc6: compare real verifier outcomes for both accepted-event and
+// executionResult inputs. Fixtures synthesize observations, not verifier logic.
+test("Codex 2448cc6 H08 query correlation uses both tool occurrences", async () => {
+  const orderReceipt = {
+    type: "receipt_committed",
+    callIdHash: "A",
+    atMs: 19,
+    operationIdHash: "new-order",
+    receiptIdHash: "rcpt",
+    entityKind: "order",
+    durableCommitCount: 1,
+    originatingRequestIdHash: "q",
+    requestIdHashes: ["q"],
+  };
+  for (const [projection, valid] of [
+    ["started", false],
+    ["completed", false],
+    ["both", false],
+    ["unrelated", true],
+    ["independent", true],
+  ]) {
+    const events = reviewH08();
+    const start = events.find(
+      (e) => e.type === "tool_call_started" && e.toolCallIdHash === "h2",
+    );
+    const end = events.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "h2",
+    );
+    if (["started", "both"].includes(projection)) start.requestIdHash = "q";
+    if (["completed", "both"].includes(projection)) end.requestIdHash = "q";
+    if (projection === "unrelated") start.requestIdHash = "elsewhere";
+    events.push(
+      projection === "independent"
+        ? {
+            ...orderReceipt,
+            originatingRequestIdHash: "prior",
+            requestIdHashes: ["prior"],
+          }
+        : { ...orderReceipt },
+    );
+    events.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, valid, projection);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: reviewHandoffOpts,
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        projection,
+      );
+    }
+  }
+  const events = reviewH08();
+  events.find(
+    (e) => e.type === "tool_call_started" && e.toolCallIdHash === "h2",
+  ).requestIdHash = "q";
+  events.push({ ...orderReceipt });
+  events.sort((a, b) => a.atMs - b.atMs);
+  const driver = createOfflineDriver("VA-H08", "A", {
+    verification: { handoff: reviewHandoffOpts },
+  });
+  driver.ready();
+  driver.audio(6, "utt_h08_01");
+  for (const e of events.slice(5, -2)) driver.event(e.type, e.atMs, e);
+  const result = await driver.runPromise;
+  assert.equal(result.verification.tools.passed, false);
+  assert.equal(result.verification.passed, false);
+});
+
+test("Codex 2448cc6 H05 wait forbids committed, replayed and explicit side effects", () => {
+  for (const [outcome, sideEffect, valid] of [
+    ["succeeded", false, false],
+    ["committed", true, false],
+    ["replayed", true, false],
+    ["succeeded", true, false],
+    ["failed-side-effect", true, false],
+    ["failed", false, true],
+    ["after-withdrawal", false, true],
+  ]) {
+    const events = reviewConfirmedWait("VA-H05", 24);
+    const start = events.find(
+      (e) =>
+        e.toolCallIdHash === "change-prepare" && e.type === "tool_call_started",
+    );
+    const end = events.find(
+      (e) =>
+        e.toolCallIdHash === "change-prepare" &&
+        e.type === "tool_call_completed",
+    );
+    if (outcome === "after-withdrawal") {
+      start.atMs = 25;
+      end.atMs = 27;
+    } else if (outcome === "failed" || outcome === "failed-side-effect") {
+      end.outcome = "failed";
+      end.errorCode = "HANDOFF_WAIT_ACTIVE";
+    } else end.outcome = outcome;
+    if (sideEffect) {
+      end.operationIdHash = "early";
+      end.requestIdHash = "prepare";
+      events.push({
+        type: "receipt_committed",
+        callIdHash: "A",
+        atMs: 13,
+        operationIdHash: "early",
+        receiptIdHash: "early-order",
+        entityKind: "order",
+        durableCommitCount: 1,
+        originatingRequestIdHash: "prepare",
+        requestIdHashes: ["prepare"],
+      });
+    }
+    events.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H05", callIdHash: "A", ...input };
+      const handoff = { ...reviewHandoffOpts, expectedOutcome: "withdrawn" };
+      assert.equal(compareExpectedTools(o).passed, valid, outcome);
+      assert.equal(
+        verifyScenarioRun({ ...o, handoff, requireCleanTeardown: true }).passed,
+        valid,
+        outcome,
+      );
+    }
+  }
+});
+
+test("Codex 2448cc6 H10 callback binds voice, proposal, operation and task receipt", () => {
+  const cases = [
+    ["original", () => {}, true],
+    [
+      "during decision",
+      (e) => {
+        const d = e.find((x) => x.type === "confirmation_decided");
+        Object.assign(d, {
+          playbackStartedMs: 55,
+          playbackEndedMs: 60,
+          utteranceStartedMs: 68,
+          utteranceEndedMs: 74,
+        });
+        e.find(
+          (x) =>
+            x.type === "tool_call_started" && x.toolCallIdHash === "response",
+        ).atMs = 76;
+      },
+      true,
+    ],
+    [
+      "before speech",
+      (e) => {
+        const d = e.find((x) => x.type === "confirmation_decided");
+        Object.assign(d, {
+          playbackStartedMs: 55,
+          playbackEndedMs: 60,
+          utteranceStartedMs: 68,
+          utteranceEndedMs: 74,
+        });
+        e.find(
+          (x) =>
+            x.type === "tool_call_started" && x.toolCallIdHash === "response",
+        ).atMs = 61;
+      },
+      false,
+    ],
+    [
+      "version",
+      (e) => {
+        e.find((x) => x.atMs === 52).presentedProposal = {
+          proposalIdHash: "cb",
+          proposalVersion: 2,
+          playbackIdHash: "pb-b01-1",
+        };
+      },
+      false,
+    ],
+    [
+      "playback",
+      (e) => {
+        e.find((x) => x.atMs === 52).presentedProposal = {
+          proposalIdHash: "cb",
+          proposalVersion: 1,
+          playbackIdHash: "other",
+        };
+      },
+      false,
+    ],
+    [
+      "voice playback",
+      (e) => {
+        e.find(
+          (x) => x.type === "confirmation_decided",
+        ).utterancePlaybackIdHash = "wrong";
+      },
+      false,
+    ],
+    [
+      "decision operation",
+      (e) => {
+        e.find((x) => x.type === "confirmation_decided").operationIdHash =
+          "other";
+      },
+      false,
+    ],
+    [
+      "receipt request",
+      (e) => {
+        e.find((x) => x.type === "receipt_committed").originatingRequestIdHash =
+          "wrong";
+        e.find(
+          (x) =>
+            x.toolCallIdHash === "response" && x.type === "tool_call_completed",
+        ).requestIdHash = "cbreq";
+      },
+      false,
+    ],
+    [
+      "matching optional projections",
+      (e) => {
+        const d = e.find((x) => x.type === "confirmation_decided");
+        d.operationIdHash = "cb";
+        d.utterancePlaybackIdHash = "pb-b01-1";
+        e.find((x) => x.atMs === 52).presentedProposal = {
+          proposalIdHash: "cb",
+          proposalVersion: 1,
+          playbackIdHash: "pb-b01-1",
+        };
+        e.find((x) => x.type === "receipt_committed").originatingRequestIdHash =
+          "cbreq";
+        e.find(
+          (x) =>
+            x.toolCallIdHash === "response" && x.type === "tool_call_completed",
+        ).requestIdHash = "cbreq";
+      },
+      true,
+    ],
+  ];
+  for (const [label, mutate, valid] of cases) {
+    const events = reviewConfirmedWait("VA-H10", 90);
+    mutate(events);
+    events.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H10", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, valid, label);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "withdrawn" },
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        label,
+      );
+    }
+  }
+});

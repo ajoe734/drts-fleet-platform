@@ -973,11 +973,13 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       (tool) => completed.get(tool.toolCallIdHash) === response,
     );
     if (responseStart?.name !== "respond_to_confirmation") return null;
+    // A response can start after the caller's utterance but before the
+    // decision: it is the completion/receipt that must follow that decision.
     const decision = tools.findLast(
       ({ event }) =>
         event.type === "confirmation_decided" &&
         event.decision === "confirm" &&
-        event.atMs <= responseStart.atMs,
+        event.atMs <= response.atMs,
     );
     const readback = tools.findLast(
       ({ event }) =>
@@ -985,32 +987,71 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         event.proposalIdHash === decision?.event.proposalIdHash &&
         event.atMs <= decision.event.atMs,
     );
+    if (
+      !readback ||
+      !decision ||
+      readback.sourceIndex >= decision.sourceIndex ||
+      decision.sourceIndex >=
+        tools.find(({ event }) => event === response)?.sourceIndex ||
+      readback.event.atMs >= responseStart.atMs ||
+      (decision.event.operationIdHash !== undefined &&
+        decision.event.operationIdHash !== response.operationIdHash) ||
+      !callerSpeechMatches(
+        decision.event,
+        readback.event,
+        tools.find(({ event }) => event.type === "session_ready")?.event
+          .sessionIdHash,
+      ) ||
+      (decision.event.utteranceEndedMs !== undefined &&
+        decision.event.utteranceEndedMs > responseStart.atMs) ||
+      (response.proposalIdHash !== undefined &&
+        response.proposalIdHash !== readback.event.proposalIdHash) ||
+      (response.proposalVersion !== undefined &&
+        response.proposalVersion !== readback.event.proposalVersion)
+    )
+      return null;
     const callbackPreparation = tools.findLast(
       ({ event }) =>
         event.type === "tool_call_completed" &&
         started.get(event.toolCallIdHash)?.name === "prepare_callback" &&
         event.outcome === "succeeded" &&
+        !successfulToolContradictsApi({ ...event, name: "prepare_callback" }) &&
+        (event.proposalIdHash === undefined ||
+          event.proposalIdHash === readback.event.proposalIdHash) &&
+        (event.proposalVersion === undefined ||
+          event.proposalVersion === readback.event.proposalVersion) &&
         (event.preparedProposal === undefined ||
-          (event.preparedProposal.effect === "schedule_callback" &&
+          (event.preparedProposal?.effect === "schedule_callback" &&
             event.preparedProposal.proposalIdHash ===
-              decision?.event.proposalIdHash)) &&
-        event.atMs <= readback?.event.atMs,
+              readback.event.proposalIdHash &&
+            (event.preparedProposal.proposalVersion === undefined ||
+              event.preparedProposal.proposalVersion ===
+                readback.event.proposalVersion) &&
+            (event.preparedProposal.operationIdHash === undefined ||
+              event.preparedProposal.operationIdHash ===
+                response.operationIdHash))) &&
+        event.atMs <= readback.event.atMs,
     );
-    const presentation = tools.findLast(
-      ({ event }) =>
-        event.type === "tool_call_completed" &&
-        started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
-        event.outcome === "succeeded" &&
-        (event.presentedProposal === undefined ||
-          event.presentedProposal.proposalIdHash ===
-            decision?.event.proposalIdHash) &&
-        event.atMs <= readback?.event.atMs &&
-        event.atMs >= callbackPreparation?.event.atMs,
-    );
+    const presentation =
+      callbackPreparation &&
+      tools.findLast(
+        ({ event }) =>
+          event.type === "tool_call_completed" &&
+          started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
+          presentMatchesReadback(
+            { ...event, name: "present_confirmation" },
+            readback.event,
+          ) &&
+          event.atMs <= readback.event.atMs &&
+          event.atMs >= callbackPreparation.event.atMs,
+      );
+    const responseRequestIds = [
+      responseStart.requestIdHash,
+      response.requestIdHash,
+    ].filter((id) => id !== undefined);
     if (
       !callbackPreparation ||
       !presentation ||
-      !readback ||
       started.get(callbackPreparation.event.toolCallIdHash)?.atMs >=
         readback.event.atMs ||
       !receipts.some(
@@ -1018,7 +1059,17 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           event.operationIdHash === response.operationIdHash &&
           event.entityKind === "task" &&
           event.durableCommitCount === 1 &&
-          event.proposalIdHash === decision.event.proposalIdHash &&
+          event.proposalIdHash === readback.event.proposalIdHash &&
+          (event.proposalVersion === undefined ||
+            event.proposalVersion === readback.event.proposalVersion) &&
+          (responseRequestIds.length === 0 ||
+            ((event.originatingRequestIdHash === undefined ||
+              responseRequestIds.includes(event.originatingRequestIdHash)) &&
+              (event.requestIdHashes === undefined ||
+                event.requestIdHashes.some((id) =>
+                  responseRequestIds.includes(id),
+                )))) &&
+          event.atMs >= decision.event.atMs &&
           event.atMs >= responseStart.atMs &&
           event.atMs <= response.atMs,
       ) ||
@@ -1073,14 +1124,19 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         // reconciliation is allowed only when a different committed tool
         // was actually started before this wait, not when replay is the sole
         // purported original submission.
+        const requestIds = [event.requestIdHash, tool?.requestIdHash].filter(
+          (id) => id !== undefined,
+        );
         const matched = receipts.some(
           ({ event: receipt }) =>
             receipt.entityKind === "order" &&
             ((tool?.operationIdHash !== undefined &&
               receipt.operationIdHash === tool.operationIdHash) ||
-              (tool?.requestIdHash !== undefined &&
-                (receipt.originatingRequestIdHash === tool.requestIdHash ||
-                  receipt.requestIdHashes?.includes(tool.requestIdHash)))),
+              requestIds.some(
+                (id) =>
+                  receipt.originatingRequestIdHash === id ||
+                  receipt.requestIdHashes?.includes(id),
+              )),
         );
         if (!matched) return false;
         if (tool.outcome !== "replayed") return true;
@@ -1123,7 +1179,26 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           ) &&
           !callbackResponses.has(completed.get(event.toolCallIdHash))) ||
           (HANDOFF_FORBIDDEN_PREPARES.has(event.name) &&
-            completed.get(event.toolCallIdHash)?.outcome === "succeeded") ||
+            (() => {
+              const tool = completed.get(event.toolCallIdHash);
+              return (
+                ["succeeded", "committed", "replayed"].includes(
+                  tool?.outcome,
+                ) ||
+                tool?.operationIdHash !== undefined ||
+                receipts.some(
+                  ({ event: receipt }) =>
+                    (tool?.operationIdHash !== undefined &&
+                      receipt.operationIdHash === tool.operationIdHash) ||
+                    [event.requestIdHash, tool?.requestIdHash].some(
+                      (id) =>
+                        id !== undefined &&
+                        (receipt.originatingRequestIdHash === id ||
+                          receipt.requestIdHashes?.includes(id)),
+                    ),
+                )
+              );
+            })()) ||
           (event.name === "present_confirmation" &&
             completed.get(event.toolCallIdHash)?.outcome === "succeeded" &&
             !callbackPresentations.has(event.toolCallIdHash)))) ||
@@ -1133,7 +1208,8 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         ) ||
           (started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
             !callbackPresentations.has(event.toolCallIdHash))) &&
-        event.outcome === "succeeded")
+        (["succeeded", "committed", "replayed"].includes(event.outcome) ||
+          event.operationIdHash !== undefined))
     ) {
       if (
         [...waits.values()].some(
