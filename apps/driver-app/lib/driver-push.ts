@@ -107,6 +107,14 @@ export function createDriverPushRegistration(
    * otherwise it can race a still-in-flight fetch and delete the token out from under it before
    * tokenEstablishedGeneration ever gets written. */
   let latestTokenFetchGeneration: number | undefined;
+  /** Monotonic start-order ticket for every getToken() fetch (register() and onTokenRefresh),
+   * independent of generation. Only a fetch whose ticket is strictly newer than the last
+   * delivered fetch may deliver its token, so an earlier-started read that resolves late can
+   * never overwrite a newer-started fetch (including same-generation out-of-order refreshes
+   * or a slow retry register() racing a listener refresh). Failed fetches never advance
+   * lastDeliveredTokenFetchSeq so earlier/later valid reads remain deliverable. */
+  let tokenFetchSequence = 0;
+  let lastDeliveredTokenFetchSeq = 0;
 
   function markTokenFetchActivity(gen: number): void {
     latestTokenFetchGeneration =
@@ -174,6 +182,7 @@ export function createDriverPushRegistration(
     removeNativeListener = sdk.onTokenRefresh(messaging, () => {
       if (listenerToken !== activeListenerToken) return;
       if (expectedGeneration !== generation || authorized === false) return;
+      const fetchSeq = ++tokenFetchSequence;
       /** Fix the recipient set when the refresh starts; only still-subscribed members of
        * that original set receive the eventual token, so a subscriber that joins mid-flight
        * is not treated as having been part of this particular refresh. */
@@ -184,6 +193,7 @@ export function createDriverPushRegistration(
           if (expectedGeneration !== generation || authorized === false) {
             return undefined;
           }
+          if (fetchSeq <= lastDeliveredTokenFetchSeq) return undefined;
           markTokenFetchActivity(expectedGeneration);
           return sdk.getToken(messaging);
         })
@@ -191,6 +201,8 @@ export function createDriverPushRegistration(
           if (token === undefined) return;
           if (listenerToken !== activeListenerToken) return;
           if (expectedGeneration !== generation || authorized === false) return;
+          if (fetchSeq <= lastDeliveredTokenFetchSeq) return;
+          lastDeliveredTokenFetchSeq = fetchSeq;
           tokenEstablishedGeneration = expectedGeneration;
           for (const [id, listener] of tokenListeners) {
             if (recipients.has(id)) listener(token);
@@ -294,6 +306,7 @@ export function createDriverPushRegistration(
     async register() {
       const startedGeneration = generation;
       const authSeq = ++authSequence;
+      const fetchSeq = ++tokenFetchSequence;
       const startedEpoch = subscriptionEpoch;
       let native: FirebaseContext;
       try {
@@ -333,14 +346,23 @@ export function createDriverPushRegistration(
           return { status: "registration_failed" };
         }
         await awaitPendingDelete();
-        if (isStaleSubscription(startedGeneration, startedEpoch) || isDenied()) {
+        if (
+          isStaleSubscription(startedGeneration, startedEpoch) ||
+          isDenied() ||
+          fetchSeq <= lastDeliveredTokenFetchSeq
+        ) {
           return { status: "registration_failed" };
         }
         markTokenFetchActivity(startedGeneration);
         const token = await sdk.getToken(messaging);
-        if (isStaleSubscription(startedGeneration, startedEpoch) || isDenied()) {
+        if (
+          isStaleSubscription(startedGeneration, startedEpoch) ||
+          isDenied() ||
+          fetchSeq <= lastDeliveredTokenFetchSeq
+        ) {
           return { status: "registration_failed" };
         }
+        lastDeliveredTokenFetchSeq = fetchSeq;
         tokenEstablishedGeneration = startedGeneration;
         ensureNativeListener(native, startedGeneration);
         return { status: "registered", token };
@@ -457,13 +479,31 @@ export interface DriverPushSessionCoordinator {
 
 const DEFAULT_PUSH_REPORT_ERROR_MESSAGE = "Driver push token reporting failed";
 
+const SECRET_FIELD_NAME_PATTERN =
+  "(?:(?:access|refresh|id|auth|device|push|fcm|apns|registration|activation|session|bearer)_?)?token|registration_?code|registration_?contact|client_?secret|api_?key|secret|password|authorization";
+const QUOTED_SECRET_JSON_RE = new RegExp(
+  `((?:\\\\?["'])?\\b(?:${SECRET_FIELD_NAME_PATTERN})\\b(?:\\\\?["'])?\\s*[:=]\\s*\\\\?["'])([^"'\\\\]+)(\\\\?["'])`,
+  "gi",
+);
+const UNQUOTED_SECRET_COLON_RE = new RegExp(
+  `(["']?\\b(?:${SECRET_FIELD_NAME_PATTERN})\\b["']?\\s*:\\s*)([^\\s,{}'"&;]+)`,
+  "gi",
+);
+const QUERY_SECRET_RE = new RegExp(
+  `(\\b(?:${SECRET_FIELD_NAME_PATTERN})\\b(?:=|%3D))([^&\\s"'#;,{}]+)`,
+  "gi",
+);
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
 function redactDriverPushSecrets(
   raw: string,
   knownTokens: readonly string[],
 ): string {
   let redacted = raw;
-  for (const candidate of knownTokens) {
-    if (!candidate) continue;
+  const uniqueTokens = Array.from(
+    new Set(knownTokens.filter((candidate) => candidate.length > 0)),
+  ).sort((a, b) => b.length - a.length);
+  for (const candidate of uniqueTokens) {
     redacted = redacted.split(candidate).join("[REDACTED_TOKEN]");
     const encoded = encodeURIComponent(candidate);
     if (encoded && encoded !== candidate) {
@@ -476,41 +516,23 @@ function redactDriverPushSecrets(
       /eyJ[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.?[A-Za-z0-9\-_=]*/g,
       "[REDACTED_JWT]",
     )
-    .replace(
-      /(["']?(?:(?:access|refresh|id|auth|device|push|fcm|registration|activation)_?token|client_?secret|secret)["']?\s*:\s*["'])([^"']+)(["'])/gi,
-      "$1[REDACTED]$3",
-    )
-    .replace(
-      /(["']?(?:(?:access|refresh|id|auth|device|push|fcm|registration|activation)_?token|client_?secret|secret)["']?\s*:\s*)([^\s,{}'"]+)/gi,
-      "$1[REDACTED]",
-    )
-    .replace(
-      /((?:(?:access|refresh|id|auth|device|push|fcm|registration|activation)_?token|client_?secret|secret)=)([^&\s"']+)/gi,
-      "$1[REDACTED]",
-    );
+    .replace(QUOTED_SECRET_JSON_RE, "$1[REDACTED]$3")
+    .replace(UNQUOTED_SECRET_COLON_RE, "$1[REDACTED]")
+    .replace(QUERY_SECRET_RE, "$1[REDACTED]");
 }
 
 function extractRawErrorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
-  if (error && typeof error === "object") {
-    if (
-      "message" in error &&
-      typeof (error as { message: unknown }).message === "string"
-    ) {
-      return (error as { message: string }).message;
-    }
-    try {
-      const serialized = JSON.stringify(error);
-      if (serialized) return serialized;
-    } catch {
-      return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
-    }
+  if (
+    error &&
+    typeof error === "object" &&
+    "message" in error &&
+    typeof (error as { message: unknown }).message === "string"
+  ) {
+    return (error as { message: string }).message;
   }
-  if (error === null || error === undefined) {
-    return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
-  }
-  return String(error);
+  return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
 }
 
 function sanitizeDriverPushErrorMessage(
@@ -521,6 +543,22 @@ function sanitizeDriverPushErrorMessage(
   if (!raw.trim()) return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
   const sanitized = redactDriverPushSecrets(raw, knownTokens).trim();
   return sanitized || DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
+}
+
+function sanitizeErrorCode(
+  rawCode: string,
+  knownTokens: readonly string[],
+): string | undefined {
+  const trimmed = rawCode.trim();
+  if (!trimmed || !SAFE_ERROR_CODE_RE.test(trimmed)) return undefined;
+  for (const candidate of knownTokens) {
+    if (!candidate) continue;
+    if (trimmed.includes(candidate)) return undefined;
+    const encoded = encodeURIComponent(candidate);
+    if (encoded && trimmed.includes(encoded)) return undefined;
+  }
+  const redacted = redactDriverPushSecrets(trimmed, knownTokens).trim();
+  return redacted === trimmed ? trimmed : undefined;
 }
 
 function buildSanitizedErrorEvent(
@@ -539,9 +577,12 @@ function buildSanitizedErrorEvent(
       "code" in error &&
       typeof (error as { code: unknown }).code === "string"
     ) {
-      const rawCode = (error as { code: string }).code;
-      if (rawCode.trim()) {
-        event.code = redactDriverPushSecrets(rawCode, knownTokens).trim();
+      const safeCode = sanitizeErrorCode(
+        (error as { code: string }).code,
+        knownTokens,
+      );
+      if (safeCode !== undefined) {
+        event.code = safeCode;
       }
     }
     if (
@@ -564,6 +605,7 @@ function buildSanitizedErrorEvent(
 type ReportOutcome =
   | { status: "reported" }
   | { status: "already_reported" }
+  | { status: "permission_denied" }
   | { status: "report_failed"; message: string }
   | { status: "superseded" };
 
@@ -580,6 +622,8 @@ type SessionState = {
   sessionEpoch: number | string | undefined;
   reportToken: DriverPushSessionBinding["reportToken"];
   closed: boolean;
+  permissionBlocked: boolean;
+  refreshRevision: number;
   unsubscribe: (() => void) | null;
   lastKnownToken: string | null;
   lastReportedToken: string | null;
@@ -595,20 +639,33 @@ export function createDriverPushSessionCoordinator(
 ): DriverPushSessionCoordinator {
   const { registration, onError } = input;
   let disposed = false;
+  let disposePromise: Promise<void> | null = null;
   let sessionSequence = 0;
   let activeSession: SessionState | null = null;
+  const seenTokens = new Set<string>();
+
+  function rememberToken(token: string): void {
+    if (token) seenTokens.add(token);
+  }
 
   function isCurrentSession(state: SessionState): boolean {
     return !disposed && !state.closed && activeSession === state;
   }
 
-  function resolvePendingAsSuperseded(state: SessionState): void {
+  function resolvePendingWithOutcome(
+    state: SessionState,
+    outcome: ReportOutcome,
+  ): void {
     const pending = state.pendingReport;
     if (!pending) return;
     state.pendingReport = null;
     for (const resolve of pending.resolveList) {
-      resolve({ status: "superseded" });
+      resolve(outcome);
     }
+  }
+
+  function resolvePendingAsSuperseded(state: SessionState): void {
+    resolvePendingWithOutcome(state, { status: "superseded" });
   }
 
   function closeSession(state: SessionState): void {
@@ -620,7 +677,8 @@ export function createDriverPushSessionCoordinator(
   }
 
   function collectKnownTokens(state: SessionState, token: string): string[] {
-    const tokens: string[] = [token];
+    const tokens: string[] = Array.from(seenTokens);
+    tokens.push(token);
     if (state.lastReportedToken) tokens.push(state.lastReportedToken);
     if (state.lastKnownToken) tokens.push(state.lastKnownToken);
     if (state.inFlightReport) tokens.push(state.inFlightReport.token);
@@ -633,7 +691,29 @@ export function createDriverPushSessionCoordinator(
     token: string,
     source: DriverPushTokenSource,
   ): Promise<ReportOutcome> {
+    rememberToken(token);
     const promise: Promise<ReportOutcome> = (async () => {
+      let permStatus: DriverPushPermissionStatus;
+      try {
+        permStatus = await registration.permission.getStatus();
+      } catch {
+        if (!isCurrentSession(state)) {
+          return { status: "superseded" } as const;
+        }
+        return {
+          status: "report_failed",
+          message: DEFAULT_PUSH_REPORT_ERROR_MESSAGE,
+        } as const;
+      }
+      if (!isCurrentSession(state)) {
+        return { status: "superseded" } as const;
+      }
+      if (permStatus !== "granted") {
+        state.permissionBlocked = true;
+        resolvePendingWithOutcome(state, { status: "permission_denied" });
+        return { status: "permission_denied" } as const;
+      }
+      state.permissionBlocked = false;
       try {
         await state.reportToken({
           driverId: state.driverId,
@@ -669,7 +749,11 @@ export function createDriverPushSessionCoordinator(
       if (state.inFlightReport?.promise === promise) {
         state.inFlightReport = null;
       }
-      if (isCurrentSession(state) && state.pendingReport !== null) {
+      if (!isCurrentSession(state)) {
+        resolvePendingAsSuperseded(state);
+      } else if (state.permissionBlocked) {
+        resolvePendingWithOutcome(state, { status: "permission_denied" });
+      } else if (state.pendingReport !== null) {
         const next = state.pendingReport;
         state.pendingReport = null;
         if (state.lastReportedToken === next.token) {
@@ -684,8 +768,6 @@ export function createDriverPushSessionCoordinator(
             }
           });
         }
-      } else if (state.pendingReport !== null) {
-        resolvePendingAsSuperseded(state);
       }
     });
 
@@ -701,6 +783,7 @@ export function createDriverPushSessionCoordinator(
     if (!isCurrentSession(state)) {
       return Promise.resolve({ status: "superseded" });
     }
+    rememberToken(token);
     state.lastKnownToken = token;
     if (state.inFlightReport !== null) {
       if (
@@ -734,49 +817,76 @@ export function createDriverPushSessionCoordinator(
       if (!isCurrentSession(state)) return;
       const normalized = refreshedToken.trim();
       if (!normalized) return;
+      rememberToken(normalized);
+      state.refreshRevision += 1;
       void enqueueReport(state, normalized, "refresh");
     });
+  }
+
+  async function runSessionSyncBody(
+    state: SessionState,
+    unregisterPrevious: boolean,
+  ): Promise<DriverPushSessionSyncResult> {
+    if (unregisterPrevious) {
+      await registration.unregister();
+      if (!isCurrentSession(state)) {
+        return { status: "superseded" };
+      }
+    }
+    const syncStartRefreshRev = state.refreshRevision;
+    const regResult = await registration.register();
+    if (!isCurrentSession(state)) {
+      return { status: "superseded" };
+    }
+    if (
+      state.refreshRevision !== syncStartRefreshRev &&
+      (regResult.status === "registration_failed" ||
+        regResult.status === "registered")
+    ) {
+      return { status: "superseded" };
+    }
+    switch (regResult.status) {
+      case "unavailable":
+        return { status: "unavailable" };
+      case "permission_denied":
+        state.permissionBlocked = true;
+        resolvePendingWithOutcome(state, { status: "permission_denied" });
+        return { status: "permission_denied" };
+      case "registration_failed":
+        return { status: "registration_failed" };
+      case "registered": {
+        const token = regResult.token.trim();
+        if (!token) {
+          return { status: "registration_failed" };
+        }
+        state.permissionBlocked = false;
+        rememberToken(token);
+        ensureSessionListener(state);
+        return await enqueueReport(state, token, "register");
+      }
+    }
+  }
+
+  function trackInFlightSync(
+    state: SessionState,
+    task: () => Promise<DriverPushSessionSyncResult>,
+  ): Promise<DriverPushSessionSyncResult> {
+    const promise = task().finally(() => {
+      if (state.inFlightSync === promise) {
+        state.inFlightSync = null;
+      }
+    });
+    state.inFlightSync = promise;
+    return promise;
   }
 
   function runSessionSync(
     state: SessionState,
     unregisterPrevious: boolean,
   ): Promise<DriverPushSessionSyncResult> {
-    const promise: Promise<DriverPushSessionSyncResult> = (async () => {
-      if (unregisterPrevious) {
-        await registration.unregister();
-        if (!isCurrentSession(state)) {
-          return { status: "superseded" } as const;
-        }
-      }
-      const regResult = await registration.register();
-      if (!isCurrentSession(state)) {
-        return { status: "superseded" } as const;
-      }
-      switch (regResult.status) {
-        case "unavailable":
-          return { status: "unavailable" } as const;
-        case "permission_denied":
-          return { status: "permission_denied" } as const;
-        case "registration_failed":
-          return { status: "registration_failed" } as const;
-        case "registered": {
-          const token = regResult.token.trim();
-          if (!token) {
-            return { status: "registration_failed" } as const;
-          }
-          ensureSessionListener(state);
-          return await enqueueReport(state, token, "register");
-        }
-      }
-    })().finally(() => {
-      if (state.inFlightSync === promise) {
-        state.inFlightSync = null;
-      }
-    });
-
-    state.inFlightSync = promise;
-    return promise;
+    return trackInFlightSync(state, () =>
+      runSessionSyncBody(state, unregisterPrevious),
+    );
   }
 
   return {
@@ -810,17 +920,52 @@ export function createDriverPushSessionCoordinator(
           return current.inFlightSync;
         }
         if (current.inFlightReport !== null) {
-          const outcome = await current.inFlightReport.promise;
+          const pending = current.pendingReport;
+          const outcome = await (pending?.promise ??
+            current.inFlightReport.promise);
           return isCurrentSession(current) ? outcome : { status: "superseded" };
         }
-        if (
-          current.unsubscribe !== null &&
-          current.lastReportedToken !== null &&
-          current.lastKnownToken === current.lastReportedToken
-        ) {
-          return { status: "already_reported" };
-        }
-        return runSessionSync(current, false);
+        return trackInFlightSync(current, async () => {
+          let permStatus: DriverPushPermissionStatus;
+          try {
+            permStatus = await registration.permission.getStatus();
+          } catch {
+            return isCurrentSession(current)
+              ? { status: "registration_failed" }
+              : { status: "superseded" };
+          }
+          if (!isCurrentSession(current)) {
+            return { status: "superseded" };
+          }
+          if (permStatus === "denied") {
+            current.permissionBlocked = true;
+            resolvePendingWithOutcome(current, { status: "permission_denied" });
+            return { status: "permission_denied" };
+          }
+          if (permStatus === "granted") {
+            const wasBlocked = current.permissionBlocked;
+            current.permissionBlocked = false;
+            if (
+              !wasBlocked &&
+              current.unsubscribe !== null &&
+              current.lastReportedToken !== null &&
+              current.lastKnownToken === current.lastReportedToken &&
+              current.inFlightReport === null &&
+              current.pendingReport === null
+            ) {
+              return { status: "already_reported" };
+            }
+            if (current.inFlightReport !== null) {
+              const pending = current.pendingReport;
+              const outcome = await (pending?.promise ??
+                current.inFlightReport.promise);
+              return isCurrentSession(current)
+                ? outcome
+                : { status: "superseded" };
+            }
+          }
+          return runSessionSyncBody(current, false);
+        });
       }
 
       if (registration.status === "unavailable") {
@@ -842,6 +987,8 @@ export function createDriverPushSessionCoordinator(
         sessionEpoch: session.sessionEpoch,
         reportToken: session.reportToken,
         closed: false,
+        permissionBlocked: false,
+        refreshRevision: 0,
         unsubscribe: null,
         lastKnownToken: null,
         lastReportedToken: null,
@@ -853,17 +1000,22 @@ export function createDriverPushSessionCoordinator(
       return runSessionSync(nextState, hadActiveSession);
     },
     async dispose(options) {
-      if (disposed && !options?.unregister) {
+      if (disposed) {
+        if (disposePromise !== null) {
+          await disposePromise;
+        }
         return;
       }
       disposed = true;
+      const hadActiveSession = activeSession !== null;
       if (activeSession !== null) {
         const outgoing = activeSession;
         activeSession = null;
         closeSession(outgoing);
       }
-      if (options?.unregister === true) {
-        await registration.unregister();
+      if (options?.unregister === true && hadActiveSession) {
+        disposePromise = registration.unregister();
+        await disposePromise;
       }
     },
   };
