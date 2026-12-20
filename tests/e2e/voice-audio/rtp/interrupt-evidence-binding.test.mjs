@@ -29,6 +29,8 @@ function fixture({
   sequences = [0, 1, 2, 3, 4],
   deadline = 60,
   silentIndex,
+  firstAudioMs = 20,
+  outputFrame = 0,
   callerCaptureStartedMs = 60,
   callerLeadIn = [],
 } = {}) {
@@ -167,14 +169,19 @@ function fixture({
       assistant: track("pbxToUa", tracks.callee, callee[0].source, 20),
       callerCaptureStartedMs,
       assistantCaptureStartedMs: 20,
-      firstAssistantAudioMs: 10,
+      firstAssistantAudioMs: firstAudioMs - 10,
       turnLatenciesMs: [10],
       assistantOutput: {
         providerSessionIdHash: hash("provider"),
         responseIdHash: hash("response"),
-        firstCapturedMs: 20,
-        captureEndedMs: 40,
-        pcmSha256: digestBytes(tracks.callee.wavBytes.subarray(44, 364)),
+        firstCapturedMs: 20 + outputFrame * 20,
+        captureEndedMs: 40 + outputFrame * 20,
+        pcmSha256: digestBytes(
+          tracks.callee.wavBytes.subarray(
+            44 + outputFrame * 320,
+            364 + outputFrame * 320,
+          ),
+        ),
         echoAssessment: "checked_non_echo",
         trace: trace("alignment"),
       },
@@ -346,33 +353,111 @@ for (const [scenario, options, verdict, reason, cutoff] of [
   });
 }
 
+function checkHangupBoundary(input, cutoff, exactEnd, earlierEnds = []) {
+  const measured = measureInterruptCutoff(
+    input.packets,
+    input.interruptSelector,
+  );
+  assert.equal(measured.verdict, "pass");
+  assert.equal(measured.bargeInStartMs, 40);
+  assert.equal(measured.bargeInCutoffMs, cutoff);
+  for (const shift of [0, 10000]) {
+    const packets = input.packets.map((packet) => ({
+      ...packet,
+      arrivalMs: packet.arrivalMs + shift,
+    }));
+    for (const media of [
+      input.media,
+      { ...input.media, bargeInCutoffMs: cutoff },
+    ]) {
+      const build = (endedMs) =>
+        buildTrackEvidence({
+          ...input,
+          packets,
+          media,
+          sip: { ...input.sip, endedMs },
+        });
+      assert.equal(build(exactEnd).bargeInCutoffMs, cutoff);
+      for (const end of [...earlierEnds, exactEnd - 1]) {
+        assert.throws(() => build(end), {
+          code: "interrupt_window_exceeds_sip_window",
+        });
+      }
+    }
+  }
+}
+
 for (const [boundary, deadline, cutoff] of [
   ["playout", 20, 861],
   ["deadline", 861, 20],
 ]) {
-  test(`a passing ${boundary} must fit the remaining SIP span after onset`, () => {
-    const input = fixture({
-      callerCaptureStartedMs: 30,
-      generations: [1, 1, 1, cutoff === 861 ? 1 : 2, 2],
-      arrivals: [0, 20, 40, 881, 890],
-      silentIndex: 3,
-      deadline,
-    });
-    const measured = measureInterruptCutoff(
-      input.packets,
-      input.interruptSelector,
-    );
-    assert.equal(measured.verdict, "pass");
-    assert.equal(measured.bargeInCutoffMs, cutoff);
-    input.media.bargeInCutoffMs = cutoff;
-    assert.throws(
-      () => buildTrackEvidence(input),
-      /interrupt_window_exceeds_sip_window/,
-    );
-    input.sip.endedMs = 901;
-    assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
+  test(`a passing ${boundary} must fit after the first audible playback plus 40 ms`, () => {
+    for (const callerCaptureStartedMs of [30, 60]) {
+      const input = fixture({
+        callerCaptureStartedMs,
+        generations: [1, 1, 1, cutoff === 861 ? 1 : 2, 2],
+        arrivals: [0, 20, 40, 881, 890],
+        silentIndex: 3,
+        deadline,
+      });
+      checkHangupBoundary(input, cutoff, 921, [900, 901]);
+    }
   });
 }
+
+for (const [boundary, generation, deadline, cutoff] of [
+  ["silent playout", 1, 20, 71],
+  ["deadline", 2, 71, 20],
+  ["audible playout", 1, 71, 71],
+]) {
+  test(`${boundary} includes the actual arrival gap after both tracks start`, () => {
+    const input = fixture({
+      callerCaptureStartedMs: 20,
+      callerLeadIn: [0],
+      generations: [1, 1, 1, generation, 2],
+      arrivals: [0, 20, 40, 91, 95],
+      silentIndex: boundary === "audible playout" ? undefined : 3,
+      deadline,
+    });
+    checkHangupBoundary(input, cutoff, 131, [120]);
+  });
+}
+
+test("caller arrival gap can exceed both the WAV prefix and the assistant bound", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 30,
+    callerLeadIn: [0],
+    arrivals: [0, 20, 40, 91, 95],
+    deadline: 71,
+  });
+  checkHangupBoundary(input, 20, 141);
+});
+
+test("assistant sample zero bounds arrival even when the first packet is silent", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 30,
+    arrivals: [0, 35, 40, 91, 95],
+    silentIndex: 0,
+    firstAudioMs: 40,
+    outputFrame: 1,
+    deadline: 71,
+  });
+  checkHangupBoundary(input, 20, 131);
+});
+
+test("first audio time applies to the first audible arrival, skipping leading silence and duplicates", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 30,
+    arrivals: [0, 20, 40, 91, 95],
+    silentIndex: 0,
+    firstAudioMs: 50,
+    outputFrame: 2,
+    deadline: 71,
+  });
+  input.packets.splice(1, 0, { ...input.packets[0], arrivalMs: 5 });
+  // First audible packet at 20, onset at 40. Case onset >= 50 + (40 - 20).
+  checkHangupBoundary(input, 20, 141);
+});
 
 test("a passing 850 ms cutoff cannot fit between caller sample zero at 60 and hangup at 900", () => {
   const input = fixture({
