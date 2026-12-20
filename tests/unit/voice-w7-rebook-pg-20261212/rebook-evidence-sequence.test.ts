@@ -624,3 +624,293 @@ describe("VA-B11 chronological rebook evidence", () => {
     },
   );
 });
+
+describe("command boundaries", () => {
+  it("keeps lost follow-up acknowledgements and extra reads outside retry/replay counts", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting", "lost_ack");
+    const pending = await f.read("drafting");
+    const retry = await f.command("succeeded", "lost_ack");
+    const recovered = await f.read("succeeded");
+    const replay = await f.command("succeeded", "sync", true);
+    const reconnect = await f.read("succeeded");
+    retry.readback!.rows.orders.reverse();
+    replay.followups.reverse();
+    expect(rollback.result.progress).toMatchObject({
+      kind: "pending",
+      eventAction: "none",
+    });
+    expect(retry.result.progress).toMatchObject({
+      kind: "resolved",
+      eventAction: "none",
+    });
+    f.check([rollback, pending, retry, recovered, replay, reconnect]);
+    expect(() =>
+      f.check([rollback, pending, retry, recovered, reconnect]),
+    ).toThrow("expected rollback, retry and replay");
+    expect(() =>
+      f.check([
+        rollback,
+        pending,
+        retry,
+        {
+          ...recovered,
+          readback: replay.readback,
+        } as RebookEvidenceObservation,
+        replay,
+      ]),
+    ).toThrow("command evidence");
+  });
+
+  it("allows an identified read between each order outcome and its follow-up write", async () => {
+    const f = journey();
+    const before = await f.read("drafting");
+    const rollback = await f.command("drafting");
+    const interim = await f.read("succeeded");
+    const retry = await f.command("succeeded", "lost_ack");
+    const recovered = await f.read("succeeded");
+    const replay = await f.command("succeeded", "sync", true);
+    const opening = { ...before, beforeSyncOf: rollback.executionRef };
+    const closing = { ...interim, beforeSyncOf: retry.executionRef };
+    f.check([opening, rollback, closing, retry, recovered, replay]);
+    closing.beforeSyncOf = replay.executionRef;
+    expect(() =>
+      f.check([opening, rollback, closing, retry, recovered, replay]),
+    ).toThrow("read before wrong sync");
+  });
+
+  it("does not let a read introduce the successful order ahead of the retry", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const early = await f.read("succeeded");
+    const retry = await f.command("succeeded");
+    const replay = await f.command("succeeded", "sync", true);
+    const steps = [rollback, early, retry, replay];
+    assertRebookFollowupSequence(f.keys, steps);
+    expect(() => f.check(steps)).toThrow("read without matching command");
+  });
+
+  it("allows a terminal refusal and reconnect but no success evidence or second command", async () => {
+    const f = journey();
+    const refused = await f.command("failed", "lost_ack");
+    const read = await f.read("failed");
+    f.check([refused, read]);
+    const other = await sequence();
+    expect(() =>
+      f.check([{ ...refused, readback: other.retry.readback }, read]),
+    ).toThrow("unexpected replacement readback");
+    const repeated = await f.command("failed");
+    expect(() => f.check([refused, read, repeated])).toThrow(
+      "business refusal is terminal",
+    );
+    refused.response!.data.booking_ref = created;
+    expect(() => f.check([refused])).toThrow();
+  });
+
+  it("rejects an unrelated prepared proposal even when all operation keys agree", async () => {
+    const a = await sequence();
+    const b = await sequence();
+    expect(() =>
+      assertRebookEvidenceSequence(b.plan, a.pair, a.armed, a.steps),
+    ).toThrow("prepared proposal");
+    const changed = structuredClone(a.proposal);
+    changed.payload.rebook.qualificationHash = "another-qualification";
+    changed.payloadHash = computePayloadHash(changed.payload);
+    const plan = captureRebookEvidencePlan(a.keys, changed, caller);
+    expect(() =>
+      assertRebookEvidenceSequence(plan, a.pair, a.armed, a.steps),
+    ).toThrow("prepared payload");
+  });
+
+  it.each([
+    ["taskRef", "task_rebook_2"],
+    ["attemptRef", "rebook_2"],
+    ["originalVersion", 2],
+    ["leaseEpoch", context.leaseEpoch + 1],
+  ] as const)("checks the prepared %s before confirmation", (field, value) => {
+    const f = journey();
+    const keys = { ...f.keys, [field]: value };
+    expect(() => captureRebookEvidencePlan(keys, f.proposal, caller)).toThrow(
+      "prepared",
+    );
+  });
+});
+
+describe("per-command evidence", () => {
+  it("rejects another task with the same operations, or another attempt on the same task", async () => {
+    const a = await sequence();
+    const task = await sequence("task_rebook_2");
+    const attempt = await sequence(a.keys.taskRef, "rebook_2");
+    task.check(task.steps);
+    attempt.check(attempt.steps);
+    for (const b of [task, attempt]) {
+      expect(() =>
+        a.check([
+          a.rollback,
+          { ...a.retry, confirmationRows: b.retry.confirmationRows },
+          a.replay,
+        ]),
+      ).toThrow();
+      expect(() =>
+        a.check([
+          a.rollback,
+          { ...a.retry, followups: b.retry.followups, result: b.retry.result },
+          a.replay,
+        ]),
+      ).toThrow();
+      expect(() =>
+        a.check([
+          a.rollback,
+          a.retry,
+          { ...a.replay, replacement: b.replay.replacement },
+        ]),
+      ).toThrow();
+      expect(() => a.check([b.rollback, b.retry, b.replay])).toThrow();
+    }
+    a.retry.readback!.detail = attempt.retry.readback!.detail;
+    a.replay.readback!.detail = attempt.replay.readback!.detail;
+    expect(() => a.check(a.steps)).toThrow("replacement intent");
+  });
+
+  it.each(["retry", "replay"] as const)(
+    "requires the %s response's own booking_ref and fresh detail",
+    async (step) => {
+      const f = await sequence();
+      const success = f[step];
+      success.response!.data.booking_ref = "other-order";
+      expect(() => f.check(f.steps)).toThrow();
+      success.response!.data.booking_ref = created;
+      success.readback = null;
+      expect(() => f.check(f.steps)).toThrow("missing replacement readback");
+    },
+  );
+
+  it("rejects moving the retry readback to rollback even with two details", async () => {
+    const f = await sequence();
+    f.rollback.readback = f.retry.readback;
+    f.retry.readback = null;
+    expect(() => f.check(f.steps)).toThrow("unexpected replacement readback");
+  });
+
+  it("rejects swapped success reads despite identical persisted data", async () => {
+    const f = await sequence();
+    [f.retry.readback, f.replay.readback] = [
+      f.replay.readback,
+      f.retry.readback,
+    ];
+    expect(() => f.check(f.steps)).toThrow("replacement readback execution");
+  });
+
+  it("rejects a valid second snapshot from a different commit with the same order", async () => {
+    const f = await sequence();
+    const { rows, detail } = f.replay.readback!;
+    rows.receipts[1]!.command_id = "different";
+    rows.audits[1]!.command_id = "different";
+    assertReplacementRequirements(f.plan, [{ ...f.replay, rows, detail }]);
+    expect(() => f.check(f.steps)).toThrow("receipts row lost or changed");
+  });
+
+  it.each([
+    [
+      "reused execution",
+      (f: Sequence) => {
+        f.replay.executionRef = f.retry.executionRef;
+      },
+    ],
+    [
+      "swapped response",
+      (f: Sequence) => {
+        f.replay.response = f.retry.response;
+      },
+    ],
+    [
+      "wrong task",
+      (f: Sequence) => {
+        f.replay.response!.data.task_ref = "task_rebook_2";
+      },
+    ],
+    [
+      "wrong operation",
+      (f: Sequence) => {
+        f.replay.response!.data.operation_ref =
+          f.keys.cancellation.operationRef;
+      },
+    ],
+    [
+      "success carrying an error",
+      (f: Sequence) => {
+        f.replay.response!.error_code = "ORDER_VERSION_CHANGED";
+      },
+    ],
+    [
+      "wrong replay status",
+      (f: Sequence) => {
+        f.replay.response!.data.status = "failed";
+      },
+    ],
+    [
+      "missing replay marker",
+      (f: Sequence) => {
+        delete f.replay.response!.data.idempotent_replay;
+      },
+    ],
+    [
+      "copied readback",
+      (f: Sequence) => {
+        f.replay.readback = structuredClone(f.retry.readback);
+      },
+    ],
+    [
+      "reused rows",
+      (f: Sequence) => {
+        f.replay.readback!.rows = f.retry.readback!.rows;
+      },
+    ],
+    [
+      "reused detail",
+      (f: Sequence) => {
+        f.replay.readback!.detail = f.retry.readback!.detail;
+      },
+    ],
+    [
+      "wrong order",
+      (f: Sequence) => {
+        f.retry.readback!.detail.order_id = bookingRef;
+      },
+    ],
+    [
+      "lost wheelchair",
+      (f: Sequence) => {
+        f.retry.readback!.detail.requirements!.requiredCapabilities = [];
+      },
+    ],
+    [
+      "confirmation playback",
+      (f: Sequence) => {
+        f.rollback.confirmationRows.confirmations[1]!.playback_generation++;
+      },
+    ],
+    [
+      "tracking reply",
+      (f: Sequence) => {
+        f.retry.result.response = f.rollback.result.response;
+      },
+    ],
+    [
+      "wrong expected order",
+      (f: Sequence) => {
+        f.replay.expected = { state: "succeeded", orderId: "wrong" };
+      },
+    ],
+    [
+      "missing receipt",
+      (f: Sequence) => {
+        f.retry.cancellation = null;
+      },
+    ],
+  ] as const)("retains strict checks for %s", async (_, mutate) => {
+    const f = await sequence();
+    mutate(f);
+    expect(() => f.check(f.steps)).toThrow();
+  });
+});

@@ -68,6 +68,9 @@ export type RebookEvidenceObservation =
   | Command
   | (RebookFollowupObservation & {
       entry: "read";
+      // If the command settled but tracking has not yet been synced, name
+      // that command's trusted executionRef. Otherwise read the last result.
+      beforeSyncOf?: string;
       confirmationRows?: never;
       response?: never;
       readback?: never;
@@ -91,6 +94,8 @@ function assertResponse(
     keys.replacement.operationRef,
     "response operation",
   );
+  if (expected.state === "succeeded" || "task_ref" in data)
+    strictEqual(data.task_ref, keys.taskRef, "response task");
   strictEqual(data.effect, "create_booking", "response effect");
   strictEqual(data.receipt_status, expected.state, "response receipt");
   // #3887 records the original projection. buildRecoveredReceiptProjection
@@ -114,11 +119,13 @@ function assertResponse(
       keys.cancellation.operationRef,
       "refused cancellation",
     );
+    strictEqual(data.original_status, "cancelled", "refused original status");
     ok(data.booking_ref == null, "refusal returned a new booking");
     return;
   }
   strictEqual(response.outcome, "ok", "successful confirmation");
-  strictEqual(data.task_ref, keys.taskRef, "response task");
+  strictEqual(response.error_code, undefined, "success with an error");
+  strictEqual(data.status, replay ? "succeeded" : "created", "response status");
   strictEqual(data.booking_ref, expected.orderId, "response booking_ref");
   strictEqual(
     data.idempotent_replay,
@@ -134,9 +141,10 @@ function assertResponse(
  * actual response (null for the injected throw), independent expected outcome,
  * both receipt views, readRebookFollowupSnapshot and readRebookConfirmations.
  * On success attach { executionRef, ...await readReplacementSnapshot(...) }
- * immediately, before the next call. lost_ack is the follow-up COMMIT recovery,
- * not a missing booking response. Insert reconnect reads in place with entry
- * "read". The hosted test must still demonstrate the fault and actual calls.
+ * immediately, before the next call. lost_ack is the follow-up COMMIT recovery.
+ * Insert extra reads in place with entry "read". Use beforeSyncOf for #4191's
+ * interval between the order transaction and its tracking write. The hosted
+ * test must still demonstrate the fault and actual calls.
  */
 export function assertRebookEvidenceSequence(
   plan: ReturnType<typeof captureRebookEvidencePlan>,
@@ -150,7 +158,12 @@ export function assertRebookEvidenceSequence(
   strictEqual(proposal.payload_hash, plan.payloadHash, "prepared payload");
   assertRebookFollowupSequence(keys, observations);
 
-  const commands: Command[] = [];
+  const commands = observations.filter(
+    (step): step is Command => step.entry !== "read",
+  );
+  assertRebookConfirmationSequence(keys, pair, armed, commands);
+
+  let nextCommand = 0;
   const successes: ReplacementObservation[] = [];
   const executions = new Set<string>();
   const snapshots = new Set(observations.map(({ rows }) => rows));
@@ -165,9 +178,19 @@ export function assertRebookEvidenceSequence(
         ),
         "command evidence on a follow-up read",
       );
+      const { beforeSyncOf } = observation;
+      const command =
+        commands[beforeSyncOf === undefined ? nextCommand - 1 : nextCommand];
+      ok(command, "read without adjacent command");
+      if (beforeSyncOf !== undefined)
+        strictEqual(
+          beforeSyncOf,
+          command.executionRef,
+          "read before wrong sync",
+        );
       deepStrictEqual(
         expected,
-        commands.at(-1)?.expected,
+        command.expected,
         "read without matching command",
       );
       continue;
@@ -182,14 +205,14 @@ export function assertRebookEvidenceSequence(
       "missing or repeated command execution",
     );
     executions.add(executionRef);
-    commands.push(observation);
+    nextCommand++;
     assertResponse(keys, observation, successes.length > 0);
     const { readback } = observation;
     if (expected.state !== "succeeded") {
       ok(readback === null, "unexpected replacement readback");
       continue;
     }
-    ok(readback, "missing replacement readback");
+    ok(readback?.rows && readback.detail, "missing replacement readback");
     strictEqual(
       readback.executionRef,
       executionRef,
@@ -206,6 +229,5 @@ export function assertRebookEvidenceSequence(
     successes.push({ ...observation, detail: readback.detail });
   }
 
-  assertRebookConfirmationSequence(keys, pair, armed, commands);
   if (successes.length) assertReplacementRequirements(plan, successes);
 }
