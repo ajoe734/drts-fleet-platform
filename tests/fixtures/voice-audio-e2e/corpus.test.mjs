@@ -137,7 +137,61 @@ test("checked-in speech and noise validate and release only playback fields", as
   assert.equal((await validateCorpus(relabeled)).humanHoldout.human_samples, 0);
 });
 
+test("only consented final speech enters human_holdout, independent of script partition", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const manifest = checkedIn();
+  for (const row of manifest.utterances) row.partition = "final_holdout";
+  const mixed = {
+    language_stratum: "code_switched_intra_sentential",
+    case_id: "VA-M01",
+    turn_id: "utt_m01_01",
+  };
+  manifest.utterances.push(
+    entry(1, { ...mixed, partition: "dev_tuning" }),
+    entry(2, mixed),
+  );
+  const { sourceCounts, humanHoldout } = await validateCorpus(manifest, {
+    controlledStore,
+  });
+  assert.deepEqual(sourceCounts, {
+    synthetic: 2,
+    human_tuning: 1,
+    human_holdout: 1,
+  });
+  assert.equal(humanHoldout.human_samples, 1);
+  assert.equal(
+    humanHoldout.strata.find((s) => s.stratum_id === mixed.language_stratum)
+      .human_samples,
+    1,
+  );
+});
+
+test("a Mandarin TTS recording cannot be relabeled as mixed, regional or noisy speech", async () => {
+  for (const patch of [
+    { language_stratum: "code_switched_intra_sentential" },
+    { language_stratum: "cross_turn_language_switch" },
+    { accent: "southern_tw" },
+    { noise_profile: "street_traffic" },
+    { speech_rate: "slow" },
+  ]) {
+    const [speech] = checkedIn().utterances;
+    await assert.rejects(
+      validateCorpus(
+        manifestFor({ ...speech, partition: "final_holdout", ...patch }),
+      ),
+      /tts_recipe_stratum_mismatch/,
+    );
+  }
+});
+
 const metadataRejections = [
+  [
+    "self-declared human holdout label",
+    (entry) => {
+      entry.source_label = "human_holdout";
+    },
+    /manifest_schema_invalid/,
+  ],
   [
     "unknown case",
     (entry) => {

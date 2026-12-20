@@ -157,7 +157,17 @@ function checkSource(entry, controlledStore) {
     );
   }
 
-  if (source_type === "noise_overlay") {
+  // Both approved eSpeak recipes are clean, single-voice Mandarin.
+  // A different script label or partition cannot change the rendered audio.
+  if (source_type === "synthetic_tts") {
+    check(
+      entry.language_stratum === "cmn_tw_mandarin" &&
+        entry.accent === "synthetic_mandarin_unspecified" &&
+        entry.speech_rate === "normal" &&
+        entry.noise_profile === "quiet_indoor",
+      "tts_recipe_stratum_mismatch",
+    );
+  } else if (source_type === "noise_overlay") {
     check(
       entry.language_stratum === "not_applicable" &&
         entry.accent === "not_applicable" &&
@@ -274,11 +284,23 @@ function playbackAsset(entry) {
   };
 }
 
-function reportHumanHoldout(utterances) {
-  const holdout = utterances.filter(
-    ({ source_type, partition }) =>
-      source_type === "human_consented" && partition === "final_holdout",
-  );
+// Classify only after checking the audio, consent and partition isolation.
+function reportSources(utterances) {
+  const sourceCounts = { synthetic: 0, human_tuning: 0, human_holdout: 0 };
+  const holdout = [];
+  for (const entry of utterances) {
+    if (entry.source_type === "noise_overlay") continue;
+    if (entry.source_type === "synthetic_tts") sourceCounts.synthetic++;
+    else if (entry.source_type === "human_consented") {
+      if (entry.partition === "final_holdout") holdout.push(entry);
+      else sourceCounts.human_tuning++;
+    }
+  }
+  sourceCounts.human_holdout = holdout.length;
+  return { sourceCounts, humanHoldout: reportHumanHoldout(holdout) };
+}
+
+function reportHumanHoldout(holdout) {
   const results = strata.map(
     ({
       stratum_id,
@@ -421,12 +443,16 @@ export async function validateCorpus(
     }
   }
 
-  const humanHoldout = reportHumanHoldout(utterances);
+  const { sourceCounts, humanHoldout } = reportSources(utterances);
   check(
     !requireHumanHoldout || humanHoldout.all_strata_meet_minima,
     "human_holdout_minima_unmet",
   );
-  return { playbackAssets: utterances.map(playbackAsset), humanHoldout };
+  return {
+    playbackAssets: utterances.map(playbackAsset),
+    sourceCounts,
+    humanHoldout,
+  };
 }
 
 async function main(args) {
@@ -445,14 +471,18 @@ async function main(args) {
   } catch {
     throw new Error("manifest_unreadable_or_invalid_json");
   }
-  const { playbackAssets, humanHoldout } = await validateCorpus(manifest, {
-    assetRoot: dirname(input),
-    requireHumanHoldout: args.includes("--require-human-holdout"),
-  });
+  const { playbackAssets, sourceCounts, humanHoldout } = await validateCorpus(
+    manifest,
+    {
+      assetRoot: dirname(input),
+      requireHumanHoldout: args.includes("--require-human-holdout"),
+    },
+  );
   console.log(
     JSON.stringify(
       {
         validated_utterances: playbackAssets.length,
+        source_counts: sourceCounts,
         human_holdout: humanHoldout,
       },
       null,
