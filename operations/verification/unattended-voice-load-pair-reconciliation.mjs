@@ -129,7 +129,7 @@ function pinnedPayload(path, expected) {
 // Only eval checks signatures, holdout/policy pins, unique profiles, cases,
 // batch-to-call mapping and both independent usage ledgers. The input file
 // cannot choose a command, mode, output path, trust root or signing keys.
-function recheck(options, load) {
+function recheck(options, load, missing) {
   const env = {};
   for (const name of [
     "LIVE_AUTHORITY_PUBLIC_KEY",
@@ -140,12 +140,17 @@ function recheck(options, load) {
   ]) {
     const key = "UNATTENDED_VOICE_" + name;
     if (process.env[key]) env[key] = process.env[key];
+    else missing.push(key);
   }
   const registry =
     process.env[
       "UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY_" + (load === 1 ? "N" : "BURST")
     ];
   if (registry) env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY = registry;
+  else missing.push("source_registry");
+  for (const flag of ["--carrier-records", "--provider-records"]) {
+    if (!options.has(flag)) missing.push(flag);
+  }
   const scratch = fs.mkdtempSync(join(tmpdir(), "uv-load-pair-"));
   try {
     const output = join(scratch, "result.json");
@@ -196,7 +201,7 @@ function checkRun(options) {
   try {
     const saved = readJson(options.get("--input"));
     options.delete("--input");
-    const { result, registry } = recheck(options, load);
+    const { result, registry } = recheck(options, load, missing);
     const provenance = select(result, [
       ...shared,
       "load_multiplier",
@@ -227,54 +232,65 @@ function checkRun(options) {
         ? "offline_sources_reconciled"
         : "pending_source_verification",
       missing: result.missing_sources ?? [],
+      input_mode: saved.mode,
     };
-    if (!sourced) return { summary };
-
-    const approval = pinnedPayload(
-      options.get("--hosted-authorization"),
-      result.authorization_sha256,
-    );
-    const report = pinnedPayload(
-      options.get("--hosted-evidence"),
-      result.measurement_sha256,
-    );
-    const batches = pinnedPayload(
-      registry,
-      result.source_registry_sha256,
-    ).batches;
-    const profiles = new Map();
-    for (const id of result.verified_profile_ids) {
-      const approved = approval.profiles.find((p) => p.id === id);
-      const measured = report.profiles.find((p) => p.candidate_id === id);
-      const batch = batches.find((p) => p.candidate_id === id);
-      const { sources } = result.profiles.find((p) => p.candidate_id === id);
-      const cases = new Map(measured.cases.map((c) => [c.scenario_id, c]));
-      requireEvidence(
-        cases.size > 0 &&
-          ["carrier", "provider"].every(
-            (role) =>
-              sources[role].status === "reconciled" &&
-              sources[role].call_denominator === cases.size,
-          ),
-      );
-      profiles.set(id, {
-        approved,
-        cases,
-        coverage: {
-          ...approved,
-          measurement_sha256: batch.measurement_sha256,
-          sample_count: cases.size,
-          missing_sources: Object.keys(sources).filter(
-            (role) => sources[role].status === "missing",
-          ),
-        },
-      });
+    // Retain verified IDs with unknown coverage when receipts are absent.
+    if (!sourced) {
+      return {
+        summary,
+        profiles: new Map(result.verified_profile_ids.map((id) => [id, null])),
+      };
     }
-    return { summary, profiles };
+
+    return { summary, profiles: readProfiles(options, result, registry) };
   } catch {
     // Never echo verifier errors, file paths, call IDs or key material.
     return { summary: { ...failure, reason: "verification_failed" } };
   }
+}
+
+function readProfiles(options, result, registry) {
+  const approval = pinnedPayload(
+    options.get("--hosted-authorization"),
+    result.authorization_sha256,
+  );
+  const report = pinnedPayload(
+    options.get("--hosted-evidence"),
+    result.measurement_sha256,
+  );
+  const batches = pinnedPayload(
+    registry,
+    result.source_registry_sha256,
+  ).batches;
+  const profiles = new Map();
+  for (const id of result.verified_profile_ids) {
+    const approved = approval.profiles.find((p) => p.id === id);
+    const measured = report.profiles.find((p) => p.candidate_id === id);
+    const batch = batches.find((p) => p.candidate_id === id);
+    const { sources } = result.profiles.find((p) => p.candidate_id === id);
+    const cases = new Map(measured.cases.map((c) => [c.scenario_id, c]));
+    requireEvidence(
+      cases.size > 0 &&
+        ["carrier", "provider"].every(
+          (role) =>
+            sources[role].status === "reconciled" &&
+            sources[role].call_denominator === cases.size,
+        ),
+    );
+    profiles.set(id, {
+      approved,
+      cases,
+      coverage: {
+        ...approved,
+        measurement_sha256: batch.measurement_sha256,
+        sample_count: cases.size,
+        missing_sources: Object.keys(sources).filter(
+          (role) => sources[role].status === "missing",
+        ),
+      },
+    });
+  }
+  return profiles;
 }
 
 function compare(a, b) {
@@ -286,16 +302,20 @@ function union(a, b) {
   return [...new Set([...(a?.keys() ?? []), ...(b?.keys() ?? [])])].sort();
 }
 
+function reported(entry) {
+  if (!entry) return null;
+  return ["first_audio_ms", "barge_in_ms", "reconnect_ms"].filter(
+    (field) => entry[field] !== null,
+  );
+}
+
 function compareProfile(id, n, burst) {
   // Report availability, never metric values. Null is not a zero-latency
   // observation. Missing optional timings do not change the input manifest.
   const samples = union(n?.cases, burst?.cases).map((scenario_id) => {
     const left = n?.cases.get(scenario_id),
       right = burst?.cases.get(scenario_id);
-    const reported = (entry) =>
-      ["first_audio_ms", "barge_in_ms", "reconnect_ms"].filter(
-        (field) => entry?.[field] != null,
-      );
+
     return {
       scenario_id,
       input_audio_sha256: compare(

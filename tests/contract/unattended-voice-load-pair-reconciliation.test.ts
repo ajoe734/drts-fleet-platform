@@ -524,3 +524,151 @@ describe("UV-EXEC-028-DEV-2 pair CLI", () => {
     expect(pair.profiles[0].samples[0].input_audio_sha256).toBe("unknown");
   });
 });
+
+// Model the smaller saved hosted verification shape without starting a live
+// job. The underlying envelopes still go through the real offline evaluator.
+function hostedProjection(run: Run) {
+  const saved = { ...run.result };
+  for (const key of [
+    "synthetic_or_offline",
+    "cost_status",
+    "profiles",
+    "source_registry_sha256",
+    "missing_sources",
+  ])
+    delete saved[key];
+  return {
+    ...saved,
+    mode: "evidence_verification",
+    evidence_class: "verified_hosted_envelope",
+    scoring_status: "pending_source_verification",
+  };
+}
+
+describe("UV-EXEC-028-DEV-2 saved output and source boundaries", () => {
+  it("accepts the hosted projection only with fresh independent coverage", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    writeFileSync(n.output, JSON.stringify(hostedProjection(n)));
+    const before = readFileSync(n.output);
+    const pair = check(n, burst, true);
+    expect(pair.runs[0].input_mode).toBe("evidence_verification");
+    expect(readFileSync(n.output)).toEqual(before);
+    expect(
+      check(n, burst, false, [...group(n).slice(0, -4), ...group(burst)])
+        .runs[0],
+    ).toMatchObject({
+      status: "pending_source_verification",
+    });
+  });
+
+  it("lists unknown profiles when neither side has usage sources", () => {
+    const keys = signers();
+    const pair = check(
+      fixture(keys, 1, { noSources: true }),
+      fixture(keys, 1.5, { noSources: true }),
+    );
+    expect(pair.profiles).toMatchObject([
+      {
+        candidate_id: "openai_realtime",
+        status: "unknown",
+        n: null,
+        burst: null,
+        samples: [],
+      },
+      {
+        candidate_id: "twm_llm_twm",
+        status: "unknown",
+        n: null,
+        burst: null,
+        samples: [],
+      },
+    ]);
+  });
+
+  it.each([
+    { mode: "fixture", evidence_class: "fixture" },
+    { evidence_class: "hosted_pstn_admission" },
+    { schema_version: 1 },
+    { environment: "other" },
+    { holdout_sha256: sha("different") },
+    { policy_sha256: sha("other") },
+    { input_manifest_sha256: sha("unrelated audio") },
+    { authorization_sha256: sha("other approval") },
+    { measurement_sha256: sha("other report") },
+    { source_registry_sha256: sha("another registry") },
+    { verified_profile_ids: ["twm_llm_twm", "twm_llm_twm"] },
+    { scoring_status: "live", actual_cost: "secret" },
+  ])("does not rely on a saved claim %j", (patch) => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    writeFileSync(burst.output, JSON.stringify({ ...burst.result, ...patch }));
+    const pair = check(n, burst);
+    expect(pair.runs[1]).toMatchObject({
+      reason: "output_mismatch",
+      status: "unverified",
+    });
+    expect(pair.profiles[0].status).toBe("unknown");
+  });
+
+  it("rejects altered counts and ambiguous duplicate keys", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    const original = JSON.stringify(n.result);
+    n.result.profiles[0].sources.carrier.call_denominator--;
+    writeFileSync(n.output, JSON.stringify(n.result));
+    expect(check(n, burst).runs[0].reason).toBe("output_mismatch");
+    writeFileSync(
+      n.output,
+      original.replace('"run_id":', '"run_id":"secret","run_id":'),
+    );
+    expect(check(n, burst).runs[0].reason).toBe("verification_failed");
+  });
+
+  it.each([
+    "--hosted-authorization",
+    "--hosted-evidence",
+    "--carrier-records",
+    "--provider-records",
+  ])("rejects a cross-run %s with the saved result unchanged", (flag) => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    const index = n.args.indexOf(flag) + 1;
+    burst.args[index] = n.args[index]!;
+    expect(check(n, burst).runs[1]).toMatchObject({
+      reason: "verification_failed",
+      status: "unverified",
+    });
+  });
+
+  it("keeps a missing registry or single missing source explicit", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    expect(
+      check(n, burst, false, [...group(n), ...group(burst).slice(0, -2)])
+        .runs[1].missing,
+    ).toEqual(["--provider-records"]);
+    delete burst.env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY;
+    expect(check(n, burst).runs[1].missing).toEqual(["source_registry"]);
+  });
+
+  it("rejects mode overrides, extra inputs and duplicate selectors", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    for (const extra of [
+      ["--mode", "live"],
+      ["--load-multiplier", "1.5"],
+      group(n),
+    ]) {
+      expect(
+        check(n, burst, false, [...group(n), ...group(burst), ...extra]).reason,
+      ).toBe("invalid_input");
+    }
+  });
+});
