@@ -495,14 +495,34 @@ function observed(value: unknown) {
   const result = value.replace(/^[\w.-]+\s*[:=]\s*/, "");
   return (
     known(result) &&
-    !/^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight|simulated|blocked|fail(?:ed|ure)?|false|missing)$/i.test(
+    !/^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight|simulated|blocked|fail(?:ed|ure)?|false|missing|none|absent|in_memory_only)$/i.test(
       result,
     )
   );
 }
 
-function observations(values: string[] | undefined) {
-  return !!values?.length && values.every(observed);
+// Source pins are checked separately. They cannot establish that a tool,
+// negative assertion or business effect was observed.
+const sourceFields = new Set([
+  "candidate_version",
+  "candidate_sha",
+  "pr_candidate_sha",
+  "merge_sha",
+  "checkout_sha",
+  "tool_schema_version",
+  ...versionKeys,
+]);
+
+function observations(
+  values: string[] | undefined,
+  check: (entry: string) => boolean = observed,
+) {
+  return (
+    !!values?.some(
+      (entry) =>
+        !sourceFields.has(entry.split(/[:=]/, 1)[0]!.trim().toLowerCase()),
+    ) && values.every(check)
+  );
 }
 
 // These fields describe business outcomes, not test verdicts. Leave their
@@ -557,10 +577,10 @@ function effectGaps(
   const receipts = effects?.domain_receipts_verified;
   if (
     needsReceipt &&
-    (!receipts?.length ||
-      !receipts.every(
-        (entry) => observed(entry) || ownerAdjudicatesOutcome(spec, entry),
-      ))
+    !observations(
+      receipts,
+      (entry) => observed(entry) || ownerAdjudicatesOutcome(spec, entry),
+    )
   )
     gaps.push("observed_effects.domain_receipts_verified");
   const needsMedia =
