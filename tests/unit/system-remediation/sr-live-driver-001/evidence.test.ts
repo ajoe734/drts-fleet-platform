@@ -6278,6 +6278,229 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           return true;
         }
 
+        describe("bundle receipt identity", () => {
+          it.each([
+            [2, 4, "root"],
+            [2, 4, "server"],
+            [6, 7, "root"],
+            [6, 16, "server"],
+          ] as const)(
+            "rejects a failed copy from row %i in row %i %s",
+            (from, to, location) => {
+              let receipt: OpsReadback["actionReceipt"];
+              const result = runRound9Case(
+                (bundle) => {
+                  if (from === 6) captureProofAndOffline(bundle);
+                  receipt = makeOpsReadback(
+                    bundle.scenarios[from]!,
+                  ).actionReceipt;
+                },
+                (idx, payload) => {
+                  if (idx !== to) return false;
+                  const failed = { ...receipt, status: "failed" };
+                  if (location === "root") payload.actionReceipt = failed;
+                  else
+                    (
+                      payload.server_readback as Record<string, unknown>
+                    ).action_receipt = deepToSnake(failed);
+                  return true;
+                },
+              );
+              expectRejected(result, "OPS_RECEIPT_MISMATCH");
+            },
+          );
+
+          it.each(["actionId", "auditId", "requestId"] as const)(
+            "binds a different action sharing only %s in another observation",
+            (key) => {
+              const result = runRound9Case((bundle) => {
+                const { actionReceipt } = makeOpsReadback(bundle.scenarios[2]!);
+                bundle.scenarios[4]!.observed_server_or_recipient =
+                  JSON.stringify({
+                    taskId: completedTask.taskId,
+                    orderId: completedTask.orderId,
+                    status: "accepted",
+                    actionReceipt: {
+                      ...actionReceipt,
+                      actionName: "driver_accept_task",
+                      actionId: "REQ-OTHER-01",
+                      requestId: "REQ-OTHER-01",
+                      auditId: "AUD-OTHER-01",
+                      [key]: actionReceipt[key],
+                    },
+                  });
+              });
+              expectRejected(result, "OPS_RECEIPT_MISMATCH");
+            },
+          );
+
+          it.each([7, 16])(
+            "rejects an identical proof receipt attributed to another device or event at %i",
+            (index) => {
+              let receipt: OpsReadback["actionReceipt"];
+              const result = runRound9Case(
+                (bundle) => {
+                  receipt = makeOpsReadback(
+                    captureProofAndOffline(bundle),
+                  ).actionReceipt;
+                },
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  payload.actionReceipt = receipt;
+                  return true;
+                },
+              );
+              expectRejected(result, "OPS_CAPTURE_MISMATCH");
+            },
+          );
+
+          it("allows an independent write and unrelated platform data with distinct IDs", () => {
+            const result = runRound9Case(
+              captureProofAndOffline,
+              (idx, payload) => {
+                if (idx !== 16) return false;
+                payload.platformCode = "grab";
+                payload.actionReceipt = {
+                  actionId: "REQ-OTHER-01",
+                  requestId: "REQ-OTHER-01",
+                  auditId: "AUD-OTHER-01",
+                  resourceType: "platform_presence",
+                  resourceId: "TEST-DRIVER-01:grab",
+                  status: "completed",
+                  actionName: "set_platform_offline",
+                };
+                return true;
+              },
+            );
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+        });
+
+        describe("offline mutation state", () => {
+          function offlineResponse(fields: Record<string, unknown>) {
+            return runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              const { actionReceipt } = server.ops_action as OpsReadback;
+              Object.assign(
+                server,
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: loginPayload.driverId,
+                    platformCode: "uber",
+                    ...fields,
+                    actionReceipt,
+                  },
+                  actionReceipt.requestId,
+                  "2026-12-13T10:11:30Z",
+                ),
+              );
+              return true;
+            });
+          }
+
+          it.each([
+            { bindingState: "bound_online", canReceiveOrders: true },
+            { bindingState: "bound_online" },
+            { canReceiveOrders: true },
+            { status: "online" },
+            { status: "busy" },
+          ])("rejects a contradictory platform record %j", (fields) => {
+            expectRejected(offlineResponse(fields), "OPS_RESOURCE_MISMATCH");
+          });
+
+          it.each(["bound_offline", "incident_hold"])(
+            "accepts offline platform status with %s",
+            (bindingState) => {
+              const result = offlineResponse({
+                bindingState,
+                canReceiveOrders: false,
+                status: "offline",
+              });
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+              expect(result.canAutoRecordAcceptance).toBe(false);
+            },
+          );
+
+          it.each([
+            { status: "revoked" },
+            { status: "offline", sessionStatus: "expired" },
+            { status: "offline", revoked: true },
+            { status: "offline", session: { status: "offline" } },
+          ])("keeps rejecting invalid authentication %j", (fields) => {
+            const result = offlineResponse(fields);
+            expectRejected(result, "REFERENCED_EVIDENCE_CORRELATION_MISMATCH");
+            expect(
+              result.errors.some((error) =>
+                error.message.includes("auth_session_not_active"),
+              ),
+            ).toBe(true);
+          });
+        });
+
+        describe("mutation and independent readback times", () => {
+          it.each(["30.000001", "40"])(
+            "rejects an observation with the write response after display at second %s",
+            (second) => {
+              const result = runRound9Case((bundle) => {
+                const row = captureProof(bundle);
+                const { actionReceipt } = makeOpsReadback(row);
+                row.observed_server_or_recipient = JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    { ...completedTask, actionReceipt },
+                    actionReceipt.requestId,
+                    `2026-12-13T10:13:${second}Z`,
+                  ),
+                );
+              });
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it.each(["29", "29.500000", "30"])(
+            "allows attachment write at second %s before later independent observation",
+            (second) => {
+              const result = runRound9Case(captureProof, (idx, payload) => {
+                if (idx !== 6) return false;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                const { actionReceipt } = server.ops_action as OpsReadback;
+                Object.assign(
+                  server,
+                  toSnakeCaseApiEnvelope(
+                    { ...completedTask, actionReceipt },
+                    actionReceipt.requestId,
+                    `2026-12-13T10:13:${second}Z`,
+                  ),
+                );
+                return true;
+              });
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            },
+          );
+
+          it("rejects an early independent query even with a later attachment time", () => {
+            const result = runRound9Case(captureProof, (idx, payload) => {
+              if (idx !== 6) return false;
+              Object.assign(
+                payload.server_readback as Record<string, unknown>,
+                toSnakeCaseApiEnvelope(
+                  completedTask,
+                  "REQ-QUERY-01",
+                  "2026-12-13T10:13:29.999999Z",
+                ),
+              );
+              return true;
+            });
+            expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+          });
+        });
+
         it.each([2, 6])(
           "rejects the wrong mutation request at index %i",
           (index) => {
