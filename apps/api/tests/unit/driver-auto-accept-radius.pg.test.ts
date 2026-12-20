@@ -33,7 +33,7 @@ import { ShiftAttendanceRepository } from "../../src/modules/shift-attendance/sh
 import { ShiftAttendanceService } from "../../src/modules/shift-attendance/shift-attendance.service";
 
 // The hosted API unit shards migrate their PostgreSQL database before Vitest.
-// Use production writers inside a rollback-only transaction for each fixture.
+// Roll back fixtures except where both sessions must see committed changes.
 describe.skipIf(!process.env.DATABASE_URL)(
   "owned dispatch authorities on PostgreSQL",
   () => {
@@ -53,7 +53,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }
     }
 
-    async function mirrorFor(driverId: string) {
+    function service(repository?: ForwarderRepository) {
       const audit = new AuditNotificationService();
       const adapter = new SandboxAdapter();
       const forwarder = new ForwarderService(
@@ -64,7 +64,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
         ),
         audit,
         [adapter],
+        repository,
       );
+      return { forwarder, adapter };
+    }
+
+    async function mirrorFor(driverId: string) {
+      const { forwarder, adapter } = service();
       return {
         ...(await forwarder.ingestExternalOrder({
           platformCode: adapter.platformCode,
@@ -76,6 +82,124 @@ describe.skipIf(!process.env.DATABASE_URL)(
         status: "accept_pending" as const,
       };
     }
+
+    async function waitForDriverWaiter(tx: Pick<DatabaseService, "query">) {
+      // Observe contention from the lock holder's connection. A waiter on
+      // the mirror row instead of the driver would close the deadlock cycle.
+      await vi.waitFor(
+        async () => {
+          const result = await tx.query(`
+          SELECT pid FROM pg_locks
+          WHERE locktype = 'advisory' AND NOT granted
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+        `);
+          expect(result.rows).toHaveLength(1);
+        },
+        { timeout: 3000, interval: 20 },
+      );
+    }
+
+    it.each(["pre-send", "post-ACK"] as const)(
+      "serializes native confirmation with the same driver's %s transaction",
+      async (stage) => {
+        const driverId = randomUUID();
+        const mirror = await mirrorFor(driverId);
+        const { mirrorOrderId } = mirror;
+        const peer = new DatabaseService();
+        const writer = new ForwarderRepository(database);
+        const reader = new ForwarderRepository(peer);
+        const { forwarder, adapter } = service(writer);
+        const native = service(reader).forwarder;
+        const sent = vi.spyOn(adapter, "accept");
+        let startSync = false;
+        let nativeHasMirror = false;
+        try {
+          await writer.persistChanges({
+            forwardedOrders: [
+              {
+                ...mirror,
+                status: "broadcasted",
+                acceptedDriverId: null,
+                offerEpoch: 1,
+              },
+            ],
+          });
+          // Gate only the interleaving. Both services run the real queries,
+          // including the claim transition, conditional ACK and audit write.
+          if (stage === "pre-send") {
+            const find = writer.findOrderByMirrorId.bind(writer);
+            vi.spyOn(writer, "findOrderByMirrorId").mockImplementation(
+              async (id, tx, lock) => {
+                if (lock && tx) {
+                  startSync = true;
+                  await waitForDriverWaiter(tx);
+                }
+                return find(id, tx, lock);
+              },
+            );
+          } else {
+            const persist = writer.persistChanges.bind(writer);
+            vi.spyOn(writer, "persistChanges").mockImplementation(
+              async (changes, tx) => {
+                if (changes.forwardedOrders?.[0]?.status === "accept_pending") {
+                  startSync = true;
+                  await vi.waitFor(() => expect(nativeHasMirror).toBe(true), {
+                    timeout: 3000,
+                  });
+                }
+                return persist(changes, tx);
+              },
+            );
+            const find = reader.findOrderByMirrorId.bind(reader);
+            vi.spyOn(reader, "findOrderByMirrorId").mockImplementation(
+              async (id, tx, lock) => {
+                const row = await find(id, tx, lock);
+                if (lock && tx) {
+                  nativeHasMirror = true;
+                  await waitForDriverWaiter(tx);
+                }
+                return row;
+              },
+            );
+          }
+
+          const requestId = randomUUID();
+          const [accept, sync] = await Promise.allSettled([
+            forwarder.acceptForwardedOrder(mirrorOrderId, driverId, requestId),
+            (async () => {
+              await vi.waitFor(() => expect(startSync).toBe(true), {
+                timeout: 3000,
+              });
+              return native.syncNativeStatus(mirrorOrderId, {
+                nativeStatus: "confirmed_by_platform",
+                payload: { acceptedDriverId: driverId },
+              });
+            })(),
+          ]);
+          if (accept.status === "rejected") throw accept.reason;
+          if (sync.status === "rejected") throw sync.reason;
+          expect(sent).toHaveBeenCalledTimes(1);
+          expect(sync.value.status).toBe("confirmed_by_platform");
+          expect(accept.value.outcome).toBe("confirmed_by_platform");
+          expect(await reader.findOrderByMirrorId(mirrorOrderId)).toMatchObject(
+            {
+              status: "confirmed_by_platform",
+              acceptedDriverId: driverId,
+              lastSyncError: null,
+              manualFallback: { required: false },
+              driverActionAudits: [{ action: "accept", driverId, requestId }],
+            },
+          );
+        } finally {
+          await peer.onModuleDestroy();
+          await database.query(
+            "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1 AND external_order_id = $2",
+            [mirrorOrderId, mirror.externalOrderId],
+          );
+        }
+      },
+      15000,
+    );
 
     it("protects the native result from a late ACK but accepts a later offer epoch", async () => {
       await isolated(async () => {
