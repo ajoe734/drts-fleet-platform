@@ -245,20 +245,29 @@ export class ResourcePinDriftError extends Error {
     this.stageId = stageId;
     this.reason = verdict.reason;
     this.fields = verdict.fields;
+    const opts =
+      options !== null && typeof options === "object" ? options : null;
+    const hasOwnReleaseError =
+      opts !== null && Object.hasOwn(opts, "releaseError");
     const hasReleaseError =
-      options !== null &&
-      typeof options === "object" &&
-      Object.hasOwn(options, "releaseError") &&
-      options.releaseError !== null &&
-      options.releaseError !== undefined;
+      hasOwnReleaseError &&
+      opts.releaseError !== null &&
+      opts.releaseError !== undefined;
     this.releaseStatus =
-      options?.releaseStatus ?? (hasReleaseError ? "release_failed" : null);
-    this.releaseError =
-      this.releaseStatus === "release_failed"
-        ? Object.hasOwn(options ?? {}, "releaseError")
-          ? options.releaseError
-          : null
+      opts?.releaseStatus ?? (hasReleaseError ? "release_failed" : null);
+    const releaseError =
+      this.releaseStatus === "release_failed" && hasOwnReleaseError
+        ? opts.releaseError
         : null;
+    // Match `Error`'s own non-enumerable `cause` descriptor so JSON/enumerable
+    // failure reports never serialize raw release error properties or thrown
+    // values, while in-process callers can still inspect `error.releaseError`.
+    Object.defineProperty(this, "releaseError", {
+      value: releaseError,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
   }
 }
 
@@ -285,11 +294,14 @@ export class ResourcePinDriftError extends Error {
  * the primary drift verdict (`stageId`, `reason`, `fields`, plus `cause` when
  * `observeResources` threw) is never overwritten; the release outcome is
  * recorded separately on the same error (`releaseStatus: "release_failed"` and
- * `releaseError`). `runLifecycle` then reports this stage `failed`, never
- * starts any later stage, and cleans up every earlier stage's already-acquired
- * resource in reverse order -- exactly what an ordinary `acquire` rejection
- * already does. This function never catches or retries that rejection itself;
- * it only adds the pin comparison in front of it.
+ * non-enumerable `releaseError`, matching `Error`'s `cause` so serializing
+ * `firstFailure`/`lateArrivals` to JSON preserves `releaseStatus` and the drift
+ * verdict without leaking raw release error fields or thrown values).
+ * `runLifecycle` then reports this stage `failed`, never starts any later
+ * stage, and cleans up every earlier stage's already-acquired resource in
+ * reverse order -- exactly what an ordinary `acquire` rejection already does.
+ * This function never catches or retries that rejection itself; it only adds
+ * the pin comparison in front of it.
  */
 export function createPinnedResourceStage({
   id,

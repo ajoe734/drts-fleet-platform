@@ -498,3 +498,247 @@ test("normal acquisition and repeated dispose preserve reverse-order idempotent 
     { id: "A", resource: "A-resource", info: { lateArrival: false } },
   ]);
 });
+
+test("serialized firstFailure omits raw releaseError data on normal drift while keeping in-process dual diagnostics", async () => {
+  const cases = [
+    {
+      label: "error-with-path",
+      marker: "synthetic-release-marker-normal-error-path",
+      makeError: (marker) =>
+        Object.assign(new Error("fixture"), { code: "EIO", path: marker }),
+    },
+    {
+      label: "rejected-string",
+      marker: "synthetic-release-marker-normal-string",
+      makeError: (marker) => marker,
+    },
+  ];
+
+  for (const { label, marker, makeError } of cases) {
+    const approved = validScope();
+    const observed = observedFromScope(approved);
+    observed.configSha256 = digestBytes(
+      "resource-pins-fixture:drifted-config-normal",
+    );
+    const starts = [];
+    const releaseCalls = [];
+    const releaseErr = makeError(marker);
+
+    const stageA = plainStage("A", { starts, releaseCalls });
+    const stageB = pinnedStage({
+      stageId: "B",
+      approvedScope: approved,
+      starts,
+      releaseCalls,
+      observeResources: async () => observed,
+      releaseImpl: () => Promise.reject(releaseErr),
+    });
+    const stageC = plainStage("C", { starts, releaseCalls });
+
+    const scheduler = createManualScheduler(0);
+    const result = await runLifecycle({
+      runId: `pin-normal-drift-redacted-${label}`,
+      scheduler,
+      overallTimeoutMs: 10_000,
+      stages: [stageA, stageB, stageC],
+    });
+
+    assert.equal(result.status, "failed");
+    assert.equal(result.firstFailure.stageId, "B");
+    assert.equal(result.firstFailure.reason, "acquire_rejected");
+    assert.deepEqual(starts, ["A", "B"]);
+    assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
+    assert.deepEqual(
+      releaseCalls.filter((call) => call.id === "B"),
+      [{ id: "B", resource: "B-resource", info: { lateArrival: false } }],
+    );
+
+    const error = result.firstFailure.error;
+    assert.ok(error instanceof ResourcePinDriftError);
+    assert.equal(error.stageId, "B");
+    assert.equal(error.reason, "configSha256_mismatch");
+    assert.equal(error.fields.configSha256.status, "mismatch");
+    assert.equal(error.releaseStatus, "release_failed");
+    assert.equal(error.releaseError, releaseErr);
+    assert.equal(error.message, "resource_pin_drift:B:configSha256_mismatch");
+    assert.equal(
+      Object.getOwnPropertyDescriptor(error, "releaseError")?.enumerable,
+      false,
+    );
+    assert.equal(Object.keys(error).includes("releaseError"), false);
+
+    const serialized = JSON.stringify(result.firstFailure);
+    assert.equal(serialized.includes(marker), false);
+    const parsed = JSON.parse(serialized);
+    assert.equal(Object.hasOwn(parsed.error, "releaseError"), false);
+    assert.equal(parsed.error.stageId, "B");
+    assert.equal(parsed.error.reason, "configSha256_mismatch");
+    assert.equal(parsed.error.fields.configSha256.status, "mismatch");
+    assert.equal(parsed.error.releaseStatus, "release_failed");
+  }
+});
+
+test("serialized lateArrivals omits raw releaseError data on late drift while keeping in-process dual diagnostics", async () => {
+  const cases = [
+    {
+      label: "error-with-path",
+      marker: "synthetic-release-marker-late-error-path",
+      makeError: (marker) =>
+        Object.assign(new Error("fixture"), { code: "EIO", path: marker }),
+    },
+    {
+      label: "rejected-string",
+      marker: "synthetic-release-marker-late-string",
+      makeError: (marker) => marker,
+    },
+  ];
+
+  for (const { label, marker, makeError } of cases) {
+    const approved = validScope();
+    const drifted = observedFromScope(approved);
+    drifted.configSha256 = digestBytes(
+      "resource-pins-fixture:drifted-config-late",
+    );
+    const starts = [];
+    const releaseCalls = [];
+    const releaseErr = makeError(marker);
+    const entered = Promise.withResolvers();
+    const finishObserve = Promise.withResolvers();
+
+    const stageA = plainStage("A", { starts, releaseCalls });
+    const stageB = pinnedStage({
+      stageId: "B",
+      timeoutMs: 100,
+      approvedScope: approved,
+      starts,
+      releaseCalls,
+      observeResources: async () => {
+        entered.resolve();
+        return finishObserve.promise;
+      },
+      releaseImpl: () => Promise.reject(releaseErr),
+    });
+    const stageC = plainStage("C", { starts, releaseCalls });
+
+    const scheduler = createManualScheduler(0);
+    const pending = runLifecycle({
+      runId: `pin-late-drift-redacted-${label}`,
+      scheduler,
+      overallTimeoutMs: 10_000,
+      stages: [stageA, stageB, stageC],
+    });
+
+    await entered.promise;
+    scheduler.advance(100);
+    finishObserve.resolve(drifted);
+
+    const result = await pending;
+    assert.equal(result.status, "failed");
+    assert.equal(result.firstFailure.stageId, "B");
+    assert.equal(result.firstFailure.reason, "stage_deadline_elapsed");
+    assert.deepEqual(starts, ["A", "B"]);
+    assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
+    assert.deepEqual(
+      releaseCalls.filter((call) => call.id === "B"),
+      [{ id: "B", resource: "B-resource", info: { lateArrival: false } }],
+    );
+
+    assert.equal(result.lateArrivals.length, 1);
+    assert.equal(result.lateArrivals[0].id, "B");
+    assert.equal(result.lateArrivals[0].status, "late_failed");
+
+    const lateError = result.lateArrivals[0].error;
+    assert.ok(lateError instanceof ResourcePinDriftError);
+    assert.equal(lateError.stageId, "B");
+    assert.equal(lateError.reason, "configSha256_mismatch");
+    assert.equal(lateError.fields.configSha256.status, "mismatch");
+    assert.equal(lateError.releaseStatus, "release_failed");
+    assert.equal(lateError.releaseError, releaseErr);
+    assert.equal(
+      lateError.message,
+      "resource_pin_drift:B:configSha256_mismatch",
+    );
+    assert.equal(
+      Object.getOwnPropertyDescriptor(lateError, "releaseError")?.enumerable,
+      false,
+    );
+    assert.equal(Object.keys(lateError).includes("releaseError"), false);
+
+    const serialized = JSON.stringify(result.lateArrivals[0]);
+    assert.equal(serialized.includes(marker), false);
+    const parsed = JSON.parse(serialized);
+    assert.equal(Object.hasOwn(parsed.error, "releaseError"), false);
+    assert.equal(parsed.error.stageId, "B");
+    assert.equal(parsed.error.reason, "configSha256_mismatch");
+    assert.equal(parsed.error.fields.configSha256.status, "mismatch");
+    assert.equal(parsed.error.releaseStatus, "release_failed");
+  }
+});
+
+test("serialized firstFailure omits both raw observe cause and releaseError data when observeResources and releaseResource both fail", async () => {
+  const approved = validScope();
+  const starts = [];
+  const releaseCalls = [];
+  const observeMarker = "synthetic-observe-marker-error-path";
+  const releaseMarker = "synthetic-release-marker-both-error-path";
+  const observeErr = Object.assign(new Error("observe fixture"), {
+    code: "EIO",
+    path: observeMarker,
+  });
+  const releaseErr = Object.assign(new Error("release fixture"), {
+    code: "EIO",
+    path: releaseMarker,
+  });
+
+  const stageA = plainStage("A", { starts, releaseCalls });
+  const stageB = pinnedStage({
+    stageId: "B",
+    approvedScope: approved,
+    starts,
+    releaseCalls,
+    observeResources: async () => {
+      throw observeErr;
+    },
+    releaseImpl: async () => {
+      throw releaseErr;
+    },
+  });
+  const stageC = plainStage("C", { starts, releaseCalls });
+
+  const scheduler = createManualScheduler(0);
+  const result = await runLifecycle({
+    runId: "pin-observe-and-release-redacted",
+    scheduler,
+    overallTimeoutMs: 10_000,
+    stages: [stageA, stageB, stageC],
+  });
+
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.stageId, "B");
+  assert.equal(result.firstFailure.reason, "acquire_rejected");
+
+  const error = result.firstFailure.error;
+  assert.ok(error instanceof ResourcePinDriftError);
+  assert.equal(error.reason, "no_observation");
+  assert.equal(error.fields, null);
+  assert.equal(error.cause, observeErr);
+  assert.equal(error.releaseStatus, "release_failed");
+  assert.equal(error.releaseError, releaseErr);
+  assert.equal(
+    Object.getOwnPropertyDescriptor(error, "cause")?.enumerable,
+    false,
+  );
+  assert.equal(
+    Object.getOwnPropertyDescriptor(error, "releaseError")?.enumerable,
+    false,
+  );
+
+  const serialized = JSON.stringify(result.firstFailure);
+  assert.equal(serialized.includes(observeMarker), false);
+  assert.equal(serialized.includes(releaseMarker), false);
+  const parsed = JSON.parse(serialized);
+  assert.equal(Object.hasOwn(parsed.error, "cause"), false);
+  assert.equal(Object.hasOwn(parsed.error, "releaseError"), false);
+  assert.equal(parsed.error.reason, "no_observation");
+  assert.equal(parsed.error.releaseStatus, "release_failed");
+});
