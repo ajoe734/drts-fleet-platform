@@ -1865,6 +1865,7 @@ function readbackProjectionMatches(
   operationIdHash = null,
   timingMode = "on_demand",
   decisions = [],
+  requirePreparation = false,
 ) {
   // Only the last successful completion before this accepted readback can
   // produce its active playback. A previous present's request/preparation
@@ -1885,7 +1886,25 @@ function readbackProjectionMatches(
         latestPresent.requestIdHash !== readback.presentRequestIdHash))
   )
     return false;
-  if (readback.presentRequestIdHash === undefined) return true;
+  if (
+    latestPresent &&
+    tools.some(
+      (tool) =>
+        tool.name === "present_confirmation" &&
+        tool.outcome === "succeeded" &&
+        !successfulToolContradictsApi(tool) &&
+        tool.sourceIndex < latestPresent.sourceIndex &&
+        (tool.playbackIdHash === readback.playbackIdHash ||
+          tool.presentedProposal?.playbackIdHash === readback.playbackIdHash),
+    )
+  )
+    return false;
+  // Optional request IDs do not make a complete tool chain optional: the
+  // latest presentation must still start after its own successful prepare.
+  // Proposal-only recordings, and standalone optional tool projections, keep
+  // their independent semantics when no chain was required.
+  if (readback.presentRequestIdHash === undefined && !requirePreparation)
+    return true;
   if (!latestPresent) return false;
   const correction =
     prior &&
@@ -2474,6 +2493,7 @@ export function verifyConfirmationStopPoint({
             null,
             ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
             acceptedDecisions,
+            requireBookingTools,
           ),
       ) ||
       acceptedDecisions.some((decision) => {
@@ -3362,6 +3382,7 @@ export function verifyProposalLifecycle(input = {}) {
           finalOperation,
           ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
           acceptedDecisions,
+          hasToolRecording,
         ),
     ) ||
     acceptedTools.some(successfulToolContradictsApi) ||

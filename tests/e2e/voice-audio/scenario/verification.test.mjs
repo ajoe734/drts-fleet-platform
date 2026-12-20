@@ -6509,6 +6509,95 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
         );
       }
     }
+  // Codex cade3a1: omitted request cannot let r2 borrow r1's prepare;
+  // a new present cannot reuse the earlier present's playback.
+  for (const round of ["v1", "v2"])
+    for (const kind of [
+      "fresh",
+      "sparse",
+      "stale",
+      "flat",
+      "dup",
+      "r1",
+      "early",
+      "bound",
+      "ok",
+    ]) {
+      const events = structuredClone(original);
+      const locate = round === "v1" ? "find" : "findLast";
+      const readback = events[locate]((e) => e.type === "proposal_presented");
+      const decision = events[locate]((e) => e.type === "confirmation_decided");
+      const { proposalIdHash, proposalVersion, playbackIdHash, atMs } =
+        readback;
+      const index = events.indexOf(readback);
+      const first = events[index - 1];
+      const proposal = { proposalIdHash, proposalVersion };
+      const early = ["early", "bound", "ok"].includes(kind);
+      Object.assign(first, { requestIdHash: "r1", apiOutcome: "ok" });
+      if (!early)
+        Object.assign(
+          first,
+          kind === "flat"
+            ? { playbackIdHash }
+            : {
+                presentedProposal: { ...proposal, playbackIdHash },
+              },
+        );
+      if (early || ["fresh", "sparse"].includes(kind))
+        readback.playbackIdHash = decision.playbackIdHash = "new";
+      if (!early || kind === "bound")
+        readback.presentRequestIdHash = kind === "r1" ? "r1" : "r2";
+      const [start, finish] = toolPair(
+        callIdHash,
+        "repeat",
+        "present_confirmation",
+        early && kind !== "ok" ? events[index - 3].atMs - 1 : atMs,
+        atMs,
+        "succeeded",
+        { apiOutcome: "ok", requestIdHash: "r2" },
+      );
+      Object.assign(start, proposal);
+      if (early || ["fresh", "dup"].includes(kind))
+        finish.presentedProposal = {
+          ...proposal,
+          playbackIdHash: readback.playbackIdHash,
+        };
+      readback.atMs = atMs + 2;
+      events.push(start, finish);
+      events.sort((a, b) => a.atMs - b.atMs);
+      const valid = ["fresh", "sparse", "ok"].includes(kind);
+      for (const input of recordedInputs(events)) {
+        assert.equal(
+          runTimeline(events).rejections.length,
+          0,
+          `${round}/${kind}/reducer`,
+        );
+        const o = { ...opts, caseId: "VA-C03", ...input };
+        assert.equal(
+          verifyConfirmationStopPoint({
+            ...o,
+            mode: "confirm",
+            requireBookingTools: true,
+          }).passed,
+          valid,
+          `${round}/${kind}/single`,
+        );
+        assert.equal(
+          verifyProposalLifecycle(o).passed,
+          valid,
+          `${round}/${kind}/lifecycle`,
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...o,
+            proposal: opts,
+            requireCleanTeardown: true,
+          }).passed,
+          valid,
+          `${round}/${kind}/aggregate`,
+        );
+      }
+    }
   // Codex 3f6f402: a v1 present start cannot borrow a v2 completion/readback.
   for (const kind of [
     "omitted",
@@ -11761,6 +11850,105 @@ test("Codex 7f3ae5c: C04 cannot borrow an older present request before readback"
       }
       const valid = ["base", "fresh", "freshSparse"].includes(kind);
       for (const input of recordedInputs(events)) {
+        const options = { ...call, ...input, mode, caseId: "VA-B01" };
+        const currentPair = { ...pair, [mode]: options };
+        assert.equal(
+          verifyC04StopPoints({
+            confirmCall: currentPair.confirm,
+            rejectCall: currentPair.reject,
+          }).passed,
+          valid,
+          `${mode}/${kind}/pair`,
+        );
+        assert.equal(
+          verifyConfirmationStopPoint(options).passed,
+          valid,
+          `${mode}/${kind}/single`,
+        );
+        assert.equal(
+          verifyProposalLifecycle({ ...options, expectedFinalDecision: mode })
+            .passed,
+          valid,
+          `${mode}/${kind}/lifecycle`,
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...options,
+            confirmation: options,
+            requireCleanTeardown: true,
+          }).passed,
+          valid,
+          `${mode}/${kind}/aggregate`,
+        );
+      }
+    }
+});
+
+test("Codex cade3a1: C04 latest present cannot reuse playback or borrow an earlier prepare", () => {
+  for (const mode of ["confirm", "reject"])
+    for (const kind of [
+      "fresh",
+      "sparse",
+      "stale",
+      "dup",
+      "flat",
+      "r1",
+      "early",
+      "bound",
+      "ok",
+    ]) {
+      const pair = c04Pair();
+      const call = pair[mode];
+      const events = call.events;
+      const readback = events.findLast((e) => e.type === "proposal_presented");
+      const decision = events.findLast(
+        (e) => e.type === "confirmation_decided",
+      );
+      const { proposalIdHash, proposalVersion, playbackIdHash, atMs } =
+        readback;
+      const index = events.indexOf(readback);
+      const first = events[index - 1];
+      const proposal = { proposalIdHash, proposalVersion };
+      const early = ["early", "bound", "ok"].includes(kind);
+      Object.assign(first, { requestIdHash: "r1", apiOutcome: "ok" });
+      if (!early)
+        Object.assign(
+          first,
+          kind === "flat"
+            ? { playbackIdHash }
+            : {
+                presentedProposal: { ...proposal, playbackIdHash },
+              },
+        );
+      if (early || ["fresh", "sparse"].includes(kind))
+        readback.playbackIdHash = decision.playbackIdHash = "new";
+      if (!early || kind === "bound")
+        readback.presentRequestIdHash = kind === "r1" ? "r1" : "r2";
+      const [start, finish] = toolPair(
+        call.callIdHash,
+        "repeat",
+        "present_confirmation",
+        early && kind !== "ok" ? events[index - 3].atMs - 1 : atMs,
+        atMs,
+        "succeeded",
+        { apiOutcome: "ok", requestIdHash: "r2" },
+      );
+      Object.assign(start, proposal);
+      if (early || ["fresh", "dup"].includes(kind))
+        finish.presentedProposal = {
+          ...proposal,
+          playbackIdHash: readback.playbackIdHash,
+        };
+      readback.atMs = atMs + 2;
+      events.push(start, finish);
+      events.sort((a, b) => a.atMs - b.atMs);
+      const valid = ["fresh", "sparse", "ok"].includes(kind);
+      for (const input of recordedInputs(events)) {
+        assert.equal(
+          runTimeline(events).rejections.length,
+          0,
+          `${mode}/${kind}/reducer`,
+        );
         const options = { ...call, ...input, mode, caseId: "VA-B01" };
         const currentPair = { ...pair, [mode]: options };
         assert.equal(
