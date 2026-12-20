@@ -1718,6 +1718,7 @@ it.each([
     "status=success",
     "job_url=https://github.com/org/repo/actions/runs/123",
     jobUrl,
+    jobLink,
     "not_applicable",
     "unknown",
     "pending",
@@ -2149,6 +2150,9 @@ it.each([
     "proof: " + jobLink,
     "proof=<" + jobUrl + ">",
     "proof=`123/456`",
+    "`proof=123/456`",
+    "**" + jobLink + "**",
+    "proof=**" + jobLink + "**",
     "hosted_pg_run_and_job_ref=" + jobUrl,
     "evidence=" + jobUrl,
     "proof: " + jobUrl,
@@ -2603,4 +2607,49 @@ it("separates class-only measurements without merging their runs", () => {
   effects.domain_receipts_verified.push("run_id=123");
   expect(item(input, id, phone).gaps).toEqual(["run_id"]);
   expect(reconcileReleaseCoverage(input).verified).toBe(3);
+});
+
+it("keeps incompatible ledger purposes visible when the original receipt is missing", () => {
+  const id = "VA-C06";
+  const input = example(id);
+  const t = input.receipts.find((r) => r.level === phone)!;
+  const h = input.receipts.find((r) => r.level === human)!;
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  effects.domain_receipts_verified = [
+    "snapshot",
+    ...measurement({ ...h, artifact: t.artifact }),
+  ];
+  input.receipts = input.receipts.filter((r) => r !== t);
+  expect(item(input, id, human).gaps).toContain("artifact_binding");
+  effects.domain_receipts_verified = [
+    "snapshot",
+    ...measurement(h),
+    "raw_audio_ref=" + t.artifact.immutable_ref,
+  ];
+  expect(reconcileReleaseCoverage(input).verified).toBe(3);
+});
+
+it("checks optional deployment pins explicitly attached to a primary", () => {
+  const id = "VA-L01";
+  const input = example(id);
+  const t = input.receipts.find((r) => r.level === phone)!;
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  const claims = ["snapshot", ...measurement(t)];
+  for (const [key, value] of Object.entries(input.deployments[0]!)) {
+    effects.domain_receipts_verified = [
+      ...claims,
+      "deployment." + key + "=" + value,
+    ];
+    expect(reconcileReleaseCoverage(input).verified, key).toBe(4);
+    effects.domain_receipts_verified = [
+      ...claims,
+      "deployment." + key + "=other",
+    ];
+    expect(item(input, id, phone).verified, key).toBe(false);
+    expect(reconcileReleaseCoverage(input).verified, key).toBe(3);
+  }
 });
