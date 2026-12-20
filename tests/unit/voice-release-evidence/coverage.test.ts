@@ -1735,3 +1735,172 @@ it.each([
   expect(result.ownerGaps.length).toBeGreaterThan(0);
   expect(result.items.some((i) => i.verified)).toBe(false);
 });
+
+it.each(["dry_run", "mock", "mocked", "dry-run"])(
+  "rejects explicit %s tool outcomes without inspecting arguments",
+  (outcome) => {
+    const input = example("VA-R01");
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === "VA-R01",
+    )!.observed_effects!;
+    const calls = [
+      "resolve_location(query=x)",
+      "search_service_knowledge(query=y)",
+    ];
+    effects.tool_calls_observed = calls.map((call) => call + "=" + outcome);
+    expect(item(input, "VA-R01", d2).gaps).toContain(
+      "observed_effects.tool_calls_observed",
+    );
+    effects.tool_calls_observed = [
+      "resolve_location(query=dry_run)=succeeded",
+      "search_service_knowledge(query=mock)=no_match",
+    ];
+    expect(item(input, "VA-R01", d2).verified).toBe(true);
+    effects.tool_calls_observed.push("trace=" + outcome);
+    expect(item(input, "VA-R01", d2).verified).toBe(false);
+    expect(item(input, "VA-R01", contract).verified).toBe(true);
+  },
+);
+
+it("keeps the hosted A06 migration dry run with measured DB effects", () => {
+  const input = example("VA-A06");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-A06",
+  )!.observed_effects!;
+  effects.domain_receipts_verified = [
+    "migration=dry_run",
+    "pre_post_row_count_conservation=verified",
+  ];
+  expect(item(input, "VA-A06", db).verified).toBe(true);
+});
+
+it.each([
+  [],
+  ["receipt=in_memory_only"],
+  ["receipt=not_run"],
+  ["domain_service_invocation_proof=skipped"],
+  ["receipt=simulated"],
+  ["receipt=dry_run"],
+  ["receipt=mock"],
+  ["domain_service_invocation_proof=0"],
+])("requires measured A05 domain invocation evidence (%j)", (...receipts) => {
+  const input = example("VA-A05");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-A05",
+  )!.observed_effects!;
+  effects.domain_receipts_verified = receipts;
+  expect(item(input, "VA-A05", d2).gaps).toContain(
+    "observed_effects.domain_receipts_verified",
+  );
+  effects.tool_calls_observed = [];
+  expect(item(input, "VA-A05", d2).verified).toBe(false);
+  expect(item(input, "VA-A05", contract).verified).toBe(true);
+  effects.domain_receipts_verified = [
+    "domain_service_invocation_proof=verified",
+  ];
+  expect(item(input, "VA-A05", d2).verified).toBe(true);
+});
+
+it.each([
+  ["VA-R05", d2],
+  ["VA-R06", d2],
+  ["VA-L01", phone],
+  ["VA-M06", phone],
+] as const)("requires more than a source pin for %s %s media", (id, level) => {
+  const input = id === "VA-M06" ? languageCases() : example(id);
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  expect(item(input, id, level).verified).toBe(true);
+  effects.media_and_handoff_verified =
+    "candidate_version=" + input.frozen.merge_sha;
+  expect(item(input, id, level).gaps).toContain(
+    "observed_effects.media_and_handoff_verified",
+  );
+  expect(reconcileReleaseCoverage(input).verified).toBe(
+    input.receipts.length - 1,
+  );
+});
+
+it.each(["dialogue_summary", "line_ref"] as const)(
+  "cannot substitute a matching source pin for %s",
+  (key) => {
+    const input = example("VA-L01");
+    const row = input.ledger.records.find((r) => r.case_id === "VA-L01")!;
+    const claim = "config_version=" + input.frozen.config_version;
+    if (key === "line_ref") row.scope.line_ref = claim;
+    else row.observed_effects!.dialogue_summary = claim;
+    expect(item(input, "VA-L01", phone).verified).toBe(false);
+  },
+);
+
+it.each([
+  "candidate_sha",
+  "checkout_sha",
+  "merge_sha",
+  "pr_candidate_sha",
+  "product_sha256",
+  "config_version",
+  "data_version",
+  "prompt_version",
+  "provider_profile_version",
+  "tool_schema_version",
+] as const)("checks every explicit %s against its own pin", (key) => {
+  const input = example("VA-R02");
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === "VA-R02",
+  )!.observed_effects!;
+  const pins = {
+    ...input.frozen,
+    candidate_sha: input.frozen.merge_sha,
+    checkout_sha: input.frozen.merge_sha,
+    tool_schema_version: catalog.tool_contract_version,
+  };
+  effects.domain_receipts_verified.push(key + "=" + pins[key]);
+  expect(item(input, "VA-R02", db).verified).toBe(true);
+  effects.domain_receipts_verified.unshift(
+    key + "=" + "e".repeat(pins[key].length),
+  );
+  expect(item(input, "VA-R02", db).gaps).toContain(key);
+});
+
+it.each(["tool_calls_observed", "negative_assertions_checked"] as const)(
+  "checks standalone pins in %s without reading embedded tool arguments",
+  (key) => {
+    const input = example("VA-R01");
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === "VA-R01",
+    )!.observed_effects!;
+    effects.tool_calls_observed = [
+      "resolve_location(query=x,config_version=other)=succeeded",
+      "search_service_knowledge(query=y)=no_match",
+    ];
+    expect(item(input, "VA-R01", d2).verified).toBe(true);
+    effects[key].push("CONFIG_VERSION : other");
+    expect(item(input, "VA-R01", d2).gaps).toContain("config_version");
+  },
+);
+
+it("delegates LangGeo consent to the original reader including prototype methods", () => {
+  const input = languageCases();
+  const original = input.langGeo;
+  class Reader {
+    #current = true;
+    resolveArtifact = original.resolveArtifact;
+    isConsentCurrent(...args: Parameters<typeof original.isConsentCurrent>) {
+      return this.#current && original.isConsentCurrent(...args);
+    }
+    revoke() {
+      this.#current = false;
+    }
+  }
+  const reader = new Reader();
+  input.langGeo = reader;
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+  reader.revoke();
+  expect(item(input, "VA-M06", phone).gaps).toContain("provenance");
+  input.langGeo = {
+    resolveArtifact: original.resolveArtifact,
+  } as typeof original;
+  expect(item(input, "VA-M06", phone).gaps).toContain("provenance");
+});
