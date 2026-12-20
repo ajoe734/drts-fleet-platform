@@ -2584,4 +2584,155 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       ).toBeNull();
     });
   });
+
+  describe("round-23 retained write HTTP error status and error envelope checks", () => {
+    it.each(["proof", "offline"] as const)(
+      "rejects error envelopes on the same write response and keeps valid/unrelated controls (%s)",
+      (kind) => {
+        const sample = kind === "proof" ? proofCase() : offlineCase();
+        const ops_detail =
+          "ops_detail" in sample ? sample.ops_detail : sample.row.ops_detail;
+        const { readback, observedAt } = sample;
+        const receipt = readback.actionReceipt;
+        const checkLayers = (
+          layers: Parameters<typeof checkOpsReadback>[4],
+        ) =>
+          checkOpsReadback(
+            ops_detail,
+            readback,
+            parseUtcTimestampUs(observedAt),
+            parseUtcTimestampUs,
+            layers,
+          );
+        const baseMeta = {
+          requestId: receipt.requestId,
+          timestamp: receipt.createdAt,
+        };
+        const baseObj = { actionReceipt: receipt };
+        const explicitError = {
+          code: "ACTION_NOT_AUTHORIZED",
+          message: "Action not authorized",
+          retryable: false,
+          trace_id: "TEST-TRACE-001",
+        };
+
+        // Root HTTP status aliases (numeric, string, malformed)
+        for (const patch of [
+          { status_code: 403 },
+          { statusCode: 500 },
+          { http_status: 400 },
+          { httpStatus: "403" },
+          { http_status_code: "500" },
+          { httpStatusCode: 302 },
+          { status_code: "403 Forbidden" },
+          { status_code: 199 },
+          { status_code: 200.5 },
+          { status_code: true },
+          { error: explicitError },
+        ]) {
+          expect(
+            checkLayers([{ obj: { ...baseObj, ...patch }, meta: baseMeta }]),
+          ).toBe("OPS_RECEIPT_MISMATCH");
+        }
+
+        // Meta HTTP status aliases and meta.error
+        for (const patch of [
+          { status_code: 403 },
+          { statusCode: 500 },
+          { http_status: "403" },
+          { httpStatus: 503 },
+          { http_status_code: 401 },
+          { httpStatusCode: 500 },
+          { error: explicitError },
+        ]) {
+          expect(
+            checkLayers([{ obj: baseObj, meta: { ...baseMeta, ...patch } }]),
+          ).toBe("OPS_RECEIPT_MISMATCH");
+        }
+
+        // Propagated envelopeError flag on layer
+        expect(
+          checkLayers([{ obj: baseObj, meta: baseMeta, envelopeError: true }]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+
+        // Flat root requestId / request_id without meta
+        for (const flatObj of [
+          { requestId: receipt.requestId, statusCode: 500 },
+          { request_id: receipt.requestId, status_code: 403 },
+          { request_id: receipt.requestId, error: explicitError },
+          { requestId: receipt.requestId, status_code: 200, envelopeError: true },
+        ]) {
+          expect(
+            checkLayers([
+              {
+                obj: flatObj,
+                meta: null,
+                ...(flatObj.envelopeError ? { envelopeError: true } : {}),
+              },
+            ]),
+          ).toBe("OPS_RECEIPT_MISMATCH");
+        }
+
+        // Conflicting dual-alias meta.requestId vs meta.request_id
+        expect(
+          checkLayers([
+            {
+              obj: { status_code: 403 },
+              meta: {
+                requestId: receipt.requestId,
+                request_id: "REQ-OTHER",
+                timestamp: receipt.createdAt,
+              },
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+
+        // Positive controls
+        for (const okPatch of [
+          {},
+          { status_code: 200 },
+          { statusCode: 201 },
+          { httpStatusCode: "204" },
+          { status_code: null },
+          { error: null },
+          { error: false },
+        ]) {
+          expect(
+            checkLayers([{ obj: { ...baseObj, ...okPatch }, meta: baseMeta }]),
+          ).toBeNull();
+        }
+        // Unrelated failed request
+        expect(
+          checkLayers([
+            {
+              obj: { status_code: 500, error: explicitError },
+              meta: { requestId: "REQ-OTHER", timestamp: receipt.createdAt },
+            },
+          ]),
+        ).toBeNull();
+        // Distinct other-action write with failed receipt and status_code 500
+        expect(
+          checkLayers([
+            {
+              obj: {
+                status_code: 500,
+                actionReceipt: {
+                  ...receipt,
+                  actionId: "REQ-ACCEPT-01",
+                  auditId: "AUD-ACCEPT-01",
+                  requestId: "REQ-ACCEPT-01",
+                  actionName: "driver_accept_task",
+                  status: "failed",
+                },
+              },
+              meta: {
+                requestId: "REQ-ACCEPT-01",
+                timestamp: receipt.createdAt,
+              },
+            },
+          ]),
+        ).toBeNull();
+      },
+    );
+  });
 });

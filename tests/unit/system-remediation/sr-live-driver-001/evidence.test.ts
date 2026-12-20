@@ -7761,6 +7761,422 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               }
             });
           });
+          describe("round-23 retained write HTTP error status and error envelope rejection", () => {
+            const explicitError = {
+              code: "ACTION_NOT_AUTHORIZED",
+              message: "Action not authorized",
+              retryable: false,
+              trace_id: "TEST-TRACE-001",
+            };
+
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /ACTION_NOT_AUTHORIZED|Action not authorized|TEST-TRACE-001/,
+                );
+              }
+            };
+
+            describe.each([2, 6])("at scenario index %i", (index) => {
+              const runHistory = (
+                buildHistory: (
+                  receipt: OpsReadback["actionReceipt"],
+                  data: Record<string, unknown>,
+                  envelope: Record<string, unknown>,
+                ) => unknown[],
+              ) =>
+                runRound9Case(
+                  index === 6 ? captureProof : undefined,
+                  (idx, payload) => {
+                    if (idx !== index) return false;
+                    const server = payload.server_readback as {
+                      ops_action: OpsReadback;
+                    };
+                    const receipt = server.ops_action.actionReceipt;
+                    const data =
+                      index === 6
+                        ? completedTask
+                        : {
+                            driverId: loginPayload.driverId,
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "offline",
+                            bindingState: "bound_offline",
+                            canReceiveOrders: false,
+                          };
+                    const envelope = toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    );
+                    payload.history = buildHistory(receipt, data, envelope);
+                    return true;
+                  },
+                );
+
+              it("rejects explicit HTTP error status aliases and error fields on the same write response", () => {
+                // Exact Codex repros
+                const exactRepros: Array<
+                  (
+                    receipt: OpsReadback["actionReceipt"],
+                    data: Record<string, unknown>,
+                    envelope: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (_, __, E) => [{ ...E, status_code: 403 }],
+                  (_, __, E) => [{ ...E, status_code: 500 }],
+                  (_, __, E) => [
+                    {
+                      ...E,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        httpStatusCode: 500,
+                      },
+                    },
+                  ],
+                  (_, __, E) => [{ ...E, error: explicitError }],
+                ];
+                for (const build of exactRepros) {
+                  const res = runHistory(build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // All 6 HTTP status aliases on root (numeric, string, malformed)
+                const rootErrorPatches: Record<string, unknown>[] = [
+                  { status_code: 403 },
+                  { statusCode: 500 },
+                  { http_status: 400 },
+                  { httpStatus: "403" },
+                  { http_status_code: "500" },
+                  { httpStatusCode: 302 },
+                  { status_code: "403 Forbidden" },
+                  { status_code: 199 },
+                  { status_code: 200.5 },
+                  { status_code: true },
+                ];
+                for (const patch of rootErrorPatches) {
+                  const res = runHistory((_, __, E) => [{ ...E, ...patch }]);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // All 6 HTTP status aliases and error on meta
+                const metaErrorPatches: Record<string, unknown>[] = [
+                  { status_code: 403 },
+                  { statusCode: 500 },
+                  { http_status: "403" },
+                  { httpStatus: 503 },
+                  { http_status_code: 401 },
+                  { httpStatusCode: 500 },
+                  { error: explicitError },
+                ];
+                for (const patch of metaErrorPatches) {
+                  const res = runHistory((_, __, E) => [
+                    {
+                      ...E,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        ...patch,
+                      },
+                    },
+                  ]);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // Mixed 200 + error
+                const mixedCases: Array<
+                  (E: Record<string, unknown>) => Record<string, unknown>
+                > = [
+                  (E) => ({
+                    ...E,
+                    status_code: 200,
+                    meta: {
+                      ...(E.meta as Record<string, unknown>),
+                      httpStatusCode: 500,
+                    },
+                  }),
+                  (E) => ({
+                    ...E,
+                    status_code: 200,
+                    error: explicitError,
+                  }),
+                ];
+                for (const wrap of mixedCases) {
+                  const res = runHistory((_, __, E) => [wrap(E)]);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("rejects camelCase, error-only, meta receipt, transport-wrapped, flat, bare, and conflicting-meta error envelopes", () => {
+                const cases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // camelCase envelope
+                  (R, D) => [
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: { requestId: R.requestId, timestamp: R.createdAt },
+                      statusCode: 403,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: { requestId: R.requestId, timestamp: R.createdAt },
+                      error: explicitError,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: R.createdAt,
+                        http_status_code: 500,
+                      },
+                    },
+                  ],
+                  // Error-only envelope (no data, no actionReceipt)
+                  (R) => [
+                    {
+                      error: explicitError,
+                      meta: { request_id: R.requestId, timestamp: R.createdAt },
+                    },
+                  ],
+                  (R) => [
+                    {
+                      status_code: 403,
+                      meta: { request_id: R.requestId },
+                    },
+                  ],
+                  // Receipt on meta.action_receipt
+                  (R, D) => [
+                    {
+                      data: deepToSnake(D),
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(R),
+                        http_status: 500,
+                      },
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      data: deepToSnake(D),
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(R),
+                      },
+                      status_code: 403,
+                    },
+                  ],
+                  // HTTP transport wrapper (object & JSON string)
+                  (_, __, E) => [{ method: "POST", status_code: 403, body: E }],
+                  (_, __, E) => [
+                    { statusCode: 500, response: JSON.stringify(E) },
+                  ],
+                  (_, __, E) => [JSON.stringify({ ...E, status_code: 403 })],
+                  (R, D) => [
+                    {
+                      status_code: 403,
+                      body: deepToSnake({ ...D, actionReceipt: R }),
+                    },
+                  ],
+                  // Flat error record (no meta)
+                  (R) => [
+                    {
+                      status_code: 403,
+                      request_id: R.requestId,
+                      error: explicitError,
+                    },
+                  ],
+                  (R) => [
+                    {
+                      statusCode: 500,
+                      requestId: R.requestId,
+                    },
+                  ],
+                  // Bare object with action_receipt (no meta, no data)
+                  (R, D) => [
+                    {
+                      ...(deepToSnake({ ...D, actionReceipt: R }) as Record<
+                        string,
+                        unknown
+                      >),
+                      status_code: 403,
+                    },
+                  ],
+                  // Conflicting dual-alias meta
+                  (R) => [
+                    {
+                      meta: {
+                        requestId: R.requestId,
+                        request_id: "REQ-OTHER",
+                        timestamp: R.createdAt,
+                      },
+                      status_code: 403,
+                    },
+                  ],
+                ];
+
+                for (const build of cases) {
+                  const res = runHistory(build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("allows 2xx/omitted/null/false envelopes, unrelated failed queries, independent failed retries, distinct failed writes, and unbound errors", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // Omitted status/error
+                  (_, __, E) => [E],
+                  // 2xx statuses
+                  (_, __, E) => [{ ...E, status_code: 200 }],
+                  (_, __, E) => [{ ...E, statusCode: 201 }],
+                  (_, __, E) => [
+                    { ...E, http_status: "200", httpStatusCode: "204" },
+                  ],
+                  (_, __, E) => [
+                    {
+                      ...E,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        httpStatusCode: 200,
+                        status_code: "200",
+                      },
+                    },
+                  ],
+                  // Null / false
+                  (_, __, E) => [{ ...E, status_code: null, error: null }],
+                  (_, __, E) => [{ ...E, error: false }],
+                  // Unrelated failed query
+                  (R) => [
+                    {
+                      status_code: 500,
+                      error: {
+                        code: "UPSTREAM_UNAVAILABLE",
+                        message: "retry",
+                        retryable: true,
+                        trace_id: "TEST-TRACE-QUERY",
+                      },
+                      meta: {
+                        request_id: "REQ-QUERY-500",
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  // Distinguishable independent failed retry (alone)
+                  (R) => [
+                    {
+                      status_code: 403,
+                      error: {
+                        code: "ACTION_NOT_AUTHORIZED",
+                        message: "Action not authorized",
+                        retryable: false,
+                        trace_id: "TEST-TRACE-RETRY",
+                      },
+                      meta: {
+                        request_id: "REQ-RETRY-01",
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  // Independent failed retry alongside succeeding 200 write
+                  (R, __, E) => [
+                    {
+                      status_code: 403,
+                      error: {
+                        code: "ACTION_NOT_AUTHORIZED",
+                        message: "Action not authorized",
+                        retryable: false,
+                        trace_id: "TEST-TRACE-RETRY",
+                      },
+                      meta: {
+                        request_id: "REQ-RETRY-01",
+                        timestamp: R.createdAt,
+                      },
+                    },
+                    { ...E, status_code: 200 },
+                  ],
+                  // Wrapped independent failed retry
+                  (R) => [
+                    {
+                      status_code: 500,
+                      body: {
+                        error: { code: "TEMP" },
+                        meta: {
+                          request_id: "REQ-RETRY-01",
+                          timestamp: R.createdAt,
+                        },
+                      },
+                    },
+                  ],
+                  // Outer independent failed retry nesting succeeding 200 retry
+                  (R, __, E) => [
+                    {
+                      status_code: 500,
+                      meta: {
+                        request_id: "REQ-RETRY-01",
+                        timestamp: R.createdAt,
+                      },
+                      error: { code: "TEMP" },
+                      retry_success: { ...E, status_code: 200 },
+                    },
+                  ],
+                  // Distinct other-action write with its own failed receipt
+                  (R) => [
+                    {
+                      status_code: 500,
+                      error: { code: "RETRY" },
+                      meta: {
+                        request_id: "REQ-ACCEPT-01",
+                        timestamp: R.createdAt,
+                      },
+                      data: {
+                        action_receipt: {
+                          action_id: "REQ-ACCEPT-01",
+                          audit_id: "AUD-ACCEPT-01",
+                          request_id: "REQ-ACCEPT-01",
+                          action_name: "driver_accept_task",
+                          resource_type: R.resourceType,
+                          resource_id: R.resourceId,
+                          actor_id: R.actorId,
+                          status: "failed",
+                          created_at: R.createdAt,
+                        },
+                      },
+                    },
+                  ],
+                  // Unbound error entry without meta, requestId, or actionReceipt
+                  () => [{ status_code: 500, error: { code: "UNRELATED" } }],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistory(build));
+                }
+              });
+            });
+          });
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,
