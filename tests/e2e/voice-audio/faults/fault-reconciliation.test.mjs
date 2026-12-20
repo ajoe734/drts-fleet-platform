@@ -380,6 +380,109 @@ test("durable cancellation and expiry fence fresh and widened schedules, even af
   }
 });
 
+for (const mode of ["sync", "promise"]) {
+  for (const committedAt of [79, 80, 85]) {
+    for (const stamped of [true, false]) {
+      test(`direct cancellation at 25 ms, ${mode} claim at ${committedAt} ms, stamp=${stamped}`, async () => {
+        const h = harness(stamped ? undefined : createOfflineFaultStore());
+        const { claim } = h.store;
+        const gate = Promise.withResolvers();
+        const deadline = Promise.withResolvers();
+        const insert = (row) => {
+          h.advance(committedAt);
+          if (committedAt >= 80) deadline.resolve(committedAt);
+          return claim(row);
+        };
+        h.store.claim =
+          mode === "sync"
+            ? insert
+            : (row) => gate.promise.then(() => insert(row));
+        h.advance(25);
+        const ledger = h.restart();
+        const record = cancelFault(ledger, "run", schedule(), 25, "abort");
+        const bounded =
+          mode === "sync"
+            ? awaitFaultSettlement(record, deadline.promise)
+            : record.promise;
+        gate.resolve();
+        await bounded;
+        await record.promise;
+        const row = h.store.read(record.key);
+        assert.equal(row.atMs, 25);
+        assert.equal(row.committedAtMs, stamped ? committedAt : undefined);
+        assert.equal(row.action, "cancelled");
+        assert.equal(record.error, null);
+        const timely = stamped && committedAt < 80;
+        if (timely) {
+          assert.equal(record.status, "cancelled");
+          assert.equal(record.reason, "abort");
+          assert.equal(record.settledAtMs, 25);
+          assert.equal(record.cleanup, "clean");
+        } else {
+          assert.notEqual(record.cleanup, "clean");
+        }
+        h.advance(85);
+        sweepFaultLedger(ledger, 85);
+        assert.equal(record.cleanup, timely ? "clean" : "timeout");
+        for (const current of [ledger, h.restart()]) {
+          const replay = await h.send({ ledger: current }).promise;
+          assert.equal(replay.status, "cancelled");
+          assert.equal(replay.cleanup, timely ? "clean" : "timeout");
+          assert.equal(replay.settledAtMs, 25);
+          assert.equal(replay.dispatchedAtMs, null);
+        }
+        assert.deepEqual(h.store.read(record.key), row);
+        assert.equal(h.calls.length, 0);
+      });
+    }
+  }
+
+  test(`cancellation during the first ${mode} read persists the original decision`, async () => {
+    const h = harness();
+    const { read } = h.store;
+    const gate = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const cancel = () => {
+      h.advance(25);
+      return cancelFault(ledger, "run", schedule(), 25, "abort");
+    };
+    let first = true;
+    h.store.read = (key) => {
+      const row = read(key);
+      if (!first) return row;
+      first = false;
+      if (mode === "promise") {
+        entered.resolve();
+        return gate.promise;
+      }
+      cancel();
+      h.advance(55);
+      return row;
+    };
+    const ledger = h.restart();
+    const record = h.send({ ledger });
+    if (mode === "promise") {
+      await entered.promise;
+      assert.equal(cancel(), record);
+      h.advance(55);
+      gate.resolve(null);
+    }
+    await record.promise;
+    const row = read(record.key);
+    assert.equal(row.action, "cancelled");
+    assert.equal(row.atMs, 25);
+    assert.equal(row.committedAtMs, 55);
+    h.advance(85);
+    for (const result of [record, await h.send().promise]) {
+      assert.equal(result.status, "cancelled");
+      assert.equal(result.cleanup, "clean");
+      assert.equal(result.settledAtMs, 25);
+      assert.equal(result.dispatchedAtMs, null);
+    }
+    assert.equal(h.calls.length, 0);
+  });
+}
+
 test("cancel, sweep or expiry during asynchronous claim cannot leak a dispatch", async () => {
   for (const cutoff of [25, 70, 80]) {
     const store = createOfflineFaultStore();
