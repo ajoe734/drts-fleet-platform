@@ -483,6 +483,32 @@ for (const mode of ["sync", "promise"]) {
   });
 }
 
+test("direct cancellation without a clock needs an observation before cleanup", async () => {
+  for (const observedAt of [79, 80, 85]) {
+    const h = harness(createOfflineFaultStore());
+    h.advance(25);
+    const ledger = h.restart();
+    const original = await cancelFault(ledger, "run", schedule(), 25).promise;
+    // A second caller can also encounter the unstamped stop on its first read.
+    const second = h.restart();
+    const replay = await cancelFault(second, "run", schedule(), 25).promise;
+    for (const record of [original, replay]) {
+      assert.equal(record.status, "cancelled");
+      assert.equal(record.cleanup, "pending");
+    }
+    h.advance(observedAt);
+    const report = sweepFaultLedger(ledger, observedAt);
+    const timely = observedAt === 79;
+    assert.deepEqual(timely ? report.clean : report.timedOut, [original.key]);
+    assert.equal(await h.send({ ledger: second }).promise, replay);
+    for (const record of [original, replay]) {
+      assert.equal(record.cleanup, timely ? "clean" : "timeout");
+      assert.equal(record.settledAtMs, 25);
+    }
+    assert.equal(h.calls.length, 0);
+  }
+});
+
 test("cancel, sweep or expiry during asynchronous claim cannot leak a dispatch", async () => {
   for (const cutoff of [25, 70, 80]) {
     const store = createOfflineFaultStore();
