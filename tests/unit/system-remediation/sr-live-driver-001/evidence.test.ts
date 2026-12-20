@@ -6546,6 +6546,17 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         });
 
         describe("unverified operations readback", () => {
+          it.each(["ops_action", "opsAction"])(
+            "requires the hashed attachment even for an identical %s copy",
+            (key) => {
+              const result = runRound9Case((bundle) => {
+                const copy = makeOpsReadback(bundle.scenarios[2]!);
+                Object.assign(bundle, { server_readback: { [key]: copy } });
+              });
+              expectRejected(result, "UNEXPECTED_OPS_READBACK");
+            },
+          );
+
           it.each([2, 4])(
             "rejects a failed duplicate on scenario row %i",
             (index) => {
