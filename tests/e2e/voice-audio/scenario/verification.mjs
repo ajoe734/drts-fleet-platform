@@ -1128,6 +1128,34 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         event.entityKind === "task" &&
         event.durableCommitCount === 1,
     )?.event;
+    // A single durable task may have one original submission and later
+    // same-tool replays. A replay cannot predate the durable receipt, and a
+    // projected request list must account for every recorded request (not
+    // just the original one). Missing projections remain optional.
+    const operationResults = [...completed.values()].filter(
+      (tool) => tool.operationIdHash === response.operationIdHash,
+    );
+    const operationReplays = operationResults.filter(
+      (tool) => tool.outcome === "replayed",
+    );
+    const operationRequests = [
+      ...responseRequestIds,
+      ...operationReplays.flatMap((tool) => {
+        const start = started.get(tool.toolCallIdHash);
+        return [start?.requestIdHash, tool.requestIdHash].filter(
+          (id) => id !== undefined,
+        );
+      }),
+    ];
+    const roundRequests = new Set(
+      [
+        ...responseRequestIds,
+        taskReceipt?.originatingRequestIdHash,
+        ...(Array.isArray(taskReceipt?.requestIdHashes)
+          ? taskReceipt.requestIdHashes
+          : []),
+      ].filter((id) => id !== undefined),
+    );
     if (
       !callbackPreparation ||
       !presentation ||
@@ -1169,8 +1197,8 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
             (Array.isArray(event.requestIdHashes) &&
               event.requestIdHashes.length > 0 &&
               event.requestIdHashes.every((id) =>
-                responseRequestIds.length > 0
-                  ? responseRequestIds.includes(id)
+                operationRequests.length > 0
+                  ? operationRequests.includes(id)
                   : !foreignRequests.has(id),
               ))) &&
           event.atMs >= decision.event.atMs &&
@@ -1182,16 +1210,24 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           event.operationIdHash === response.operationIdHash &&
           event.entityKind === "order",
       ) ||
-      // A different tool cannot use the same durable operation before the
-      // callback was proposed, even if the receipt itself is unique.
-      [...completed.values()].some(
+      // An operation has exactly one submission. Replays must be responses
+      // to that operation after its receipt, never identity/prepare tools.
+      operationResults.some(
         (tool) =>
           tool !== response &&
-          tool.outcome === "committed" &&
-          tool.operationIdHash === response.operationIdHash,
+          (tool.outcome === "committed" ||
+            (tool.outcome === "replayed" &&
+              (started.get(tool.toolCallIdHash)?.name !==
+                "respond_to_confirmation" ||
+                tool.atMs < taskReceipt?.atMs))),
       ) ||
-      // A second receipt explicitly tied to this round (by proposal or by
-      // the matched task receipt's origin) is another business side effect.
+      (taskReceipt?.requestIdHashes !== undefined &&
+        operationRequests.some(
+          (id) => !taskReceipt.requestIdHashes.includes(id),
+        )) ||
+      // A second receipt linked by proposal or ANY recorded request in
+      // either receipt cannot be attributed to independent prior work. Its
+      // origin need not equal the task's origin: a request list can link it.
       receipts.some(
         ({ event }) =>
           event !== taskReceipt &&
@@ -1200,13 +1236,12 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
             event.proposalIdHash === readback.event.proposalIdHash &&
             (event.proposalVersion === undefined ||
               event.proposalVersion === readback.event.proposalVersion)) ||
-            (event.originatingRequestIdHash !== undefined &&
-              (event.originatingRequestIdHash ===
-                taskReceipt?.originatingRequestIdHash ||
-                (Array.isArray(taskReceipt?.requestIdHashes) &&
-                  taskReceipt.requestIdHashes.includes(
-                    event.originatingRequestIdHash,
-                  ))))),
+            [
+              event.originatingRequestIdHash,
+              ...(Array.isArray(event.requestIdHashes)
+                ? event.requestIdHashes
+                : []),
+            ].some((id) => id !== undefined && roundRequests.has(id))),
       )
     )
       return null;
@@ -1291,6 +1326,35 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     ) {
       // A newly accepted identity/callback/other AI tool may not own an order
       // during handoff_wait; unrelated receipts from older work remain valid.
+      return true;
+    } else if (
+      event.type === "tool_call_started" &&
+      event.name === "prepare_callback" &&
+      [...waits.values()].some(
+        (wait) => wait.connected || event.atMs < wait.deadlineMs,
+      ) &&
+      (() => {
+        const result = completed.get(event.toolCallIdHash);
+        return (
+          ["committed", "replayed"].includes(result?.outcome) ||
+          result?.operationIdHash !== undefined ||
+          receipts.some(
+            ({ event: receipt }) =>
+              receipt.entityKind === "task" &&
+              receipt.atMs >= event.atMs &&
+              ((result?.operationIdHash !== undefined &&
+                receipt.operationIdHash === result.operationIdHash) ||
+                [event.requestIdHash, result?.requestIdHash].some(
+                  (id) =>
+                    id !== undefined &&
+                    (receipt.originatingRequestIdHash === id ||
+                      receiptContainsRequest(receipt, id)),
+                )),
+          )
+        );
+      })()
+    ) {
+      // Preparation may propose a callback, never create its durable task.
       return true;
     } else if (
       event.type === "tool_call_started" &&

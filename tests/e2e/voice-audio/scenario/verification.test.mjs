@@ -10858,6 +10858,126 @@ test("Codex 9daa327: H10 rounds cannot reuse playback, utterance or receipt iden
   }
 });
 
+test("Codex b841fad: H10 callback receipt ownership excludes other operations", () => {
+  const extra = {
+    type: "receipt_committed",
+    atMs: 83,
+    callIdHash: "A",
+    operationIdHash: "other",
+    receiptIdHash: "different",
+    entityKind: "task",
+    durableCommitCount: 1,
+  };
+  for (const [kind, valid] of [
+    ["base", true],
+    ["prior", true],
+    ["task", false],
+    ["order", false],
+    ["origin", false],
+  ]) {
+    const e = reviewCallbackBaseline();
+    const at = (t) => e.find((x) => x.atMs === t);
+    if (kind === "order") {
+      delete at(80).requestIdHash;
+      delete at(84).requestIdHash;
+    }
+    if (["prior", "task", "order"].includes(kind))
+      e.push({
+        ...extra,
+        entityKind: kind === "order" ? "order" : "task",
+        originatingRequestIdHash: "prior",
+        requestIdHashes: ["prior", kind === "prior" ? "priorRetry" : "cbreq"],
+      });
+    if (kind === "origin") {
+      delete at(83).originatingRequestIdHash;
+      delete at(83).requestIdHashes;
+      e.push({
+        ...extra,
+        originatingRequestIdHash: "cbreq",
+        requestIdHashes: ["cbreq"],
+      });
+    }
+    assertReviewResult(e, "VA-H10", valid, kind);
+  }
+});
+
+test("Codex b841fad: H10 prepare retries cannot commit a task before confirmation", () => {
+  for (const [kind, valid] of [
+    ["prepare", false],
+    ["linked", false],
+    ["committed without receipt", false],
+    ["retry", true],
+  ]) {
+    const e = reviewCallbackBaseline();
+    e.push(
+      ...toolPair(
+        "A",
+        "early",
+        "prepare_callback",
+        21,
+        24,
+        kind === "prepare" || kind === "committed without receipt"
+          ? "committed"
+          : "succeeded",
+        {
+          requestIdHash: "early",
+          ...(kind !== "retry" &&
+            kind !== "linked" && { operationIdHash: "other" }),
+        },
+      ),
+    );
+    if (kind === "prepare" || kind === "linked")
+      e.push({
+        type: "receipt_committed",
+        atMs: 23,
+        callIdHash: "A",
+        operationIdHash: "other",
+        receiptIdHash: "different",
+        entityKind: "task",
+        durableCommitCount: 1,
+        originatingRequestIdHash: "early",
+        requestIdHashes: ["early"],
+      });
+    assertReviewResult(e, "VA-H10", valid, kind);
+  }
+});
+
+test("Codex b841fad: H10 only same-tool post-commit replay matches recorded requests", () => {
+  for (const [kind, valid] of [
+    ["foreign", false],
+    ["early replay", false],
+    ["full", true],
+    ["incomplete", false],
+    ["absent", true],
+  ]) {
+    const e = reviewCallbackBaseline();
+    const at = (t) => e.find((x) => x.atMs === t);
+    if (kind === "foreign")
+      Object.assign(at(13), { outcome: "replayed", operationIdHash: "cb" });
+    else {
+      e.push(
+        ...toolPair(
+          "A",
+          "retry",
+          "respond_to_confirmation",
+          kind === "early replay" ? 77 : 91,
+          kind === "early replay" ? 78 : 92,
+          "replayed",
+          {
+            operationIdHash: "cb",
+            confirmationDecision: "confirm",
+            requestIdHash: "cb-retry",
+          },
+        ),
+      );
+      if (kind === "full" || kind === "early replay")
+        at(83).requestIdHashes.push("cb-retry");
+      if (kind === "absent") delete at(83).requestIdHashes;
+    }
+    assertReviewResult(e, "VA-H10", valid, kind);
+  }
+});
+
 test("Codex a7177e5: malformed H08/H05 receipt lists yield structured results", async () => {
   for (const validList of [false, true]) {
     const e = reviewH08().filter((x) => x.atMs < 20);
