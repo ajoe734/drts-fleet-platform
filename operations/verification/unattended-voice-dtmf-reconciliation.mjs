@@ -15,6 +15,14 @@
  * Never derive them from scenario position, cost rows or nearby timestamps.
  * Missing external exports/pins leave the operation unverified. Caller-supplied
  * keys can only demonstrate offline consistency, never live acceptance.
+ *
+ * The sender attests an actual emission and expected_outcome (booked or
+ * handoff_human). The receiver references that emission and attests the
+ * expected key comparison, stripping the digit from PbxCarrierDtmfEvent.
+ * The application references that receipt and attests the resulting outcome.
+ * Booking also needs the same completed readback and snapshot on both sides.
+ * stdout reports the verified prefix only. Exit 0 means offline consistency
+ * for that single operation. Exit 1 leaves the chain unverified.
  */
 import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
@@ -154,7 +162,7 @@ function fingerprint(key) {
   return digest(key.export({ type: "spki", format: "der" }));
 }
 
-function readEvents({ observations, registry, env }) {
+function eventReader({ observations, registry, env, report }) {
   const bundle = readJson(observations);
   requireEvidence(
     fields(bundle, ["schema_version", "events"]) &&
@@ -179,10 +187,15 @@ function readEvents({ observations, registry, env }) {
         stages.includes(item.stage) &&
         !events.has(item.stage),
     );
+    events.set(item.stage, item);
+  }
+  // Verify in causal order regardless of input order. A missing application
+  // signature cannot discard a separately attested send and receipt.
+  return (stage, requiredFields) => {
+    const item = events.get(stage);
+    requireEvidence(item);
     const key = publicKey(
-      process.env[
-        `UNATTENDED_VOICE_DTMF_${item.stage.toUpperCase()}_PUBLIC_KEY`
-      ],
+      process.env[`UNATTENDED_VOICE_DTMF_${stage.toUpperCase()}_PUBLIC_KEY`],
     );
     const id = fingerprint(key);
     requireEvidence(!keys.has(id));
@@ -197,21 +210,24 @@ function readEvents({ observations, registry, env }) {
     );
     const event = JSON.parse(raw.toString("utf8"));
     requireEvidence(
-      event.stage === item.stage &&
+      fields(event, [...common, ...requiredFields]) &&
+        event.stage === stage &&
         opaque(event.sourceEventId) &&
         !ids.has(event.sourceEventId),
     );
     ids.add(event.sourceEventId);
-    events.set(item.stage, event);
-  }
-  return events;
+    const time = timestamp(event.occurredAt);
+    requireEvidence(
+      time >= timestamp(report.started_at) &&
+        time <= timestamp(report.finished_at),
+    );
+    return event;
+  };
 }
 
 const leg = ["sessionId", "carrierChannelId", "carrierLegId", "asteriskId"];
-const common = [
-  "stage",
-  "sourceEventId",
-  "occurredAt",
+const binding = [
+  "expected_outcome",
   "candidate_sha",
   "authorization_sha256",
   "run",
@@ -226,11 +242,7 @@ const common = [
   "input_audio_sha256",
   ...leg,
 ];
-const extra = {
-  sent: ["expected_outcome"],
-  received: ["sentEventId", "durationMs", "matchesExpectedDigit", "replay"],
-  operation: ["receivedEventId", "outcome"],
-};
+const common = ["stage", "sourceEventId", "occurredAt", ...binding];
 const prompt = ["readbackPlaybackId", "snapshotHash", "playbackCompletedAt"];
 
 function timestamp(value) {
@@ -271,40 +283,28 @@ function resolveCall(event, { registry, result, report }) {
 }
 
 function reconcile(context, output) {
-  const events = readEvents(context);
-  const sent = events.get("sent");
-  const received = events.get("received");
-  const operation = events.get("operation");
-  const booking = sent?.expected_outcome === "booked";
-  const { report } = context;
-  for (const [stage, event] of events) {
-    requireEvidence(
-      fields(event, [
-        ...common,
-        ...extra[stage],
-        ...(booking && stage !== "sent" ? prompt : []),
-      ]),
-    );
-    resolveCall(event, context);
-    const time = timestamp(event.occurredAt);
-    requireEvidence(
-      time >= timestamp(report.started_at) &&
-        time <= timestamp(report.finished_at),
-    );
-  }
-  if (!sent) return;
+  const read = eventReader(context);
+  const sent = read("sent", []);
   const measured = resolveCall(sent, context);
+  const booking = sent.expected_outcome === "booked";
   requireEvidence(booking || sent.expected_outcome === "handoff_human");
   output.sent = "observed";
-  if (!received) return;
-  const sameLeg = (event) =>
-    event.call_id === sent.call_id &&
-    leg.every((name) => event[name] === sent[name]);
+
+  const sameCall = (event) =>
+    binding.every((name) => isDeepStrictEqual(event[name], sent[name]));
+  const readback = booking ? prompt : [];
+  const received = read("received", [
+    "sentEventId",
+    "durationMs",
+    "matchesExpectedDigit",
+    "replay",
+    ...readback,
+  ]);
   // PbxCarrierDtmfEvent.occurredAt marks the END of the tone. Check
   // the start against both the sending observation and readback boundary.
   const onset = timestamp(received.occurredAt) - received.durationMs;
   requireEvidence(
-    sameLeg(received) &&
+    sameCall(received) &&
       received.sentEventId === sent.sourceEventId &&
       /^asterisk-dtmf:[a-f0-9]{64}$/.test(received.sourceEventId) &&
       Number.isSafeInteger(received.durationMs) &&
@@ -318,7 +318,7 @@ function reconcile(context, output) {
       opaque(received.readbackPlaybackId) &&
         typeof received.snapshotHash === "string" &&
         /^[a-f0-9]{64}$/.test(received.snapshotHash) &&
-        playback >= timestamp(report.started_at) &&
+        playback >= timestamp(context.report.started_at) &&
         playback < timestamp(sent.occurredAt),
     );
   }
@@ -328,9 +328,13 @@ function reconcile(context, output) {
     return;
   }
   output.received = "observed";
-  if (!operation) return;
+  const operation = read("operation", [
+    "receivedEventId",
+    "outcome",
+    ...readback,
+  ]);
   requireEvidence(
-    sameLeg(operation) &&
+    sameCall(operation) &&
       operation.receivedEventId === received.sourceEventId &&
       timestamp(operation.occurredAt) > timestamp(received.occurredAt) &&
       (!booking || prompt.every((name) => operation[name] === received[name])),

@@ -43,7 +43,7 @@ function write(name: string, value: unknown) {
 
 // Generate only the external artifacts. Run the unmodified hosted verifier
 // over the repository's complete holdout, both ledgers and per-call receipts.
-function fixture(outcome = "booked") {
+function fixture(outcome = "booked", native = false) {
   const authority = pair(),
     executor = pair(),
     trust = pair();
@@ -69,8 +69,17 @@ function fixture(outcome = "booked") {
     run_id: "123",
     run_attempt: 2,
   };
+  const models = input("models-profiles.json");
+  const catalog = native
+    ? {
+        tool_catalog_sha256: sha(
+          JSON.stringify(JSON.parse(models.toString()).tools_catalog.tools),
+        ),
+      }
+    : {};
   const profile = {
-    id: "twm_llm_twm",
+    ...catalog,
+    id: native ? "openai_realtime" : "twm_llm_twm",
     topology: "gateway_sip",
     runtime_profile_sha256: sha("runtime"),
   };
@@ -80,8 +89,8 @@ function fixture(outcome = "booked") {
     environment: "isolated-pstn",
     run,
     holdout_sha256: sha(holdout),
-    policy_sha256: sha(input("models-profiles.json")),
-    load_multiplier: 1.5,
+    policy_sha256: sha(models),
+    load_multiplier: native ? 1 : 1.5,
   };
   const audio = Object.fromEntries(ids.map((id) => [id, sha(id)]));
   const approval = {
@@ -106,6 +115,7 @@ function fixture(outcome = "booked") {
   }));
   const drill = { succeeded: true, elapsed_ms: 100 };
   const measurements = {
+    ...catalog,
     cases: calls.map(({ scenario_id, input_audio_sha256 }) => ({
       scenario_id,
       input_audio_sha256,
@@ -217,7 +227,7 @@ function fixture(outcome = "booked") {
     "--expected-sha",
     base.candidate_sha,
     "--load-multiplier",
-    "1.5",
+    String(base.load_multiplier),
     "--authorization-ref",
     approval.authorization_ref,
     "--hosted-authorization",
@@ -273,5 +283,325 @@ describe("UV-EXEC-028-DEV offline DTMF", () => {
       verified_profile_ids: ["twm_llm_twm"],
     });
     expect(verified).not.toHaveProperty("dtmf");
+  });
+});
+
+const cli = join(
+  root,
+  "operations/verification/unattended-voice-dtmf-reconciliation.mjs",
+);
+const stages = ["sent", "received", "operation"] as const;
+type Stage = (typeof stages)[number];
+const offline = {
+  mode: "offline_dtmf_reconciliation",
+  synthetic_or_offline: true,
+  scoring_status: "pending_source_verification",
+};
+
+function scenario(expected = "booked", measured = expected, native = false) {
+  const f = fixture(measured, native);
+  const keys = { sent: pair(), received: pair(), operation: pair() };
+  for (const stage of stages) {
+    f.env[`UNATTENDED_VOICE_DTMF_${stage.toUpperCase()}_PUBLIC_KEY`] = pem(
+      keys[stage].publicKey,
+    );
+  }
+  const common = {
+    ...f.binding,
+    ...f.calls[0]!,
+    batch_id: f.batch_id,
+    report_sha256: sha(JSON.stringify(f.report)),
+    load_multiplier: f.report.load_multiplier,
+    expected_outcome: expected,
+    sessionId: "synthetic-session",
+    carrierChannelId: "synthetic-channel",
+    carrierLegId: "synthetic-leg",
+    asteriskId: "synthetic-pbx",
+  };
+  const prompt =
+    expected === "booked"
+      ? {
+          readbackPlaybackId: "synthetic-playback",
+          snapshotHash: sha("snapshot"),
+          playbackCompletedAt: f.at(500),
+        }
+      : {};
+  const sent = {
+    ...common,
+    stage: "sent",
+    sourceEventId: "synthetic-send",
+    occurredAt: f.at(1000),
+  };
+  const received = {
+    ...common,
+    ...prompt,
+    stage: "received",
+    sourceEventId: "asterisk-dtmf:" + sha("synthetic-receipt"),
+    occurredAt: f.at(1250),
+    sentEventId: sent.sourceEventId,
+    matchesExpectedDigit: true,
+    replay: false,
+    durationMs: 100,
+  };
+  const operation = {
+    ...common,
+    ...prompt,
+    stage: "operation",
+    sourceEventId: "synthetic-application",
+    occurredAt: f.at(1300),
+    receivedEventId: received.sourceEventId,
+    outcome: expected,
+  };
+  const events = { sent, received, operation };
+  const signed = (stage: Stage) => ({
+    stage,
+    ...envelope(events[stage], keys[stage].privateKey),
+  });
+  function check(
+    items = stages.map(signed),
+    extra: string[] = [],
+    exitCode = 1,
+  ) {
+    const file = write("observations", { schema_version: 1, events: items });
+    const run = f.invoke(cli, [...f.args, "--observations", file, ...extra]);
+    expect(run.stderr).toBe("");
+    expect(run.status, run.stdout).toBe(exitCode);
+    const result = JSON.parse(run.stdout);
+    expect(result).toMatchObject({
+      ...offline,
+      status: exitCode === 0 ? "consistent" : "unverified",
+    });
+    expect(Object.keys(result).sort()).toEqual(
+      [...Object.keys(offline), "status", ...stages].sort(),
+    );
+    expect(run.stdout).not.toMatch(
+      /synthetic-|asterisk-dtmf|recording|digit|phone|AUTH-UV|live|acceptance/i,
+    );
+    return result;
+  }
+  return { ...f, keys, events, signed, check };
+}
+
+describe("independently signed, de-identified operation projections", () => {
+  it.each(["booked", "handoff_human"])(
+    "checks one %s operation without scoring or disclosing the inputs",
+    (expected) => {
+      const f = scenario(expected);
+      expect(f.check(stages.map(f.signed).reverse(), [], 0)).toEqual({
+        ...offline,
+        status: "consistent",
+        sent: "observed",
+        received: "observed",
+        operation: "matched",
+      });
+    },
+  );
+
+  it("binds a native profile with the committed tool catalog at nominal load", () => {
+    const f = scenario("booked", "booked", true);
+    expect(
+      f.check(undefined, ["--candidate", "openai_realtime"], 0).operation,
+    ).toBe("matched");
+  });
+
+  it("keeps the unchanged three-drill report unverified without observations", () => {
+    const f = scenario();
+    const run = f.invoke(cli, f.args);
+    expect(run.status).toBe(1);
+    expect(run.stderr).toBe("");
+    expect(JSON.parse(run.stdout)).toEqual({
+      ...offline,
+      status: "unverified",
+      sent: "unverified",
+      received: "unverified",
+      operation: "unverified",
+    });
+  });
+
+  it.each(stages)("requires the %s event", (stage) => {
+    const f = scenario();
+    const result = f.check(stages.filter((s) => s !== stage).map(f.signed));
+    expect(result[stage]).toBe("unverified");
+    if (stage !== "sent") expect(result.sent).toBe("observed");
+    if (stage === "operation") expect(result.received).toBe("observed");
+  });
+
+  const conflicts = [
+    [
+      "run",
+      {
+        repository: "ajoe734/drts-fleet-platform",
+        workflow_sha: "b".repeat(40),
+        run_id: "123",
+        run_attempt: 3,
+      },
+    ],
+    ["candidate_sha", "f".repeat(40)],
+    ["authorization_sha256", sha("other")],
+    ["load_multiplier", 1],
+    ["candidate_id", "gemini_live"],
+    ["runtime_profile_sha256", sha("other")],
+    ["measurement_sha256", sha("other")],
+    ["report_sha256", sha("other")],
+    ["batch_id", "batch-b"],
+    ["call_id", "unknown"],
+    ["scenario_id", "UV-HOLD-099"],
+    ["input_audio_sha256", sha("other")],
+  ] as const;
+  it.each([
+    ...conflicts,
+    ["sessionId", "other"],
+    ["carrierChannelId", "other"],
+    ["carrierLegId", "other"],
+    ["asteriskId", "other"],
+    ["sentEventId", "another-send"],
+    ["sourceEventId", "voice-speech:synthetic"],
+    ["expected_outcome", "handoff_human"],
+    ["replay", true],
+    ["durationMs", 0],
+    ["durationMs", 251],
+    ["occurredAt", "invalid"],
+    ["carrierLegId", undefined],
+    ["call_id", undefined],
+    ["matchesExpectedDigit", undefined],
+  ] as const)(
+    "rejects a re-signed conflicting or missing %s",
+    (name, value) => {
+      const f = scenario();
+      Object.assign(f.events.received, { [name]: value });
+      f.check();
+    },
+  );
+
+  it.each(["workflow_sha", "run_id", "run_attempt", "repository"])(
+    "binds run.%s",
+    (key) => {
+      const f = scenario();
+      f.events.operation.run = {
+        ...f.binding.run,
+        [key]: key === "run_attempt" ? 1 : "other",
+      };
+      f.check();
+    },
+  );
+
+  it("rejects another actual approved call with its own correct scenario/audio", () => {
+    const f = scenario();
+    Object.assign(f.events.operation, f.calls[1]);
+    f.check();
+  });
+  it.each(conflicts)(
+    "checks a unanimous but unapproved %s against the actual hosted artifacts",
+    (field, value) => {
+      const f = scenario();
+      for (const event of Object.values(f.events))
+        Object.assign(event, { [field]: value });
+      expect(f.check().sent).toBe("unverified");
+    },
+  );
+  it("requires the received event even with the same call, result and timestamps", () => {
+    const f = scenario();
+    f.events.operation.receivedEventId = "asterisk-dtmf:" + sha("another");
+    f.check();
+  });
+  it("refuses duplicate stages even when event IDs differ", () => {
+    const f = scenario();
+    const first = f.signed("sent");
+    f.events.sent.sourceEventId = "other-send";
+    f.check([first, f.signed("sent"), f.signed("received")]);
+  });
+  it("refuses reused event IDs and replayed envelopes", () => {
+    const f = scenario();
+    f.events.operation.sourceEventId = f.events.sent.sourceEventId;
+    f.check();
+    f.check([...stages.map(f.signed), f.signed("received")]);
+  });
+  it("requires a readback completed before sending and a matching prompt at confirmation", () => {
+    const f = scenario();
+    Object.assign(f.events.operation, { snapshotHash: sha("other") });
+    f.check();
+    for (const event of [f.events.received, f.events.operation])
+      Object.assign(event, {
+        snapshotHash: sha("snapshot"),
+        playbackCompletedAt: f.at(1000),
+      });
+    f.check();
+  });
+  it.each([1200, 1250, 40001])(
+    "rejects effect time %s outside causal order or report window",
+    (ms) => {
+      const f = scenario();
+      f.events.operation.occurredAt = f.at(ms);
+      f.check();
+    },
+  );
+  it("distinguishes a different received key from an unobserved result", () => {
+    const f = scenario();
+    f.events.received.matchesExpectedDigit = false;
+    expect(f.check()).toMatchObject({
+      sent: "observed",
+      received: "mismatch",
+      operation: "unverified",
+    });
+  });
+  it("requires the actual effect and the signed hosted outcome to match the expected operation", () => {
+    const f = scenario();
+    f.events.operation.outcome = "handoff_human";
+    expect(f.check()).toMatchObject({
+      sent: "observed",
+      received: "observed",
+      operation: "mismatch",
+    });
+    expect(scenario("booked", "safely_terminated").check().operation).toBe(
+      "mismatch",
+    );
+  });
+
+  it("cannot establish call identity from the report or matching event claims without the registry", () => {
+    const f = scenario();
+    delete f.env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY;
+    expect(f.check().sent).toBe("unverified");
+  });
+
+  it("does not trust caller assertions, unknown keys, or missing independent sources", () => {
+    const f = scenario();
+    f.keys.operation = pair();
+    f.check();
+    delete f.env.UNATTENDED_VOICE_DTMF_OPERATION_PUBLIC_KEY;
+    expect(f.check()).toMatchObject({
+      sent: "observed",
+      received: "observed",
+      operation: "unverified",
+    });
+  });
+  it("rejects correctly signed events under a billing or shared stage identity", () => {
+    const f = scenario();
+    for (const key of [f.sources.carrier, f.keys.received, f.executor]) {
+      f.keys.operation = key;
+      f.env.UNATTENDED_VOICE_DTMF_OPERATION_PUBLIC_KEY = pem(key.publicKey);
+      f.check();
+    }
+  });
+  it("does not take live options or accept unverified reports or absent per-call sources", () => {
+    const f = scenario();
+    f.check(undefined, ["--mode", "live"]);
+    f.check(undefined, ["--candidate", "gemini_live"]);
+    f.check(undefined, ["--load-multiplier", "1"]);
+    write("report", envelope(f.report, pair().privateKey));
+    f.check();
+    write("report", envelope(f.report, f.executor.privateKey));
+    write("carrier", { schema_version: 1, receipts: [] });
+    f.check();
+  });
+  it("rejects raw or unknown fields and keeps stdout and stderr redacted", () => {
+    const f = scenario();
+    Object.assign(f.events.received, {
+      digit: "synthetic-digit",
+      phone: "synthetic-phone",
+      recording: "synthetic-recording",
+    });
+    f.check();
+    write("report", "synthetic-bad-report");
+    f.check();
   });
 });
