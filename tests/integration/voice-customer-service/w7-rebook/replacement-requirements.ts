@@ -1,9 +1,18 @@
-import { ok, strictEqual } from "node:assert/strict";
-import type {
-  BookingQualification,
-  BookingRequirements,
+import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import {
+  bookingRequirementsSchema,
+  voiceOrdinaryRuntimeMappingSchema,
+  type BookingQualification,
+  type BookingRequirements,
 } from "@drts/contracts";
 import type { Pool } from "pg";
+import { computePayloadHash } from "../../../../apps/api/src/common/idempotency/canonical-json";
+import type { VoiceProposalRecord } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import {
+  assertRebookOperationProjections,
+  type RebookProjectionObservation,
+} from "./operation-projection";
 import {
   classifyRebookOperations,
   readRebookOperations,
@@ -69,5 +78,230 @@ export async function readReplacementSnapshot(
     return { rows, detail: result.rows[0]! };
   } finally {
     client.release(!committed);
+  }
+}
+
+type PreparedReplacement = Pick<
+  VoiceProposalRecord,
+  | "voiceSessionId"
+  | "operationRef"
+  | "intentId"
+  | "taskRef"
+  | "effect"
+  | "status"
+  | "resourceRefs"
+  | "payload"
+  | "payloadHash"
+  | "policyVersion"
+>;
+
+/** Capture #3887's verified prepare_booking proposal BEFORE either answer.
+ * Use findProposalByRef and sessionRepository.findAssertedCallerPhone. The
+ * selected product is rebook.product, not the optional productPreference. */
+export function captureReplacementPlan(
+  keys: RebookKeys,
+  proposal: PreparedReplacement,
+  callerPhone: string | null,
+) {
+  const { payload } = proposal;
+  strictEqual(proposal.status, "prepared", "replacement already answered");
+  strictEqual(proposal.effect, "create_booking", "replacement effect");
+  strictEqual(proposal.voiceSessionId, keys.session.sid, "proposal session");
+  strictEqual(proposal.intentId, keys.replacement.intentId, "proposal intent");
+  strictEqual(
+    proposal.operationRef,
+    keys.replacement.operationRef,
+    "proposal operation",
+  );
+  deepStrictEqual(
+    proposal.resourceRefs,
+    [keys.originalOrderId],
+    "proposal target",
+  );
+  strictEqual(
+    proposal.payloadHash,
+    computePayloadHash(payload),
+    "proposal payload",
+  );
+  const binding = payload.rebook as Record<string, unknown> | undefined;
+  ok(
+    binding &&
+      binding.bookingRef === keys.originalOrderId &&
+      binding.callId === keys.session.callId,
+    "replacement binding",
+  );
+  const product =
+    voiceOrdinaryRuntimeMappingSchema.shape.serviceProductCode.parse(
+      binding.product,
+    );
+  const { qualificationHash } = binding;
+  ok(
+    typeof qualificationHash === "string" && qualificationHash.trim(),
+    "qualification hash",
+  );
+  ok(callerPhone && callerPhone.trim(), "missing asserted caller");
+  const scope = payload.qualificationScope as
+    | Record<string, unknown>
+    | undefined;
+  ok(
+    typeof scope?.resourceScopeId === "string" &&
+      scope.resourceScopeId.trim() &&
+      typeof scope.scopeVersion === "number" &&
+      Number.isSafeInteger(scope.scopeVersion),
+    "qualification scope",
+  );
+  strictEqual(payload.passengerCount, 6, "six passengers required");
+  const capabilities =
+    bookingRequirementsSchema.shape.requiredCapabilities.parse(
+      payload.requiredCapabilities,
+    );
+  ok(capabilities.includes("wheelchair"), "wheelchair required");
+  return {
+    keys: structuredClone(keys),
+    taskRef: proposal.taskRef,
+    product,
+    scopeId: scope.resourceScopeId,
+    scopeVersion: scope.scopeVersion,
+    policyVersion: proposal.policyVersion,
+    passengerCount: payload.passengerCount,
+    capabilities,
+    qualificationHash,
+    callerPhone,
+  };
+}
+
+type Plan = ReturnType<typeof captureReplacementPlan>;
+export type ReplacementObservation = RebookProjectionObservation & {
+  detail: ReplacementRow;
+};
+
+// #3887 qualificationHash binds policy, locations, service-area decisions,
+// contacts and load. qualifyResolved refreshes these times and the validation
+// reference at confirmation. Only the first comparison may ignore them.
+function persistedQualificationHash(
+  q: BookingQualification,
+  requirements: BookingRequirements,
+  callerPhone: string,
+) {
+  return computePayloadHash({
+    ...q,
+    callerPhone,
+    validatedAt: undefined,
+    validUntil: undefined,
+    requestedAt: q.timingMode === "scheduled" ? q.requestedAt : undefined,
+    serviceArea: { ...q.serviceArea, evaluatedAt: undefined },
+    requirements: { ...requirements, validationReference: undefined },
+  });
+}
+
+function assertDetail(plan: Plan, row: ReplacementRow, orderId: string) {
+  const { keys, product } = plan;
+  strictEqual(row.order_id, orderId, "replacement order");
+  strictEqual(row.record_order_id, orderId, "record order");
+  strictEqual(
+    row.voice_intent_id,
+    keys.replacement.intentId,
+    "replacement intent",
+  );
+  strictEqual(row.call_id, keys.session.callId, "replacement call");
+  strictEqual(row.record_session_id, keys.session.sid, "record session");
+  strictEqual(row.record_brand_id, keys.session.brandId, "record brand");
+  strictEqual(row.record_scope_id, plan.scopeId, "record scope");
+  strictEqual(row.service_product_code, product, "replacement product");
+  strictEqual(row.record_product, product, "record product");
+
+  const q = row.qualification;
+  ok(q, "missing bookingQualification");
+  strictEqual(q.serviceProductCode, product, "qualified product");
+  strictEqual(q.resourceScopeId, plan.scopeId, "qualified scope");
+  strictEqual(q.scopeVersion, plan.scopeVersion, "scope version");
+  strictEqual(row.runtime_profile_code, q.runtimeProfileCode, "profile");
+  strictEqual(row.record_profile, q.runtimeProfileCode, "record profile");
+  strictEqual(row.timing_mode, q.timingMode, "timing");
+  strictEqual(row.record_timing, q.timingMode, "record timing");
+  for (const time of [
+    q.requestedAt,
+    q.validatedAt,
+    q.validUntil,
+    q.serviceArea?.evaluatedAt,
+  ])
+    ok(
+      typeof time === "string" && Number.isFinite(Date.parse(time)),
+      "qualification timestamp",
+    );
+  ok(
+    Date.parse(q.validUntil) > Date.parse(q.validatedAt),
+    "expired qualification",
+  );
+
+  const r = row.requirements;
+  ok(
+    r && bookingRequirementsSchema.safeParse(r).success,
+    "invalid bookingRequirements",
+  );
+  strictEqual(r.policyVersion, plan.policyVersion, "policy version");
+  strictEqual(r.passengerCount, plan.passengerCount, "passenger count");
+  deepStrictEqual(
+    r.requiredCapabilities,
+    plan.capabilities,
+    "required capabilities",
+  );
+  strictEqual(
+    persistedQualificationHash(q, r, plan.callerPhone),
+    plan.qualificationHash,
+    "qualification changed",
+  );
+}
+
+/**
+ * VOICE-W7-REBOOK-PG-20261212, w7-r03-rebook.integration.test.ts:
+ * for each success combine readReplacementSnapshot(h.read(), keys) with the
+ * two repository receipt views and that response's own booking_ref. Keep
+ * #4191's partial-result sequence separately. Do not log contacts or locations
+ * from the raw record. A matching snapshot cannot prove vehicle availability.
+ */
+export function assertReplacementRequirements(
+  plan: Plan,
+  observations: readonly ReplacementObservation[],
+) {
+  const first = observations[0];
+  ok(first, "missing replacement observation");
+  const { keys } = plan;
+  assertRebookOperationProjections(
+    keys,
+    observations.length === 1 ? first : observations,
+  );
+  const seen = new Set<ReplacementRow>();
+  for (const {
+    rows,
+    expected,
+    replacement,
+    cancellation,
+    detail,
+  } of observations) {
+    ok(expected.state === "succeeded", "replacement did not succeed");
+    strictEqual(cancellation?.taskRef, plan.taskRef, "cancellation task");
+    strictEqual(replacement?.taskRef, plan.taskRef, "replacement task");
+    const original = rows.orders.find(
+      (o) => o.order_id === keys.originalOrderId,
+    );
+    const created = rows.orders.find((o) => o.order_id === expected.orderId);
+    ok(
+      original?.service_product_code?.trim() &&
+        original.service_product_code !== plan.product,
+      "not cross-product",
+    );
+    strictEqual(
+      created?.service_product_code,
+      plan.product,
+      "operation product",
+    );
+    ok(!seen.has(detail), "reused replacement detail");
+    seen.add(detail);
+    assertDetail(plan, detail, expected.orderId);
+    ok(
+      isDeepStrictEqual(detail, first.detail),
+      "replacement changed on replay",
+    );
   }
 }
