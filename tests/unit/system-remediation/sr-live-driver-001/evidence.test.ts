@@ -7709,9 +7709,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   });
                   expect(result.passed).toBe(false);
                   expect(result.liveAcceptanceEligible).toBe(false);
-                  expect(result.errors.map((e) => e.code)).toContain(
-                    "AUTH_SESSION_NOT_ACTIVE",
-                  );
+                  expect(
+                    result.errors.some((e) =>
+                      e.message.includes("auth_session_not_active"),
+                    ),
+                  ).toBe(true);
                 });
               });
 

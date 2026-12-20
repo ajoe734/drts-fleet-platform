@@ -380,7 +380,11 @@ export function isPlatformPresenceResult(
   ) {
     return (
       obj.status === "offline" &&
-      platforms.includes(instruction.value.platformCode)
+      (platforms.includes(instruction.value.platformCode) ||
+        (!hasSessionFields &&
+          platforms.length === 0 &&
+          (aliases(obj, "bindingState").length > 0 ||
+            aliases(obj, "canReceiveOrders").length > 0)))
     );
   }
   return (
@@ -512,7 +516,7 @@ function checkOfflineInstructionHealth(
 }
 
 function checkPresenceResponse(
-  { obj, container, presenceSummary }: OpsResponseLayer,
+  { obj, meta, container, presenceSummary }: OpsResponseLayer,
   instruction: Instruction,
   timeline: OpsTimeline,
   parseUtc: ParseUtc,
@@ -532,6 +536,8 @@ function checkPresenceResponse(
     return null;
   }
   const atDisplay = !relatedWrite && queried === timeline.shown;
+  const directResource =
+    container === "resource" || (meta !== null && obj.meta === meta);
   // PlatformPresenceSummary.matchingSuppressions has a separate status.
   const suppressionStatus =
     aliases(obj, "suppressionId").length > 0 &&
@@ -544,7 +550,9 @@ function checkPresenceResponse(
       !suppressionStatus &&
       container !== "readback" &&
       !("data" in obj) &&
-      (platformCodes.length > 0 || aliases(obj, "actionReceipt").length > 0) &&
+      (platformCodes.length > 0 ||
+        aliases(obj, "actionReceipt").length > 0 ||
+        (relatedWrite && directResource)) &&
       obj.status !== (atDisplay ? "online" : "offline"))
   ) {
     return "OPS_RESOURCE_MISMATCH";
