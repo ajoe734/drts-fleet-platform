@@ -2909,14 +2909,6 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
   assert.deepEqual(reconciledL03.attempts[0].gaps, []);
 });
 
-// The retest-group view (`buildRetestIndex`'s `byCase`) only ever looks at
-// attempts explicitly tagged `retestOf` this exact fix task, so on its own
-// it cannot see a *later, untagged* attempt for the same candidate
-// SHA/profile/case -- it would still report the earlier tagged pass as
-// that group's "latest" entry for the case. The following four tests pin
-// down `remediationFulfilled`'s separate cross-check against
-// `state.latestEntryByCandidateProfileCase` (the case's true overall latest
-// attempt, tag or no tag), which is what actually prevents that blind spot.
 test("a tagged retest pass is never read as still fulfilling a remediation once a later, untagged attempt under the exact same candidate SHA/profile/case regresses to a fail", () => {
   const d1OnlyCaseMap = caseMap([
     {
@@ -3170,9 +3162,7 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
   // Later than the tagged retest, same candidate SHA/profile/case, but
   // itself an untagged *pass* -- the case has not regressed, it is simply
   // still passing under a routine subsequent run that was never submitted
-  // as an explicit retest claim. This must not be penalized the same way an
-  // untagged regression is: the cross-check only ever blocks on the overall
-  // latest attempt failing to read `passed`, never on the tag being absent.
+  // as an explicit retest claim.
   const laterUntaggedPass = attempt({
     candidateSha: CANDIDATE_B,
     profile: PROFILE_MEDIA,
