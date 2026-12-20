@@ -14,6 +14,7 @@ import {
   createFaultExecutionLedger as createLedger,
   executeFault as executeFaultWithClock,
   FaultExecutionCancelled,
+  FaultExecutionUnknown,
   getFaultRecord,
   sweepFaultLedger,
 } from "./fault-execution.mjs";
@@ -2371,4 +2372,183 @@ test("C06 interleaved tasks cancel and replay only their own scheduled tool call
   assert.equal(first.status, "succeeded");
   assert.equal(cancelled.status, "cancelled");
   assert.equal(boundary.calls, 1);
+});
+
+// Model only the external boundary and independent store. Schedule again
+// on each restart, so the serialized claim cannot supply a trusted trigger.
+async function lostHangup() {
+  const store = isolatedStore();
+  const restart = () => createLedger(store, readback);
+  const initial = restart();
+  let injections = 0;
+  const dispatch = (ledger, atMs, overrides = {}) => {
+    const [trigger] = scheduleFaults(
+      { ...hangupPlan, ...overrides },
+      [hangupAccepted],
+      atMs,
+    );
+    return executeFaultWithClock(
+      ledger,
+      runIdHash,
+      trigger,
+      {
+        hangup(_snapshot, { key, claimId, trigger }) {
+          injections++;
+          const observed = hangupObservations();
+          // The observer commits its own snapshot before the reply is lost.
+          store.rows.get(key).receipt = structuredClone({
+            key,
+            claimId,
+            trigger,
+            status: "succeeded",
+            dispatchedAtMs: 20,
+            settledAtMs: 21,
+            booking: structuredClone(observed.before.booking),
+            observed,
+          });
+          throw new FaultExecutionUnknown("lost response");
+        },
+      },
+      () => atMs,
+    );
+  };
+  const first = await dispatch(initial, 20).promise;
+  assert.equal(first.status, "unknown");
+  assert.equal(first.ok, false);
+  return {
+    first,
+    initial,
+    store,
+    row: store.rows.get(first.key),
+    calls: () => injections,
+    replay: (ledger = restart(), nowMs = 72, overrides) =>
+      dispatch(ledger, nowMs, overrides).promise,
+  };
+}
+
+test("lost reply reconciles only through the original receipt and formal API-DB readback", async () => {
+  const h = await lostHangup();
+  const { receipt } = h.row;
+  delete h.row.receipt;
+  assert.equal((await h.replay(h.initial)).reason, "receipt_pending");
+  assert.equal((await h.replay()).status, "unknown");
+  h.row.receipt = receipt;
+  assert.equal(
+    (await h.replay(createLedger(h.store))).ok,
+    false,
+    "missing formal replay assertion",
+  );
+  assert.equal((await h.replay(undefined, 60)).ok, false, "future recovery");
+  for (const ledger of [h.initial, undefined]) {
+    const recovered = await h.replay(ledger, 85);
+    assert.equal(recovered.status, "succeeded");
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.dispatchedAtMs, 20);
+    assert.equal(recovered.settledAtMs, 21);
+    const [trigger] = scheduleFaults(hangupPlan, [hangupAccepted], 85);
+    const assess = (data) =>
+      assessExecutedRecovery(recovered, trigger, data, 85, readback);
+    assert.equal(assess(hangupObservations()).ok, true);
+    const other = hangupObservations();
+    for (const checkpoint of [other.before, other.closed, other.recovery])
+      checkpoint.booking.orderId = "another-order";
+    other.recovery.commands[0].orderId = "another-order";
+    assert.equal(assess(other).reason, "receipt_mismatch");
+    recovered.dispatchedAtMs = 19;
+    assert.throws(() => assess(hangupObservations()), /invalid_record/);
+  }
+  assert.equal(h.calls(), 1);
+  assert.equal(h.first.status, "unknown");
+});
+
+test("durable receipt rejects spliced authority, stale confirmation, wrong order and late evidence", async () => {
+  const h = await lostHangup();
+  for (const [label, change] of Object.entries({
+    run: (row) => (row.key = "other"),
+    claim: (row) => (row.receipt.claimId = "other"),
+    key: (row) => (row.receipt.key = "other"),
+    kind: (row) => (row.trigger.kind = "worker_restart"),
+    triggerId: (row) => (row.receipt.trigger.triggerId = "other"),
+    deadline: (row) => row.trigger.recoveryDeadlineMs++,
+    handoff: (row) =>
+      (row.receipt.trigger.handoff = {
+        handoffId: "other",
+        lease: 2,
+        mediaAckVersion: 1,
+      }),
+    generation: (row) => row.receipt.trigger.generation++,
+    connection: (row) =>
+      (row.receipt.observed.fault.connectionIdHash = "7".repeat(64)),
+    turn: (row) =>
+      (row.receipt.observed.recovery.providerTurnIdHash = "7".repeat(64)),
+    tool: (row) =>
+      (row.receipt.observed.before.toolCallIdHash = "7".repeat(64)),
+    expired: (row) => (row.receipt.observed.confirmation.expiresMs = 13),
+    playback: (row) => row.receipt.observed.confirmation.playbackGeneration++,
+    wrongBooking: (row) => (row.receipt.booking.orderId = "another-order"),
+    wrongReceipt: (row) =>
+      (row.receipt.observed.recovery.commands[0].commandId = "other"),
+    wrongOrder: (row) =>
+      (row.receipt.observed.recovery.commands[0].orderId = "other"),
+    closure: (row) =>
+      (row.receipt.observed.recovery.booking.hangup.workId = "other"),
+    commit: (row) => row.receipt.observed.recovery.durableCommitCount++,
+    duplicate: (row) => row.receipt.observed.recovery.unexpectedWrites++,
+    beforeDispatch: (row) => (row.receipt.dispatchedAtMs = 19),
+    lateDispatch: (row) => (row.receipt.dispatchedAtMs = 70),
+    lateFault: (row) => (row.receipt.observed.fault.atMs = 70),
+    lateRecovery: (row) => (row.receipt.observed.recovery.atMs = 70),
+    lateSettlement: (row) => (row.receipt.settledAtMs = 80),
+    lateCleanup: (row) => (row.receipt.observed.cleanup.atMs = 80),
+    mismatch: (row) => (row.completion.claimId = "other"),
+    pending: (row) => (row.receipt.status = "pending"),
+    assumed: (row) => delete row.receipt.observed,
+  })) {
+    const row = structuredClone(h.row);
+    change(row);
+    h.store.rows.set(h.first.key, row);
+    const replay = await h.replay(undefined, 85);
+    assert.equal(replay.ok, false, label);
+    assert.equal(replay.status, "unknown", label);
+  }
+  h.store.rows.set(h.first.key, h.row);
+  assert.equal(
+    (await h.replay(undefined, 85, { recoveryTimeoutMs: 99 })).reason,
+    "claim_mismatch",
+  );
+  assert.equal((await h.replay()).ok, true);
+  assert.equal(h.calls(), 1);
+});
+
+test("a durable claim pins the tool source while distinct runs and authorities remain independent", async () => {
+  const store = isolatedStore();
+  const calls = [];
+  const send = (run, override) => {
+    const [trigger] = scheduleFaults(
+      { ...hangupPlan, ...override },
+      [acceptedAt(20, override)],
+      20,
+    );
+    const ledger = createLedger(store, readback);
+    return executeFault(
+      ledger,
+      run,
+      trigger,
+      { hangup: (snapshot) => calls.push(snapshot) },
+      20,
+    ).promise;
+  };
+  for (const [run, override] of [
+    ["first", {}],
+    ["first", { connectionIdHash: "9".repeat(64), generation: 4 }],
+    ["second", {}],
+  ]) {
+    const first = await send(run, override);
+    assert.equal(first.status, "succeeded");
+    const duplicate = await send(run, override);
+    assert.equal(duplicate.status, "unknown");
+    assert.equal(duplicate.key, first.key);
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(store.rows.size, 3);
 });

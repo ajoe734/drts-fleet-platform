@@ -5,7 +5,6 @@ import {
   FAULT_KINDS,
   scheduledSnapshot,
 } from "./fault-policy.mjs";
-
 import {
   bindFaultStore,
   newClaim,
@@ -186,55 +185,66 @@ function markTimedOutIfPending(record, nowMs) {
   return true;
 }
 
-function settleBoundary(record, now, outcome, rejected, error) {
+function finish(store, record, status, settledAtMs) {
+  const { key, claimId, dispatchedAtMs } = attempts.get(record);
+  return store.finish(key, { claimId, status, dispatchedAtMs, settledAtMs });
+}
+
+function boundaryStatus(outcome, rejected, error) {
+  if (error instanceof FaultExecutionUnknown) return "unknown";
+  if (rejected)
+    return error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
+  if (outcome?.ok === false || ["unknown", "pending"].includes(outcome?.status))
+    return "unknown";
+  return "succeeded";
+}
+
+// Capture the boundary time in the first reaction. Do not expose success
+// while a durable completion acknowledgement is still outstanding.
+async function settleBoundary(store, record, now, outcome, rejected, error) {
   const settledAtMs = readClock(now);
-  // Classification is based on settlement time, not on which microtask won
-  // the race between the deadline signal and the boundary continuation.
+  if (settledAtMs < attempts.get(record).dispatchedAtMs)
+    throw new RangeError("clock_regression");
   markTimedOutIfPending(record, settledAtMs);
+  const status = boundaryStatus(outcome, rejected, error);
+  const late = { status, outcome, error, settledAtMs };
   record.settledAtMs = settledAtMs;
-  if (record.status === "unknown") {
-    // Preserve the deadline verdict and the stage reached *at that time*.
-    // The actual late result remains inspectable without granting success.
-    record.lateResult = {
-      status: rejected
-        ? error instanceof FaultExecutionCancelled
-          ? "cancelled"
-          : "failed"
-        : "succeeded",
-      outcome,
-      error,
-      settledAtMs,
-    };
+  if (record.cleanup === "timeout") record.lateResult = late;
+  let confirmed = finish(
+    store,
+    record,
+    record.cleanup === "timeout" ? "unknown" : status,
+    settledAtMs,
+  );
+  if (fn(confirmed?.then)) {
+    confirmed = await confirmed;
+    markTimedOutIfPending(record, readClock(now));
+  }
+  if (confirmed !== true) throw new Error("completion_not_confirmed");
+  if (record.cleanup === "timeout") {
+    record.lateResult = late;
     return record;
   }
-  record.cleanup = "clean";
-  if (
-    error instanceof FaultExecutionUnknown ||
-    (!rejected && ["unknown", "pending"].includes(outcome?.status))
-  ) {
-    record.status = "unknown";
-    record.ok = false;
-    record.firstFailedStage = "boundary";
-    record.reason = "receipt_pending";
-    record.cleanup = "pending";
-    record.error = error;
-  } else if (rejected) {
-    record.firstFailedStage ??= "boundary";
-    record.error = error;
-    record.status =
-      error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
-    record.ok = false;
-    record.reason = error?.message || "boundary_rejected";
-  } else {
-    record.status = "succeeded";
-    record.ok = true;
+
+  record.status = status;
+  record.ok = status === "succeeded";
+  record.cleanup = status === "unknown" ? "pending" : "clean";
+  if (record.ok) {
     record.lastSuccessfulStage = "settled";
     record.outcome = outcome;
+    rememberSuccess(record);
+  } else {
+    record.firstFailedStage = "boundary";
+    record.error = error;
+    record.reason =
+      status === "unknown"
+        ? "receipt_pending"
+        : error?.message || "boundary_rejected";
   }
   return record;
 }
 
-function dispatch(record, claim, boundary, now, dispatchAtMs) {
+function dispatch(store, record, claim, boundary, now, dispatchAtMs) {
   const snapshot = claim.trigger;
   attempts.get(record).dispatchedAtMs = dispatchAtMs;
   record.dispatched = true;
@@ -258,9 +268,9 @@ function dispatch(record, claim, boundary, now, dispatchAtMs) {
       const then = result.then;
       if (fn(then)) {
         const onFulfilled = (outcome) =>
-          settleBoundary(record, now, outcome, false, null);
+          settleBoundary(store, record, now, outcome, false, null);
         const onRejected = (error) =>
-          settleBoundary(record, now, null, true, error);
+          settleBoundary(store, record, now, null, true, error);
         if (result instanceof Promise && then === Promise.prototype.then)
           return then.call(result, onFulfilled, onRejected);
         return Promise.resolve({
@@ -271,9 +281,9 @@ function dispatch(record, claim, boundary, now, dispatchAtMs) {
       }
     }
   } catch (error) {
-    return settleBoundary(record, now, null, true, error);
+    return settleBoundary(store, record, now, null, true, error);
   }
-  return settleBoundary(record, now, result, false, null);
+  return settleBoundary(store, record, now, result, false, null);
 }
 
 function rememberSuccess(record, booking = null) {
@@ -282,6 +292,7 @@ function rememberSuccess(record, booking = null) {
 }
 
 function restore(record, row, nowMs, store) {
+  if (record.status !== "pending") return record;
   const expected = attempts.get(record);
   const result = reconcileFault(row, expected, nowMs, store.readback);
   Object.assign(record, result);
@@ -305,14 +316,19 @@ function cancelRecord(record, cancellation) {
 async function runAttempt(store, record, now, boundary, readOnly = false) {
   const attempt = attempts.get(record);
   const { key, trigger } = attempt;
-  const time = () => Math.max(readClock(now), attempt.cancel?.atMs ?? 0);
+  let lastMs = record.registeredAtMs;
+  const time = () => {
+    const current = Math.max(readClock(now), attempt.cancel?.atMs ?? 0);
+    if (current < lastMs) throw new RangeError("clock_regression");
+    lastMs = current;
+    return current;
+  };
   try {
     let row = store.read(key);
     if (fn(row?.then)) row = await row;
     if (readOnly || row !== null) return restore(record, row, time(), store);
 
     const atMs = time();
-    if (atMs < record.registeredAtMs) throw new RangeError("clock_regression");
     const action = attempt.cancel
       ? "cancelled"
       : atMs >= trigger.recoveryDeadlineMs || record.status === "ineligible"
@@ -331,8 +347,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     if (fn(row?.then)) row = await row;
     const dispatchAtMs = time();
     if (!acquired) return restore(record, row, dispatchAtMs, store);
-    if (!isDeepStrictEqual(row, claim) || dispatchAtMs < atMs)
-      throw new Error("claim_mismatch");
+    if (!isDeepStrictEqual(row, claim)) throw new Error("claim_mismatch");
     attempt.claimId = claim.claimId;
     if (action === "cancelled") {
       cancelRecord(record, attempt.cancel);
@@ -347,26 +362,18 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     else if (dispatchAtMs >= trigger.recoveryDeadlineMs)
       expireUndispatched(record, dispatchAtMs);
     else if (record.status === "pending") {
-      const result = dispatch(record, claim, boundary, now, dispatchAtMs);
-      if (result instanceof Promise) await result;
+      return await dispatch(store, record, claim, boundary, now, dispatchAtMs);
     }
 
-    const { status, dispatchedAtMs, settledAtMs } = record;
-    let finished = store.finish(key, {
-      claimId: claim.claimId,
-      status,
-      dispatchedAtMs,
-      settledAtMs,
-    });
+    let finished = finish(store, record, record.status, record.settledAtMs);
     if (fn(finished?.then)) finished = await finished;
     if (finished !== true) throw new Error("completion_not_confirmed");
-    if (status === "succeeded") rememberSuccess(record);
   } catch (error) {
     record.error = error;
     if (record.cleanup !== "timeout") {
       Object.assign(
         record,
-        pendingReconciliation("store_unconfirmed", time(), trigger),
+        pendingReconciliation("store_unconfirmed", lastMs, trigger),
       );
       record.outcome = null;
     }
@@ -570,9 +577,7 @@ export function awaitFaultSettlement(record, deadlineSignal) {
 // boundary result is retained separately as `lateResult` without overwriting
 // the timeout verdict or its last successful stage.
 //
-// No entry is ever removed from the ledger: forgetting a key would let a
-// later replay of the exact same trigger dispatch the boundary again, which
-// is the one thing this module must never do. "Bounded" here means each
+// A sweep never deletes a durable claim. "Bounded" here means each
 // record's cleanup status is settled within its own `cleanupDeadlineMs`
 // window, not that the ledger's size is capped.
 export function sweepFaultLedger(ledger, nowMs) {
