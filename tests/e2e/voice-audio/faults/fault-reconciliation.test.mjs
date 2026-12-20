@@ -3166,6 +3166,24 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
   }
 });
 
+function sineMuLawPayload(freqHz, phaseOffset = 0, amplitude = 10000) {
+  const payload = new Uint8Array(160);
+  for (let i = 0; i < 160; i += 1) {
+    const sample = Math.round(
+      amplitude * Math.sin((2 * Math.PI * freqHz * (i + phaseOffset)) / 8000),
+    );
+    const sign = sample < 0 ? 0x80 : 0;
+    let mag = Math.min(Math.abs(sample), 32635) + 0x84;
+    let exp = 7;
+    for (let mask = 0x4000; exp > 0 && (mag & mask) === 0; mask >>= 1) {
+      exp -= 1;
+    }
+    const mantissa = (mag >> (exp + 3)) & 0x0f;
+    payload[i] = ~(sign | (exp << 4) | mantissa) & 0xff;
+  }
+  return payload;
+}
+
 function buildRestartConversationHarness(kind, sentAtMs = 45) {
   const scope = {
     callIdHash: "a".repeat(64),
@@ -3238,7 +3256,6 @@ function buildRestartConversationHarness(kind, sentAtMs = 45) {
     hangup: null,
   };
   const silence = () => new Uint8Array(160).fill(0xff);
-  const tone = (byte) => new Uint8Array(160).fill(byte);
   const mk = (direction, ssrc, seqOffset, arrivalMs, payload, extra = {}) => ({
     direction,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
@@ -3256,15 +3273,22 @@ function buildRestartConversationHarness(kind, sentAtMs = 45) {
   });
   const times = [0, 20, 40, 60, 80, 100];
   const makeCapture = ({ faultEventMs = 60, recoverySpeechMs = 100 } = {}) => {
+    const oldFrames = times.map((_, idx) =>
+      sineMuLawPayload(440, idx * 160, 10000),
+    );
+    const newFrames = times.map((_, idx) =>
+      sineMuLawPayload(660, idx * 160, 10000),
+    );
+    const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
     const callee = times.map((ms, idx) =>
       mk(
         "callee",
         2222,
         idx,
         ms,
-        tone(
-          kind === "barge_in" && ms > faultEventMs ? 0xa0 + idx : 0x60 + idx,
-        ),
+        kind === "barge_in" && ms > faultEventMs
+          ? newFrames[idx]
+          : oldFrames[idx],
         {
           attribution: {
             callIdHash: scope.callIdHash,
@@ -3278,16 +3302,23 @@ function buildRestartConversationHarness(kind, sentAtMs = 45) {
     );
     const caller = times.map((ms, idx) => {
       if (ms === faultEventMs) {
-        return mk("caller", 1111, idx, ms, tone(0x31), {
-          speech: {
-            speechCandidate: true,
-            echoChecked: true,
-            likelyEcho: kind === "echo",
+        return mk(
+          "caller",
+          1111,
+          idx,
+          ms,
+          kind === "echo" ? oldFrames[1].slice() : callerWave(idx),
+          {
+            speech: {
+              speechCandidate: true,
+              echoChecked: true,
+              likelyEcho: kind === "echo",
+            },
           },
-        });
+        );
       }
       if (kind === "echo" && ms === recoverySpeechMs) {
-        return mk("caller", 1111, idx, ms, tone(0x35), {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
           speech: {
             speechCandidate: true,
             echoChecked: true,
@@ -3449,7 +3480,9 @@ for (const kind of ["barge_in", "echo"]) {
     const recCaller = echoCap.packets.find(
       (p) => p.direction === "caller" && p.arrivalMs === 80,
     );
-    recCaller.payload.fill(0x33);
+    recCaller.payload = echoCap.packets
+      .find((p) => p.direction === "callee" && p.arrivalMs === 20)
+      .payload.slice();
     recCaller.speech = {
       speechCandidate: true,
       echoChecked: true,
@@ -3574,7 +3607,7 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
     return { rPolicy, rExec, rRestart };
   }
 
-  for (const [label, mutate] of [
+  for (const [label, mutate, expectStage = "recovery", expectRecMs = 80] of [
     [
       "F1a_echo_wrong_gen",
       (cap) => {
@@ -3598,7 +3631,7 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
           playbackGeneration: newGen,
         };
         const c = byDir(cap, "caller");
-        c[4].payload = new Uint8Array(160).fill(0x35);
+        c[4].payload = sineMuLawPayload(1100, 4 * 160, 12000);
         c[4].speech = {
           speechCandidate: true,
           echoChecked: true,
@@ -3631,6 +3664,8 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
         const c = byDir(cap, "caller");
         c[3].payload = c[5].payload.slice();
       },
+      "fault",
+      null,
     ],
     [
       "F5_echo_delete_recovery_speech",
@@ -3640,17 +3675,18 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
     ],
   ]) {
     const { rPolicy, rExec, rRestart } = await runCase(label, "echo", mutate);
+    const expectReason =
+      expectStage === "fault" ? "invalid_fault" : "missing_recovery_proof";
     for (const r of [rPolicy, rExec]) {
       assert.equal(r.ok, false, label);
-      assert.equal(r.lastSuccessfulStage, "fault", label);
-      assert.equal(r.firstFailedStage, "recovery", label);
-      assert.equal(r.reason, "missing_recovery_proof", label);
-      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.firstFailedStage, expectStage, label);
+      assert.equal(r.reason, expectReason, label);
+      assert.equal(r.recoveryMs, expectRecMs, label);
       assert.equal(r.cleanup, "clean", label);
     }
     assert.equal(rRestart.ok, false, label);
     assert.equal(rRestart.status, "unknown", label);
-    assert.equal(rRestart.reason, "missing_recovery_proof", label);
+    assert.equal(rRestart.reason, expectReason, label);
   }
 
   // F3: barge_in reordered pre-dispatch frame
@@ -3741,6 +3777,206 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
       "barge_in",
       (cap) => {
         byDir(cap, "caller")[3].speech.echoChecked = false;
+      },
+    );
+    assert.equal(rPolicy.ok, true);
+    assert.equal(rExec.ok, true);
+    assert.equal(rRestart.ok, true);
+    assert.equal(rRestart.status, "succeeded");
+  }
+
+  // Round-2 findings #1-#5 across all three formal entry points
+  for (const [label, kind, mutate, opts, expectStage, expectRecMs] of [
+    [
+      "R2_1a_echo_c5_eq_c3_signflip",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[5].payload = c[3].payload.slice();
+        c[5].payload[40] ^= 128;
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_1b_echo_c3_eq_c5_signflip",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = c[5].payload.slice();
+        c[3].payload[0] ^= 128;
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_1c_echo_c3_sine900",
+      "echo",
+      (cap) => {
+        byDir(cap, "caller")[3].payload = sineMuLawPayload(900);
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_1d_echo_c5_const_0x35",
+      "echo",
+      (cap) => {
+        byDir(cap, "caller")[5].payload.fill(0x35);
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_1e_echo_all_d_const_0x41",
+      "echo",
+      (cap) => {
+        for (const p of byDir(cap, "callee")) p.payload.fill(0x41);
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_2_echo_cross_gen_splice",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        const tmpS = c[5].speech;
+        const tmpP = c[5].payload;
+        c[5].speech = c[4].speech;
+        c[5].payload = c[4].payload;
+        c[4].speech = tmpS;
+        c[4].payload = tmpP;
+        d[4].payload.fill(0xff);
+        d[5].attribution = {
+          callIdHash,
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+        };
+        d[5].payload = sineMuLawPayload(660);
+      },
+      {
+        recoveryExtra: {
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+          receivedFrameCount: 1,
+        },
+      },
+      "recovery",
+      80,
+    ],
+    [
+      "R2_3a_barge_in_onset_third_999",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].speech.referencePlaybackIdHash = thirdId;
+        c[3].speech.referencePlaybackGeneration = 999;
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_3b_barge_in_swap_d3_d4_seq_ts",
+      "barge_in",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        [d[3].sequenceNumber, d[4].sequenceNumber] = [
+          d[4].sequenceNumber,
+          d[3].sequenceNumber,
+        ];
+        [d[3].timestamp, d[4].timestamp] = [d[4].timestamp, d[3].timestamp];
+      },
+      { recoveryExtra: { receivedFrameCount: 1 } },
+      "fault",
+      null,
+    ],
+    [
+      "R2_4a_barge_in_callee_echo_caller",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        for (const p of byDir(cap, "callee").slice(4)) {
+          p.payload = c[3].payload.slice();
+        }
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_4b_barge_in_unchecked_onset_echo",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = byDir(cap, "callee")[1].payload.slice();
+        c[3].speech.echoChecked = false;
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_5a_barge_in_del_c4_speech",
+      "barge_in",
+      (cap) => {
+        delete byDir(cap, "caller")[4].speech;
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_5b_barge_in_checked_onset_echo",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = byDir(cap, "callee")[1].payload.slice();
+      },
+      {},
+      "fault",
+      null,
+    ],
+  ]) {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      label,
+      kind,
+      mutate,
+      opts,
+    );
+    const expectReason =
+      expectStage === "fault" ? "invalid_fault" : "missing_recovery_proof";
+    for (const r of [rPolicy, rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.firstFailedStage, expectStage, label);
+      assert.equal(r.reason, expectReason, label);
+      assert.equal(r.recoveryMs, expectRecMs, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(rRestart.ok, false, label);
+    assert.equal(rRestart.status, "unknown", label);
+    assert.equal(rRestart.reason, expectReason, label);
+  }
+
+  // Positive control 3: barge_in same-generation reordering in OLD/7 stays accepted across all 3 entry points
+  {
+    const { rPolicy, rExec, rRestart } = await runCase(
+      "CTRL_barge_in_same_gen_reorder",
+      "barge_in",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        [d[0].sequenceNumber, d[1].sequenceNumber] = [
+          d[1].sequenceNumber,
+          d[0].sequenceNumber,
+        ];
+        [d[0].timestamp, d[1].timestamp] = [d[1].timestamp, d[0].timestamp];
       },
     );
     assert.equal(rPolicy.ok, true);

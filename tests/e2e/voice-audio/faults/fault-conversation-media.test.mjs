@@ -1475,8 +1475,8 @@ test("PR #4181 rework #2: echo rejects direct same-payload and verbatim-callee c
   );
   const rB = assessConversationFaultMedia({ ...fxB, nowMs: 120 });
   assert.equal(rB.ok, false);
-  assert.equal(rB.faultVerified, true);
-  assert.equal(rB.stage, "recovery");
+  assert.equal(rB.faultVerified, false);
+  assert.equal(rB.stage, "fault");
   assert.equal(rB.reason, "contradictory_echo_observation");
 
   // Verbatim copy of a different audible callee frame (d[0]) claimed non-echo
@@ -1649,4 +1649,307 @@ test("PR #4181 rework #5: echo separates recovery-only missing observations from
   assert.equal(rFault.faultVerified, false);
   assert.equal(rFault.stage, "fault");
   assert.equal(rFault.reason, "missing_echo_observations");
+});
+
+test("PR #4181 round-2 #1: echo binds observations to decoded PCM and production ConfirmationEchoReference", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  // Sign-flipped zero byte (0xff <-> 0x7f): identical decoded PCM, opposite likelyEcho
+  const fxA = buildEchoFixture({ bindReference: true });
+  const cA = byDir(fxA, "caller");
+  cA[4].payload = cA[2].payload.slice();
+  cA[4].payload[40] ^= 128;
+  assert.deepEqual(muLawToPcm16(cA[2].payload), muLawToPcm16(cA[4].payload));
+  assert.deepEqual(
+    [2, 4].map(
+      (i) => assessCallerSpeech(cA[i].payload, fxA.echoRef).likelyEcho,
+    ),
+    [true, true],
+  );
+  const rA = assessConversationFaultMedia({ ...fxA, nowMs: 120 });
+  assert.equal(rA.ok, false);
+  assert.equal(rA.faultVerified, true);
+  assert.equal(rA.stage, "recovery");
+  assert.equal(rA.reason, "contradictory_echo_observation");
+  assert.deepEqual(assessConversationFaultMedia({ ...fxA, nowMs: 120 }), rA);
+
+  // Reverse direction sign flip on c[2]
+  const fxB = buildEchoFixture({ bindReference: true });
+  const cB = byDir(fxB, "caller");
+  cB[2].payload = cB[4].payload.slice();
+  cB[2].payload[0] ^= 128;
+  assert.deepEqual(
+    [2, 4].map(
+      (i) => assessCallerSpeech(cB[i].payload, fxB.echoRef).likelyEcho,
+    ),
+    [false, false],
+  );
+  const rB = assessConversationFaultMedia({ ...fxB, nowMs: 120 });
+  assert.equal(rB.ok, false);
+  assert.equal(rB.faultVerified, false);
+  assert.equal(rB.stage, "fault");
+  assert.equal(rB.reason, "contradictory_echo_observation");
+  assert.deepEqual(assessConversationFaultMedia({ ...fxB, nowMs: 120 }), rB);
+
+  // Unrelated 900 Hz waveform claimed likelyEcho=true
+  const fxC = buildEchoFixture({ bindReference: true });
+  byDir(fxC, "caller")[2].payload = sineMuLawPayload(900);
+  const rC = assessConversationFaultMedia({ ...fxC, nowMs: 120 });
+  assert.equal(rC.ok, false);
+  assert.equal(rC.faultVerified, false);
+  assert.equal(rC.stage, "fault");
+  assert.equal(rC.reason, "contradictory_echo_observation");
+
+  // Constant 0x35 recovery caller frame yields inconclusive echoChecked=false from production gate
+  const fxD = buildEchoFixture({ bindReference: true });
+  byDir(fxD, "caller")[4].payload.fill(0x35);
+  assert.equal(
+    assessCallerSpeech(byDir(fxD, "caller")[4].payload, fxD.echoRef)
+      .echoChecked,
+    false,
+  );
+  const rD = assessConversationFaultMedia({ ...fxD, nowMs: 120 });
+  assert.equal(rD.ok, false);
+  assert.equal(rD.faultVerified, true);
+  assert.equal(rD.stage, "recovery");
+  assert.equal(rD.reason, "unreliable_echo_observation");
+  assert.ok(
+    rD.missingObservations.includes("reliable_echo_reference_observation"),
+  );
+  assert.ok(rD.missingObservations.includes("echo_checked_recovery_frames"));
+
+  // Constant 0x41 callee reference cannot establish reliable echo observation
+  const fxE = buildEchoFixture({ bindReference: true });
+  for (const p of byDir(fxE, "callee")) p.payload.fill(0x41);
+  const rE = assessConversationFaultMedia({ ...fxE, nowMs: 120 });
+  assert.equal(rE.ok, false);
+  assert.equal(rE.faultVerified, false);
+  assert.equal(rE.stage, "fault");
+  assert.equal(rE.reason, "unreliable_echo_observation");
+  assert.ok(
+    rE.missingObservations.includes("reliable_echo_reference_observation"),
+  );
+  assert.ok(
+    rE.missingObservations.includes("verified_echo_frame_in_fault_window"),
+  );
+});
+
+test("PR #4181 round-2 #2: echo rejects cross-generation splicing between checked_non_echo and recovery audio", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  const buildCrossGenSplice = (pinRecovery) => {
+    const fx = buildEchoFixture({ bindReference: true });
+    const d = byDir(fx, "callee");
+    d[3].payload = silencePayload();
+    d[4].payload = silencePayload();
+    d[5].attribution = buildAttr(NEW_PLAYBACK_ID, NEW_PLAYBACK_GEN);
+    d[5].payload = sineMuLawPayload(660);
+    if (pinRecovery) {
+      fx.recovery = {
+        ...fx.recovery,
+        playbackIdHash: NEW_PLAYBACK_ID,
+        playbackGeneration: NEW_PLAYBACK_GEN,
+        receivedFrameCount: 1,
+      };
+    } else {
+      fx.recovery = {
+        ...fx.recovery,
+        receivedFrameCount: 3,
+      };
+    }
+    return fx;
+  };
+
+  for (const pin of [true, false]) {
+    const fx = buildCrossGenSplice(pin);
+    const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    assert.equal(r.ok, false, `pin=${pin}`);
+    assert.equal(r.faultVerified, true, `pin=${pin}`);
+    assert.equal(r.stage, "recovery", `pin=${pin}`);
+    assert.equal(r.reason, "invalid_echo_recovery_reference", `pin=${pin}`);
+    assert.deepEqual(assessConversationFaultMedia({ ...fx, nowMs: 120 }), r);
+  }
+});
+
+test("PR #4181 round-2 #3: barge_in validates explicit references and unwrapped cross-generation ordering", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  // Fabricated reference on onset fails at fault
+  const badOnsetRef = buildBargeInFixture();
+  const cOnset = byDir(badOnsetRef, "caller");
+  cOnset[2].speech.referencePlaybackIdHash = THIRD_PLAYBACK_ID;
+  cOnset[2].speech.referencePlaybackGeneration = 999;
+  const rBadOnset = assessConversationFaultMedia({
+    ...badOnsetRef,
+    nowMs: 120,
+  });
+  assert.equal(rBadOnset.ok, false);
+  assert.equal(rBadOnset.faultVerified, false);
+  assert.equal(rBadOnset.stage, "fault");
+  assert.equal(rBadOnset.reason, "cross_playback_echo_reference");
+
+  // Fabricated reference on recovery speech fails at recovery
+  const badRecRef = buildBargeInFixture();
+  const cRec = byDir(badRecRef, "caller");
+  cRec[4].payload = sineMuLawPayload(1100, 4 * 160, 12000);
+  cRec[4].speech = assessCallerSpeech(cRec[4].payload, badRecRef.echoRef, {
+    referencePlaybackIdHash: THIRD_PLAYBACK_ID,
+    referencePlaybackGeneration: 999,
+  });
+  const rBadRec = assessConversationFaultMedia({ ...badRecRef, nowMs: 120 });
+  assert.equal(rBadRec.ok, false);
+  assert.equal(rBadRec.faultVerified, true);
+  assert.equal(rBadRec.stage, "recovery");
+  assert.equal(rBadRec.reason, "invalid_echo_recovery_reference");
+
+  // Unpaired reference field rejected at fault
+  const unpaired = buildBargeInFixture();
+  byDir(unpaired, "caller")[2].speech.referencePlaybackIdHash = OLD_PLAYBACK_ID;
+  const rUnpaired = assessConversationFaultMedia({ ...unpaired, nowMs: 120 });
+  assert.equal(rUnpaired.ok, false);
+  assert.equal(rUnpaired.faultVerified, false);
+  assert.equal(rUnpaired.stage, "fault");
+  assert.equal(rUnpaired.reason, "invalid_caller_speech_evidence");
+
+  // Swapped d[2]/d[3] sequence+timestamp creates 7->8->7->8 send order (normal and 16-bit wraparound)
+  for (const baseSeqCallee of [1000, 65533]) {
+    const swapFx = buildBargeInFixture({ baseSeqCallee });
+    const d = byDir(swapFx, "callee");
+    [d[2].sequenceNumber, d[3].sequenceNumber] = [
+      d[3].sequenceNumber,
+      d[2].sequenceNumber,
+    ];
+    [d[2].timestamp, d[3].timestamp] = [d[3].timestamp, d[2].timestamp];
+    swapFx.recovery.receivedFrameCount = 2;
+    const rSwap = assessConversationFaultMedia({ ...swapFx, nowMs: 120 });
+    assert.equal(rSwap.ok, false, `baseSeq=${baseSeqCallee}`);
+    assert.equal(rSwap.faultVerified, false, `baseSeq=${baseSeqCallee}`);
+    assert.equal(rSwap.stage, "fault", `baseSeq=${baseSeqCallee}`);
+    assert.equal(
+      rSwap.reason,
+      "stale_old_playback_after_new_generation",
+      `baseSeq=${baseSeqCallee}`,
+    );
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...swapFx, nowMs: 120 }),
+      rSwap,
+    );
+  }
+
+  // Positive control 1: same-generation reordering within OLD/7 and NEW/8 remains allowed
+  const sameGenOld = buildBargeInFixture();
+  const dOld = byDir(sameGenOld, "callee");
+  [dOld[0].sequenceNumber, dOld[1].sequenceNumber] = [
+    dOld[1].sequenceNumber,
+    dOld[0].sequenceNumber,
+  ];
+  [dOld[0].timestamp, dOld[1].timestamp] = [
+    dOld[1].timestamp,
+    dOld[0].timestamp,
+  ];
+  assert.equal(
+    assessConversationFaultMedia({ ...sameGenOld, nowMs: 120 }).ok,
+    true,
+  );
+
+  const sameGenNew = buildBargeInFixture();
+  const dNew = byDir(sameGenNew, "callee");
+  [dNew[4].sequenceNumber, dNew[5].sequenceNumber] = [
+    dNew[5].sequenceNumber,
+    dNew[4].sequenceNumber,
+  ];
+  [dNew[4].timestamp, dNew[5].timestamp] = [
+    dNew[5].timestamp,
+    dNew[4].timestamp,
+  ];
+  assert.equal(
+    assessConversationFaultMedia({ ...sameGenNew, nowMs: 120 }).ok,
+    true,
+  );
+
+  // Positive control 2: explicit valid NEW/8 reference on recovery caller speech passes
+  const validRecRef = buildBargeInFixture();
+  const vCallee = byDir(validRecRef, "callee");
+  const newRef = buildEchoRef(vCallee.slice(3, 5).map((p) => p.payload));
+  const vCaller = byDir(validRecRef, "caller");
+  vCaller[4].payload = sineMuLawPayload(1100, 4 * 160, 12000);
+  vCaller[4].speech = assessCallerSpeech(vCaller[4].payload, newRef, {
+    referencePlaybackIdHash: NEW_PLAYBACK_ID,
+    referencePlaybackGeneration: NEW_PLAYBACK_GEN,
+  });
+  assert.equal(
+    assessConversationFaultMedia({ ...validRecRef, nowMs: 120 }).ok,
+    true,
+  );
+});
+
+test("PR #4181 round-2 #4 and #5: barge_in rejects bidirectional replay and reports first failed stage by window", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  // #4a: callee new-generation frames echo caller onset payload
+  const loopback = buildBargeInFixture();
+  const lc = byDir(loopback, "caller");
+  for (const p of byDir(loopback, "callee").slice(3)) {
+    p.payload = lc[2].payload.slice();
+  }
+  const rLoop = assessConversationFaultMedia({ ...loopback, nowMs: 120 });
+  assert.equal(rLoop.ok, false);
+  assert.equal(rLoop.faultVerified, true);
+  assert.equal(rLoop.stage, "recovery");
+  assert.equal(rLoop.reason, "contradictory_echo_observation");
+  assert.deepEqual(
+    assessConversationFaultMedia({ ...loopback, nowMs: 120 }),
+    rLoop,
+  );
+
+  // #4b: onset replays callee frame with echoChecked=false
+  const unchkEchoOnset = buildBargeInFixture();
+  const uc = byDir(unchkEchoOnset, "caller");
+  uc[2].payload = byDir(unchkEchoOnset, "callee")[1].payload.slice();
+  uc[2].speech.echoChecked = false;
+  const rUnchkEcho = assessConversationFaultMedia({
+    ...unchkEchoOnset,
+    nowMs: 120,
+  });
+  assert.equal(rUnchkEcho.ok, false);
+  assert.equal(rUnchkEcho.faultVerified, false);
+  assert.equal(rUnchkEcho.stage, "fault");
+  assert.equal(rUnchkEcho.reason, "contradictory_echo_observation");
+
+  // #5a: deleting recovery-only c[4].speech preserves faultVerified=true
+  const delRecSpeech = buildBargeInFixture();
+  delete byDir(delRecSpeech, "caller")[4].speech;
+  const rDelRec = assessConversationFaultMedia({ ...delRecSpeech, nowMs: 120 });
+  assert.equal(rDelRec.ok, false);
+  assert.equal(rDelRec.faultVerified, true);
+  assert.equal(rDelRec.stage, "recovery");
+  assert.equal(rDelRec.reason, "invalid_caller_speech_evidence");
+  assert.deepEqual(rDelRec.missingObservations, [
+    "caller_vad_echo_observations",
+  ]);
+
+  // #5b: onset echo contradiction with echoChecked=true fails at fault
+  const faultEchoOnset = buildBargeInFixture();
+  const fc = byDir(faultEchoOnset, "caller");
+  fc[2].payload = byDir(faultEchoOnset, "callee")[1].payload.slice();
+  const rFaultEcho = assessConversationFaultMedia({
+    ...faultEchoOnset,
+    nowMs: 120,
+  });
+  assert.equal(rFaultEcho.ok, false);
+  assert.equal(rFaultEcho.faultVerified, false);
+  assert.equal(rFaultEcho.stage, "fault");
+  assert.equal(rFaultEcho.reason, "contradictory_echo_observation");
+
+  // Positive control: genuine 1100 Hz onset with echoChecked=false still passes
+  const okUnchk = buildBargeInFixture();
+  byDir(okUnchk, "caller")[2].speech.echoChecked = false;
+  assert.equal(
+    assessConversationFaultMedia({ ...okUnchk, nowMs: 120 }).ok,
+    true,
+  );
 });

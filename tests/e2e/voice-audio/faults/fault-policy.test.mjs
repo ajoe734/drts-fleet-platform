@@ -781,13 +781,33 @@ function rtpCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
   };
 }
 
+function sineMuLawPayload(freqHz, phaseOffset = 0, amplitude = 10000) {
+  const payload = new Uint8Array(160);
+  for (let i = 0; i < 160; i += 1) {
+    const sample = Math.round(
+      amplitude * Math.sin((2 * Math.PI * freqHz * (i + phaseOffset)) / 8000),
+    );
+    const sign = sample < 0 ? 0x80 : 0;
+    let mag = Math.min(Math.abs(sample), 32635) + 0x84;
+    let exp = 7;
+    for (let mask = 0x4000; exp > 0 && (mag & mask) === 0; mask >>= 1) {
+      exp -= 1;
+    }
+    const mantissa = (mag >> (exp + 3)) & 0x0f;
+    payload[i] = ~(sign | (exp << 4) | mantissa) & 0xff;
+  }
+  return payload;
+}
+
 function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
   const oldId = scope.playbackIdHash;
   const oldGen = scope.playbackGeneration;
   const newId = "9".repeat(64);
   const newGen = oldGen + 1;
   const silence = () => new Uint8Array(160).fill(0xff);
-  const tone = (byte) => new Uint8Array(160).fill(byte);
+  const oldWave = (idx) => sineMuLawPayload(440, idx * 160, 10000);
+  const newWave = (idx) => sineMuLawPayload(660, idx * 160, 10000);
+  const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
   const mk = (direction, ssrc, seqOffset, arrivalMs, payload, extra = {}) => ({
     direction,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
@@ -808,7 +828,7 @@ function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
   let caller;
   if (kind === "barge_in") {
     callee = times.map((ms, idx) =>
-      mk("callee", 2222, idx, ms, tone(ms >= 40 ? 0xa5 + idx : 0x60 + idx), {
+      mk("callee", 2222, idx, ms, ms >= 40 ? newWave(idx) : oldWave(idx), {
         attribution: {
           callIdHash: scope.callIdHash,
           playbackIdHash: ms >= 40 ? newId : oldId,
@@ -817,7 +837,7 @@ function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
       }),
     );
     caller = times.map((ms, idx) =>
-      mk("caller", 1111, idx, ms, ms === 20 ? tone(0x30) : silence(), {
+      mk("caller", 1111, idx, ms, ms === 20 ? callerWave(idx) : silence(), {
         speech:
           ms === 20
             ? { speechCandidate: true, echoChecked: true, likelyEcho: false }
@@ -825,8 +845,9 @@ function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
       }),
     );
   } else {
+    const oldFrames = times.map((_, idx) => oldWave(idx));
     callee = times.map((ms, idx) =>
-      mk("callee", 2222, idx, ms, tone(0x60 + idx), {
+      mk("callee", 2222, idx, ms, oldFrames[idx], {
         attribution: {
           callIdHash: scope.callIdHash,
           playbackIdHash: oldId,
@@ -836,7 +857,7 @@ function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
     );
     caller = times.map((ms, idx) => {
       if (ms === 20) {
-        return mk("caller", 1111, idx, ms, tone(0x61), {
+        return mk("caller", 1111, idx, ms, oldFrames[1].slice(), {
           speech: {
             speechCandidate: true,
             echoChecked: true,
@@ -845,7 +866,7 @@ function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
         });
       }
       if (ms === 40) {
-        return mk("caller", 1111, idx, ms, tone(0x32), {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
           speech: {
             speechCandidate: true,
             echoChecked: true,
@@ -1140,13 +1161,16 @@ test("PR #4181 rework: assessRecovery enforces findings 1-5 for echo and barge_i
   }
 
   // Finding 2: echo same-payload opposite verdict both directions
-  for (const [label, mutate] of [
+  for (const [label, mutate, expectStage, expectReason, expectRecMs] of [
     [
       "c2_eq_c1",
       (cap) => {
         const c = byDir(cap, "caller");
         c[2].payload = c[1].payload.slice();
       },
+      "recovery",
+      "missing_recovery_proof",
+      40,
     ],
     [
       "c1_eq_c2",
@@ -1154,15 +1178,18 @@ test("PR #4181 rework: assessRecovery enforces findings 1-5 for echo and barge_i
         const c = byDir(cap, "caller");
         c[1].payload = c[2].payload.slice();
       },
+      "fault",
+      "invalid_fault",
+      null,
     ],
   ]) {
     const { trigger, data } = setup("echo");
     mutate(data.mediaCapture);
     const res = assessRecovery(trigger, data, 68, readback);
     assert.equal(res.ok, false, label);
-    assert.equal(res.lastSuccessfulStage, "fault", label);
-    assert.equal(res.firstFailedStage, "recovery", label);
-    assert.equal(res.reason, "missing_recovery_proof", label);
+    assert.equal(res.firstFailedStage, expectStage, label);
+    assert.equal(res.reason, expectReason, label);
+    assert.equal(res.recoveryMs, expectRecMs, label);
     assert.equal(res.cleanup, "clean", label);
   }
 
@@ -1225,6 +1252,138 @@ test("PR #4181 rework: assessRecovery enforces findings 1-5 for echo and barge_i
     assert.equal(res.ok, true);
     assert.equal(res.lastSuccessfulStage, "cleanup");
     assert.equal(res.recoveryMs, 40);
+  }
+
+  // Round-2 #1-#5 through assessRecovery
+  for (const [label, kind, mutate, expectStage, expectRecMs] of [
+    [
+      "R2_1a_echo_signflip_rec",
+      "echo",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        c[2].payload = c[1].payload.slice();
+        c[2].payload[40] ^= 128;
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R2_1b_echo_signflip_fault",
+      "echo",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        c[1].payload = c[2].payload.slice();
+        c[1].payload[0] ^= 128;
+      },
+      "fault",
+      null,
+    ],
+    [
+      "R2_1e_echo_const_ref",
+      "echo",
+      (data) => {
+        for (const p of byDir(data.mediaCapture, "callee"))
+          p.payload.fill(0x41);
+      },
+      "fault",
+      null,
+    ],
+    [
+      "R2_2_echo_cross_gen_splice",
+      "echo",
+      (data) => {
+        const d = byDir(data.mediaCapture, "callee");
+        d[2].payload.fill(0xff);
+        d[3].attribution = {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+        };
+        d[3].payload = sineMuLawPayload(660);
+        data.recovery.playbackIdHash = newId;
+        data.recovery.playbackGeneration = newGen;
+        data.recovery.receivedFrameCount = 1;
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R2_3a_barge_in_onset_third_999",
+      "barge_in",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        c[1].speech.referencePlaybackIdHash = thirdId;
+        c[1].speech.referencePlaybackGeneration = 999;
+      },
+      "fault",
+      null,
+    ],
+    [
+      "R2_3b_barge_in_swap_d1_d2_seq_ts",
+      "barge_in",
+      (data) => {
+        const d = byDir(data.mediaCapture, "callee");
+        [d[1].sequenceNumber, d[2].sequenceNumber] = [
+          d[2].sequenceNumber,
+          d[1].sequenceNumber,
+        ];
+        [d[1].timestamp, d[2].timestamp] = [d[2].timestamp, d[1].timestamp];
+        data.recovery.receivedFrameCount = 1;
+      },
+      "fault",
+      null,
+    ],
+    [
+      "R2_4a_barge_in_callee_echo_caller",
+      "barge_in",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        for (const p of byDir(data.mediaCapture, "callee").slice(2)) {
+          p.payload = c[1].payload.slice();
+        }
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R2_4b_barge_in_unchecked_onset_echo",
+      "barge_in",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        c[1].payload = byDir(data.mediaCapture, "callee")[0].payload.slice();
+        c[1].speech.echoChecked = false;
+      },
+      "fault",
+      null,
+    ],
+    [
+      "R2_5a_barge_in_del_rec_speech",
+      "barge_in",
+      (data) => {
+        delete byDir(data.mediaCapture, "caller")[2].speech;
+      },
+      "recovery",
+      40,
+    ],
+    [
+      "R2_5b_barge_in_checked_onset_echo",
+      "barge_in",
+      (data) => {
+        const c = byDir(data.mediaCapture, "caller");
+        c[1].payload = byDir(data.mediaCapture, "callee")[0].payload.slice();
+      },
+      "fault",
+      null,
+    ],
+  ]) {
+    const { trigger, data } = setup(kind);
+    mutate(data);
+    const res = assessRecovery(trigger, data, 68, readback);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.firstFailedStage, expectStage, label);
+    assert.equal(res.recoveryMs, expectRecMs, label);
+    assert.equal(res.cleanup, "clean", label);
+    assert.deepEqual(assessRecovery(trigger, data, 68, readback), res, label);
   }
 });
 

@@ -3697,6 +3697,24 @@ test("PR #4133 round-3 #1/#2/#3: assessExecutedRecovery enforces window isolatio
   }
 });
 
+function sineMuLawPayload(freqHz, phaseOffset = 0, amplitude = 10000) {
+  const payload = new Uint8Array(160);
+  for (let i = 0; i < 160; i += 1) {
+    const sample = Math.round(
+      amplitude * Math.sin((2 * Math.PI * freqHz * (i + phaseOffset)) / 8000),
+    );
+    const sign = sample < 0 ? 0x80 : 0;
+    let mag = Math.min(Math.abs(sample), 32635) + 0x84;
+    let exp = 7;
+    for (let mask = 0x4000; exp > 0 && (mag & mask) === 0; mask >>= 1) {
+      exp -= 1;
+    }
+    const mantissa = (mag >> (exp + 3)) & 0x0f;
+    payload[i] = ~(sign | (exp << 4) | mantissa) & 0xff;
+  }
+  return payload;
+}
+
 function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
   const channelIdHash = "4".repeat(64);
   const oldId = scope.playbackIdHash;
@@ -3727,7 +3745,6 @@ function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
     20,
   );
   const silence = () => new Uint8Array(160).fill(0xff);
-  const tone = (byte) => new Uint8Array(160).fill(byte);
   const mk = (direction, ssrc, seqOffset, arrivalMs, payload, extra = {}) => ({
     direction,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
@@ -3745,15 +3762,22 @@ function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
   });
   const times = [0, 20, 40, 60, 80, 100];
   const makeCapture = ({ faultEventMs = 60, recoverySpeechMs = 100 } = {}) => {
+    const oldFrames = times.map((_, idx) =>
+      sineMuLawPayload(440, idx * 160, 10000),
+    );
+    const newFrames = times.map((_, idx) =>
+      sineMuLawPayload(660, idx * 160, 10000),
+    );
+    const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
     const callee = times.map((ms, idx) =>
       mk(
         "callee",
         2222,
         idx,
         ms,
-        tone(
-          kind === "barge_in" && ms > faultEventMs ? 0xa0 + idx : 0x60 + idx,
-        ),
+        kind === "barge_in" && ms > faultEventMs
+          ? newFrames[idx]
+          : oldFrames[idx],
         {
           attribution: {
             callIdHash: scope.callIdHash,
@@ -3767,16 +3791,23 @@ function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
     );
     const caller = times.map((ms, idx) => {
       if (ms === faultEventMs) {
-        return mk("caller", 1111, idx, ms, tone(0x31), {
-          speech: {
-            speechCandidate: true,
-            echoChecked: true,
-            likelyEcho: kind === "echo",
+        return mk(
+          "caller",
+          1111,
+          idx,
+          ms,
+          kind === "echo" ? oldFrames[1].slice() : callerWave(idx),
+          {
+            speech: {
+              speechCandidate: true,
+              echoChecked: true,
+              likelyEcho: kind === "echo",
+            },
           },
-        });
+        );
       }
       if (kind === "echo" && ms === recoverySpeechMs) {
-        return mk("caller", 1111, idx, ms, tone(0x35), {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
           speech: {
             speechCandidate: true,
             echoChecked: true,
@@ -3971,7 +4002,9 @@ for (const kind of ["barge_in", "echo"]) {
     const recCaller = resEchoCap.packets.find(
       (p) => p.direction === "caller" && p.arrivalMs === 80,
     );
-    recCaller.payload.fill(0x33);
+    recCaller.payload = resEchoCap.packets
+      .find((p) => p.direction === "callee" && p.arrivalMs === 20)
+      .payload.slice();
     recCaller.speech = {
       speechCandidate: true,
       echoChecked: true,
@@ -4043,7 +4076,7 @@ test("PR #4181 rework: assessExecutedRecovery enforces findings 1-5 with single 
       return cap;
     };
 
-    for (const [label, mutate] of [
+    for (const [label, mutate, expectStage = "recovery", expectRecMs = 80] of [
       [
         "F1a_wrong_gen",
         (cap) => {
@@ -4068,7 +4101,7 @@ test("PR #4181 rework: assessExecutedRecovery enforces findings 1-5 with single 
             playbackGeneration: fx.newGen,
           };
           const c = byDir(cap, "caller");
-          c[4].payload = new Uint8Array(160).fill(0x35);
+          c[4].payload = sineMuLawPayload(1100, 4 * 160, 12000);
           c[4].speech = {
             speechCandidate: true,
             echoChecked: true,
@@ -4101,6 +4134,8 @@ test("PR #4181 rework: assessExecutedRecovery enforces findings 1-5 with single 
           const c = byDir(cap, "caller");
           c[3].payload = c[5].payload.slice();
         },
+        "fault",
+        null,
       ],
       [
         "F5_delete_recovery_speech",
@@ -4119,10 +4154,13 @@ test("PR #4181 rework: assessExecutedRecovery enforces findings 1-5 with single 
         readback,
       );
       assert.equal(res.ok, false, label);
-      assert.equal(res.lastSuccessfulStage, "fault", label);
-      assert.equal(res.firstFailedStage, "recovery", label);
-      assert.equal(res.reason, "missing_recovery_proof", label);
-      assert.equal(res.recoveryMs, 80, label);
+      assert.equal(res.firstFailedStage, expectStage, label);
+      assert.equal(
+        res.reason,
+        expectStage === "fault" ? "invalid_fault" : "missing_recovery_proof",
+        label,
+      );
+      assert.equal(res.recoveryMs, expectRecMs, label);
       assert.equal(res.cleanup, "clean", label);
       assert.deepEqual(
         assessExecutedRecovery(
@@ -4238,5 +4276,168 @@ test("PR #4181 rework: assessExecutedRecovery enforces findings 1-5 with single 
       true,
     );
     assert.equal(calls, 1);
+  }
+});
+
+test("PR #4181 round-2: assessExecutedRecovery enforces findings 1-5 with deterministic replay", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const thirdId = "7".repeat(64);
+
+  const runExec = async (kind, mutateCap, recExtra = {}) => {
+    const fx = buildConversationDispatchFixture(kind, 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap, fx);
+    const obs = fx.makeObserved(cap, { recoveryExtra: recExtra });
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(calls, 1);
+    return res;
+  };
+
+  for (const [label, kind, mutate, recExtra, expectStage, expectRecMs] of [
+    [
+      "R2_1a_echo_signflip_rec",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[5].payload = c[3].payload.slice();
+        c[5].payload[40] ^= 128;
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_1b_echo_signflip_fault",
+      "echo",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = c[5].payload.slice();
+        c[3].payload[0] ^= 128;
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_2_echo_cross_gen_splice",
+      "echo",
+      (cap, fx) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        const tmpS = c[5].speech;
+        const tmpP = c[5].payload;
+        c[5].speech = c[4].speech;
+        c[5].payload = c[4].payload;
+        c[4].speech = tmpS;
+        c[4].payload = tmpP;
+        d[4].payload.fill(0xff);
+        d[5].attribution = {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: fx.newId,
+          playbackGeneration: fx.newGen,
+        };
+        d[5].payload = sineMuLawPayload(660);
+      },
+      {
+        playbackIdHash: "9".repeat(64),
+        playbackGeneration: 8,
+        receivedFrameCount: 1,
+      },
+      "recovery",
+      80,
+    ],
+    [
+      "R2_3a_barge_in_onset_third_999",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].speech.referencePlaybackIdHash = thirdId;
+        c[3].speech.referencePlaybackGeneration = 999;
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_3b_barge_in_swap_d3_d4_seq_ts",
+      "barge_in",
+      (cap) => {
+        const d = byDir(cap, "callee");
+        [d[3].sequenceNumber, d[4].sequenceNumber] = [
+          d[4].sequenceNumber,
+          d[3].sequenceNumber,
+        ];
+        [d[3].timestamp, d[4].timestamp] = [d[4].timestamp, d[3].timestamp];
+      },
+      { receivedFrameCount: 1 },
+      "fault",
+      null,
+    ],
+    [
+      "R2_4a_barge_in_callee_echo_caller",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        for (const p of byDir(cap, "callee").slice(4)) {
+          p.payload = c[3].payload.slice();
+        }
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_4b_barge_in_unchecked_onset_echo",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = byDir(cap, "callee")[1].payload.slice();
+        c[3].speech.echoChecked = false;
+      },
+      {},
+      "fault",
+      null,
+    ],
+    [
+      "R2_5a_barge_in_del_c4_speech",
+      "barge_in",
+      (cap) => {
+        delete byDir(cap, "caller")[4].speech;
+      },
+      {},
+      "recovery",
+      80,
+    ],
+    [
+      "R2_5b_barge_in_checked_onset_echo",
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        c[3].payload = byDir(cap, "callee")[1].payload.slice();
+      },
+      {},
+      "fault",
+      null,
+    ],
+  ]) {
+    const res = await runExec(kind, mutate, recExtra);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.firstFailedStage, expectStage, label);
+    assert.equal(res.recoveryMs, expectRecMs, label);
+    assert.equal(res.cleanup, "clean", label);
   }
 });
