@@ -280,7 +280,7 @@ export interface OpsResponseLayer {
   enclosingCaptureConflict?: boolean;
   obj: Json;
   meta: Json | null;
-  container?: "resource" | "readback" | "other";
+  container?: "resource" | "readback" | "screen" | "banner" | "other";
   observedAtUs?: bigint | null;
 }
 
@@ -756,6 +756,65 @@ function checkProofResponse(
   return null;
 }
 
+function sharesReceiptId(obj: Json, receipt: Json): boolean {
+  return ["actionId", "auditId", "requestId"].some((key) =>
+    aliases(obj, key).some(
+      (id) =>
+        id === receipt.actionId ||
+        id === receipt.auditId ||
+        id === receipt.requestId,
+    ),
+  );
+}
+
+// DriverActionReceiptBanner exposes only actionId, auditId and status. Join
+// the screen and its banner before checking either projection: the request
+// can identify a replaced banner and the banner can identify a wrong screen.
+function checkRetainedScreen(
+  layer: OpsResponseLayer,
+  receipt: Json,
+  { screen, instruction }: OpsDetail,
+  sameCapture: boolean,
+  parseUtc: ParseUtc,
+): string | null {
+  const { obj, source, observedAtUs } = layer;
+  const parts = [obj];
+  if (obj.banner && typeof obj.banner === "object" && !Array.isArray(obj.banner)) {
+    parts.push(obj.banner as Json);
+  }
+  if (!parts.some((part) => sharesReceiptId(part, receipt))) return null;
+  if (!sameCapture || layer.enclosingCaptureConflict) return "OPS_CAPTURE_MISMATCH";
+  for (const part of parts) {
+    if (conflictsWithOpsCapture(part, screen)) return "OPS_CAPTURE_MISMATCH";
+    for (const key of ["instructionId", "driverId", "surface", "action", "resourceType", "resourceId"] as const) {
+      if (aliases(part, key).some((value) => value !== screen[key])) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+    }
+    for (const key of ["taskId", "orderId", "platformCode"] as const) {
+      if (aliases(part, key).some((value) => (value ?? null) !== (instruction.value[key] ?? null))) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+    }
+    for (const key of ["actionId", "auditId", "requestId", "status", "actorId", "actionName"] as const) {
+      if (aliases(part, key).some((value) => value !== receipt[key])) {
+        return "OPS_RECEIPT_MISMATCH";
+      }
+    }
+    for (const key of ["submittedAt", "displayedAt"] as const) {
+      if (aliases(part, key).some((value) => parseUtc(value) !== parseUtc(screen[key]))) {
+        return "INVALID_OPS_TIMELINE";
+      }
+    }
+  }
+  const displayed = parseUtc(screen.displayedAt)!;
+  const end = parseUtc(source?.UTC_end);
+  return (end !== null && end < displayed) ||
+    (observedAtUs != null && observedAtUs < displayed)
+    ? "INVALID_OPS_READBACK_TIMELINE"
+    : null;
+}
+
 function checkRetainedResponse(
   layer: OpsResponseLayer,
   receipt: Json,
@@ -771,13 +830,14 @@ function checkRetainedResponse(
     instruction.kind === "proof_required" ? "completed" : "offline";
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
   const copies = aliases(obj, "actionReceipt");
-  // History can store an ActionReceipt directly. The resource identity
-  // distinguishes it from the shorter screen banner.
-  if (
-    aliases(obj, "actionId").length &&
-    aliases(obj, "auditId").length &&
-    aliases(obj, "resourceId").length
-  ) {
+  const hasAction = aliases(obj, "actionId").length > 0;
+  const hasAudit = aliases(obj, "auditId").length > 0;
+  if (layer.container === "screen" || layer.container === "banner" || "banner" in obj ||
+      ((hasAction || hasAudit) && !aliases(obj, "resourceId").length)) {
+    const issue = checkRetainedScreen(layer, receipt, detail, sameCapture, parseUtc);
+    if (issue) return issue;
+  } else if (hasAction && hasAudit && aliases(obj, "resourceId").length) {
+    // History can also store the full ActionReceipt directly.
     copies.push(obj);
   }
   // A nested ComplianceGateRecord also has a state and inherits the API
@@ -803,12 +863,8 @@ function checkRetainedResponse(
       ...aliases(fields, "requestId"),
       ...requests,
     ];
-    const sharedId = ids.some(
-      (id) =>
-        id === receipt.actionId ||
-        id === receipt.auditId ||
-        id === receipt.requestId,
-    );
+    const sharedId = sharesReceiptId(fields, receipt) ||
+      requests.some((id) => id === receipt.requestId || id === receipt.auditId);
     if (!sharedId) {
       if (!sameCapture) continue;
       // An incomplete copy cannot establish that it belongs to another write.

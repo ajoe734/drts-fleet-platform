@@ -5119,14 +5119,14 @@ function collectOpsLayers(
   const pending: Array<{
     value: unknown;
     parent: OpsResponseLayer["meta"];
-    isResource: boolean;
+    container: NonNullable<OpsResponseLayer["container"]>;
     presenceSummary?: Record<string, unknown>;
     enclosingCaptureConflict?: boolean;
     observedAtUs: bigint | null;
-  }> = [{ value: root, parent: null, isResource: false, observedAtUs: null }];
+  }> = [{ value: root, parent: null, container: "other", observedAtUs: null }];
   while (pending.length) {
     const current = pending.pop()!;
-    const { value, parent, isResource } = current;
+    const { value, parent, container } = current;
     if (typeof value === "string") {
       // Retained JSON can contradict a capture, never supply its required
       // instruction, banner or readback. Keep the full envelope (including
@@ -5163,6 +5163,11 @@ function collectOpsLayers(
       "action_receipt" in obj ||
       "actionId" in obj ||
       "action_id" in obj ||
+      "auditId" in obj ||
+      "audit_id" in obj ||
+      "banner" in obj ||
+      container === "screen" ||
+      container === "banner" ||
       "instructionId" in obj ||
       "instruction_id" in obj ||
       "taskId" in obj ||
@@ -5193,12 +5198,7 @@ function collectOpsLayers(
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
         }),
-        container:
-          obj === attachmentReadback
-            ? "readback"
-            : isResource
-              ? "resource"
-              : "other",
+        container: obj === attachmentReadback ? "readback" : container,
         observedAtUs,
       });
     }
@@ -5222,7 +5222,12 @@ function collectOpsLayers(
         pending.push({
           value: child,
           parent: key === "server_readback" ? null : meta,
-          isResource: key === "data" || key === "task" || key === "order",
+          container:
+            key === "data" || key === "task" || key === "order"
+              ? "resource"
+              : key === "screen" || key === "banner"
+                ? key
+                : "other",
           // The driver app merges both sets of presence records. Adapter
           // health belongs to the summary, never to an independent query.
           ...((key === "presences" ||
