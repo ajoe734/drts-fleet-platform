@@ -1,6 +1,8 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import {
   voiceToolExecutionResultSchema,
+  type TrustedExecutionContext,
   type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import { assertRebookAttemptSequence } from "./attempt-sequence";
@@ -17,7 +19,7 @@ import {
 import {
   assertReplacementRequirements,
   captureReplacementPlan,
-  type readReplacementSnapshot,
+  readReplacementSnapshot,
   type ReplacementObservation,
 } from "./replacement-requirements";
 
@@ -56,16 +58,67 @@ export function captureRebookEvidencePlan(
   });
 }
 
+type Plan = ReturnType<typeof captureRebookEvidencePlan>;
+type Snapshot = Awaited<ReturnType<typeof readReplacementSnapshot>>;
+type Readback = Snapshot & { executionRef: string };
+
+// Retry and replay can have identical database values. Only the reader can
+// associate the original pair with the call that actually obtained it.
+const sources = new WeakMap<
+  Readback,
+  {
+    plan: Plan;
+    response: VoiceToolExecutionResult;
+    snapshot: Snapshot;
+    detailAtRead: Snapshot["detail"];
+  }
+>();
+
+/** Pass the same trusted context used for respond_to_confirmation and its
+ * actual result. Keep the returned object in memory, without spreading it. */
+export async function readRebookReplacement(
+  pool: Parameters<typeof readReplacementSnapshot>[0],
+  plan: Plan,
+  trusted: Pick<
+    TrustedExecutionContext,
+    "voiceSessionId" | "leaseEpoch" | "executionRef"
+  >,
+  response: VoiceToolExecutionResult,
+) {
+  const { executionRef } = trusted;
+  strictEqual(
+    trusted.voiceSessionId,
+    plan.keys.session.sid,
+    "readback session",
+  );
+  strictEqual(trusted.leaseEpoch, plan.keys.leaseEpoch, "readback lease");
+  strictEqual(response.correlation_ref, executionRef, "readback correlation");
+  ok(
+    response.tool === "respond_to_confirmation" &&
+      response.outcome === "ok" &&
+      response.data.receipt_status === "succeeded",
+    "expected successful confirmation",
+  );
+  const result = structuredClone(response);
+  const snapshot = await readReplacementSnapshot(pool, plan.keys);
+  const readback = { ...snapshot, executionRef };
+  sources.set(readback, {
+    plan,
+    response: result,
+    snapshot,
+    // #4197 intentionally ignores fields regenerated after preflight. Keep
+    // their actual committed values private to catch edits inside the pair.
+    detailAtRead: structuredClone(snapshot.detail),
+  });
+  return readback;
+}
+
 type Command = RebookFollowupObservation &
   RebookConfirmationObservation & {
     entry: "sync" | "lost_ack";
     beforeSyncOf?: never;
     response: VoiceToolExecutionResult | null;
-    readback:
-      | (Awaited<ReturnType<typeof readReplacementSnapshot>> & {
-          executionRef: string;
-        })
-      | null;
+    readback: Readback | null;
   };
 
 export type RebookEvidenceObservation =
@@ -147,14 +200,14 @@ function assertResponse(
  * replacement before answering it. For each call retain the trusted executionRef,
  * actual response (null for the injected throw), independent expected outcome,
  * both receipt views, readRebookFollowupSnapshot and readRebookConfirmations.
- * On success attach { executionRef, ...await readReplacementSnapshot(...) }
+ * On success attach await readRebookReplacement(h.read(), plan, trustedContext, response)
  * immediately, before the next call. lost_ack is the follow-up COMMIT recovery.
  * Insert extra reads in place with entry "read". Use beforeSyncOf for #4191's
  * interval between the order transaction and its tracking write. The hosted
  * test must still demonstrate the fault and actual calls.
  */
 export function assertRebookEvidenceSequence(
-  plan: ReturnType<typeof captureRebookEvidencePlan>,
+  plan: Plan,
   pair: Parameters<typeof assertRebookConfirmationSequence>[1],
   armed: RebookConfirmationRows,
   observations: readonly RebookEvidenceObservation[],
@@ -228,6 +281,15 @@ export function assertRebookEvidenceSequence(
       executionRef,
       "replacement readback execution",
     );
+    const source = sources.get(readback);
+    ok(
+      source?.plan === plan &&
+        source.snapshot.rows === readback.rows &&
+        source.snapshot.detail === readback.detail &&
+        isDeepStrictEqual(source.response, observation.response) &&
+        isDeepStrictEqual(source.detailAtRead, readback.detail),
+      "replacement readback source",
+    );
     ok(!snapshots.has(readback.rows), "reused replacement snapshot");
     snapshots.add(readback.rows);
     // #4191 and #4197 read operations on separate checkouts. Both must
@@ -236,9 +298,9 @@ export function assertRebookEvidenceSequence(
       observation,
       { rows: readback.rows, expected },
     ]);
-    const { rows, cancellation, replacement } = observation;
+    const { cancellation, replacement } = observation;
     successes.push({
-      rows,
+      rows: readback.rows,
       expected,
       cancellation,
       replacement,

@@ -5,7 +5,8 @@ import type {
   VoiceResolvedLocation,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
-import { describe, expect, it } from "vitest";
+import type { Pool } from "pg";
+import { describe, expect, it, vi } from "vitest";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import {
@@ -30,6 +31,7 @@ import {
 import {
   assertRebookEvidenceSequence,
   captureRebookEvidencePlan,
+  readRebookReplacement,
   type RebookEvidenceObservation,
 } from "../../integration/voice-customer-service/w7-rebook/rebook-evidence-sequence";
 import {
@@ -379,6 +381,28 @@ function operations(keys: RebookConfirmationKeys, state: State): RebookRows {
   return rows;
 }
 
+// Stub only the independent checkout. #4197 performs the snapshot read and
+// classification, including selecting the replacement by order and intent.
+function replacementPool(
+  keys: RebookConfirmationKeys,
+  detail: ReplacementObservation["detail"],
+) {
+  const connect = vi.fn(async () => ({
+    async query(sql: string, params?: unknown[]) {
+      if (sql.startsWith("BEGIN") || sql === "COMMIT") return { rows: [] };
+      if (sql.includes("WITH sessions AS"))
+        return { rows: [operations(keys, "succeeded")] };
+      if (sql.includes("FROM ops.phase1_owned_orders")) {
+        expect(params).toEqual([created, keys.replacement.intentId]);
+        return { rows: [structuredClone(detail)] };
+      }
+      throw new Error("unexpected readback query");
+    },
+    release: vi.fn(),
+  }));
+  return { connect } as unknown as Pick<Pool, "connect">;
+}
+
 // Use the transaction tests' in-memory repository I/O for the actual #4118
 // follow-up writer, reconnect reader and passenger response. Vary the task
 // and operation on the same call, deliberately retaining the same order IDs.
@@ -407,6 +431,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
   };
   const { proposal, detail } = prepare(keys);
   const plan = captureRebookEvidencePlan(keys, proposal, caller);
+  const pool = replacementPool(keys, detail);
   const { pair, armed, snapshot } = confirmations(keys, proposal);
   const versions = { [bookingRef]: String(keys.originalVersion) };
   const preflight = {
@@ -430,9 +455,10 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
   };
   async function observe(
     state: State,
-    entry: RebookFollowupObservation["entry"] = "sync",
+    entry: RebookFollowupObservation["entry"],
+    trusted: typeof context,
   ): Promise<RebookFollowupObservation> {
-    const executionRef = randomUUID();
+    const { executionRef } = trusted;
     const rows = operations(keys, state);
     const cancellation = {
       ...receipt("cancellation", "succeeded"),
@@ -480,7 +506,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
       entry === "read"
         ? readRebookFollowupOnReconnect
         : syncRebookFollowupAfterCreation;
-    const result = await run(db.repo, { ...context, executionRef }, preflight);
+    const result = await run(db.repo, trusted, preflight);
     if (result.progress.kind === "undetermined")
       throw new Error(result.progress.reason);
     return {
@@ -508,14 +534,14 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     entry: "sync" | "lost_ack" = "sync",
     replay = false,
   ) {
-    const observation = await observe(state, entry);
-    const { executionRef } = observation;
+    const trusted = { ...context, executionRef: randomUUID() };
+    const observation = await observe(state, entry, trusted);
     const response: VoiceToolExecutionResult | null =
       state === "drafting"
         ? null
         : {
             tool: "respond_to_confirmation",
-            correlation_ref: executionRef,
+            correlation_ref: trusted.executionRef,
             ...(state === "failed"
               ? {
                   outcome: "rejected",
@@ -550,22 +576,33 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
       confirmationRows: snapshot(state),
       response,
       readback:
-        state === "succeeded"
-          ? {
-              executionRef,
-              rows: operations(keys, state),
-              detail: structuredClone(detail),
-            }
+        response?.outcome === "ok"
+          ? await readRebookReplacement(pool, plan, trusted, response)
           : null,
     } satisfies RebookEvidenceObservation;
   }
   async function read(state: State) {
-    return { ...(await observe(state, "read")), entry: "read" as const };
+    const trusted = { ...context, executionRef: randomUUID() };
+    return {
+      ...(await observe(state, "read", trusted)),
+      entry: "read" as const,
+    };
   }
   function check(steps: readonly RebookEvidenceObservation[]) {
     assertRebookEvidenceSequence(plan, pair, armed, steps);
   }
-  return { keys, proposal, plan, pair, armed, command, read, check };
+  return {
+    keys,
+    proposal,
+    plan,
+    pair,
+    armed,
+    pool,
+    detail,
+    command,
+    read,
+    check,
+  };
 }
 
 async function sequence(task?: string, attempt?: string) {
@@ -743,7 +780,7 @@ describe("per-command evidence", () => {
     );
     for (const step of ["retry", "replay"] as const)
       a[step].readback!.detail = b[step].readback!.detail;
-    expect(() => a.check(a.steps)).toThrow();
+    expect(() => a.check(a.steps)).toThrow("replacement readback source");
   });
 
   it("rejects swapping the raw snapshots while keeping both execution labels", async () => {
@@ -756,7 +793,7 @@ describe("per-command evidence", () => {
     expect(retry.detail).toEqual(replay.detail);
     [retry.rows, replay.rows] = [replay.rows, retry.rows];
     [retry.detail, replay.detail] = [replay.detail, retry.detail];
-    expect(() => f.check(f.steps)).toThrow();
+    expect(() => f.check(f.steps)).toThrow("replacement readback source");
   });
 
   it("rejects another task with the same operations, or another attempt on the same task", async () => {
@@ -788,19 +825,18 @@ describe("per-command evidence", () => {
         ]),
       ).toThrow();
       expect(() => a.check([b.rollback, b.retry, b.replay])).toThrow();
-      // Even if a collector relabels the second checkout with this call's
-      // executionRef, its task projection or underlying intents still differ.
+      // Rebuilding a checkout with the local executionRef loses its source.
       const readback = {
         ...b.retry.readback!,
         executionRef: a.retry.executionRef,
       };
       expect(() =>
         a.check([a.rollback, { ...a.retry, readback }, a.replay]),
-      ).toThrow(/events row lost or changed|mismatched intent/);
+      ).toThrow("replacement readback source");
     }
     a.retry.readback!.detail = attempt.retry.readback!.detail;
     a.replay.readback!.detail = attempt.replay.readback!.detail;
-    expect(() => a.check(a.steps)).toThrow("replacement intent");
+    expect(() => a.check(a.steps)).toThrow("replacement readback source");
   });
 
   it.each(["retry", "replay"] as const)(
@@ -833,11 +869,14 @@ describe("per-command evidence", () => {
   });
 
   it("checks both identical details against the captured qualification", async () => {
-    const f = await sequence();
-    for (const step of [f.retry, f.replay]) {
-      step.readback!.detail.qualification!.dropoff.address.lat += 1;
-    }
-    expect(() => f.check(f.steps)).toThrow("qualification changed");
+    const f = journey();
+    const rollback = await f.command("drafting");
+    f.detail.qualification!.dropoff.address.lat += 1;
+    const retry = await f.command("succeeded");
+    const replay = await f.command("succeeded", "sync", true);
+    expect(() => f.check([rollback, retry, replay])).toThrow(
+      "qualification changed",
+    );
   });
 
   it("rejects a valid second snapshot from a different commit with the same order", async () => {
