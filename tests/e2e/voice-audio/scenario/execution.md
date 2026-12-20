@@ -40,6 +40,39 @@ const result = await executeCase({
 
 回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外（含 `send` 內先同步觸發終止回呼再拋錯）會使 Promise 拒絕，並照常清理訂閱、鬧鐘與中止監聽，呼叫端應保留失敗。
 
+## 停止後的清理與錯誤傳遞
+
+`executeCase` 在停止後依序移除 `abort` 監聽、取消目前的鬧鐘、解除來源訂閱。每個已取得的清理函式各嘗試一次，即使其中一項同步拋錯，後面的操作仍會執行。步驟推進時也會先取走鬧鐘的取消函式再呼叫，失敗時不重試同一個鬧鐘。清理函式拋錯時無法保證外部資源已釋放，保留下來的回呼仍受 `stopped` 阻擋。
+
+- 訂閱、等待或接收指令等執行過程已拋錯時，Promise 以原例外拒絕。清理錯誤不取代原例外，也不附加到原物件。
+- 執行原可回傳結果時（含 `steps_complete`、`missing_event` 與 `cancelled`），若只有一項清理失敗，Promise 改以該例外拒絕。多項失敗時，以 `AggregateError` 拒絕，`errors` 按清理順序保留各原始例外。
+- [`executeAndVerifyCase`](./verification.mjs) 直接等待 `executeCase`。兩類拒絕都傳給呼叫端，無驗證結果。
+
+### VOICE-E2E-SCENARIO-001-DEV-6 離線回歸
+
+基準 `origin/dev` 為 `8151f1458bcdc807bb4962a07c4446d71f14bfea`，已用 `git merge-base --is-ancestor` 確認包含 `04d1d7c8ff934e67d5582ea17d69eb7e8bdb8860`（exit 0）。[C10 專項測試](./execution-cleanup-failure.test.mjs) 沿用前輪 driver 的事件順序，模擬外部來源、時鐘、素材識別與接收端，使用真正的編譯器、reducer、執行器與驗證入口。初版紅測 `6997c4e8bc4bcadcca5931a1604739453cf24cd9` 為 7 過、13 敗。修正錨點 `3516b707fd790d55857b26bebd69cf82c4d0adc4` 補入訂閱建立失敗及更細的計數斷言，以下用同一套 21 案核對兩版。
+
+| 觸發情境                                   | 正式路徑                                               | 基準 → 修正版                                                                                                          | 證據與限制                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 首次 `send` 拋錯，已有指令才讓取消鬧鐘拋錯 | `playback → guard → executeCase`，含驗證入口           | 兩入口均收到鬧鐘錯誤、解除訂閱 0 次 → 均收到同一個接收端例外、解除訂閱 1 次                                            | 專項 `preserves receiver failure`，另驗同步取消加三項清理失敗與凍結的原例外                                               |
+| 清理逐一、兩兩或全部失敗                   | `executeCase.finally` 逐項捕捉，移除遇錯即中斷的呼叫鏈 | `end()` 的 7 種組合原僅 1 過 → 7 過，核對例外身分與順序                                                                | `assertStopped` 核對每個鬧鐘、監聽及訂閱的清理次數，晚到播放、事件、終止、取消及鬧鐘回呼不再讀取播放或發送指令            |
+| 推進中取消失敗或訂閱建立失敗               | `advance → cancelAlarm`、`source.subscribe`            | 鬧鐘取消次數 `[1,1,2]`、解除訂閱 0 次 → `[1,1,1]`、1 次。訂閱未取得時原錯遭覆蓋 → 保留訂閱錯誤，已取得的鬧鐘只取消一次 | 專項 `advance`、`subscribe failure`，只涵蓋同步介面                                                                       |
+| 三輪正常結束及同步取消                     | `executeCase` 與 `executeAndVerifyCase`                | 清理成功維持原結果，解除訂閱失敗仍拒絕，取消時鬧鐘失敗原漏解除訂閱 → 兩入口均拒絕且清理各一次                          | 專項 `steps_complete`、`cancellation`，原卡 `VOICE-E2E-SCENARIO-001` 仍從上方介面接回 COMPOSE，保留 hosted 通話及外部驗收 |
+
+Node.js v22.23.2。第一行測試只從 Git 載入基準的 `execution.mjs`，7 過、14 敗（exit 1）。修正版專項 21/21、完整情境 230/230（exit 0，失敗、取消、略過及 todo 均為 0）。語法、ESLint、Prettier 與差異檢查見下方。最終候選 SHA 由 handoff 記錄，獨立審查、同 SHA CI 及合併 dev 由既有流程追蹤。
+
+```sh
+dir=tests/e2e/voice-audio/scenario
+VERSION=8151f1458bcdc807bb4962a07c4446d71f14bfea timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs"
+timeout 105s node --test tests/e2e/voice-audio/scenario/*.test.mjs
+timeout 15s node --check "$dir/execution.mjs"
+timeout 15s node --check "$dir/execution-cleanup-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$dir" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$dir"
+git diff --check 8151f1458bcdc807bb4962a07c4446d71f14bfea
+```
+
 ## VA-C10 同步終止回呼與接收端例外回歸
 
 `VOICE-E2E-SCENARIO-001-DEV-5` 以最新 `origin/dev` 的 `53ca3e65e750f692fc242bda6f3d39be7058a30c` 為基準，已確認包含 `70d9d0ef2019c08dd31622cfb515890e578d1049`（`VOICE-E2E-SCENARIO-001-DEV-4`）。原卡 `VOICE-E2E-SCENARIO-001` 保留原交付、COMPOSE 接線與外部 hosted 驗收，本卡只處理行程內 `executeCase` 的同步終止結算順序，不動 COMPOSE 共用入口或 `verification.mjs`。
