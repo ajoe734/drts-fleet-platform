@@ -8913,6 +8913,821 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   });
                 });
               });
+
+              describe("round-19 cross-field consistency regressions", () => {
+                describe("same-response disabled resource actions with same-version instruction", () => {
+                  function betweenShownAndSubmit(observedAt: string): string {
+                    return observedAt.replace("27Z", "27.5Z");
+                  }
+
+                  function idx2SameResponse(
+                    mutatePresence: (
+                      presence: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                    options?: {
+                      listKey?: "presences" | "bindablePlatforms";
+                      timestamp?: (observedAt: string) => string;
+                      includeInstruction?: boolean;
+                      instructionOverride?: (
+                        instruction: OpsDetail["instruction"]["value"],
+                      ) => Record<string, unknown>[];
+                    },
+                  ) {
+                    const listKey = options?.listKey ?? "presences";
+                    const includeInstruction =
+                      options?.includeInstruction ?? true;
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const inst = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const disabledActions = [
+                        {
+                          ...inst.value.availableActions[0]!,
+                          enabled: false,
+                          disabledReasonCode: "DRIVER_BUSY",
+                        },
+                      ];
+                      const presence: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        platformCode: OFFLINE_PLATFORM,
+                        status: "busy",
+                        bindingState: "degraded",
+                        canReceiveOrders: false,
+                        availableActions: disabledActions,
+                      };
+                      mutatePresence(presence, inst);
+                      const data: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        [listKey]: [presence],
+                        adapterStatuses: [
+                          {
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "degraded",
+                            lastSyncAt: inst.value.effectiveAt,
+                          },
+                        ],
+                      };
+                      if (includeInstruction) {
+                        data.opsInstructions = options?.instructionOverride
+                          ? options.instructionOverride(inst.value)
+                          : [inst.value];
+                      }
+                      const at = options?.timestamp
+                        ? options.timestamp(inst.observedAt)
+                        : betweenShownAndSubmit(inst.observedAt);
+                      payload.history = [envelope(data, "REQ-READ-01", at)];
+                      return true;
+                    });
+                  }
+
+                  function idx6SameResponse(
+                    mutateTask: (
+                      record: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                    options?: {
+                      listKey?: "items" | "tasks";
+                      timestamp?: (observedAt: string) => string;
+                      includeInstruction?: boolean;
+                      instructionOverride?: (
+                        instruction: OpsDetail["instruction"]["value"],
+                      ) => Record<string, unknown>[];
+                    },
+                  ) {
+                    const includeInstruction =
+                      options?.includeInstruction ?? true;
+                    return runRound9Case(captureProof, (idx, payload) => {
+                      if (idx !== 6) return false;
+                      const inst = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const disabledActions = [
+                        {
+                          ...inst.value.availableActions[0]!,
+                          enabled: false,
+                          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                        },
+                      ];
+                      const record: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        taskId: completedTask.taskId,
+                        orderId: completedTask.orderId,
+                        sourcePlatform: null,
+                        status: "proof_pending",
+                        startedAt: inst.value.effectiveAt,
+                        availableActions: disabledActions,
+                      };
+                      mutateTask(record, inst);
+                      const data: Record<string, unknown> = options?.listKey
+                        ? { [options.listKey]: [record] }
+                        : { ...record };
+                      if (includeInstruction) {
+                        data.opsInstructions = options?.instructionOverride
+                          ? options.instructionOverride(inst.value)
+                          : [inst.value];
+                      }
+                      const at = options?.timestamp
+                        ? options.timestamp(inst.observedAt)
+                        : betweenShownAndSubmit(inst.observedAt);
+                      payload.history = [envelope(data, "REQ-READ-01", at)];
+                      return true;
+                    });
+                  }
+
+                  it("rejects idx 2 busy presence with disabled go_offline alongside same-version enabled instruction between :27 and :28", () => {
+                    expectRejected(
+                      idx2SameResponse(() => {}),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects idx 2 online presence with disabled go_offline, bindablePlatforms, busy with omitted actions, and driverSelfServiceBinding=false", () => {
+                    expectRejected(
+                      idx2SameResponse((presence) => {
+                        presence.status = "online";
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2SameResponse(() => {}, {
+                        listKey: "bindablePlatforms",
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2SameResponse((presence) => {
+                        delete presence.availableActions;
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2SameResponse((presence) => {
+                        presence.status = "online";
+                        delete presence.availableActions;
+                        presence.driverSelfServiceBinding = false;
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects idx 6 proof_pending task with disabled complete alongside same-version enabled instruction between :27 and :28", () => {
+                    expectRejected(
+                      idx6SameResponse(() => {}),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects idx 6 list views (items/tasks) and allowedActions: [] with same-version enabled instruction", () => {
+                    expectRejected(
+                      idx6SameResponse(() => {}, { listKey: "items" }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx6SameResponse(() => {}, { listKey: "tasks" }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx6SameResponse(
+                        (record) => {
+                          delete record.availableActions;
+                          record.allowedActions = [];
+                        },
+                        { listKey: "items" },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("keeps matching enabled responses, earlier unrelated snapshots, other versions/platforms/tasks, redactions, and separate queries", () => {
+                    expectAllowed(
+                      idx2SameResponse((presence, inst) => {
+                        presence.status = "online";
+                        presence.availableActions = inst.value.availableActions;
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse((record, inst) => {
+                        record.availableActions = inst.value.availableActions;
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        includeInstruction: false,
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        includeInstruction: false,
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        instructionOverride: () => [],
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        includeInstruction: false,
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        includeInstruction: false,
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        instructionOverride: () => [],
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                        instructionOverride: (value) => [
+                          {
+                            ...value,
+                            effectiveAt: "2026-12-13T10:10:00Z",
+                            availableActions: [
+                              {
+                                ...value.availableActions[0]!,
+                                enabled: false,
+                                disabledReasonCode: "DRIVER_BUSY",
+                              },
+                            ],
+                          },
+                        ],
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                        instructionOverride: (value) => [
+                          {
+                            ...value,
+                            effectiveAt: "2026-12-13T10:12:58Z",
+                            availableActions: [
+                              {
+                                ...value.availableActions[0]!,
+                                enabled: false,
+                                disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                              },
+                            ],
+                          },
+                        ],
+                      }),
+                    );
+                    // Other platform busy in same summary alongside matching online platform
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "online",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                  availableActions: inst.value.availableActions,
+                                },
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: "grab",
+                                  status: "busy",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                  availableActions: [
+                                    {
+                                      ...inst.value.availableActions[0]!,
+                                      enabled: false,
+                                      disabledReasonCode: "DRIVER_BUSY",
+                                    },
+                                  ],
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-01",
+                            betweenShownAndSubmit(inst.observedAt),
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Other task disabled in same list alongside matching enabled task
+                    expectAllowed(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        payload.history = [
+                          envelope(
+                            {
+                              items: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  taskId: completedTask.taskId,
+                                  orderId: completedTask.orderId,
+                                  sourcePlatform: null,
+                                  status: "proof_pending",
+                                  startedAt: inst.value.effectiveAt,
+                                  availableActions: inst.value.availableActions,
+                                },
+                                {
+                                  driverId: loginPayload.driverId,
+                                  taskId: "TASK-OTHER-01",
+                                  orderId: "TEST-ORDER-OTHER-01",
+                                  sourcePlatform: null,
+                                  status: "proof_pending",
+                                  startedAt: inst.value.effectiveAt,
+                                  availableActions: [
+                                    {
+                                      ...inst.value.availableActions[0]!,
+                                      enabled: false,
+                                      disabledReasonCode:
+                                        "DRIVER_WRITE_FORBIDDEN",
+                                    },
+                                  ],
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-01",
+                            betweenShownAndSubmit(inst.observedAt),
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Redacted / omitted availableActions and status
+                    expectAllowed(
+                      idx2SameResponse((presence) => {
+                        delete presence.status;
+                        delete presence.availableActions;
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse((record) => {
+                        delete record.availableActions;
+                      }),
+                    );
+                    // Separate queries at :27.5Z
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "busy",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                  availableActions: [
+                                    {
+                                      ...inst.value.availableActions[0]!,
+                                      enabled: false,
+                                      disabledReasonCode: "DRIVER_BUSY",
+                                    },
+                                  ],
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    expectAllowed(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              taskId: completedTask.taskId,
+                              orderId: completedTask.orderId,
+                              sourcePlatform: null,
+                              status: "proof_pending",
+                              startedAt: inst.value.effectiveAt,
+                              availableActions: [
+                                {
+                                  ...inst.value.availableActions[0]!,
+                                  enabled: false,
+                                  disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                                },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                  });
+                });
+
+                describe("same-request offline command expected binding consistency", () => {
+                  function offlineCommandCase(
+                    responseOverrides: Record<string, unknown>,
+                    commandOverrides: Record<string, unknown> | undefined,
+                    options?: {
+                      requestIdOverride?: string;
+                      omitMeta?: boolean;
+                    },
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const { actionReceipt } =
+                        server.ops_action as OpsReadback;
+                      const responseData: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        platformCode: OFFLINE_PLATFORM,
+                        status: "offline",
+                        bindingState: "bound_offline",
+                        canReceiveOrders: false,
+                        accountId: "TEST-ACCT-A",
+                        bindingEpoch: "TEST-EPOCH-A",
+                        actionReceipt,
+                        ...responseOverrides,
+                      };
+                      const env = envelope(
+                        responseData,
+                        options?.requestIdOverride ?? actionReceipt.requestId,
+                        actionReceipt.createdAt,
+                      );
+                      if (options?.omitMeta) {
+                        delete env.meta;
+                      }
+                      payload.history = [
+                        commandOverrides === undefined
+                          ? env
+                          : { ...env, command: commandOverrides },
+                      ];
+                      return true;
+                    });
+                  }
+
+                  it.each([
+                    [
+                      "expectedBindingEpoch mismatch",
+                      {},
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expectedBindingEpoch: "TEST-OTHER-B",
+                      },
+                    ],
+                    [
+                      "expectedAccountId mismatch",
+                      {},
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-OTHER-B",
+                        expectedBindingEpoch: "TEST-EPOCH-A",
+                      },
+                    ],
+                    [
+                      "snake expected_account_id mismatch",
+                      {},
+                      {
+                        platform_code: OFFLINE_PLATFORM,
+                        expected_account_id: "TEST-OTHER-B",
+                        expected_binding_epoch: "TEST-EPOCH-A",
+                      },
+                    ],
+                    [
+                      "snake expected_binding_epoch mismatch",
+                      {},
+                      {
+                        platform_code: OFFLINE_PLATFORM,
+                        expected_account_id: "TEST-ACCT-A",
+                        expected_binding_epoch: "TEST-OTHER-B",
+                      },
+                    ],
+                    [
+                      "non-null response epoch vs null expectedBindingEpoch",
+                      { bindingEpoch: "TEST-EPOCH-A" },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expectedBindingEpoch: null,
+                      },
+                    ],
+                    [
+                      "null response epoch vs non-null expectedBindingEpoch",
+                      { bindingEpoch: null },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expectedBindingEpoch: "TEST-EPOCH-A",
+                      },
+                    ],
+                    [
+                      "empty expectedAccountId when response omits accountId",
+                      { accountId: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "",
+                      },
+                    ],
+                    [
+                      "blank expectedAccountId when response omits accountId",
+                      { accountId: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "   ",
+                      },
+                    ],
+                    [
+                      "null expectedAccountId when response omits accountId",
+                      { accountId: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: null,
+                      },
+                    ],
+                    [
+                      "empty expectedBindingEpoch when response omits bindingEpoch",
+                      { bindingEpoch: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedBindingEpoch: "",
+                      },
+                    ],
+                    [
+                      "blank expectedBindingEpoch when response omits bindingEpoch",
+                      { bindingEpoch: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedBindingEpoch: "   ",
+                      },
+                    ],
+                    [
+                      "command omitting platformCode still correlated by meta.requestId",
+                      {},
+                      {
+                        expectedAccountId: "TEST-OTHER-B",
+                      },
+                    ],
+                  ])(
+                    "rejects %s without leaking account or epoch values",
+                    (_label, responseOverrides, commandOverrides) => {
+                      const cleanResponse = Object.fromEntries(
+                        Object.entries(responseOverrides).filter(
+                          ([, v]) => v !== undefined,
+                        ),
+                      );
+                      const result = offlineCommandCase(
+                        cleanResponse,
+                        commandOverrides,
+                      );
+                      expectRejected(result, "OPS_RESOURCE_MISMATCH");
+                      const diagnostic = [
+                        JSON.stringify(result.errors),
+                        JSON.stringify(result.unverifiedItems),
+                        formatEvaluationFailureSummary(result),
+                      ].join("\n");
+                      expect(diagnostic).not.toMatch(
+                        /TEST-ACCT-A|TEST-EPOCH-A|TEST-OTHER-B/,
+                      );
+                    },
+                  );
+
+                  it("rejects conflicting camel and snake expectedAccountId on same command without leaking values", () => {
+                    const result = offlineCommandCase(
+                      {},
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expected_account_id: "TEST-OTHER-B",
+                      },
+                    );
+                    expectRejected(
+                      result,
+                      "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+                    );
+                    const diagnostic = [
+                      JSON.stringify(result.errors),
+                      JSON.stringify(result.unverifiedItems),
+                      formatEvaluationFailureSummary(result),
+                    ].join("\n");
+                    expect(diagnostic).not.toMatch(/TEST-ACCT-A|TEST-OTHER-B/);
+                  });
+
+                  it("rejects omitted accountId/bindingEpoch keys explicitly deleted on response when command is blank", () => {
+                    for (const [omitKey, cmd] of [
+                      ["accountId", { expectedAccountId: "   " }],
+                      ["bindingEpoch", { expectedBindingEpoch: "   " }],
+                    ] as const) {
+                      const result = runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        const { actionReceipt } =
+                          server.ops_action as OpsReadback;
+                        const data: Record<string, unknown> = {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                          accountId: "TEST-ACCT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                          actionReceipt,
+                        };
+                        delete data[omitKey];
+                        payload.history = [
+                          {
+                            ...envelope(
+                              data,
+                              actionReceipt.requestId,
+                              actionReceipt.createdAt,
+                            ),
+                            command: { platformCode: OFFLINE_PLATFORM, ...cmd },
+                          },
+                        ];
+                        return true;
+                      });
+                      expectRejected(result, "OPS_RESOURCE_MISMATCH");
+                    }
+                  });
+
+                  it("keeps consistent camel/snake commands, legacy null epoch, omitted command/account, and unrelated requests", () => {
+                    expectAllowed(
+                      offlineCommandCase(
+                        {},
+                        {
+                          platformCode: OFFLINE_PLATFORM,
+                          expectedAccountId: "TEST-ACCT-A",
+                          expectedBindingEpoch: "TEST-EPOCH-A",
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      offlineCommandCase(
+                        {},
+                        {
+                          platform_code: OFFLINE_PLATFORM,
+                          expected_account_id: "TEST-ACCT-A",
+                          expected_binding_epoch: "TEST-EPOCH-A",
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      offlineCommandCase(
+                        { bindingEpoch: null },
+                        {
+                          platformCode: OFFLINE_PLATFORM,
+                          expectedAccountId: "TEST-ACCT-A",
+                          expectedBindingEpoch: null,
+                        },
+                      ),
+                    );
+                    expectAllowed(offlineCommandCase({}, undefined));
+                    expectAllowed(
+                      offlineCommandCase(
+                        {},
+                        { platformCode: OFFLINE_PLATFORM },
+                      ),
+                    );
+                    // Omitted accountId with maskedAccountId present
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        const { actionReceipt } =
+                          server.ops_action as OpsReadback;
+                        payload.history = [
+                          {
+                            ...envelope(
+                              {
+                                driverId: loginPayload.driverId,
+                                platformCode: OFFLINE_PLATFORM,
+                                status: "offline",
+                                bindingState: "bound_offline",
+                                canReceiveOrders: false,
+                                maskedAccountId: "TE••••A",
+                                bindingEpoch: "TEST-EPOCH-A",
+                                actionReceipt,
+                              },
+                              actionReceipt.requestId,
+                              actionReceipt.createdAt,
+                            ),
+                            command: {
+                              platformCode: OFFLINE_PLATFORM,
+                              expectedAccountId: "TEST-ACCT-A",
+                              expectedBindingEpoch: "TEST-EPOCH-A",
+                            },
+                          },
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Different request ID carrying unrelated command
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        payload.history = [
+                          {
+                            ...envelope(
+                              {
+                                driverId: loginPayload.driverId,
+                                platformCode: OFFLINE_PLATFORM,
+                                status: "offline",
+                                bindingState: "bound_offline",
+                                canReceiveOrders: false,
+                                accountId: "TEST-ACCT-A",
+                                bindingEpoch: "TEST-EPOCH-A",
+                              },
+                              "REQ-OTHER-01",
+                              server.observed_at_utc as string,
+                            ),
+                            command: {
+                              platformCode: OFFLINE_PLATFORM,
+                              expectedAccountId: "TEST-OTHER-B",
+                              expectedBindingEpoch: "TEST-OTHER-B",
+                            },
+                          },
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Bare unassociated command without meta
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        payload.history = [
+                          {
+                            command: {
+                              platformCode: OFFLINE_PLATFORM,
+                              expectedAccountId: "TEST-OTHER-B",
+                              expectedBindingEpoch: "TEST-OTHER-B",
+                            },
+                          },
+                        ];
+                        return true;
+                      }),
+                    );
+                  });
+                });
+              });
             });
 
             describe("terminal task query", () => {

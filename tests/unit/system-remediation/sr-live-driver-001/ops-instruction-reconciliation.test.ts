@@ -1281,5 +1281,289 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ),
       ).toBeNull();
     });
+
+    describe("round-19 same-version resource actions and offline command bindings", () => {
+    it("rejects disabled resource actions alongside same-version instructions at non-shown timestamps", () => {
+      const offline = offlineCase();
+      const offlineInst = offline.ops_detail.instruction.value;
+      const midOffline = offline.ops_detail.instruction.observedAt.replace(
+        "27Z",
+        "27.5Z",
+      );
+      const disabledGoOffline = [
+        {
+          ...offlineInst.availableActions[0]!,
+          enabled: false,
+          disabledReasonCode: "DRIVER_BUSY",
+        },
+      ];
+      const busyPresence = {
+        driverId: offlineInst.driverId,
+        platformCode: offlineInst.platformCode,
+        status: "busy",
+        bindingState: "degraded",
+        canReceiveOrders: false,
+        availableActions: disabledGoOffline,
+      };
+      expect(
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: busyPresence,
+              meta: { requestId: "REQ-READ-01", timestamp: midOffline },
+              presenceSummary: {
+                driverId: offlineInst.driverId,
+                presences: [busyPresence],
+                opsInstructions: [offlineInst],
+              },
+            },
+          ],
+        ),
+      ).toBe("OPS_ACTION_NOT_ENABLED");
+      expect(
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                ...busyPresence,
+                status: "online",
+                availableActions: offlineInst.availableActions,
+              },
+              meta: { requestId: "REQ-READ-01", timestamp: midOffline },
+              presenceSummary: {
+                driverId: offlineInst.driverId,
+                presences: [
+                  {
+                    ...busyPresence,
+                    status: "online",
+                    availableActions: offlineInst.availableActions,
+                  },
+                ],
+                opsInstructions: [offlineInst],
+              },
+            },
+          ],
+        ),
+      ).toBeNull();
+
+      const proof = proofCase();
+      const proofInst = proof.row.ops_detail.instruction.value;
+      const midProof = proof.row.ops_detail.instruction.observedAt.replace(
+        "27Z",
+        "27.5Z",
+      );
+      const disabledComplete = [
+        {
+          ...proofInst.availableActions[0]!,
+          enabled: false,
+          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+        },
+      ];
+      const proofTask = {
+        driverId: proofInst.driverId,
+        taskId: proofInst.taskId,
+        orderId: proofInst.orderId,
+        sourcePlatform: null,
+        status: "proof_pending",
+        startedAt: proofInst.effectiveAt,
+        availableActions: disabledComplete,
+      };
+      expect(
+        checkOpsReadback(
+          proof.row.ops_detail,
+          proof.readback,
+          parseUtcTimestampUs(proof.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: { ...proofTask, opsInstructions: [proofInst] },
+              meta: { requestId: "REQ-READ-01", timestamp: midProof },
+            },
+          ],
+        ),
+      ).toBe("OPS_ACTION_NOT_ENABLED");
+      expect(
+        checkOpsReadback(
+          proof.row.ops_detail,
+          proof.readback,
+          parseUtcTimestampUs(proof.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                ...proofTask,
+                availableActions: proofInst.availableActions,
+                opsInstructions: [proofInst],
+              },
+              meta: { requestId: "REQ-READ-01", timestamp: midProof },
+            },
+          ],
+        ),
+      ).toBeNull();
+      // Earlier unrelated snapshot without matching version remains allowed
+      expect(
+        checkOpsReadback(
+          proof.row.ops_detail,
+          proof.readback,
+          parseUtcTimestampUs(proof.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                ...proofTask,
+                opsInstructions: [
+                  { ...proofInst, effectiveAt: "2026-12-13T10:12:58Z" },
+                ],
+              },
+              meta: {
+                requestId: "REQ-READ-01",
+                timestamp: "2026-12-13T10:13:26Z",
+              },
+            },
+          ],
+        ),
+      ).toBeNull();
+    });
+
+    it("rejects mismatched expectedAccountId and expectedBindingEpoch on same-request offline command", () => {
+      const { ops_detail, readback, observedAt } = offlineCase();
+      const meta = {
+        requestId: readback.actionReceipt.requestId,
+        timestamp: readback.actionReceipt.createdAt,
+      };
+      const response = {
+        driverId: "DRIVER-01",
+        platformCode: "forwarder_sandbox",
+        status: "offline",
+        bindingState: "bound_offline",
+        canReceiveOrders: false,
+        accountId: "TEST-ACCT-A",
+        bindingEpoch: "TEST-EPOCH-A",
+        actionReceipt: readback.actionReceipt,
+      };
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: response, meta },
+            {
+              obj: {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: "TEST-OTHER-B",
+                expectedBindingEpoch: "TEST-EPOCH-A",
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: response, meta },
+            {
+              obj: {
+                platform_code: "forwarder_sandbox",
+                expected_account_id: "TEST-ACCT-A",
+                expected_binding_epoch: "TEST-OTHER-B",
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: response, meta },
+            {
+              obj: {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: "TEST-ACCT-A",
+                expected_account_id: "TEST-OTHER-B",
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: response, meta },
+            {
+              obj: {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: "TEST-ACCT-A",
+                expectedBindingEpoch: "TEST-EPOCH-A",
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBeNull();
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: { ...response, bindingEpoch: null }, meta },
+            {
+              obj: {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: "TEST-ACCT-A",
+                expectedBindingEpoch: null,
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBeNull();
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            { obj: response, meta },
+            {
+              obj: {
+                platformCode: "forwarder_sandbox",
+                expectedAccountId: "TEST-OTHER-B",
+                expectedBindingEpoch: "TEST-OTHER-B",
+              },
+              meta: { requestId: "REQ-OTHER-01", timestamp: observedAt },
+            },
+          ],
+        ),
+      ).toBeNull();
+    });
+    });
   });
 });
