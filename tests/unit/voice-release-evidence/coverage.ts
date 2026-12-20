@@ -612,8 +612,9 @@ function primaryKey(key: string) {
 }
 
 // A level or class opens a section within one observation array. Entries
-// before the first header can describe the whole case. Keep both headers
-// of a pair together, including contradictory ones, and retain every claim.
+// before the first header can describe the whole case. Adjacent headers
+// describe one measurement, even if they contradict each other. After a
+// primary, either header starts a new measurement.
 function measurementClaims(
   record: Partial<EvidenceRecord>,
   levels: Level[],
@@ -629,17 +630,13 @@ function measurementClaims(
   ] as const) {
     const values = record.observed_effects?.[field];
     let group: Measurement | undefined;
-    const headers = new Set<string>();
+    let inHeader = false;
     for (const entry of Array.isArray(values) ? values : [values]) {
       if (typeof entry !== "string") continue;
       const parsed = claim(entry);
-      if (parsed?.key === "level" || parsed?.key === "evidence_class") {
-        if (!headers.size || headers.has(parsed.key)) {
-          group = undefined;
-          headers.clear();
-        }
-        headers.add(parsed.key);
-      }
+      const header = parsed?.key === "level" || parsed?.key === "evidence_class";
+      if (header && !inHeader) group = undefined;
+      inHeader = header;
       if (!group) {
         group = { field, entries: [], claims: [], levels: new Set() };
         groups.push(group);
@@ -648,7 +645,7 @@ function measurementClaims(
       if (!parsed) continue;
       group.claims.push(parsed);
       const { key, value } = parsed;
-      if (key === "level" || key === "evidence_class") {
+      if (header) {
         for (const level of levels)
           if ((key === "level" ? level : classes[level]) === value)
             group.levels.add(level);
