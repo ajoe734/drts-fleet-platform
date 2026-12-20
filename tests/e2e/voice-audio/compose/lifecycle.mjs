@@ -15,6 +15,8 @@
 // never observe or release each other's resources: isolation is structural,
 // not a check this module has to perform.
 
+import { deserialize, serialize } from "node:v8";
+
 export const STAGE_STATUSES = Object.freeze([
   "acquired",
   "skipped",
@@ -328,6 +330,22 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
   return { outcomePromise, lateHandled };
 }
 
+function observerSnapshot(report) {
+  const { reason } = report;
+  if (typeof reason !== "object" && typeof reason !== "function") {
+    return { ...report };
+  }
+
+  // cancel(why) can supply mutable data shared with firstFailure. Serialize
+  // by value because structuredClone can leave shared memory writable.
+  try {
+    return { ...report, reason: deserialize(serialize(reason)) };
+  } catch {
+    // Still notify once for an opaque cause. Keep the original on the result.
+    return { ...report, reason: "cancelled" };
+  }
+}
+
 // The single entry point this module hands to `run.mjs`. Acquires `stages`
 // in order under a bounded per-stage deadline (`stage.timeoutMs`) and a
 // bounded overall deadline (`overallTimeoutMs`); on the first failure,
@@ -338,11 +356,10 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
 //
 // `onStageSettled(report)` is an optional observability hook invoked (and
 // awaited, if it returns a promise) right after each stage's report is
-// recorded and before the next stage's preconditions are checked. A hook
-// failure stops acquisition without changing the stage's own outcome. `run.mjs`
-// can use it for progress evidence; it is also the only seam from which a
-// caller can safely act between two stages (e.g. advance a test scheduler),
-// since this function otherwise never yields control between them.
+// recorded and before the next stage's preconditions are checked. The hook
+// receives a private snapshot. Its failure stops acquisition without changing
+// the stage's own outcome. `run.mjs` can use it for progress evidence or to
+// act between stages (e.g. advance a test scheduler).
 export async function runLifecycle({
   runId,
   stages,
@@ -388,7 +405,7 @@ export async function runLifecycle({
     if (status !== "acquired") recordFailure(id, reason, stageError);
     if (!onStageSettled) return;
     try {
-      await onStageSettled(report);
+      await onStageSettled(observerSnapshot(report));
     } catch (error) {
       recordFailure(id, "on_stage_settled_failed", error);
     }
