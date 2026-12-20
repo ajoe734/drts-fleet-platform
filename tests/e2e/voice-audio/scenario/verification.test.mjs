@@ -3022,6 +3022,42 @@ test("C03 correction and final decision strictly follow readback; all same-call 
     }).passed,
     true,
   );
+  const implicit = {
+    ...opts,
+    expectedFinalDecision: undefined,
+    requireReceiptForConfirm: true,
+  };
+  for (const [events, expected] of [
+    [[...first, correct, second, confirm], false],
+    [[...first, correct, second, confirm, receipt], true],
+    [
+      [
+        ...first,
+        correct,
+        second,
+        confirm,
+        receipt,
+        { ...receipt, receiptIdHash: "rc2", operationIdHash: "op2" },
+      ],
+      false,
+    ],
+  ]) {
+    assert.equal(runTimeline(events).rejections.length, 0);
+    assert.equal(
+      verifyProposalLifecycle({ ...implicit, events }).passed,
+      expected,
+    );
+    assert.equal(
+      verifyScenarioRun({
+        caseId: "VA-C03",
+        callIdHash,
+        tools: false,
+        proposal: implicit,
+        events,
+      }).passed,
+      expected,
+    );
+  }
   for (const events of [
     [...first, { ...correct, atMs: 10 }, second, confirm, receipt],
     [...first, correct, second, { ...confirm, atMs: 30 }, receipt],
@@ -4173,6 +4209,243 @@ function correctedC04(original, fresh = true) {
   return { ...original, events };
 }
 
+test("C04 corrected rounds, actual decisions, preparation and replay evidence", () => {
+  const check = (mode, mutate, corrected = false) => {
+    const pair = c04Pair();
+    if (corrected) pair[mode] = correctedC04(pair[mode]);
+    const call = pair[mode];
+    mutate(call.events, call);
+    assert.equal(runTimeline(call.events).rejections.length, 0);
+    const direct = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const aggregate = verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: call.callIdHash,
+      events: call.events,
+      confirmation: { ...call, mode },
+      requireCleanTeardown: true,
+    });
+    assert.equal(aggregate.passed, direct.passed);
+    return direct.passed;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    assert.equal(
+      check(mode, () => {}, true),
+      true,
+    );
+    assert.equal(
+      check(
+        mode,
+        (e) => {
+          e[18].proposalVersion = 2;
+        },
+        true,
+      ),
+      true,
+    );
+    assert.equal(
+      check(
+        mode,
+        (e, c) => {
+          e.splice(
+            15,
+            0,
+            ...toolPair(
+              c.callIdHash,
+              "correction-reply",
+              "respond_to_confirmation",
+              58,
+              59,
+              "succeeded",
+              {
+                apiOutcome: "ok",
+                confirmationDecision: "correct",
+                proposalVersion: 1,
+              },
+            ),
+          );
+        },
+        true,
+      ),
+      true,
+    );
+    assert.equal(
+      check(
+        mode,
+        (e, c) => {
+          e.splice(
+            15,
+            0,
+            ...toolPair(
+              c.callIdHash,
+              "correction-reply",
+              "respond_to_confirmation",
+              58,
+              59,
+              "succeeded",
+              {
+                apiOutcome: "ok",
+                confirmationDecision: "confirm",
+                proposalVersion: 1,
+              },
+            ),
+          );
+        },
+        true,
+      ),
+      false,
+    );
+    assert.equal(
+      check(
+        mode,
+        (e) => {
+          e[14].atMs = 59;
+          e.slice(15, 19).forEach((x) => {
+            x.atMs = 58;
+          });
+          e.sort((a, b) => a.atMs - b.atMs);
+        },
+        true,
+      ),
+      false,
+    );
+    assert.equal(
+      check(mode, (e) => {
+        e[15].atMs = 60;
+        e.sort((a, b) => a.atMs - b.atMs);
+      }),
+      false,
+    );
+    assert.equal(
+      check(mode, (e) => {
+        e[10].apiOutcome = "rejected";
+      }),
+      false,
+    );
+    assert.equal(
+      check(mode, (e) => {
+        e[6].apiOutcome = e[8].apiOutcome = "unavailable";
+      }),
+      false,
+    );
+    assert.equal(
+      check(mode, (e) => {
+        e[10].apiOutcome = "ok";
+        e[10].preparedProposal = {
+          proposalIdHash: "other",
+          operationIdHash: "op-b01-1",
+          effect: "create_booking",
+          timingMode: "on_demand",
+        };
+      }),
+      false,
+    );
+    if (mode === "confirm")
+      assert.equal(
+        check(mode, (e) => {
+          e[10].apiOutcome = "ok";
+          e[10].preparedProposal = {
+            proposalIdHash: e[13].proposalIdHash,
+            operationIdHash: "other",
+            effect: "create_booking",
+            timingMode: "on_demand",
+          };
+        }),
+        false,
+      );
+  }
+  assert.equal(
+    check("confirm", (e) => {
+      e[10].apiOutcome = "ok";
+      e[10].preparedProposal = {
+        proposalIdHash: e[13].proposalIdHash,
+        operationIdHash: "op-b01-1",
+        effect: "create_booking",
+        timingMode: "on_demand",
+      };
+    }),
+    true,
+  );
+  assert.equal(
+    check("confirm", (e) => {
+      e[15].atMs = 75;
+      e.sort((a, b) => a.atMs - b.atMs);
+      Object.assign(
+        e.find(
+          (x) => x.toolCallIdHash === "t5" && x.type === "tool_call_completed",
+        ),
+        { apiOutcome: "ok", confirmationDecision: "confirm" },
+      );
+    }),
+    true,
+  );
+  assert.equal(
+    check("confirm", (e, c) => {
+      e.splice(
+        -2,
+        0,
+        ...toolPair(
+          c.callIdHash,
+          "t6",
+          "respond_to_confirmation",
+          96,
+          99,
+          "replayed",
+          {
+            operationIdHash: "op-b01-1",
+            apiOutcome: "ok",
+            confirmationDecision: "confirm",
+          },
+        ),
+      );
+    }),
+    true,
+  );
+  assert.equal(
+    check("confirm", (e, c) => {
+      e.splice(
+        -2,
+        0,
+        ...toolPair(
+          c.callIdHash,
+          "t6",
+          "respond_to_confirmation",
+          96,
+          99,
+          "replayed",
+          { operationIdHash: "op-b01-1", apiOutcome: "unavailable" },
+        ),
+      );
+    }),
+    false,
+  );
+  assert.equal(
+    check("confirm", (e, c) => {
+      e.splice(
+        -2,
+        0,
+        ...toolPair(
+          c.callIdHash,
+          "t6",
+          "respond_to_confirmation",
+          96,
+          99,
+          "replayed",
+          {
+            operationIdHash: "op-b01-1",
+            proposalVersion: 2,
+            apiOutcome: "ok",
+            confirmationDecision: "confirm",
+          },
+        ),
+      );
+    }),
+    false,
+  );
+});
+
 test("C04 strict booking tools bind each accepted round and recorded outcomes", () => {
   for (const mode of ["confirm", "reject"]) {
     const check = (change) => {
@@ -4505,6 +4778,32 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  const explicit = structuredClone(original);
+  for (const [id, decision] of [
+    ["t4", "correct"],
+    ["t7", "confirm"],
+  ])
+    Object.assign(
+      explicit.find(
+        (e) => e.type === "tool_call_completed" && e.toolCallIdHash === id,
+      ),
+      { apiOutcome: "ok", confirmationDecision: decision },
+    );
+  assert.equal(check(explicit), true);
+  for (const [id, fields] of [
+    ["t4", { apiOutcome: "ok", confirmationDecision: "confirm" }],
+    ["t7", { apiOutcome: "ok", confirmationDecision: "reject" }],
+  ]) {
+    const bad = structuredClone(original);
+    Object.assign(
+      bad.find(
+        (e) => e.type === "tool_call_completed" && e.toolCallIdHash === id,
+      ),
+      fields,
+    );
+    assert.equal(runTimeline(bad).rejections.length, 0);
+    assert.equal(check(bad), false, id);
+  }
   // A later clean presentation cannot erase an earlier accepted contradictory completion.
   for (const toolId of ["t2", "t5", "t6"]) {
     const bad = structuredClone(original);
