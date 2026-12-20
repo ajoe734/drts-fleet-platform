@@ -2993,13 +2993,13 @@ test("assessExecutedRecovery binds rtp_loss to verified bidirectional capture an
   );
 });
 
-function buildRtpDispatchFixture(kind, dispatchAtMs = 85) {
+function buildRtpDispatchFixture(kind, dispatchAtMs = 85, sequenceNumber) {
   const channelIdHash = "4".repeat(64);
   const [trigger] = scheduleFaults(
     {
       ...scope,
       channelIdHash,
-      seed: `dispatch-${kind}-${dispatchAtMs}`,
+      seed: `dispatch-${kind}-${dispatchAtMs}${sequenceNumber !== undefined ? `-${sequenceNumber}` : ""}`,
       startedAtMs: 10,
       triggerTimeoutMs: 20,
       recoveryTimeoutMs: 200,
@@ -3015,6 +3015,7 @@ function buildRtpDispatchFixture(kind, dispatchAtMs = 85) {
         direction: "caller",
         channelIdHash,
         atMs: 20,
+        ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
       },
     ],
     20,
@@ -3374,5 +3375,51 @@ test("assessExecutedRecovery enforces dispatchedAtMs lower bound for rtp_jitter 
       readback,
     );
     assert.equal(postRes.ok, true);
+  }
+});
+
+test("assessExecutedRecovery rejects sparse opposite coverage and invalid sequenceNumber pins on normal ack path", async () => {
+  for (const [label, seqNum, dropIdx, calleePick, expectedOk] of [
+    ["pin1001_sparse_callee_0_7", 1001, 5, (d) => [d[0], d[7]], false],
+    ["pin500_full", 500, 5, (d) => d, false],
+    ["pin1001_full", 1001, 5, (d) => d, true],
+    ["pin1001_callee_0_only", 1001, 5, (d) => [d[0]], false],
+    ["pin1001_pre_dispatch_drop_2", 1001, 2, (d) => d, false],
+  ]) {
+    const { trigger, baseCaller, baseCallee, wrapCapture, makeObserved } =
+      buildRtpDispatchFixture("rtp_loss", 85, seqNum);
+    let calls = 0;
+    const record = executeFaultWithClock(
+      freshLedger(),
+      runIdHash,
+      trigger,
+      {
+        rtp_loss: () => {
+          calls += 1;
+          return "ack";
+        },
+      },
+      () => 85,
+    );
+    await record.promise;
+    assert.equal(record.status, "succeeded", label);
+    assert.equal(calls, 1, label);
+    const capture = wrapCapture(
+      baseCaller().filter((_, i) => i !== dropIdx),
+      calleePick(baseCallee()),
+    );
+    const res = assessExecutedRecovery(
+      record,
+      trigger,
+      makeObserved(capture),
+      150,
+      readback,
+    );
+    assert.equal(res.ok, expectedOk, label);
+    if (!expectedOk) {
+      assert.equal(res.firstFailedStage, "fault", label);
+      assert.equal(res.reason, "invalid_fault", label);
+    }
+    assert.equal(calls, 1, label);
   }
 });

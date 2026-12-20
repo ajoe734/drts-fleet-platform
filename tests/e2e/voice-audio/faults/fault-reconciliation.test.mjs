@@ -39,6 +39,9 @@ function schedule(overrides = {}) {
         direction: overrides.direction ?? "caller",
         channelIdHash: overrides.channelIdHash ?? "4".repeat(64),
         atMs: 20,
+        ...(overrides.sequenceNumber !== undefined
+          ? { sequenceNumber: overrides.sequenceNumber }
+          : {}),
       },
     ],
     20,
@@ -1132,14 +1135,15 @@ test("restart reconciliation accepts rtp_loss receipt backed by bidirectional ca
   assert.equal(h.calls.length, 1);
 });
 
-function buildRestartRtpHarness(kind, sentAtMs = 85) {
+function buildRestartRtpHarness(kind, sentAtMs = 85, sequenceNumber) {
   const channelIdHash = "4".repeat(64);
   const trigger = schedule({
-    seed: `restart-${kind}-${sentAtMs}`,
+    seed: `restart-${kind}-${sentAtMs}${sequenceNumber !== undefined ? `-${sequenceNumber}` : ""}`,
     recoveryTimeoutMs: 200,
     faults: [kind],
     channelIdHash,
     direction: "caller",
+    ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
   });
   const h = harness();
   h.advance(sentAtMs);
@@ -1509,5 +1513,56 @@ test("restart reconciliation enforces sent dispatchedAtMs lower bound for rtp_ji
     assert.equal(postRes.ok, true, kind);
     assert.equal(postRes.status, "succeeded", kind);
     assert.equal(h.calls.length, 1, kind);
+  }
+});
+
+test("restart reconciliation rejects sparse opposite coverage and invalid sequenceNumber pins on receipt replay", async () => {
+  for (const [label, seqNum, dropIdx, calleePick, expectedOk] of [
+    ["pin1001_sparse_callee_0_7", 1001, 5, (d) => [d[0], d[7]], false],
+    ["pin500_full", 500, 5, (d) => d, false],
+    ["pin1001_full", 1001, 5, (d) => d, true],
+    ["pin1001_callee_0_only", 1001, 5, (d) => [d[0]], false],
+    ["pin1001_pre_dispatch_drop_2", 1001, 2, (d) => d, false],
+  ]) {
+    const {
+      trigger,
+      h,
+      booking,
+      baseCaller,
+      baseCallee,
+      wrapCapture,
+      makeObserved,
+    } = buildRestartRtpHarness("rtp_loss", 85, seqNum);
+    const first = await h.send({
+      trigger,
+      inject: () => {
+        throw new FaultExecutionUnknown("lost_reply");
+      },
+    }).promise;
+    assert.equal(first.status, "unknown", label);
+    const row = h.store.rows.get(first.key);
+    const capture = wrapCapture(
+      baseCaller().filter((_, i) => i !== dropIdx),
+      calleePick(baseCallee()),
+    );
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger,
+      dispatchedAtMs: 85,
+      settledAtMs: 140,
+      booking,
+      observed: makeObserved(capture),
+    };
+    h.advance(150);
+    const res = await h.send({ trigger }).promise;
+    assert.equal(res.ok, expectedOk, label);
+    assert.equal(res.status, expectedOk ? "succeeded" : "unknown", label);
+    if (!expectedOk) {
+      assert.equal(res.firstFailedStage, "reconciliation", label);
+      assert.equal(res.reason, "invalid_fault", label);
+    }
+    assert.equal(h.calls.length, 1, label);
   }
 });

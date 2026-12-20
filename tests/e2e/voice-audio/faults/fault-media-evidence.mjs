@@ -537,37 +537,92 @@ export function assessRtpFaultMedia({
     ? recovery.atMs
     : maxWindowEndMs;
 
-  const preEntries = [];
+  const entriesBySeq = [...uniqueEntries].sort((a, b) => a.seq - b.seq);
+  const preEntries = uniqueEntries.filter(
+    (entry) => entry.arrivalMs < trigger.triggeredAtMs,
+  );
+  const otherPreEntries = otherUniqueEntries.filter(
+    (entry) => entry.arrivalMs < trigger.triggeredAtMs,
+  );
+
+  if (preEntries.length < 1) return fail("fault", "missing_pre_trigger_window");
+  if (otherPreEntries.length < 1)
+    return fail("fault", "incomplete_bidirectional_capture");
+
+  // Active loss is defined strictly against full-track unique sequences (so
+  // late arrivals never become false loss) and RTP nominal timing bounded by
+  // activeWindowStartMs and faultWindowEndMs (and optional pinned trigger seq).
+  const minSeq = entriesBySeq[0].seq;
+  const maxSeq = entriesBySeq[entriesBySeq.length - 1].seq;
+  const triggerSeq = resolveTriggerSequence(
+    trigger.sequenceNumber,
+    minSeq,
+    maxSeq,
+  );
+  if (trigger.sequenceNumber !== undefined) {
+    if (triggerSeq === null || triggerSeq < minSeq || triggerSeq > maxSeq)
+      return fail("fault", "unverified_rtp_fault");
+    let pred = null;
+    let succ = null;
+    for (const entry of entriesBySeq) {
+      if (entry.seq < triggerSeq) pred = entry;
+      else if (entry.seq > triggerSeq) {
+        succ = entry;
+        break;
+      }
+    }
+    const nominalMatchesTrigger = (neighbor) => {
+      if (!neighbor) return false;
+      const nominalMs =
+        neighbor.arrivalMs +
+        (triggerSeq - neighbor.seq) * profile.packetizationMs;
+      return (
+        Math.abs(nominalMs - trigger.triggeredAtMs) < profile.packetizationMs
+      );
+    };
+    const pinnedEntry = firstArrivalBySeq.get(triggerSeq);
+    if (pinnedEntry) {
+      const arrivalDiff = pinnedEntry.arrivalMs - trigger.triggeredAtMs;
+      const directOk = Math.abs(arrivalDiff) < profile.packetizationMs;
+      const delayedTriggerOk =
+        arrivalDiff >= profile.packetizationMs &&
+        nominalMatchesTrigger(pred) &&
+        nominalMatchesTrigger(succ);
+      if (!directOk && !delayedTriggerOk)
+        return fail("fault", "unverified_rtp_fault");
+    } else if (
+      !pred ||
+      !succ ||
+      !nominalMatchesTrigger(pred) ||
+      !nominalMatchesTrigger(succ)
+    ) {
+      return fail("fault", "unverified_rtp_fault");
+    }
+  }
+
+  let preActiveBaselineEntry = null;
   const activeEntries = [];
   for (const entry of uniqueEntries) {
-    if (entry.arrivalMs < trigger.triggeredAtMs) {
-      preEntries.push(entry);
+    if (entry.arrivalMs < activeWindowStartMs) {
+      preActiveBaselineEntry = entry;
     }
     if (
       entry.arrivalMs >= activeWindowStartMs &&
-      entry.arrivalMs <= faultWindowEndMs
+      entry.arrivalMs <= faultWindowEndMs &&
+      (triggerSeq === null || entry.seq >= triggerSeq)
     ) {
       activeEntries.push(entry);
     }
   }
 
-  const otherPreEntries = [];
-  const otherActiveEntries = [];
-  for (const entry of otherUniqueEntries) {
-    if (entry.arrivalMs < trigger.triggeredAtMs) {
-      otherPreEntries.push(entry);
-    }
-    if (
-      entry.arrivalMs >= activeWindowStartMs &&
-      entry.arrivalMs <= faultWindowEndMs
-    ) {
-      otherActiveEntries.push(entry);
-    }
-  }
-
-  if (preEntries.length < 1) return fail("fault", "missing_pre_trigger_window");
   if (activeEntries.length < 1) return fail("fault", "missing_active_window");
-  if (otherPreEntries.length < 1 || otherActiveEntries.length < 1)
+
+  const otherInFaultWindow = otherUniqueEntries.filter(
+    (entry) =>
+      entry.arrivalMs >= activeWindowStartMs &&
+      entry.arrivalMs <= faultWindowEndMs,
+  );
+  if (otherInFaultWindow.length < 1)
     return fail("fault", "incomplete_bidirectional_capture");
 
   const prePackets = preEntries.map((entry) => entry.packet);
@@ -575,25 +630,6 @@ export function assessRtpFaultMedia({
   const preAnalysis = analyzeTrackPackets(prePackets, { profile });
   const activeAnalysis = analyzeTrackPackets(activePackets, { profile });
 
-  // Active loss is defined strictly against full-track unique sequences (so
-  // late arrivals never become false loss) and RTP nominal timing bounded by
-  // activeWindowStartMs and faultWindowEndMs (and optional pinned trigger seq).
-  const triggerSeq = resolveTriggerSequence(
-    trigger.sequenceNumber,
-    fullTrack.analysis.minSequence,
-    fullTrack.analysis.maxSequence,
-  );
-  if (trigger.sequenceNumber !== undefined) {
-    const pinnedEntry = firstArrivalBySeq.get(triggerSeq);
-    if (
-      pinnedEntry &&
-      Math.abs(pinnedEntry.arrivalMs - trigger.triggeredAtMs) >
-        profile.packetizationMs * 2
-    )
-      return fail("fault", "unverified_rtp_fault");
-  }
-
-  const entriesBySeq = [...uniqueEntries].sort((a, b) => a.seq - b.seq);
   let activeLostPacketCount = 0;
   let maxActiveLostSeq = -Infinity;
   let maxActiveLostNominalMs = -Infinity;
@@ -623,19 +659,29 @@ export function assessRtpFaultMedia({
     }
   }
 
+  const transitDiffMs = (a, b) =>
+    Math.abs(
+      a.arrivalMs - b.arrivalMs - (a.seq - b.seq) * profile.packetizationMs,
+    );
   const activeJitterMs = activeAnalysis.jitterMs;
-  let firstActiveJitterEntry = null;
+  let lastActiveJitterIndex = -1;
   for (let i = 1; i < activeEntries.length; i += 1) {
-    const deltaArrivalMs =
-      activeEntries[i].arrivalMs - activeEntries[i - 1].arrivalMs;
-    const deltaNominalMs =
-      (activeEntries[i].seq - activeEntries[i - 1].seq) *
-      profile.packetizationMs;
-    const transitDiffMs = Math.abs(deltaArrivalMs - deltaNominalMs);
-    if (transitDiffMs > MIN_EFFECTIVE_JITTER_MS) {
-      firstActiveJitterEntry = activeEntries[i];
-      break;
+    if (
+      transitDiffMs(activeEntries[i], activeEntries[i - 1]) >
+      MIN_EFFECTIVE_JITTER_MS
+    ) {
+      lastActiveJitterIndex = i;
     }
+  }
+  let lastActiveJitterEntry = null;
+  if (lastActiveJitterIndex !== -1) {
+    const curr = activeEntries[lastActiveJitterIndex];
+    const prev = activeEntries[lastActiveJitterIndex - 1];
+    const returnedToBaseline =
+      preActiveBaselineEntry !== null &&
+      transitDiffMs(curr, preActiveBaselineEntry) <= MIN_EFFECTIVE_JITTER_MS &&
+      transitDiffMs(prev, preActiveBaselineEntry) > MIN_EFFECTIVE_JITTER_MS;
+    lastActiveJitterEntry = returnedToBaseline ? prev : curr;
   }
 
   const activeReorderedPacketCount = activeAnalysis.reorderedPacketCount;
@@ -668,9 +714,8 @@ export function assessRtpFaultMedia({
   } else if (trigger.kind === "rtp_jitter") {
     if (
       !(
-        fullTrack.analysis.jitterMs > MIN_EFFECTIVE_JITTER_MS &&
         activeJitterMs > MIN_EFFECTIVE_JITTER_MS &&
-        firstActiveJitterEntry !== null
+        lastActiveJitterEntry !== null
       )
     )
       return fail("fault", "unverified_rtp_fault");
@@ -681,8 +726,8 @@ export function assessRtpFaultMedia({
         Math.abs(fault.jitterMs - activeJitterMs) > JITTER_TOLERANCE_MS)
     )
       return fail("fault", "self_reported_metric_mismatch");
-    measuredImpairmentMs = firstActiveJitterEntry.arrivalMs;
-    measuredImpairmentSeq = firstActiveJitterEntry.seq;
+    measuredImpairmentMs = lastActiveJitterEntry.arrivalMs;
+    measuredImpairmentSeq = lastActiveJitterEntry.seq;
   } else if (trigger.kind === "rtp_reorder") {
     if (
       !(
@@ -700,6 +745,15 @@ export function assessRtpFaultMedia({
     measuredImpairmentMs = maxActiveReorderArrivalMs;
     measuredImpairmentSeq = maxActiveReorderSeq;
   }
+
+  const activeFaultPhaseEndMs = Math.max(fault.atMs, measuredImpairmentMs);
+  const otherActiveFaultEntries = otherUniqueEntries.filter(
+    (entry) =>
+      entry.arrivalMs >= activeWindowStartMs &&
+      entry.arrivalMs <= activeFaultPhaseEndMs,
+  );
+  if (otherActiveFaultEntries.length < 1)
+    return fail("fault", "incomplete_bidirectional_capture");
 
   const measured = {
     direction: trigger.direction,
@@ -743,7 +797,7 @@ export function assessRtpFaultMedia({
   if (recovery.echoAssessment !== "checked_non_echo")
     return fail("recovery", "missing_recovery_proof", true, measured);
 
-  const recoveryFloorMs = Math.max(fault.atMs, measuredImpairmentMs);
+  const recoveryFloorMs = activeFaultPhaseEndMs;
   const recoveryEntries = uniqueEntries.filter(
     (entry) =>
       entry.arrivalMs > recoveryFloorMs &&
