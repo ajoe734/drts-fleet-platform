@@ -2408,10 +2408,55 @@ async function lostHangup(store = createOfflineFaultStore()) {
     store,
     row: store.rows.get(first.key),
     calls: () => injections,
+    dispatch,
     replay: (ledger = restart(), nowMs = 72, overrides) =>
       dispatch(ledger, nowMs, overrides).promise,
   };
 }
+
+for (const status of ["cancelled", "ineligible", "failed"]) {
+  test(`contradictory stop cannot override the independent receipt: ${status}`, async () => {
+    const h = await lostHangup();
+    const ledger = createLedger(h.store, readback);
+    h.row.completion = {
+      claimId: h.row.claimId,
+      status,
+      dispatchedAtMs: status === "failed" ? 20 : null,
+      settledAtMs: 70,
+    };
+    const original = h.store.read(h.first.key);
+    const conflict = await h.replay(ledger, 85);
+    assert.equal(conflict.status, "unknown");
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.cleanup, "timeout");
+    assert.equal(conflict.dispatchedAtMs, 20);
+    assert.deepEqual(h.store.read(h.first.key), original);
+    delete h.row.completion;
+    const recovered = await h.replay(ledger, 85);
+    assert.equal(recovered.status, "succeeded");
+    assert.equal(recovered.dispatchedAtMs, 20);
+    assert.equal(recovered.settledAtMs, 21);
+    assert.equal(h.calls(), 1);
+  });
+}
+
+test("bounded post-deadline replay reads a timely receipt asynchronously", async () => {
+  const h = await lostHangup();
+  const ledger = createLedger(
+    { ...h.store, read: async (key) => h.store.read(key) },
+    readback,
+  );
+  const original = h.store.read(h.first.key);
+  const record = h.dispatch(ledger, 85);
+  const deadline = Promise.resolve(Math.max(85, record.cleanupDeadlineMs));
+  const result = await awaitFaultSettlement(record, deadline);
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.cleanupDeadlineMs, 80);
+  assert.equal(result.dispatchedAtMs, 20);
+  assert.equal(result.settledAtMs, 21);
+  assert.deepEqual(h.store.read(record.key), original);
+  assert.equal(h.calls(), 1);
+});
 
 test("losing claim across the deadline can read the winner's verified hangup receipt", async () => {
   const store = createOfflineFaultStore();
