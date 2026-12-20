@@ -522,7 +522,10 @@ function recordAttempt(attempt, path, state, diagnostic) {
         blockerReason: record.blocker?.reason ?? null,
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
-        semanticReview: projectSemanticReview(record, planCase.minIndependentRaters),
+        semanticReview: projectSemanticReview(
+          record,
+          planCase.minIndependentRaters,
+        ),
         artifactsVerified,
         hasValidRemediation,
         remediation: remediationClaim,
