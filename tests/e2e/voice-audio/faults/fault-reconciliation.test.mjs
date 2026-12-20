@@ -2575,7 +2575,8 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
   // trigger whose independent pre-window and later packets agree on its clock.
   {
     const h0 = buildRestartRtpHarness("rtp_loss", 40, 1002, 40);
-    const callerPkts = h0.baseCaller()
+    const callerPkts = h0
+      .baseCaller()
       .map((p, i) => ({ ...p, arrivalMs: i === 1 ? 41 : p.arrivalMs }))
       .filter((p) => p.sequenceNumber !== 1002);
     await verifyBothPaths("round9:lost-trigger:late-predecessor", {

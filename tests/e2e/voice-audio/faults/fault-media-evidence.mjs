@@ -588,8 +588,7 @@ export function assessRtpFaultMedia({
     const pinnedEntry = firstArrivalBySeq.get(triggerSeq);
     if (
       pinnedEntry &&
-      pinnedEntry.arrivalMs - trigger.triggeredAtMs <=
-        -profile.packetizationMs
+      pinnedEntry.arrivalMs - trigger.triggeredAtMs <= -profile.packetizationMs
     )
       return fail("fault", "unverified_rtp_fault");
   }
