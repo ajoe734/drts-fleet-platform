@@ -158,10 +158,9 @@ export function detectForbiddenInjections({
       ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
         event.origin,
       ) ||
-      (event.type?.startsWith("tool_call_") &&
-        ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
-          event.source,
-        ))
+      ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
+        event.source,
+      )
     ) {
       violations.push({
         code: VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION,
@@ -558,12 +557,15 @@ function extractToolsForCall(timeline, callIdHash) {
   const startedById = new Map();
   const observedTools = [];
   for (const { event, sourceIndex } of timeline.acceptedOccurrences) {
+    if (event.callIdHash !== callIdHash) continue;
     if (event.type === "tool_call_started") {
       startedById.set(event.toolCallIdHash, {
         startedSourceIndex: sourceIndex,
         toolCallIdHash: event.toolCallIdHash,
         name: event.name,
         startedAtMs: event.atMs,
+        workerSessionIdHash: event.workerSessionIdHash,
+        requestIdHash: event.requestIdHash,
       });
     } else if (event.type === "tool_call_completed") {
       const started = startedById.get(event.toolCallIdHash);
@@ -579,6 +581,8 @@ function extractToolsForCall(timeline, callIdHash) {
         operationIdHash: event.operationIdHash ?? null,
         requestIdHash: event.requestIdHash,
         workerSessionIdHash: event.workerSessionIdHash,
+        startedWorkerSessionIdHash: started?.workerSessionIdHash,
+        startedRequestIdHash: started?.requestIdHash,
         playbackIdHash: event.playbackIdHash,
         playbackGeneration: event.playbackGeneration,
         presentedProposal: event.presentedProposal,
@@ -683,7 +687,10 @@ export function compareExpectedTools({
   if (openTools.length > 0) {
     reasons.push(VERIFICATION_REASONS.OPEN_TOOL_CALL);
   }
-  if (disallowedFailures.length > 0) {
+  if (
+    disallowedFailures.length > 0 ||
+    invalidToolIdentity(observedTools, call?.sessionIdHash)
+  ) {
     reasons.push(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE);
   }
   if (!allowRejectedEvents && rejectedToolEvents.length > 0) {
@@ -769,10 +776,35 @@ function toolFollowsEvent(tool, event) {
   );
 }
 
+function invalidToolIdentity(tools, sessionIdHash) {
+  const requests = tools.flatMap((tool) =>
+    tool.requestIdHash === undefined ? [] : [tool.requestIdHash],
+  );
+  return (
+    new Set(requests).size !== requests.length ||
+    tools.some(
+      (tool) =>
+        (tool.workerSessionIdHash !== undefined &&
+          tool.workerSessionIdHash !== sessionIdHash) ||
+        (tool.startedWorkerSessionIdHash !== undefined &&
+          tool.startedWorkerSessionIdHash !== sessionIdHash) ||
+        (tool.startedRequestIdHash !== undefined &&
+          tool.requestIdHash !== undefined &&
+          tool.startedRequestIdHash !== tool.requestIdHash),
+    )
+  );
+}
+
 function successfulToolContradictsApi(tool) {
   return (
     ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
-    ((tool.apiOutcome !== undefined && tool.apiOutcome !== "ok") ||
+    ((tool.apiOutcome !== undefined &&
+      tool.apiOutcome !== "ok" &&
+      !(
+        tool.name === "resolve_location" &&
+        tool.outcome === "succeeded" &&
+        tool.apiOutcome === "needs_input"
+      )) ||
       (tool.authorization !== undefined && tool.authorization !== "allowed") ||
       (tool.status !== undefined &&
         (!Number.isInteger(tool.status) ||
@@ -856,6 +888,10 @@ function recordedResponseMatches(tool, decisions, readbacks) {
     ) ||
     decision.proposalIdHash !== readback.proposalIdHash ||
     decision.proposalVersion !== readback.proposalVersion ||
+    (decision.utteranceStartedMs !== undefined &&
+      decision.utteranceStartedMs > tool.startedAtMs) ||
+    (decision.utteranceEndedMs !== undefined &&
+      decision.utteranceEndedMs > tool.startedAtMs) ||
     (tool.playbackIdHash !== undefined &&
       tool.playbackIdHash !== readback.playbackIdHash) ||
     (tool.playbackGeneration !== undefined &&
@@ -1117,7 +1153,7 @@ export function verifyConfirmationStopPoint({
   // cannot turn an already decided call into an executed B01 stop point.
   if (
     caseId === "VA-B01" &&
-    executionResult &&
+    executionResult?.reason &&
     !(executionResult.commands ?? []).some(
       (command) =>
         command.type === "play" &&
@@ -1136,7 +1172,10 @@ export function verifyConfirmationStopPoint({
     )
   )
     reasons.push(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE);
-  if (observedTools.some(successfulToolContradictsApi))
+  if (
+    observedTools.some(successfulToolContradictsApi) ||
+    invalidToolIdentity(observedTools, call?.sessionIdHash)
+  )
     reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
@@ -1228,6 +1267,9 @@ export function verifyConfirmationStopPoint({
         (!presentMatchesReadback(presentationTool, presented) ||
           (proposalEvents[index + 1]?.playbackStartedMs !== undefined &&
             proposalEvents[index + 1].playbackStartedMs <
+              presentationTool.completedAtMs) ||
+          (proposalEvents[index + 1]?.playbackEndedMs !== undefined &&
+            proposalEvents[index + 1].playbackEndedMs <
               presentationTool.completedAtMs) ||
           Boolean(presentationTool.operationIdHash) ||
           (presentationTool.playbackIdHash !== undefined &&
@@ -1823,6 +1865,8 @@ export function verifyProposalLifecycle({
         name: event.name,
         atMs: event.atMs,
         sourceIndex,
+        workerSessionIdHash: event.workerSessionIdHash,
+        requestIdHash: event.requestIdHash,
       });
     if (event.type === "tool_call_completed") {
       const started = toolNames.get(event.toolCallIdHash);
@@ -1831,6 +1875,8 @@ export function verifyProposalLifecycle({
         name: started?.name,
         startedAtMs: started?.atMs,
         startedSourceIndex: started?.sourceIndex,
+        startedWorkerSessionIdHash: started?.workerSessionIdHash,
+        startedRequestIdHash: started?.requestIdHash,
         sourceIndex,
       });
       if (["committed", "replayed"].includes(event.outcome))
@@ -1955,8 +2001,13 @@ export function verifyProposalLifecycle({
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
     acceptedTools.some(successfulToolContradictsApi) ||
+    invalidToolIdentity(acceptedTools, call?.sessionIdHash) ||
     acceptedDecisions.some((decision) => {
-      if (decision.playbackStartedMs === undefined) return false;
+      if (
+        decision.playbackStartedMs === undefined &&
+        decision.playbackEndedMs === undefined
+      )
+        return false;
       const readback = presentedVersions.findLast(
         (version) =>
           version.sourceIndex < decision.sourceIndex &&
@@ -1971,7 +2022,13 @@ export function verifyProposalLifecycle({
           tool.sourceIndex < readback.sourceIndex &&
           presentMatchesReadback(tool, readback),
       );
-      return present && decision.playbackStartedMs < present.atMs;
+      return (
+        present &&
+        ((decision.playbackStartedMs !== undefined &&
+          decision.playbackStartedMs < present.atMs) ||
+          (decision.playbackEndedMs !== undefined &&
+            decision.playbackEndedMs < present.atMs))
+      );
     }) ||
     acceptedTools.some(
       (tool) => tool.outcome === "succeeded" && Boolean(tool.operationIdHash),
@@ -2289,12 +2346,13 @@ export function verifyHandoffLifecycle({
       // executor is still waiting for a different eventRef. Only its guarded
       // target (not a later tap or a pending two-way audio step) decides ACK.
       if (
-        executionResult?.state?.waits?.some(
+        executionResult?.reason &&
+        !executionResult.state?.waits?.some(
           (wait) =>
             wait.target?.type === "handoff_media_ack" &&
             wait.target.callIdHash === callIdHash &&
             wait.target.attemptIdHash === resolvedAttemptId &&
-            wait.status !== "observed",
+            wait.status === "observed",
         )
       )
         reasons.push(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK);

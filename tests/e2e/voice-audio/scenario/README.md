@@ -479,3 +479,18 @@ Codex 已確認前候選 `a3f9d4ddc9578e60c39c1ec6ad944a444438c8f5` 的原始無
 | 工具成功矛盾與重播唯一 | `successfulToolContradictsApi` 由 compare/confirmation/proposal 共用；`committedReceiptMatches` 即使收據未列 requestIdHashes 仍查明示 replay 重複 ID                     | resolve rejected、提交 denied/403 直接入口、無收據清單重播同 req1 原誤過 → fail；白名單失敗、不同 req1/req2、可選投影省略保留           | 真 API／持久收據仍待 hosted             |
 
 Node v22.23.2 `cd3f83ae4` 程式版：`timeout 100s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/{verification,execution,timeline}.test.mjs` **131/131**，0 fail/skip/cancel，exit 0；`timeout 165s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs` **472/482**，10 fail、0 skip/cancel，exit 1；10 fail 均在未修改 `ci/media-receipt.test.mjs`（基準 `358416e60` 同檔，請 Supervisor 協調上游，勿越界）。兩個 JS 檔 `node --check`、ESLint `--max-warnings=0`、三檔 Prettier、diff、6 commit trailers、scope product 限三檔均 exit 0。最終文件 commit 後重驗同 SHA；本機 D1 不代行原卡 hosted 驗收、CI/review 或 merge。
+
+### #4124 `3cb38e52223938b17965867f6a985886591c934d` 退修（Codex `codex-20261220T103143Z-344e4a16`）
+
+接回原卡 `VOICE-E2E-SCENARIO-001` 的 D1 離線驗證介面；未替代 hosted 通話/真實隔離 UA。Node v22.23.2；`timeout 45s node --test --test-name-pattern='Codex 3cb38e5|C03 recorded effect requires|Codex 3c073cf: H08' tests/e2e/voice-audio/scenario/verification.test.mjs` 新增正式測試在舊 `3cb38e5` **0/4，exit 1**（C03 錯 session、H08 injected ACK、H08 未進等待；新增 C04 最初測試的雙通結果欄位筆誤已於本輪紅測前修正，不作產品證據）；修版 **4/4，exit 0**。僅模擬外部 SIP/音訊回調與 API 記錄，正式 reducer/executor/verifier 未 mock。
+
+| Finding／驗收 | 呼叫路徑與修正邊界 | 舊版重現 → 新版正反例（正式函式） | 未驗／限制 |
+| --- | --- | --- | --- |
+| 明示注入成功 | `detectForbiddenInjections → resolveTimeline → verifyC04StopPoints/verifyHandoffLifecycle`；所有事件共用 source/origin 過濾 | B01 receipt、H08 ACK `harness_injected`/`oracle_injected` 原 pass → fail；省略與正式來源仍 pass | 事件真偽仍待 hosted |
+| H08 未進 ACK wait | `execution.mjs → timeline.waits → verifyHandoffLifecycle`；有實際 executor 時同通同 attempt 必須 observed | 無 audio 的 missing_event（含正常工具呼叫）原 connected/pass → fail；有 audio 正確 ACK、純錄製通過，模擬 UA 不計真人 | 真 UA／橋接待原卡 |
+| B01 reducer 正例 | `resolveTimeline/verifyConfirmationStopPoint` 以 executionResult.reason 辨別實際 executor 與 reducer outcome | `runTimeline(events)` 作 executionResult（含只交 outcome）原 unverifiable → pass；已有 executor 無播／遲播、注入、初始狀態仍 fail | reducer 不是播放證據 |
+| 中間 API 結果 | `successfulToolContradictsApi → compareExpectedTools/hasCausalBookingToolSequence/verifyProposalLifecycle` 只對非副作用 resolve_location 接受 needs_input | G01、B01 needs_input → ok 原 disallowed → pass；rejected 仍 fail，prepare/提交仍要求 ok、B01 建單鏈需 ok resolve | 真 API 未驗 |
+| 語音與工具時間 | `recordedResponseMatches/callerSpeechMatches` + present 完成檢查 | B01、C03 回覆開始早於已錄語音結束、播放結束早於 present 完成原 pass → fail；@75 回覆晚於 68–74 語音、早於決定 @80 仍 pass | 音訊時間來源由 hosted 驗 |
+| 工具 session/request | `extractToolsForCall/invalidToolIdentity → compareExpectedTools/confirmation/proposal` 查所有已錄完成，含非效果工具 | C03 t7 錯 session、B01 resolve 與提交、C03 t1 與 t7 同 req1 原 pass → fail；不同 req1/req2 replay、選填省略仍 pass | 持久收據原卡 hosted 驗 |
+
+回歸命令及退出碼：`timeout 105s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/{verification,execution,timeline}.test.mjs` **133/133，0 fail/skip/cancel，exit 0**。關聯 `ci/media-receipt.test.mjs` 在基準 `358416e60` 已有 10 個 `invalid_payload_bytes` 失敗、未改該檔，Supervisor 協調上游；不將關聯失敗算通過。離線語法、lint、Prettier、diff/scope/trailers 檢核於交審前記錄；CI/review/merge 及原卡 hosted acceptance 仍待候選生命週期。

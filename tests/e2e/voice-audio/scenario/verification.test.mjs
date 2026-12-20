@@ -5042,6 +5042,43 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex #4124 3cb38e5: all recorded tools share the session and unique
+  // requests; reply starts after the recorded caller utterance.
+  for (const mutate of [
+    (e) => {
+      e.find(
+        (x) => x.toolCallIdHash === "t7" && x.type === "tool_call_completed",
+      ).workerSessionIdHash = "other";
+    },
+    (e) => {
+      e.find(
+        (x) => x.toolCallIdHash === "t1" && x.type === "tool_call_completed",
+      ).requestIdHash = "req1";
+      e.find(
+        (x) => x.toolCallIdHash === "t7" && x.type === "tool_call_completed",
+      ).requestIdHash = "req1";
+    },
+    (e) => {
+      e.find((x) => x.decision === "confirm").playbackEndedMs = 16;
+    },
+    (e) => {
+      e.find((x) => x.decision === "confirm").utteranceStartedMs = 33;
+      e.find((x) => x.decision === "confirm").utteranceEndedMs = 37;
+      e.find(
+        (x) => x.toolCallIdHash === "t7" && x.type === "tool_call_started",
+      ).atMs = 31;
+      e.sort((a, b) => a.atMs - b.atMs);
+    },
+  ]) {
+    const events = structuredClone(original);
+    mutate(events);
+    assert.equal(runTimeline(events).rejections.length, 0);
+    assert.equal(
+      check(events),
+      false,
+      "C03 conflicting recorded tool/voice evidence",
+    );
+  }
   // Codex #4124 3c073cf: decision must follow completed readback, not
   // the start of playback; a non-contradictory recorded playback is valid.
   for (const [field, value] of [
@@ -7055,4 +7092,216 @@ test("Codex 3c073cf: H08 executor ACK wait and synthetic ACK are not connection"
   assert.equal(check(), true);
   events.at(-1).source = "synthetic_success";
   assert.equal(check(), false);
+  for (const source of ["harness_injected", "oracle_injected"]) {
+    events.at(-1).source = source;
+    assert.equal(check(), false, source);
+  }
+});
+
+test("Codex 3cb38e5: C04 recorded voice, API and reducer-only execution evidence", () => {
+  const check = (pair, mode) => {
+    const c = pair[mode];
+    const dual = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const single = verifyScenarioRun({
+      ...c,
+      confirmation: { ...c, mode },
+      requireCleanTeardown: true,
+    });
+    assert.equal(dual[`${mode}Result`].passed, single.passed);
+    return single.passed;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const pair = c04Pair();
+    pair[mode].caseId = "VA-B01";
+    assert.equal(check(pair, mode), true);
+    {
+      const p = c04Pair();
+      p[mode].caseId = "VA-B01";
+      Object.assign(p[mode].events[14], {
+        playbackStartedMs: 56,
+        playbackEndedMs: 60,
+        utteranceStartedMs: 68,
+        utteranceEndedMs: 74,
+      });
+      p[mode].events[15].atMs = 75;
+      p[mode].events.sort((a, b) => a.atMs - b.atMs);
+      assert.equal(
+        check(p, mode),
+        true,
+        "response after speech but before decision",
+      );
+    }
+    pair[mode].executionResult = runTimeline(pair[mode].events);
+    assert.equal(check(pair, mode), true, "reducer outcome is not an executor");
+    delete pair[mode].events;
+    assert.equal(
+      check(pair, mode),
+      true,
+      "reducer outcome provides recorded events",
+    );
+    for (const mutate of [
+      (e) => {
+        e[14].playbackEndedMs = 45;
+      },
+      (e) => {
+        Object.assign(e[14], {
+          playbackStartedMs: 56,
+          playbackEndedMs: 60,
+          utteranceStartedMs: 68,
+          utteranceEndedMs: 74,
+        });
+        e[15].atMs = 61;
+        [e[14], e[15]] = [e[15], e[14]];
+      },
+      (e) => {
+        e[6].requestIdHash = e[16].requestIdHash = "req1";
+      },
+      (e) => {
+        Object.assign(e[6], {
+          apiOutcome: "needs_input",
+          authorization: "allowed",
+          status: 200,
+          origin: "provider_wire",
+          source: "formal_api",
+        });
+        Object.assign(e[8], {
+          apiOutcome: "ok",
+          authorization: "allowed",
+          status: 200,
+          origin: "provider_wire",
+          source: "formal_api",
+        });
+      },
+    ]) {
+      const p = c04Pair();
+      p[mode].caseId = "VA-B01";
+      mutate(p[mode].events);
+      assert.equal(runTimeline(p[mode].events).rejections.length, 0);
+      assert.equal(
+        check(p, mode),
+        mutate.toString().includes("needs_input"),
+        "B01 recorded variant",
+      );
+    }
+  }
+  for (const source of ["harness_injected", "oracle_injected"]) {
+    const p = c04Pair();
+    p.confirm.events[17].source = source;
+    assert.equal(check(p, "confirm"), false, source);
+  }
+  const a = {
+    apiOutcome: "needs_input",
+    authorization: "allowed",
+    status: 200,
+    origin: "provider_wire",
+    source: "formal_api",
+  };
+  const events = [
+    ...readyEvents("A"),
+    ...toolPair("A", "t1", "resolve_location", 10, 20, "succeeded", a),
+    ...toolPair("A", "t2", "resolve_location", 22, 30, "succeeded", {
+      ...a,
+      apiOutcome: "ok",
+    }),
+  ];
+  assert.equal(
+    compareExpectedTools({ caseId: "VA-G01", callIdHash: "A", events }).passed,
+    true,
+  );
+  assert.equal(
+    verifyScenarioRun({ caseId: "VA-G01", callIdHash: "A", events }).passed,
+    true,
+  );
+  events[6].apiOutcome = "rejected";
+  assert.equal(
+    compareExpectedTools({ caseId: "VA-G01", callIdHash: "A", events }).passed,
+    false,
+  );
+});
+
+test("Codex 3cb38e5: H08 cannot claim ACK when executor never reached ACK wait", async () => {
+  const d = createOfflineDriver("VA-H08", "A", {
+    verification: {
+      tools: false,
+      handoff: { attemptIdHash: "attempt-1", expectedOutcome: "connected" },
+    },
+  });
+  d.ready();
+  d.event("handoff_requested", 10, {
+    ...baseLease,
+    callerChannelIdHash: "caller",
+    deadlineMs: 200,
+  });
+  d.event("handoff_connected", 40, {
+    ...baseLease,
+    agentChannelIdHash: "agent",
+  });
+  d.event("handoff_media_ack", 80, {
+    ...baseLease,
+    agentChannelIdHash: "agent",
+    eventRef: "other",
+  });
+  d.observer.end();
+  const r = await d.runPromise;
+  assert.equal(r.execution.commands.length, 0);
+  assert.equal(
+    r.execution.state.waits.some((w) => w.target?.type === "handoff_media_ack"),
+    false,
+  );
+  assert.equal(r.verification.handoff.passed, false);
+  assert.equal(
+    verifyHandoffLifecycle({
+      callIdHash: "A",
+      attemptIdHash: "attempt-1",
+      expectedOutcome: "connected",
+      events: r.recordedEvents,
+      executionResult: r.execution,
+    }).passed,
+    false,
+  );
+  const withTools = createOfflineDriver("VA-H08", "A", {
+    verification: {
+      handoff: {
+        attemptIdHash: "attempt-1",
+        expectedOutcome: "connected",
+        strictNoRejections: true,
+      },
+    },
+  });
+  withTools.ready();
+  for (const e of toolPair("A", "a", "request_handoff", 7, 9))
+    withTools.event(e.type, e.atMs, e);
+  withTools.event("handoff_requested", 10, {
+    ...baseLease,
+    callerChannelIdHash: "caller",
+    deadlineMs: 200,
+  });
+  for (const e of toolPair("A", "b", "get_handoff_status", 11, 20))
+    withTools.event(e.type, e.atMs, e);
+  withTools.event("handoff_connected", 40, {
+    ...baseLease,
+    agentChannelIdHash: "agent",
+  });
+  withTools.event("handoff_media_ack", 80, {
+    ...baseLease,
+    agentChannelIdHash: "agent",
+    eventRef: "other",
+  });
+  withTools.observer.end();
+  const result = await withTools.runPromise;
+  assert.equal(result.verification.handoff.passed, false);
+  assert.equal(
+    verifyHandoffLifecycle({
+      callIdHash: "A",
+      attemptIdHash: "attempt-1",
+      expectedOutcome: "connected",
+      strictNoRejections: true,
+      events: result.recordedEvents,
+      executionResult: result.execution,
+    }).passed,
+    false,
+  );
 });
