@@ -238,7 +238,16 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     }
     const witnessed =
       executionResult && executorObservations.get(executionResult);
-    const replayable = (witnessed?.events ?? events).filter(
+    const rejectedInputs = new Set(
+      executionResult?.rejections?.map((r) => r.event),
+    );
+    const replayable = (
+      witnessed
+        ? witnessed.events
+            .filter(({ original }) => !rejectedInputs.has(original))
+            .map(({ copy }) => copy)
+        : events
+    ).filter(
       (event) =>
         event &&
         typeof event === "object" &&
@@ -571,6 +580,8 @@ function hasCausalBookingToolSequence(
     firstResolve.completedAtMs <= prepare.startedAtMs &&
     prepare.completedAtMs <= present.startedAtMs &&
     present.completedAtMs <= activeProposal.presentedAtMs &&
+    respond.startedAtMs !== null &&
+    respond.startedAtMs > activeProposal.presentedAtMs &&
     (activeProposal.decidedAtMs === undefined ||
       activeProposal.decidedAtMs <= respond.completedAtMs)
   );
@@ -882,21 +893,30 @@ export function verifyProposalLifecycle({
 
   const matchesProposal = (event) =>
     !proposalIdHash || event.proposalIdHash === proposalIdHash;
-  // Rejections and accepted events retain their original payloads. The wrapper
-  // clones tap observations, so match by value when checking same-ms ordering.
-  const positionOf = (event) =>
-    Array.isArray(events)
-      ? events.findIndex(
-          (source) =>
-            source === event ||
-            JSON.stringify(source) === JSON.stringify(event),
-        )
-      : -1;
-  const occurredBefore = (prior, event) =>
-    prior.atMs < event.atMs ||
-    (prior.atMs === event.atMs &&
+  // Preserve occurrence indices, not payload equality: identical receipts
+  // may be observed on both sides of a same-ms correction.
+  const recordedOutcomes = Array.isArray(events)
+    ? runTimeline(events, createTimelineState()).outcomes
+    : null;
+  const rejectionPositions = new Map();
+  const positionOf = (event, accepted = true) => {
+    if (!recordedOutcomes) return -1;
+    const start = accepted ? 0 : (rejectionPositions.get(event) ?? 0);
+    const index = recordedOutcomes.findIndex(
+      (outcome, i) =>
+        i >= start &&
+        outcome.accepted === accepted &&
+        (outcome.event === event ||
+          JSON.stringify(outcome.event) === JSON.stringify(event)),
+    );
+    if (!accepted && index >= 0) rejectionPositions.set(event, index + 1);
+    return index;
+  };
+  const occurredBefore = (prior, eventIndex, eventAtMs) =>
+    prior.atMs < eventAtMs ||
+    (prior.atMs === eventAtMs &&
       prior.sourceIndex >= 0 &&
-      positionOf(event) > prior.sourceIndex);
+      eventIndex > prior.sourceIndex);
 
   const presentedVersions = timeline.acceptedEvents
     ? timeline.acceptedEvents
@@ -971,22 +991,28 @@ export function verifyProposalLifecycle({
       event.proposalIdHash !== targetProposalId
     )
       return false;
+    const eventIndex = positionOf(event, false);
     return presentedVersions.some(
       (version) =>
         version.proposalIdHash === event.proposalIdHash &&
         event.proposalVersion === version.proposalVersion &&
-        occurredBefore(version, event) &&
+        (event.type !== "confirmation_decided" ||
+          ((event.playbackIdHash === undefined ||
+            event.playbackIdHash === version.playbackIdHash) &&
+            (event.playbackGeneration === undefined ||
+              event.playbackGeneration === version.playbackGeneration))) &&
+        occurredBefore(version, eventIndex, event.atMs) &&
         (corrections.some(
           (correction) =>
             correction.proposalIdHash === version.proposalIdHash &&
             correction.proposalVersion === version.proposalVersion &&
-            occurredBefore(correction, event),
+            occurredBefore(correction, eventIndex, event.atMs),
         ) ||
           presentedVersions.some(
             (newer) =>
               newer.proposalIdHash === version.proposalIdHash &&
               newer.proposalVersion > version.proposalVersion &&
-              occurredBefore(newer, event),
+              occurredBefore(newer, eventIndex, event.atMs),
           ) ||
           (rejection.code === REJECTIONS.EXPIRED_PROPOSAL &&
             event.atMs >= version.expiresMs)),
@@ -1433,13 +1459,17 @@ export async function executeAndVerifyCase(
                 rawClock.now() < activeWait.deadline &&
                 observation.callIdHash === executionOptions.callIdHash
               ) {
-                deliveredEvents.push(copy);
+                deliveredEvents.push({ copy, original: observation });
               }
               callbacks.event(observation);
+              // A foreign BYE or rejected withdrawal does not terminate this
+              // call. The guard may finish synchronously; its disarm then
+              // closes the witness window. Reducer rejections are removed
+              // from this window after executeCase resolves.
               if (
                 !activeWait ||
-                observation.type === "sip_bye" ||
-                observation.type === "handoff_withdrawn"
+                (observation.callIdHash === executionOptions.callIdHash &&
+                  observation.type === "sip_bye")
               )
                 ended = true;
             },

@@ -210,3 +210,16 @@ Codex 以 Node v22.23.2 的正式函式 probe 對舊候選提出五組最小重�
 | 接線示例與完整錄製                               | `executeAndVerifyCase` 固定 top-level `fixtureRow` 身分；`execution.mjs` 步驟完成/BYE 就停訂閱；COMPOSE 另持續收集真實決定、收據、工具與 teardown，完整錄製再離線評分                                                                                                     | 原示例 `tools:{fixtureRow}` 被 top-level undefined 覆寫，`requireCleanTeardown:true` 在停止點尚無 teardown_complete；已改文件示例與補證邊界，無須鏡像文案測試                                             | 文件內容對讀 `verification.mjs` / `execution.mjs:179,246,358–363`；後續 hosted COMPOSE／原卡驗收不在本 VM 執行                               |
 
 本輪本機執行 Node v22.23.2：`timeout 50s node --test tests/e2e/voice-audio/scenario/verification.test.mjs` **26/26 pass**、`timeout 90s node --test tests/e2e/voice-audio/scenario/*.test.mjs` **84/84 pass**、`timeout 120s node --test tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs` **382/382 pass**，皆 exit 0，無 fail/skip/cancel；`node --check`、`eslint --max-warnings=0`、`prettier --check`、`git diff --check` exit 0（最終 closeout SHA 需再核對）。未啟 SIP UA/PBX/DB/產品服務/Docker。舊候選 CI runs `50590414336` in_progress、`50590414376` queued（本輪僅查一次，非新候選證據）；同 SHA 新候選 review/CI/merge 及原卡 hosted acceptance 尚待 bus 與原卡 owner。
+
+### #4093 `8620b51df4be750fccd6187311acac1afcdd28fa` 退修：受理邊界、C04 回覆工具時序、播放綁定與重複收據
+
+Codex 唯讀 review（`codex-20261220T063256Z-8279c4a6`；task status `next`）使用 Node v22.23.2、正式函式和 `verification.test.mjs` helper，四組 probe exit 0 但舊版誤判通過。原候選的 F6/F10/F7/F9 舊觸發及其他回歸已通過；新測試 `F6 follow-up` 等四例覆蓋本輪觸發，仍保留同一 verifier／reducer，只有外部事件、clock、sideEffects 由離線 fixture 模擬。原卡 `VOICE-E2E-SCENARIO-001` 的 COMPOSE 完整錄製接線與 hosted 驗收仍依上節，不由本 VM 代行。
+
+| Finding／驗收 | 來源、修改及受理邊界 | 8620b51 舊 probe → 本輪回歸 | 未驗／限制 |
+| --- | --- | --- | --- |
+| F6 過時更正 | `executeCase.observe` 對 21ms 時鐘下 20ms 更正記 `non_monotonic_clock`；`executeAndVerifyCase` 將原始 tap 與 executor 受理候選分離，`resolveTimeline` 按原始 event 身分去掉 executor 拒絕項；不把未受理事件當校正證據 | 舊版 corrections=20ms/pass → `missing_correction`/fail；20ms 準時送更正仍 pass；F1 靜默到期與停止後回呼既有回歸保留 | 真 provider 錄音由原卡驗收 |
+| F10 外通話 BYE、無效撤回 | `executeAndVerifyCase` 的 tap 不把 B 的 BYE 或未受理撤回當作 A 停止；`resolveTimeline → extractToolsForCall` 與 executor 最終工具狀態核對 | 舊版 extra 已 started、openTools=[]/pass → 兩種觸發皆 `open_tool_call`/fail；真正 BYE、clock 推進與完整錄製仍由既有測試覆蓋 | 真工具呼叫待 hosted |
+| F7 C04 回覆工具過早啟動 | `hasCausalBookingToolSequence` 要求 `respond_to_confirmation.startedAtMs > activeProposal.presentedAtMs`，不能只核對完成時間；兩種模式均驗證 | 舊版 confirm/reject 各自提前到 6/49/59ms 皆誤 pass → 六種皆 `missing_booking_tool_sequence`/fail；82ms 正例與同操作 replay 保留 | 真讀回與副作用數量須對照 hosted evidence/validate.mjs |
+| F9 舊確認播放與重複同刻收據 | `verifyProposalLifecycle` 只認與呈現版一致的 confirmation playback ID/generation（舊 receipt 只需 proposal version）；同刻排序按逐筆錄製序號而非 JSON 第一次相等索引 | 舊版 `never`/42 誤計 stale/pass → 空/fail；同一 receipt 在更正前後各送一次原 0/fail → 只計後一次/ pass；pb1/1 正例保留 | 真播放綁定及外部 acceptance 待原卡 |
+
+`verification.mjs` 只比對錄製資料／執行器狀態，不注入工具或成功紀錄；離線檢查僅屬 D1。最終同 SHA 命令結果見下方 closeout 紀錄／task handoff；未在本 VM 啟動服務、SIP UA、PBX、DB、browser 或 Docker。

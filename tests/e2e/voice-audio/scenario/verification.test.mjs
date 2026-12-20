@@ -2325,3 +2325,211 @@ test("F9 extension: pre-correction and pre-presentation receipts are not stale a
     1,
   );
 });
+
+test("F6 follow-up: rejected late correction is not accepted replay evidence", async () => {
+  const callIdHash = "c03-acceptance";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  for (const late of [false, true]) {
+    const d = createOfflineDriver("VA-C03", callIdHash, {
+      verification: {
+        tools: false,
+        proposal: { proposalIdHash: "p", expectCorrection: true },
+      },
+    });
+    d.ready();
+    d.event("proposal_presented", 10, {
+      ...v1,
+      eventRef: "evt_c03_rb1",
+      expiresMs: 100,
+    });
+    d.audio(12, "utt_c03_01", v1);
+    d.to(late ? 21 : 20);
+    if (late) d.observer.playback();
+    d.observer.event({
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash,
+      ...v1,
+      decision: "correct",
+    });
+    d.event("proposal_presented", 30, {
+      ...v2,
+      eventRef: "evt_c03_rb2",
+      expiresMs: 100,
+    });
+    d.audio(35, "utt_c03_02", v2);
+    d.observer.end();
+    const r = await d.runPromise;
+    assert.equal(r.verification.proposal.passed, !late);
+    if (late) {
+      assert.ok(
+        r.execution.rejections.some(
+          (x) => x.code === REJECTIONS.NON_MONOTONIC_CLOCK,
+        ),
+      );
+      assert.ok(
+        r.verification.proposal.reasons.includes(
+          VERIFICATION_REASONS.MISSING_CORRECTION,
+        ),
+      );
+      assert.deepEqual(r.verification.proposal.corrections, []);
+    }
+  }
+});
+
+test("F10 follow-up: foreign BYE and rejected withdrawal cannot hide open tool", async () => {
+  for (const terminal of ["foreign_bye", "invalid_withdrawal"]) {
+    const d = createOfflineDriver("VA-B01", "A");
+    d.ready();
+    for (const e of buildB01ConfirmEvents("A").filter((event) =>
+      event.type.startsWith("tool_call_"),
+    )) {
+      d.event(e.type, e.atMs, e);
+    }
+    if (terminal === "foreign_bye") d.event("sip_bye", 96, { callIdHash: "B" });
+    else d.event("handoff_withdrawn", 96, { attemptIdHash: "absent" });
+    d.event("tool_call_started", 97, {
+      toolCallIdHash: "extra",
+      name: "resolve_location",
+    });
+    d.observer.end();
+    const r = await d.runPromise;
+    assert.equal(r.execution.state.calls.A.tools.extra.status, "started");
+    assert.equal(r.verification.tools.passed, false);
+    assert.ok(
+      r.verification.tools.openTools.some(
+        (tool) => tool.toolCallIdHash === "extra",
+      ),
+    );
+    assert.ok(
+      r.verification.tools.reasons.includes(
+        VERIFICATION_REASONS.OPEN_TOOL_CALL,
+      ),
+    );
+  }
+});
+
+test("F7 follow-up: C04 response tool cannot start before proposal readback", () => {
+  const confirm = {
+    callIdHash: "c04-confirm",
+    events: buildB01ConfirmEvents("c04-confirm"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    callIdHash: "c04-reject",
+    events: buildB01RejectEvents("c04-reject"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  assert.equal(
+    verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed,
+    true,
+  );
+  for (const key of ["confirmCall", "rejectCall"]) {
+    for (const start of [6, 49, 59]) {
+      const calls = {
+        confirmCall: structuredClone(confirm),
+        rejectCall: structuredClone(reject),
+      };
+      calls[key].events.find(
+        (e) => e.type === "tool_call_started" && e.toolCallIdHash === "t5",
+      ).atMs = start;
+      calls[key].events.sort((a, b) => a.atMs - b.atMs);
+      const result = verifyC04StopPoints(calls);
+      assert.equal(result.passed, false);
+      assert.ok(
+        result[
+          key === "confirmCall" ? "confirmResult" : "rejectResult"
+        ].reasons.includes(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE),
+      );
+    }
+  }
+});
+
+test("F9 follow-up: stale confirmation must bind real playback; duplicate same-ms receipt uses its own position", () => {
+  const callIdHash = "f9-acceptance";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const events = [
+    ...readyEvents(callIdHash),
+    { type: "proposal_presented", atMs: 10, callIdHash, ...v1, expiresMs: 100 },
+    {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash,
+      ...v1,
+      decision: "correct",
+    },
+    { type: "proposal_presented", atMs: 30, callIdHash, ...v2, expiresMs: 100 },
+  ];
+  const opts = {
+    callIdHash,
+    proposalIdHash: "p",
+    expectCorrection: true,
+    requireStaleRejectionObserved: true,
+  };
+  const valid = {
+    type: "confirmation_decided",
+    atMs: 35,
+    callIdHash,
+    ...v1,
+    decision: "confirm",
+  };
+  const invalid = { ...valid, playbackIdHash: "never", playbackGeneration: 42 };
+  assert.equal(
+    verifyProposalLifecycle({ ...opts, events: [...events, valid] })
+      .staleAttemptsBlocked.length,
+    1,
+  );
+  const wrong = verifyProposalLifecycle({
+    ...opts,
+    events: [...events, invalid],
+  });
+  assert.equal(wrong.passed, false);
+  assert.deepEqual(wrong.staleAttemptsBlocked, []);
+  const sameMsAttempt = {
+    type: "receipt_committed",
+    atMs: 20,
+    callIdHash,
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    operationIdHash: "op",
+    receiptIdHash: "rc",
+  };
+  const both = verifyProposalLifecycle({
+    ...opts,
+    events: [
+      ...events.slice(0, 6),
+      sameMsAttempt,
+      events[6],
+      sameMsAttempt,
+      events[7],
+    ],
+  });
+  assert.equal(both.staleAttemptsBlocked.length, 1);
+  assert.equal(both.passed, true);
+});
