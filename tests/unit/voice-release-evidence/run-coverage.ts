@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { bindReleaseExecution } from "../voice-audio-report/correlation-consistency";
 import { projectHarnessOutcome } from "../voice-audio-report/outcome-consistency";
 import { projectStages } from "../voice-audio-report/stage-consistency";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
@@ -256,21 +257,26 @@ function report(input?: CoverageInput) {
           latestFormalStatus: scope.latestFormalStatus,
           fullyAccepted: scope.fullyAccepted,
           gaps: scope.gaps,
-          attempts: scope.attempts.map((attempt) => ({
-            runIdHash: identifier(attempt.runIdHash, digest),
-            ...projectHarnessOutcome(attempt.harnessOutcome),
-            ...projectStages(attempt),
-            attemptedAt: attempt.attemptedAt,
-            formalStatus: attempt.formalStatus,
-            gaps: attempt.gaps,
-          })),
+          attempts: scope.attempts.map((attempt) =>
+            bindReleaseExecution(
+              {
+                runIdHash: identifier(attempt.runIdHash, digest),
+                ...projectHarnessOutcome(attempt.harnessOutcome),
+                ...projectStages(attempt),
+                attemptedAt: attempt.attemptedAt,
+                formalStatus: attempt.formalStatus,
+                gaps: attempt.gaps,
+              },
+              attempt.correlation,
+            ),
+          ),
         })),
       })),
     })),
   };
 }
 
-export function runCoverage(args: string[]) {
+export function runCoverage(args: string[], { forReview = false } = {}) {
   try {
     const [source] = args;
     requireInput(
@@ -289,6 +295,9 @@ export function runCoverage(args: string[]) {
       result.audioRejected.length ||
       result.unresolved.length;
     return {
+      // The in-process review needs the same attempt objects. JSON round
+      // trips deliberately discard their private execution bindings.
+      ...(forReview && { release: result }),
       status: inputIssues.length ? 2 : incomplete ? 1 : 0,
       stdout: JSON.stringify({ ...result, inputIssues }) + "\n",
       stderr: "",

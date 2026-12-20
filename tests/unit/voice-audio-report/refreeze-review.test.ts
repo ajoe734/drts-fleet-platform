@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import type { Freeze } from "../voice-release-evidence/coverage";
 import { runCoverage } from "../voice-release-evidence/run-coverage";
+import { compareD2Scopes } from "./scope-consistency";
 import { runRefreezeReview } from "./refreeze-review";
 import { afterEach, expect, it } from "vitest";
 
@@ -139,6 +140,9 @@ function snapshot({
   missing = false,
   extra = false,
   runSuffix = "",
+  changeIdentity = "",
+  failureIdentities = [] as string[],
+  omitChannel = false,
   failures = ["SIP_SIGNALING"],
   predecessor = null as string | null,
   skipSecondCase = false,
@@ -158,10 +162,16 @@ function snapshot({
     caseId: string,
     scope: ReturnType<typeof buildScope>,
   ) {
-    const callIdHash = hash(`${runKey}-call`);
-    const channelIdHash = hash(`${runKey}-channel`);
+    // Change only B04. Bind observations and delivery proof to the new
+    // execution before computing case, review and run manifests.
+    const identity = (field: string) =>
+      hash(
+        `${runKey}-${field}${caseId === "VA-B04" && changeIdentity === field ? "-other" : ""}`,
+      );
+    const callIdHash = identity("call");
+    const channelIdHash = identity("channel");
     const bridgeIdHash = hash(`${runKey}-bridge`);
-    const sessionIdHash = hash(`${runKey}-worker`);
+    const sessionIdHash = identity("worker");
     const providerSessionIdHash = hash(`${runKey}-provider`);
     const responseIdHash = hash(`${runKey}-response`);
 
@@ -209,7 +219,7 @@ function snapshot({
     const caller = track("caller");
     const assistant = track("assistant");
     const correlation = {
-      attemptIdHash: hash(`${runKey}-attempt`),
+      attemptIdHash: identity("attempt"),
       callIdHash,
       channelIdHash,
       workerSessionIdHash: sessionIdHash,
@@ -444,6 +454,7 @@ function snapshot({
     if (splitScope && number === failures.length + 2)
       scope.configSha256 = hash("other-config");
     const stage = failures[number - 1];
+    const suffix = failureIdentities[number - 1] ?? "";
     const checkpoint = stage ? trace(runKey + "-checkpoint") : undefined;
     const record = stage
       ? {
@@ -455,10 +466,10 @@ function snapshot({
             collectorIdHash: hash("collector"),
             hostedExecution: trace("execution"),
             correlation: {
-              attemptIdHash: hash("attempt"),
-              callIdHash: hash("call"),
-              channelIdHash: hash("channel"),
-              workerSessionIdHash: hash("worker"),
+              attemptIdHash: hash("attempt" + suffix),
+              callIdHash: hash("call" + suffix),
+              ...(!omitChannel && { channelIdHash: hash("channel" + suffix) }),
+              workerSessionIdHash: hash("worker" + suffix),
             },
             observed: {},
             checkpoints: [
@@ -612,6 +623,146 @@ function attemptsFrom(dir: string): unknown[] {
 }
 
 it.each([
+  ["attempt", "attemptIdHash", "attempt"],
+  ["call", "callIdHash", "call"],
+  ["channel", "channelIdHash", "channel"],
+  ["worker", "workerSessionIdHash", "worker_session"],
+] as const)(
+  "detects fixed-execution drift in %s without publishing identifiers",
+  async (changeIdentity, key, category) => {
+    const audio = snapshot();
+    const alternate = snapshot({ changeIdentity });
+    const before = release(current, current, attemptsFrom(audio));
+    const after = release(current, current, attemptsFrom(alternate));
+    const same = await check(audio, before, 0);
+    const changed = await check(audio, after, 0);
+    const alternateRead = await check(alternate, after, 0);
+    const b04 = (row: { caseId: string }) => row.caseId === "VA-B04";
+    const source = same.report.cases.find(b04).attempts[0];
+    const otherSource = alternateRead.report.cases.find(b04).attempts[0];
+    expect(source.artifactsVerified).toBe(true);
+    expect(otherSource).toMatchObject({
+      candidateSha: source.candidateSha,
+      profile: source.profile,
+      scopeSha256: source.scopeSha256,
+      runIdHash: source.runIdHash,
+      attemptedAt: source.attemptedAt,
+      formalStatus: "passed",
+      harnessOutcome: "success",
+      firstFailedStage: null,
+      lastSuccessfulStage: null,
+      artifactsVerified: true,
+    });
+    expect(otherSource.correlation[key]).not.toBe(source.correlation[key]);
+    expect(otherSource.correlation).toEqual({
+      ...source.correlation,
+      [key]: otherSource.correlation[key],
+    });
+    expect(changed.report).toEqual(same.report);
+    expect(changed.finding).toEqual(same.finding);
+    const published = runCoverage([after]);
+    expect(published.status).toBe(1);
+    expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+    expect(published.stdout).toBe(runCoverage([before]).stdout);
+    const comparison = changed.review.scopeConsistency;
+    expect(comparison.gaps).toEqual([]);
+    const row = comparison.cases.find(b04);
+    expect(row).toMatchObject({
+      status: "matched",
+      stageStatus: "matched",
+      outcomeStatus: "matched",
+      groups: [{ runBinding: "matched" }],
+    });
+    for (const marker of [
+      "correlation",
+      ...Object.keys(source.correlation),
+      ...Object.values<string>(source.correlation),
+      ...Object.values<string>(otherSource.correlation),
+    ]) {
+      expect(published.stdout).not.toContain(marker);
+      expect(JSON.stringify(comparison)).not.toContain(marker);
+    }
+    expect(JSON.stringify(changed.review) === JSON.stringify(same.review)).toBe(
+      false,
+    );
+    const control = same.review.scopeConsistency.cases.find(b04);
+    expect(control.executionStatus).toBe("matched");
+    expect(row.groups[0].acceptance).toEqual(control.groups[0].acceptance);
+    expect(row.executionStatus).toBe("mismatch");
+    expect(row.groups[0].execution).toEqual({
+      status: "mismatch",
+      differences: [{ index: 0, fields: [category] }],
+    });
+  },
+);
+
+it("binds swapped executions to their original positions before a successful retry", async () => {
+  const options = {
+    baseline: current,
+    failures: ["SIP_SIGNALING", "SIP_SIGNALING"],
+  };
+  const audio = snapshot({ ...options, failureIdentities: ["A", "B"] });
+  const swapped = snapshot({ ...options, failureIdentities: ["B", "A"] });
+  const after = release(current, current, attemptsFrom(swapped));
+  const result = await runRefreezeReview([audio, after]);
+  expect(result.status).toBe(1);
+  const { cases, rejected, refreezeReview: review } = JSON.parse(result.stdout);
+  expect(rejected).toEqual([]);
+  expect(review.findings).toHaveLength(2);
+  expect(review.scopeConsistency.gaps).toEqual([]);
+  const read = runCoverage([after], { forReview: true });
+  expect(read.status).toBe(1);
+  expect(read.release?.audioRejected).toEqual([]);
+  const select = (row: { caseId: string }) => row.caseId === "VA-L03";
+  const compare = (release: typeof read.release) =>
+    compareD2Scopes(cases, release ?? null, false, false).cases.find(select)!;
+  const row = compare(read.release);
+  const fields = ["attempt", "call", "channel", "worker_session"];
+  expect(row).toMatchObject({
+    status: "matched",
+    outcomeStatus: "matched",
+    stageStatus: "matched",
+    executionStatus: "mismatch",
+    groups: [
+      {
+        runBinding: "matched",
+        audio: { formalStatuses: ["failed", "failed", "passed"] },
+        execution: {
+          status: "mismatch",
+          differences: [
+            { index: 0, fields },
+            { index: 1, fields },
+          ],
+        },
+      },
+    ],
+  });
+  expect(compare(JSON.parse(read.stdout)).executionStatus).toBe("unknown");
+  expect(review.scopeConsistency.cases.find(select)).toEqual(row);
+});
+
+it("withholds execution agreement when a failed checkpoint lacks channel evidence", async () => {
+  const partial = snapshot({ omitChannel: true });
+  const freeze = release(current, current, attemptsFrom(partial));
+  for (const audio of [partial, snapshot()]) {
+    const { review } = await check(audio, freeze, audio === partial ? 1 : 0);
+    expect(review.scopeConsistency.gaps).toEqual([]);
+    expect(
+      review.scopeConsistency.cases.find(
+        (row: { caseId: string }) => row.caseId === "VA-L03",
+      ),
+    ).toMatchObject({
+      status: "matched",
+      executionStatus: "unknown",
+      groups: [
+        { execution: { status: "unknown" } },
+        { execution: { status: "matched" } },
+      ],
+    });
+  }
+});
+
+it.each([
   ["first failure", "RTP_INGRESS", null, "OUTPUT_AUDIO", null],
   [
     "previous success",
@@ -719,6 +870,9 @@ it("retains explicit null stages for technical success and an unexecuted attempt
       lastSuccessfulStage: null,
     });
     const row = review.scopeConsistency.cases.find(select);
+    expect(row.executionStatus).toBe(
+      id === "VA-B04" ? "not_applicable" : "matched",
+    );
     expect(row.stageStatus).toBe("matched");
     expect(row.groups.at(-1).stage).toEqual({
       status: "matched",
@@ -1099,6 +1253,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
       acceptance: { status: "unknown" },
       outcome: { status: "unknown" },
       stage: { status: "unknown" },
+      execution: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -1127,6 +1282,7 @@ it("does not trust the surviving history after a duplicate run rejection", async
     acceptanceStatus: "unknown",
     outcomeStatus: "unknown",
     stageStatus: "unknown",
+    executionStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
@@ -1321,6 +1477,33 @@ it("keeps paired history unknown for missing, inconsistent and unreadable freeze
   });
 });
 
+it("discards a partial release projection on input error even with a valid merge", async () => {
+  const audio = snapshot();
+  const freeze = release(current, current, attemptsFrom(audio), [
+    {
+      case_id: "VA-B04",
+      level: "D2_formal_composition_live_provider",
+      status: "not_run",
+      artifact: { immutable_ref: "urn:test:unmapped", sha256: "a".repeat(64) },
+    },
+  ]);
+  const published = runCoverage([freeze]);
+  expect(published.status).toBe(2);
+  expect(JSON.parse(published.stdout)).toMatchObject({
+    merge_sha: current,
+    inputIssues: ["receipts[0].artifact.unmapped"],
+    audioRejected: [],
+  });
+  const { review } = await check(audio, freeze, 2);
+  expect(review.releaseMergeSha).toBeNull();
+  expect(review.scopeConsistency.gaps).toEqual(["release_input_error"]);
+  expect(
+    review.scopeConsistency.cases.find(
+      (row: { caseId: string }) => row.caseId === "VA-L03",
+    ),
+  ).toMatchObject({ releaseD2: null, executionStatus: "unknown" });
+});
+
 it("preserves the original report's input issues and never credits an incomplete snapshot", async () => {
   const audio = snapshot({ missing: true });
   const { report, finding, review } = await check(
@@ -1340,6 +1523,7 @@ it("preserves the original report's input issues and never credits an incomplete
     acceptanceStatus: "unknown",
     outcomeStatus: "unknown",
     stageStatus: "unknown",
+    executionStatus: "unknown",
     groups: [{ acceptance: { status: "unknown" } }],
   });
   expect(
@@ -1372,6 +1556,7 @@ it("retains the full denominator without attempts and propagates fatal reader er
     expect(row.acceptanceStatus).toBe(row.status);
     expect(row.outcomeStatus).toBe(row.status);
     expect(row.stageStatus).toBe(row.status);
+    expect(row.executionStatus).toBe(row.status);
   }
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),
@@ -1412,7 +1597,10 @@ it("retains the formal diagnosis gaps when the claimed fix belongs to another ow
 it("runs the same two readers at the CLI boundary", () => {
   const entry = fileURLToPath(new URL("./refreeze-review.ts", import.meta.url));
   const audio = snapshot();
-  const alternate = snapshot({ failures: ["RTP_INGRESS"] });
+  const alternate = snapshot({
+    failures: ["RTP_INGRESS"],
+    changeIdentity: "call",
+  });
   const freeze = release(current, current, attemptsFrom(alternate));
   const result = spawnSync(
     process.execPath,
@@ -1436,6 +1624,7 @@ it("runs the same two readers at the CLI boundary", () => {
             status: "matched",
             outcomeStatus: "mismatch",
             stageStatus: "mismatch",
+            executionStatus: "matched",
           }),
           expect.objectContaining({
             caseId: "VA-B04",
@@ -1443,6 +1632,7 @@ it("runs the same two readers at the CLI boundary", () => {
             stageStatus: "matched",
             status: "matched",
             acceptanceStatus: "mismatch",
+            executionStatus: "mismatch",
           }),
         ]),
       },
