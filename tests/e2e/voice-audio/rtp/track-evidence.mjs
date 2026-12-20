@@ -14,7 +14,10 @@ import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { decodeWavPcm16 } from "../sip-to-llm-sim/audio-synth.mjs";
 import { measureInterruptCutoff } from "./interrupt-cutoff.mjs";
-import { analyzeBidirectionalCall } from "./track-analysis.mjs";
+import {
+  analyzeBidirectionalCall,
+  unwrapSequenceNumbers,
+} from "./track-analysis.mjs";
 
 const callerSource = "ua_to_pbx_rtp";
 const assistantSource = "pbx_to_ua_rtp";
@@ -73,6 +76,27 @@ function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
   );
 }
 
+// Map the meter's onset back to the caller WAV. A pass excludes loss and
+// reordering, so only a new sequence advances the sample position. Distinct
+// frames can share an arrival time, including silence before the onset.
+function callerOnsetOffsetMs(packets, { bargeInStartMs, precisionMs }) {
+  const caller = packets.filter((packet) => packet.direction === "caller");
+  const sequences = unwrapSequenceNumbers(caller);
+  let lastSequence = -1;
+  let inSpeech = false;
+  for (const [i, packet] of caller.entries()) {
+    if (sequences[i] <= lastSequence) continue;
+    lastSequence = sequences[i];
+    const { speechCandidate, likelyEcho } = packet.speech;
+    const speaking = speechCandidate && !likelyEcho;
+    if (packet.arrivalMs === bargeInStartMs && speaking && !inSpeech) {
+      return (lastSequence - sequences[0]) * precisionMs;
+    }
+    inSpeech = speaking;
+  }
+  throw new EvidenceError("media.bargeInCutoffMs", "unbound_caller_onset");
+}
+
 function bindInterruptCutoff(result, packets, selector, sip) {
   const path = "media.bargeInCutoffMs";
   const claimed = Object.hasOwn(result, "bargeInCutoffMs");
@@ -99,10 +123,15 @@ function bindInterruptCutoff(result, packets, selector, sip) {
     throw error;
   }
 
-  // Capture and SIP clocks have independent origins. The last frame may
-  // arrive in time while its playout or the deadline falls outside the call.
+  // The capture clock can shift independently of SIP. Both the elapsed
+  // capture span and the caller sample position bound the time left.
   const elapsedMs = bargeInStartMs - packets[0].arrivalMs;
-  const remainingMs = sip.endedMs - sip.inviteMs - elapsedMs;
+  const remainingMs = Math.min(
+    sip.endedMs - sip.inviteMs - elapsedMs,
+    sip.endedMs -
+      result.callerCaptureStartedMs -
+      callerOnsetOffsetMs(packets, measured),
+  );
   check(
     bargeInCutoffMs <= remainingMs && measured.cutoffDeadlineMs <= remainingMs,
     path,
